@@ -1,27 +1,27 @@
 //! Output collection that refuses to follow a directory symlink.
 //!
-//! Output globs used to be expanded with `glob::glob`, which treats a link to a
-//! directory as a directory: on `**` it walks the host through a link to `/`,
-//! recurses through a link to an ancestor until `ENAMETOOLONG`, and packs files
-//! from outside the output tree through a link out of the sandbox
-//! (hephbuild/heph#563). A declared file or directory output read through a
-//! linked ancestor (`out/vendor/x.js` with `out/vendor -> /`) did the same
-//! without a glob.
+//! `glob::glob` treats a link to a directory as a directory, so it cannot expand
+//! output globs. On `**` it walks the host through a link to `/`, and recurses
+//! through a link to an ancestor until `ENAMETOOLONG`. Through a link out of the
+//! sandbox it packs files from outside the output tree. A declared file or
+//! directory output read through a linked ancestor (`out/vendor/x.js` with
+//! `out/vendor -> /`) has the same problem without a glob.
+//! See https://github.com/hephbuild/heph/issues/563.
 //!
 //! [`OutputGlob`] is `glob::glob`'s own walk (the `Paths` iterator and
 //! `fill_todo` of glob 0.3.4, MIT/Apache-2.0, The Rust Project Developers)
-//! with refusals added. Everywhere else it is the same algorithm, so on a tree
-//! it does not refuse it yields **the same paths, in the same order,
-//! duplicates included** — the order is the tar member order, which is the
-//! artifact's hashout, and nothing in the cache key names the collector. A
-//! walk that changed content for an unchanged key would let an old cache
-//! entry and a fresh build disagree under one hashin. So this walk never
-//! changes what a target outputs: it either matches `glob::glob` or fails the
-//! target.
+//! with refusals added. The rest of the algorithm is the same, so on a tree it
+//! does not refuse it yields **the same paths, in the same order, duplicates
+//! included**. The order is the order of the tar members, which decides the
+//! artifact's hashout, and nothing in the cache key names the collector. If the
+//! walk changed content under an unchanged key, an old cache entry and a fresh
+//! build would disagree under one hashin. So this walk never changes what a
+//! target outputs: it either matches `glob::glob` or fails the target. The one
+//! exception is under "The root".
 //!
 //! # For target authors
 //!
-//! outputs have no user doc of their own, so the rules live here:
+//! Outputs have no user doc of their own, so the rules are here:
 //!
 //! - **Output globs and declared paths do not follow symlinked directories.**
 //!   `out = "out/**/*.js"` fails when the walk meets a linked directory, and
@@ -35,23 +35,22 @@
 //!   file in another fails the pack.
 //! - **An artifact cached before these rules is still served.** The rules
 //!   are checked when outputs are collected, and a cache hit collects
-//!   nothing, so a target whose cache entry predates them keeps being served
-//!   from it; a cold build of the same target fails.
+//!   nothing. So a target whose cache entry is older than the rules is still
+//!   served from it, but a cold build of the same target fails.
 //! - **A sandbox path holding `[`, `]`, `*` or `?`** (a checkout or heph
-//!   home under such a directory) is taken literally. Before, an output glob
-//!   there silently matched nothing (see "The root"). The package is part of
-//!   the pattern, not of the root, and its driver escapes it: the exec
-//!   driver turns `out = "*.txt"` in package `app/[slug]` into the glob
-//!   `app/[[]slug[]]/*.txt` (`escape_glob_literal`), so only the user's
-//!   `*.txt` is pattern text.
+//!   home under such a directory) is taken literally (see "The root"). The
+//!   package is part of the pattern, not of the root, and its driver escapes
+//!   it: the exec driver turns `out = "*.txt"` in package `app/[slug]` into
+//!   the glob `app/[[]slug[]]/*.txt` (`escape_glob_literal`), so only the
+//!   user's `*.txt` is pattern text.
 //!
 //! # What is refused
 //!
 //! Patterns are relative to the sandbox's workspace root, and the walk is
-//! bounded by it. Where the walk would look inside a path (for a `**`, or for
-//! a further pattern component), a symlink there is judged from the link's
-//! own text, lexically — never from what it resolves to on this host, so a
-//! target fails on every host or on none:
+//! bounded by it. The walk may have to look inside a path, for a `**` or for a
+//! further pattern component. A symlink there is judged from the text of the
+//! link alone, never from what it resolves to on this host, so a target fails
+//! on every host or on none:
 //!
 //! - **a link whose target is absolute, or climbs out of the workspace**, is
 //!   refused whether or not it resolves here. At a `**` position this holds
@@ -62,10 +61,10 @@
 //! - **a `..` that climbs out of the workspace** (`../x/*`, or `.*/foo`, whose
 //!   `.*` also matches `..`), or back out of a followed link.
 //!
-//! A link only *matched* by the last component is yielded as before and
-//! packed as a link member, which the packer checks stays inside the artifact.
-//! A `..` matched by the last component is yielded as before (a directory,
-//! which the collector skips) and never read.
+//! A link only *matched* by the last component is yielded, as `glob::glob`
+//! does, and packed as a link member. The packer checks that it stays inside
+//! the artifact. A `..` matched by the last component is also yielded (a
+//! directory, which the collector skips) and never read.
 //!
 //! [`check_declared_path`] holds a declared file or directory output to the
 //! same rule for each component above its last.
@@ -74,31 +73,32 @@
 //!
 //! In the OS sandbox a read-only input is staged once into `<home>/stage` and
 //! exposed in the sandbox as an absolute symlink into it
-//! (`stage::place_entry`); under FUSE the same input is a real directory. A
+//! (`stage::place_entry`). Under FUSE the same input is a real directory. A
 //! link whose target is absolute and lies inside the stage directory is
-//! therefore walked like a directory, so both modes match the same paths — the
-//! ones `glob::glob` matched. The FUSE path passes no stage directory.
+//! therefore walked like a directory. Both modes then match the same paths, the
+//! ones `glob::glob` matches. The FUSE path passes no stage directory.
 //!
 //! # The root
 //!
 //! The walk starts at the root, not at `/`: a link above the root (`/var` on
-//! macOS) is not refused, and the root is taken literally. `glob::glob` was
-//! handed `root.join(pattern)` and so read the root's own path as pattern
-//! text: under a root holding a glob metacharacter (`/src/[team]/repo`)
-//! an output glob matched nothing, or matched by accident, and a non-UTF-8
-//! root was mangled by the lossy conversion. There the walk matches what the
-//! pattern says, which is the one place it packs content `glob::glob` did
-//! not under an unchanged key: a deliberate change, accepted because the old
-//! result was already wrong.
+//! macOS) is not refused, and the root is taken literally.
+//!
+//! `glob::glob(root.join(pattern))` reads the root's own path as pattern text.
+//! Under a root holding a glob metacharacter (`/src/[team]/repo`) it matches
+//! nothing, or matches by accident, and the lossy conversion corrupts a
+//! non-UTF-8 root. Under such a root this walk matches what the pattern says.
+//! This is the one place where it packs content that `glob::glob` does not,
+//! under the key of older cache entries. That is deliberate, because those
+//! entries are wrong.
 //!
 //! # Kept per-OS behaviour
 //!
 //! glob tests a literal component (one with no wildcard) by asking the
 //! filesystem whether `path.join(component)` exists. On a case-insensitive
 //! filesystem (APFS's default on macOS) `OUT/a.txt` therefore matches
-//! `out/a.txt`, yielding the path spelled as in the pattern; on Linux it
-//! matches nothing. That predates this walk, and changing it would change
-//! content under an unchanged key, so it is kept, accepted.
+//! `out/a.txt`, and yields the path spelled as in the pattern. On Linux it
+//! matches nothing. This difference is kept on purpose: to remove it would
+//! change content under an unchanged key.
 
 use anyhow::{Context as _, anyhow};
 use glob::{MatchOptions, Pattern};
@@ -300,10 +300,10 @@ impl Iterator for OutputGlob {
                     }
                     idx = next + 1;
                 } else {
-                    // `**` descends this path wherever it is a directory. A
-                    // link absolute or out of the workspace is refused here
-                    // too, so the target fails on every host, not only on the
-                    // ones where the link resolves to a directory.
+                    // `**` descends this path on a host where it is a directory.
+                    // A link that is absolute or leaves the workspace is
+                    // refused here too, so the target fails on every host, not
+                    // only where the link resolves to a directory.
                     if let Some(e) = refuse_descent(&path, &self.bounds) {
                         return Some(Err(e));
                     }
@@ -315,7 +315,7 @@ impl Iterator for OutputGlob {
             }
 
             let Some(name) = path.path.file_name().and_then(|s| s.to_str()) else {
-                // glob skips non-UTF-8 names (its FIXME #9639); so must we.
+                // glob skips non-UTF-8 names, so this walk must too.
                 continue;
             };
             let Some(pattern) = self.dir_patterns.get(idx) else {
@@ -507,12 +507,11 @@ fn refuse_descent(path: &PathWrapper, bounds: &Bounds) -> Option<anyhow::Error> 
     refuse_link(&path.path, rel, path.is_directory, bounds)
 }
 
-/// Refuse a declared file or directory output `rel` (relative to `root`)
-/// that is read through a symlink: a `..` climbing out of the workspace, or a
-/// link in any component above the last — unless it is one of heph's stage
-/// links (see the module docs). The last component is the caller's: a file
-/// output may be a link (packed as one, and checked by the packer), a
-/// directory output must be a real directory.
+/// Refuse a declared file or directory output `rel` (relative to `root`) that
+/// has a `..` climbing out of the workspace, or a link in any component above
+/// the last. heph's stage links are allowed (see the module docs). The caller
+/// checks the last component: a file output may be a link (packed as one, and
+/// checked by the packer), a directory output must be a real directory.
 pub(crate) fn check_declared_path(
     root: &Path,
     rel: &str,
@@ -653,11 +652,12 @@ mod tests {
             .expect("glob")
     }
 
-    /// A promise, to plugins since number 1 of their interface (`Path.glob`) and
-    /// to every BUILD file with an `out`: what heph accepts as an output glob,
-    /// every later heph accepts, with the same meaning. A pattern, files that it
-    /// matches and files that it does not. A row is never changed or removed.
-    /// Red after an upgrade of `glob`: the upgrade does not go in as it is.
+    /// Every later heph accepts the output globs that this heph accepts, with
+    /// the same meaning. Plugins (`Path.glob`, since protocol number 1) and
+    /// every BUILD file with an `out` depend on it. A row holds a pattern, files
+    /// that it matches and files that it does not. Never change or remove a
+    /// row. If an upgrade of `glob` breaks this test, do not take the upgrade as
+    /// it is.
     #[test]
     fn patterns_keep_their_meaning() {
         #[rustfmt::skip]
@@ -691,14 +691,14 @@ mod tests {
             ("[!a-c]", &["d", "-"], &["a", "b"]),
             ("[!]]", &["a"], &["]"]),
             ("a[!b]c", &["axc"], &["abc", "a/c"]),
-            // What stands for itself, though another language of globs reads it.
+            // Text that is literal here but has a meaning in other glob languages.
             ("*{a,b}", &["{a,b}", "x{a,b}"], &["a", "xb"]),
             ("*(?i)<a:2>$", &["(xi)<a:2>$"], &["aa"]),
             (r"\*", &[r"\", r"\a"], &["*", "a"]),
             (r"[\]*]", &[r"\]", r"\x]"], &["]", r"x]"]),
             ("*a]", &["a]"], &["a"]),
         ];
-        // What is no glob today. A later heph may accept one: then it gets a row.
+        // These are not valid globs. If a later heph accepts one, it gets a row.
         for pattern in ["a**", "**a", "a/**b", "***", "[", "[a", "[]", "[!]", "a[b"] {
             assert!(ours(Path::new("/"), pattern).is_err(), "{pattern}");
         }
@@ -716,16 +716,16 @@ mod tests {
                 assert_eq!(is, want, "{pattern:?} on {path:?} in a failed run");
             }
         }
-        // `**` at the end takes directories, and so no file.
+        // `**` at the end matches only directories, so it matches no file.
         let dir = tempfile::tempdir().expect("tempdir");
         touch(dir.path(), "a/b/c");
         let found = ours(dir.path(), "a/**").expect("a glob");
         assert!(found.iter().all(|path| path.is_dir()), "{found:?}");
     }
 
-    /// On a tree with no links, the walk is `glob::glob` exactly: the same
-    /// paths in the same order, duplicates included, because that order is
-    /// the tar's member order and so the artifact's hashout.
+    /// On a tree with no links, the walk yields what `glob::glob` yields: the
+    /// same paths in the same order, duplicates included. That order is the
+    /// order of the tar members, so it decides the artifact's hashout.
     #[test]
     fn matches_glob_on_a_symlink_free_tree() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -809,8 +809,8 @@ mod tests {
     }
 
     /// A dangling link inside the workspace is matched, by a wildcard or a
-    /// literal, exactly as glob matches it; and a link matched (not crossed)
-    /// by a literal last component is yielded like glob yields it.
+    /// literal, exactly as glob matches it. A link matched (not crossed) by a
+    /// literal last component is yielded as glob yields it.
     #[test]
     fn links_matched_last_are_yielded_like_glob() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -881,8 +881,8 @@ mod tests {
         );
     }
 
-    /// A link that is absolute or climbs out is refused where it would be
-    /// descended even when it resolves to nothing on this host: on another
+    /// A link that is absolute or climbs out is refused where the walk would
+    /// descend it, even when it resolves to nothing on this host. On another
     /// host it may be a directory.
     #[test]
     fn refuses_foreign_links_whether_or_not_they_resolve() {
@@ -908,7 +908,7 @@ mod tests {
         );
         fs::remove_file(root.join("out/up")).expect("rm");
 
-        // A dangling link that stays inside is not descended anywhere: as glob.
+        // A dangling link that stays inside is never descended, as in glob.
         symlink("missing", root.join("out/dangling")).expect("link");
         for pattern in ["out/**/*.txt", "out/**", "out/dangling/*"] {
             assert_eq!(
@@ -919,9 +919,9 @@ mod tests {
         }
     }
 
-    /// heph's own stage links are walked as directories, matching what
-    /// `glob::glob` matched (and what FUSE, which presents them as real
-    /// directories, matches); other links are not.
+    /// heph's own stage links are walked as directories; other links are not.
+    /// This matches what `glob::glob` matches, and what FUSE matches, where
+    /// these inputs are real directories.
     #[test]
     fn descends_stage_links() {
         let outer = tempfile::tempdir().expect("tempdir");
@@ -933,8 +933,8 @@ mod tests {
         touch(&root, "app/own.txt");
         symlink(stage.join("h1/go"), root.join("go")).expect("stage link");
 
-        // (Not `**` or `**/*`: those match the link itself, which the packer
-        // then refuses as absolute — as it did under glob.)
+        // `**` and `**/*` are left out: they match the link itself, which the
+        // packer then refuses because it is absolute.
         for pattern in ["**/*.txt", "go/**/*.txt", "go/*", "go/src/a.txt"] {
             let got = OutputGlob::new(&root, pattern, Some(&stage))
                 .expect("pattern")
@@ -971,8 +971,8 @@ mod tests {
         );
     }
 
-    /// A `..` that climbs above the root is refused before it is read; one
-    /// that stays inside, or is only matched last, is as before.
+    /// A `..` that climbs above the root is refused before it is read. One
+    /// that stays inside, or is only matched last, is yielded as by glob.
     #[test]
     fn refuses_to_climb_out_of_the_root() {
         let outer = tempfile::tempdir().expect("tempdir");
@@ -1004,9 +1004,9 @@ mod tests {
         assert!(format!("{err:#}").contains("absolute"), "{err:#}");
     }
 
-    /// The root is a path, not pattern text: under a root holding a glob
-    /// metacharacter the walk matches what the pattern says, where glob
-    /// matched nothing (`src/[team]` reads as one of `t`, `e`, `a`, `m`).
+    /// The root is a path, not pattern text. Under a root holding a glob
+    /// metacharacter the walk matches what the pattern says. glob matches
+    /// nothing there, because it reads `[team]` as one of `t`, `e`, `a`, `m`.
     #[test]
     fn takes_a_root_holding_metacharacters_literally() {
         let outer = tempfile::tempdir().expect("tempdir");
@@ -1031,9 +1031,9 @@ mod tests {
         );
     }
 
-    /// A non-UTF-8 root is walked like any other; only entry names below it
-    /// are matched as text. macOS refuses to create one, so it is checked
-    /// where the filesystem allows it.
+    /// A non-UTF-8 root is walked like any other. Only entry names below it
+    /// are matched as text. macOS refuses to create such a root, so the test
+    /// checks it only where the filesystem allows it.
     #[test]
     fn walks_a_non_utf8_root() {
         use std::os::unix::ffi::OsStrExt as _;
@@ -1050,8 +1050,8 @@ mod tests {
     }
 
     /// A declared file or directory output read through a linked ancestor is
-    /// refused like a glob crossing it; the last component is the caller's,
-    /// and a stage link is followed.
+    /// refused, as is a glob that crosses it. The last component is left to the
+    /// caller, and a stage link is followed.
     #[test]
     fn declared_paths_refuse_linked_ancestors() {
         let outer = tempfile::tempdir().expect("tempdir");

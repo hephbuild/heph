@@ -15,16 +15,16 @@ use std::task::{Context as TaskContext, Poll, Waker};
 pub struct Cx {
     line: Line,
     peer: link::Peer,
-    /// Only a started op has one.
+    /// Only an op that came through `start` has one.
     stop: Option<Signal>,
 }
 
 impl Cx {
-    /// Resolves once the caller wants the op to stop, with the reason. Then stop soon, and answer:
-    /// the caller waits for that. For an op that came by `call` it never does.
+    /// Resolves once the caller wants the op to stop, with the reason. Then stop soon, and answer,
+    /// because the caller waits for the answer. For an op that came through `call` it never resolves.
     ///
-    /// Nor does it when the op ends or its caller drops it. The served future is dropped then, and
-    /// whatever it has begun elsewhere is its own to end.
+    /// It does not resolve either when the op ends or its caller drops it. The served future is
+    /// dropped then, and must itself end the work that it began elsewhere.
     pub fn cancelled(&self) -> Cancelled {
         let stop = self.stop.as_ref();
         stop.map_or_else(Cancelled::never, Signal::cancelled)
@@ -35,27 +35,27 @@ impl Cx {
         self.stop.as_ref()?.reason()
     }
 
-    /// Of what is sent: for `Encoded::of`.
+    /// The terms of what this side sends, for `Encoded::of`.
     pub fn terms(&self) -> &Terms {
         self.line.sending()
     }
 
-    /// The other side's root object. It may be kept, and a task of one's own may call it at any time.
+    /// The other side's root object. You may keep it, and a separate task may call it at any time.
     ///
-    /// The handler itself sends it only one-way ops until it has waited for something: up to there it
-    /// runs inside the other side's `call` or `start`, also what an `async` one does first, and from
-    /// inside those nothing else may be asked.
+    /// Until the handler has waited for something, it may send this object only one-way ops. Up to
+    /// that point the handler runs inside the other side's `call` or `start`, where no other op may be
+    /// sent. This holds for the first part of an `async` handler too.
     pub fn peer(&self) -> Remote {
         self.line.root(self.peer)
     }
 
-    /// What this op holds to, to serve an object of one's own with.
+    /// The line that this op came in over. Use it to serve an object of this side.
     pub fn line(&self) -> &Line {
         &self.line
     }
 }
 
-/// What an object says to an op.
+/// The answer of an object to an op.
 #[derive(Debug)]
 pub struct Answer(Started);
 
@@ -68,17 +68,17 @@ impl Answer {
         Self(Refusal::NoSuchOp.into())
     }
 
-    /// Whether the op is over, and failed. So it is for one whose request does not decode, of which the
-    /// object hears nothing.
+    /// Whether the op is over, and failed. This is also true for an op whose request does not decode,
+    /// which never reaches the object.
     pub fn is_refused(&self) -> bool {
         matches!(self.0, Started::Ready(Err(_)))
     }
 }
 
-/// Which function of the link an op came through. That is a property of the op.
+/// Which function of the link an op came through. Each op always uses the same one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Way {
-    /// One-way ops come through it, too.
+    /// One-way ops come through `call`, too.
     Call,
     Start,
 }
@@ -93,7 +93,7 @@ pub struct Arrived<'r> {
     cx: Cx,
 }
 
-/// Where a request lies that is not read from the bytes that came in.
+/// The storage for a request that cannot borrow from the bytes that came in.
 type Room<O> = <<O as Op<Session>>::Request as Request<Session>>::Room;
 
 impl<'r> Arrived<'r> {
@@ -138,8 +138,8 @@ fn answer<O: Op<Session>>(reply: anyhow::Result<ReplyOut<O, Session>>, line: &Li
     written.map_err(|error| line.refusal(&error))
 }
 
-/// A one-way op that came in. It is counted as lost unless it was served by the time this is dropped,
-/// also by a panic.
+/// A one-way op that came in. The drop counts the op as lost unless it was served. A panic drops this
+/// too, so it also counts.
 struct Lost {
     line: Line,
     served: bool,
@@ -153,7 +153,7 @@ impl Drop for Lost {
     }
 }
 
-/// Of one started op: takes the future that serves it.
+/// Takes the future that serves one started op.
 #[derive(Debug)]
 pub struct Starts<O> {
     line: Line,
@@ -168,14 +168,14 @@ impl<O: Op<Session>> op::Starts<O, Session> for Starts<O> {
         F: Future<Output = anyhow::Result<ReplyOut<O, Session>>> + Send + 'static,
     {
         let line = self.line;
-        // In its box before the first poll: from then on it may not move.
+        // The future is boxed before the first poll, because it may not move after that.
         let mut reply = Box::pin(async move {
             let outcome = answer::<O>(reply.await, &line);
             #[cfg(feature = "test-support")]
             super::watch::hold(O::ID).await;
             outcome
         });
-        // Nobody is woken by this poll, and nobody needs to be: the caller polls at least once more,
+        // This poll registers no real waker, and needs none: the caller polls at least once more,
         // with its own waker, before it waits.
         let first = reply
             .as_mut()
@@ -273,7 +273,7 @@ pub(super) fn own(
     Own(Arc::new(Served { line, route }))
 }
 
-/// `start` is there for an op that came through `start`.
+/// Serves an op that came in. `start` is `Some` only for an op that came through `start`.
 fn arrive(
     line: &Line,
     route: &impl Fn(Arrived<'_>) -> Answer,
@@ -312,12 +312,12 @@ pub(super) fn called(
 ) -> Outcome {
     match arrive(line, route, op, request, peer, None) {
         Started::Ready(outcome) => outcome,
-        // Only an op that came through `start` gets one.
+        // Only an op that came through `start` gets a future.
         Started::Future(_) => Err(Refusal::NoSuchOp),
     }
 }
 
-/// The same for [`link::Object::start`].
+/// [`link::Object::start`] of an object that `route` serves.
 pub(super) fn started(
     line: &Line,
     route: &impl Fn(Arrived<'_>) -> Answer,

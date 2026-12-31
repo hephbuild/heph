@@ -3,9 +3,9 @@
 //! - `lines <number>` prints what that number's digest covers;
 //! - `seal` rewrites the ledger's digest and the golden of every number that `origin/master` does
 //!   not have yet. Run it after each change to such a number, and review the golden's diff;
-//! - `generate` writes the protocol's Rust code and the toy's, which are in no commit. `gen` runs it;
-//!   do so after each change to a schema or to the generator, behind `seal`: it refuses a ledger
-//!   that is not up to date;
+//! - `generate` writes the protocol's Rust code and the toy's, which are in no commit. `gen` runs it.
+//!   Run `gen` after each change to a schema or to the generator, and after `seal`, because it
+//!   refuses a ledger that is not up to date;
 //! - `frozen <tree>` compares with the tree this checkout was branched off and fails when something
 //!   merged was changed. `scripts/protocol-frozen.sh` finds that tree and runs it.
 

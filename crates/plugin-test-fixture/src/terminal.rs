@@ -1,6 +1,6 @@
-//! A run in the caller's terminal, or on one heph made for it: what it was
-//! given beside its request, and the steps that use it. The fixture stands in
-//! for the program a real driver would start there.
+//! A run in the caller's terminal, or in one that heph made for it: what the run
+//! gets beside its request, and the steps that use it. The fixture takes the
+//! place of the program that a real driver would start there.
 
 use crate::plain::{Plain, field, object};
 use anyhow::Context as _;
@@ -17,22 +17,25 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-/// Resolves after `time`. A thread, since a plugin's future may be polled where
-/// no timer runs.
+/// Resolves after `time`. It uses a thread, because a plugin's future may be
+/// polled where no timer runs.
 pub async fn after(time: Duration) {
     let (done, wait) = oneshot::channel::<()>();
     std::thread::spawn(move || {
         std::thread::sleep(time);
-        // Nobody waits for it once what was awaited came first.
+        // Sending fails when the awaited event came first: nothing waits then.
         let _late = done.send(());
     });
     let _woken = wait.await;
 }
 
-/// What `wait` gives, up to the limit in `body`: `null`, or `{"within_ms": n}`
-/// for something that may never come, where `None` says that it did not. With
-/// `{"held_ms": n}` the call is in the middle of a poll for that long before it
-/// waits: nothing that heph does meanwhile ends it there.
+/// What `wait` gives, up to the limit in `body`.
+///
+/// - `null`: no limit.
+/// - `{"within_ms": n}`: for something that may never come. `None` means that it
+///   did not come in that time.
+/// - `{"held_ms": n}`: the call first blocks inside one poll for that long.
+///   Nothing that heph does in that time can end the call.
 pub async fn within<T>(
     body: &Json,
     wait: impl Future<Output = T> + Send,
@@ -89,7 +92,7 @@ pub fn stdio_to_plain(stdio: &RunStdio) -> Json {
     }
 }
 
-/// What such a run holds. All empty for a captured one.
+/// What a run in a terminal holds. Everything is empty for a captured run.
 #[derive(Default)]
 pub struct Attached {
     signals: Option<SignalReceiver>,
@@ -172,8 +175,8 @@ impl Attached {
         Ok(Json::Null)
     }
 
-    /// Reads `body` bytes, or to the end of the input where it is `null`.
-    /// Fewer than `body` say that the input ended there.
+    /// Reads `body` bytes, or to the end of the input where it is `null`. Fewer
+    /// bytes than `body` mean that the input ended.
     async fn tty_read(&self, body: &Json) -> anyhow::Result<Json> {
         let tty = self.tty()?;
         let limit = Option::<u64>::from_plain(body)?.unwrap_or(u64::MAX);
@@ -189,8 +192,8 @@ fn no_terminal() -> anyhow::Error {
     anyhow::anyhow!("the run was given no terminal")
 }
 
-/// The next of what heph sends: `"closed"` where it will send no more, and
-/// `"nothing"` where none came in the time `body` gives.
+/// The next thing that heph sends. `"closed"` means that heph will send no more,
+/// and `"nothing"` that nothing came in the time that `body` gives.
 async fn next<T: Send>(
     body: &Json,
     from: Option<&mut UnboundedReceiver<T>>,
@@ -204,8 +207,8 @@ async fn next<T: Send>(
     })
 }
 
-/// `work` on a thread of its own: a terminal is read and written with blocking
-/// calls, as the program that would hold it does.
+/// Runs `work` on its own thread, because a terminal is read and written with
+/// blocking calls. A real program in the terminal does the same.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {

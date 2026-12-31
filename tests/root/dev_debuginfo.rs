@@ -3,9 +3,9 @@
 //! Cargo's macOS default leaves each binary's object files in `target/`, and
 //! every edit of a crate adds a new set that nothing deletes.
 //!
-//! This holds where the variable may reach (macOS, outside CI) and that cargo
-//! applies it to test binaries, which build under `[profile.test]` and are
-//! where the objects piled up.
+//! These tests check that the variable is set only on macOS outside CI, and that
+//! cargo applies it to test binaries. Those build under `[profile.test]` and
+//! leave most of the object files.
 
 use std::path::Path;
 use std::process::Command;

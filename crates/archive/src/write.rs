@@ -7,9 +7,10 @@
 //!   `a-c`), so neither the order the caller found the files in nor the
 //!   filesystem's directory order shows.
 //! - **Owners are flattened**: uid/gid 0 and empty owner names. A numeric 0
-//!   with `raphael` beside it would still record who built it.
+//!   with a user name beside it would still record who built it.
 //! - **Modes are normalized**: `0o755` when any execute bit is set, else
-//!   `0o644`; a symlink is `0o777`. The rest is umask, which is ambient state.
+//!   `0o644`; a symlink is `0o777`. The other bits depend on the umask of the
+//!   machine.
 //! - **Time is the caller's**: every tar entry carries
 //!   [`WriteOptions::mtime`], never a file's own. A zip entry always carries
 //!   1980-01-01 00:00:00, the earliest time zip can record.
@@ -22,16 +23,15 @@
 //! below it, so an empty directory is not carried. A directory, device, fifo
 //! or socket given as a member is an error.
 //!
-//! **Names are checked before anything is written**, for every format: a
+//! **Names are checked before anything is written**, for every format. A
 //! name is relative and `/`-separated, with no empty, `.` or `..` component
-//! and no NUL byte, so no reader of the archive can be steered outside its
-//! destination by it (zip-slip). A name need not be UTF-8 for a tar; a zip
+//! and no NUL byte. So no name can make a reader of the archive write outside
+//! its destination (zip-slip). A name need not be UTF-8 for a tar. A zip
 //! entry's must be, and one that is not is refused.
 //!
 //! **A file is read for exactly the length it was stat'ed at.** The header
-//! is written first, and a file that grew or shrank under the writer would
-//! otherwise leave an entry whose bytes disagree with it; the entry fails
-//! instead.
+//! is written first. If the file grows or shrinks after that, the entry fails.
+//! Otherwise its bytes would disagree with its header.
 //!
 //! The `tar` coreutil writes through here, so its archives and the
 //! `archive.create` driver's agree byte for byte given the same mtime.
@@ -163,9 +163,9 @@ pub fn write<W: Write + Seek>(
 }
 
 /// A compressor is flushed once before it is finished. The flush ends a block
-/// (an empty stored block for deflate), so it is in the bytes: the `tar`
-/// coreutil has always flushed there, and its archives must not change
-/// (`tar_create_bytes_are_pinned` in `crates/coreutils` holds this).
+/// (an empty stored block for deflate), so it is in the bytes. Without it, the
+/// archives of the `tar` coreutil would differ from those that older versions
+/// wrote (`tar_create_bytes_are_pinned` in `crates/coreutils` holds this).
 fn flush_before_finish(w: &mut impl Write) -> anyhow::Result<()> {
     w.flush().context("flush the compressor")
 }
@@ -307,10 +307,10 @@ fn check_name(name: &Path) -> anyhow::Result<()> {
 }
 
 /// A file read for exactly the `len` bytes its entry's header was written
-/// with. Fewer (it shrank) or more (it grew) fails the read: tar pads by
-/// what was read and zip records what was read, so either would otherwise
-/// leave an entry that disagrees with its header, or a file that is not the
-/// one that was stat'ed.
+/// with. Fewer (it shrank) or more (it grew) fails the read. tar pads by what
+/// was read and zip records what was read. So without the check, the entry
+/// could disagree with its header, or hold a file that is not the one that
+/// was stat'ed.
 struct ExactLen {
     file: File,
     len: u64,
@@ -548,8 +548,8 @@ mod tests {
         );
     }
 
-    /// What `write` makes, `unpack` reads back — every format, symlinks
-    /// included, modes as normalized.
+    /// `unpack` reads back what `write` makes, in every format, symlinks
+    /// included, with the modes normalized.
     #[test]
     fn every_format_round_trips_through_unpack() {
         let dir = tempfile::tempdir().unwrap();
@@ -823,10 +823,10 @@ mod tests {
         assert!(empty.contains("grew past the 0 bytes"), "{empty}");
     }
 
-    /// Cancellation lands inside a member's bytes, not only between entries:
-    /// a closure that flips after a few polls stops a multi-MB member partway,
-    /// and the member after it is never opened (its source does not exist,
-    /// so reaching it would fail with `stat` instead).
+    /// Cancellation takes effect inside a member's bytes, not only between
+    /// entries. A closure that returns true after a few polls stops a multi-MB
+    /// member partway. The member after it is never opened: its source does not
+    /// exist, so reaching it would fail with `stat` instead.
     #[test]
     fn a_write_cancelled_mid_member_stops_there_in_every_format() {
         let dir = tempfile::tempdir().unwrap();

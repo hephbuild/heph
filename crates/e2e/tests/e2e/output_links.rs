@@ -6,13 +6,16 @@
 
 //! Symlinks in a target's outputs, through the real exec driver and packer.
 //!
-//! Two rules (hephbuild/heph#563):
-//! - an output glob never descends a symlinked directory; a target whose glob
-//!   would fails, rather than packing what is behind the link (the host, an
-//!   ancestor, a directory outside the output), except heph's own links into
-//!   its stage, which the OS sandbox puts where FUSE has a real directory;
-//! - a symlink packed into an artifact must be relative and resolve to a file or
+//! Two rules:
+//! - An output glob never descends a symlinked directory. A target whose glob
+//!   would do so fails. Otherwise it would pack what is behind the link: the
+//!   host, an ancestor, or a directory outside the output. The exception is
+//!   heph's own links into its stage, which the OS sandbox puts where FUSE has a
+//!   real directory.
+//! - A symlink packed into an artifact must be relative and resolve to a file or
 //!   directory inside that same artifact.
+//!
+//! The problem: https://github.com/hephbuild/heph/issues/563
 
 use crate::common;
 
@@ -48,8 +51,8 @@ async fn an_output_glob_refuses_a_link_to_the_host_root() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// A link to a directory outside the output tree is not a way to pack files
-/// from outside it.
+/// A link to a directory outside the output tree fails the glob, so it cannot
+/// pack files from outside the tree.
 #[tokio::test]
 async fn an_output_glob_refuses_a_link_out_of_the_output() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -109,8 +112,8 @@ async fn a_link_to_a_file_outside_the_artifact_fails_the_pack() -> anyhow::Resul
     Ok(())
 }
 
-/// A link that climbs out of the artifact fails the pack, even when the file
-/// it names exists in the sandbox.
+/// A link to a path outside the artifact fails the pack, even when the file it
+/// names exists in the sandbox.
 #[tokio::test]
 async fn a_link_out_of_the_artifact_fails_the_pack() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -191,9 +194,9 @@ async fn a_link_to_a_file_in_another_output_group_fails_the_pack() -> anyhow::Re
     Ok(())
 }
 
-/// A declared file output is not read through a linked ancestor: with
-/// `out/vendor` a link out of the output, `out/vendor/x.js` fails naming the
-/// link rather than packing the file behind it.
+/// A declared file output is not read through a linked ancestor. When
+/// `out/vendor` is a link out of the output, `out/vendor/x.js` fails, and the
+/// error names the link. The file behind the link is not packed.
 #[tokio::test]
 async fn a_declared_file_under_a_linked_directory_fails() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -239,8 +242,8 @@ async fn a_declared_directory_under_a_linked_directory_fails() -> anyhow::Result
 
 /// In the OS sandbox a read-only dep is staged once and linked in: a
 /// directory with two files becomes one absolute link into heph's stage. That
-/// link is heph's, not the target's, so an output glob over it walks it as
-/// the directory it is under FUSE and packs the dep's files.
+/// link is heph's, not the target's. So an output glob descends it, as it
+/// descends the real directory under FUSE, and packs the dep's files.
 #[tokio::test]
 async fn an_output_glob_descends_a_staged_read_only_dep() -> anyhow::Result<()> {
     let ws = Workspace::new();

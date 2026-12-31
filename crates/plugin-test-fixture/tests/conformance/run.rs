@@ -28,12 +28,13 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::AsyncWrite;
 
-/// What reached heph's two writers, in one order. How a stream is cut into
-/// pieces is the interface's, so pieces of one stream that touch are one.
+/// What reached heph's two writers, in the order it came. The interface decides
+/// how to cut a stream into pieces, so consecutive pieces of one stream are
+/// joined.
 #[derive(Clone, Default)]
 struct Written(Arc<Mutex<Vec<Piece>>>);
 
-/// The stream, and what came on it.
+/// The name of the stream, and the bytes that came on it.
 type Piece = (&'static str, Vec<u8>);
 
 impl Written {
@@ -53,13 +54,13 @@ impl Written {
     }
 }
 
-/// A writer that takes its time, so that a run which returned before its
-/// output was written would be seen to.
+/// A slow writer. If a run returns before its output is written, the recording
+/// lacks that output and the test fails.
 pub struct Writer {
     to: Written,
     stream: &'static str,
     wait: Option<Pin<Box<tokio::time::Sleep>>>,
-    /// Every write fails.
+    /// If set, every write fails.
     breaks: bool,
 }
 
@@ -97,7 +98,8 @@ impl AsyncWrite for Writer {
     }
 }
 
-/// A run's request with nothing in it but its directories, which exist.
+/// A run's request with only a hashin and its directories. The sandbox
+/// directories exist.
 pub fn request<'a, 'io>(
     s: &Scenario,
     request_id: &'a String,
@@ -119,7 +121,7 @@ pub fn request<'a, 'io>(
     })
 }
 
-/// [`run_as`], under a request nobody cancels.
+/// [`run_as`], under a request that nobody cancels.
 async fn run(
     s: &Scenario,
     d: &dyn ManagedDriver,
@@ -130,8 +132,8 @@ async fn run(
     run_as(s, d, def, nobody, more).await
 }
 
-/// Runs the target of `def`, its request changed by `more`, and records what
-/// heph has right after: what was written before the result, and the result.
+/// Runs the target of `def`, after `more` has changed the request. Records what
+/// heph has when the run returns: the output written so far, and the result.
 pub async fn run_as(
     s: &Scenario,
     d: &dyn ManagedDriver,
@@ -153,8 +155,9 @@ pub async fn run_as(
     Ok(())
 }
 
-/// One input as heph staged it: `files` under `root`, named by the list file
-/// at `list`. The ids of the input and of its artifact differ here.
+/// One input as heph stages it: `files` are under `root`, and the list file at
+/// `list` names them. The input and its artifact have different ids, so that a
+/// mix-up of the two shows.
 fn input(
     root: &Path,
     list: Option<&Path>,
@@ -195,18 +198,19 @@ fn input(
     })
 }
 
-/// Everything a run can be given, and what of it reaches the driver.
+/// Gives a run everything it can be given, and records what reaches the driver.
 pub async fn run_given(link: &dyn Link) -> anyhow::Result<()> {
     given(link, "run_given", false).await
 }
 
-/// `run_given`, with what heph can give a run: the def as heph's own drivers write one, each value
-/// said to be one, an allotment that names the CPUs, and a directory to be called from.
+/// [`run_given`], with only what heph itself can give a run. The def is as heph's own drivers write
+/// one, and each deferred value belongs to an option of the target. The allotment names the CPUs, and
+/// the caller's directory is not empty.
 pub async fn run_given_full(link: &dyn Link) -> anyhow::Result<()> {
     given(link, "run_given_full", true).await
 }
 
-/// The options that wait for a value, each with what heph made of it.
+/// The texts of options that hold a deferred value, each with the text that heph substitutes for it.
 fn values() -> anyhow::Result<BTreeMap<String, DeferredValue>> {
     let texts = [
         "${read://p:url}",
@@ -258,7 +262,7 @@ async fn given(link: &dyn Link, scenario: &'static str, full: bool) -> anyhow::R
         ..Tar::pack(TarPacker::new())?
     });
     let [dep, tool, support] = match full {
-        // Three that the def has, whose content its key covers.
+        // The `origin_id`s of three inputs that the def has, and whose content is in its key.
         true => ["Deps", "tool|0", "Driver"],
         false => ["dep|0", "", "support"],
     };
@@ -274,7 +278,7 @@ async fn given(link: &dyn Link, scenario: &'static str, full: bool) -> anyhow::R
         input(&sandbox.join("support"), None, &[("s", "S")], support)?,
     ];
     if full {
-        // Of an input's files, heph sends those that its filters take.
+        // heph sends only the files of an input that its filters select.
         for staged in &mut req.inputs {
             staged.input.filters = ["a", "b", "s"].map(str::to_owned).into();
         }
@@ -353,8 +357,9 @@ async fn given(link: &dyn Link, scenario: &'static str, full: bool) -> anyhow::R
     s.check(loaded).await
 }
 
-/// Every call that carries a request's id, with an empty one, and a run whose
-/// hashin is empty too: the interface refuses only one that is not there.
+/// Every call that carries a request's id, with an empty id. The interface
+/// accepts that: the call serves no request. The run also has no hashin, which
+/// heph refuses, because only the run of an entrypoint may have none.
 pub async fn without_ids(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("without_ids")?;
     let bare = def("//p:t", &Json::Null);
@@ -439,8 +444,8 @@ fn allotment(pools: &[(&str, &str)]) -> Allotment {
     Allotment::new(pools.map(|(p, v)| ((*p).to_owned(), (*v).to_owned())))
 }
 
-/// What a run writes and leaves: everything written is with heph before the
-/// result is.
+/// What a run writes and leaves. heph has everything that the run wrote before
+/// it has the result.
 pub async fn run_output(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("run_output")?;
     let long = json!({"repeat": "0123456789abcdef", "times": 300_000});
@@ -505,8 +510,8 @@ pub async fn run_output(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// What a run leaves, but for a cpio archive, and all of it there. One output
-/// comes without a hash.
+/// Every kind of artifact that a run leaves, except a cpio archive. Each file
+/// that an artifact names exists. One output has no hash.
 pub async fn run_output_full(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("run_output_full")?;
     let ws = s.path("sandbox/ws");
@@ -524,7 +529,7 @@ pub async fn run_output_full(link: &dyn Link) -> anyhow::Result<()> {
     ]);
     let script = json!({"drivers": {"d": {"run": {"//p:leaves": [
         {"write_file": {"path": "p/out", "text": "made"}},
-        // Without an entry, and whole.
+        // A complete tar archive with no entries.
         {"write_file": {"path": "t.tar", "text": "\0".repeat(1024)}},
         {"reply": {"artifacts": artifacts, "host_paths": ["/opt/b", "/opt/a/", "/opt/b"]}},
     ]}}}});
@@ -534,8 +539,8 @@ pub async fn run_output_full(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// What a failed run can leave behind over either interface: each artifact has a name of its own, and
-/// each file and archive is there.
+/// What a failed run can leave behind over either interface. Each artifact has its own name, and each
+/// file and archive exists.
 pub async fn run_failures_full(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("run_failures_full")?;
     let ws = s.path("sandbox/ws");
@@ -552,7 +557,7 @@ pub async fn run_failures_full(link: &dyn Link) -> anyhow::Result<()> {
     let fails = |error: Json| {
         json!([
             {"write_file": {"path": "p/out", "text": "made"}},
-            // Without an entry, and whole.
+            // A complete tar archive with no entries.
             {"write_file": {"path": "t.tar", "text": "\0".repeat(1024)}},
             {"stdout": "said"},
             {"error": with(&error, &json!({"artifacts": artifacts}))},
@@ -571,7 +576,7 @@ pub async fn run_failures_full(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// Each way a run fails that heph can tell from the others, and what it
+/// Each kind of failed run that heph can tell from the others, and what the run
 /// leaves behind.
 pub async fn run_failures(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("run_failures")?;
@@ -641,7 +646,7 @@ pub async fn run_failures(link: &dyn Link) -> anyhow::Result<()> {
     ];
     let mut calls = json!({});
     for (addr, error) in &fails {
-        // Written just before: it is not lost with the run.
+        // Output written just before the failure must not be lost.
         let steps = json!([{"stdout": "said"}, {"stderr": "why"}, {"error": error}]);
         calls = with(&calls, &json!({*addr: steps}));
     }

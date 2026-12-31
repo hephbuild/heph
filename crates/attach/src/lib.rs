@@ -1,13 +1,13 @@
 //! A target's metadata: `doc`, `params`, `attach` and `endpoints`.
 //!
 //! [`TargetMeta`] travels beside a target's spec (`GetResponse.meta`), never
-//! in it, so no driver receives it and nothing of it reaches a hash (I1). A
+//! in it, so no driver receives it and nothing of it reaches a hash. A
 //! param's *value* reaches the def hash only through the config it is
 //! substituted into.
 //!
 //! Every provider's metadata goes through one check, [`TargetMeta::check`]:
 //! BUILD evaluation calls it, and so does the engine when it decodes a
-//! plugin's response (I11). It validates patterns without compiling them.
+//! plugin's response. It validates patterns without compiling them.
 //!
 //! Pure: no statics, no IO. The scan ([`Scanner`]) and its caches live here
 //! too, owned by whoever constructs the scanner (the engine).
@@ -47,9 +47,9 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 
 /// The declaration keywords that are a target's metadata: carried beside
-/// its spec and never handed to a driver (I1). No driver may declare an
-/// option by one of these names, since it would never receive it; the engine
-/// refuses such a driver when its plugin registers.
+/// its spec and never handed to a driver. No driver may declare an option by
+/// one of these names, since it would never receive it. The engine refuses
+/// such a driver when its plugin registers.
 pub const META_KEYS: [&str; 4] = ["doc", "params", "attach", "endpoints"];
 
 /// The most `attach` entries one target may declare.
@@ -60,7 +60,7 @@ pub const MAX_ATTACH_ENTRIES: usize = 32;
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ParamDecl {
     /// The value an address that omits the param gets. `None` makes the param
-    /// required, and its target a family (D8).
+    /// required, and its target a family, which selections skip.
     pub default: Option<ParamValue>,
 }
 
@@ -81,7 +81,7 @@ pub struct MetaDecl {
     /// In declaration order. Empty is none declared, as for `params`.
     pub endpoints: Vec<EndpointDecl>,
     /// The address args the provider lists the target with (plugin-go's `v`).
-    /// A param may not share a name with one (I3).
+    /// A param may not share a name with one.
     pub listed_args: Vec<String>,
 }
 
@@ -128,9 +128,9 @@ pub struct TargetMeta {
 
 /// Why a declaration is refused.
 ///
-/// A variant that says an inner error in its own text (`params: {0}`,
-/// `attach: {0}`) does not also make it its `source`: a reader walking the
-/// chain would say it twice.
+/// A variant that prints an inner error in its own text (`params: {0}`,
+/// `attach: {0}`) does not also make it its `source`. Otherwise code that
+/// prints the whole chain would print the inner error twice.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum MetaError {
@@ -260,9 +260,9 @@ pub struct Checked {
 }
 
 impl TargetMeta {
-    /// `decl` checked: the one check every provider's metadata goes through
-    /// (I11), at BUILD evaluation and at ABI decode. Never compiles a pattern
-    /// or a glob.
+    /// Checks `decl`. Every provider's metadata goes through this one check,
+    /// at BUILD evaluation and when the engine decodes a plugin's response.
+    /// Never compiles a pattern or a glob.
     pub fn check(decl: &MetaDecl) -> Result<Checked, MetaError> {
         let mut warnings = Vec::new();
         let doc = decl
@@ -389,7 +389,7 @@ impl TargetMeta {
         }
     }
 
-    /// Whether a param is required: a target with one is a family (D8).
+    /// Whether a param is required: a target with one is a family.
     pub fn is_family(&self) -> bool {
         self.params.values().any(ParamDecl::is_required)
     }
@@ -405,14 +405,15 @@ impl TargetMeta {
     }
 
     /// Every path and glob the entries name, sorted and deduplicated: the
-    /// exact `ListedFacts.attach_hint` (D22). Empty when there is no entry.
+    /// exact `ListedFacts.attach_hint`. Empty when there is no entry.
     pub fn attach_hint(&self) -> Vec<String> {
         attach_hint(&self.attach)
     }
 
-    /// The declaration [`TargetMeta::check`] turns back into this meta: how
-    /// a checked meta crosses a seam that checks it again (the plugin ABI,
-    /// I11). Params come in name order, and the doc as [`Doc::source`].
+    /// The declaration [`TargetMeta::check`] turns back into this meta. A
+    /// checked meta crosses the plugin protocol in this form, because the
+    /// engine checks it again on arrival. Params come in name order, and the
+    /// doc as [`Doc::source`].
     pub fn to_decl(&self) -> MetaDecl {
         MetaDecl {
             doc: self.doc.as_ref().map(Doc::source),
@@ -448,10 +449,11 @@ pub fn attach_hint(entries: &[AttachEntry]) -> Vec<String> {
 
 /// Whether a listed `hint` covers every path `entries` can match, as far as
 /// it can be decided without enumerating files: each entry glob is in the
-/// hint, or is one file name a hint glob matches, or the hint has `**`. A
-/// covering glob that is broader in some other way reads as not covering, so
-/// a provider that wants `heph validate` quiet lists the entries' own globs,
-/// or a glob over their files.
+/// hint, or is one file name a hint glob matches, or the hint has `**`.
+///
+/// A covering glob that is broader in some other way reads as not covering. To
+/// avoid a report from `heph validate`, a provider lists the entries' own
+/// globs, or a glob over their files.
 pub fn hint_covers(hint: &[String], entries: &[AttachEntry]) -> bool {
     if hint.iter().any(|h| h == "**") {
         return true;
@@ -534,8 +536,8 @@ mod tests {
         assert_eq!(ok.endpoints.len(), 2);
     }
 
-    /// `endpoint_meta_checked`: every shape check on an endpoint, the one
-    /// BUILD evaluation and ABI decode both run (I11).
+    /// Every shape check on an endpoint. BUILD evaluation and the decoding of
+    /// a plugin's response both run it.
     #[test]
     fn endpoint_meta_checked() {
         let one = |e: EndpointDecl| endpoints(vec![e]);
@@ -569,8 +571,8 @@ mod tests {
             );
         }
 
-        // Port: 1 to 65535. (A bool or a string never reaches a decl: the
-        // builder's `port: int` refuses it, `endpoint_builder_typed`.)
+        // Port: 1 to 65535. A bool or a string never reaches a decl: the
+        // builder's `port: int` refuses it.
         for ok in [1, 2345, 65535] {
             let m = one(endpoint("debug", "delve", ok)).expect("a port");
             assert_eq!(i64::from(m.endpoints[0].port.get()), ok);
@@ -639,8 +641,8 @@ mod tests {
         );
     }
 
-    /// The validation half of `bind_templates` that needs the target: a key
-    /// that is not a declared param, a key equal to a listed arg.
+    /// The checks on a bind that need the target: a key that is not a declared
+    /// param, or that equals a listed arg, is refused.
     #[test]
     fn bind_keys_are_declared_params() {
         let entry = |key: &str| AttachDecl {

@@ -14,9 +14,9 @@ use serde_json::{Value as Json, json};
 /// What becomes of a question that comes after the end of its call.
 #[derive(Clone, Copy, Debug)]
 enum After {
-    /// With this answer, as during the call.
+    /// heph gives this answer, as during the call.
     Answers(&'static str),
-    /// By heph, which says this, and not by the plugin's SDK.
+    /// heph refuses it with this text. The plugin's SDK does not refuse it.
     Refused(&'static str),
 }
 
@@ -47,7 +47,7 @@ impl Late {
         until(&self.file(), "begun\n").await;
     }
 
-    /// What it heard, now that heph has let go of the call.
+    /// Lets the call ask, and returns what it heard. Use this once heph has dropped the call.
     pub(super) async fn heard(&self) -> Vec<String> {
         std::fs::write(self.file().with_extension("over"), "").expect("a file");
         let heard = async {
@@ -65,7 +65,7 @@ impl Late {
     }
 }
 
-/// What `asks` hear once the call `op` of a source is over. heph's own work is not begun for any.
+/// What the questions `asks` hear once the call `op` of a source is over. heph begins no work for them.
 async fn of_a_source(source: &dyn CredentialSource, op: &str, asks: &[Json]) -> Vec<String> {
     let (late, heph) = (Late::new(), Heph::new(Answers::Well));
     let told = json!({"asks": asks, "after_it": late.file()});
@@ -94,7 +94,7 @@ async fn of_a_source(source: &dyn CredentialSource, op: &str, asks: &[Json]) -> 
 
 const RUN: &str = "the run that heph lets go of";
 
-/// Where the engine would answer for a run's exec runner.
+/// Answers for a run's exec runner in place of the engine.
 struct Runner;
 
 #[async_trait::async_trait]
@@ -124,8 +124,8 @@ impl RunnerHost for Runner {
     }
 }
 
-/// A provider's executor and a run's runner have always gone on answering. Whoever changes that should
-/// know it.
+/// A provider's executor and a run's runner still answer after the end of their call. Built plugins may rely
+/// on that, so this test fails if it changes.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_plugin_has_of_a_call_after_its_end() {
     let mut wrong = Vec::new();
@@ -135,7 +135,7 @@ async fn what_a_plugin_has_of_a_call_after_its_end() {
         }
     };
 
-    // A lookup has no word for a refusal.
+    // The answer of a lookup cannot say that heph refused, so it says that nothing is set.
     let unset = Goes(r#""None""#);
     let over = Refused("a credential source asked heph after its call had ended");
     let source = source_of("signs_in");
@@ -183,7 +183,7 @@ async fn what_a_plugin_has_of_a_call_after_its_end() {
         let found = get(&provider, "//a:asks_kept").await.expect("a target");
         let heard = says(&found).expect("what it heard");
         holds(format!("an executor, {then}"), Goes("()"), heard);
-        // And by the call that had it, not by the one that asks.
+        // The executor of the call that had it answers, not the executor of the call that asks.
         let asked = format!("answered: {}", asked.try_recv().unwrap_or_default());
         holds(format!("whom it asks, {then}"), Goes("//a:late"), &asked);
     }

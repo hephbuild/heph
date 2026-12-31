@@ -93,7 +93,7 @@ fn join_path(url: &str, manifest: &Path) -> Option<ResolvedSource> {
 }
 
 /// Whether `local` names something inside the manifest's directory, or the
-/// directory itself (`.`), without a `..` (I19).
+/// directory itself (`.`), without a `..`.
 pub fn is_local_path(local: &str) -> bool {
     !local.is_empty()
         && Path::new(local)

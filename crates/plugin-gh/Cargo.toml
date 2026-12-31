@@ -7,14 +7,14 @@ edition = "2024"
 workspace = true
 
 [dependencies]
-# The hook contract + option decoding — transport-agnostic, same as any plugin.
+# The hook contract and the option decoding, as for any plugin.
 hplugin = { package = "plugin", path = "../plugin" }
 hcore = { package = "core", path = "../core" }
 anyhow = "1.0.104"
 tracing = "0.1"
-# Live sticky-PR-comment updates over the GitHub REST API. Blocking client (the
-# hook runs its updates on a plain thread, not an async runtime); rustls to match
-# the other crates' reqwest config.
+# Updates the PR comment during a run, over the GitHub REST API. The client is
+# blocking because the hook runs its updates on a plain thread, not in an async
+# runtime. rustls matches the reqwest config of the other crates.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "json"] }
 serde_json = "1"
 # The plugin's `options:` (an `Options` value), decoded into one struct.
@@ -56,9 +56,9 @@ tempfile = "3"
 hcore = { package = "core", path = "../core", features = ["test-support"] }
 hmodel = { package = "model", path = "../model" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
-# The plugin as heph has it once it is loaded.
 # A heph at an older protocol number.
 plugin-abi = { path = "../plugin-abi" }
+# The plugin as heph has it once it is loaded.
 plugin-testkit = { path = "../plugin-testkit" }
 # What a mint logs, down to the HTTP client's TRACE.
 tracing-subscriber = "0.3"

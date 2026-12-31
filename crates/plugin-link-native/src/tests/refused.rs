@@ -72,14 +72,14 @@ fn a_file_that_is_no_library() {
     assert!(matches!(refused(&object), Reason::NotALibrary));
 }
 
-/// macOS loads one, and then it has no entry.
+/// macOS loads a program like a library, and then finds no entry in it.
 #[test]
 fn a_program() {
     let exe = std::env::current_exe().expect("this test's path");
     assert!(says(&exe).starts_with("it is a program, not a shared library. "));
 }
 
-/// Linux says "No such file or directory" of it.
+/// Linux reports such a library as "No such file or directory".
 #[test]
 fn a_library_for_another_architecture() {
     let dir = Dir::new();
@@ -130,7 +130,7 @@ fn a_plugin_built_before() {
     let before = "it was built before heph's plugin protocol. ";
     let old = dir.c("old", "int heph_plugin_create(void) { return 0; }", &[]);
     assert!(says(&old).starts_with(before));
-    // The new SDK exports this one too, and an entry of its own.
+    // A plugin of the protocol exports this symbol too, beside its own entry.
     let semver = "const char *heph_plugin_abi_semver(void) { return \"1.0.0\"; }";
     assert!(says(&dir.c("semver", semver, &[])).starts_with(before));
     let new = format!("{semver} int heph_plugin_connect(void) {{ return 0; }}");

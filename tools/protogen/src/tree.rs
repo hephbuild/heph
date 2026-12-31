@@ -49,7 +49,7 @@ pub fn generate(
         .collect();
     let names: Vec<String> = files.iter().filter_map(|file| file.name.clone()).collect();
     for file in &mut files {
-        // Annotations and ops are this crate's business.
+        // This crate handles the annotations and the ops, not buffa.
         file.options = Default::default();
         file.service.clear();
         file.dependency.retain(|name| names.contains(name));

@@ -1,5 +1,5 @@
-//! `plugin_scripts_contract`: what programs apart from heph make of its plugins: the JSON that they
-//! read, and `scripts/install-release-plugins.py`, which installs those of a release.
+//! What programs outside heph rely on: the JSON that they read about a plugin, and
+//! `scripts/install-release-plugins.py`, which installs the plugins of a release.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -16,8 +16,8 @@ fn with_the_installer(python: &str, args: &[&str]) -> Output {
     command.args(args).output().expect("running python3")
 }
 
-/// The JSON that plugin authors and `heph-bench` read, by its bytes: a bench's
-/// heph may be of another commit than the bench.
+/// The exact bytes of the JSON that plugin authors and `heph-bench` read. They
+/// must not change, because a bench may run a heph from another commit.
 #[test]
 fn what_probe_native_prints() {
     let probe = NativeProbe {
@@ -30,8 +30,9 @@ fn what_probe_native_prints() {
     );
 }
 
-/// `scripts/install-release-plugins.py` refuses a release that heph would, before
-/// it installs anything. It knows one by the names of its manifests.
+/// `scripts/install-release-plugins.py` refuses a release whose plugins heph
+/// would refuse, before it installs anything. It recognizes such a release by
+/// the names of its manifests.
 #[test]
 fn a_release_from_before_the_protocol_is_not_installed() {
     let installs = r#"
@@ -51,8 +52,8 @@ main()
     );
 }
 
-/// A release from before `pack` named its files otherwise. They go when a new one is installed, as
-/// do those of the release before it, and what the user has there stays.
+/// Releases that were made without `heph tool plugin pack` have other file names. An install removes
+/// those files and the files of the previous release, and keeps the user's own files.
 #[test]
 fn a_release_replaces_the_one_before() {
     let dest = tempfile::tempdir().expect("tempdir");

@@ -1,6 +1,6 @@
-//! In-process shutdown signal shared by the SIGINT listener (engine/bin) and the
-//! TUI's Ctrl+C handler. Lives here (the lowest crate) so the TUI can hold a
-//! `ShutdownTrigger` without depending on the bin's bootstrap module.
+//! In-process shutdown signal, shared by the SIGINT listener (engine/bin) and the
+//! TUI's Ctrl+C handler. It is in this low crate so that the TUI can hold a
+//! `ShutdownTrigger` without a dependency on the bin's bootstrap module.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,21 +11,19 @@ use tokio::sync::{Notify, mpsc};
 /// consumer drives the shutdown state machine from the paired receiver.
 ///
 /// While `SuppressionHandle::set(true)` is in effect, `trigger()` silently drops
-/// presses — every press, including the second one that would otherwise abort.
-/// It is therefore for one situation only: the user is typing at something heph
-/// is hosting (`heph run --shell`) and the keystrokes are that session's, not
-/// heph's. Anything broader is a Ctrl-C that does nothing at all, since a TUI
-/// that has stepped aside is in cooked mode and the kernel SIGINT is then the
-/// only producer left.
+/// every press, also the second one, which would otherwise abort. Use it only
+/// while the user types into a program that heph hosts (`heph run --shell`):
+/// the keystrokes then belong to that session. In any other case Ctrl-C would do
+/// nothing at all. A TUI that has released the terminal leaves it in cooked
+/// mode, where the kernel's SIGINT is the only producer.
 #[derive(Clone)]
 pub struct ShutdownTrigger {
     tx: mpsc::UnboundedSender<()>,
     suppressed: Arc<AtomicBool>,
-    /// Set by the first press that got through: a stop is under way.
+    /// Set by the first press that is not dropped: heph is stopping.
     fired: Arc<AtomicBool>,
-    /// Set by every press that got through before a tool heph handed the
-    /// terminal to exited, and before the command was over
-    /// ([`ShutdownTrigger::recording`]).
+    /// The flag that an accepted press sets, unless a tool that had the terminal
+    /// has exited or the command is over ([`ShutdownTrigger::recording`]).
     cancel: Option<(&'static AtomicBool, &'static CommandOver)>,
 }
 
@@ -35,14 +33,15 @@ impl ShutdownTrigger {
         Self::with_cancel(None)
     }
 
-    /// [`ShutdownTrigger::new`] for a trigger whose presses cancel the
-    /// command: each press it accepts while no tool heph handed the terminal
-    /// to has exited ([`is_after_tool`]) sets `cancel`, when it is accepted,
-    /// not when the consumer reads it. A press accepted before an
-    /// entrypoint's handover is heph's, a cancel, even when the consumer
-    /// only gets to it after the tool exited (R27 would take it as late).
-    /// A press once the command is `over` does not set it.
-    /// A trigger whose press means something else (a detach) is a plain
+    /// [`ShutdownTrigger::new`] for a trigger whose presses cancel the command.
+    ///
+    /// An accepted press sets `cancel`, unless a tool that heph gave the
+    /// terminal to has exited ([`is_after_tool`]) or the command is `over`.
+    /// The flag is set when the press is accepted, not when the consumer reads
+    /// it. So a press from before the tool got the terminal cancels, even if
+    /// the consumer reads it only after the tool exited.
+    ///
+    /// If a press means something else (a detach), use
     /// [`ShutdownTrigger::new`].
     pub fn recording(
         cancel: &'static AtomicBool,
@@ -80,9 +79,9 @@ impl ShutdownTrigger {
         _ = self.tx.send(());
     }
 
-    /// Whether a press has got through to the consumer, from any producer (a
-    /// key or a SIGINT): a stop is under way, and the TUI's two-press guard
-    /// on its full screens no longer arms.
+    /// Whether a press from any producer (a key or a SIGINT) was sent to the
+    /// consumer. heph is then stopping, and the full screens of the TUI do not
+    /// ask for a second press.
     pub fn fired(&self) -> bool {
         self.fired.load(Ordering::Acquire)
     }
@@ -108,18 +107,20 @@ impl SuppressionHandle {
 /// How many [`TransparencyGuard`]s are alive in this process.
 static TRANSPARENT: AtomicUsize = AtomicUsize::new(0);
 
-/// While held, heph is *transparent*: a program it handed the terminal to (an
-/// entrypoint, E8/N4a) owns every signal, and heph acts on none of them. The
-/// shutdown trigger drops every press (one it accepted before the hold was
-/// taken still cancels: it was pressed before the program existed), and the
-/// diagnostic handlers (`SIGQUIT` dump, `SIGUSR1`
-/// per-thread backtraces, `SIGUSR2` profile dump) do nothing.
+/// While held, heph is *transparent*: a program that it gave the terminal to (an
+/// entrypoint) owns every signal, and heph acts on none of them. The shutdown
+/// trigger drops every press. The diagnostic handlers (`SIGQUIT` dump, `SIGUSR1`
+/// per-thread backtraces, `SIGUSR2` profile dump) do nothing. A press that the
+/// trigger accepted before the guard was taken still cancels, because the
+/// program did not exist then.
 ///
-/// Refcounted, so two invocations in one process never end each other's
-/// transparency: it lasts while any guard is alive. Taken right before the
-/// program is forked — before that, Ctrl-C cancels as on any run — and
-/// handed back to [`tool_exited`] once the program exits, after which a
-/// signal is heph's again but changes nothing about how heph exits (R27).
+/// Guards are counted, and heph is transparent while any guard is alive. So two
+/// invocations in one process never end each other's transparency.
+///
+/// Take the guard right before the fork of the program: until then, Ctrl-C
+/// cancels as on any run. When the program exits, give the guard to
+/// [`tool_exited`]. After that heph acts on signals again, but they do not
+/// change its exit status.
 #[derive(Debug)]
 #[must_use = "transparency ends when the guard drops"]
 pub struct TransparencyGuard(());
@@ -143,34 +144,34 @@ impl Drop for TransparencyGuard {
     }
 }
 
-/// Set once a program heph handed the terminal to has exited (R27).
+/// Set once a program that heph gave the terminal to has exited.
 static AFTER_TOOL: AtomicBool = AtomicBool::new(false);
 
-/// The program heph handed the terminal to has exited: end this invocation's
-/// transparency (`guard`), and from now on, once no other program holds it,
-/// heph is finishing up on the program's behalf — uploads, cleanup — and
-/// exits with the program's status whatever happens.
+/// The program that heph gave the terminal to has exited: end this invocation's
+/// transparency (`guard`). heph then only finishes its own work (uploads,
+/// cleanup) and always exits with the status of the program.
 ///
-/// Signals are heph's again (R27): Ctrl-C, TERM and HUP cancel what is
-/// left, so heph exits promptly. Only one thing of R9 survives: such a late
-/// signal prints nothing and never changes the exit status (no cancellation
-/// box, no 130, no hard abort). Read with [`is_after_tool`].
+/// Once no other program has a guard, heph acts on signals again: Ctrl-C, TERM
+/// and HUP cancel the rest of that work, so heph exits soon. Such a late signal
+/// prints nothing and never changes the exit status: no cancellation box, no
+/// 130, no hard abort. Read with [`is_after_tool`].
 pub fn tool_exited(guard: TransparencyGuard) {
     AFTER_TOOL.store(true, Ordering::Release);
     drop(guard);
 }
 
-/// Whether a program heph handed the terminal to has exited
-/// ([`tool_exited`]). One atomic load: signal-handler safe.
+/// Whether a program that heph gave the terminal to has exited
+/// ([`tool_exited`]). One atomic load, so it is safe to call from a signal
+/// handler.
 pub fn is_after_tool() -> bool {
     AFTER_TOOL.load(Ordering::Acquire)
 }
 
-/// Whether a command has returned. From then on how heph exits is settled, and
-/// a press cancels nothing: all it can do is end what heph still waits for.
+/// Whether a command has returned. From then on the exit status is fixed and a
+/// press cancels nothing: it can only end what heph still waits for.
 ///
-/// Never unset, so it is handed to whoever asks rather than being a global of
-/// this module: each test has its own, whatever ran before it in its process.
+/// It is never unset, so it is a parameter and not a global of this module.
+/// Each test has its own, whatever ran before in the same process.
 #[derive(Debug, Default)]
 pub struct CommandOver {
     over: AtomicBool,
@@ -194,12 +195,12 @@ impl CommandOver {
         self.over.load(Ordering::Acquire)
     }
 
-    /// A press came once the command was over.
+    /// Report a press that came after the command was over.
     pub fn press(&self) {
         self.pressed.notify_one();
     }
 
-    /// Resolves at such a press, also at one that came before this was asked.
+    /// Resolves at such a press, also at one that came before this call.
     pub async fn pressed(&self) {
         self.pressed.notified().await;
     }
@@ -207,25 +208,24 @@ impl CommandOver {
 
 type RestoreFn = Arc<dyn Fn() + Send + Sync>;
 
-/// Closure that puts the terminal back into cooked mode, registered by
-/// whichever raw-mode session (the TUI) is currently active. The second
-/// Ctrl-C hard-exits via `_exit`, which runs no destructors — the
-/// registered closure is the only thing that still runs on that path, so it
-/// must be self-contained: no crossterm (whose own raw-mode mutex it may
-/// already be holding), no writes when nothing was ever recorded (a
-/// redirected/non-tty run never registers one).
+/// Closure that puts the terminal back into cooked mode, registered by the
+/// active raw-mode session (the TUI). A run without a terminal registers none.
+///
+/// The second Ctrl-C exits with `_exit`, which runs no destructors, so only this
+/// closure can restore the terminal then. It must not call crossterm: the
+/// interrupted code may already hold crossterm's raw-mode mutex.
 static TERMINAL_RESTORE: Mutex<Option<RestoreFn>> = Mutex::new(None);
 
 /// Register the closure the hard-abort path calls to restore the terminal.
-/// Call once raw mode is entered, with a closure that already captured
-/// whatever state (e.g. the pre-raw-mode `termios`) it needs to restore.
+/// Call it once raw mode is entered. The closure must already hold the state
+/// that it restores (e.g. the `termios` from before raw mode).
 pub fn set_terminal_restore(f: impl Fn() + Send + Sync + 'static) {
     *TERMINAL_RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
 }
 
-/// Register a closure for the time a raw-mode session sits inside another one
-/// (a tool's PTY while the TUI has stepped aside), for the hard-abort path.
-/// Dropping the returned scope puts back whatever was registered before.
+/// Register a closure for the hard-abort path while one raw-mode session runs
+/// inside another (a tool's PTY while the TUI has released the terminal).
+/// Dropping the returned scope puts back the closure registered before.
 #[must_use = "dropping the scope ends the registration"]
 pub fn scoped_terminal_restore(f: impl Fn() + Send + Sync + 'static) -> TerminalRestoreScope {
     let previous = TERMINAL_RESTORE
@@ -253,21 +253,18 @@ impl Drop for TerminalRestoreScope {
     }
 }
 
-/// Forget the registered closure — call once the session has torn itself
-/// down normally, so a later abort in some other (non-interactive) run
-/// doesn't fire a stale restore.
+/// Forget the registered closure. Call it once the session has ended normally,
+/// so that an abort in a later, non-interactive run does not restore old state.
 pub fn clear_terminal_restore() {
     *TERMINAL_RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Invoke the registered restore closure, if any. A no-op when no raw-mode
-/// session is active — safe to call unconditionally right before a hard
-/// `_exit`.
+/// Call the registered restore closure, if any. Without a raw-mode session it
+/// does nothing, so it is always safe to call right before a hard `_exit`.
 ///
-/// Clones the `Arc` and drops the lock before calling `f()`: `Mutex` is
-/// non-reentrant, so invoking the closure while still holding the guard
-/// would deadlock this same thread if `f` ever touched `TERMINAL_RESTORE`
-/// itself (e.g. a future closure that re-arms the restore after running).
+/// It clones the `Arc` and drops the lock before it calls `f()`. A `Mutex` is not
+/// reentrant, so a closure that used `TERMINAL_RESTORE` itself would otherwise
+/// deadlock this thread.
 pub fn restore_terminal() {
     let f = TERMINAL_RESTORE
         .lock()
@@ -278,13 +275,13 @@ pub fn restore_terminal() {
     }
 }
 
-/// The process is about to run its exit handlers: say what it waits for if they
-/// take longer than a second.
+/// Call this right before the process runs its exit handlers. If they take
+/// longer than a second, it says what the process waits for.
 ///
-/// Each plugin's library has one, which waits up to 10 seconds for the `Drop`s
-/// its author's code has begun. Only the library knows of them, so the line
-/// names no plugin. A thread of its own says it: the one that ends the process
-/// is inside those handlers. It ends with the process.
+/// The library of each plugin has an exit handler. It waits up to 10 seconds for
+/// the `Drop`s that the author's code has begun. Only the library knows about
+/// them, so the message names no plugin. A separate thread logs the message,
+/// because the thread that ends the process is inside those handlers.
 pub fn say_if_exit_waits() {
     let named = std::thread::Builder::new().name("heph-exit-notice".to_owned());
     let started = named.spawn(|| {
@@ -301,13 +298,13 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    // Serialized: TERMINAL_RESTORE is a process-global static, so concurrent
-    // test runs on the same binary would stomp each other's registration.
+    // TERMINAL_RESTORE is global to the process, so tests that run at the same
+    // time would replace each other's registration.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Two holders never end each other's transparency, and a press while
-    /// either is held is dropped — the case a single bool got wrong: the
-    /// first invocation to finish cleared it under the second.
+    /// Two holders never end each other's transparency, and a press while either
+    /// is held is dropped. With a single bool, the first invocation to finish
+    /// would clear it for the second.
     #[test]
     fn transparency_is_refcounted_and_drops_presses() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -327,9 +324,9 @@ mod tests {
         assert!(rx.try_recv().is_ok(), "presses count again once released");
     }
 
-    /// R27: one tool exiting ends only its own transparency — a press is
-    /// still dropped while another invocation's tool runs — and once none
-    /// runs, presses reach heph again, which now knows a tool has exited.
+    /// A tool that exits ends only its own transparency: a press is still
+    /// dropped while the tool of another invocation runs. Once none runs,
+    /// presses reach heph again, and heph knows that a tool has exited.
     #[test]
     fn tool_exited_ends_only_its_own_transparency() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -347,10 +344,10 @@ mod tests {
         assert!(rx.try_recv().is_ok(), "heph's again once no tool runs");
     }
 
-    /// A press a recording trigger accepted before the handover is a cancel
-    /// even when its consumer reads it only after the tool exited, when it
-    /// would be taken as late (R27); a press after the exit is none. `main`
-    /// exits 130 on the flag (`exit_code_for`).
+    /// A press that a recording trigger accepted before the tool got the
+    /// terminal cancels, even if the consumer reads it only after the tool
+    /// exited. A press after the exit does not cancel. `main` exits 130 when
+    /// the flag is set (`exit_code_for`).
     #[test]
     fn a_press_before_the_handover_cancels_when_read_after_the_exit() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -360,8 +357,8 @@ mod tests {
 
         let (trigger, mut rx) = ShutdownTrigger::recording(&CANCEL, &OVER);
         trigger.trigger();
-        // The handover, and the tool's exit (`ToolExited`'s hook), before
-        // the consumer ran.
+        // The tool gets the terminal and exits (`ToolExited`'s hook) before
+        // the consumer runs.
         tool_exited(hold_transparent());
         assert!(rx.try_recv().is_ok(), "the press reaches the consumer");
         assert!(is_after_tool(), "which would read it as late");
@@ -374,8 +371,8 @@ mod tests {
         AFTER_TOOL.store(false, Ordering::Release);
     }
 
-    /// A press cancels the trigger's own command, and once that is over it
-    /// reaches the consumer but cancels nothing.
+    /// A press cancels the trigger's own command. Once that command is over, a
+    /// press reaches the consumer but cancels nothing.
     #[test]
     fn a_press_once_the_command_is_over_cancels_nothing() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -394,8 +391,8 @@ mod tests {
         assert!(!CANCEL.load(Ordering::Acquire), "one that is over");
     }
 
-    /// While a scope holds it, the abort runs its closure. Afterwards the TUI's
-    /// is back for the abort.
+    /// While a scope is alive, the abort runs the closure of the scope. After
+    /// that, the abort runs the closure of the TUI again.
     #[test]
     fn scoped_restore_puts_the_previous_back() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -427,9 +424,8 @@ mod tests {
     fn restore_terminal_is_noop_when_nothing_registered() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_terminal_restore();
-        // Must not panic and must not call anything — there is nothing to
-        // observe here beyond "returns", which is the point: a
-        // non-interactive run that never registered a closure pays nothing.
+        // A non-interactive run registers no closure. The call must then return
+        // without a panic, and there is nothing else to observe.
         restore_terminal();
     }
 
@@ -445,8 +441,7 @@ mod tests {
         restore_terminal();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Idempotent: the hard-abort path only ever calls this once, but a
-        // second call (e.g. a future caller) must not panic or double-free.
+        // The hard-abort path calls this once, but a second call must not panic.
         restore_terminal();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 

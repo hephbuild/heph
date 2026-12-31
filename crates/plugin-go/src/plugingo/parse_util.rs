@@ -20,7 +20,8 @@ pub(crate) fn pkg_path(pkg: &str, path: &str) -> String {
 
 /// A target's `out`, each package-relative path a collected file output under
 /// `pkg`, written back as `codegen` says. Sorted by group: a target's artifacts
-/// come in the order of its outputs, and a map's differs from run to run.
+/// come in the order of its outputs, and the order of a map differs from run to
+/// run.
 pub(crate) fn pkg_outputs(
     pkg: &str,
     out: &HashMap<String, Vec<String>>,

@@ -1,4 +1,5 @@
-//! The SDK's part in it, as heph sees it: a guest never starts here, so what crosses can be anything.
+//! Tests what the SDK does for a relay, from heph's side. No guest starts here, so the messages can be
+//! any bytes.
 
 use super::*;
 use crate::serve::{CreateCx, Exported, Library, Plugin, PluginDef};
@@ -15,23 +16,23 @@ use plugin_abi::session::{Limits, Open, Protocol as _};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-/// No hello, and not UTF-8 either: nobody in between may look.
+/// Not a valid hello, and not UTF-8. Code that reads a hello on its way would fail on it.
 const HEPHS: &[u8] = b"\xff\0heph's";
 const GUESTS: &[u8] = b"\xfe\0a guest's";
 
-/// Tells that it was dropped.
+/// Sends a message when it is dropped.
 struct Told(Sender<()>);
 
 impl Drop for Told {
     fn drop(&mut self) {
-        // The test may have heard enough.
+        // The test may have dropped the receiver already.
         let _nobody = self.0.send(());
     }
 }
 
 impl Object for Told {}
 
-/// An object that tells when nobody has it any more.
+/// An object, and a receiver that gets a message when the last reference to the object is dropped.
 fn told() -> (Arc<dyn Object>, Receiver<()>) {
     let (tell, heard) = channel();
     (Arc::new(Told(tell)), heard)
@@ -41,7 +42,7 @@ fn told() -> (Arc<dyn Object>, Receiver<()>) {
 type Next = Box<dyn FnOnce(GuestFiles, HephEnd) -> Opening + Send>;
 type Opening = BoxFuture<'static, anyhow::Result<GuestEnd>>;
 static NEXT: Mutex<Option<Next>> = Mutex::new(None);
-/// One test at a time says it.
+/// A test holds this while it uses [`NEXT`].
 static ONE: Mutex<()> = Mutex::new(());
 
 struct Passes;
@@ -69,7 +70,7 @@ impl Exported for Toy {
     const SOFTWARE: &'static str = "toy 1.2.3";
 }
 
-/// The plugin, and heph's handle of its host.
+/// The open plugin, the declaration of its host, and heph's handle to that host.
 fn host() -> (Open, pb::HostDecl, host::Handle) {
     let id = PluginId {
         name: "toy".to_owned(),
@@ -160,7 +161,7 @@ fn a_relay_says_what_it_is() {
     assert_eq!(said.answer, Some(unmet));
 }
 
-/// Also the entries of kinds that this SDK does not know: they are the guest's and heph's own affair.
+/// Entries of kinds that this SDK does not know arrive too. Only the guest and heph need to know them.
 #[test]
 fn both_hellos_arrive_byte_for_byte() {
     let _one = ONE.lock().expect("the only test");
@@ -193,7 +194,7 @@ fn both_hellos_arrive_byte_for_byte() {
     }
 }
 
-/// heph gives up in the middle, by a cancel or by letting go.
+/// heph gives up while `open` runs: it cancels the call, or drops it.
 #[test]
 fn an_open_that_is_given_up_leaves_nothing() {
     let _one = ONE.lock().expect("the only test");
@@ -211,7 +212,8 @@ fn an_open_that_is_given_up_leaves_nothing() {
         let (hephs, hephs_gone) = told();
         let (request, refs) = request(hephs);
         let mut opened = handle.open(request, refs);
-        // The first poll sends it, and the files are read before the author's code runs.
+        // The first poll sends the call, and the files are read before the author's code runs. So
+        // another thread must poll the call while this one waits for that code to begin.
         std::thread::scope(|threads| {
             let (stop, stops) = futures::channel::oneshot::channel::<()>();
             let opened = threads.spawn(move || {

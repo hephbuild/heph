@@ -27,17 +27,15 @@ async fn test_codegen_gen_target_produces_go_file() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The strict Go fallback (codegen index spec, Decision 26): a Go package that
-/// names a generated `.go` file *directly* — here through `go_codegen_deps`
-/// naming the fs `file` addr of `gen.go`, rather than `//:gen` — fails loudly,
-/// naming the generator, instead of silently compiling without it.
+/// A Go package must not name a generated `.go` file directly. Here
+/// `go_codegen_deps` names the fs `file` addr of `gen.go` and not `//:gen`. The
+/// build fails and names the generator, instead of compiling without the file.
 ///
-/// Every non-SDK `_golist` dep is source-mapped, so `pkg_analysis`'s plain
-/// `file_addr` fallback (`:157`) is never reached by a file the sandbox holds;
-/// the only way a generated file reaches a compile as a `file` addr is the
-/// `:147` pass-through of a source map entry that already is one, and that
-/// same `file` addr is a `_golist` dep. The strict read therefore fails at
-/// `_golist`, one step before the compile, with the same error.
+/// The failure comes from `_golist`, one step before the compile. The source map
+/// covers every dep of `_golist` outside the SDK, so `resolve_package_addrs`
+/// never falls back to a plain `file_addr` for a file that the sandbox holds. A
+/// generated file reaches a compile as a `file` addr only when its source map
+/// entry already is one, and that same addr is a dep of `_golist`.
 #[tokio::test]
 async fn go_pkg_analysis_fallback_on_generated_file_fails_loudly() -> anyhow::Result<()> {
     require_go!();
@@ -139,11 +137,10 @@ async fn test_codegen_build_binary_outputs_hello() -> anyhow::Result<()> {
                     let mut buf = Vec::new();
                     data.read_to_end(&mut buf)?;
                     if x {
-                        // Writing the binary by hand skips `unpack`, which is where
-                        // the rest of the tree gets the writable-fd barrier. This
-                        // suite runs many Go builds concurrently, each forking
-                        // subprocesses, so a fork racing the write inherits the
-                        // writable fd and the exec below fails with ETXTBSY.
+                        // A plain write can make the exec below fail with ETXTBSY.
+                        // This suite runs many Go builds at once, and a process
+                        // forked during the write inherits the writable fd.
+                        // `unpack` prevents that, but this code does not use it.
                         hcore::fsutil::write_executable(&dest, &buf)?;
                         binary_path = Some(dest);
                     } else {
@@ -165,13 +162,12 @@ async fn test_codegen_build_binary_outputs_hello() -> anyhow::Result<()> {
     Ok(())
 }
 
-// Regression for whole-graph `heph r build ./...`: with a `go_codegen_root`
-// (provider_state) covering the whole module, building a binary whose package
-// graph spans multiple first-party packages must succeed. Each package's
-// `_golist` issues a broad `query("label(go_src) && //<root>/...")` query; that
-// query `get_spec`s every sibling `build_lib`/`_golist` to read labels, which
-// re-enters the in-flight computations and (pre-fix) trips a FALSE
-// `build_lib -> _golist` cycle that fails the build.
+// A binary that spans several first-party packages builds when a
+// `go_codegen_root` (provider_state) covers the whole module. The `_golist` of
+// each package runs a broad `query("label(go_src) && //<root>/...")`. To read
+// labels, that query can call `get_spec` on sibling `build_lib`/`_golist`
+// targets that are still being computed. This must not count as a
+// `build_lib -> _golist` cycle, which would fail the build.
 #[tokio::test]
 async fn test_codegen_root_build_multi_package() -> anyhow::Result<()> {
     require_go!();
@@ -188,13 +184,11 @@ async fn test_codegen_root_build_multi_package() -> anyhow::Result<()> {
     Ok(())
 }
 
-// Regression: the generated Go sub-package (`genpb/`) is the output of a codegen
-// target but ALSO lives under an `fs.skip` subtree (a typical `gen/**` layout).
-// The go provider prunes first-party
-// packages inside skipped subtrees, so `//genpb:_golist` resolves to
-// `TargetNotFound` — even though it is produced by codegen — and every importer
-// fails. Building `//:build` must still succeed: codegen-produced packages must
-// remain resolvable despite the skip.
+// The generated Go sub-package `genpb/` is the output of a codegen target and is
+// also in an `fs.skip` folder, as in a typical `gen/**` layout. The go provider
+// finds no packages in skipped folders, but a package that codegen produces must
+// still resolve there. Otherwise `//genpb:_golist` is a `TargetNotFound`, and
+// every importer fails.
 #[tokio::test]
 async fn test_codegen_root_build_with_generated_pkg_skipped() -> anyhow::Result<()> {
     require_go!();
@@ -211,17 +205,17 @@ async fn test_codegen_root_build_with_generated_pkg_skipped() -> anyhow::Result<
     Ok(())
 }
 
-// Regression for a whole-graph false cycle (`heph r build ./...` with codegen
-// labelled `go_src`): building the whole graph concurrently must NOT trip a false
-// cycle. A shared library imported by two binaries has its `build_lib` in-flight
-// while a sibling package's `query("label(go_src) && //<root>/...")` query (run for
-// its `_golist`) `get_spec`s candidate targets to evaluate the matcher. A
-// rejected candidate (e.g. a `build`-labelled dist target) must leave no edge in
-// the request DAG — otherwise that phantom edge closes a false cycle. Fixed by
-// resolving query candidates on a *speculative* request state
-// (`RequestState::speculative`) that checks the breadcrumb chain for reentry but
-// records no DAG edges. Building the lib directly always worked (see
-// `test_codegencycle_single_target_builds`), confirming the cycle was spurious.
+// Building the whole graph at once (`heph r build ./...`, with codegen labelled
+// `go_src`) must not report a false cycle. Two binaries import a shared library.
+// While its `build_lib` runs, the `_golist` of a sibling package runs
+// `query("label(go_src) && //<root>/...")`, which calls `get_spec` on candidate
+// targets to evaluate the matcher.
+//
+// A candidate that the query rejects, such as a dist target labelled `build`,
+// must leave no edge in the request DAG, or that edge closes a false cycle. So
+// candidates resolve on a speculative request state
+// (`RequestState::speculative`), which checks the breadcrumbs for cycles but
+// records no edges.
 #[tokio::test]
 async fn test_codegencycle_whole_graph_build() -> anyhow::Result<()> {
     use heph::htmatcher::Matcher;
@@ -229,10 +223,9 @@ async fn test_codegencycle_whole_graph_build() -> anyhow::Result<()> {
 
     require_go!();
     let dir = fixture("codegencycle")?;
-    // Whole-graph batch query = the `heph r build ./...` path
-    // (`And[Label(build), Package(...)]`), not a single `result_addr`. The batch
-    // resolves every `build` target concurrently, which is what trips the cycle —
-    // independent of lock backend.
+    // A matcher takes the path of `heph r build ./...`, which a single
+    // `result_addr` does not. It resolves every `build` target concurrently, and
+    // the false cycle needs that.
     let ws = make_workspace(dir)?;
     let m = Matcher::And(vec![
         Matcher::Label("build".to_string()),
@@ -249,10 +242,9 @@ async fn test_codegencycle_whole_graph_build() -> anyhow::Result<()> {
     Ok(())
 }
 
-// Control for the repro above: building the shared library's `build_lib`
-// directly (no concurrent sibling consumer in-flight) must succeed. This is the
-// `heph3 r //go/libs/confmgr:build_lib@...` case the user confirmed works,
-// proving the whole-graph cycle is spurious.
+// The control for `test_codegencycle_whole_graph_build`: the shared library's
+// `build_lib` builds alone, without a sibling that consumes it at the same time.
+// So a cycle in the whole-graph build is a false one.
 #[tokio::test]
 async fn test_codegencycle_single_target_builds() -> anyhow::Result<()> {
     require_go!();
@@ -269,13 +261,15 @@ async fn test_codegencycle_single_target_builds() -> anyhow::Result<()> {
     Ok(())
 }
 
-// Regression: with the go provider registered BEFORE the buildfile provider,
-// `q <label> .` must still find a buildfile codegen target (`//:gen`, labeled
-// `go_src`) that lives in a Go package dir. `get_spec(//:gen)` asks the go
-// provider first; it over-claims the name, drags in `go list` + its
-// `label(go_src)` query, and that closes a cycle. The engine must contain that
-// cycle (fall through to the buildfile provider), not drop the target — `q all`
-// finds it (addr-only match, no get_spec), so `q go_src` must too.
+// With the go provider registered before the buildfile provider, `q <label> .`
+// must still find `//:gen`, a buildfile codegen target labelled `go_src` in the
+// directory of a Go package. `get_spec(//:gen)` asks the go provider first. That
+// provider claims the name and runs `go list` with its `label(go_src)` query,
+// which closes a cycle.
+//
+// The engine must then ask the buildfile provider and not drop the target.
+// `q all` finds the target, because it matches the addr alone without a
+// `get_spec`, so `q go_src` must find it too.
 #[tokio::test]
 async fn test_query_by_label_finds_codegen_target_go_first() -> anyhow::Result<()> {
     use futures::TryStreamExt as _;
@@ -284,8 +278,9 @@ async fn test_query_by_label_finds_codegen_target_go_first() -> anyhow::Result<(
 
     require_go!();
     let dir = fixture("codegen")?;
-    // Guard off: let the go provider over-claim `//:gen` so the engine's
-    // cycle-containment (fall through to the buildfile provider) is what's tested.
+    // `false` turns off the go provider's guard against names that are not its
+    // own. The provider then claims `//:gen`, and the engine has to handle the
+    // cycle.
     let ws = make_workspace_go_first(dir, false)?;
 
     let m = Matcher::And(vec![
@@ -309,16 +304,16 @@ async fn test_query_by_label_finds_codegen_target_go_first() -> anyhow::Result<(
     Ok(())
 }
 
-// Defect-2 guard: a failed go-provider attempt for `//:gen` must not leave a
-// stale `gen -> _golist` edge in the request DAG, or a later legitimate
-// `build_lib -> _golist -> go_src group -> gen` resolution would close a FALSE
-// cycle. Building `//:build_lib` over the go-first workspace must still succeed.
+// A failed attempt of the go provider to get `//:gen` must not leave a
+// `gen -> _golist` edge in the request DAG. Otherwise the later, correct
+// resolution `build_lib -> _golist -> go_src group -> gen` closes a false cycle,
+// and `//:build_lib` fails when the go provider is registered first.
 #[tokio::test]
 async fn test_build_lib_still_builds_go_first() -> anyhow::Result<()> {
     require_go!();
     let dir = fixture("codegen")?;
-    // Guard off: the failed go over-claim of `//:gen` must not leave a stale DAG
-    // edge that false-cycles this legit build.
+    // `false` turns off the go provider's guard against names that are not its
+    // own, so the provider claims `//:gen` and fails.
     let ws = make_workspace_go_first(dir, false)?;
     let result = ws.run("//:build_lib@v=host").await?;
     assert!(

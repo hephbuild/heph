@@ -16,11 +16,12 @@ use hdriver_support::driver_managed::{InputList, ManagedRunInput, ManagedRunRequ
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-/// The id every dep of the set `group` shares. The one place it is spelled:
+/// The id every dep of the set `group` shares. Only this function writes it:
 /// `parse` names the inputs with it and `run` looks them up by it.
 ///
-/// The group comes last, here and in [`ordered_dep_origin`], and what comes
-/// before it is not the author's, so no name a group has makes two ids equal.
+/// The group comes last, here and in [`ordered_dep_origin`]. The author of a
+/// target does not choose what comes before it, so no group name makes two ids
+/// equal.
 pub(crate) fn dep_origin(group: &str) -> String {
     format!("dep|{group}")
 }
@@ -52,8 +53,8 @@ impl DepShape {
 }
 
 /// The list of `origin`: the paths its deps staged. A support input can share
-/// its dep's origin but has no list, and which comes first is not in the key,
-/// so those are passed over.
+/// its dep's origin but has no list. Which of the two comes first is not in the
+/// key, so this skips every input without a list.
 pub(crate) fn staged_list<'i>(
     inputs: &'i [ManagedRunInput],
     origin: &str,
@@ -76,9 +77,9 @@ pub(crate) fn listed_producers(inputs: &[ManagedRunInput], origin: &str) -> Stri
 }
 
 /// The one file of `list` that `wanted` accepts, where a run reads exactly one
-/// `what`. More than one is refused, never picked from: the order a group
-/// lists its deps in reaches the list, but not the key of the target that
-/// reads it. `producer` names the dep in an error, which shows paths
+/// `what`. More than one is an error, and this never picks one: the order a
+/// group lists its deps in reaches the list, but not the key of the target
+/// that reads it. `producer` names the dep in an error, which shows paths
 /// relative to `root`.
 pub(crate) fn one_listed(
     list: &InputList,
@@ -141,11 +142,11 @@ fn dep_input(
     }
 }
 
-/// The inputs for a target's `deps`, resolved against `pkg`: groups in sorted
-/// order, so `HashMap` iteration order cannot reach the input list, and each
-/// group's deps in declared order. `ordered` names the groups whose deps the
-/// run reads in that order or tells apart; every other group is a set. `shape`
-/// gives the `i`-th dep of a group its [`DepShape`].
+/// The inputs for a target's `deps`, resolved against `pkg`. Groups are in
+/// sorted order, so `HashMap` iteration order cannot reach the input list, and
+/// each group's deps are in declared order. `ordered` names the groups whose
+/// deps the run reads in that order or tells apart. Every other group is a set.
+/// `shape` gives the `i`-th dep of a group its [`DepShape`].
 ///
 /// The [`DepGroups`] is what the run finds the inputs by.
 pub(crate) fn dep_inputs(
@@ -194,11 +195,11 @@ enum DepGroup {
 /// The groups of a target's `deps`, kept on the def so `run` can rebuild every
 /// id `parse` handed out.
 ///
-/// Never hashed. The key holds each dep that staged something, its content and
-/// its id, so moving a member from one transparent group to the next of an
-/// ordered group moves the key. A dep that staged nothing is not in the key and
-/// reads as an empty entry; a driver that pairs the deps with a list of its own
-/// hashes that list.
+/// Never hashed. The key holds the content and the id of each dep that staged
+/// something. So the key changes when a member moves from one transparent group
+/// of an ordered group to the next. A dep that staged nothing is not in the key
+/// and reads as an empty entry. A driver that pairs the deps with a list of its
+/// own hashes that list.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DepGroups(BTreeMap<String, DepGroup>);
 
@@ -228,18 +229,18 @@ impl DepGroups {
         })
     }
 
-    /// Every file `group`'s deps staged: a set's by path; an ordered group's
-    /// dep by dep (Go is given a package's `GoFiles` before its `TestGoFiles`),
-    /// each dep's files by path.
+    /// Every file `group`'s deps staged. The files of a set are sorted by path.
+    /// An ordered group's files come dep by dep (Go is given a package's
+    /// `GoFiles` before its `TestGoFiles`), and each dep's are sorted by path.
     ///
-    /// Per origin, not per input: the deps of a set, and the artifacts of a dep
-    /// that produces several (an fs glob, a `group`), reach the driver as
-    /// several inputs sharing one origin, and that origin's one list file
-    /// already names every file. Reading the list once per input yields each
+    /// The list is read per origin, not per input. The deps of a set, and the
+    /// artifacts of a dep that produces several (an fs glob, a `group`), reach
+    /// the driver as several inputs with one origin. That origin's one list file
+    /// already names every file, so reading it once per input would give each
     /// file once per artifact.
     ///
-    /// An origin with no staged input contributes nothing: the engine elides a
-    /// dep that produced no artifacts (a query that matched nothing), and a
+    /// An origin with no staged input contributes nothing. The engine leaves out
+    /// a dep that produced no artifacts (a query that matched nothing), and a
     /// hash-only (`runtime: false`) dep is never staged.
     pub(crate) fn staged_paths(
         &self,
@@ -253,10 +254,10 @@ impl DepGroups {
             .collect())
     }
 
-    /// [`Self::staged_paths`], one entry per id of `group`: for an ordered
-    /// group the `i`-th entry is what the `i`-th dep staged, and is empty for a
-    /// dep that staged nothing. For a driver that pairs each dep with something
-    /// its spec says about that dep.
+    /// [`Self::staged_paths`], one entry per id of `group`. For an ordered
+    /// group, the `i`-th entry is what the `i`-th dep staged, and is empty for a
+    /// dep that staged nothing. It serves a driver that pairs each dep with
+    /// something its spec says about that dep.
     ///
     /// An entry is sorted by path: the order a group lists its deps in, and the
     /// order of a set's deps, reach the list file but not this target's key
@@ -436,8 +437,8 @@ pub(crate) mod tests {
         (given, read)
     }
 
-    /// The deps of a set share an id, so listing them in another order gives
-    /// each the id it had; an ordered group's ids follow the order.
+    /// The deps of a set share an id, so listing them in another order changes
+    /// no id. An ordered group's ids follow the order.
     #[test]
     fn only_an_ordered_group_puts_a_position_in_an_id() {
         let sorted = |ordered: &[&str], addrs: &[&str]| {
@@ -505,8 +506,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every reader of a list says the same over a list file and over what a
-    /// plugin on the numbered protocol has.
+    /// Every reader of a list gives the same answer for a list file and for what
+    /// a plugin on the numbered protocol has.
     #[test]
     fn both_ways_of_listing_read_the_same() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -544,9 +545,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// Several inputs sharing one origin (a dep that produced several
-    /// artifacts, or a support input beside it): the first list file found is
-    /// the origin's, and a support input without one is passed over.
+    /// Several inputs can share one origin: a dep that produced several
+    /// artifacts, or a support input beside it. The first list file found is the
+    /// origin's, and a support input without one is skipped.
     #[test]
     fn shared_origin_reads_the_list_once() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -589,8 +590,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The group's first dep staged nothing (elided by the engine, or its list
-    /// is empty): the path comes from the next one.
+    /// When the group's first dep staged nothing (the engine left it out, or its
+    /// list is empty), the path comes from the next one.
     #[test]
     fn empty_first_origin_falls_through() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -607,7 +608,7 @@ pub(crate) mod tests {
         assert_eq!(got, "lib/second.a");
     }
 
-    /// No input carries the group's origin (or the group declared no deps):
+    /// When no input carries the group's origin, or the group declared no deps,
     /// the error names the group.
     #[test]
     fn absent_origin_is_an_error() {
@@ -623,8 +624,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// O1: a list that cannot be opened is named by its producer, never by
-    /// the input's internal origin id.
+    /// The error for a list that cannot be opened names its producer, never the
+    /// input's internal origin id.
     #[test]
     fn an_unreadable_list_names_its_producer() {
         let dir = tempfile::tempdir().expect("tempdir");

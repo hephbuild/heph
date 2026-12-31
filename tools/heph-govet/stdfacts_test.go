@@ -355,7 +355,7 @@ func TestStdFactsWholeStd(t *testing.T) {
 
 // TestStdFactsFeedConsumerSA1019: an importer calling ioutil.ReadAll,
 // analyzed against the mode's io/ioutil file, gets SA1019, which needs
-// io/ioutil's deprecation fact; against a types-only stand-in it does not.
+// io/ioutil's deprecation fact. Against a types-only stand-in it does not.
 // staticcheck reports io/ioutil's deprecation once, at the import, and not on
 // each of its functions (knowledge/deprecated.go).
 func TestStdFactsFeedConsumerSA1019(t *testing.T) {
@@ -419,8 +419,8 @@ func TestStdFactsTypesAreAsDeclared(t *testing.T) {
 	}
 }
 
-// TestStdFactsEmptyPath (I5): the run needs no tool and no environment beyond
-// GOROOT: PATH empty, no HOME, no GOCACHE.
+// TestStdFactsEmptyPath: the run needs no tool, and no environment variable
+// but GOROOT. PATH is empty, and HOME and GOCACHE are not set.
 func TestStdFactsEmptyPath(t *testing.T) {
 	goroot := stdGoroot(t)
 	dir := t.TempDir()
@@ -436,9 +436,9 @@ func TestStdFactsEmptyPath(t *testing.T) {
 	}
 }
 
-// TestStdFactsRejects: a package that fails names itself (exit 1) and its
-// importers are not written; a listing or output directory the run cannot
-// trust is refused before any package runs (exit 2).
+// TestStdFactsRejects: a package that fails is named (exit 1), and the facts
+// of its importers are not written. A listing or output directory that the run
+// cannot trust is refused before any package runs (exit 2).
 func TestStdFactsRejects(t *testing.T) {
 	src := map[string]string{
 		"a/a.go":   "package a\n\nvar X int = 1\n",
@@ -523,7 +523,7 @@ func TestStdFactsRejects(t *testing.T) {
 }
 
 // TestStdFactsLinknamePin: stdfacts.go links to unitchecker's unexported run
-// and mirrors its result type, which only hold for the x/tools they were
+// and mirrors its result type. Both hold only for the x/tools version they were
 // written against. A bump must re-check both (and this test's source).
 func TestStdFactsLinknamePin(t *testing.T) {
 	info, ok := debug.ReadBuildInfo()

@@ -5,24 +5,27 @@
 //! already produces for the progress display: a matched target's entry is
 //! written at its `ResultEnd`. Nothing here exists without `--json`. The run
 //! hands the request a channel of its own only then, and this fold is the
-//! only reader of it; a plain run builds no fold, keeps no per-target state
-//! and forwards nothing (I4).
+//! only reader of it. A plain run builds no fold, keeps no per-target state
+//! and forwards nothing.
 //!
-//! Output contract 2 (D5): every culprit has a record, `selected: false` when
-//! the selection did not name it, and a source file that did not evaluate
-//! (as its provider reported it, e.g. `d/BUILD`) is one with `addr: null` and
-//! `file` set. A skipped target names its culprit
-//! in `root` (a target) or `root_file` (a file), never both, with the full
-//! `path` to it and the count of `more` culprits it reaches: those come from
-//! the request-end pass over the dependency graph, so skipped records are
-//! written once the run returns, after every culprit. `blocked_by` and the
-//! `blocked` outcome are gone; `docs/JSON_OUTPUT.md`, "Migrating from
-//! contract 1", is what a contract 1 reader changes.
+//! This is output contract 2. Every culprit has a record, with
+//! `selected: false` when the selection did not name it. A source file that
+//! did not evaluate (as its provider reported it, e.g. `d/BUILD`) is a
+//! culprit whose record has `addr: null` and `file` set.
 //!
-//! The list is closed only when it is whole (D10): the matcher finished, the
-//! walk skipped nothing, the run was not cancelled, and every matched target
-//! has its entry. Fail-fast stopping the walk, Ctrl-C (exit 130) or a gap
-//! leaves it without its `]`.
+//! A skipped target names its culprit in `root` (a target) or `root_file` (a
+//! file), never both. It also has the `path` to that culprit, and in `more`
+//! the count of the other culprits it reaches. Those come from the
+//! request-end pass over the dependency graph, so skipped records are written
+//! once the run returns, after every culprit.
+//!
+//! `docs/JSON_OUTPUT.md`, "Migrating from contract 1", says what a reader of
+//! contract 1 changes.
+//!
+//! The list is closed only when it is whole: the matcher finished, the walk
+//! skipped nothing, the run was not cancelled, and every matched target has
+//! its entry. When fail-fast stops the walk, on Ctrl-C (exit 130) or on a
+//! gap, the list is left without its `]`.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -78,7 +81,7 @@ pub enum CacheTier {
     /// No cache had it, so it ran.
     Miss,
     /// The target does not cache (`cache = False`), so no cache was
-    /// looked in and it ran (U22).
+    /// looked in and it ran.
     #[serde(rename = "none")]
     Uncached,
 }
@@ -149,14 +152,15 @@ pub struct RunEntry {
     /// elsewhere.
     pub more: Option<u64>,
     /// On a failed culprit: a shortest path from a requested target to it,
-    /// the one known when it failed (it can differ between runs in rare
-    /// cases), inclusive and never elided. On `skipped`: from this target to
-    /// where its culprit was recorded, over the final graph, inclusive and
-    /// elided as text elides a path (this target, the first hop, the last
-    /// two; `path_elided` counts the rest). Null elsewhere.
+    /// both included, never elided. It is the path known when the culprit
+    /// failed, so in rare cases it differs between runs. On `skipped`: the
+    /// path from this target to where its culprit was recorded, both
+    /// included, over the final graph. It is elided as text elides a path
+    /// (this target, the first hop, the last two), and `path_elided` counts
+    /// the rest. Null elsewhere.
     pub path: Option<Vec<String>>,
     /// On a `skipped` record whose `path` was elided: how many addresses
-    /// were dropped from its middle. Absent otherwise (U23).
+    /// were dropped from its middle. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_elided: Option<u64>,
     /// The selection named it. A culprit outside the selection is written
@@ -176,9 +180,10 @@ pub struct RunEntry {
     /// kind; empty elsewhere. A hint's wording is not contract.
     pub hints: Vec<Hint>,
     /// On a failed culprit: what its `error` rests on, each on one line, in
-    /// order: an aggregate's members, or the frames under the failure's own
-    /// diagnostic (a plugin's host-callback failure: what the host said),
-    /// outermost first. Empty elsewhere. A cause's wording is not contract.
+    /// order. These are an aggregate's members, or the frames under the
+    /// failure's own diagnostic, outermost first (for a plugin's
+    /// host-callback failure: what the host said). Empty elsewhere. A
+    /// cause's wording is not contract.
     pub causes: Vec<String>,
     /// On a failed culprit: a cap cut something from its record (the
     /// message, its causes, a source line).
@@ -195,8 +200,9 @@ pub struct RunEntry {
     pub error_is_end: bool,
     /// On a failed culprit whose `error` says how its process ended beside
     /// other words (what a wrapper said: a remedy, a refused write-back):
-    /// those words without the end, on one line, as the text box shows them
-    /// under its header. Null elsewhere. Its wording is not contract.
+    /// those words without the end. They are on one line, as the text box
+    /// shows them under its header. Null elsewhere. Its wording is not
+    /// contract.
     pub error_without_end: Option<String>,
     /// On a failed culprit: the engine boundary its failure crossed
     /// innermost, when it crossed one (`get_spec`, `get_def`, `link`,
@@ -210,10 +216,10 @@ pub struct RunEntry {
     /// reports it. Each skipped source's hint is also in `hints`, of kind
     /// `credential_source`. Null elsewhere.
     pub credential_walk: Option<CredentialWalk>,
-    /// On a failed culprit refused before its command started because its
-    /// runner has no route to an endpoint on this host a credential is
-    /// presented through: which credential, endpoint and runner, and the
-    /// runner's reason. Null elsewhere.
+    /// On a failed culprit refused before its command started: a credential
+    /// is presented through an endpoint on this host, and the culprit's
+    /// runner has no route to it. It names the credential, endpoint and
+    /// runner, and gives the runner's reason. Null elsewhere.
     pub client_unreachable: Option<ClientUnreachable>,
     /// On a failed culprit that needs a feature its plugin and this heph do
     /// not have between them: which plugin, and which feature. Null
@@ -232,10 +238,10 @@ pub struct RunEntry {
     pub credential_refresh: Vec<CredentialRefreshEntry>,
     /// Its output files, the set `--list-out` prints (narrowed by
     /// `--output`). Selecting it costs what `--list-out` does: a remote
-    /// hit's outputs are downloaded, which the default fields never do.
-    /// Neither a spec, a def nor a hash is added, so its tier is `free`, and
-    /// the download is why it is not a default. Null unless it ran or was
-    /// cached, and on an entrypoint's own record (it is never built).
+    /// hit's outputs are downloaded. That download is why it is not a
+    /// default field. It computes no spec, def or hash, so its tier is
+    /// `free`. Null unless it ran or was cached, and on an entrypoint's own
+    /// record (it is never built).
     #[record(opt_in)]
     #[serde(serialize_with = "opt_paths")]
     pub outputs: Option<Vec<PathBuf>>,
@@ -666,8 +672,8 @@ struct Fold {
     /// (the closure it builds announces its deps) selects nothing.
     invocation: bool,
     /// A target ended `cancelled`: the run stopped it before it finished (a
-    /// cancel, or `--fail-fast` after a failure), so the list is not whole
-    /// however many records it has (RUN-24, JSON_OUTPUT.md).
+    /// cancel, or `--fail-fast` after a failure). The list is then not
+    /// whole, however many records it has.
     cut: bool,
     /// What a culprit's `error` line is scrubbed with, as the failure box
     /// is.
@@ -840,7 +846,7 @@ impl Fold {
                 let live = self.live.entry(addr.clone()).or_default();
                 live.ran = true;
                 // A target that does not cache emits no cache outcome: its
-                // record says so rather than reading as unknown (U22).
+                // record says so rather than reading as unknown.
                 if !*cache {
                     live.cache.get_or_insert(CacheTier::Uncached);
                 }
@@ -904,10 +910,10 @@ impl Fold {
                         return Vec::new();
                     }
                 }
-                // A duplicate end closes a row another end (or a file's
-                // record) already reported. One naming a file is a target of
-                // that broken file the file's record was not entered
-                // through: skipped because of its own file.
+                // A duplicate end closes a row that another end, or a file's
+                // record, already reported. When it names a file, its target
+                // is in that broken file but is not the address that led
+                // into it: it is skipped because of its own file.
                 if *duplicate {
                     if let Some(file) = upstream_file {
                         let held = Held {
@@ -1042,9 +1048,10 @@ impl Fold {
         } else if !self.matched_complete {
             // Not matched (yet): a dependency, or a selected target the walk
             // has not reported. Its first end is kept, unless a later one
-            // makes it a culprit or a failure: a target that built and was
-            // then blamed must still get its culprit record, which only
-            // `root` earns, and a failing end replaces an ok one.
+            // makes it a culprit or a failure. A target that built and was
+            // then blamed must still get its culprit record, and only an
+            // entry with `root` set gets one. A failing end replaces an ok
+            // one.
             self.seq += 1;
             let seq = self.seq;
             match self.early.entry(addr.to_owned()) {
@@ -1113,9 +1120,9 @@ impl Fold {
     /// was written before this, so a culprit precedes its skipped records.
     ///
     /// The skipped records are made one at a time, as the writer asks for
-    /// them: each one's path is walked as the full chain to its culprit
-    /// (then elided, U23), so holding them all would cost the square of a
-    /// deep chain's depth.
+    /// them. Each one's path is walked as the full chain to its culprit, and
+    /// then elided. Holding them all would cost the square of a deep chain's
+    /// depth.
     fn finish(&mut self, rs: &RequestState) -> Finish {
         let early = if self.matched_complete {
             Vec::new()
@@ -1146,11 +1153,12 @@ impl Fold {
         self.matched_complete && self.pending.is_empty() && !self.cut
     }
 
-    /// The entrypoint `addr`'s own record ([`collect_invocation`]): `ran`
-    /// when its tool exited 0; `failed` when it exited otherwise, or heph
-    /// failed to invoke it; `skipped` when a dependency failed (its culprit,
-    /// read from the request's failures, which its end has not taken yet);
-    /// `cancelled` when the run was stopped before the tool exited.
+    /// The entrypoint `addr`'s own record ([`collect_invocation`]):
+    /// - `ran` when its tool exited 0;
+    /// - `failed` when it exited otherwise, or heph failed to invoke it;
+    /// - `skipped` when a dependency failed: its culprit is read from the
+    ///   request's failures, which rendering the end has not taken yet;
+    /// - `cancelled` when the run was stopped before the tool exited.
     fn invocation_entry(&self, rs: &RequestState, addr: &Addr, invoked: &Invoked) -> RunEntry {
         use crate::engine::InvokeOutcome;
         use hcore::process::Exit;
@@ -1282,8 +1290,8 @@ fn fill_skipped(entry: &mut RunEntry, rec: crate::engine::request_state::Skipped
         Culprit::Target(a) => entry.root = Some(a.format()),
         Culprit::File(f) => entry.root_file = Some(f.to_string()),
     }
-    // Elided by the text's rule (U23): a skipped record's path can be as
-    // deep as the graph, once per skipped target.
+    // Elided by the text's rule: a skipped record's path can be as deep as
+    // the graph, once per skipped target.
     let (head, hidden, tail) = crate::tui::failure_rows::path_elision(&rec.path);
     entry.path = Some(head.iter().chain(tail).map(Addr::format).collect());
     entry.path_elided = (hidden > 0).then(|| u64::try_from(hidden).unwrap_or(u64::MAX));
@@ -1302,14 +1310,16 @@ pub struct Sources<'a> {
 }
 
 impl Sources<'_> {
-    /// The fields of `entry` that read something beyond the event, each only
-    /// when it is printed (I4). `built` is false for an invocation's records
-    /// ([`collect_invocation`]): the only one that ends `ran` is the
-    /// entrypoint's own, which is never built, so it has no outputs to list
-    /// (`outputs` stays null) and reading them would refuse it.
+    /// Fills the fields of `entry` that read something beyond the event, each
+    /// only when it is printed.
+    ///
+    /// `built` is false for an invocation's records ([`collect_invocation`]).
+    /// The only one of them that ends `ran` is the entrypoint's own, which is
+    /// never built. It has no outputs to list, so `outputs` stays null:
+    /// reading them would refuse it.
     async fn complete(&self, entry: &mut RunEntry, built: bool) -> anyhow::Result<()> {
-        // A file's record has no target to read anything of (its failure
-        // slot is PR 4's).
+        // A file's record has no target to read anything of. The file's own
+        // failure slot is not read here.
         let Some(addr) = entry.addr.clone() else {
             return Ok(());
         };
@@ -1367,10 +1377,10 @@ impl Sources<'_> {
     }
 }
 
-/// The failure slot of `addr`, as `heph inspect failure` reads it: its
-/// parts. What failed after the exit is the event's record's, set by the
-/// fold ([`Fold::culprit_facts`]): the slot's `diagnostic.json` lands in the
-/// background, and may not be there yet.
+/// The parts of `addr`'s failure slot, as `heph inspect failure` reads it.
+/// What failed after the exit does not come from here: the fold sets it from
+/// the event's record ([`Fold::culprit_facts`]). The slot's
+/// `diagnostic.json` is written in the background, and may not be there yet.
 fn failure_of(engine: &Engine, addr: &Addr) -> anyhow::Result<Option<RunFailure>> {
     let view = crate::commands::inspect::failure::failure_view(engine.failure_slots(), addr)?;
     Ok(view.map(|v| RunFailure {
@@ -1404,10 +1414,10 @@ pub struct Collected<T> {
 }
 
 impl<T> Collected<T> {
-    /// Whether the list is whole and may be closed (D10): every matched
-    /// target has its entry, the walk skipped nothing (`gaps`), the run was
-    /// not cancelled, and every entry was written. Otherwise it is left
-    /// without its `]`.
+    /// Whether the list is whole and may be closed: every matched target has
+    /// its entry, the walk skipped nothing (`gaps`), the run was not
+    /// cancelled, and every entry was written. Otherwise it is left without
+    /// its `]`.
     pub fn may_close(&self, gaps: &crate::engine::Gaps) -> bool {
         self.whole
             && gaps.is_empty()
@@ -1442,10 +1452,11 @@ pub fn doc_error(
 ///
 /// A closed stdout (`stopped`) is exit 0 whatever the build did: the reader
 /// has what it wanted. Otherwise the document's own error (a write error,
-/// else a field error) is the command's, unless the build failed for itself
-/// (failed targets, an incomplete selection): that failure keeps its exit and
-/// the document's error is logged. A cancellation, which a write error
-/// causes, is not such a failure.
+/// else a field error) is the command's.
+///
+/// The exception is a build that itself failed (failed targets, an incomplete
+/// selection): that failure keeps its exit and the document's error is
+/// logged. A cancellation, which a write error causes, is not such a failure.
 pub fn exit(
     stopped: bool,
     write_error: Option<anyhow::Error>,
@@ -1531,10 +1542,12 @@ impl Invoked {
 /// [`collect`] for one entrypoint, `addr` (`run --json-out`): nothing is
 /// matched, so the fold starts with its matched set complete. A dependency
 /// that fails is written as a culprit, `selected: false`; every other
-/// dependency has no record. Once the run returned and every event is
-/// folded, the entrypoint's own record is written, last, from how it ended
-/// and the request's failures, which are still recorded: the run is the
-/// invocation only, rendering its end comes after.
+/// dependency has no record.
+///
+/// The entrypoint's own record is written last, once the run returned and
+/// every event is folded. It is made from how the run ended and from the
+/// request's failures. Those are still recorded at that point, because `run`
+/// is the invocation only and its end is rendered afterwards.
 pub async fn collect_invocation<W: Write>(
     run: impl Future<Output = anyhow::Result<Invoked>>,
     addr: &Addr,
@@ -1581,11 +1594,11 @@ impl Collected<Invoked> {
 /// keeps its exit, and the document's error is logged.
 ///
 /// A failed dependency ([`FailedTargets`](crate::commands::errors::FailedTargets)
-/// in the failure) is kept even when the run reads as cancelled: the write
-/// error cancels the request itself, and that cancellation must not take
-/// the dependency's box with it. It is handed out bare, as the build path
-/// ([`exit`]) hands out its own, so it is reported, and exits, as it would
-/// have without `--json-out`: 1, or 130 when the user stopped the run too.
+/// in the failure) is kept even when the run reads as cancelled. The write
+/// error cancels the request itself, and that cancellation must not hide the
+/// dependency's failure box. The failure is handed out bare, as the build
+/// path ([`exit`]) hands out its own. So it is reported, and exits, as
+/// without `--json-out`: 1, or 130 when the user stopped the run too.
 pub fn invocation_exit(
     doc: Option<anyhow::Error>,
     ended: anyhow::Result<Option<hcore::process::Exit>>,
@@ -1724,7 +1737,7 @@ impl Written {
     ) {
         for mut entry in entries {
             // An entry whose fields cannot be read is not written, and the
-            // list stays open (D10); the build goes on.
+            // list stays open; the build goes on.
             if let Err(e) = src.complete(&mut entry, self.built).await {
                 if self.field_error.is_none() {
                     self.field_error = Some(e);
@@ -2509,11 +2522,11 @@ mod tests {
         fold_with(events, &Known::default()).1
     }
 
-    /// FQ-4, U23: a pure chain of 1000 selected targets, all skipped under
-    /// the one culprit at its foot, made by one pass over the graph. Each
-    /// record's path down is elided as text elides it, so the output is
-    /// linear in the chain's depth: at most 4 entries a record, 3,998 for
-    /// 1000 records, `path_elided` counting the 497,502 left out.
+    /// A pure chain of 1000 selected targets, all skipped under the one
+    /// culprit at its foot, takes one pass over the graph. Each record's path
+    /// is elided as text elides it, so the output is linear in the chain's
+    /// depth. The 1000 records hold 3,998 path entries, and `path_elided`
+    /// counts the 497,502 left out.
     #[tokio::test]
     async fn finish_pure_chain_output_size() {
         const N: usize = 1_000;
@@ -2549,9 +2562,9 @@ mod tests {
         );
     }
 
-    /// FQ round 2: `finish` streams. Each skipped record's path is built
-    /// when the writer asks for that record, never ahead of it, so what
-    /// `finish` holds is one path at a time, not the square of the chain.
+    /// Each skipped record's path is built when the writer asks for that
+    /// record, never ahead of it. So `finish` holds one path at a time, not
+    /// the square of the chain.
     #[tokio::test]
     async fn finish_builds_one_path_at_a_time() {
         const N: usize = 50;
@@ -2716,7 +2729,7 @@ mod tests {
             ev(6, late),
         ]);
         assert_eq!(entries[0].outcome, Outcome::Cancelled);
-        assert!(!whole, "a stopped target leaves the list open (RUN-24)");
+        assert!(!whole, "a stopped target leaves the list open");
         assert_eq!(entries[0].exit_code, None);
         assert_eq!(
             (entries[1].outcome, entries[1].cache),
@@ -2726,7 +2739,7 @@ mod tests {
         assert!(entries[2].timed_out);
     }
 
-    /// U22: a `cache = False` target that ran, failed or not, reads
+    /// A `cache = False` target that ran, failed or not, reads
     /// `cache: "none"`; one that never reached its run stays null.
     #[test]
     fn uncached_target_reads_cache_none() {
@@ -2774,9 +2787,9 @@ mod tests {
         }
     }
 
-    /// D10: the list is closed only when every matched target has its
-    /// entry, nothing was skipped and nothing stopped the run, and every
-    /// entry was written.
+    /// The list is closed only when every matched target has its entry, the
+    /// walk skipped nothing, nothing stopped the run, and every entry was
+    /// written.
     #[test]
     fn may_close_table() {
         let clean = crate::engine::Gaps::new("//...");
@@ -3132,13 +3145,14 @@ mod tests {
         }
     }
 
-    /// `invocation_exit`: a written document leaves every end as it was;
-    /// an unwritten one is the command's error when the program exited 0 or
-    /// the run was cancelled, and otherwise is logged while the end (the
-    /// program's failure, heph's own) keeps its exit. A failed dependency is
-    /// kept even when the run reads as cancelled (the write error cancels
-    /// it), handed out bare so `main` reports and exits by it as without
-    /// `--json-out`.
+    /// `invocation_exit`: a written document leaves every end as it was. An
+    /// unwritten one is the command's error when the program exited 0 or the
+    /// run was cancelled. Otherwise it is logged, and the end (the program's
+    /// failure, heph's own) keeps its exit.
+    ///
+    /// A failed dependency is kept even when the run reads as cancelled (the
+    /// write error cancels it). It is handed out bare, so `main` reports and
+    /// exits by it as without `--json-out`.
     #[test]
     fn invocation_exit_branches() {
         use crate::commands::errors::FailedTargets;

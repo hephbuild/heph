@@ -7,7 +7,7 @@ use hplugin::function::{FunctionSlot, PluginFnDef};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
-/// It is not asked: a guest that is linked in gets its files from the tree.
+/// Fails when it is asked: a guest that is linked in gets its files from the tree.
 struct NoAssets;
 
 impl HostAssets for NoAssets {
@@ -129,8 +129,8 @@ impl Ws {
     }
 }
 
-/// What a guest is given, as the author of any host reads it. A symlink that the host doesn't read is
-/// the business of whoever asks for all files.
+/// What a guest is given, as the author of any host reads it. A symlink is an error only for a host that
+/// reads it or asks for all files.
 #[tokio::test]
 async fn a_guest_has_all_that_an_adapter_is_promised() {
     let ws = Ws::new(nothing);
@@ -140,7 +140,7 @@ async fn a_guest_has_all_that_an_adapter_is_promised() {
     assert_eq!(guest.requires(), &serde_json::json!(1));
     let entry = guest.entry(ComponentKind::Functions).expect("its entry");
     assert_eq!(guest.files.read(entry).expect("a file"), b"src/a.txt");
-    // The asset of no entry of this host.
+    // No entry of this host names this asset.
     let why = guest.files.read("main.txt").expect_err("another host's");
     assert!(why.is::<host_api::NoSuchFile>(), "{why:#}");
     assert_eq!(guest.options.keys().collect::<Vec<_>>(), ["width"]);
@@ -180,7 +180,7 @@ async fn a_host_that_is_linked_in_says_what_its_adapter_says() {
     assert_eq!(ws.host.requires_summary(), "API level 1");
     let check = |requires| ws.host.check_requires("greet", &requires);
     check(serde_json::json!(1)).expect("it fits");
-    // The engine words the two by their type.
+    // The engine picks the message for each of the two by its type.
     for (requires, said) in [
         (
             serde_json::json!(2),
@@ -207,7 +207,7 @@ async fn a_host_that_is_linked_in_says_what_its_adapter_says() {
     assert_eq!(why, same);
 }
 
-/// Each kind is where the engine looks for it, and an error of the author's is the whole error.
+/// Each kind is where the engine looks for it, and an author's error is returned with nothing added.
 #[tokio::test]
 async fn what_an_adapter_makes_are_the_plugins_parts() {
     struct Hook;

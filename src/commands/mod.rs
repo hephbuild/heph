@@ -36,7 +36,7 @@ pub enum Commands {
     /// Build and run targets
     ///
     /// Resolves the matched target(s), builds their dependency graph, and runs
-    /// them — reusing cached results when inputs are unchanged. A single
+    /// them. Reuses cached results when inputs are unchanged. A single
     /// argument is a target address; two arguments are a label followed by a
     /// package matcher, selecting every target carrying that label. For richer
     /// selection use `-e '<expr>'` with the query language (described below).
@@ -124,11 +124,11 @@ pub enum Commands {
     /// Sign in, and see which credentials are available here
     ///
     /// A credential is a target (`driver = "auth.credential"`) declaring what identity
-    /// a build needs and how it may be obtained. This is the preflight over them:
-    /// which apply in this environment, from which source, and until when.
+    /// a build needs and how it may be obtained. These commands check them before
+    /// a build: which apply in this environment, from which source, and until when.
     ///
-    /// A build never signs anyone in — it fails with the exact command to run,
-    /// and `heph auth login` is where a human runs it.
+    /// A build never signs anyone in. It fails with the exact command to run,
+    /// and a person signs in with `heph auth login`.
     ///
     /// Examples:
     ///
@@ -166,8 +166,9 @@ pub enum Commands {
 }
 
 impl Commands {
-    /// A command that builds nothing, with the build flags it was given (D7,
-    /// [`global::IgnoredBuildFlags`]); `None` for a command that takes them.
+    /// The name of a command that builds nothing, with the build flags it was
+    /// given and ignores ([`global::IgnoredBuildFlags`]). `None` for a command
+    /// that uses them.
     pub fn ignored_build_flags(&self) -> Option<(&'static str, &[String])> {
         match self {
             Commands::Log(args) => Some(("log", args.build_flags.given())),

@@ -1,5 +1,5 @@
-//! An engine runs a plugin's driver, whose command runs in an exec runner: `runner` of a target of
-//! `fixture/makes.rs`.
+//! An engine runs a plugin's driver, whose command runs in an exec runner. The driver is
+//! `fixture/makes.rs`, and a target names its runner in the option `runner`.
 
 use super::engine::{engine_with, made, target};
 use super::*;
@@ -8,7 +8,7 @@ use hexecrunner::registry::{ExecRunner, RunnerCtx};
 use hplugin::provider::TargetSpec;
 use serde_json::{Value as Json, json};
 
-/// A target with these options that runs in the runner that `runner_json` is about.
+/// The target `name`, and the target of the runner that it runs in, which `runner_json` describes.
 fn targets(root: &Path, name: &str, tools: &str, runner_json: &Json) -> Vec<TargetSpec> {
     let ran = root.join("ran");
     std::fs::write(&ran, "").expect("a file");
@@ -26,12 +26,12 @@ fn targets(root: &Path, name: &str, tools: &str, runner_json: &Json) -> Vec<Targ
     ]
 }
 
-/// The runner of the fixture, which marks what it runs with the fingerprint.
+/// The `runner.json` of the fixture's runner, which puts the fingerprint into the variable `MARK`.
 fn elsewhere(fingerprint: &str, config: Json) -> Json {
     json!({"version": 1, "fingerprint": fingerprint, "runner": "elsewhere", "config": config})
 }
 
-/// The variables of `env`, but for the runner's note of what it was asked, which has the run's id.
+/// The variables of `env`, sorted. `ASKED` is left out: it holds the id of the run, which differs each time.
 fn sorted(env: &str) -> Vec<&str> {
     let mut all: Vec<_> = env.lines().collect();
     all.retain(|line| !line.starts_with("ASKED="));
@@ -39,15 +39,15 @@ fn sorted(env: &str) -> Vec<&str> {
     all
 }
 
-/// `PATH` as the command gets it, for all that a driver can say of it: the target's tools, what the
-/// runner has, and what the driver wants last, each directory once. The fallback is only for a command
-/// without a `PATH`, and an empty one is not the same as none.
+/// `PATH` has the target's tools, then what the runner has, then what the driver wants last, each directory
+/// once. The driver's fallback is only for a command without a `PATH`, and an empty fallback is not the same
+/// as none. In the table, `?` starts the fallback and `+` a directory that comes last.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugins_driver_says_what_is_in_path_beside_its_tools() {
     let own = |env: Json| json!({"version": 1, "fingerprint": "f", "runner": "wrap", "config": {"env": env}});
     let (none, has) = (own(json!({})), own(json!({"PATH": "/runner:/b"})));
-    // It says that it brings an environment. What is to be last goes to the side then, for what puts
-    // that environment under the command, and there is no fallback.
+    // This runner says that it brings an environment. What the driver wants last then goes into its own
+    // variable, for the program that puts that environment under the command. There is no fallback.
     let brings = elsewhere("f", json!({"do": "wraps", "path": "/runner"}));
     let brings_none = elsewhere("f", json!({"do": "wraps"}));
     let aside = "HEPH_RUNNER_PATH_SUFFIX=/a:/b";
@@ -67,7 +67,7 @@ async fn a_plugins_driver_says_what_is_in_path_beside_its_tools() {
         (&has, "", vec!["PATH=/runner:/b"]),
         (&has, "+/a +/b", vec!["PATH=/runner:/b:/a"]),
         (&has, "/tools ?/x +/a", vec!["PATH=/tools:/runner:/b:/a"]),
-        // As in a target of heph's own drivers.
+        // Without tools the fallback counts, although the runner has a `PATH`. heph's own drivers do the same.
         (&has, "?/x +/a", vec!["PATH=/x:/runner:/b:/a"]),
         (
             &brings,
@@ -93,7 +93,7 @@ async fn a_plugins_driver_says_what_is_in_path_beside_its_tools() {
     }
 }
 
-/// In runners of every origin. The target's tools come first in `PATH`, then what the runner has.
+/// The runner may be of any origin. The target's tools come first in `PATH`, then what the runner has.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugins_driver_runs_its_command_in_a_runner() {
     let own = json!({"version": 1, "fingerprint": "f", "runner": "wrap",
@@ -102,7 +102,7 @@ async fn a_plugins_driver_runs_its_command_in_a_runner() {
     let has_path = elsewhere("f", json!({"do": "wraps", "path": "/runner:/tools"}));
     let both = ["makes", "runs_elsewhere"];
     for (driver, plugins, runner, tools, wanted) in [
-        // Of another plugin, of the same one, and heph's own.
+        // A runner of another plugin, of the same plugin, and of heph.
         ("makes", &both[..], &wraps, "", vec!["MARK=f", "OWN=own"]),
         (
             "runs_elsewhere.asks",
@@ -130,7 +130,7 @@ async fn a_plugins_driver_runs_its_command_in_a_runner() {
     }
 }
 
-/// A run whose command got no place in the runner fails, also if its driver passes.
+/// A run whose command could not run in the runner fails, even if its driver passes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_fails_if_its_runner_does() {
     let undeclared = "asked to run in the runner input \"//a:other\", and its runner inputs are \
@@ -157,8 +157,8 @@ async fn a_run_fails_if_its_runner_does() {
     }
 }
 
-/// The same where the target has no runner at all. heph words it, so also a plugin that is built already
-/// gets a better text.
+/// A run that asks for a runner fails if its target has none, even if its driver passes. The text comes from
+/// heph and not from the plugin, so a better text also reaches plugins that are already built.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_without_a_runner_gets_none() {
     for name in ["undeclared", "undeclared_passes"] {
@@ -181,8 +181,8 @@ async fn a_run_without_a_runner_gets_none() {
     }
 }
 
-/// The driver itself notes down what it is told. The build's error would prove nothing, since heph also
-/// has the runner's words from the runner.
+/// The driver writes the error that it gets into a file, which this test reads. The error of the build
+/// would prove nothing, since heph also has the runner's error from the runner itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_driver_does_not_hear_a_secret_in_the_error_of_its_runner() {
     const SECRET: &str = "runner-secret-0123456789";
@@ -199,8 +199,8 @@ async fn a_driver_does_not_hear_a_secret_in_the_error_of_its_runner() {
     assert!(heard.contains(rest), "{heard}");
 }
 
-/// A cancel of the target reaches the runner through the plugin and heph, and the target is cancelled
-/// then, and not failed.
+/// A cancel of the target reaches the runner through the plugin and heph. The target then counts as
+/// cancelled, not as failed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_reaches_a_runner_that_a_run_asked_for() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -233,7 +233,8 @@ async fn a_cancel_reaches_a_runner_that_a_run_asked_for() {
     super::runs::until(&says, "waits\nstopped\n").await;
 }
 
-/// The fixture's runner as one of heph's own, that says other things of itself and is never asked.
+/// One of heph's own runners, with the name of the fixture's. It describes itself differently, and a cache
+/// hit never asks it.
 struct Linked;
 
 #[async_trait::async_trait]
@@ -247,8 +248,8 @@ impl ExecRunner for Linked {
     }
 }
 
-/// What `runner.json` says is in the key of a target that runs there. Who has the runner is not, nor
-/// what it says of itself: the same target is a hit whether a plugin or heph has it.
+/// The content of `runner.json` is in the key of a target that runs there. Who provides the runner is not,
+/// nor is what the runner says of itself: the target is a hit whether a plugin or heph provides it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_fingerprint_of_a_runner_decides_a_targets_key() {
     let dir = hcore::fsutil::tempdir().expect("a directory");

@@ -68,7 +68,7 @@ impl RemoteProvider {
         })
     }
 
-    /// Puts what the plugin may ask of `inner` into `refs`, for one call.
+    /// Puts an object into `refs` through which the plugin can ask `inner`, for one call.
     fn executor(&self, inner: Arc<dyn ProviderExecutor>, refs: &mut Refs) -> (u32, Asked) {
         let (runtime, stops) = (self.caller.runtime.clone(), Stops::default());
         let asked = stops.begin();
@@ -119,7 +119,7 @@ impl RemoteProvider {
     }
 }
 
-/// The state schema that the provider `name` declares, if it does.
+/// The state schema that the provider `name` declares, if it declares one.
 pub(crate) fn state_schema_of(
     name: &str,
     declared: Option<pb::Schema>,
@@ -150,7 +150,7 @@ impl Provider for RemoteProvider {
         Ok(ConfigResponse { name })
     }
 
-    /// The plugin has begun when this returns, before anybody polls.
+    /// The call is sent to the plugin before this returns, and not at the first poll.
     fn get<'a>(
         &'a self,
         request: GetRequest,
@@ -264,10 +264,11 @@ impl Provider for RemoteProvider {
     }
 }
 
-/// What a plugin lists, page by page. After an error there is nothing.
+/// What a plugin lists, page by page. An error ends the list.
 ///
-/// heph has every page before it hands out the iterator, which could only block its thread for the next
-/// one. That costs no memory: the engine collects each list before it looks at any of it.
+/// heph reads every page before it hands out the iterator, because an iterator could only wait for a
+/// page by blocking its thread. This costs no extra memory: the engine collects each whole list before
+/// it looks at any of it.
 struct Listed<T> {
     pages: Vec<Vec<T>>,
     error: Option<anyhow::Error>,
@@ -281,7 +282,7 @@ impl<T> Listed<T> {
         }
     }
 
-    /// Asks for the `next` reply until `page` finds in one that it is the last.
+    /// Asks for the `next` reply until `page` says that one is the last.
     async fn rest<R, F: Future<Output = anyhow::Result<R>>>(
         &mut self,
         next: impl Fn() -> F,
@@ -327,7 +328,7 @@ fn packages(page: Vec<String>) -> anyhow::Result<Vec<ListPackageResponse>> {
     packages.collect()
 }
 
-/// The names of drivers that one list has had, so that it holds each once.
+/// The driver names seen in one list, so that the list stores each name once.
 #[derive(Default)]
 struct Drivers(HashSet<Arc<str>>);
 
@@ -374,7 +375,8 @@ impl executor::Executor for Executor {
         cx: Cx,
     ) -> anyhow::Result<Encoded<pb::NoteDepReply>> {
         let addr = addr_from_view(&request.addr)?;
-        // It is on a thread of the plugin's, which may not wait here. The engine answers from memory.
+        // This runs on one of the plugin's threads, which must not wait here. The engine answers from
+        // memory.
         let noted = at_once(|| self.inner.note_dep(&addr).now_or_never())?;
         let noted =
             noted.with_context(|| format!("heph cannot say at once whether {addr} is a cycle"))?;
@@ -453,7 +455,7 @@ impl executor::Executor for Executor {
 mod tests {
     use super::*;
 
-    /// A plugin may send a page with nothing in it, first or later, and heph goes on until the last.
+    /// A plugin may send an empty page at any position, and heph goes on until the last page.
     #[test]
     fn an_empty_page_is_not_the_end() {
         for pages in [
@@ -474,7 +476,8 @@ mod tests {
         }
     }
 
-    /// Otherwise heph would go on to the next provider, or say that there is no such target.
+    /// If another failure counted as "not found", heph would go on to the next provider, or say that
+    /// there is no such target.
     #[test]
     fn only_a_provider_that_says_not_found_has_not_found_it() {
         let addr = hmodel::htaddr::parse_addr("//a:b").expect("an address");
@@ -496,7 +499,7 @@ mod tests {
         assert_eq!(empty.as_deref(), Some("FoundTarget.spec"));
     }
 
-    /// A list has a million targets and a few drivers. heph keeps the list.
+    /// A list can have a million targets and only a few drivers, and heph keeps the list in memory.
     #[test]
     fn one_driver_name_is_one_text_in_a_list() {
         let page = |drivers: &[&str]| {
@@ -530,7 +533,7 @@ mod tests {
         assert_eq!(at.len(), 2, "each name is there once");
     }
 
-    /// Left out, it would be a target that vanishes from a query with no word.
+    /// If heph skipped such a target, it would be missing from a query without any message.
     #[test]
     fn a_listed_target_without_an_address_fails_the_page() {
         let good = pb::ListedTarget {

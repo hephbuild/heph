@@ -1,6 +1,6 @@
-//! Credential presenters: what each declares, what heph asks it, and what heph
-//! makes of its answers. All of it is one question and one answer. Every secret
-//! here is made up and says so.
+//! Credential presenters: what each declares, what heph asks it, and how heph
+//! reads its answers. Each call is one question and one answer. Every secret
+//! here is made up, and its text says so.
 
 use crate::driver::with;
 use crate::harness::Scenario;
@@ -20,12 +20,12 @@ pub fn presenter<'a>(
     Ok(&**found.with_context(|| format!("the script's presenter {name}"))?)
 }
 
-/// Every question, but for the declaration.
+/// Every question except the declaration.
 pub const ASKED: [&str; 7] = [
     "present", "requires", "check", "merge", "respond", "admit", "serve",
 ];
 
-/// Asks `p` question `op` with `req`.
+/// Asks `p` the question `op` with the request `req`.
 pub async fn ask(p: &dyn CredentialPresenter, op: &str, req: &Json) -> anyhow::Result<Json> {
     Ok(match op {
         "present" => p.present(&Plain::from_plain(req)?).await?.to_plain(),
@@ -44,7 +44,7 @@ pub fn config() -> Json {
     json!({"n": -1, "big": u64::MAX, "f": 1.5, "none": null, "list": [], "map": {"k": [true, "é"]}})
 }
 
-/// Material with every part of it there.
+/// Material with every part set.
 pub fn material() -> Json {
     json!({
         "fields": {"token": "made-up-secret é", "empty": ""},
@@ -55,7 +55,7 @@ pub fn material() -> Json {
     })
 }
 
-/// A setting of every type.
+/// One setting of each type.
 pub fn settings() -> Json {
     json!([
         {"name": "a", "ty": "String"}, {"name": "b", "ty": "Bool"}, {"name": "c", "ty": "Int"},
@@ -84,7 +84,7 @@ fn full_declaration() -> Json {
     })
 }
 
-/// A declaration whose optional parts are there, and have nothing in them.
+/// A declaration whose optional parts are present but empty.
 fn empty_declaration() -> Json {
     json!({
         "accepts": [{"name": ""}], "subdir": "", "env_claim": {"names": [], "claim": null, "why": ""},
@@ -93,7 +93,7 @@ fn empty_declaration() -> Json {
     })
 }
 
-/// Each question with every part of it there.
+/// The question `op` with every part set.
 pub fn full_request(op: &str) -> Json {
     match op {
         "present" => json!({
@@ -127,7 +127,7 @@ pub fn full_request(op: &str) -> Json {
     }
 }
 
-/// Each question with its optional parts there, and nothing in them.
+/// The question `op` with its optional parts present but empty.
 fn empty_request(op: &str) -> Json {
     match op {
         "present" => json!({"material": {"env_digest": ""}, "helper": {"command": "", "args": []},
@@ -138,7 +138,7 @@ fn empty_request(op: &str) -> Json {
     }
 }
 
-/// Each answer with every part of it there.
+/// The answer to `op` with every part set.
 fn full_answer(op: &str) -> Json {
     let response = json!({
         "status": 599, "headers": [["h", "a"], ["h", "made-up-secret"]], "body": "hex:ff00",
@@ -163,7 +163,7 @@ fn full_answer(op: &str) -> Json {
     }
 }
 
-/// Each answer with its optional parts there, and nothing in them.
+/// The answer to `op` with its optional parts present but empty.
 fn empty_answer(op: &str) -> Json {
     match op {
         "present" => json!({"sections": [{}], "netrc_file": ""}),
@@ -174,20 +174,22 @@ fn empty_answer(op: &str) -> Json {
     }
 }
 
-/// What the presenters of a scenario declare, are asked and answer.
+/// What the presenters of a scenario declare, what heph asks them, and what they
+/// answer.
 struct Says {
-    /// By the presenter: `full`, `empty`, and `""` for each of the rest.
+    /// The declaration of the presenter with this name.
     declares: fn(&str) -> Json,
-    /// A question by its kind: `full`, `empty`, and `""` for one that has only
-    /// what it can't be without.
+    /// The question of a kind, for an op. The kind is `full`, `empty`, or `""`
+    /// for a question with only its required parts.
     asks: fn(&str, &str) -> Json,
-    /// An answer, likewise of `full` or `empty`.
+    /// The answer of a kind, for an op. The kind is `full` or `empty`.
     answers: fn(&str, &str) -> Json,
 }
 
-/// Every question a presenter is asked, in full, with each optional part empty,
-/// and with nothing; every kind of failure; and one that panics each time.
-/// Much of it is what heph never has: see [`presenters_full`].
+/// Asks every question with every part set, with each optional part empty, and
+/// with nothing. Also covers every kind of failure, and a presenter that always
+/// panics. heph itself never sends many of these values. [`presenters_full`] has
+/// only the ones that heph does send.
 pub async fn presenters(link: &dyn Link) -> anyhow::Result<()> {
     let says = Says {
         declares: |of| match of {
@@ -209,22 +211,23 @@ pub async fn presenters(link: &dyn Link) -> anyhow::Result<()> {
     asks_all(link, s, &says).await
 }
 
-/// The listener of a declaration that has nothing in it.
+/// A listener declaration with every part empty.
 fn empty_listener() -> Json {
     json!({"headers": [], "body": false, "unreachable_hint": ""})
 }
 
-/// `presenters` with only what heph has: a presenter has every ability it is
-/// asked for, a field has a spelling, and a question is what heph asks.
+/// Like [`presenters`], but only with values that occur in heph. A presenter
+/// declares every ability that heph asks it for. Each accepted field has a
+/// spelling, and each question is one that heph asks.
 pub async fn presenters_full(link: &dyn Link) -> anyhow::Result<()> {
     let says = Says {
         declares: |of| match of {
             "full" => with(
                 &full_declaration(),
                 &json!({
-                    // Only one within heph can be.
+                    // Only a presenter inside heph can be templated.
                     "templated": false,
-                    // Its files and its keys say so.
+                    // `merged_files` and `config_keys` already say that it merges.
                     "merges": false,
                     "accepts": [
                         {"name": "token", "spellings": ["t", "tok"], "required": true, "hint": "h"},
@@ -232,7 +235,7 @@ pub async fn presenters_full(link: &dyn Link) -> anyhow::Result<()> {
                     ],
                 }),
             ),
-            // It is asked none of what it does not do.
+            // It declares no ability, and is asked no question.
             "does_less" => json!({
                 "accepts": [{"name": "a", "spellings": ["a"], "required": false, "hint": null}],
             }),
@@ -257,19 +260,19 @@ pub async fn presenters_full(link: &dyn Link) -> anyhow::Result<()> {
     asks_all(link, s, &says).await
 }
 
-/// The declaration of one that can be asked every question.
+/// The declaration of a presenter that heph can ask every question.
 pub fn able() -> Json {
     json!({
         "merges": true, "responds": true, "reads_request": true, "listener": empty_listener(),
     })
 }
 
-/// The listener of one that reads what it is asked.
+/// The listener of a presenter that reads the body of a request.
 pub fn reading_listener() -> Json {
     with(&empty_listener(), &json!({"body": true}))
 }
 
-/// The question `op` as heph asks it.
+/// The question `op` as heph asks it. For `kind`, see [`Says`].
 pub fn crossing_request(kind: &str, op: &str) -> Json {
     let address = json!({"credential": "//c:cred"});
     match (kind, op) {
@@ -277,7 +280,7 @@ pub fn crossing_request(kind: &str, op: &str) -> Json {
             &full_request(op),
             &json!({
                 "package": "c",
-                // One producer in two templates, one of them twice, and two in one.
+                // `//d:t` is in three templates, and `a` has two producers.
                 "config": with(&config(), &json!({
                     "a": "é ${read://d:t} and ${read://d:u@v=1}", "b": ["${read://d:t}"],
                     "again": "${read://d:t}", "plain": "$ {read} $${x}",
@@ -303,7 +306,7 @@ pub fn crossing_request(kind: &str, op: &str) -> Json {
             &full_request(op),
             &json!({"material": null, "material_error": null}),
         ),
-        // The plugin's side takes only the `settings` that are declared.
+        // The plugin's side accepts only the settings that [`settings`] declares.
         ("full", "requires") => {
             json!({"a": "é ${read://d:t}", "b": true, "c": -1, "d": ["é"], "e": "y"})
         }
@@ -325,7 +328,8 @@ pub fn crossing_request(kind: &str, op: &str) -> Json {
 }
 
 async fn asks_all(link: &dyn Link, s: Scenario, says: &Says) -> anyhow::Result<()> {
-    // One that panics as it declares itself, which is while heph loads it.
+    // A presenter that panics in its declaration, which heph reads as it loads
+    // the plugin.
     let panics = json!([{"panic": "the script says so"}]);
     let script = json!({"presenters": {"p": {"declaration": panics}}});
     s.got("load", s.load(link, &script, json!({})).map(|_| Json::Null));
@@ -402,7 +406,8 @@ async fn asks_all(link: &dyn Link, s: Scenario, says: &Says) -> anyhow::Result<(
     let without = json!({"material_error": "why there is none"});
     ask("says_nothing", "serve", &without).await?;
     ask("long", "respond", &with(&least("respond"), &long)).await?;
-    // `empty` has asked with a configuration that is null, which arrives as none.
+    // This configuration is an empty map. The `empty` question above has one with
+    // a null value.
     ask("full", "respond", &json!({"config": {}})).await?;
     // A path need not be UTF-8.
     let elsewhere = json!({"dir": "hex:2fff"});
@@ -410,7 +415,8 @@ async fn asks_all(link: &dyn Link, s: Scenario, says: &Says) -> anyhow::Result<(
         ask("full", op, &with(&least(op), &elsewhere)).await?;
     }
 
-    // A failure says the same whatever the question, but for where it happened.
+    // A failure reads the same for every question, except for where it happened.
+    // So two questions are enough for each kind of failure.
     for (name, _) in failing.iter().filter(|(name, _)| name != "fails") {
         for op in ["present", "check"] {
             ask(name, op, &least(op)).await?;

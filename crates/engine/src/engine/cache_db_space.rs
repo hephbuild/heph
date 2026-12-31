@@ -1,38 +1,43 @@
 //! Giving `cache.db`'s free pages back to the filesystem.
 //!
-//! Artifacts up to the spill threshold live inline in sqlite, so every
-//! `cache.history` trim deletes rows, and sqlite reuses the pages it frees but
+//! Artifacts up to the spill threshold are stored inline in sqlite, so every
+//! `cache.history` trim deletes rows. Sqlite reuses the pages it frees but
 //! never shrinks the file on its own. One measured cache was a 21 GB file
 //! holding 11.6 GiB of live data.
 //!
-//! Three pieces, all run on the cache's single writer connection (the writer
-//! thread, `local_cache_sqlite::writer_loop`), so they never race a cache write:
+//! There are three parts. All run on the cache's single writer connection (the
+//! writer thread, `local_cache_sqlite::writer_loop`), so they never race a cache
+//! write:
 //!
 //! - A database created by this binary has `auto_vacuum = INCREMENTAL` (set by
 //!   `migrate_schema`). On such a database the end of a request that trimmed
-//!   something runs [`MaintainKind::AfterTrim`]: when the [`ReclaimPolicy`] says
-//!   it is due, `PRAGMA incremental_vacuum` in bounded chunks, queued cache
-//!   writes committed between chunks, then `wal_checkpoint(TRUNCATE)`.
+//!   something runs [`MaintainKind::AfterTrim`]. When the [`ReclaimPolicy`] says
+//!   it is due, that runs `PRAGMA incremental_vacuum` in bounded chunks, commits
+//!   queued cache writes between chunks, then runs `wal_checkpoint(TRUNCATE)`.
 //! - `heph tool gc` runs [`MaintainKind::Gc`]: it converts a `NONE` database
 //!   (`auto_vacuum = INCREMENTAL` + `VACUUM`) when the disk has room for the
 //!   copies `VACUUM` makes, and vacuums an `INCREMENTAL` one fully.
 //! - Every outcome is a [`CompactReport`] with the file's [`CacheDbSpace`]
 //!   before and after, which `heph tool gc` prints.
 //!
-//! A conversion rewrites the whole file — minutes, on a large one — holding
-//! its write lock and the schema migration lock throughout. Meanwhile another
-//! heph process's cache writes wait: its writer retries the batches the lock
-//! keeps out for up to `local_cache_sqlite::WRITE_BUSY_RETRY_TOTAL` in all (see
-//! `commit_with_retry`), then gives each later one a single attempt until one
-//! commits. A batch dropped — at cache close, past that deadline, or on an
-//! error other than `SQLITE_BUSY` — is normally a miss: the residency probe
-//! catches a manifest without its blob. On a `--force` rebuild of a
-//! non-reproducible target whose revision already has rows, though, it can
-//! leave a mixed revision, the pre-existing gap documented in
-//! `Engine::cache_locally` (`local_cache.rs`). The conversion's temporary
-//! copy goes to sqlite's temp directory
-//! (`SQLITE_TMPDIR`, `TMPDIR`, then `/var/tmp`, `/usr/tmp`, `/tmp`), which on
-//! Linux may be a tmpfs, i.e. RAM; the free-space check counts that
+//! A conversion rewrites the whole file, which takes minutes on a large one. It
+//! holds the file's write lock and the schema migration lock throughout.
+//! Meanwhile the cache writes of another heph process wait. Its writer retries
+//! the batches that the lock keeps out for up to
+//! `local_cache_sqlite::WRITE_BUSY_RETRY_TOTAL` in all (see
+//! `commit_with_retry`). After that it gives each later batch a single attempt
+//! until one commits.
+//!
+//! A batch is dropped at cache close, past that deadline, or on an error other
+//! than `SQLITE_BUSY`. A dropped batch is normally a miss, because the residency
+//! probe catches a manifest without its blob. The exception is a `--force`
+//! rebuild of a non-reproducible target whose revision already has rows: there
+//! it can leave a mixed revision. `Engine::cache_locally` (`local_cache.rs`)
+//! documents that gap.
+//!
+//! The conversion's temporary copy goes to sqlite's temp directory
+//! (`SQLITE_TMPDIR`, `TMPDIR`, then `/var/tmp`, `/usr/tmp`, `/tmp`). On Linux
+//! that may be a tmpfs, which is RAM. The free-space check counts that
 //! filesystem as well as the cache's.
 //!
 //! Nothing here reaches a hash or a cache key: it moves pages, never rows.
@@ -58,10 +63,10 @@ pub(crate) const RECLAIM_CAP_PERCENT: u64 = 25;
 /// Pages freed per `incremental_vacuum` transaction, in bytes. Each chunk is its
 /// own transaction, and queued cache writes commit between two of them.
 pub(crate) const RECLAIM_CHUNK_BYTES: u64 = 64 * MIB;
-/// How long one end-of-request reclaim may run. It is charged to the
-/// background drain that gates process exit, so it stops at the first chunk
-/// boundary past this; the rest is taken by the next request (the interval
-/// only restarts once a vacuum completes).
+/// How long one end-of-request reclaim may run. Process exit waits for it, in
+/// the background drain, so it stops at the first chunk boundary past this. The
+/// next request takes the rest: the interval only restarts once a vacuum
+/// completes.
 pub(crate) const RECLAIM_TIME_BUDGET: Duration = Duration::from_secs(5);
 /// The writer connection's `journal_size_limit`: after a large batch or a
 /// vacuum, the WAL is truncated back to this when it is next reset rather than
@@ -74,8 +79,8 @@ pub(crate) const JOURNAL_SIZE_LIMIT_BYTES: u64 = 64 * MIB;
 pub(crate) const WRITER_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a `wal_checkpoint(TRUNCATE)` after a vacuum waits for readers still
 /// on an older snapshot, at the end of a request and in `heph tool gc` alike.
-/// The end-of-request one runs in the exit drain; a checkpoint that cannot
-/// finish is not an error, and the next one takes the rest.
+/// It is short because process exit waits for the end-of-request one. A
+/// checkpoint that cannot finish is not an error: the next one takes the rest.
 const CHECKPOINT_BUSY: Duration = Duration::from_secs(1);
 /// Headroom `heph tool gc` keeps on top of what a conversion `VACUUM` writes:
 /// this, or a tenth of it, whichever is larger.
@@ -155,8 +160,8 @@ pub enum CompactAction {
     /// fit.
     SkippedNeedsSpace { short: Vec<SpaceShortfall> },
     /// A `NONE` database was left as is: the migration lock could not be
-    /// taken — another process holds it, i.e. is migrating or converting the
-    /// same database, or the lock file failed. `reason` is that error.
+    /// taken. Either another process holds it, to migrate or convert the same
+    /// database, or the lock file failed. `reason` is that error.
     SkippedLocked { reason: String },
 }
 
@@ -316,8 +321,8 @@ pub(crate) fn space(conn: &Connection, db_path: &Path) -> Result<CacheDbSpace> {
 
 /// Free pages to `incremental_vacuum` in chunks of `chunk_bytes`, until none
 /// are left (`Ok(true)`) or `keep_going` says stop (`Ok(false)`). Between two
-/// chunks `between` runs on the connection — the writer commits queued cache
-/// writes there — and returns false to abandon (the cache is closing).
+/// chunks `between` runs on the connection: the writer commits queued cache
+/// writes there. It returns false to stop the vacuum (the cache is closing).
 fn incremental(
     conn: &mut Connection,
     chunk_bytes: u64,
@@ -336,9 +341,9 @@ fn incremental(
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("starting an incremental_vacuum transaction")?;
-        // Stepped to completion: each step of `incremental_vacuum(N)` frees
-        // one page, so `execute_batch` (one step) freed one page per chunk.
-        // `pragma` iterates the statement's rows until SQLITE_DONE.
+        // Each step of `incremental_vacuum(N)` frees one page. `execute_batch`
+        // does a single step, so it would free one page per chunk. `pragma`
+        // iterates the statement's rows until SQLITE_DONE.
         tx.pragma(None, "incremental_vacuum", chunk_pages, |_| Ok(()))
             .context("running PRAGMA incremental_vacuum")?;
         tx.commit()
@@ -482,9 +487,9 @@ fn note(notes: &mut Vec<String>, what: &str, e: &anyhow::Error) {
 }
 
 /// The steps after a pass moved pages: truncate the WAL, and record the
-/// vacuum when it `complete`d. Neither undoes the pass, so a failure is a
-/// note, not an error: without the checkpoint the next one takes the WAL,
-/// without the sidecar the next request may vacuum again.
+/// vacuum if it is `complete`. A failure of either does not undo the pass, so it
+/// is a note, not an error. Without the checkpoint, the next one takes the WAL.
+/// Without the sidecar, the next request may vacuum again.
 fn finish(conn: &Connection, db_path: &Path, complete: bool, notes: &mut Vec<String>) {
     if let Err(e) = checkpoint_truncate(conn, CHECKPOINT_BUSY) {
         note(notes, "truncating the WAL", &e);
@@ -585,12 +590,12 @@ impl ConvertPlacement {
 /// database, which the closing checkpoint folds back. The old file is only
 /// shrunk at the end, so neither write can reuse its space.
 ///
-/// The temp copy lands wherever sqlite's temp directory is, and on Linux that
-/// is often a tmpfs, i.e. RAM: then the check is against the tmpfs's free
-/// space, and a conversion too large for it is skipped and says so. sqlite
-/// has no per-connection setting to move it next to the database —
-/// `PRAGMA temp_store_directory` and `SQLITE_TMPDIR` are process-global —
-/// so `SQLITE_TMPDIR` set for the gc command is the way to point it elsewhere.
+/// The temporary copy goes to sqlite's temp directory. On Linux that is often a
+/// tmpfs, which is RAM. The check is then against the tmpfs's free space, and a
+/// conversion too large for it is skipped and says so. sqlite has no
+/// per-connection setting to move the copy next to the database:
+/// `PRAGMA temp_store_directory` and `SQLITE_TMPDIR` are process-global. To
+/// put it elsewhere, set `SQLITE_TMPDIR` for the gc command.
 fn convert_shortfall(
     placement: &ConvertPlacement,
     live_bytes: u64,
@@ -780,8 +785,8 @@ mod tests {
         }
     }
 
-    /// A vacuum whose sidecar cannot be written still reports the vacuum —
-    /// the pages moved — with the failure as a note, not an error.
+    /// A vacuum whose sidecar cannot be written still reports the vacuum,
+    /// because the pages moved. The failure is a note, not an error.
     #[test]
     fn an_unwritable_sidecar_still_reports_the_vacuum() -> Result<()> {
         let dir = tempfile::tempdir()?;

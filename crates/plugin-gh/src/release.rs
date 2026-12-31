@@ -1,16 +1,17 @@
 //! `heph.gh.release_asset(...)`: a GitHub release asset as a target.
 //!
 //! The function does no HTTP of its own. It **declares** targets for the
-//! calling package: an `http_fetch` of the asset's download URL, and — with
-//! `extract = True` — an `archive.extract` (the builtin `archive` plugin's
-//! driver, `docs/ARCHIVE.md`) that unpacks it. Fetching, pinning
-//! (`sha256`) and caching are `http_fetch`'s, exactly as if the BUILD file had
-//! written the `target(...)` calls. See `docs/GH_RELEASES.md`.
+//! calling package: an `http_fetch` of the asset's download URL. With
+//! `extract = True` it also declares an `archive.extract` (the builtin
+//! `archive` plugin's driver, `docs/ARCHIVE.md`) that unpacks the asset.
+//! `http_fetch` does the fetching, pinning (`sha256`) and caching, exactly as
+//! if the BUILD file had written the `target(...)` calls. See
+//! `docs/GH_RELEASES.md`.
 //!
 //! With `credentials` (a private repository) the asset cannot be fetched from
-//! its download URL, which takes no token: it is fetched from the API by id,
+//! its download URL, which takes no token. It is fetched from the API by id,
 //! and the id is only known at run. So the function declares three targets,
-//! and the network stays in `http_fetch`:
+//! and only `http_fetch` uses the network:
 //!
 //! 1. `<name>_release`: `http_fetch` of the release JSON
 //!    (`GET {api_url}/repos/{repo}/releases/tags/{tag}`), with the credentials,
@@ -58,19 +59,23 @@ pub const GITHUB_API_URL: &str = "https://api.github.com";
 ///
 /// It is cached **locally only** unless the call's `cache` is a dict that says
 /// `"remote": True`. Otherwise it takes the call's `enabled` and `history` and
-/// stays local (`cache = False` still turns it off). The JSON holds more than the asset
-/// it leads to: the release notes, every asset's name, size and id, and the
-/// uploaders' logins. In the remote cache, anyone who can read that cache can
-/// read those.
+/// stays local (`cache = False` still turns it off). The JSON also holds the
+/// release notes, every asset's name, size and id, and the uploaders' logins.
+/// In the remote cache, anyone who can read that cache can read those.
 ///
 /// Its key is the tag, not the bytes: a cached copy keeps naming the asset id
-/// it was fetched with. An asset uploaded again under the same name gets a new
-/// id, so the asset fetch 404s; an asset uploaded after the JSON was cached is
-/// missing from it, so `<name>_url` fails. Both errors say
-/// `heph run --force //<pkg>:<name>_release` (the asset fetch's through its
-/// `refresh`), which refetches it and overwrites the cached copy: in the remote
-/// cache too from a machine that writes the remote cache; a read-only client
-/// refreshes only its own.
+/// it was fetched with. This copy can be stale in two ways:
+///
+/// - An asset uploaded again under the same name gets a new id, so the asset
+///   fetch fails with a 404.
+/// - An asset uploaded after the JSON was cached is missing from it, so
+///   `<name>_url` fails.
+///
+/// Both errors say `heph run --force //<pkg>:<name>_release` (the asset
+/// fetch's through its `refresh`). That command fetches the JSON again and
+/// overwrites the cached copy. It also overwrites the copy in the remote cache
+/// when the machine writes to that cache. A read-only client refreshes only
+/// its own copy.
 pub const RELEASE_SUFFIX: &str = "_release";
 
 /// Suffix of the `asset_url` target declared with `credentials`.
@@ -508,9 +513,9 @@ impl FromSpecValue for ExecutableArg {
     }
 }
 
-/// What a wrong `executable` value is told, word for word what
-/// `archive.extract`'s says (`crates/plugin-archive/src/extract.rs`): the
-/// one option, two entry points.
+/// The error for an `executable` value of the wrong type. It has the same
+/// words as the error of `archive.extract`
+/// (`crates/plugin-archive/src/extract.rs`), because the option is the same.
 const EXECUTABLE_TYPE_ERROR: &str =
     "`executable` must be a bool, a glob pattern or a list of glob patterns";
 
@@ -633,8 +638,8 @@ fn release_asset(plugin: &str, pkg: &str, args: &FnArgs) -> anyhow::Result<FnOut
             ..c
         })
     });
-    // Forwarded only when passed, so a call without it declares for the asset
-    // and the extract what it did before the argument existed.
+    // Forwarded only when passed. A call without it declares the same asset and
+    // extract targets as a plugin version that does not have the argument.
     let cache = cache.map(cache_value);
     let cfg = &ReleaseConfig::new(
         server_url.as_deref().unwrap_or(DEFAULT_SERVER_URL),
@@ -1396,9 +1401,10 @@ mod tests {
             .unwrap_or_else(|| panic!("no target {name}: {:?}", out.targets()))
     }
 
-    /// With credentials: the release lookup (uncached, API headers), the
-    /// `asset_url` over it, and the asset fetched from the URL it resolves to,
-    /// as bytes. The credentials go to both fetches and nowhere else.
+    /// With credentials, the call declares three targets: the release lookup
+    /// (cached locally only, with the API headers), the `asset_url` that reads
+    /// it, and the fetch of the asset, as bytes, from the URL that target
+    /// writes. The credentials go to both fetches and nowhere else.
     #[test]
     fn with_credentials_it_fetches_through_the_api() {
         let out = call(&with(&[
@@ -1470,9 +1476,9 @@ mod tests {
         );
     }
 
-    /// `cache` reaches every target that stores something — the release JSON,
-    /// the fetched archive and the unpacked tree — and not `<name>_url`, which
-    /// is never cached. The asset and the extract take it as passed, and carry
+    /// `cache` reaches every target that stores something: the release JSON,
+    /// the fetched archive and the unpacked tree. It does not reach
+    /// `<name>_url`, which is never cached. The asset and the extract take it as passed, and carry
     /// no `cache` key without it. The release JSON takes its `enabled` and
     /// `history`, but goes to the remote cache only when the call writes
     /// `"remote": True`: `True` or `{"history": 3}` leave it local-only.

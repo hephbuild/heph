@@ -1,17 +1,15 @@
-//! The one choke point a failure goes through to become a [`FailureRecord`]
-//! (D7b): what every renderer, `--json` and the failure slot read in place of
-//! the error chain.
+//! Every failure becomes a [`FailureRecord`] here. Every renderer, `--json`
+//! and the failure slot read the record in place of the error chain.
 //!
 //! [`compact`] takes the culprit's error once, when the request records it,
-//! and keeps only what the caps allow. The order is the contract (I7, E5):
-//! every text is **scrubbed first** of the secrets the request handed the
-//! culprit (its credentials' material; a resolved deferred value is not a
-//! secret, U20), and only
-//! then escaped and cut. Cutting first could leave a secret's prefix on the
-//! near side of the cut, where no later scrub would recognise it.
+//! and keeps only what the caps allow. The order is the contract: every text
+//! is **scrubbed first** of the secrets the request handed the culprit, and
+//! only then escaped and cut. Cutting first could leave the prefix of a secret
+//! before the cut, where no later scrub would recognise it. The secrets are
+//! the material of its credentials. A resolved deferred value is not a secret.
 //!
-//! Nothing here reaches a hash (I1): the record is built from the error after
-//! the run, and [`Scrub`] lives on the request, never on a def.
+//! Nothing here reaches a hash: the record is built from the error after the
+//! run, and [`Scrub`] lives on the request, never on a def.
 
 use crate::engine::credential::{ClientUnreachable, NoApplicableSourceError, ProducerRunFailed};
 use crate::engine::failure_slot::{FailureSlot, RunStreamed};
@@ -37,9 +35,9 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 /// The secret values a failure's text is scrubbed of before it is recorded:
-/// the credential material a run was handed, and nothing else: only what heph
-/// knows for sure is a secret is scrubbed (U20). Request-scoped (it lives on the `RequestState`), never on a def, so
-/// nothing about it reaches a hash.
+/// the credential material a run was handed, and nothing else. Only what heph
+/// knows for sure is a secret is scrubbed. It lives on the `RequestState`,
+/// never on a def, so nothing about it reaches a hash.
 ///
 /// Each is scrubbed in every form an error or an event can have it in
 /// ([`encoded_forms`](hplugin_runtime::logs::encoded_forms)).
@@ -52,8 +50,8 @@ pub struct Scrub {
     /// values and their forms, so none is encoded once more.
     live: Vec<String>,
     /// The scrubber over all of them, built on first use and dropped by every
-    /// change (FQ-15), so a `Scrub` used more than once builds it once: the
-    /// request's union, which every failure event's text is scrubbed with
+    /// change. The request's union is used many times: the text of every
+    /// failure event is scrubbed with it
     /// ([`RequestStateData::scrub_event_text`](crate::engine::request_state::RequestStateData::scrub_event_text)).
     needles: OnceLock<Option<Arc<Needles>>>,
 }
@@ -100,9 +98,9 @@ impl Scrub {
     }
 
     /// Also scrub what `live`, the process's own table of secrets
-    /// ([`live_needles`](hplugin_runtime::logs::live_needles)), scrubs. In one
-    /// scrubber with the rest, so a value that begins like a longer one of
-    /// the other set leaves no half of it behind.
+    /// ([`live_needles`](hplugin_runtime::logs::live_needles)), scrubs. One
+    /// scrubber holds both sets. With two, a value that is the start of a
+    /// longer value in the other set would leave the rest of it in the text.
     pub(crate) fn extend_live(&mut self, live: Option<&Needles>) {
         let values = live.into_iter().flat_map(Needles::values);
         let values = values.map(|v| String::from_utf8_lossy(v).into_owned());
@@ -149,7 +147,7 @@ impl fmt::Debug for Scrub {
 
 /// `s` with every scrubbed value replaced, through the same scrubber the run
 /// log's tee uses (one scrubber, as `hdriver_support::redact` asks). `s`
-/// itself, uncopied, when there is nothing to scrub (FQ round 2).
+/// itself, uncopied, when there is nothing to scrub.
 fn scrub_text<'s>(needles: Option<&Arc<Needles>>, s: &'s str) -> Cow<'s, str> {
     let Some(needles) = needles else {
         return Cow::Borrowed(s);
@@ -158,39 +156,43 @@ fn scrub_text<'s>(needles: Option<&Arc<Needles>>, s: &'s str) -> Cow<'s, str> {
 }
 
 /// `s` scrubbed of the credential material this process holds
-/// ([`live_needles`](hplugin_runtime::logs::live_needles)), where there is no
-/// request, whose own values
+/// ([`live_needles`](hplugin_runtime::logs::live_needles)). It is for a caller
+/// without a request. With one,
 /// [`known_scrub`](crate::engine::request_state::RequestStateData::known_scrub)
-/// has too.
+/// also has the request's own values.
 pub(crate) fn scrub_live(s: &str) -> Cow<'_, str> {
     scrub_text(hplugin_runtime::logs::live_needles().as_ref(), s)
 }
 
 /// What a `warn` or louder log line on a target's failure path prints for
-/// `e` (P21): its chain scrubbed of `scrub`, then on one line (control
-/// escaped) and within the record's message cap — the order [`compact`]
-/// keeps. The raw chain is the caller's to log at `debug`, and only there:
-/// a `warn` line reaches the same terminal the record does.
+/// `e`. Its chain is scrubbed of `scrub` first, then put on one line (control
+/// characters escaped) and cut to the record's message cap, as in [`compact`].
+/// The caller may log the raw chain at `debug`, and only there: a `warn` line
+/// reaches the same terminal the record does.
 pub(crate) fn log_line(e: &anyhow::Error, scrub: &Scrub) -> String {
     scrub_line(&format!("{e:#}"), scrub)
 }
 
 /// `text` scrubbed of `scrub`, then control-escaped and within the record's
 /// message cap: [`log_line`] for a text already formatted, such as an
-/// event's `error` (I7).
+/// event's `error`.
 pub(crate) fn scrub_line(text: &str, scrub: &Scrub) -> String {
     let scrubbed = scrub_text(scrub.needles().as_ref(), text);
     bound_text(&scrubbed, hcore::diagnostic::MESSAGE_CAP, &mut false)
 }
 
-/// What the typed errors on `e`'s chain say to do about it, in the order a
-/// record lists them after its diagnostic's own: a builtin driver's hints
-/// about its run, what the engine saw beside it (a credential's refresh
-/// ahead failed, R-I8), a sign-in's command, a fresh invocation ID, how to
-/// break a credential loop, the fix that fits why material lapsed before its
-/// run started (after the sign-in that renews a lapsed source's session,
-/// when one does), and a
-/// sign-in that may repair a failed source.
+/// What the typed errors on `e`'s chain say to do about it. A record lists
+/// them after its diagnostic's own hints, in this order:
+///
+/// 1. a builtin driver's hints about its run;
+/// 2. what the engine saw beside the run, such as a credential whose refresh
+///    ahead of its expiry failed;
+/// 3. the command of a sign-in;
+/// 4. a fresh invocation ID;
+/// 5. how to break a credential loop;
+/// 6. for material that lapsed before its run started, the sign-in that renews
+///    the source's session, when one does, then the fix that fits the reason;
+/// 7. a sign-in that may repair a failed source.
 ///
 /// When `heph auth login` already signed in to a credential and it still
 /// fails ([`SignedInAndStillFails`]), no hint offers that credential's
@@ -212,7 +214,7 @@ pub fn chain_hints(e: &anyhow::Error) -> Vec<Hint> {
     if let Some(h) = downcast_chain_ref::<hplugin::diagnostic::HintFrame>(e) {
         hints.extend(h.0.iter().cloned());
     }
-    // The command is a hint of its own, never glued to the sentence.
+    // The command is a hint of its own, never part of the message.
     if let Some(a) = sign_in_frame::<AuthRequiredError>(e, still_fails, |a| &a.addr) {
         hints.push(a.hint());
     }
@@ -244,8 +246,8 @@ pub fn chain_hints(e: &anyhow::Error) -> Vec<Hint> {
 }
 
 /// The `T` on `e`'s chain whose sign-in hint [`chain_hints`] offers: the
-/// first, as ever, or with `still_fails` the first for another credential
-/// than the one signing in to did not repair (a parent its source needs).
+/// first one. With `still_fails`, signing in to that credential did not help,
+/// so it is the first for another credential (a parent its source needs).
 fn sign_in_frame<'e, T: std::error::Error + Send + Sync + 'static>(
     e: &'e anyhow::Error,
     still_fails: Option<&crate::engine::credential::SignedInAndStillFails>,
@@ -268,13 +270,12 @@ fn sign_in_frame<'e, T: std::error::Error + Send + Sync + 'static>(
 /// A failure that reached this request as another request's recorded
 /// [`TargetFailure`] (surfaced at that request's top) is that failure's own
 /// record, marked `surface_top`, scrubbed and bounded again here: the facts
-/// it carries are the inner run's, which this chain no longer holds.
+/// it carries are the inner run's, which this chain does not hold.
 ///
 /// What failed after the exit ([`is_after_exit_frame`]) is never in the
-/// record's message, with a diagnostic or without: it is in its typed
-/// fields alone (`left_behind.outputs_not_kept`, the write-back's `cause`
-/// and `detail`), which every renderer says in a row or a line of its own,
-/// once (U43).
+/// record's message, with a diagnostic or without. It is only in the typed
+/// fields `left_behind.outputs_not_kept` and the write-back's `cause` and
+/// `detail`. Every renderer shows those once, in a row or a line of their own.
 ///
 /// `path` is left empty: the request fills it.
 pub(crate) fn compact(
@@ -286,12 +287,13 @@ pub(crate) fn compact(
     compact_as(e, Some(culprit), Some(entry), scrub)
 }
 
-/// [`compact`], against `culprit` when there is one, entered through
-/// `entry` when there is one: a keep-going walk's skip of a package or of a
-/// provider's package listing, whose chain may blame no target and no file
-/// (S1). With no culprit the record has no `addr` and no `file`, and with
-/// no entry its `entry` is empty; with no diagnostic and no engine frame
-/// its stage is [`Stage::Eval`], a provider reading the workspace.
+/// [`compact`], where the culprit and the entry may both be missing. A
+/// keep-going walk that skips a package, or a provider's package listing, has
+/// a chain that may blame no target and no file.
+///
+/// With no culprit the record has no `addr` and no `file`. With no entry its
+/// `entry` is empty. With no diagnostic and no engine frame its stage is
+/// [`Stage::Eval`], a provider reading the workspace.
 pub(crate) fn compact_as(
     e: &anyhow::Error,
     culprit: Option<&Culprit>,
@@ -313,9 +315,9 @@ pub(crate) fn compact_as(
     let found = find_diagnostic(e);
     let raised = found.is_some();
     let (exit, timed_out) = exec_facts(e);
-    // A process that ended with no diagnostic of its driver's has its end
-    // said as every renderer's header says it (`exit status 3`, `killed by
-    // signal 9 (SIGKILL)`, `timed out after 1s (its timeout)`), not as the
+    // A process can end without a diagnostic from its driver. The record then
+    // words the end as every renderer's header does (`exit status 3`, `killed
+    // by signal 9 (SIGKILL)`, `timed out after 1s (its timeout)`), not as the
     // chain's `process exited with status …`. Only the engine's words are
     // replaced: a timeout, and a local child's status. A cdylib's failure
     // message is the plugin's own text (a Go test's `--- FAIL` lines), and
@@ -334,8 +336,8 @@ pub(crate) fn compact_as(
         .filter(|m| culprit.and_then(Culprit::target) == Some(&m.declarer));
     let frame = hplugin::diagnostic::innermost_stage_frame(e);
     let mut diagnostic = match found {
-        // The frames under it are what it rests on (a plugin's host-callback
-        // failure: the host's own words), each kept as a cause.
+        // Each frame under it is kept as a cause. For a plugin's host callback
+        // that failed, those frames are the host's own words.
         Some(d) => {
             let (kept, more) = diagnostic_causes_bounded(e, CAUSES_CAP);
             causes = kept;
@@ -343,8 +345,8 @@ pub(crate) fn compact_as(
             d.clone()
         }
         None => {
-            // A dependent blamed for an input that does not exist stopped
-            // linking its inputs; the innermost frame is the input's
+            // A dependent blamed for an input that does not exist failed while
+            // it linked its inputs. The innermost frame is the input's
             // `get_def`, which would read as a parse failure.
             let stage = if missing_dep.is_some() {
                 Stage::Link
@@ -384,7 +386,7 @@ pub(crate) fn compact_as(
     );
     rec.entry = entry.map(Addr::format).unwrap_or_default();
     rec.causes = causes;
-    // What the run's refresh-ahead timer did before it failed (R-D12).
+    // What the run's refresh-ahead timer did before the run failed.
     if let Some(r) = downcast_chain_ref::<hplugin::diagnostic::RefreshEventsFrame>(e) {
         let skip = r.0.len().saturating_sub(hcore::failure::REFRESH_EVENTS_CAP);
         rec.credential_refresh = r.0.iter().skip(skip).cloned().collect();
@@ -418,8 +420,8 @@ pub(crate) fn compact_as(
         );
         rec.credential_walk = Some(walk_data(none));
     }
-    // The presenter's remedy ends the message already: it is not a hint row
-    // too, which a box would print twice.
+    // The message already ends with the presenter's remedy. As a hint too, a
+    // box would print it twice.
     rec.client_unreachable =
         downcast_chain_ref::<ClientUnreachable>(e).map(client_unreachable_data);
     rec.plugin_feature_absent =
@@ -455,9 +457,8 @@ pub(crate) fn compact_as(
             )
         });
         // A record names the first written paths and counts the rest, when
-        // the slot's `fixes.txt` lists them all (I8, CQ-5). Without that
-        // list every path stays: a restore hint naming fewer would leave
-        // files behind.
+        // the slot's `fixes.txt` lists them all. Without that list every path
+        // stays: a restore hint that names fewer would leave files behind.
         if let Some(hcore::events::FixesData::Written {
             paths,
             list: Some(_),
@@ -475,31 +476,31 @@ pub(crate) fn compact_as(
             lines: slot.log_lines,
             memory_tail: log.memory_tail().map(|t| t.text.clone()),
         });
-        // The slot already cut the in-memory tail to the record cap (E2):
-        // `bound` sees it within the cap, so the cut is said here.
+        // The slot already cut the in-memory tail to the record cap. `bound`
+        // sees a tail within the cap, so the cut is recorded here.
         if slot.log.as_ref().is_some_and(FailureLog::memory_cut) {
             rec.diagnostic.truncated = true;
         }
         // A material run's log never reaches the disk, so `heph log` has
-        // none to read: the record says so now, for every box that reads
-        // it. Otherwise only the target's own scope asks, and a producer
-        // its consumer reached has none, so the box printed as it failed
-        // had no `log:` row while the report's did.
+        // none to read. The record says so here, for every box that reads it.
+        // Otherwise only the target's own scope asks, and a producer that a
+        // consumer reached has none: the box printed as it failed would have
+        // no `log:` row while the report's box has one.
         if slot.material
             && let Some(left) = rec.left_behind.as_mut()
         {
             left.log_readable = Some(false);
         }
     }
-    // What failed after the exit, typed on the chain: what a streamed run
-    // tells in lines of its own (U43). Scrubbed and capped below.
+    // What failed after the exit, typed on the chain. A streamed run shows it
+    // in lines of its own. Scrubbed and capped below.
     if let Some(why) = hplugin::error::failure_out_not_kept(e) {
         rec.left_behind.get_or_insert_default().outputs_not_kept = why.to_vec();
     }
     // Only under a reason the line explains: a refusal under the moved
     // source, an error under the failed write. Under `--frozen` (or a
-    // signal) nothing was attempted, so a collect's error is not put under
-    // it (CQ M1), and the record does not say it.
+    // signal) nothing was attempted, so the record leaves out a collect's
+    // error.
     if let Some(why) = downcast_chain_ref::<hplugin::error::FixesNotWrittenWhy>(e)
         && downcast_chain_ref::<FailureSlot>(e).is_some_and(|s| {
             matches!(
@@ -514,8 +515,8 @@ pub(crate) fn compact_as(
             rec.left_behind.as_mut().and_then(|l| l.fixes.as_mut())
     {
         *detail = why.detail().to_vec();
-        // A newer plugin's kind this build does not know: the slot's
-        // `WriteFailed` was inferred from the line's presence alone, so the
+        // A newer plugin can send a kind this build does not know. The slot
+        // inferred `WriteFailed` only from the presence of the line, so the
         // record says the cause is unknown and gets the generic row.
         if matches!(why, hplugin::error::FixesNotWrittenWhy::Unknown(_))
             && *cause == Some(hcore::events::NotWrittenCause::WriteFailed)
@@ -558,7 +559,7 @@ fn client_unreachable_data(refused: &ClientUnreachable) -> ClientUnreachableData
             ClientUnreachableData::HELPER_SOCKET,
             path.display().to_string(),
         ),
-        // A kind this heph does not name: the record says the endpoint as
+        // A kind this heph does not name: the record words the endpoint as
         // the message does.
         other => ("other", other.to_string()),
     };
@@ -640,15 +641,15 @@ pub(crate) fn process_ended(e: &anyhow::Error) -> bool {
 }
 
 /// What a terminal wrapper is told of `addr`'s run the moment its process
-/// failed (D6.1c): a record holding the addr, the exit, the timeout and the
-/// diagnostic as [`compact`] will record them (it is compact's, scrubbed of
-/// `scrub`), [`FailedIn::Exec`]. Enough for the line a streamed run gets
-/// (`tui::failure_report::streamed_exec_line`), which shows a driver's own
-/// diagnostic and hints, since no box will. Its message, like every
-/// record's, leaves out what failed after the exit
-/// ([`is_after_exit_frame`]): the record's lines of its own tell that, once
-/// (U43, CQ B1). `None` when the run failed some other way, or was stopped:
-/// a stop is no failure.
+/// failed. The record holds the addr, the exit, the timeout,
+/// [`FailedIn::Exec`] and the diagnostic, which [`compact`] made and scrubbed
+/// of `scrub`. That is enough for the line a streamed run gets
+/// (`tui::failure_report::streamed_exec_line`). The line shows a driver's own
+/// diagnostic and hints, because no box will.
+///
+/// Its message, like every record's, leaves out what failed after the exit
+/// ([`is_after_exit_frame`]): separate lines tell that, once. `None` when the
+/// run failed some other way, or was stopped: a stop is no failure.
 pub(crate) fn exec_failure(addr: &Addr, e: &anyhow::Error, scrub: &Scrub) -> Option<FailureRecord> {
     if hplugin::error::is_cancelled(e) {
         return None;
@@ -671,29 +672,32 @@ pub(crate) fn exec_failure(addr: &Addr, e: &anyhow::Error, scrub: &Scrub) -> Opt
 
 /// `e`'s cause as one message: each frame
 /// [`cause_frames`](hplugin::diagnostic::cause_frames) reads, whole, joined
-/// by `: `. No frame is cut against the next one's text (R6-6): a frame that
-/// embeds its source's text says it again, beside the source's own frame.
-/// An aggregate is said as `{n} errors` and its members pushed onto `causes` (each
-/// one's [`member_cause`]), in input order: only the first
-/// [`CAUSES_CAP`] are formatted, and the rest are counted into `more` (CQ-6).
-/// An aggregate of thousands is said in 16 formats, not thousands.
+/// by `: `. No frame is cut against the next one's text: a frame that embeds
+/// its source's text says it again, beside the source's own frame.
+///
+/// An aggregate is worded `{n} errors`, and its members are pushed onto
+/// `causes` (each one's [`member_cause`]) in input order. Only the first
+/// [`CAUSES_CAP`] are formatted, and the rest are counted into `more`, so an
+/// aggregate of thousands does not cost thousands of formats.
 ///
 /// With `end`, the process-exit frame itself (a local [`ProcessFailed`] or
-/// the engine's timeout) is said as `end`, once, and every other frame is
-/// kept: what a driver or a wrapper said about the failure (a write-back
-/// refused, the remedy a driver layers over the exit) stays beside it.
+/// the engine's timeout) is worded as `end`, once. Every other frame is kept
+/// beside it: what a driver or a wrapper said about the failure, such as a
+/// refused write-back or a remedy a driver adds to the exit.
 ///
 /// A frame that names `culprit` as its own subject, typed ([`RevisionChangedError`]),
-/// is said without it: the record names the culprit already.
+/// is worded without it: the record names the culprit already.
 ///
-/// A frame naming what failed after the exit ([`is_after_exit_frame`]) is
-/// left out: the record carries it typed (U43). So is a not-found a
-/// [`MissingDep`] on `e` already says ([`MissingDep::says`]).
+/// These frames are left out:
 ///
-/// So is every frame above a credential producer culprit's own run
-/// ([`ProducerRunFailed`] naming `culprit`): they are the way its consumer
-/// reached it (`credential K via target(<culprit>)`), which the record's
-/// path says, as the frames above a failing dependency's run say nothing.
+/// - One that names what failed after the exit ([`is_after_exit_frame`]): the
+///   record carries it typed.
+/// - A not-found that a [`MissingDep`] on `e` already says
+///   ([`MissingDep::says`]).
+/// - Every frame above the run of a culprit that is a credential producer
+///   ([`ProducerRunFailed`] naming `culprit`). They tell how its consumer
+///   reached it (`credential K via target(<culprit>)`), which the record's
+///   path says.
 fn own_message(
     e: &anyhow::Error,
     culprit: Option<&Culprit>,
@@ -733,15 +737,15 @@ fn own_message(
             {
                 changed.what()
             } else if let Some(none) = f.downcast_ref::<NoApplicableSourceError>() {
-                // The walk is the record's `credential_walk`, drawn from
-                // there: the message keeps its sentence alone.
+                // Renderers draw the walk from the record's
+                // `credential_walk`: the message keeps only its sentence.
                 none.headline()
             } else if let Some(get) = f.downcast_ref::<crate::engine::discovery::InProvider>()
                 && get.target.is_some()
                 && culprit.and_then(Culprit::target) == get.target.as_ref()
             {
                 // ``resolving target `<culprit>` ``: the box's header names
-                // the address, so the message does not again (STAGE-01).
+                // the address, so the message does not repeat it.
                 String::new()
             } else {
                 f.error().to_string()
@@ -752,22 +756,21 @@ fn own_message(
         .collect();
     let mut said_end = false;
     let mut parts = Vec::with_capacity(frames.len());
-    // The same words without the end, kept apart as the message is made:
-    // what a renderer whose header says the end shows (R6-9).
+    // The same words without the end, for a renderer whose header already
+    // says the end.
     let mut beside_end = Vec::with_capacity(frames.len());
     for (text, is_end) in &frames {
         if *is_end && let Some(end) = end {
             // A second exit frame (a timeout over the killed child's
-            // status) says nothing the first did not.
+            // status) adds nothing to the first.
             if !said_end {
                 parts.push(end);
                 said_end = true;
             }
             continue;
         }
-        // Each frame whole: a frame that embeds its source's text says it
-        // again, beside the source's own frame. Nothing is cut by comparing
-        // one frame's text with another's.
+        // Each frame whole: nothing is cut by comparing one frame's text with
+        // another's.
         parts.push(text);
         beside_end.push(text.as_str());
     }
@@ -782,8 +785,8 @@ fn own_message(
     }
 }
 
-/// What [`own_message`] said: the message, and where the process end is in
-/// it, known from the frame the end replaced, never read back from the text.
+/// What [`own_message`] returns: the message, and where the process end is in
+/// it. That place comes from the frame the end replaced, never from the text.
 struct OwnMessage {
     message: String,
     end: EndIn,
@@ -831,8 +834,8 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         cancelled: _,
         surface_top: _,
         streamed: _,
-        // Addresses, file names, typed outcomes and times (R-D12): the
-        // timer's events carry no material.
+        // Addresses, file names, typed outcomes and times: the timer's
+        // events carry no material.
         credential_refresh: _,
         left_behind,
         diagnostic,
@@ -872,8 +875,8 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         *reason = clean(reason);
     }
     // A source's label, why it was skipped and its fix are facts the probe
-    // states (a variable's name, a path, a program), never a value; a probe
-    // that errored says its error, so each is scrubbed all the same.
+    // states (a variable's name, a path, a program), never a value. But a
+    // probe that failed gives its error text, so each is scrubbed.
     if let Some(CredentialWalkData {
         addr: _,
         sources,
@@ -923,8 +926,8 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         *cause = clean(cause);
     }
     opt(message_without_end);
-    // Line by line: a diff's lines each start with a marker, so a value
-    // spanning lines never stood whole in its text either.
+    // Line by line: each line of a diff starts with a marker, so the text of
+    // the whole diff would not hold a multi-line value in one piece either.
     if let Some(hcore::failure::FrozenDiff {
         lines,
         truncated: _,
@@ -962,7 +965,7 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         kept: _,
         kept_more: _,
         log_fill_id: _,
-        // Error text: why the keep or the write-back failed (U43).
+        // Error text: why the keep or the write-back failed.
         outputs_not_kept,
         fixes,
     }) = left_behind
@@ -983,7 +986,7 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
             Some(hcore::events::FixesData::NotWritten {
                 // The engine's own words (`FixesNotWritten`'s).
                 reason: _,
-                // Error text: the refusal, or the write's error (U43).
+                // Error text: the refusal, or the write's error.
                 detail,
                 // Typed, no text.
                 cause: _,
@@ -997,12 +1000,13 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
     rec
 }
 
-/// An after-exit fact's frames (U43) held to what its one line held: at
-/// most [`CAUSES_CAP`] frames (the outermost half and the innermost half,
-/// the frames left out between them said as a chain says them,
-/// [`FramesElided`](hplugin::error::FramesElided)), each control-escaped
-/// within [`CAUSE_CAP`], and, when their bytes come to more than it, each
-/// cut to an equal share of it. Every kept frame stays a frame of its own.
+/// Bounds the frames of one fact about what failed after the exit.
+///
+/// Past [`CAUSES_CAP`] frames, the outermost half and the innermost half stay,
+/// with a [`FramesElided`](hplugin::error::FramesElided) between them. Each
+/// frame is control-escaped and within [`CAUSE_CAP`]. When all the frames
+/// together are over that cap, each is cut to an equal share of it. Every kept
+/// frame stays a frame of its own.
 fn bound_frames(frames: &mut Vec<String>, cut: &mut bool) {
     if frames.len() > CAUSES_CAP {
         let keep = CAUSES_CAP / 2;
@@ -1024,13 +1028,14 @@ fn bound_frames(frames: &mut Vec<String>, cut: &mut bool) {
     }
 }
 
-/// `rec`, as [`compact`] bounded it, located at `at`, the declaration a
-/// Parse-stage failure is about: the location set and, when the file
-/// changed since evaluation, ` (file changed since evaluation)` after the
-/// message, still within [`MESSAGE_CAP`](hcore::diagnostic::MESSAGE_CAP)
-/// and [`RECORD_CAP`], and the location `stale`. The message is cut to make
-/// room, never the marker (CQ round 2): a re-bound after appending could cut the
-/// marker itself.
+/// Sets the location of `rec`, as [`compact`] bounded it, to `at`, the
+/// declaration a Parse-stage failure is about.
+///
+/// When the file changed since evaluation, the location is `stale` and the
+/// message ends with ` (file changed since evaluation)`. The record stays
+/// within [`MESSAGE_CAP`](hcore::diagnostic::MESSAGE_CAP) and [`RECORD_CAP`].
+/// The message is cut before the marker is added: a cut after it could remove
+/// the marker itself.
 pub(crate) fn locate(rec: &mut FailureRecord, at: hplugin::provider::DeclAt) {
     rec.diagnostic.location = Some(at.location());
     let marker = at
@@ -1051,9 +1056,9 @@ pub(crate) fn locate(rec: &mut FailureRecord, at: hplugin::provider::DeclAt) {
 }
 
 /// `rec`, as [`compact`] bounded it, with `hints` after its own and, when
-/// given, `message` in place of its message (D4's suggestions for a target
-/// not found): each text scrubbed as `compact` scrubs, then the whole bounded
-/// again.
+/// given, `message` in place of its message. It carries the suggestions for a
+/// target not found. Each text is scrubbed as `compact` scrubs, then the whole
+/// is bounded again.
 pub(crate) fn suggested(
     mut rec: FailureRecord,
     scrub: &Scrub,
@@ -1070,21 +1075,27 @@ pub(crate) fn suggested(
     bound(rec)
 }
 
-/// `rec` within every cap, each cut marking the diagnostic `truncated`: the
-/// diagnostic's own caps, the causes (the first [`CAUSES_CAP`], each within
-/// [`CAUSE_CAP`]), the frozen diff as a snippet, the in-memory log tail (its
-/// end kept), each identity field within [`FILE_CAP`] and the exit status
-/// within [`HINT_CAP`], and then the whole within [`RECORD_CAP`] — dropping
-/// the refresh timer's events from the oldest, then causes from the end,
-/// then the snippet, the frozen diff and the hints,
-/// then a credential walk's sources from the end, then cutting the message, then its words without the end
-/// ([`FailureRecord::message_without_end`], within the message's cap
-/// already), and last cutting the identity fields, least telling first.
+/// `rec` within every cap. Each cut marks the diagnostic `truncated`.
+///
+/// First each field gets its own cap: the diagnostic's own caps, the causes
+/// (the first [`CAUSES_CAP`], each within [`CAUSE_CAP`]), the frozen diff as a
+/// snippet, the in-memory log tail (its end kept), each identity field within
+/// [`FILE_CAP`] and the exit status within [`HINT_CAP`].
+///
+/// Then the whole gets within [`RECORD_CAP`], in this order:
+///
+/// 1. drop the refresh timer's events, oldest first;
+/// 2. drop causes from the end;
+/// 3. drop the snippet, then the frozen diff, then hints from the end;
+/// 4. drop a credential walk's sources from the end;
+/// 5. cut the message, then its words without the end
+///    ([`FailureRecord::message_without_end`]);
+/// 6. cut the exit status, then the identity fields, the least useful first.
 fn bound(mut rec: FailureRecord) -> FailureRecord {
     rec.diagnostic = rec.diagnostic.bounded();
-    // Causes `compact` counted rather than formatted were cut already.
+    // `compact` already left out the causes it only counted.
     let mut cut = rec.more_causes > 0;
-    // The message's own words, said without the end: the message's cap.
+    // The message without the end has the same cap as the message.
     if let Some(words) = &mut rec.message_without_end {
         *words = bound_text(words, hcore::diagnostic::MESSAGE_CAP, &mut cut);
     }
@@ -1122,8 +1133,8 @@ fn bound(mut rec: FailureRecord) -> FailureRecord {
     if let Some(tail) = rec.log.as_mut().and_then(|l| l.memory_tail.as_mut()) {
         cut |= keep_end(tail, RECORD_CAP);
     }
-    // The after-exit lines' error text (U43), each fact's frames within a
-    // cause's cap in all.
+    // The after-exit lines' error text. All the frames of one fact together
+    // stay within the cap of one cause.
     if let Some(left) = &mut rec.left_behind {
         bound_frames(&mut left.outputs_not_kept, &mut cut);
         if let Some(hcore::events::FixesData::NotWritten { detail, .. }) = &mut left.fixes {
@@ -1151,8 +1162,8 @@ fn bound(mut rec: FailureRecord) -> FailureRecord {
     while rec.text_len() > RECORD_CAP && rec.diagnostic.hints.pop().is_some() {
         cut = true;
     }
-    // A credential's walk, from its last source: each says what its own
-    // `hints` entry said, and a reader is told how many are left out.
+    // A credential's walk, from its last source: each repeats its own `hints`
+    // entry, and `more` tells a reader how many are left out.
     while rec.text_len() > RECORD_CAP
         && let Some(walk) = rec.credential_walk.as_mut()
         && walk.sources.pop().is_some()
@@ -1166,9 +1177,9 @@ fn bound(mut rec: FailureRecord) -> FailureRecord {
         let room = message.len().saturating_sub(len - RECORD_CAP);
         rec.diagnostic.message = bound_text(message, room, &mut cut);
     }
-    // Only fields no per-field cap reaches together can still be over: the
-    // message's words without the end (cut with the message), the identity
-    // fields, each within its own cap, and the exit status.
+    // The record can still be over: the message's words without the end, the
+    // exit status and the identity fields are each within their own cap, but
+    // their sum may not fit.
     let mut over = rec.text_len().saturating_sub(RECORD_CAP);
     if over > 0 {
         if let Some(words) = &mut rec.message_without_end {
@@ -1185,8 +1196,8 @@ fn bound(mut rec: FailureRecord) -> FailureRecord {
     rec
 }
 
-/// The record's identity texts, the least telling first: the order the
-/// last step of [`bound`] cuts them in. The culprit's own address comes last.
+/// The record's identity texts, the least useful first: the order the last
+/// step of [`bound`] cuts them in. The culprit's own address comes last.
 fn identity(rec: &mut FailureRecord) -> impl Iterator<Item = &mut String> {
     let d = &mut rec.diagnostic;
     let (dep, declarer) = match &mut rec.missing_dep {
@@ -1208,8 +1219,8 @@ fn identity(rec: &mut FailureRecord) -> impl Iterator<Item = &mut String> {
     .flatten()
 }
 
-/// `s` shortened by up to `over` bytes, `…` marking the cut (`s` emptied
-/// when what is left would not hold it); what is still over afterwards.
+/// Shortens `s` by up to `over` bytes and returns what is still over. `…`
+/// marks the cut; `s` is emptied when what is left would not hold it.
 fn shed(s: &mut String, over: usize, cut: &mut bool) -> usize {
     if over == 0 || s.is_empty() {
         return over;
@@ -1266,8 +1277,8 @@ mod tests {
         MultiError((0..n).map(|i| anyhow::anyhow!(text(i))).collect()).into()
     }
 
-    /// FQ-11: the record's own cut of a memory tail keeps its end from a
-    /// char boundary when the cut point falls inside a 3-byte char.
+    /// The record cuts a memory tail at a char boundary and keeps its end, also
+    /// when the cut point falls inside a 3-byte char.
     #[test]
     fn memory_tail_cap_at_char_boundary() {
         let mut tail = "€".repeat(RECORD_CAP / 3 + 100);
@@ -1324,10 +1335,11 @@ mod tests {
     }
 
     /// The frames under a failure's own diagnostic are its record's causes,
-    /// outermost first, each its frame's own text: an empty frame dropped,
-    /// a frame over the diagnostic not one. A diagnostic that restates the
-    /// error under it ([`Diagnostic::restates_source`]) has none, and the
-    /// chain's own text says each frame once, with no empty one.
+    /// outermost first, each with its frame's own text. An empty frame is
+    /// dropped, and a frame over the diagnostic is not a cause. A diagnostic
+    /// that restates the error under it ([`Diagnostic::restates_source`]) has
+    /// no causes, and the chain's own text says each frame once, with no empty
+    /// one.
     #[test]
     fn a_diagnostics_causes_are_the_frames_under_it() {
         let d = Diagnostic::new(Stage::Spec, "plugin `cb`: host callback `note_dep` failed");
@@ -1363,8 +1375,8 @@ mod tests {
         assert!(rec.diagnostic.truncated);
     }
 
-    /// CQ-6: an aggregate of thousands formats its first [`CAUSES_CAP`]
-    /// members only, and counts the rest.
+    /// An aggregate of thousands formats only its first [`CAUSES_CAP`] members,
+    /// and counts the rest.
     #[test]
     fn only_the_kept_causes_are_formatted() {
         #[derive(Debug)]
@@ -1400,8 +1412,8 @@ mod tests {
     }
 
     /// The causes under a diagnostic are bounded as an aggregate's are: the
-    /// first [`CAUSES_CAP`] frames are formatted, the rest counted; an
-    /// aggregate frame past the cap is never formatted, and one within it
+    /// first [`CAUSES_CAP`] frames are formatted, and the rest are counted. An
+    /// aggregate frame past the cap is never formatted. One within the cap
     /// formats only its first [`CAUSES_CAP`] members.
     #[test]
     fn only_the_kept_causes_under_a_diagnostic_are_formatted() {
@@ -1477,9 +1489,9 @@ mod tests {
         assert_eq!(of(&e).causes, ["2 errors: [0] x [1] y z", "w"]);
     }
 
-    /// An aggregate member under its own diagnostic shows that diagnostic's
-    /// causes after it, in the record's causes; one that restates them
-    /// shows its message alone.
+    /// In the record's causes, an aggregate member with its own diagnostic
+    /// shows that diagnostic's causes after it. A diagnostic that restates
+    /// them shows only its message.
     #[test]
     fn an_aggregate_members_diagnostic_keeps_its_causes() {
         let member = anyhow::anyhow!("io: refused")
@@ -1596,9 +1608,9 @@ mod tests {
         assert_eq!(dep.dep, "d".repeat(FILE_CAP));
     }
 
-    /// The refresh timer's events count toward `RECORD_CAP`: past it, the
-    /// oldest are shed first (before any cause), the latest kept, and the
-    /// record says it was cut.
+    /// The refresh timer's events count toward `RECORD_CAP`. Past it, the
+    /// oldest are dropped first (before any cause), the latest are kept, and
+    /// the record says it was cut.
     #[test]
     fn record_cap_sheds_the_oldest_refresh_events_first() {
         use hcore::events::{CredentialRefreshData, RefreshFailReason, RefreshOutcome};
@@ -1639,9 +1651,9 @@ mod tests {
         );
     }
 
-    /// CQ NIT: identity fields no per-field cap holds together are cut
-    /// after the message, least telling first and the culprit's address
-    /// last, so `RECORD_CAP` holds whatever the record carries.
+    /// Identity fields can each be within their own cap and together be over
+    /// `RECORD_CAP`. They are cut after the message, the least useful first and
+    /// the culprit's address last, so the cap holds for every record.
     #[test]
     fn record_total_cap_8k_cuts_identity_after_the_message() {
         let big = |c: &str| c.repeat(6000);
@@ -1674,7 +1686,7 @@ mod tests {
             "{} bytes",
             boundary.len()
         );
-        // What is most telling is kept, within its own cap.
+        // The most useful fields are kept, within their own cap.
         let culprit = rec.addr.as_deref().expect("addr");
         assert!(culprit.starts_with("//p:t") && culprit.len() == FILE_CAP);
         assert_eq!(rec.entry.len(), FILE_CAP);
@@ -1703,8 +1715,9 @@ mod tests {
         assert_eq!(rec.failed_in, FailedIn::Exec);
     }
 
-    /// An exit in the chain is that of another program where the run said so:
-    /// it is told in the message, and is no exit of the target's.
+    /// A run can say that the exit in the chain is another program's. The
+    /// message then tells that exit, and the record does not give it as the
+    /// target's.
     #[test]
     fn a_record_has_the_exit_that_the_run_said() {
         let of_git = || {
@@ -1748,9 +1761,9 @@ mod tests {
         assert_eq!(rec.failed_in, FailedIn::Exec);
     }
 
-    /// RUN-14/15: a local child's end with no diagnostic is said as the box
-    /// header says it. A driver's own diagnostic, and a cdylib's own
-    /// message, are kept as they are.
+    /// A local child's end with no diagnostic is worded as the box header
+    /// words it. A driver's own diagnostic, and a cdylib's own message, are
+    /// kept as they are.
     #[test]
     fn a_process_end_is_said_as_the_header_says_it() {
         let local = |exit: Exit| {
@@ -1760,7 +1773,7 @@ mod tests {
         };
         let code = of(&local(Exit::Code(3)));
         assert_eq!(code.diagnostic.message, "exit status 3");
-        // R6-7: said typed, where the message is made.
+        // The record says it typed: no reader compares the text.
         assert!(code.message_is_end && code.message_is_status(), "{code:?}");
         assert_eq!(code.message_without_end, None);
         assert_eq!(
@@ -1785,10 +1798,10 @@ mod tests {
         assert!(!rec.message_is_end && rec.message_without_end.is_none());
     }
 
-    /// Only the exit frame is reworded: what a driver layered over the exit
-    /// (its remedy) and what the engine joined onto the run's error (a
-    /// refused write-back) are kept beside the status, so the message is
-    /// not the status alone and a renderer shows it.
+    /// Only the exit frame is reworded. What a driver added over the exit (its
+    /// remedy) and what the engine joined onto the run's error (a refused
+    /// write-back) are kept beside the status. So the message is not only the
+    /// status, and a renderer shows it.
     #[test]
     fn a_process_end_keeps_the_wrappers_context() {
         let e = anyhow::Error::new(ProcessFailed::new("exit status: 1", Some(Exit::Code(1))))
@@ -1803,8 +1816,8 @@ mod tests {
              image_build //app:img: select a builder with `builder = \"heph\"`: exit status 1"
         );
         assert!(!rec.message_is_status(), "{rec:?}");
-        // R6-9: the wrappers' words, apart from the end, as the message
-        // joins them: what a box under an `exit status 1` header shows.
+        // The wrappers' words without the end, joined as the message joins
+        // them: what a box under an `exit status 1` header shows.
         assert_eq!(
             rec.message_without_end.as_deref(),
             Some(
@@ -1815,8 +1828,8 @@ mod tests {
         assert!(!rec.message_is_end);
         assert_eq!(rec.exit.and_then(|x| x.code), Some(1));
 
-        // A revision of the culprit's own that changed is said without its
-        // address, which the record names already; another target's keeps it.
+        // When the culprit's own revision changed, the message leaves out its
+        // address, which the record names already. Another target's keeps it.
         let changed = |of: &str| {
             anyhow::Error::new(RevisionChangedError {
                 addr: addr(of),
@@ -1867,7 +1880,7 @@ mod tests {
         );
     }
 
-    /// R6-6: each frame is said whole. A frame whose text embeds its
+    /// The message has each frame whole. A frame whose text embeds its
     /// source's says it again: nothing is cut by comparing one frame's text
     /// with the next one's.
     #[test]
@@ -1891,9 +1904,10 @@ mod tests {
         );
     }
 
-    /// What a streamed run's wrapper is told carries a driver's own
-    /// diagnostic and hints, scrubbed, as the record will (CQ-1): its line is
-    /// all the run says. A plain exit's message is the status.
+    /// What a streamed run's wrapper is told carries a driver's own diagnostic
+    /// and hints, scrubbed, as the record will. The wrapper's line is all the
+    /// run says, so nothing else would show them. A plain exit's message is
+    /// the status.
     #[test]
     fn exec_failure_keeps_a_raised_diagnostic() {
         let raised = anyhow::Error::new(
@@ -1917,12 +1931,12 @@ mod tests {
         assert!(told.message_is_status(), "{told:?}");
     }
 
-    /// CQ B1, U43: what the driver recorded inside its run about what failed
-    /// after the exit (a `failure_out` it could not keep, fixes it could not
-    /// write) is never in a record's message, the streamed line's or the
-    /// box's, with a diagnostic or without: it is in the record's typed
-    /// fields alone, which the lines and rows of their own say once. A plain
-    /// exit's message stays the status.
+    /// A driver records inside its run what failed after the exit: a
+    /// `failure_out` it could not keep, fixes it could not write. That is
+    /// never in a record's message, the streamed line's or the box's, with a
+    /// diagnostic or without. It is only in the record's typed fields, which
+    /// separate lines and rows show once. A plain exit's message stays the
+    /// status.
     #[test]
     fn exec_failure_leaves_out_what_failed_after_the_exit() {
         use hplugin::error::{
@@ -2021,9 +2035,9 @@ mod tests {
         assert!(told.message_is_status(), "{told:?}");
     }
 
-    /// RUN-07: a spawn `ENOENT`'s hint rides the error as `RunHints`. The
-    /// record appends the hint, and the program word in it, as in the
-    /// message, is the scrubbed one (I7).
+    /// The hint for a spawn's `ENOENT` is on the error as `RunHints`. The
+    /// record appends the hint, and the program word in it is scrubbed, as it
+    /// is in the message.
     #[test]
     fn spawn_hint_program_word_scrubbed() {
         let e = hplugin::error::RunHints::error(
@@ -2103,10 +2117,11 @@ mod tests {
         assert_eq!(rec.exit.and_then(|x| x.code), Some(1));
     }
 
-    /// U43: what failed after the exit, typed on the chain, reaches the
-    /// record scrubbed and within a cause's cap: why `failure_out` was not
-    /// kept, and the line under "fixes not written". A chain without them
-    /// records neither; a detail with no fixes not written is not invented.
+    /// What failed after the exit, typed on the chain, reaches the record
+    /// scrubbed and within a cause's cap: why `failure_out` was not kept, and
+    /// the line under "fixes not written". A chain without them records
+    /// neither. A detail alone does not make the record say that fixes were
+    /// not written.
     #[test]
     fn after_exit_facts_survive_compaction_scrubbed() {
         use hplugin::error::{FailureOutNotKept, FixesNotWritten, FixesNotWrittenWhy};
@@ -2158,8 +2173,8 @@ mod tests {
         assert!(!format!("{rec:?}").contains(secret));
 
         // A failed write's detail is its error, without the box's
-        // `in_place fixes not written: ` (PV), and within a cause's cap
-        // (`bound`'s detail branch).
+        // `in_place fixes not written: `, and within a cause's cap (`bound`'s
+        // detail branch).
         let failed = exited()
             .context(slot(Some(FailureFixes::NotWritten(
                 FixesNotWritten::WriteFailed,
@@ -2192,8 +2207,9 @@ mod tests {
         );
         assert!(rec.diagnostic.truncated, "the cut is said");
 
-        // Over [`CAUSES_CAP`] frames: the outermost and innermost halves,
-        // the rest said elided between them, each still a frame.
+        // Over [`CAUSES_CAP`] frames: the outermost and innermost halves stay,
+        // each frame on its own, with one frame between them that counts the
+        // rest.
         let deep: Vec<String> = (0..CAUSES_CAP + 4).map(|i| format!("f{i}")).collect();
         let rec = of(&exited()
             .context(slot(None))
@@ -2205,9 +2221,9 @@ mod tests {
         assert_eq!(rec.left_behind.expect("left behind").outputs_not_kept, want);
         assert!(rec.diagnostic.truncated, "the cut is said");
 
-        // A line of a kind this build does not know (a newer plugin's,
-        // across the ABI) keeps its detail, and its cause is unknown: the
-        // generic row, not the write-failed one.
+        // A newer plugin can send a line of a kind this build does not know.
+        // It keeps its detail, and its cause is unknown: it gets the generic
+        // row, not the write-failed one.
         let unknown = of(&exited()
             .context(slot(Some(FailureFixes::NotWritten(
                 FixesNotWritten::WriteFailed,
@@ -2222,8 +2238,8 @@ mod tests {
             })
         );
 
-        // CQ M1: under `--frozen` (or a signal) nothing was attempted, so a
-        // collect's error is no detail under that reason.
+        // Under `--frozen` (or a signal) nothing was attempted, so a collect's
+        // error is no detail under that reason.
         for why in [FixesNotWritten::Frozen, FixesNotWritten::Signal(9)] {
             let rec = of(&exited()
                 .context(slot(Some(FailureFixes::NotWritten(why))))
@@ -2259,9 +2275,9 @@ mod tests {
         ));
     }
 
-    /// CQ-5: with `fixes.txt` kept, the record names the first
+    /// With `fixes.txt` kept, the record names the first
     /// [`FIXES_PATHS_CAP`](hcore::events::FIXES_PATHS_CAP) paths and counts
-    /// the rest; without it, every path stays for the restore hint.
+    /// the rest. Without it, every path stays for the restore hint.
     #[test]
     fn fixes_paths_capped_when_the_list_is_kept() {
         let cap = hcore::events::FIXES_PATHS_CAP;
@@ -2334,9 +2350,9 @@ mod tests {
         assert_eq!(rec.diagnostic.message, "auth [redacted] refused");
     }
 
-    /// The secret straddles the message cap and a cause's: cut first, its
-    /// head would stay on the near side of the cut where no scrub sees a
-    /// whole secret. Scrubbed first, nothing of it survives.
+    /// The secret lies across the message cap and a cause's cap. Cut first, its
+    /// start would stay before the cut, where no scrub sees a whole secret.
+    /// Scrubbed first, nothing of it stays.
     #[test]
     fn scrub_before_truncate_secret_across_the_cut() {
         let secret = "SECRET-0123456789-abcdefghijklmnop";
@@ -2363,7 +2379,7 @@ mod tests {
                 .collect()
         };
 
-        // The fixture has teeth: unscrubbed, a prefix survives each cut.
+        // The fixture can fail: unscrubbed, a prefix stays after each cut.
         let raw = of(&e());
         assert!(raw.diagnostic.message.len() <= MESSAGE_CAP);
         assert_eq!(
@@ -2385,8 +2401,8 @@ mod tests {
         assert!(rec.diagnostic.truncated);
     }
 
-    /// FQ-3: a secret planted in every text field a record holds survives
-    /// nowhere in it once compacted.
+    /// A secret put in every text field of a record is in none of them once
+    /// the record is compacted.
     #[test]
     fn scrub_reaches_every_text_field() {
         let secret = "PLANTED-SECRET-0123456789";
@@ -2419,7 +2435,7 @@ mod tests {
             lines: 1,
             memory_tail: Some(s("tail")),
         });
-        // The fixture has teeth: every field holds the secret going in.
+        // The fixture can fail: every field holds the secret at the start.
         let planted = format!("{inner:?}").matches(secret).count();
         assert_eq!(planted, 11, "{inner:?}");
 
@@ -2437,8 +2453,8 @@ mod tests {
         assert_eq!(all.matches("[redacted]").count(), planted, "{all}");
     }
 
-    /// FQ-15: the scrubber is built once per `Scrub`, and again after a
-    /// change, which it then covers.
+    /// The scrubber is built once per `Scrub`, and again after a change, which
+    /// it then covers.
     #[test]
     fn needles_built_once_and_rebuilt_on_change() {
         let mut s = Scrub::new(["hunter2-hunter2".to_owned()]);
@@ -2467,7 +2483,7 @@ mod tests {
         assert_eq!(both.apply(text), "[redacted] [redacted]");
     }
 
-    /// FQ round 2: a scrub with nothing to scrub hands the text back uncopied.
+    /// A scrub with nothing to scrub returns the text uncopied.
     #[test]
     fn nothing_to_scrub_is_not_copied() {
         let text = "no secret here";
@@ -2530,11 +2546,11 @@ mod tests {
         )
     }
 
-    /// Finding 1a: a credential none of whose sources applies is typed in
-    /// the record — its walk one source per step, each skip's fix a hint of
-    /// kind `credential_source`, the boundary `credentials` — and the
-    /// message is its sentence alone, the credential named once. A probe's
-    /// words are scrubbed like any other text.
+    /// A credential none of whose sources applies is typed in the record. Its
+    /// walk has one source per step, the fix of each skip is a hint of kind
+    /// `credential_source`, and the boundary is `credentials`. The message is
+    /// only its sentence, which names the credential once. A probe's words are
+    /// scrubbed like any other text.
     #[test]
     fn credential_walk_is_typed_and_the_message_says_its_address_once() {
         let e = no_source_applies(3, |i| match i {
@@ -2619,10 +2635,10 @@ mod tests {
         );
     }
 
-    /// A run refused for want of a route to the client is typed in the
-    /// record — credential, component, endpoint and its kind, runner, the
-    /// runner's reason — and the runner's words are scrubbed like any other
-    /// text.
+    /// A run refused because it has no route to the client is typed in the
+    /// record: the credential, the component, the endpoint and its kind, the
+    /// runner and the runner's reason. The runner's words are scrubbed like
+    /// any other text.
     #[test]
     fn a_refusal_for_want_of_a_route_is_typed_and_scrubbed() {
         let e = hplugin::diagnostic::with_stage(
@@ -2669,10 +2685,10 @@ mod tests {
         assert_eq!(of(&anyhow::anyhow!("boom")).client_unreachable, None);
     }
 
-    /// A target that needs a feature its plugin lacks is typed in the
-    /// record, from the error and not from its words, and what the plugin
-    /// wrote is cut, escaped and scrubbed. A record from before the field
-    /// has none.
+    /// A target that needs a feature its plugin lacks is typed in the record,
+    /// from the error and not from its words. What the plugin wrote is cut,
+    /// escaped and scrubbed. A record of an older heph, without the field,
+    /// still reads.
     #[test]
     fn a_feature_that_is_absent_is_typed_and_scrubbed() {
         let lacks = |feature: &str| {
@@ -2711,16 +2727,16 @@ mod tests {
         assert_eq!(before.plugin_feature_absent, None);
         let json = serde_json::to_string(&before).expect("json");
         assert!(!json.contains("plugin_feature_absent"), "{json}");
-        // What a heph from before the field does with it, and this one with
-        // what a newer heph adds: the rest of the record is read.
+        // A field a newer heph adds is ignored, and the rest of the record is
+        // read. An older heph does the same with this field.
         let newer = json.replacen('{', r#"{"of_a_newer_heph": {"plugin": "acme"}, "#, 1);
         let read: FailureRecord = serde_json::from_str(&newer).expect("ignored");
         assert_eq!(read, before);
     }
 
-    /// The walk keeps [`WALK_SOURCES_CAP`] sources and counts the rest, and
-    /// a record over [`RECORD_CAP`] sheds sources from the end, counting
-    /// them too.
+    /// The walk keeps [`WALK_SOURCES_CAP`] sources and counts the rest. A
+    /// record over [`RECORD_CAP`] drops sources from the end, and counts them
+    /// too.
     #[test]
     fn credential_walk_caps_sources_and_counts_the_rest() {
         let rec = of(&no_source_applies(WALK_SOURCES_CAP + 4, |i| {
@@ -2755,11 +2771,11 @@ mod tests {
         );
     }
 
-    /// Whether the location is the culprit file's own is decided from the
-    /// paths as resolved, before the scrub: a needle in the path cleans the
-    /// location's file but not the culprit's, and the record still says the
-    /// location is the culprit's file. Another file, or a target culprit, is
-    /// not.
+    /// Whether the location is in the culprit file is decided from the paths as
+    /// resolved, before the scrub. A secret in the path is scrubbed from the
+    /// location's file but not from the culprit's, and the record still says
+    /// that they are the same file. For another file, or a target culprit, it
+    /// does not.
     #[test]
     fn location_is_culprit_file_is_decided_before_the_scrub() {
         let path = "d/hunter2-hunter2/BUILD";
@@ -2783,9 +2799,9 @@ mod tests {
         assert!(!of_target.location_is_culprit_file, "{of_target:?}");
     }
 
-    /// STAGE-09: a dependent blamed for an input that does not exist failed
-    /// at link, although the innermost frame is the input's `get_def`; the
-    /// input's own not-found (no `MissingDep` naming it) stays a parse.
+    /// A dependent blamed for an input that does not exist failed at link,
+    /// although the innermost frame is the input's `get_def`. The input's own
+    /// not-found (no `MissingDep` names it) stays a parse failure.
     #[test]
     fn missing_dep_is_the_declarers_link_failure() {
         use hplugin::diagnostic::{Boundary, with_stage};
@@ -2832,10 +2848,11 @@ mod tests {
         assert_eq!(rec.diagnostic.stage, Stage::Parse);
     }
 
-    /// `//a:root → //b:x → //c:y`, `//c:y` declaring `//d:missing`: the
-    /// declarer's message is its `MissingDep`'s words alone. No dependent's
-    /// `InputDefFailed` puts its `origin_id` (`dep|lib`) or `//c:y` before it, and the not-found under it, which it says, does not
-    /// follow it (`: target not found: //d:missing`).
+    /// In `//a:root → //b:x → //c:y`, `//c:y` declares `//d:missing`. The
+    /// declarer's message is only its `MissingDep`'s words. No dependent's
+    /// `InputDefFailed` puts its `origin_id` (`dep|lib`) or `//c:y` before
+    /// them. The not-found under them says the same, so it does not follow
+    /// them (`: target not found: //d:missing`).
     #[test]
     fn a_missing_dep_message_is_its_own_words_once() {
         use hplugin::diagnostic::{Boundary, with_stage};
@@ -2852,7 +2869,7 @@ mod tests {
             "{said}"
         );
         let input = |e: anyhow::Error, input: &str, declarer: &str| {
-            // Handed back through a memoizer cell another waiter holds.
+            // Returned through a memoizer cell that another waiter also holds.
             let arc = Arc::new(e);
             let waiter = Arc::clone(&arc);
             let shared = hcore::hmemoizer::unwrap_arc_err(arc);
@@ -2915,9 +2932,9 @@ mod tests {
         }
     }
 
-    /// Contract 2's `location.stale`: a missing dep declared in a file that
-    /// changed since evaluation is located there, stale, and one in a file
-    /// that did not is not.
+    /// The location of a missing dep is `stale` in the JSON output when the
+    /// file that declares the dep changed since evaluation. Otherwise it is
+    /// not.
     #[test]
     fn a_missing_dep_in_a_changed_file_is_located_stale() {
         use hplugin::diagnostic::{Boundary, with_stage};
@@ -2943,11 +2960,11 @@ mod tests {
         }
     }
 
-    /// Once signing in to a credential did not repair it, no hint offers its
-    /// sign-in again, whichever frame would (a failed acquisition, a source
-    /// that needs a sign-in, lapsed material); the marker's own hint does.
-    /// A parent credential's sign-in still is, and without the marker every
-    /// frame offers its own as before.
+    /// When signing in to a credential did not repair it, no frame's hint
+    /// offers its sign-in again: not a failed acquisition's, not that of a
+    /// source that needs a sign-in, not that of lapsed material. The marker's
+    /// own hint takes its place. A parent credential's sign-in is still
+    /// offered, and without the marker every frame offers its own.
     #[test]
     fn signed_in_and_still_fails_drops_only_that_credentials_sign_in_hints() {
         use crate::engine::credential::{
@@ -2998,9 +3015,9 @@ mod tests {
             assert!(hints.contains(&still.hint()), "{hints:?}");
         }
 
-        // A parent the source needs, under the credential's own failure (one
-        // level down, as its own acquisition's shared error rides: anyhow
-        // tells two contexts of a type on one level apart only that way).
+        // A parent the source needs, under the credential's own failure. It is
+        // one level down, as the shared error of its own acquisition is:
+        // anyhow cannot tell apart two contexts of one type on one level.
         for e in [
             hcore::hmemoizer::nest(anyhow::anyhow!("exit 1").context(failed(&parent)))
                 .context(failed(&me)),

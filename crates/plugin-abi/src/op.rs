@@ -21,13 +21,13 @@
 //!
 //! A request is written into a [`Buffer`] that the session keeps, and read where the caller put it.
 //! A reply is one allocation of its exact size. A viewed reply takes one more where it is read, a
-//! small one that ties the view to its bytes. Raw payloads are never copied. What else is
-//! allocated are the strings, lists and maps of the messages themselves, and buffa's boxes: one for
-//! each message inside another.
+//! small one that ties the view to its bytes. Raw payloads are never copied. The strings, lists and
+//! maps of the messages themselves are allocated too, and so are buffa's boxes: one for each message
+//! inside another.
 //!
 //! A peer at an older number costs a second message where a payload has changed since: see
-//! [`reshape`]. A view that has to be converted is copied besides, once out of the bytes and once
-//! back into some. One at the newest number costs one comparison.
+//! [`reshape`]. A view that has to be converted is also copied, once out of the bytes and once
+//! back into some. A peer at the newest number costs one comparison.
 
 use crate::codec::{Bad, Newest, Refused};
 use crate::feature::{Features, Side};
@@ -59,8 +59,8 @@ pub trait Op<S: Session>: 'static {
     type Request: Request<S>;
     type Reply: Reply<S>;
 
-    /// The id to send where both sides agreed on the protocol number `number`: before that of
-    /// [`ID`](Self::ID) came, another op stood in its place.
+    /// The id to send where both sides agreed on the protocol number `number`. At a number below the
+    /// one that added [`ID`](Self::ID), it is the id of the op that this one replaced.
     fn id(number: u32) -> u32 {
         let _ = number;
         Self::ID
@@ -116,7 +116,7 @@ pub struct Terms {
 }
 
 impl Terms {
-    /// `data` in pieces that each fit in one [`Raw`] payload, in order. Of no bytes there is none.
+    /// `data` in pieces that each fit in one [`Raw`] payload, in order. Empty `data` gives no piece.
     pub fn pieces<'a>(&self, data: &'a [u8]) -> impl ExactSizeIterator<Item = &'a [u8]> + use<'a> {
         data.chunks(self.longest_raw.max(1))
     }
@@ -142,8 +142,8 @@ impl Buffer {
 pub trait Request<S: Session> {
     type Out<'a>;
     type In<'a>;
-    /// Where a request lies that borrows, but not from the bytes that came in. A session gives an
-    /// empty one to [`read`](Self::read) and keeps it for as long as the request.
+    /// Holds what a request borrows when it does not borrow from the bytes that came in. A session
+    /// gives an empty one to [`read`](Self::read) and keeps it for as long as the request.
     type Room: Default;
 
     /// Applies the fallbacks, checks, and writes. What comes back is good until the buffer is used
@@ -172,7 +172,7 @@ pub trait Reply<S: Session> {
     /// Applies the fallbacks, checks, and writes.
     fn write(reply: Self::Out, terms: &Terms) -> anyhow::Result<(S::Bytes, S::Refs)>;
 
-    /// Reads, and does not check, but for references that nothing in the reply could name.
+    /// Reads. The only check is for references that nothing in the reply could name.
     fn read(bytes: S::Bytes, refs: S::Refs, terms: &Terms) -> anyhow::Result<Self::In>;
 
     /// Checks what [`read`](Self::read) gave. The reply that a schema states for a feature that is
@@ -234,8 +234,8 @@ pub enum Raw {}
 #[derive(Debug)]
 pub enum Nothing {}
 
-/// Both payloads of an op that is gone, which only an older peer calls. Its request is answered while
-/// it is read, by its converter: what a server gets is the reply, and it hands that back.
+/// Both payloads of an op that was removed, which only an older peer calls. The converter of its
+/// request makes the reply while the request is read. A server gets that reply, and hands it back.
 #[derive(Debug)]
 pub struct Removed<W>(PhantomData<W>);
 
@@ -370,7 +370,7 @@ impl<S: Session, M: Newest + Send + 'static, W: reshape::Way<M>> Reply<S> for Ow
     }
 }
 
-/// Of what does not cross: only protobuf's own limit.
+/// The limit for a message that does not cross: only protobuf's own.
 const ANY_LENGTH: u32 = i32::MAX.unsigned_abs();
 
 fn encode_to_vec(message: &impl buffa::Message, longest: u32) -> anyhow::Result<Vec<u8>> {
@@ -803,7 +803,8 @@ pub trait Remote<S: Session> {
     /// Begins an op. One that could not be sent answers why.
     fn start<O: Op<S>>(&self, request: RequestOut<'_, O, S>) -> Self::Pending<O>;
 
-    /// Sends a one-way op. An error says that it was not sent; whether it arrived, nobody says.
+    /// Sends a one-way op. An error says that it was not sent. The caller never learns whether it
+    /// arrived.
     fn notify<O: Op<S>>(&self, request: RequestOut<'_, O, S>) -> anyhow::Result<()>;
 }
 
@@ -851,15 +852,15 @@ pub trait Arrived<'r, S: Session>: Sized {
 
 /// Makes the answer to a started op out of the future that serves it.
 ///
-/// The future could not be what `serve` returns. To rustc the type of
+/// `serve` cannot return the future itself. To rustc the type of
 /// `fn result(self: Arc<Self>, request: View<'_>) -> impl Future + 'static` still names the
-/// request's lifetime, so for a request of any lifetime there is no one type. Here it stays inside
-/// the closure.
+/// request's lifetime, so for a request of any lifetime there is no one type. Here the type stays
+/// inside the closure.
 pub trait Starts<O: Op<S>, S: Session> {
     type Answer;
 
-    /// `reply` is polled once right here, so that it has begun when the caller gets its future back,
-    /// whenever the caller polls that. What it does before it first waits is thus done inside the
+    /// `reply` is polled once right here, so it has begun when the caller gets its future back, even
+    /// if the caller polls that later. So what `reply` does before it first waits runs inside the
     /// other side's `start`, on the other side's thread. It may use one-way ops there and no others,
     /// and should do no more than hand the work to a thread of its own.
     fn with<F>(self, reply: F) -> Self::Answer
@@ -867,7 +868,8 @@ pub trait Starts<O: Op<S>, S: Session> {
         F: Future<Output = anyhow::Result<ReplyOut<O, S>>> + Send + 'static;
 }
 
-/// The reply of an op that need not cross: where its feature is off, the schema states the answer.
+/// The reply of an op that does not always cross: where its feature is off, the schema states the
+/// answer.
 #[must_use = "a future does nothing until it is awaited"]
 pub struct OrStated<F: Future>(Way<F>);
 
@@ -907,7 +909,7 @@ impl<F: Future> std::fmt::Debug for OrStated<F> {
     }
 }
 
-/// Nothing in it is pinned but the future, which can be moved itself.
+/// The future is the only part that is pinned, and it is `Unpin` itself.
 impl<F: Future + Unpin> Unpin for OrStated<F> {}
 
 impl<F: Future + Unpin> Future for OrStated<F> {
@@ -929,7 +931,7 @@ impl<F: Future + Unpin> Future for OrStated<F> {
     }
 }
 
-/// Runs converters for this side's own caller, whom a panic of theirs reaches as an error.
+/// Runs converters for this side's own caller. A converter's panic reaches that caller as an error.
 pub(crate) fn caught<R>(f: impl FnOnce() -> anyhow::Result<R>) -> anyhow::Result<R> {
     guarded(f).unwrap_or_else(|panic| Err(anyhow::Error::msg(panic)))
 }

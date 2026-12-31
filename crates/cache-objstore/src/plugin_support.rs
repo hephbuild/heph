@@ -1,12 +1,14 @@
 //! What every vendor cache backend plugin does the same way when it builds its
-//! store: the environment namespaces it reads, the host's refusal to hand it
-//! material turned into a store error, a credentialed cache's signer over
-//! that material ([`MaterialCredential`]), and an unsigned cache's
-//! ([`NoCredential`]).
+//! store:
+//! - the environment namespaces it reads ([`env_prefixes`]);
+//! - the store error for a host that does not hand over material
+//!   ([`material_error`]);
+//! - the signer of a cache that names a credential ([`MaterialCredential`]), and
+//!   of one that names none ([`NoCredential`]).
 //!
-//! Written once here so the three plugins cannot drift: a backend that types a
-//! host refusal differently from the others would turn a cache off without
-//! the remedy, or retry a credential that will never work.
+//! It is written once so that the plugins cannot differ. A backend that types a
+//! host refusal differently from the others would turn a cache off without the
+//! remedy, or retry a credential that will never work.
 
 use crate::auth::AuthError;
 use hplugin::cache_backend::{BackendContext, BackendFailure, FailureKind, OpenRequest};
@@ -17,7 +19,7 @@ use std::sync::Arc;
 /// The environment namespaces a cache reads, most specific first: the cache's
 /// own `HEPH_CACHE_<NAME>_` (when the host names one), then every cache of the
 /// backend's kind (`backend_prefix`). See [`SchemeEnv`](crate::SchemeEnv) for
-/// what the order buys.
+/// what the order decides.
 pub fn env_prefixes<'a>(req: &'a OpenRequest, backend_prefix: &'a str) -> Vec<&'a str> {
     [req.cache_env_prefix.as_str(), backend_prefix]
         .into_iter()
@@ -25,10 +27,10 @@ pub fn env_prefixes<'a>(req: &'a OpenRequest, backend_prefix: &'a str) -> Vec<&'
         .collect()
 }
 
-/// The host's failure to hand a cache credential's material, as an error of
-/// `store`. A refusal the host typed stays one (an [`AuthError`], so the cache
-/// is turned off with its remedy); anything else (a credential skipped or
-/// lapsed) stays the host's to read.
+/// The host's failure to hand over the material of a cache credential, as an
+/// error of `store`. A failure that the host typed as a refusal becomes an
+/// [`AuthError`], so the cache is turned off with its remedy. Anything else (a
+/// credential skipped or lapsed) is wrapped as it is, for the host to read.
 pub fn material_error(store: &'static str, e: anyhow::Error) -> object_store::Error {
     let auth = BackendFailure::kind_of(&e) == FailureKind::Auth;
     let source: Box<dyn std::error::Error + Send + Sync> = e.into();
@@ -42,16 +44,15 @@ pub fn material_error(store: &'static str, e: anyhow::Error) -> object_store::Er
     }
 }
 
-/// A credentialed cache's signer: the cache credential's material, asked of
-/// the host on every request (the host decides whether what it holds is
-/// still good, and refreshes it in place), turned into the store's
-/// credential by `convert`.
+/// The signer of a cache that names a credential. It asks the host for the
+/// credential's material on every request, and `convert` turns that into the
+/// store's credential. The host decides whether the material it holds is still
+/// good, and refreshes it in place.
 ///
-/// The host's failure to hand material is classified by
-/// [`material_error`]. Material `convert` refuses is an [`AuthError`]: the
-/// host checked the kind before it reached the backend, so material that
-/// still lacks what the store signs with is a credential that will never
-/// work, not a request to retry.
+/// [`material_error`] classifies the host's failure to hand over material.
+/// Material that `convert` refuses is an [`AuthError`]. The host checked its
+/// kind before the backend got it, so if it lacks what the store signs with, the
+/// credential will never work and a retry cannot help.
 pub struct MaterialCredential<C> {
     ctx: Arc<dyn BackendContext>,
     store: &'static str,
@@ -100,13 +101,13 @@ impl<C: std::fmt::Debug + Send + Sync + 'static> CredentialProvider for Material
     }
 }
 
-/// An unsigned cache's credential provider: a cache that names no credential
-/// sends every request unsigned (its store built with `skip_signature`), and
-/// this stands where the store would otherwise resolve a credential of its
-/// own from the environment, a file or an instance endpoint.
+/// The credential provider of a cache that names no credential. Such a cache
+/// sends every request unsigned: its store is built with `skip_signature`.
+/// Without this provider, the store would find a credential of its own in the
+/// environment, a file or an instance endpoint.
 ///
-/// Never asked while the store skips signing. Asked anyway, it refuses, as a
-/// refused credential, rather than sign with anything.
+/// The store never asks it while it skips signing. If it is asked anyway, it
+/// fails as a refused credential, so nothing is signed.
 pub struct NoCredential<C> {
     store: &'static str,
     credential: std::marker::PhantomData<fn() -> C>,
@@ -173,9 +174,8 @@ mod tests {
         assert!(crate::is_auth_chain(&anyhow::Error::new(refused)));
         let lapsed = material_error("STORE", anyhow::anyhow!("lapsed"));
         assert!(!crate::is_auth_chain(&anyhow::Error::new(lapsed)));
-        // A host skip, as the SDK hands it over (its marker under a link of
-        // its own), is boxed without losing the marker and is not an auth
-        // failure.
+        // The SDK hands over a host skip with its marker under a link of its
+        // own. Boxing it keeps the marker, and it is not an auth failure.
         let skip = anyhow::Error::new(BackendFailure::new(
             FailureKind::Skip,
             anyhow::anyhow!("skipped"),
@@ -205,8 +205,8 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("no token"))
     }
 
-    /// Every backend's signer classifies alike: converted material signs,
-    /// material it cannot sign with and a host refusal are auth failures.
+    /// Material that converts signs. Material that does not convert and a host
+    /// refusal are both auth failures.
     #[tokio::test]
     async fn the_signer_classifies_missing_material_as_auth() {
         let material = |pairs: &[(&str, &str)]| Material {
@@ -228,10 +228,9 @@ mod tests {
         }
     }
 
-    /// An unsigned cache's provider yields no credential, ever: asked (it
-    /// should not be, while the store skips signing), it refuses as a
-    /// refused credential, so a store that asked anyway disables the cache
-    /// instead of signing with something.
+    /// The provider of an unsigned cache never yields a credential. A store that
+    /// skips signing should not ask for one. If it asks anyway, the failure is a
+    /// refused credential, which turns the cache off.
     #[tokio::test]
     async fn no_credential_refuses_as_auth() {
         let provider = NoCredential::<String>::new("X");

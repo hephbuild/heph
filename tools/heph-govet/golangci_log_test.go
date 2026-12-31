@@ -8,8 +8,8 @@ import (
 	"github.com/golangci/golangci-lint/v2/pkg/logutils"
 )
 
-// I3: the go:linkname'd globals are golangci-lint's. A bump that renames one
-// leaves heph-govet's declaration unlinked (nil): installGlobalLogHooks then
+// The globals linked with go:linkname are golangci-lint's. A bump that renames
+// one leaves heph-govet's declaration unlinked (nil). installGlobalLogHooks then
 // refuses, and this test names which. A swap shows as the wrong logger name.
 func TestLinkedGlobalLoggersAreGolangcis(t *testing.T) {
 	for _, g := range []struct {
@@ -36,7 +36,7 @@ func TestLinkedGlobalLoggersAreGolangcis(t *testing.T) {
 	}
 }
 
-// A9: a linter constructor's LinterLogger.Fatalf (golangci-lint's exit 3) is a
+// A linter constructor's LinterLogger.Fatalf (golangci-lint's exit 3) is a
 // refused config, exit 2, with golangci-lint's message. Without the hook it
 // would exit 3 from inside golangci-lint. lintersdb builds every linter, so an
 // invalid setting fails even for a linter that is not enabled, as in

@@ -65,9 +65,9 @@ pub struct Config {
     pub go_version: String,
     /// Expected SHA-256 of each hermetic SDK tarball, keyed by
     /// [`toolchain::checksum_key`] (`"<version>/<goos>/<goarch>"`). Populated
-    /// from the optional `checksums` provider option. Optional: a host triple
-    /// absent here downloads unverified (the toolchain driver warns); supply an
-    /// entry to enforce verification. Empty for `gotool = "host"`.
+    /// from the optional `checksums` provider option. The SDK of a host triple
+    /// that has no entry is downloaded without verification, and the toolchain
+    /// driver warns. Empty for `gotool = "host"`.
     pub sdk_checksums: HashMap<String, String>,
     /// Addr of the `heph-govet` binary the lint/format targets exec. Defaults to
     /// [`govet::default_addr`], the one in this plugin's own package. Point it at
@@ -75,35 +75,34 @@ pub struct Config {
     /// use a from-source binary instead. Set via the optional `govet` provider
     /// option.
     ///
-    /// The addr is taken verbatim if it carries args; otherwise the host's go
+    /// An addr that carries args is used as it is. Otherwise the host's go
     /// factors (`goos`/`goarch`) are added, since the tool always runs natively
     /// (see [`ProviderInner::govet_tool_addr`]).
     pub govet: String,
     /// C toolchain spec, the `cc` counterpart to [`Config::go_version`]'s
     /// `gotool`: the addr of a target producing a C compiler. Used only where a
-    /// **race** build needs cgo — i.e. on linux, where Go's `runtime/race` is a
+    /// **race** build needs cgo. That is linux, where Go's `runtime/race` is a
     /// cgo package (see [`factors::cgo_required`]).
     ///
     /// Set via the optional `cctool` provider option. Defaults to
-    /// [`cc_toolchain::default_addr`] — the host `cc` exposed by the hostbin
-    /// provider, mirroring `gotool = "//@heph/bin:go"`. Point it at another
-    /// target (a nix-built gcc, say) to stop depending on the host's. It is
-    /// staged as a tool (D12), and its output file named `cc` is the compiler.
+    /// [`cc_toolchain::default_addr`], the host `cc` exposed by the hostbin
+    /// provider, as `gotool = "//@heph/bin:go"` does for Go. Point it at another
+    /// target (e.g. a gcc built by nix) to stop depending on the host's. It is
+    /// staged as a tool, and its output file named `cc` is the compiler.
     ///
-    /// Nothing references it unless a race target is built, so an ordinary build
-    /// — and a darwin race build — never resolves it.
+    /// Only a race target on linux references it, so no other build resolves it.
     pub cctool: String,
-    /// Exec runner every generated Go target runs its tooling under — the
-    /// plugin's `runner:` option. Reaches the `go_*` drivers as their default,
-    /// and the targets this provider generates with a driver that has no such
-    /// default (the bash std install, the thirdparty download) as their `runner`
-    /// field.
+    /// Exec runner every generated Go target runs its tooling under: the
+    /// plugin's `runner:` option. The `go_*` drivers take it as their default.
+    /// The other generated targets (the bash std install, the thirdparty
+    /// download) have a driver without that default, and get it as their
+    /// `runner` field.
     ///
-    /// Both halves are needed. A `gotool = "host"` build under a runner where
-    /// only the compile drivers followed it compiles packages with the
-    /// environment's Go against a standard library the *host's* Go built, and
-    /// the linker rejects the mismatch: `could not import fmt (object is [...
-    /// go1.26.2 ...] expected [... go1.26.5 ...])`.
+    /// Both are needed. If only the compile drivers used the runner, a
+    /// `gotool = "host"` build would compile packages with the environment's Go
+    /// against a standard library that the *host's* Go built. The linker rejects
+    /// that: `could not import fmt (object is [... go1.26.2 ...] expected [...
+    /// go1.26.5 ...])`.
     pub runner: Option<String>,
     /// The target whose single output is the `dlv` executable the debug
     /// families (`test_debug`, `xtest_debug`) run their test binary under: the
@@ -122,17 +121,16 @@ pub struct Config {
     /// Reject target names this provider doesn't own *before* the `_golist`
     /// resolve (see [`is_known_go_target_name`]). On by default: it avoids a
     /// wasted `go list` for foreign names (e.g. a buildfile codegen target
-    /// sharing a Go package dir) and the cycle that resolve would induce. The
-    /// engine contains that cycle regardless (a cyclic provider attempt falls
-    /// through to the next provider), so this is a perf/clarity guard, not a
-    /// correctness crutch — tests that exercise the engine's containment path
-    /// turn it off.
+    /// sharing a Go package dir) and the cycle that resolve would cause.
+    ///
+    /// Results are correct without it: the engine handles that cycle itself, by
+    /// going on to the next provider. Tests of that engine path turn it off.
     pub foreign_name_guard: bool,
     /// Shared cross-run filesystem-walk cache. `collect_go_packages` reads each
     /// directory through it, so an unchanged tree skips `readdir` (package
     /// identity depends only on the directory layout, which the walker caches by
-    /// mtime). Disabled by default — unit tests that build a bare provider walk
-    /// live; the engine injects the real shared walker via `from_options`.
+    /// mtime). Disabled by default, so a unit test that builds a bare provider
+    /// reads the disk. The engine gives the shared walker via `from_options`.
     pub walker: Arc<CachedWalker>,
 }
 
@@ -170,8 +168,8 @@ impl Config {
     }
 }
 
-/// Public façade: thin wrapper around `Arc<ProviderInner>` so trait-method
-/// futures can own what they use instead of borrowing `&self`.
+/// The public type. It wraps `Arc<ProviderInner>` so the futures of the trait
+/// methods can own what they use instead of borrowing `&self`.
 pub struct Provider {
     inner: Arc<ProviderInner>,
 }
@@ -222,24 +220,26 @@ pub(crate) struct ProviderInner {
     /// it lists each package, so `fmt` is listed once for the 200 targets that
     /// reach it. Same rules as `libs_cache`.
     listed_packages: RwLock<HashMap<ClosureScope, Arc<Packages>>>,
-    /// Cache: parsed `go.mod` per `module_root`. `resolve_libs` is invoked
-    /// per `LibsKey` (≥ K×N for K target variants × N root pkgs in module), so
-    /// the same `go.mod` is otherwise read+parsed hundreds of times per build.
-    /// Race-tolerant; parse is sync, idempotent, µs-scale — no Memoizer needed.
+    /// Cache: parsed `go.mod` per `module_root`. `resolve_libs` runs once per
+    /// `LibsKey` (at least K×N times, for K target variants and N root packages
+    /// in the module). Without the cache a build would read and parse the same
+    /// `go.mod` hundreds of times. It needs no `Memoizer`: two callers may parse
+    /// the same file at once, because parsing takes microseconds and always
+    /// gives the same answer.
     go_mod_cache: RwLock<HashMap<PathBuf, Arc<GoModData>>>,
 }
 
 /// The caches whose work runs as tasks of a tokio runtime.
 struct Memos {
-    /// Cache: golist addr → parsed GoPackage. Memoizes the artifact parse only;
-    /// the underlying `executor.result(golist_addr)` is always called outside
-    /// the `once` closure so every caller (owner + waiter) registers the
-    /// `parent → golist_addr` edge in the engine's `DepDag`. Caching the
-    /// executor call here would let a waiter skip dep registration and hide a
-    /// target-dep cycle as a memoizer deadlock.
+    /// Cache: golist addr → parsed GoPackage. It holds the parse of the artifact
+    /// only. `executor.result(golist_addr)` is always called outside the `once`
+    /// closure, so every caller, owner or waiter, registers the
+    /// `parent → golist_addr` edge in the engine's `DepDag`. If the executor
+    /// call were cached here, a waiter would not register its dep, and a cycle
+    /// between targets would become a deadlock in the memoizer.
     pkg: Memoizer<Addr, Result<Arc<GoPackage>, Arc<anyhow::Error>>>,
-    /// Cache: golist addr → driver-resolved per-file addresses. Same constraint
-    /// as `pkg` — caches the parse, not the executor call.
+    /// Cache: golist addr → driver-resolved per-file addresses. Like `pkg`, it
+    /// caches the parse, not the executor call.
     pkg_addrs: Memoizer<Addr, Result<Arc<PackageAddrs>, Arc<anyhow::Error>>>,
     /// Cache: what each module's golangci config makes its analyze targets
     /// stage, one read per request and file version (see `lint_staging`).
@@ -500,21 +500,19 @@ impl PackageTable {
 /// Read `file` out of a `_golist` target's output artifact, decoded by `decode`
 /// and memoized in `cache` for the provider's lifetime.
 ///
-/// `executor.result(golist_addr)` is called OUTSIDE the `once` closure so
-/// every caller (owner + cache-hit waiters) routes through
-/// `Engine::result_addr`, which registers the `parent → golist_addr` edge
-/// in the request's `DepDag`. Memoizing the executor call inside the
-/// closure would let waiters skip dep registration, hiding a real target-
-/// dep cycle as a memoizer deadlock. The cache only memoizes the artifact
-/// parse, which is the expensive part.
+/// `executor.result(golist_addr)` is called OUTSIDE the `once` closure, so
+/// every caller, owner or waiter, goes through `Engine::result_addr`. That
+/// registers the `parent → golist_addr` edge in the request's `DepDag`. If the
+/// closure made the executor call, a waiter would not register its dep, and a
+/// cycle between targets would become a deadlock in the memoizer. The cache
+/// holds only the parse of the artifact, which is the expensive part.
 ///
-/// Fast path: once the file is parsed plugin-side, a caller only needs to
-/// register the `parent → golist_addr` dep edge (the host's cycle check). That
-/// is a cheap edge-only `note_dep` instead of a full `result()`, which would
-/// re-run the engine's whole result pipeline plus a lease round-trip for every
-/// edge. A package's own targets and its direct importers take it; a transitive
-/// walk reads a package some walk has listed from [`Packages`], with no call at
-/// all.
+/// Fast path: once the file is parsed here, a caller only needs to register
+/// the `parent → golist_addr` dep edge (the host's cycle check). `note_dep`
+/// does only that. A full `result()` would run the engine's whole result
+/// pipeline and a lease round-trip again for every edge. A package's own
+/// targets and its direct importers take this path. A transitive walk makes no
+/// call at all for a package some walk has listed: it reads [`Packages`].
 async fn read_golist_cached<T, D>(
     cache: &Memoizer<Addr, Result<Arc<T>, Arc<anyhow::Error>>>,
     executor: Arc<dyn ProviderExecutor>,
@@ -569,21 +567,19 @@ impl Provider {
         opts: &hplugin::config::Options,
         walker: Arc<CachedWalker>,
     ) -> anyhow::Result<Self> {
-        // `gotool` selects the Go toolchain and is REQUIRED — there is no
-        // implicit default. Set it to:
-        //   - `"host"` → use the host `go` (read from PATH / `go env GOROOT`
-        //     inside the sandbox; non-hermetic, see [`toolchain::HOST`]),
-        //   - a pinned version like `"1.27.0"` → download + manage that SDK
-        //     hermetically (`//@heph/go/toolchain/<version>:go`), or
+        // `gotool` selects the Go toolchain and is REQUIRED: there is no
+        // implicit default. Set it to one of:
+        //   - `"host"`: use the host `go` (read from PATH / `go env GOROOT`
+        //     inside the sandbox; not hermetic, see [`toolchain::HOST`]).
+        //   - a pinned version like `"1.27.0"`: download that SDK and manage it
+        //     hermetically (`//@heph/go/toolchain/<version>:go`).
         //   - a target address like `"//@heph/bin:go"` (host `go` via the hostbin
-        //     provider) or `"//some/pkg:go"` (e.g. a nix-built `go`) → use the
-        //     `go` produced by that target (see [`toolchain::is_target_ref`]).
-        // `runner` and `walk_db` configure the drivers and the cdylib's walker
-        // db, not package discovery — the cdylib consumes both before calling
-        // this, so neither can actually be present here. They are listed anyway
-        // because this list is also what a typo'd key is told the plugin
-        // accepts, and a message that omits a valid key sends the reader
-        // looking for a different mistake than the one they made.
+        //     provider) or `"//some/pkg:go"` (e.g. a nix-built `go`): use the
+        //     `go` that target produces (see [`toolchain::is_target_ref`]).
+        // `walk_db` configures the walker db of the cdylib, not this provider.
+        // It is listed because the cdylib passes all its options here, and the
+        // error for a mistyped key prints this list as the keys the plugin
+        // accepts.
         hplugin::config::deny_unknown(
             "go provider",
             opts,
@@ -608,25 +604,23 @@ impl Provider {
                 )
             })?;
         // Optional: SDK tarball checksums keyed `"<version>/<goos>/<goarch>"`
-        // (see `toolchain::checksum_key`). Required in practice only for a
-        // hermetic `gotool` — resolved lazily when the toolchain target is built,
-        // so `gotool = "host"` needs none.
+        // (see `toolchain::checksum_key`). Only a pinned `gotool` uses them,
+        // when its toolchain target is built.
         let sdk_checksums: HashMap<String, String> =
             hplugin::config::decode_opt(opts, "go provider", "checksums")?.unwrap_or_default();
-        // Optional: the addr of the `heph-govet` binary lint/format exec. Unset →
-        // the plugin's own (see [`govet`]).
+        // Optional: the addr of the `heph-govet` binary lint/format exec. Unset,
+        // it is the plugin's own (see [`govet`]).
         let govet = govet::read_option(opts)?;
-        // Optional: `cctool` is the C-toolchain counterpart to `gotool` — the
-        // tool whose outputs hold the `cc` a race build stages where race needs cgo
-        // (linux only; see `factors::cgo_required`). Unset → the host `cc` via
-        // the hostbin provider, as `gotool = "//@heph/bin:go"` does for `go`.
-        // Never resolved unless a race target is actually built.
-        // The environment the Go toolchain runs in. Consumed here as well as by
-        // the drivers: some Go targets are bash targets (std install, the
-        // thirdparty download) and take it as a spec field instead.
+        // The environment the Go toolchain runs in. The drivers read it too, but
+        // some Go targets are bash targets (std install, the thirdparty
+        // download) and take it as a spec field instead.
         let runner: Option<String> =
             hplugin::config::decode_opt::<String>(opts, "go provider", "runner")?
                 .filter(|r| !r.is_empty());
+        // Optional: the tool whose outputs hold the `cc` a race build stages
+        // where race needs cgo (linux only; see `factors::cgo_required`). Unset,
+        // it is the host `cc` via the hostbin provider. Only a race target
+        // resolves it.
         let cctool: String = hplugin::config::decode_opt(opts, "go provider", "cctool")?
             .unwrap_or_else(cc_toolchain::default_addr);
         // Optional: the target producing the `dlv` the debug families run.
@@ -686,14 +680,13 @@ impl Provider {
 }
 
 /// Recursively enumerate directories at or below `dir` that live under a
-/// `go.mod` ancestor. Replaces the prior `.go`-file-based detection: any dir
-/// under a Go module is a candidate package, and `_golist` decides what is real
-/// when the engine actually queries it.
+/// `go.mod` ancestor. Any dir under a Go module is a candidate package, whether
+/// or not it has `.go` files. `_golist` decides what is real when the engine
+/// queries it.
 ///
-/// `under_gomod` is the inherited flag from the parent walk — once we've found
-/// a `go.mod` at or above the current dir, every descendant inherits it and we
-/// skip the per-dir `find_go_mod` lookup. The `find_go_mod` cache absorbs the
-/// cost when the flag is unset.
+/// `under_gomod` is true once the walk has found a `go.mod` at or above `dir`.
+/// Every descendant inherits it and skips the `find_go_mod` lookup. While it is
+/// false, the cache of `find_go_mod` keeps the lookups cheap.
 fn collect_go_packages(
     walker: &CachedWalker,
     dir: &Path,
@@ -707,27 +700,23 @@ fn collect_go_packages(
 
     if is_under {
         let rel = dir.strip_prefix(workspace_root).unwrap_or(dir);
-        // A package identifier, so `to_str` rather than a lossy render that could
-        // fold two distinct directories onto one `\u{FFFD}` name — see the same
-        // check in the buildfile provider. Unreachable while every walked
-        // component comes from `CachedWalker::read_dir`, which rejects non-UTF-8
-        // names; kept so the invariant is asserted rather than assumed.
+        // A package identifier, so `to_str` and not a lossy render, which could
+        // give two directories the same `\u{FFFD}` name. The buildfile provider
+        // has the same check.
         match rel.to_str() {
             Some(pkg) => result.push(Ok(ListPackageResponse {
                 pkg: PkgBuf::from(pkg),
             })),
-            // Blames the workspace root, not the package directory: every
-            // component below the root comes from the walker, which rejects
-            // non-UTF-8 names, so the root is the only thing left that can make
-            // this relative path undecodable.
+            // The message names the workspace root too: `CachedWalker::read_dir`
+            // rejects non-UTF-8 names, so no component below the root can cause
+            // this.
             None => {
                 result.push(Err(anyhow::anyhow!(
                     "package path is not valid UTF-8: '{}' (under workspace root '{}')",
                     dir.display(),
                     workspace_root.display()
                 )));
-                // Same as the `read_dir` arm below: stop here rather than emit
-                // one copy of the same error for every descendant.
+                // Stop here, or every descendant would report the same error.
                 return;
             }
         }
@@ -735,8 +724,7 @@ fn collect_go_packages(
 
     // Read through the shared walker: an unchanged tree skips the `readdir`
     // syscall entirely (the cached listing is keyed by directory mtime). A
-    // symlinked dir lists as `Symlink`, not `Dir`, so it is not descended —
-    // matching the previous `file_type()` (no-follow) behavior.
+    // symlinked dir lists as `Symlink`, not `Dir`, so the walk does not enter it.
     let listing = match walker.read_dir(dir) {
         Ok(l) => l,
         Err(e) => {
@@ -749,10 +737,9 @@ fn collect_go_packages(
         if entry.kind != EntryKind::Dir {
             continue;
         }
-        // Skip dot/underscore-prefixed dirs and the go-convention non-package
-        // dirs by raw bytes. A leading `.`/`_` is a single ASCII byte and UTF-8
-        // lead/continuation bytes are all >= 0x80, so a byte compare can't
-        // misfire on a multibyte name.
+        // Skip dirs whose name starts with `.` or `_`, and those that Go never
+        // treats as packages. Comparing bytes is safe: `.` and `_` are ASCII, and
+        // every byte of a multibyte UTF-8 character is >= 0x80.
         let bytes = entry.name.as_bytes();
         if matches!(bytes.first(), Some(b'.' | b'_')) || bytes == b"vendor" || bytes == b"testdata"
         {
@@ -802,13 +789,12 @@ impl ProviderTrait for Provider {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             let mut resp = Arc::clone(&inner).handle_get(req).await?;
-            // Every target this provider generates, in one place. Doing it at
-            // each construction site meant 23 of them and a new target type
-            // silently opting out; here a generated target cannot escape the
-            // runner by being added later.
+            // Here, every target this provider generates gets the runner. If each
+            // place that builds a target set it, a new kind of target could miss
+            // it without an error.
             inner.apply_runner(&mut resp.target_spec);
-            // After the runner, which it reads: the probe is named for the
-            // consumer's effective runner (D29).
+            // After the runner, which it reads: the probe's address names the
+            // consumer's effective runner.
             apply_toolchain_probe(&mut resp.target_spec).map_err(GetError::Other)?;
             Ok(resp)
         })
@@ -1062,14 +1048,15 @@ impl Provider {
     }
 }
 
-/// `heph.go.build_addr(pkg, v)` — format the heph address of a Go package's
-/// user-facing `build` target for variant `v`. Takes a heph package (the addr's
-/// package, e.g. `"mylib"`, `"@heph/go/std/fmt"`, or a thirdparty
-/// `@heph/go/thirdparty/…@v` path, or a `./`/`../`-relative path resolved against
-/// the calling BUILD file's package) and a variant name, and returns the
-/// canonical addr string `//<pkg>:build@v=<variant>`. Otherwise a pure string
-/// transform — the provider resolves the variant (and pins its defining package)
-/// at get time.
+/// `heph.go.build_addr(pkg, variant)`: the address of a Go package's user-facing
+/// `build` target, as the canonical string `//<pkg>:build@v=<variant>`.
+///
+/// `pkg` is the package of the addr: `"mylib"`, `"@heph/go/std/fmt"` or a
+/// thirdparty `@heph/go/thirdparty/…@v` path. A path that starts with `./` or
+/// `../` is relative to the calling BUILD file's package.
+///
+/// The function only builds the string. The provider resolves the variant, and
+/// pins the package that defines it, at get time.
 struct BuildAddrFn;
 
 impl BuildAddrFn {
@@ -1101,11 +1088,10 @@ impl BuildAddrFn {
     }
 }
 
-/// `heph.go.gocache_addr(...)` — the module's shared `GOCACHE` address.
+/// `heph.go.gocache_addr(...)`: the module's shared `GOCACHE` address.
 ///
-/// Carries the workspace root and the configured default toolchain because a
-/// [`FnCallContext`] gives only the calling package and root, and the module a
-/// package belongs to is a filesystem question.
+/// Holds the configured default toolchain because a [`FnCallContext`] gives only
+/// the calling package and root.
 struct GocacheAddrFn {
     /// The plugin's configured `gotool`, so an unqualified call agrees with what
     /// the generated Go targets in this workspace actually use.
@@ -1173,11 +1159,11 @@ impl PluginFn for GocacheAddrFn {
             debug: false,
         };
         let key = crate::plugingo::gocache::GocacheKey {
-            // The workspace root from the call context, not the provider's: a
+            // The workspace root of the call context, not the provider's: a
             // BUILD file is evaluated against the root that loaded it, and a
-            // function's inputs are its arguments, `pkg` and `root` (I1).
-            // A one-shot resolver for that root: one decode per call, and the
-            // provider's memo is keyed to the provider's root.
+            // function may read only its arguments, `pkg` and `root`. The
+            // provider's resolver memoizes for the provider's root, so each
+            // call makes its own.
             module: module_of_pkg(
                 &hmodel::htpkg::PkgBuf::from(ctx.pkg),
                 &GoPkgResolver::new(ctx.root.to_path_buf()),
@@ -1206,9 +1192,9 @@ impl PluginFn for BuildAddrFn {
 
         // With a variant name, a user-facing `build` target carries only `v` (the
         // provider resolves the closest variant and fills in `vp` when built).
-        // Without one, return the magic host-default `//<pkg>:build` — a bare,
-        // variant-less addr the provider serves as a `group` forwarding to the
-        // first variant matching this machine's os/arch.
+        // Without one, return the host-default `//<pkg>:build`. The provider
+        // serves that bare addr as a `group` that forwards to the first variant
+        // matching this machine's os/arch.
         let addr_args = if v.is_empty() {
             BTreeMap::new()
         } else {
@@ -1219,10 +1205,10 @@ impl PluginFn for BuildAddrFn {
     }
 }
 
-/// Drivers whose spec accepts a `runner` field. Anything else rejects unknown
-/// keys, so a blanket apply would turn a generated target into a parse error —
-/// and `go_toolchain` / `http_fetch` / `textfile` fetch or write bytes rather
-/// than run a toolchain, so an environment has nothing to change about them.
+/// Drivers whose spec accepts a `runner` field. Any other driver rejects the
+/// unknown key, so a target of it with a `runner` would not parse. They do not
+/// need one: `go.toolchain`, `http_fetch` and `textfile` fetch or write bytes
+/// and run no toolchain.
 pub(crate) const RUNNER_AWARE_DRIVERS: &[&str] = &[
     "bash",
     "exec",
@@ -1272,8 +1258,8 @@ impl ProviderInner {
                 self.runner.is_some(),
             );
 
-            // A first-party package inside a skipped subtree lists nothing —
-            // mirroring what the package walk (`collect_go_packages`) prunes.
+            // A first-party package inside a skipped subtree lists nothing. The
+            // package walk (`collect_go_packages`) prunes the same subtrees.
             if matches!(&*kind, GoPackageKind::FirstParty { .. })
                 && self
                     .skip
@@ -1282,25 +1268,24 @@ impl ProviderInner {
                 return empty();
             }
 
-            // Every build/list target is variant-parameterized. Two enumeration
-            // scopes:
+            // Every build/list target takes a variant. Which variants it lists
+            // depends on its kind:
             //   - **entry / binary** targets (`build`, `test`, `lint`, …) list the
-            //     module-bounded *ancestry* variants — the ones a user can select
-            //     at this package.
+            //     *ancestry* variants: those of this package and its ancestors in
+            //     the module, which a user can select at this package.
             //   - **library / intermediate** targets (`build_lib`, `_golist`, …)
-            //     list the whole module *universe* (fetched via `states_under`), so
-            //     a variant declared at a sibling package is still enumerated — the
-            //     forms a cross-subtree consumer pins with `vp`.
-            // A package with no variants in scope lists no build targets — there is
+            //     list the *universe*: every variant of the module (fetched via
+            //     `states_under`). It includes a variant declared at a sibling
+            //     package, which a consumer in another subtree pins with `vp`.
+            // A package with no variants in scope lists no build targets: there is
             // no implicit default variant.
             let module_root = module_root_rel(&kind, &self.workspace_root);
             let ancestry_pairs = variant::ancestry_variants_with_factors(&req.states, &module_root);
             let ancestry: Vec<VariantRef> = ancestry_pairs.iter().map(|(v, _)| v.clone()).collect();
-            // Runnable `test`/`xtest` targets execute the built binary, so they
-            // only make sense for the host platform — enumerate them for the
-            // ancestry variants whose `goos`/`goarch` match this machine. The
-            // corresponding `build_test`/`build_xtest` (cross-compilable) still
-            // list for every variant, below.
+            // `test`/`xtest` run the built binary, so they list only for the
+            // ancestry variants whose `goos`/`goarch` match this machine.
+            // `build_test`/`build_xtest` can cross-compile, so they list
+            // whatever the platform.
             let (host_goos, host_goarch) = (current_goos(), current_goarch());
             let ancestry_host: Vec<VariantRef> = ancestry_pairs
                 .iter()
@@ -1311,11 +1296,9 @@ impl ProviderInner {
             // (rarely listed directly, and always consumed with a `vp` pin) fall
             // back to ancestry.
             let universe = if matches!(&*kind, GoPackageKind::FirstParty { .. }) {
-                // `states_under` walks the whole subtree by path prefix, so it
-                // also returns states from *nested* submodules under this
-                // package. Keep only states in this target's own module — a
-                // nested submodule's variants are a different module's targets
-                // and must not be enumerated here.
+                // `states_under` matches by path prefix, so it also returns the
+                // states of modules nested in this one. Their variants belong to
+                // another module's targets, so keep only this module's states.
                 let module_states: Vec<State> = req
                     .executor
                     .states_under(&hmodel::htpkg::PkgBuf::from(module_root.as_str()))
@@ -1368,17 +1351,17 @@ impl ProviderInner {
                 }
                 GoPackageKind::FirstParty { module_root, .. } => {
                     // Lint/format targets exist only for modules that opt in with a
-                    // golangci config at the go.mod root, so gate them here
-                    // (matching the `get`-time gate) to avoid advertising targets
-                    // that would resolve to NotFound.
+                    // golangci config at the go.mod root. `get` has the same
+                    // check, so without it here the list would name targets that
+                    // resolve to NotFound.
                     let module_lints = self.golangci_config_addr(module_root).is_some();
                     let lint_enabled =
                         module_lints && !pick_lint_skip(&req.states, req.package.as_str());
                     let skip_tests = pick_test_skip(&req.states, req.package.as_str());
                     push_names(&mut addrs, &["_golist", "build_lib", "build"]);
-                    // Magic host-default `build` (bare, no `@v`): a `group`
-                    // forwarding to the first host-matching variant. Listed only
-                    // when such a variant exists in ancestry.
+                    // Host-default `build` (bare, no `@v`): a `group` that forwards
+                    // to the first host-matching variant. Listed only when such a
+                    // variant exists in ancestry.
                     if !ancestry_host.is_empty() {
                         addrs.push(Addr::new(
                             req.package.clone(),
@@ -1386,19 +1369,17 @@ impl ProviderInner {
                             Default::default(),
                         ));
                     }
-                    // One bare addr per package for both families, never
-                    // multiplied across variants: formatting is syntactic and
-                    // so variant-free outright (`VARIANT_FREE_TARGET_NAMES`),
-                    // while the lint gate/fixer aggregate every ancestry
-                    // variant's analysis (`VARIANT_AGGREGATE_TARGET_NAMES`).
-                    // The per-variant `_lint-analyze` stays unlisted (as
-                    // before): it is internal, and the aggregators pull it in
-                    // as a dep.
+                    // Both families have one bare addr per package, not one per
+                    // variant. Formatting is syntactic, so no variant changes it
+                    // (`VARIANT_FREE_TARGET_NAMES`). `lint-check` and `lint`
+                    // combine the analysis of every ancestry variant
+                    // (`VARIANT_AGGREGATE_TARGET_NAMES`). The per-variant
+                    // `_lint-analyze` is internal, a dep of those two, so it is
+                    // not listed.
                     //
-                    // The two families are gated separately: `lint = False` in a
-                    // provider_state drops the lint gate/fixer, but formatting is
-                    // a different tool with a different verdict, so it keeps its
-                    // targets as long as the module opted in.
+                    // `lint = False` in a provider_state drops `lint-check` and
+                    // `lint` only. Formatting is a separate tool, so its targets
+                    // stay as long as the module opted in.
                     let listed = VARIANT_AGGREGATE_TARGET_NAMES
                         .iter()
                         .filter(|_| lint_enabled)
@@ -1418,18 +1399,18 @@ impl ProviderInner {
                                 "test",
                                 "build_xtest",
                                 "xtest",
-                                // Race flavours of the two runnable test targets.
-                                // Like `test`/`xtest` they only list for
-                                // host-matching variants (`is_run_test_target_name`)
-                                // — a race binary built for another platform can't
-                                // run here either.
+                                // The runnable test targets with the race
+                                // detector. Like `test`/`xtest`, they run the
+                                // binary, so they list only for host-matching
+                                // variants (`is_run_test_target_name`).
                                 "test_race",
                                 "xtest_race",
                             ],
                         );
-                        // The entrypoint families, host variants only
-                        // like the runners they stand beside. Only where an
-                        // entrypoint can run: no runner on the tests.
+                        // The entrypoint families list for host variants only,
+                        // like the `test`/`xtest` targets. An entrypoint cannot
+                        // run under an exec runner, so a package whose tests have
+                        // one lists none.
                         if cx.entrypoint_families {
                             push_names(&mut addrs, target_attached::FAMILY_NAMES);
                         }
@@ -1438,9 +1419,9 @@ impl ProviderInner {
             }
 
             // Facts come from the same constants the spec builders use, so a
-            // selector decides from here without a `_golist` per candidate. A
-            // handful of distinct (name, bare) pairs across every variant:
-            // build each once and share its `Arc`s.
+            // selector decides from here without a `_golist` per candidate. All
+            // the variants share a few distinct (name, bare) pairs, so build the
+            // facts of each pair once and share their `Arc`s.
             let mut known: Vec<((String, bool), ListedFacts)> = Vec::new();
             let responses: Vec<anyhow::Result<ListResponse>> = addrs
                 .into_iter()
@@ -1492,9 +1473,9 @@ impl ProviderInner {
                 self.workspace_root.join(prefix)
             };
 
-            // The walk prunes what is below `search_dir`, never that itself. It
-            // does so through the infallible `prune_dir`: a skip set that cannot
-            // compile fails here instead of pruning nothing.
+            // The walk prunes only what is below `search_dir`, so check that one
+            // here. The walk's `prune_dir` also cannot fail: a skip set that does
+            // not compile fails here, and there it would prune nothing.
             if !search_dir.exists()
                 || self
                     .skip
@@ -1549,9 +1530,9 @@ fn pick_codegen_root(states: &[State]) -> Option<&State> {
         .max_by_key(|s| s.package.as_str().len())
 }
 
-/// Go test-target name set. Every variant the provider may emit (list) or
-/// resolve (get) that exists solely to support `go test`. Used by
-/// `pick_test_skip` to gate both endpoints from a single source of truth.
+/// Every target name that exists only to support `go test`. When
+/// `pick_test_skip` disables a package's tests, neither `list` nor `get` serves
+/// these.
 const TEST_TARGET_NAMES: &[&str] = &[
     "test",
     "xtest",
@@ -1584,19 +1565,16 @@ fn is_test_target_name(name: &str) -> bool {
     TEST_TARGET_NAMES.contains(&name)
 }
 
-/// The user-facing entry points into race mode, mapped to the target they are a
-/// race flavour of.
+/// The target that a race test target runs with the race detector on: `test` for
+/// `test_race`, `xtest` for `xtest_race`.
 ///
-/// `test_race` is not a distinct kind of target — it is `test` built with the
-/// race detector on. Resolving the name to its base and flipping the `race`
-/// factor is the whole mechanism: from there the ordinary code path builds the
-/// spec, and every dependency address it derives carries `race=1`, so the entire
-/// graph beneath it (first-party, thirdparty, stdlib) resolves to
-/// race-instrumented archives kept separate from the ordinary ones.
+/// `test_race` is `test` with the `race` factor set, and the ordinary code path
+/// builds its spec. Every dependency address of that spec carries `race=1`, so
+/// the whole graph beneath it (first-party, thirdparty, stdlib) resolves to
+/// race-instrumented archives, separate from the ordinary ones.
 ///
-/// A separate *name* rather than an addr arg on `test` because race is opt-in:
-/// it is several times slower to build and to run, so `//...` must not silently
-/// double every test. Asking for it is explicit and greppable.
+/// It has its own *name*, not an addr arg on `test`, because race is opt-in. It
+/// is several times slower to build and to run, so a user must ask for it.
 fn race_entry_base(name: &str) -> Option<&'static str> {
     match name {
         "test_race" => Some("test"),
@@ -1609,25 +1587,24 @@ fn race_entry_base(name: &str) -> Option<&'static str> {
 /// `LinkerDeps`, for the builds heph has (no msan, asan or coverage).
 ///
 /// Everything links `runtime`. Most imports reach it. A program without
-/// imports, or with only the likes of `unsafe`, `cmp` or `unicode/utf8`, gets
-/// it from here alone. It did not link without it, so no key of a program that
-/// built moved.
-/// cmd/go adds `math` on arm, for GOARM=5 without floating point hardware; it
-/// is left out, since it would move the key of every arm program without it.
+/// imports, or with only imports such as `unsafe`, `cmp` or `unicode/utf8`,
+/// gets it from here alone, and does not link without it.
+/// cmd/go adds `math` on arm, for GOARM=5 without floating point hardware. It
+/// is left out here, since it would move the key of every arm program that does
+/// not import it.
 ///
-/// `runtime/race` carries the prebuilt TSan runtime the linker resolves the
-/// instrumentation calls against, but **nothing imports it** — `go build -race`
-/// injects it into the link itself. This provider's closure walk only follows
-/// import edges, so without seeding it here the race link fails on undefined
-/// `__tsan_*` symbols. Seeding it as an *import* (rather than appending the
-/// archive at link time) runs it through the normal stdlib path, so it brings
-/// its own closure with it.
+/// `runtime/race` holds the prebuilt TSan runtime that the instrumentation
+/// calls link to, but **nothing imports it**: `go build -race` adds it to the
+/// link itself. This provider's closure walk follows only imports, so without
+/// this entry the race link fails on undefined `__tsan_*` symbols. As an
+/// *import*, and not an archive appended at link time, it takes the normal
+/// stdlib path, which brings its own imports too.
 ///
-/// Where race needs cgo (everywhere but darwin — see [`factors::cgo_required`]),
-/// `runtime/cgo` has to be seeded as well. `runtime/race` is a cgo package
-/// there, so its only *listed* import is the pseudo-package `C` — which the walk
-/// drops along with `unsafe` — and the real edge to `runtime/cgo` is one the go
-/// command synthesises rather than something in the source.
+/// Where race needs cgo (everywhere but darwin, see [`factors::cgo_required`]),
+/// `runtime/cgo` is needed as well. `runtime/race` is a cgo package there, and
+/// its only *listed* import is the pseudo-package `C`, which the walk drops along
+/// with `unsafe`. The go command adds the import of `runtime/cgo` itself, so no
+/// source shows it.
 fn linker_imports(factors: &Factors) -> Vec<String> {
     let mut imports = vec!["runtime".to_string()];
     if factors.race {
@@ -1639,16 +1616,16 @@ fn linker_imports(factors: &Factors) -> Vec<String> {
     imports
 }
 
-/// User-facing **entry / binary** target names — the ones a user selects a
-/// variant on directly (bare `@v`, resolved by module-bounded ancestry). Every
-/// other target is a **library / intermediate** (carries `vp`, resolved against
-/// the module universe). Used by `list` to choose the enumeration scope
-/// (ancestry vs universe) per target name.
+/// User-facing **entry / binary** target names. A user selects a variant on them
+/// directly: bare `@v`, resolved among the package and its ancestors in the
+/// module (*ancestry*). Every other target is a **library / intermediate**: it
+/// carries `vp`, resolved among all the variants of the module (*universe*).
+/// `list` uses this to choose which variants to list for a target name.
 ///
-/// `format`/`format-check` are deliberately absent: formatting is syntactic, so
-/// they are variant-independent (see [`VARIANT_FREE_TARGET_NAMES`]). So are
-/// `lint-check`/`lint`, which aggregate over every ancestry variant instead of
-/// being selected with one (see [`VARIANT_AGGREGATE_TARGET_NAMES`]).
+/// `format`/`format-check` are absent: formatting is syntactic, so no variant
+/// changes it (see [`VARIANT_FREE_TARGET_NAMES`]). `lint-check`/`lint` are absent
+/// too: they combine every ancestry variant, so none is selected on them (see
+/// [`VARIANT_AGGREGATE_TARGET_NAMES`]).
 fn is_entry_target_name(name: &str) -> bool {
     matches!(
         name,
@@ -1656,11 +1633,10 @@ fn is_entry_target_name(name: &str) -> bool {
     )
 }
 
-/// **Runnable** test target names — the ones that execute the built test binary
-/// (as opposed to `build_test`/`build_xtest`, which only cross-compile it). Only
-/// these are gated to the host `goos`/`goarch` in `list`, since a test binary
-/// built for another platform can't run here. The entrypoint families run the
-/// same binary, so they are gated the same way.
+/// **Runnable** test target names: those that run the built test binary, while
+/// `build_test`/`build_xtest` only compile it. `list` names them only for the
+/// host `goos`/`goarch`, since a test binary built for another platform can't run
+/// here. The entrypoint families run the same binary, so they are included.
 fn is_run_test_target_name(name: &str) -> bool {
     matches!(name, "test" | "xtest" | "test_race" | "xtest_race")
         || target_attached::family(name).is_some()
@@ -1668,9 +1644,8 @@ fn is_run_test_target_name(name: &str) -> bool {
 
 /// Workspace-relative go.mod directory of a decoded package (`""` for a root
 /// module, `"go"` for `go/go.mod`, etc.). Two packages belong to the *same* Go
-/// module iff this matches — the real module-membership test (a plain path
-/// prefix is wrong: a package can prefix-match a module root while living inside
-/// a *nested* submodule with its own `go.mod`).
+/// module iff this matches. Comparing path prefixes is wrong: a package can be
+/// below a module root and belong to a *nested* module with its own `go.mod`.
 fn module_root_rel(kind: &GoPackageKind, workspace_root: &Path) -> String {
     match kind {
         GoPackageKind::FirstParty { module_root, .. }
@@ -1685,12 +1660,11 @@ fn module_root_rel(kind: &GoPackageKind, workspace_root: &Path) -> String {
 
 /// The Go module a package belongs to, workspace-relative, for selecting that
 /// module's shared `GOCACHE` (`plugingo::gocache`). `""` for the root module,
-/// for stdlib, and for anything that does not decode as a Go package — all of
-/// which land in the module-less cache rather than being attributed to whichever
-/// module asked first.
+/// for stdlib, and for anything that does not decode as a Go package. Those use
+/// the cache that belongs to no module, not that of the module that asks.
 ///
-/// `GoPkgResolver::decode` is memoized, so this is a map lookup on the hot spec-
-/// generation path rather than a `go.mod` walk per target.
+/// `GoPkgResolver::decode` is memoized. Building specs is a hot path, and this
+/// costs it a map lookup, not a `go.mod` walk per target.
 fn module_of_pkg(pkg: &hmodel::htpkg::PkgBuf, pkgs: &GoPkgResolver) -> String {
     pkgs.decode(pkg)
         .map(|k| module_root_rel(&k, pkgs.workspace_root()))
@@ -1698,9 +1672,9 @@ fn module_of_pkg(pkg: &hmodel::htpkg::PkgBuf, pkgs: &GoPkgResolver) -> String {
 }
 
 /// Whether `pkg` (a Go import package) belongs to the module rooted at
-/// `target_module_root` (workspace-relative). The real nearest-`go.mod` check —
-/// used to bound `vp` honoring and library-variant enumeration to the target's
-/// own module, so a nested submodule's variants never leak across the boundary.
+/// `target_module_root` (workspace-relative), by its nearest `go.mod`. It keeps
+/// `vp` and the listed library variants to the target's own module, so the
+/// variants of a nested module never apply to it.
 fn pkg_in_module(pkg: &str, target_module_root: &str, pkgs: &GoPkgResolver) -> bool {
     match pkgs.decode(&hmodel::htpkg::PkgBuf::from(pkg)) {
         Some(kind) => module_root_rel(&kind, pkgs.workspace_root()) == target_module_root,
@@ -1708,7 +1682,7 @@ fn pkg_in_module(pkg: &str, target_module_root: &str, pkgs: &GoPkgResolver) -> b
     }
 }
 
-/// Spec for the magic host-default `build` (bare `//pkg:build`): a `group` target
+/// Spec for the host-default `build` (bare `//pkg:build`): a `group` target
 /// that re-exports the outputs of the concrete `build@v=<variant>` it forwards to.
 fn magic_build_group_spec(addr: Addr, target: &Addr) -> hplugin::provider::TargetSpec {
     let config = HashMap::from([(
@@ -1751,37 +1725,39 @@ const IMPORTED_TARGET_NAMES: &[&str] = &[
 /// Target names this provider owns that are **variant-free**: they carry no `@v`
 /// / `@vp` and are handled before variant resolution.
 ///
-/// Formatting is purely syntactic — gofmt/gofumpt/goimports never look at
-/// `GOOS`/`GOARCH`/build tags — so a per-variant `format` would be three kinds of
-/// wrong: it would silently skip files excluded by the variant's build
-/// constraints (`foo_windows.go` never formatted unless a windows variant is
-/// declared), run N near-identical jobs for N variants, and have several variants
-/// claim the same `codegen = in_place` source paths. So they source their file
-/// list straight off disk (every `*.go` in the package dir) instead of from the
-/// variant-scoped `_golist`.
+/// Formatting is syntactic: gofmt/gofumpt/goimports never look at
+/// `GOOS`/`GOARCH`/build tags. So these targets take their files from disk (every
+/// `*.go` in the package dir), not from the `_golist` of a variant. A per-variant
+/// `format` would have three problems:
 ///
-/// The lint targets are *not* in here: they carry no variant either, but they
-/// reach the per-variant analysis units underneath, so they need their own
-/// handling (see [`VARIANT_AGGREGATE_TARGET_NAMES`]).
+/// - It would skip, without a message, the files that the variant's build
+///   constraints exclude: `foo_windows.go` needs a windows variant.
+/// - N variants would run N almost identical jobs.
+/// - Several variants would claim the same `codegen = in_place` source paths.
+///
+/// The lint targets are *not* in here. They carry no variant either, but they
+/// depend on the analysis units of each variant (see
+/// [`VARIANT_AGGREGATE_TARGET_NAMES`]).
 const VARIANT_FREE_TARGET_NAMES: &[&str] = &["format", "format-check"];
 
-/// Target names that carry no `@v`/`@vp` themselves but **fan out over every
-/// declared variant** underneath — one bare addr per package aggregating N
-/// per-variant analysis units.
+/// Target names that carry no `@v`/`@vp` themselves but **depend on every
+/// ancestry variant**: one bare addr per package, which combines the analysis
+/// units of N variants.
 ///
-/// Lint *rules* are variant-independent, but the object they analyze is not:
+/// Lint *rules* do not depend on the variant, but what they analyze does.
 /// `_lint-analyze` type-checks the package, and a typed package only exists per
-/// `(GOOS, GOARCH, tags)` — `foo_linux.go` and `foo_windows.go` redeclare each
-/// other's symbols, and their imports differ. Facts are variant-scoped for the
-/// same reason. So the analysis unit stays per-variant while the user-facing
-/// gate (`lint-check`) and fixer (`lint`) aggregate the module-bounded ancestry
-/// variants.
+/// `(GOOS, GOARCH, tags)`: `foo_linux.go` and `foo_windows.go` redeclare each
+/// other's symbols, and their imports differ. Facts are per variant for the same
+/// reason. So each variant has its own analysis unit, and the user-facing check
+/// (`lint-check`) and fixer (`lint`) combine them.
 ///
-/// That fixes two things a variant-selected `lint` got wrong: a file excluded by
-/// the selected variant's build constraints was silently never linted
-/// (`foo_windows.go` on a host-variant run), and N per-variant fixers each
-/// declared the same `codegen = in_place` source paths — N targets racing to
-/// rewrite one file. One aggregating fixer claims each path once.
+/// A `lint` of one selected variant would have two problems:
+///
+/// - It would skip, without a message, a file that the variant's build
+///   constraints exclude (`foo_windows.go` on a run of the host variant).
+/// - The N fixers would each declare the same `codegen = in_place` source paths,
+///   and could rewrite one file at the same time. One fixer claims each path
+///   once.
 const VARIANT_AGGREGATE_TARGET_NAMES: &[&str] = &["lint-check", "lint"];
 
 /// Whether `name` is one of the per-variant lint units (an analyze unit, or a
@@ -1796,10 +1772,8 @@ fn is_lint_unit_name(name: &str) -> bool {
 
 /// Workspace-relative package of heph's own go/analysis unitchecker binary
 /// (`heph-govet`), built as an ordinary `build` (package main) target like any
-/// other first-party binary. It exists only in heph's repo — which is why the
-/// `govet` option points at it from *there* (`govet = "//tools/heph-govet:build"`)
-/// while every other workspace uses the plugin's own (see [`govet`]).
-/// Referenced by the tests that exercise the from-source flavor.
+/// other first-party binary. It exists only in heph's repo. Every other workspace
+/// uses the plugin's own (see [`govet`]).
 #[cfg(test)]
 const GOVET_TOOL_PKG: &str = "tools/heph-govet";
 /// The `govet` option heph's own repo (and this crate's tests) uses: build the
@@ -1809,17 +1783,16 @@ const GOVET_SOURCE_ADDR: &str = "//tools/heph-govet:build";
 
 /// First-party iff the dep package is neither stdlib (`@heph/go/std/…`) nor
 /// thirdparty (`…@heph/go/thirdparty/…`). `go_lint` generates facts deps only
-/// for first-party packages: std/thirdparty contribute export-data (type info)
-/// via their `build_lib` archives but are not linted, so interprocedural
-/// analyzers reason fully across first-party boundaries and fall back to
-/// intra-package across std/thirdparty edges.
+/// for first-party packages. Std and thirdparty packages give type info (export
+/// data) through their `build_lib` archives, but are not linted. So an
+/// interprocedural analyzer follows a call into a first-party package, and does
+/// not follow one into a std or thirdparty package.
 fn is_firstparty_pkg(pkg: &str) -> bool {
     !pkg.starts_with("@heph/go/std/") && !pkg.contains("@heph/go/thirdparty/")
 }
 
-/// Whether this provider owns `name` — the complete set of go targets it can
-/// generate: the pre-golist special targets, the `_golist`-resolved non-test
-/// targets, and every test variant.
+/// Whether this provider owns `name`: whether it is one of the go targets it can
+/// generate.
 fn is_known_go_target_name(name: &str) -> bool {
     SPECIAL_TARGET_NAMES.contains(&name)
         || GOLIST_TARGET_NAMES.contains(&name)
@@ -1833,18 +1806,19 @@ fn is_known_go_target_name(name: &str) -> bool {
 /// choice does not depend on P's in-package tests or the xtest's imports:
 /// [`ProviderInner::xtest_p_lib_name`] makes the full choice and defers here.
 ///
-/// xtest bin's importcfg must reference the SAME .a for P that xtest_lib's
-/// compile embedded — otherwise the linker rejects the fingerprint mismatch.
+/// The importcfg of the xtest binary must name the SAME .a for P that the
+/// compile of xtest_lib used. Otherwise the linker rejects the fingerprint
+/// mismatch.
 ///
 /// - GoFiles non-empty → `build_lib` (normal). With no in-package tests it is
-///   P's test variant; with them, it is the fallback for the xtest cycle
-///   documented on `build_xtest`, where all consumers of P agree on normal.
-/// - GoFiles empty, TestGoFiles non-empty → `build_test_lib`. test-only and
-///   test+xtest-only packages have no normal lib, so the test-augmented lib
-///   is the only available flavor; no cycle is possible because nothing else
-///   in the build can import P (it has no buildable non-test sources).
-/// - both empty (xtest-only) → `None`. P has no lib at all; xtest source
-///   can't legitimately reference symbols from a package with no declarations.
+///   P's test variant. With them, it is the fallback for the xtest cycle
+///   documented on `build_xtest`, where all consumers of P use the normal lib.
+/// - GoFiles empty, TestGoFiles non-empty → `build_test_lib`. Such a package has
+///   no normal lib, so the lib with its tests is the only one. No cycle is
+///   possible, because nothing else in the build can import P: it has no
+///   buildable non-test sources.
+/// - both empty (xtest-only) → `None`. P has no lib at all, and no declaration
+///   that the xtest source could use.
 fn pick_xtest_p_lib_name(pkg: &GoPackage) -> Option<&'static str> {
     if !pkg.go_files.is_empty() {
         Some("build_lib")
@@ -1864,12 +1838,13 @@ fn pick_xtest_p_lib_name(pkg: &GoPackage) -> Option<&'static str> {
 /// `build_xtest_lib` makes the same choice except in the xtest cycle, where it
 /// keeps the plain lib so that the link agrees
 /// ([`ProviderInner::xtest_p_lib_name`]). Lint only type-checks, so it needs
-/// no such exception, and
-/// the other imports keep their plain libs and facts: where `go vet` would
-/// recompile an import that itself imports P against P's test variant, heph
-/// type-checks against the plain one. The test variant only adds
-/// declarations, so every name an import's export data refers to in P is
-/// still there.
+/// no such exception.
+///
+/// The other imports keep their plain libs and facts. When an import itself
+/// imports P, `go vet` recompiles that import against P's test variant, and
+/// heph type-checks against the plain one. That is safe: the test variant only
+/// adds declarations, so it has every name in P that the import's export data
+/// refers to.
 fn lint_xtest_p_lib_name(pkg: &GoPackage) -> Option<&'static str> {
     if pkg.test_go_files.is_empty() {
         pick_xtest_p_lib_name(pkg)
@@ -1878,7 +1853,7 @@ fn lint_xtest_p_lib_name(pkg: &GoPackage) -> Option<&'static str> {
     }
 }
 
-/// The lint units `go list -test` reports for `pkg`, in that order (A3): the
+/// The lint units `go list -test` reports for `pkg`, in that order: the
 /// plain package when it has files of its own, `p [p.test]` when it has
 /// in-package tests and `p_test` when it has external ones. `tests` false keeps
 /// the plain unit alone.
@@ -1897,9 +1872,9 @@ fn lint_units(pkg: &GoPackage, tests: bool) -> Vec<LintVariant> {
 /// Return true if the closest `test` state applying to `addr_pkg` disables tests
 /// via `test = False`. Like the other per-package knobs, a `test` state applies
 /// to its exact package by default and reaches descendants only when it carries
-/// `recursive = True`. Deeper states fully override shallower ones — a
+/// `recursive = True`. A deeper state overrides a shallower one completely: a
 /// `test = True` (or the struct form, which implies tests run) closer to the
-/// target re-enables tests even if a recursive ancestor disabled them.
+/// target enables tests that a recursive ancestor disabled.
 fn pick_test_skip(states: &[State], addr_pkg: &str) -> bool {
     state_disables(states, addr_pkg, "test")
 }
@@ -1908,21 +1883,18 @@ fn pick_test_skip(states: &[State], addr_pkg: &str) -> bool {
 /// via `lint = False`, dropping the package's `lint-check`/`lint` targets. Same
 /// scoping rules as [`pick_test_skip`].
 ///
-/// Only the *user-facing* gate and fixer are dropped. The internal per-variant
-/// `_lint-analyze` unit stays resolvable: an importer in a package that does
-/// lint consumes this package's `lint.facts` for interprocedural analysis, and
-/// deciding otherwise would need this package's states while resolving the
-/// importer's — which the provider only ever sees for the target's own ancestry.
-/// Analysis produces facts, never a verdict, so nothing user-visible leaks
-/// through it.
+/// The internal per-variant `_lint-analyze` unit stays resolvable: an importer
+/// that does lint reads this package's `lint.facts` for interprocedural
+/// analysis. The importer cannot know that lint is off here, because the provider
+/// sees only the states of a target's own ancestry. The unit alone reports
+/// nothing to the user.
 fn pick_lint_skip(states: &[State], addr_pkg: &str) -> bool {
     state_disables(states, addr_pkg, "lint")
 }
 
-/// The shared "is this family switched off here?" lookup behind
-/// [`pick_test_skip`] / [`pick_lint_skip`]: true when the closest state carrying
-/// `key` sets it to the bool `False`. Any other value (`True`, or the struct
-/// form `test` accepts) leaves the family enabled.
+/// True when the closest state that carries `key` sets it to the bool `False`.
+/// Any other value (`True`, or the struct form `test` accepts) leaves the family
+/// enabled.
 fn state_disables(states: &[State], addr_pkg: &str, key: &str) -> bool {
     let Some(state) = applicable_states(states, addr_pkg, key).into_iter().last() else {
         return false;
@@ -1930,9 +1902,8 @@ fn state_disables(states: &[State], addr_pkg: &str, key: &str) -> bool {
     matches!(state.state.get(key), Some(Value::Bool(false)))
 }
 
-/// Parse a `map[string]string` Starlark value into a sorted map. Rejects
-/// non-string values so a typo (e.g. an int) surfaces as a clear error rather
-/// than being silently dropped.
+/// Parse a `map[string]string` Starlark value into a sorted map. A value that is
+/// not a string (e.g. an int) is an error.
 fn parse_str_map(v: &Value) -> anyhow::Result<BTreeMap<String, String>> {
     let Value::Map(m) = v else {
         anyhow::bail!("expected map[string], got: {v:?}");
@@ -1947,17 +1918,8 @@ fn parse_str_map(v: &Value) -> anyhow::Result<BTreeMap<String, String>> {
         .collect()
 }
 
-/// Collect the test env knobs (`env`, `runtime_env`, `pass_env`,
-/// `runtime_pass_env`) from a `test = {...}` provider_state declared in the
-/// *exact* package of the target.
-///
-/// Unlike `skip` (which inherits down the package tree via [`pick_test_skip`]),
-/// these apply only to the package that declares them — a state at `//foo` does
-/// not leak into `//foo/bar`'s test targets. The engine pre-filters states by
-/// provider name, so callers only see Go states.
-/// Keys accepted inside a `test = {...}` go provider_state map. Used to reject
-/// typos / unsupported knobs (the `test` map only configures env, never
-/// enable/disable — that's the bool `test = False`).
+/// Keys accepted inside a `test = {...}` go provider_state map. Any other key is
+/// an error. The map cannot disable tests: the bool `test = False` does that.
 const TEST_STATE_KEYS: &[&str] = &[
     "env",
     "runtime_env",
@@ -1968,9 +1930,9 @@ const TEST_STATE_KEYS: &[&str] = &[
     "resources",
 ];
 
-/// Whether a state opts its per-package config into descendant packages via
-/// `recursive = True`. Engine pre-filters states to ancestors-of-or-equal-to the
-/// target package, so a `recursive` state is always a valid ancestor (or self).
+/// Whether a state's per-package config also applies to descendant packages
+/// (`recursive = True`). The engine passes only the states of the target's
+/// package and of its ancestors, so no caller checks that.
 fn state_is_recursive(state: &State) -> bool {
     matches!(state.state.get("recursive"), Some(Value::Bool(true)))
 }
@@ -2016,15 +1978,18 @@ fn list_context(
     }
 }
 
+/// Collect the test settings ([`TEST_STATE_KEYS`]) from the `test = {...}`
+/// provider_states that apply to `addr_pkg`: its own, and those of ancestors
+/// with `recursive = True`.
 fn pick_test_env(states: &[State], addr_pkg: &str) -> anyhow::Result<target_test::TestEnv> {
     let mut out = target_test::TestEnv::default();
     for state in applicable_states(states, addr_pkg, "test") {
         let Some(Value::Map(test_map)) = state.state.get("test") else {
             continue;
         };
-        // Reject typos / unsupported knobs instead of silently dropping them —
-        // e.g. `test = {"skip": True}` (tests are disabled with `test = False`,
-        // not a `skip` key). Fail closed so the BUILD author sees the mistake.
+        // An unknown key is an error, so the BUILD author sees the mistake. For
+        // example, `test = {"skip": True}` does not disable tests:
+        // `test = False` does.
         for key in test_map.keys() {
             if !TEST_STATE_KEYS.contains(&key.as_str()) {
                 anyhow::bail!(
@@ -2077,9 +2042,9 @@ fn pick_test_env(states: &[State], addr_pkg: &str) -> anyhow::Result<target_test
     Ok(out)
 }
 
-/// Check the run target's merged `test.resources` with the SDK's parser,
-/// naming the run target, so a bad declaration fails at `get` rather than at
-/// exec's `parse` with no hint that a go `provider_state` wrote it.
+/// Check the run target's merged `test.resources` with the SDK's parser, so a
+/// bad declaration fails at `get`, with the run target's name. Exec's `parse`
+/// would not say that a go `provider_state` wrote it.
 fn check_test_resources(test_env: &target_test::TestEnv, addr: &Addr) -> anyhow::Result<()> {
     if let Some(v) = &test_env.resources {
         hplugin::driver::Resources::from_value(v).with_context(|| {
@@ -2092,10 +2057,9 @@ fn check_test_resources(test_env: &target_test::TestEnv, addr: &Addr) -> anyhow:
     Ok(())
 }
 
-/// Keys accepted inside a `link = {...}` go provider_state map. Rejects typos /
-/// unsupported knobs instead of silently dropping them. `runtime_deps` is
-/// listed so that it reaches [`pick_link`], which refuses it with the rewrite
-/// rather than as an unknown key.
+/// Keys accepted inside a `link = {...}` go provider_state map. Any other key is
+/// an error. `runtime_deps` is refused too, but it is listed so that
+/// [`pick_link`] can say what to write instead.
 const LINK_STATE_KEYS: &[&str] = &["flags", "deps", "runtime_deps"];
 
 /// Schema for `link` `deps` (and the refused `runtime_deps`): a list of addresses, or a
@@ -2165,15 +2129,15 @@ fn extend_link_deps(out: &mut BTreeMap<String, Vec<String>>, v: &Value) -> anyho
     Ok(())
 }
 
-/// Collect the link knobs (`flags`, `deps`) from `link = {...}` provider_states
-/// applying to the binary's package — its own package plus any `recursive`
-/// ancestor. Applicable states accumulate (shallow->deep), so a recursive
+/// Collect the link settings (`flags`, `deps`) from the `link = {...}`
+/// provider_states that apply to the binary's package: its own, and those of
+/// `recursive` ancestors. They accumulate (shallow->deep), so a recursive
 /// ancestor's flags/deps combine with the package's own.
 ///
-/// Flags are kept as written: each entry is one linker argument. Refused here,
-/// each with its rewrite: a `deps` group named like one of the plugin's own
-/// ([`driver_link::check_link_group`]), and `runtime_deps`, which never reached
-/// the binary at run time.
+/// Flags are kept as written: each entry is one linker argument. Two things are
+/// refused, with an error that says what to write instead: a `deps` group named
+/// like one of the plugin's own ([`driver_link::check_link_group`]), and
+/// `runtime_deps`, which would put nothing beside the binary at run time.
 fn pick_link(states: &[State], addr_pkg: &str) -> anyhow::Result<target_bin::LinkConfig> {
     let mut out = target_bin::LinkConfig::default();
     for state in applicable_states(states, addr_pkg, "link") {
@@ -2216,12 +2180,10 @@ fn pick_link(states: &[State], addr_pkg: &str) -> anyhow::Result<target_bin::Lin
 
 /// The closest (deepest) ancestor state carrying `key`, with that entry's value.
 ///
-/// Used for the `go_codegen_deps` / `go_embed_deps` lookups, which are
-/// independent of `go_codegen_root` — a BUILD file declaring only
-/// `go_codegen_deps` must still inject those deps into descendant `_golist`
-/// targets so generated `.go` files reach the sandbox. Mirrors `getCodegenDeps`
-/// in the Go reference impl (`heph/plugin/plugingo/plugin.go:184-200`), which
-/// scans for deps independently of the root marker.
+/// Used for the `go_codegen_deps` / `go_embed_deps` lookups, which do not need
+/// `go_codegen_root`. A BUILD file that declares only `go_codegen_deps` still
+/// adds those deps to descendant `_golist` targets, so that generated `.go`
+/// files reach the sandbox.
 fn deepest_state_with<'a>(states: &'a [State], key: &str) -> Option<(&'a State, &'a Value)> {
     states
         .iter()
@@ -2235,17 +2197,17 @@ fn pkg_pattern(pkg: &str) -> String {
 }
 
 /// Default query scope for a package's source/embed lanes, when no codegen root is
-/// declared: the package's **subtree**, so a generator sitting in a sub-package of
-/// the consuming Go package is in scope (`app/openapi` bundling a spec that `app`
-/// embeds). `tree_output(pkg)` still gates membership, so the wider scope cannot
-/// admit a target whose output lands elsewhere.
+/// declared: the package's **subtree**. It includes a generator in a sub-package
+/// of the Go package that uses its output (`app/openapi` bundles a spec that `app`
+/// embeds). The query also has `tree_output(pkg)`, so a target whose output lands
+/// elsewhere never matches.
 ///
-/// The **root** package is the exception: its subtree is the entire workspace,
-/// which includes the synthetic provider namespaces (`//@heph/…`) that are not
-/// source packages at all — resolving every target in the repo to a def just to
-/// answer this query is both wasteful and, with foreign names in play, wrong. A
-/// root-level Go package that generates into a sub-package must declare a codegen
-/// root (which is exactly what that option is for).
+/// The **root** package is the exception, and its scope is that package alone. Its
+/// subtree is the entire workspace, with the provider namespaces (`//@heph/…`)
+/// that are not source packages. Resolving every target in the repo to a def for
+/// this query is slow, and wrong when some names belong to other providers. A
+/// root-level Go package whose generator is in a sub-package must declare a
+/// codegen root.
 fn default_scope(pkg: &str) -> String {
     if pkg.is_empty() {
         pkg_pattern(pkg)
@@ -2265,11 +2227,9 @@ fn pkg_prefix_pattern(pkg: &str) -> String {
 
 /// The `@heph/query` addr selecting `go_test_data`-labelled targets in `pkg`.
 ///
-/// Excludes the `go` provider: these labels are carried by buildfile-emitted
-/// codegen targets, never by go targets. Skipping the go provider avoids
-/// resolving (and cascade-building) the go provider's own variant-parameterized
-/// targets — which are multiplied per variant and whose spec resolution pulls in
-/// the whole per-variant golist/std graph.
+/// Excludes the `go` provider: targets from BUILD files carry this label, never
+/// go targets. There is one go target per variant, and resolving the spec of
+/// each would build the whole golist/std graph of its variant.
 fn go_test_data_query_addr(pkg: &str) -> Addr {
     let expr = format!("{} && label(go_test_data)", pkg_pattern(pkg));
     hplugin_query::pluginquery::query_addr(&expr, "", &["go"])
@@ -2286,25 +2246,22 @@ fn pkg_tree_glob(pkg: &str) -> String {
 
 /// Source addrs the package sandbox needs beyond the canonical `*.go` filesystem
 /// glob. Includes:
-/// 1. `**/*` filesystem glob (excluding `.go` files) — picks up checked-in
-///    non-Go sources (e.g. embed targets).
-/// 2. `query("… && label(go_src) && tree_output(pkg)")` — unpacks the full output tree
-///    of any codegen target labelled `go_src` into the pkg dir, so both
-///    generated `.go` files and any sibling non-go outputs (e.g. `.wasm.br`)
-///    land in the sandbox.
-/// 3. `go_codegen_deps` from the closest ancestor BUILD state — explicit
-///    codegen targets that don't carry the `go_src` label.
+/// 1. `**/*` filesystem glob (excluding `.go` files): the checked-in non-Go
+///    sources (e.g. embedded files).
+/// 2. `query("… && label(go_src) && tree_output(pkg)")`: the full output tree
+///    of any codegen target labelled `go_src`, unpacked into the pkg dir. So both
+///    generated `.go` files and the non-go outputs beside them (e.g. `.wasm.br`)
+///    are in the sandbox.
+/// 3. `go_codegen_deps` from the closest ancestor BUILD state: codegen targets
+///    named explicitly, which need no `go_src` label.
 ///
-/// Shared between `_golist` (so `go list` can resolve `//go:embed` patterns
-/// into `EmbedFiles`) and `embed` (so the driver's runtime re-glob of
-/// `embed_patterns` against `sandbox_pkg_dir` matches Go's resolution).
+/// `_golist` stages them so that `go list` can resolve `//go:embed` patterns
+/// into `EmbedFiles`.
 fn compute_pkg_src_addrs(pkg_str: &str, states: &[State]) -> anyhow::Result<Vec<String>> {
-    // Exclude `.go` (their own lane) and the module files `go.mod`/`go.sum`:
-    // the latter are delivered into `_golist` by the modfiles (`_go_mod`) lane
-    // as `fs:file` deps. Without excluding them here the non-go glob and the
-    // modfiles dep both produce `go.mod`/`go.sum` in the sandbox — two
-    // different targets writing the same file, which the sandbox runner now
-    // rejects as an output collision.
+    // Exclude `.go` files, which have their own lane, and `go.mod`/`go.sum`,
+    // which `_golist` gets from the modfiles (`_go_mod`) lane as `fs:file` deps.
+    // If this glob had them too, two targets would write the same file in the
+    // sandbox, which the sandbox runner rejects as an output collision.
     let non_go_glob_addr = pluginfs::glob_addr(
         &pkg_tree_glob(pkg_str),
         &["**/*.go", "**/go.mod", "**/go.sum"],
@@ -2323,7 +2280,7 @@ fn compute_pkg_src_addrs(pkg_str: &str, states: &[State]) -> anyhow::Result<Vec<
 /// labelled `label` whose output lands in the package's tree, then the explicit
 /// deps under `deps_key` from the closest ancestor BUILD state (targets that
 /// don't carry the label). The `go_src` lane (`_golist`) and the
-/// `go_embed_src` lane (embeds only) share it, and so share one scope floor.
+/// `go_embed_src` lane (embeds only) both use it, and so have the same scope.
 fn labelled_src_lane(
     pkg_str: &str,
     states: &[State],
@@ -2333,29 +2290,27 @@ fn labelled_src_lane(
     // Scope: every package under the codegen root if one is declared, else the
     // target's own package *and everything under it*.
     //
-    // The subtree — not the bare package — is the floor: a generator commonly sits
-    // in a sub-package of the Go package that consumes its output (`app/openapi`
-    // bundling a spec into `app/openapi/openapi_gen.yaml`, embedded by `app`).
-    // Its output lands inside the consumer's tree, so `tree_output` matches it, but
-    // a `//pkg`-only scope rejects it before that term is ever reached — and the fs
-    // glob can't cover for it either, since codegen-stamped files are skipped
-    // there. The file then reached `go list` only when its on-disk copy happened to
-    // be unstamped, which is how this surfaced: an embed that resolved on some runs
-    // and failed with "//go:embed pattern(s) matched no files" on others.
+    // The own package alone is not enough. A generator is often in a sub-package
+    // of the Go package that uses its output: `app/openapi` bundles a spec into
+    // `app/openapi/openapi_gen.yaml`, which `app` embeds. A `//pkg` scope would
+    // reject that generator, and the fs glob skips the files that heph knows are
+    // generated. The embed would then resolve on some runs only, and fail with
+    // "//go:embed pattern(s) matched no files" on others.
     //
-    // Widening the floor cannot pull in a foreign target: `tree_output(pkg)` still
-    // requires the output to land in *this* package's tree.
+    // The wider scope adds no other target: `tree_output(pkg)` still requires the
+    // output to land in *this* package's tree.
     let scope = match pick_codegen_root(states) {
         Some(root) => pkg_prefix_pattern(root.package.as_str()),
         None => default_scope(pkg_str),
     };
-    // Cheapest-first by resolution tier: `scope` resolves at the no-IO addr
-    // tier, `label` at the spec tier (`get_spec`), and `tree_output` only at the
-    // def tier (`get_def`, the most expensive). Order terms by that cost so the
-    // engine's left-to-right `&&` bails at the cheapest possible tier.
-    // Exclude the `go` provider: the `go_src`/`go_embed_src` labels mark only
-    // buildfile codegen targets, never go targets — skipping go avoids resolving
-    // (and cascade-building) the go provider's per-variant targets.
+    // The terms go from cheap to expensive, because the engine evaluates `&&`
+    // from left to right and stops at the first term that fails. `scope` needs
+    // only the addr and no IO, `label` needs the spec (`get_spec`), and
+    // `tree_output` needs the def (`get_def`, the most expensive).
+    //
+    // Exclude the `go` provider: only codegen targets from BUILD files carry the
+    // `go_src`/`go_embed_src` labels, never go targets. Without this the query
+    // would resolve, and build deps of, the go targets of every variant.
     let expr = format!("{scope} && label({label}) && tree_output({pkg_str})");
     let query_addr = hplugin_query::pluginquery::query_addr(&expr, "", &["go"]);
     let mut addrs = vec![query_addr.format()];
@@ -2371,7 +2326,7 @@ fn labelled_src_lane(
 #[cfg(test)]
 pub(crate) use toolchain::toolchain_tool_addr;
 
-/// The probe a consumer reads its launcher GOROOT from (D29): for its
+/// The probe a consumer reads its launcher GOROOT from: for its
 /// effective toolchain (`gotool`) and its effective `runner` (the raw spec
 /// value; absent, empty or `local` is none), resolved against the consumer's
 /// `pkg`. `None` in pinned mode: the SDK is a tree and has no probe.
@@ -2392,7 +2347,7 @@ pub(crate) fn toolchain_probe_addr(
 }
 
 /// The drivers that stage the toolchain as the tool `go` and read a launcher's
-/// GOROOT from its probe (D27).
+/// GOROOT from its probe.
 pub(crate) const PROBE_CONSUMER_DRIVERS: &[&str] = &[
     listed::DRIVER_GOLIST,
     listed::DRIVER_COMPILE,
@@ -2401,21 +2356,21 @@ pub(crate) const PROBE_CONSUMER_DRIVERS: &[&str] = &[
     // The standard library's facts list std with the toolchain's `go`.
     crate::plugingo::driver_lint_std_facts::DRIVER_LINT_STD_FACTS,
     // An analyze target stages a toolchain (its `gotool`) only when its
-    // config enables a linter that reads GOROOT or go.mod (D15).
+    // config enables a linter that reads GOROOT or go.mod.
     "go.lint",
 ];
 
-/// Point a managed Go spec at its toolchain's probe (D27, D29):
-/// `toolchain_probe = "${runtime_read://<probe>}"`, named for the spec's own
-/// `go_version` and its **effective** runner, so it runs after
-/// [`ProviderInner::apply_runner`]. That runner is the spec's `runner` field
-/// when it has one, which is the more specific one or the plugin's; with none,
-/// the driver's default is the same plugin option, which `apply_runner` would
-/// have written had it been set. Pinned mode writes nothing.
+/// Point a managed Go spec at its toolchain's probe:
+/// `toolchain_probe = "${runtime_read://<probe>}"`. The probe is named for the
+/// spec's own `go_version` and its **effective** runner, so this must run after
+/// [`ProviderInner::apply_runner`]. That runner is the spec's `runner` field,
+/// which holds the more specific one or the plugin's. A spec without the field
+/// has no runner: the driver's default is the same plugin option, and
+/// `apply_runner` writes that option when it is set. Pinned mode writes nothing.
 ///
 /// The reference names the runner's address, but no def hash takes it: a
-/// consumer hashes only whether it reads a probe (D35). One pass here, for the
-/// same reason as the runner: a new construction site cannot forget it.
+/// consumer hashes only whether it reads a probe. All generated specs pass
+/// through here, so a new kind of target cannot miss it.
 fn apply_toolchain_probe(spec: &mut hplugin::provider::TargetSpec) -> anyhow::Result<()> {
     if !PROBE_CONSUMER_DRIVERS.contains(&spec.driver.as_str()) {
         return Ok(());
@@ -2428,8 +2383,8 @@ fn apply_toolchain_probe(spec: &mut hplugin::provider::TargetSpec) -> anyhow::Re
         "go_version"
     };
     let gotool = match spec.config.get(field) {
-        // An analyze target whose config enables no D15 linter stages no
-        // toolchain.
+        // An analyze target whose config enables no linter that reads GOROOT or
+        // go.mod stages no toolchain.
         None if spec.driver == "go.lint" => return Ok(()),
         Some(Value::String(v)) => v.as_str(),
         other => anyhow::bail!(
@@ -2466,29 +2421,29 @@ fn apply_toolchain_probe(spec: &mut hplugin::provider::TargetSpec) -> anyhow::Re
 /// Address set for the `go_embed_src` lane: targets whose outputs are consumed
 /// *only* via `//go:embed`, never parsed by `go list`.
 ///
-/// Deliberately **excluded from `_golist`** (unlike [`compute_pkg_src_addrs`]),
-/// so an expensive asset build — e.g. a frontend bundle — never blocks
-/// list/query/metadata or `go list` itself. The patterns are still reported by
-/// `go list` (parsed from the `.go` source); the `go_embed` driver resolves them
-/// against these staged files downstream, and `build_lib` stages them for the
-/// compile. Sources:
-/// 1. `query("… && label(go_embed_src) && tree_output(pkg)")` — codegen targets
+/// They are **not in `_golist`** (unlike [`compute_pkg_src_addrs`]), so a slow
+/// asset build, e.g. a frontend bundle, never blocks list/query/metadata or
+/// `go list` itself. `go list` still reports the patterns, which it reads from
+/// the `.go` source. The compile stages these files and resolves the patterns
+/// against them. Sources:
+/// 1. `query("… && label(go_embed_src) && tree_output(pkg)")`: codegen targets
 ///    labelled `go_embed_src`.
-/// 2. `go_embed_deps` from the closest ancestor BUILD state — explicit embed
-///    targets that don't carry the label.
+/// 2. `go_embed_deps` from the closest ancestor BUILD state: embed targets named
+///    explicitly, which need no label.
 fn compute_embed_src_addrs(pkg_str: &str, states: &[State]) -> anyhow::Result<Vec<String>> {
     labelled_src_lane(pkg_str, states, "go_embed_src", "go_embed_deps")
 }
 
 /// The package's static (checked-in) non-Go source tree as a single fs-glob addr,
-/// excluding `.go`. Staged into the compile's `embed_src` group when `go list`'s
-/// `EmbedFiles` came back empty — which happens when an unresolved `go_embed_src`
-/// pattern (decoupled out of `_golist`) poisons go list's atomic per-package embed
-/// resolution, zeroing `EmbedFiles` for the co-located plain `//go:embed` statics
-/// too. Staging the static tree lets the in-driver Go-faithful selector resolve
-/// those statics from the bytes. Generated `go_embed_src` outputs carry the
-/// codegen xattr and are skipped by the glob, so the decoupling (and any
-/// `go_embed_src` lane staging) is preserved with no double-staging.
+/// excluding `.go`. The compile stages it in its `embed_src` group when a package
+/// embeds but `go list` reports no `EmbedFiles`.
+///
+/// `go list` resolves the embeds of a package all or nothing. A `go_embed_src`
+/// file is not in `_golist`, so its pattern does not resolve there, and
+/// `EmbedFiles` is then empty for the checked-in files too. With the static tree
+/// staged, the driver's own selector, which follows Go's rules, finds those files.
+/// The glob skips files that heph generated, so no `go_embed_src` output is staged
+/// twice.
 fn pkg_static_embed_glob_addr(pkg_str: &str) -> String {
     pluginfs::glob_addr(&pkg_tree_glob(pkg_str), &["**/*.go"]).format()
 }
@@ -2497,11 +2452,8 @@ impl ProviderInner {
     async fn handle_get(self: Arc<Self>, req: GetRequest) -> Result<GetResponse, GetError> {
         let addr = &req.addr;
 
-        // Hermetic Go toolchain: `//@heph/go/toolchain/<version>:go` downloads
-        // the pinned SDK for the host platform. This replaces the former
-        // host-PATH go.
-        // `//@heph/go/toolchain/host:go`: `gotool = "host"` as a target (D5),
-        // classified before any version is parsed (D17).
+        // `//@heph/go/toolchain/host:go`: `gotool = "host"` as a target. It comes
+        // before the pinned versions, because `host` is not a version.
         if addr.name == toolchain::TOOLCHAIN_NAME
             && toolchain::version_from_pkg(addr.package.as_str())
                 == Some(toolchain::ToolchainPkg::Host)
@@ -2519,21 +2471,23 @@ impl ProviderInner {
             return Ok(GetResponse::new(spec));
         }
 
-        // A launcher toolchain's GOROOT probe (D23, D29), matched before a
-        // package is decoded: there is no such directory.
+        // A launcher toolchain's GOROOT probe, matched before a package is
+        // decoded: there is no such directory.
         if toolchain_probe::is_probe(addr) {
             let spec = toolchain_probe::build_spec(addr).map_err(GetError::Other)?;
             return Ok(GetResponse::new(spec));
         }
 
+        // Hermetic Go toolchain: `//@heph/go/toolchain/<version>:go` downloads
+        // the pinned SDK for the host platform.
         if addr.name == toolchain::TOOLCHAIN_NAME
             && let Some(toolchain::ToolchainPkg::Pinned(version)) =
                 toolchain::version_from_pkg(addr.package.as_str())
         {
             let (goos, goarch) = (current_goos(), current_goarch());
             let key = toolchain::checksum_key(version, &goos, &goarch);
-            // Checksum is optional: absent → unverified download (the driver
-            // warns). An empty sha256 threads through to the toolchain target.
+            // The checksum is optional. Without one, the toolchain target gets an
+            // empty sha256: its driver warns, and does not verify the download.
             let sha256 = self
                 .sdk_checksums
                 .get(&key)
@@ -2544,10 +2498,8 @@ impl ProviderInner {
         }
 
         // The shared Go build cache: `//@heph/go/gocache:cache@<factors>` is a
-        // `scratch` declaration, not a buildable target. Matched here — before
-        // package decoding, exactly like the toolchain above — because there is
-        // no such directory on disk and asking the filesystem about it would only
-        // produce a confusing "not found".
+        // `scratch` declaration, not a buildable target. Like the toolchain above,
+        // it is matched before a package is decoded: there is no such directory.
         if gocache::is_gocache_pkg(addr.package.as_str()) {
             if addr.name == gocache::GOCACHE_NAME {
                 return Ok(GetResponse {
@@ -2564,16 +2516,15 @@ impl ProviderInner {
         }
 
         // Standard library install: `@heph/go/std:install` builds all of std from
-        // source once (per variant); per-package `build_lib` extracts archives from
-        // its output. Lives at the bare `@heph/go/std` package, which does not
-        // decode as a Stdlib import path, so handle it before `decode_package`. It
-        // is variant-parameterized (std is compiled with the variant's factors), so
-        // resolve the variant here.
+        // source, once per variant. Each package's `build_lib` extracts its archive
+        // from that output. The bare `@heph/go/std` package does not decode as a
+        // Stdlib import path, so it is handled before a package is decoded. Std is
+        // compiled with the variant's factors, so the variant is resolved here.
         if addr.package.as_str() == target_std::STD_PKG && addr.name == "install" {
-            // std:install is always internal (carries `vp`), so it takes the
-            // library/universe branch — `module_root` is unused. std belongs to
-            // no user module; its `vp` (the consumer's declaring package) is
-            // always honored so std builds with the consumer's variant factors.
+            // std:install is always internal (it carries `vp`), so `module_root`
+            // is unused. std belongs to no user module. Its `vp`, the package that
+            // declares the consumer's variant, always applies, so that std builds
+            // with the consumer's factors.
             let (factors, _vref) =
                 variant::resolve(addr, &req.states, "", req.executor.as_ref(), true)
                     .await
@@ -2612,8 +2563,8 @@ impl ProviderInner {
         };
 
         // A first-party package inside a subtree that the plugin's own `skip`
-        // names does not resolve — mirroring what the package walk
-        // (`collect_go_packages`) prunes.
+        // names does not resolve. The package walk (`collect_go_packages`) prunes
+        // the same subtree.
         let pkg_path = Path::new(addr.package.as_str());
         let first_party = matches!(&*kind, GoPackageKind::FirstParty { .. });
         if first_party
@@ -2625,22 +2576,18 @@ impl ProviderInner {
             return Err(GetError::NotFound);
         }
 
-        // Reject names this provider doesn't own as early as possible — before any
-        // special-case handler or `go list`. A foreign name (e.g. a buildfile
-        // codegen target sharing a Go package dir) would otherwise drag `go list`
-        // and its `label(go_src)` query into resolution and trip a cycle. On by
-        // default (perf/clarity); the engine contains the cycle regardless (cyclic
-        // provider attempts fall through to the next provider), so tests exercising
-        // that path disable it via `Config::foreign_name_guard`. Owned names —
-        // including the specials handled just below (`_golist`/`_go_mod`/`download`)
-        // — are in `is_known_go_target_name`, so this never rejects a real target.
+        // Reject names this provider doesn't own before any `go list`. For a
+        // foreign name (e.g. a buildfile codegen target sharing a Go package dir),
+        // `go list` and its `label(go_src)` query would be wasted work and cause a
+        // cycle. See `Config::foreign_name_guard` for why it can be turned off.
         if self.foreign_name_guard && !is_known_go_target_name(&addr.name) {
             return Err(GetError::NotFound);
         }
 
-        // Where only the workspace's `fs.skip` reaches, a package outside may
-        // still import this one. Not found rather than an error, which would
-        // make `heph tool gc` keep the entries of a folder skipped since.
+        // In a folder that only the workspace's `fs.skip` names, what an importer
+        // outside needs still resolves. The rest is not found and not an error:
+        // on an error, `heph tool gc` would keep the cache entries of a folder
+        // that was added to `fs.skip` after they were written.
         if first_party
             && !IMPORTED_TARGET_NAMES.contains(&addr.name.as_str())
             && self
@@ -2656,8 +2603,8 @@ impl ProviderInner {
             return Err(GetError::NotFound);
         }
 
-        // _go_mod — copy go.mod/go.sum; variant-independent, so handle it before
-        // variant resolution (its addr carries no `v`).
+        // `_go_mod` copies go.mod/go.sum. It has no variant (its addr carries no
+        // `v`), so it is handled before variant resolution.
         if addr.name == "_go_mod" {
             let module_root = self.workspace_root.join(addr.package.as_str());
             let mod_files: Vec<String> = ["go.mod", "go.sum"]
@@ -2672,11 +2619,11 @@ impl ProviderInner {
             return Ok(GetResponse::new(spec));
         }
 
-        // download — module-root only, variant-independent (module bytes don't
-        // depend on the build variant). Runs `go mod download` and exposes the
-        // module source tree as artifacts so downstream build_lib / embed targets
-        // get fully sandboxed sources instead of host GOMODCACHE. Handle before
-        // variant resolution (its addr carries no `v`).
+        // `download` runs `go mod download` and outputs the module's source tree,
+        // so its consumers read sandboxed sources and not the host's GOMODCACHE.
+        // It exists at the module root only. A module's bytes do not depend on the
+        // variant (its addr carries no `v`), so it is handled before variant
+        // resolution.
         if addr.name == "download" {
             if let GoPackageKind::ThirdParty {
                 module,
@@ -2699,32 +2646,21 @@ impl ProviderInner {
             return Err(GetError::NotFound);
         }
 
-        // A name this provider doesn't own can't be a variant target — decline so
-        // the engine falls through to the owning provider. `foreign_name_guard`
-        // above is the on-by-default fast path (before `decode_package`); this
-        // unconditional check covers the guard-off case, where a foreign name (e.g.
-        // a buildfile codegen target sharing a Go package dir, spec-resolved via a
-        // go-first registration) must decline rather than error out of variant
-        // resolution below.
+        // The same check as `foreign_name_guard` above, for when that one is off. A
+        // name this provider doesn't own must be not found, so that the engine asks
+        // the next provider. Variant resolution, below, would return an error.
         if !is_known_go_target_name(&addr.name) {
             return Err(GetError::NotFound);
         }
 
-        // Everything below is variant-parameterized. Resolve the addr's variant —
-        // a bare `@v` (binary/entry target) resolves by module-bounded ancestry;
-        // `@v,vp` (library / dependency target) resolves `(name, vp)` against the
-        // module universe. Returns the concrete `factors` this target builds with,
-        // plus the `vref` to thread onto every sub-target and dependency address.
-        //
-        // `module_rel` (the workspace-relative go.mod dir) bounds ancestry
-        // resolution at the go.mod dir (not repo root); it is unused for the
-        // `vp` (library) branch. It also selects the module's shared `GOCACHE`
-        // (`module_of_pkg` of this package, since `kind` is its decode).
+        // The workspace-relative go.mod dir. The search for a bare `@v` among the
+        // package's ancestors stops there, not at the repo root. It also selects
+        // the module's shared `GOCACHE`.
         let module_rel = module_root_rel(&kind, &self.workspace_root);
 
-        // format / format-check — variant-free (see `VARIANT_FREE_TARGET_NAMES`),
-        // so handle them before variant resolution and source the file list from
-        // disk rather than the variant-scoped `_golist`.
+        // `format` / `format-check` have no variant (see
+        // `VARIANT_FREE_TARGET_NAMES`), so they are handled before variant
+        // resolution.
         if VARIANT_FREE_TARGET_NAMES.contains(&addr.name.as_str()) {
             return match self.get_format(addr, &kind).map_err(GetError::Other)? {
                 Some(resp) => Ok(resp),
@@ -2732,20 +2668,17 @@ impl ProviderInner {
             };
         }
 
-        // lint-check / lint — one bare addr per package aggregating the
-        // per-variant `_lint-analyze` units (see `VARIANT_AGGREGATE_TARGET_NAMES`).
-        // They carry no variant of their own, so they also resolve before variant
-        // resolution; they enumerate the ancestry variants themselves.
-        // `lint-inspect` reads the same reports, so it resolves the same way;
-        // it is never listed (only its address, which a failing gate names,
-        // reaches it).
+        // `lint-check` / `lint` have one bare addr per package, which combines the
+        // `_lint-analyze` units of every ancestry variant (see
+        // `VARIANT_AGGREGATE_TARGET_NAMES`). So they too are handled before variant
+        // resolution. `lint-inspect` reads the same reports and resolves the same
+        // way. It is never listed: a failing `lint-check` prints its address.
         if VARIANT_AGGREGATE_TARGET_NAMES.contains(&addr.name.as_str())
             || addr.name == LINT_INSPECT_TARGET
         {
             // provider_state(provider="go", lint=False) opts the package out of the
-            // user-facing lint targets. Gate before the aggregate resolves so a
-            // skipped package never fans out a `go list` per ancestry variant purely
-            // to learn it has nothing to lint.
+            // user-facing lint targets. Check it first, so that a skipped package
+            // never runs a `go list` per ancestry variant.
             if pick_lint_skip(&req.states, addr.package.as_str()) {
                 return Err(GetError::NotFound);
             }
@@ -2754,20 +2687,14 @@ impl ProviderInner {
                 .await;
         }
 
-        // Magic host-default `build`: a *truly bare* `//pkg:build` (no addr args at
-        // all) is served as a `group` target forwarding to `build@v=<variant>` for
-        // the first ancestry variant matching this machine's goos/goarch. It gives
-        // `//pkg:build` an ergonomic host default without an implicit variant on the
-        // real per-variant build. First-party only — `build` (and thus its
-        // host-default) exists solely for first-party packages, matching what `list`
-        // emits.
+        // Host-default `build`: `//pkg:build` with no addr args at all is a `group`
+        // that forwards to `build@v=<variant>`, for the first ancestry variant
+        // matching this machine's goos/goarch. Only first-party packages have a
+        // `build`, so only they have this one.
         //
-        // Gate on `args.is_empty()`, NOT merely "no `v`": a `build` carrying stray
-        // args — e.g. a legacy `build@goos=linux,goarch=amd64` from a pre-variant
-        // BUILD file — must fall through to `variant::resolve`, which reports a clear
-        // "requires `@v=NAME`" migration error, rather than being silently treated as
-        // the host-default (which would forward to the host variant and confusingly
-        // NotFound for a target-platform-only package).
+        // The check is `args.is_empty()`, NOT "no `v`". An older BUILD file can hold
+        // `build@goos=linux,goarch=amd64`. That names another platform, so it must
+        // not build the host variant.
         if addr.name == "build"
             && addr.args.is_empty()
             && matches!(&*kind, GoPackageKind::FirstParty { .. })
@@ -2779,14 +2706,12 @@ impl ProviderInner {
             let Some((vref, _)) = chosen else {
                 return Err(GetError::NotFound);
             };
-            // The magic target must resolve exactly where the real `build` does —
-            // a `main` package. A non-main / library / directory-only package (no
-            // buildable Go files) has no `build`, so decline here on the *magic*
-            // addr rather than emit a `group` whose `build@v=…` dep can't resolve.
-            // Declining on the self addr lets the codegen/query/`validate` walks
-            // skip it (they match a self-addr `TargetNotFound`); a cross-addr dep
-            // NotFound would surface instead. Checked via the chosen variant's
-            // `_golist` (engine-cached; the real `build@v=…` reads the same one).
+            // This target must resolve exactly where the real `build` does: in a
+            // `main` package. Elsewhere this addr itself must be not found. The
+            // codegen, query and `validate` walks skip a target whose own addr is
+            // not found, but they report a `group` whose `build@v=…` dep is not
+            // found. The answer comes from the chosen variant's `_golist`, which the
+            // engine caches and the real `build@v=…` reads too.
             let golist_addr = self.make_addr_with_name(&addr.package, "_golist", &vref);
             match self
                 .read_golist_package(Arc::clone(&req.executor), &golist_addr)
@@ -2810,19 +2735,18 @@ impl ProviderInner {
             });
         }
 
-        // Strict addr args: every variant-parameterized go target accepts only `v`
-        // (entry), `vp` (library/dep pin), `race` (race-detector build, threaded
-        // down from a `*_race` entry target) and `debug` (the debug tree,
-        // threaded down from a `*_debug` entrypoint). Anything else — notably a legacy
-        // `goos`/`goarch` from before variants — names no target, so it is
-        // `NotFound` rather than resolving to the wrong thing. Not-found and not
-        // an error: such addrs live on in caches written before the change, and
-        // `heph tool gc` reclaims an entry only when its addr is not found — an
-        // error makes it skip the entry, keeping it forever. (The host-keyed
-        // toolchain/govet targets, which do carry `goos`/`goarch`, are handled
-        // earlier and never reach here.) An entrypoint family also takes its
-        // params (`test`, and `port` on a debug family), which the engine
-        // checks and substitutes after `get`.
+        // A go target that takes a variant accepts only these addr args:
+        //   - `v`: the variant, alone on an entry target.
+        //   - `vp`: the package that defines the variant, on a library or a dep.
+        //   - `race`: a race-detector build, from a `*_race` entry target down.
+        //   - `debug`: the debug tree, from a `*_debug` entrypoint down.
+        //   - on an entrypoint family, its params (`test`, and `port` on a debug
+        //     family), which the engine checks and substitutes after `get`.
+        //
+        // Any other arg names no target, so it is not found, and not an error.
+        // Older caches hold entries whose addr has `goos`/`goarch`, and `heph tool
+        // gc` removes an entry only when its addr is not found. On an error it
+        // would keep the entry forever.
         let family_params =
             target_attached::family(&addr.name).map_or(&[][..], |(_, use_case)| use_case.params());
         if let Some(bad) = addr.args.keys().find(|k| {
@@ -2840,17 +2764,13 @@ impl ProviderInner {
             return Err(GetError::NotFound);
         }
 
-        // Decide whether to honor the addr's `vp`:
-        //   - std / thirdparty belong to *no* user module — they carry no
-        //     variant declarations of their own and are only ever reached as a
-        //     dependency. Their factors ARE the consumer's, threaded via `vp`, so
-        //     always honor it (module-bounding them would strand them with an
-        //     empty ancestry and fail).
-        //   - first-party: honor `vp` only when it names a package in *this*
-        //     target's own go module (a real nearest-`go.mod` check, not a path
-        //     prefix). A `vp` threaded from a consumer in a different module is a
-        //     cross-module dep pin; ignoring it keeps the foreign module's
-        //     variant declaration from leaking across the boundary.
+        // Whether the addr's `vp` applies:
+        //   - std / thirdparty: always. They belong to no user module and declare
+        //     no variant, so they build with the consumer's factors, which only
+        //     `vp` gives. Without it they would find no variant and fail.
+        //   - first-party: only when it names a package in *this* target's own go
+        //     module. A consumer in another module passes a `vp` of its own module,
+        //     and the variants declared there must not apply here.
         let vp_same_module = match &*kind {
             GoPackageKind::Stdlib { .. } | GoPackageKind::ThirdParty { .. } => true,
             GoPackageKind::FirstParty { .. } => addr
@@ -2858,6 +2778,10 @@ impl ProviderInner {
                 .get("vp")
                 .is_some_and(|vp| pkg_in_module(vp, &module_rel, &self.pkgs)),
         };
+        // A bare `@v` (entry target) resolves among the package and its ancestors
+        // in the module. `@v,vp` (library / dependency target) resolves among all
+        // the variants of the module. `factors` is what this target builds with,
+        // and `vref` goes onto the address of every sub-target and dependency.
         let (factors, vref) = variant::resolve(
             addr,
             &req.states,
@@ -2868,12 +2792,11 @@ impl ProviderInner {
         .await
         .map_err(GetError::Other)?;
 
-        // `test_race`/`xtest_race` are the entry points into race mode: the same
-        // targets as `test`/`xtest`, with the race factor on. Turning the flag on
-        // here — before anything derives a dependency address — is what threads
-        // `race=1` through the whole graph, since every internal addr is built
-        // from `vref`. `dispatch_name` is what the spec-building `match` below
-        // keys on; the spec keeps the address the user asked for.
+        // `test_race`/`xtest_race` are `test`/`xtest` with the race factor on. The
+        // factor must be set here, before anything makes a dependency address:
+        // every internal addr is built from `vref`, so all of them get `race=1`.
+        // The `match` that builds the spec, below, uses `dispatch_name`. The spec
+        // keeps the address the user asked for.
         let (dispatch_name, factors, vref) = match race_entry_base(&addr.name) {
             Some(base) => {
                 let mut f = factors;
@@ -2883,29 +2806,29 @@ impl ProviderInner {
             None => (addr.name.as_str(), factors, vref),
         };
 
-        // A race build has no lint (see [`is_lint_unit_name`]). The gate and
-        // fixer take no addr args, so `race=1` already names none of them.
+        // A race build has no lint (see [`is_lint_unit_name`]). `lint-check` and
+        // `lint` take no addr args, so `race=1` already names none of them.
         if factors.race && is_lint_unit_name(&addr.name) {
             return Err(GetError::NotFound);
         }
 
-        // _golist — generate spec without executing go list (before stdlib check so
-        // stdlib packages can also expose a _golist target for cached dep resolution)
+        // The spec of `_golist` needs no `go list`. It is handled before the stdlib
+        // check because stdlib packages have one too, which caches their deps.
         if addr.name == "_golist" {
             return self
                 .get_golist_spec(addr.clone(), &kind, &factors, &req.states)
                 .map_err(GetError::Other);
         }
 
-        // Stdlib — no go list needed for other targets
+        // The other stdlib targets need no `go list`.
         if let GoPackageKind::Stdlib { import_path } = &*kind {
             return self.get_stdlib(addr.clone(), import_path, &factors, &vref);
         }
 
-        // provider_state(provider="go", test=False) opts the package (and all
-        // descendants) out of test-target generation. Gate every test variant
-        // before the `_golist` resolve below so a skipped pkg never forces a
-        // `go list` round-trip purely to learn there are no tests.
+        // provider_state(provider="go", test=False) opts the package out of its
+        // test targets, and its descendants too with `recursive = True`. Check it
+        // before the `_golist` resolve below, so that a skipped package never runs
+        // `go list` for them.
         if is_test_target_name(&addr.name) && pick_test_skip(&req.states, addr.package.as_str()) {
             return Err(GetError::NotFound);
         }
@@ -2924,10 +2847,9 @@ impl ProviderInner {
             GoPackageKind::Stdlib { .. } => return Err(GetError::NotFound),
         };
 
-        // Resolve package info via _golist target (cached by the engine).
-        // `NoGoFilesError` (raised by `read_golist_package` when `go list -e`
-        // reports the package has no buildable Go files) maps uniformly to
-        // `NotFound` for every variant — no per-arm duck-typed check needed.
+        // Resolve package info via the `_golist` target (cached by the engine).
+        // `read_golist_package` returns `NoGoFilesError` when `go list -e` reports
+        // that the package has no buildable Go files. No target exists then.
         // The debug tree reads the ordinary tree's listing (`VariantRef::listing`).
         let golist_addr = self.make_addr_with_name(&addr.package, "_golist", &vref.listing());
         let pkg = match self
@@ -2957,11 +2879,9 @@ impl ProviderInner {
 
         match dispatch_name {
             "build_lib" => {
-                // A library with no Go source files isn't buildable. Previously
-                // caught by a shared `go_files.is_empty() && error.is_some()`
-                // guard above; now the sentinel only fires on the NOGO case
-                // (`error.is_some()`), so the no-source-but-test-files case
-                // (e.g. test-only packages) needs its own guard here.
+                // A package with test files only has no library. `go list` reports
+                // no error for it, so the `NoGoFilesError` check above does not
+                // cover it.
                 if pkg.go_files.is_empty() {
                     return Err(GetError::NotFound);
                 }
@@ -2977,9 +2897,8 @@ impl ProviderInner {
                     .map_err(GetError::Other)?;
 
                 // The package embeds iff `go list` reported any embed pattern/file.
-                // `go_compile` resolves the embedcfg in-process from `_golist`'s
-                // package.bin — no separate `go_embed` target. Pass the golist
-                // addr only when embedding.
+                // Only then does `go.compile` need the golist addr: it resolves the
+                // embedcfg itself from `_golist`'s package.bin.
                 let embedding = !pkg.embed_patterns.is_empty() || !pkg.embed_files.is_empty();
                 let embed_golist = if embedding { Some(&golist_addr) } else { None };
 
@@ -3004,17 +2923,16 @@ impl ProviderInner {
                     ),
                     _ => {
                         // `go_embed_src` assets (kept out of `_golist`) are staged
-                        // for the compile so the in-driver embedcfg finds the bytes.
+                        // for the compile, whose driver makes the embedcfg from them.
                         let mut embed_src_addrs = if embedding {
                             compute_embed_src_addrs(addr.package.as_str(), &req.states)
                                 .map_err(GetError::Other)?
                         } else {
                             Vec::new()
                         };
-                        // When `go list` resolved zero EmbedFiles but the package
-                        // embeds, a go_embed_src pattern poisoned go list's atomic
-                        // resolution and zeroed the co-located static embeds too.
-                        // Stage the static non-go tree so the selector resolves them.
+                        // The package embeds, but `go list` resolved no EmbedFiles: a
+                        // `go_embed_src` pattern made it drop the checked-in ones too
+                        // (see `pkg_static_embed_glob_addr`).
                         if embedding && pkg_addrs.embed_files.is_empty() {
                             embed_src_addrs.push(pkg_static_embed_glob_addr(addr.package.as_str()));
                         }
@@ -3036,10 +2954,10 @@ impl ProviderInner {
                 };
                 Ok(GetResponse::new(spec))
             }
-            // The facts of a package nobody lints (D12): a third-party package,
-            // or a first-party one in a module with no golangci config (a linted
+            // The facts of a package nobody lints: a third-party package, or a
+            // first-party one in a module with no golangci config (a linted
             // module's `_lint-analyze` carries its facts). The plain unit only:
-            // importers compile against `build_lib`. No config input (A15).
+            // importers compile against `build_lib`. The config is not an input.
             crate::plugingo::driver_lint_facts::LINT_FACTS_TARGET => {
                 if pkg.go_files.is_empty() {
                     return Err(GetError::NotFound);
@@ -3061,8 +2979,8 @@ impl ProviderInner {
                     }
                     // golangci-lint type-checks a dependency at its module's
                     // `go` directive (go/packages' `Module.GoVersion`), and the
-                    // inline analyzer records it as the callee's version. A
-                    // module without one: the toolchain's own, as there.
+                    // inline analyzer records it as the callee's version. Without
+                    // that directive both use the toolchain's own version.
                     GoPackageKind::ThirdParty { module, .. } => (
                         module.as_str(),
                         pkg.module
@@ -3109,18 +3027,19 @@ impl ProviderInner {
                 );
                 Ok(GetResponse::new(spec))
             }
-            // Analyze unit: runs heph-govet, produces `lint.facts` (consumed by
-            // dependents) + `lint-report.json` (consumed by the gate).
+            // Analyze unit: runs heph-govet, which writes `lint.facts` (read by
+            // the units of its importers) and `lint-report.json` (read by
+            // `lint-check` and `lint`).
             //
-            // One analyze target per unit `go list -test` reports (A3): the plain
+            // There is one analyze target per unit `go list -test` reports: the plain
             // package (`_lint-analyze`, whose facts its importers read), the
             // package with its in-package tests (`_lint-analyze-test`, `p [p.test]`)
-            // and the external test package (`_lint-analyze-xtest`, `p_test`). Each
-            // type-checks against the archives its test build compiles with, so
-            // the test units mirror `build_test_lib` and `build_xtest_lib`; except
-            // that in the xtest cycle the external test package still sees P's
-            // test variant, as under `go vet`, where `build_xtest_lib` keeps the
-            // plain lib (`lint_xtest_p_lib_name`).
+            // and the external test package (`_lint-analyze-xtest`, `p_test`).
+            //
+            // Each type-checks against the archives its test build compiles with,
+            // as `build_test_lib` and `build_xtest_lib` do. The xtest cycle is the
+            // one exception: `build_xtest_lib` keeps P's plain lib there, and lint
+            // uses P's test variant, as `go vet` does (`lint_xtest_p_lib_name`).
             name @ (crate::plugingo::driver_lint::ANALYZE_TARGET
             | crate::plugingo::driver_lint::ANALYZE_TEST_TARGET
             | crate::plugingo::driver_lint::ANALYZE_XTEST_TARGET) => {
@@ -3178,7 +3097,7 @@ impl ProviderInner {
                     }
                 };
 
-                // One facts dep per direct lib (D12): see `lint_facts_addr`.
+                // One facts dep per direct lib: see `lint_facts_addr`.
                 let facts_libs: Vec<(String, Addr)> = libs
                     .iter()
                     .filter_map(|(ip, dep)| self.lint_facts_addr(dep).map(|a| (ip.clone(), a)))
@@ -3212,9 +3131,9 @@ impl ProviderInner {
                 let govet_addr = self.govet_tool_addr().map_err(GetError::Other)?;
 
                 // The module's `.golangci.yml`/`.golangci.yaml` (at the go.mod
-                // root) drives linter selection AND opts the module into linting:
-                // no config → no `_lint-analyze` target. The file is a hashed input, so a
-                // config edit re-lints the module.
+                // root) selects the linters AND opts the module into linting:
+                // without it there is no `_lint-analyze` target. The file is a
+                // hashed input, so a config edit lints the module again.
                 let config_addr = match self.golangci_config_addr(&module_root) {
                     Some(a) => a,
                     None => return Err(GetError::NotFound),
@@ -3225,14 +3144,16 @@ impl ProviderInner {
                     GoPackageKind::ThirdParty { module, .. } => module.as_str(),
                     GoPackageKind::Stdlib { .. } => return Err(GetError::NotFound),
                 };
-                // golangci-lint's `run.go` (D4), never `gotool` (`host`, an addr).
-                // Its own input, not the cfg's `GoVersion`: that is a language
-                // version, and `run.go` keeps the patch gosec's rules gate on.
+                // golangci-lint's `run.go`, never `gotool`, which can be `host` or
+                // an addr. It is separate from the cfg's `GoVersion`, which is a
+                // language version: `run.go` keeps the patch number, and some
+                // gosec rules depend on it.
                 let run_go = self
                     .golangci_run_go(&module_root)
                     .map_err(GetError::Other)?;
                 // What the config makes the target stage: the toolchain and
-                // go.mod (D15), and the files it names (D18).
+                // go.mod, when it enables a linter that reads them, and the files
+                // it names.
                 let staging = self
                     .lint_staging(&req.request_id, &module_root, config_addr.as_ref())
                     .await
@@ -3313,10 +3234,10 @@ impl ProviderInner {
                 Ok(GetResponse::new(spec))
             }
             // Generates testmain.go for the INTERNAL test bin (only `_test` imports).
-            // Internal and external (xtest) testmains are emitted separately so each
-            // test bin's importcfg is consistent: internal needs P=build_test_lib,
-            // an xtest cycle needs P=build_lib (normal) — combining them in one bin
-            // is what creates the fingerprint mismatch on cycle cases.
+            // The external (xtest) test bin has its own, because each bin's importcfg
+            // can hold only one lib of P. The internal one needs `build_test_lib`,
+            // and an xtest cycle needs `build_lib` (normal). One bin for both would
+            // fail on the fingerprint mismatch in the cycle case.
             "testmain" => {
                 if pkg.test_go_files.is_empty() {
                     return Err(GetError::NotFound);
@@ -3336,7 +3257,7 @@ impl ProviderInner {
                 })
             }
             // Generates testmain.go for the EXTERNAL (xtest) test bin (only
-            // `_xtest` imports). See `testmain` arm for the split rationale.
+            // `_xtest` imports). The `testmain` arm says why there are two.
             "xtestmain" => {
                 if pkg.xtest_go_files.is_empty() {
                     return Err(GetError::NotFound);
@@ -3396,10 +3317,9 @@ impl ProviderInner {
                 } else {
                     Vec::new()
                 };
-                // Same poisoning guard as build_lib: if go list resolved zero
-                // (test_)EmbedFiles for an embedding package, stage the static
-                // non-go tree so the selector resolves the plain `//go:embed`
-                // statics that a co-located go_embed_src pattern zeroed.
+                // As in `build_lib`: the package embeds, but `go list` resolved no
+                // file, because a `go_embed_src` pattern made it drop the
+                // checked-in ones too (see `pkg_static_embed_glob_addr`).
                 if has_any_embed && test_embed_files.is_empty() {
                     embed_src_addrs.push(pkg_static_embed_glob_addr(addr.package.as_str()));
                 }
@@ -3425,20 +3345,19 @@ impl ProviderInner {
                 if pkg.xtest_go_files.is_empty() {
                     return Err(GetError::NotFound);
                 }
-                // xtest (`package P_test`) imports P as an external import:
-                // P's test variant (build_test_lib) when P has in-package
-                // tests, so an `export_test.go` is visible, as under `go test`;
-                // the plain build_lib without them, and in the xtest cycle
-                // (Q→P), which keeps every consumer of P on the same .a. The
-                // xtest bin's link asks the same question, so its view
-                // matches this compile's (see `xtest_p_lib_name`).
+                // xtest (`package P_test`) imports P as an external import. The
+                // lib of P it gets (see `xtest_p_lib_name`, which the link of the
+                // xtest bin uses too, so that both use the same .a):
+                //   - P has in-package tests: P's test variant (`build_test_lib`),
+                //     so an `export_test.go` is visible, as under `go test`.
+                //   - P has none, or the xtest cycle (Q→P): the plain `build_lib`.
+                //     In the cycle that keeps every consumer of P on the same .a.
                 //
-                // Test-only flavors have no build_lib, P has no GoFiles:
-                //   - go_files empty, test_go_files non-empty (test+xtest-only)
-                //     → use build_test_lib for P. No cycle is possible because
-                //     nothing can import P normally.
-                //   - both empty (xtest-only) → drop P from importcfg; xtest
-                //     source can't reference symbols that don't exist.
+                // Without GoFiles, P has no `build_lib`:
+                //   - with TestGoFiles, it is `build_test_lib`. No cycle is
+                //     possible, because nothing else can import P.
+                //   - without them (xtest-only), P is not in the importcfg. It
+                //     has no symbol that the xtest source could use.
                 let transitive = self
                     .collect_direct_libs(
                         Arc::clone(&req.executor),
@@ -3674,9 +3593,8 @@ impl ProviderInner {
                     .chain(TESTMAIN_IMPORTS.map(String::from))
                     .chain(linker_imports(&factors))
                     .collect();
-                // Walk from the xtest root's imports; pkg.imports are already in
-                // there, so the transitive closure covers everything both P
-                // and P_test (xtest_lib) need.
+                // These roots include `pkg.imports`, so the walk finds everything
+                // both P and P_test (xtest_lib) need.
                 let transitive = self
                     .collect_transitive_libs(
                         Arc::clone(&req.executor),
@@ -3690,18 +3608,16 @@ impl ProviderInner {
 
                 let mut all_libs: Vec<(String, Addr)> = Vec::new();
                 let mut seen: HashSet<&str> = HashSet::new();
-                // P's flavor in xtest bin must match xtest_lib's compile-time
-                // view (see `xtest_p_lib_name`). For pure xtest-only
-                // packages P has no lib at all — skip the slot entirely so we
-                // don't request a non-existent target.
+                // The lib of P in the xtest bin must be the one xtest_lib was
+                // compiled against (see `xtest_p_lib_name`). In an xtest-only
+                // package P has no lib, so no entry names one.
                 if let Some(p_lib_name) = p_lib_name {
                     let p_addr = self.make_addr_with_name(&addr.package, p_lib_name, &vref);
                     all_libs.push((import_path.clone(), p_addr));
                     seen.insert(&import_path);
                 } else {
-                    // Still reserve the slot so a transitive resolution of P
-                    // (resolves to build_lib addr that doesn't exist) doesn't
-                    // sneak into the importcfg.
+                    // Mark P as seen all the same. Otherwise the loop below could
+                    // add P's `build_lib`, which does not exist.
                     seen.insert(&import_path);
                 }
                 let p_test = format!("{}_test", import_path);
@@ -3728,17 +3644,12 @@ impl ProviderInner {
             }
             // Run the INTERNAL (test) or EXTERNAL (xtest) test bin: the cached
             // runner CI runs, and the entrypoint families over the same
-            // binary, all from one `TestRunBase` (E3).
+            // binary, all from one `TestRunBase`.
             name => {
                 let (binary, use_case) = match (name, target_attached::family(name)) {
                     ("test", _) => (TestBinary::Internal, None),
                     ("xtest", _) => (TestBinary::External, None),
                     (_, Some((binary, use_case))) => (binary, Some(use_case)),
-                    // `embed` / `embed_test` / `embed_xtest` targets are gone —
-                    // the `go_compile` driver resolves the embedcfg in-process.
-                    // They are also out of `is_known_go_target_name`, so those
-                    // names now decline before the `_golist` resolve rather
-                    // than paying for one to land here.
                     _ => return Err(GetError::NotFound),
                 };
                 let files = match binary {
@@ -3752,10 +3663,10 @@ impl ProviderInner {
                 let test_env = pick_test_env(&req.states, pkg_path).map_err(GetError::Other)?;
                 let data_query_addr = go_test_data_query_addr(pkg_path);
                 // A debug family runs the variant's debug tree: the binary
-                // `dlv test` would build, every package at `-N -l`. Its
-                // `debug=1` threads onto every archive beneath it, so the tree
-                // is built only when a debug family runs, apart from `:test`'s,
-                // and shared by every debug family of the variant.
+                // `dlv test` would build, every package at `-N -l`. Every
+                // archive beneath it has `debug=1` too, so the tree is separate
+                // from `:test`'s. It is built only when a debug family runs, and
+                // every debug family of the variant shares it.
                 let binary_vref = vref
                     .clone()
                     .with_debug(vref.debug || use_case == Some(UseCase::Debug));
@@ -3781,9 +3692,9 @@ impl ProviderInner {
                     };
                     return Ok(GetResponse::with_meta(spec, meta));
                 };
-                // An entrypoint refuses `runner`, so under one (the package's
-                // or the plugin's) the package has only the cached runner
-                // (example 8). `list` does not list these either.
+                // An entrypoint refuses `runner`. So when the package or the
+                // plugin sets one, the package has only `test`/`xtest`. `list`
+                // does not list the entrypoint families then either.
                 if test_env.runner.is_some() || self.runner.is_some() {
                     return Err(GetError::NotFound);
                 }
@@ -3829,8 +3740,8 @@ impl ProviderInner {
                     "_go_mod".to_string(),
                     Default::default(),
                 );
-                // Use a pluginfs glob directly instead of _go_src: _go_src spec
-                // generation calls executor.result(_golist), which would deadlock.
+                // The sources come from a pluginfs glob, not from a target whose
+                // spec reads `_golist`: such a dep would deadlock.
                 let pkg = addr.package.as_str();
                 let src_glob = if pkg.is_empty() {
                     "*.go".to_string()
@@ -3838,15 +3749,15 @@ impl ProviderInner {
                     format!("{}/*.go", pluginfs::escape_fs_literal(pkg))
                 };
                 let go_src_glob_addr = pluginfs::glob_addr(&src_glob, &[]);
-                // Non-Go src tree + go_src codegen query + go_codegen_deps — needed
-                // so `go list` can resolve //go:embed patterns into EmbedFiles, and
-                // shared with the downstream `embed` target.
+                // The non-Go files, the `go_src` codegen query and
+                // `go_codegen_deps`. `go list` needs them to resolve `//go:embed`
+                // patterns into `EmbedFiles`.
                 let extra_src_addrs = compute_pkg_src_addrs(pkg, states)?;
                 // `-test` is only worth its cost where a test field can be read
-                // back. Codegen can produce a `_test.go` that isn't on disk when
-                // the spec is built, so any package with a codegen/extra source
-                // lane keeps the flag unconditionally — the on-disk scan is
-                // authoritative only for a package whose sources are all static.
+                // back. Codegen can produce a `_test.go` that is not on disk when
+                // the spec is built. So a package with extra sources always gets
+                // the flag, and the scan of the disk decides only for a package
+                // whose sources are all static.
                 let has_test_files =
                     !extra_src_addrs.is_empty() || self.package_has_test_files_on_disk(pkg);
                 target_golist::build_spec_firstparty(
@@ -3941,16 +3852,15 @@ impl ProviderInner {
             "package.bin",
             |data| {
                 let pkg = decode_go_package(data)?;
-                // `go list -e` reports no-buildable-files cases as a JSON
-                // entry with the Error field populated and empty GoFiles.
-                // Surface that as a typed sentinel so consumers can map it
-                // to NotFound uniformly (mirrors errNoGoFiles in the Go
-                // reference impl: heph/plugin/plugingo/pkg_analysis.go:34).
+                // For a package with no buildable files, `go list -e` reports a
+                // JSON entry that has an `Error` and no `GoFiles`. Return a
+                // typed error for it, so every consumer can map it to
+                // `NotFound`.
                 //
-                // Test-only packages (only `package pkg_test` xtest files)
-                // are NOT NOGO — go list -test reports a synthetic primary
-                // entry without an Error in that case, so xtest variants
-                // remain reachable.
+                // A package that has only external test files (`package
+                // pkg_test`) is not such a case. `go list -test` reports its
+                // primary entry without an `Error`, so its xtest targets stay
+                // reachable.
                 if pkg.go_files.is_empty() && pkg.error.is_some() {
                     return Err(anyhow::Error::new(NoGoFilesError {
                         import_path: pkg.import_path.clone(),
@@ -3985,34 +3895,26 @@ impl ProviderInner {
 
     /// Put this provider's `runner` on a generated target.
     ///
-    /// Applies to **every** target this plugin generates that can accept one,
-    /// not just the `go_*` driver targets. Half the things that invoke `go` are
-    /// bash targets — the std install, the thirdparty download, the binary and
-    /// test-binary links, and the test run itself — and a build where only some
-    /// of them moved into the environment is not half-right: under
-    /// `gotool = "host"` the two halves are different toolchains, and the
-    /// compiler rejects the objects outright with `could not import fmt (object
-    /// is [... go1.26.2 ...] expected [... go1.26.5 ...])`.
+    /// Applies to **every** target this plugin generates that can accept one, not
+    /// only those of the `go.*` drivers: bash targets run `go` too. If only some
+    /// of them ran in the environment, a `gotool = "host"` build would mix two
+    /// toolchains. The compiler then rejects the objects: `could not import fmt
+    /// (object is [... go1.26.2 ...] expected [... go1.26.5 ...])`.
     ///
-    /// Gated on the driver, because a spec carrying a key its driver does not
-    /// know is a hard parse error, not an ignored field: `go_toolchain`,
-    /// `http_fetch` and `textfile` targets have no `runner` and must not be
-    /// given one. That is also the honest boundary — those three fetch and write
-    /// bytes rather than run a toolchain, so there is nothing about them for an
-    /// environment to change.
+    /// Only for a driver in [`RUNNER_AWARE_DRIVERS`]: a key that a driver does
+    /// not know is a parse error, not an ignored field.
     ///
-    /// Never overwrites. A `runner` already on the spec came from something more
-    /// specific than a plugin-wide option — today that is
-    /// `provider_state(provider = "go", test = {"runner": ...})`, which is how a
-    /// package says its tests run somewhere other than its build.
+    /// Never overwrites. A `runner` already on the spec comes from something more
+    /// specific than an option of the plugin: `provider_state(provider = "go",
+    /// test = {"runner": ...})`, with which a package runs its tests somewhere
+    /// other than its build.
     ///
-    /// `PATH` comes back out of `runtime_pass_env`. A host toolchain puts it
-    /// there so a non-hermetic `go` is findable in the sandbox, which is right
-    /// when this host supplies it — but a target's own environment wins over the
-    /// runner's, so passing the host's `PATH` under a runner selects the host's
-    /// `go` inside the named environment. Everything else in that list stays: it
-    /// is module-cache and proxy config, which the download target deliberately
-    /// shares with the host.
+    /// Removes `PATH` from `runtime_pass_env`. A host toolchain puts it there so
+    /// that the sandbox finds the host's `go`. But a target's own environment
+    /// wins over the runner's, so under a runner the host's `PATH` would select
+    /// the host's `go` inside the runner's environment. The rest of the list
+    /// stays: it configures the module cache and the proxy, which the download
+    /// target shares with the host on purpose.
     fn apply_runner(&self, spec: &mut hplugin::provider::TargetSpec) {
         let Some(runner) = self.runner.as_deref() else {
             return;
@@ -4033,11 +3935,11 @@ impl ProviderInner {
     /// Addr of the `heph-govet` binary the lint and format targets exec: the
     /// `govet` option (default: the plugin's own, see [`govet`]).
     ///
-    /// The tool runs natively on the build host (it analyzes code for any
-    /// GOOS/GOARCH but is never itself cross-compiled), so an addr given without
-    /// args is keyed by the *host's* factors, not the analyzed target's:
-    /// `//tools/heph-govet:build` builds for the host. An addr that carries its
-    /// own args is taken verbatim, as the default does: a plugin file's `path`.
+    /// The tool runs on the build host, whatever GOOS/GOARCH it analyzes. So an
+    /// addr without args gets the factors of the *host*, not of the analyzed
+    /// target: `//tools/heph-govet:build` builds for the host. An addr that has
+    /// args is used as it is. The default is one: its arg is a plugin file's
+    /// `path`.
     fn govet_tool_addr(&self) -> anyhow::Result<Addr> {
         let addr = govet::parse(&self.govet)?;
         if !addr.args.is_empty() {
@@ -4066,15 +3968,14 @@ impl ProviderInner {
     /// Spec for the variant-free `format` / `format-check` targets. `Ok(None)`
     /// means "no such target here" (the caller maps it to `NotFound`).
     ///
-    /// Formatting is syntactic, so this deliberately does **not** go through
-    /// `_golist`: `go list` reports only the `GoFiles` the current
-    /// `GOOS`/`GOARCH`/`-tags` select, which would leave every
-    /// constraint-excluded file (`foo_windows.go` on a linux-only workspace) and
-    /// every `_test.go` file permanently unformatted. Reading the package
-    /// directory instead formats exactly what a developer sees in it.
+    /// Formatting is syntactic, so this does **not** go through `_golist`. `go
+    /// list` reports only the `GoFiles` that one `GOOS`/`GOARCH`/`-tags`
+    /// selects. A file its constraints exclude (`foo_windows.go` in a workspace
+    /// that builds only for linux) and every `_test.go` file would never be
+    /// formatted. The package directory holds all of them.
     fn get_format(&self, addr: &Addr, kind: &GoPackageKind) -> anyhow::Result<Option<GetResponse>> {
-        // `format` is listed for first-party packages only — stdlib/thirdparty
-        // sources are vendored, not ours to rewrite.
+        // Only first-party packages have a `format`: the sources of the others
+        // are not the workspace's to rewrite.
         let GoPackageKind::FirstParty {
             module_root,
             module_path,
@@ -4084,10 +3985,9 @@ impl ProviderInner {
             return Ok(None);
         };
 
-        // No variant to select. A stale `format@v=NAME` names no target, so it is
-        // not found (`None`) rather than silently formatting something else — and
-        // not an error, so `heph tool gc` can reclaim cache entries written under
-        // it (see the variant-arg check in `get`).
+        // The target has no variant, so `format@v=NAME` names no target. It is not
+        // found (`None`), not an error: `heph tool gc` must be able to delete the
+        // cache entries of such an address (see the variant-arg check in `get`).
         if let Some(bad) = addr.args.keys().next() {
             tracing::debug!(
                 addr = %addr.format(),
@@ -4097,19 +3997,19 @@ impl ProviderInner {
             return Ok(None);
         }
 
-        // Format only where the module opts in with a golangci config (the same
-        // gate as lint); the config also carries formatter settings
+        // Format only where the module opts in with a golangci config, as for
+        // lint. The config also holds the settings of the formatters
         // (gofumpt/goimports).
         let Some(config_addr) = self.golangci_config_addr(module_root) else {
             return Ok(None);
         };
 
         // The sources themselves are read through an fs glob target (see
-        // `driver_format::format_sources_addr`), so which files are sources is
-        // the fs driver's answer, generated files excluded. This only decides
-        // whether there is a target at all, and deliberately excludes nothing: a
-        // package of only generated `.go` files gets a `format` that stages
-        // nothing and writes nothing.
+        // `driver_format::format_sources_addr`), so the fs driver decides which
+        // files are sources, and leaves generated files out. This check only
+        // decides whether there is a target, and leaves nothing out: a package
+        // of only generated `.go` files gets a `format` that stages nothing and
+        // writes nothing.
         if !self.package_has_go_files_on_disk(addr.package.as_str())? {
             return Ok(None);
         }
@@ -4117,8 +4017,8 @@ impl ProviderInner {
         let govet_addr = self.govet_tool_addr()?;
         let run_go = self.golangci_run_go(module_root)?;
         // gci's `localmodule` and gofumpt's language version come from the
-        // package's module, as the lint targets get them (spec D19). Nothing
-        // else: a format target stages no toolchain.
+        // package's module, as the lint targets get them. It gets nothing else:
+        // a format target stages no toolchain.
         let params = crate::plugingo::driver_format::FormatParams {
             addr: addr.clone(),
             govet_addr: &govet_addr,
@@ -4135,14 +4035,13 @@ impl ProviderInner {
     }
 
     /// Whether the package directory holds any `_test.go` file, read through the
-    /// shared walk cache so an unchanged tree costs no `readdir`. Drives the
-    /// `-test` decision for a first-party `_golist` (see
+    /// shared walk cache so an unchanged tree costs no `readdir`. It decides
+    /// whether a first-party `_golist` passes `-test` (see
     /// [`target_golist::build_spec_firstparty`]).
     ///
-    /// Errors are absorbed as `true`: a directory we cannot list is the case
-    /// where guessing wrong is expensive (an unresolved test embed is a build
-    /// failure, a redundant `-test` is only slow), and the read that matters —
-    /// `go list`'s own — reports the real error a moment later.
+    /// A directory that cannot be listed counts as `true`. A `-test` that is not
+    /// needed is only slow, but a test embed that is not resolved fails the
+    /// build. `go list` then reads the directory itself and reports the error.
     fn package_has_test_files_on_disk(&self, pkg: &str) -> bool {
         let dir = if pkg.is_empty() {
             self.workspace_root.clone()
@@ -4158,12 +4057,12 @@ impl ProviderInner {
         }
     }
 
-    /// Whether `pkg`'s directory directly holds any `.go` file — the existence
-    /// test behind "no Go files, no `format` target".
+    /// Whether `pkg`'s directory directly holds any `.go` file. Without one, the
+    /// package has no `format` target.
     ///
-    /// Build constraints are deliberately not applied — see [`Self::get_format`].
-    /// Nothing is excluded either, generated files included: which files are
-    /// sources is the fs glob's answer when the target runs, not this one's.
+    /// Build constraints are not applied (see [`Self::get_format`]), and
+    /// generated files count too: the fs glob decides which files are sources
+    /// when the target runs.
     fn package_has_go_files_on_disk(&self, pkg: &str) -> anyhow::Result<bool> {
         let dir = if pkg.is_empty() {
             self.workspace_root.clone()
@@ -4188,22 +4087,21 @@ impl ProviderInner {
         Ok(false)
     }
 
-    /// Spec for the user-facing `lint-check` (gate) and `lint` (fixer) targets:
-    /// one bare addr per package that aggregates the per-variant `_lint-analyze`
-    /// units of every module-bounded ancestry variant.
+    /// Spec for the user-facing `lint-check` (gate) and `lint` (fixer) targets,
+    /// and for the lint inspect target. Each is one bare addr per package. It
+    /// aggregates the `_lint-analyze` units of every variant that the package or
+    /// an ancestor within its module declares.
     ///
-    /// Why aggregate rather than let the user select a variant (see
-    /// [`VARIANT_AGGREGATE_TARGET_NAMES`]): lint rules don't depend on the
-    /// variant, only the typed package they run against does. Selecting one
-    /// variant therefore reported on an arbitrary subset of the package's files
-    /// — `foo_windows.go` was silently unlinted on a host-variant run — and gave
-    /// every variant its own fixer, each declaring the same source files as
-    /// `codegen = in_place` outputs.
+    /// The user does not select a variant (see
+    /// [`VARIANT_AGGREGATE_TARGET_NAMES`]), because the lint rules do not depend
+    /// on it. One variant would cover only some of the package's files:
+    /// `foo_windows.go` would silently not be linted on another OS. Every
+    /// variant would also have its own fixer, and all of them would declare the
+    /// same source files as `codegen = in_place` outputs.
     ///
     /// A variant whose build constraints leave the package with no Go files is
-    /// skipped: it has no `_lint-analyze` target, so wiring one would be a dep
-    /// that resolves to `NotFound`. All variants skipped (or none declared) →
-    /// `NotFound`, matching what the per-variant targets did.
+    /// skipped: it has no `_lint-analyze` target to depend on. If no variant is
+    /// left, the target is `NotFound`.
     async fn get_lint_aggregate(
         self: Arc<Self>,
         req: &GetRequest,
@@ -4212,8 +4110,8 @@ impl ProviderInner {
     ) -> Result<GetResponse, GetError> {
         let addr = &req.addr;
 
-        // Linting is first-party only: std/thirdparty sources are vendored, and
-        // their modules carry no golangci config to opt in with.
+        // Only first-party packages are linted: the others have no golangci
+        // config of the workspace to opt in with.
         let GoPackageKind::FirstParty {
             module_root: module_root_path,
             ..
@@ -4222,10 +4120,9 @@ impl ProviderInner {
             return Err(GetError::NotFound);
         };
 
-        // No variant to select any more. A stale `@v=`/`@vp=` names no target, so
-        // it is not found rather than quietly linting a different (now wider) set
-        // of files — and not an error, so `heph tool gc` can reclaim cache entries
-        // written under it (see the variant-arg check in `get`).
+        // The target has no variant, so an addr with `@v=`/`@vp=` names no target.
+        // It is not found, not an error: `heph tool gc` must be able to delete the
+        // cache entries of such an address (see the variant-arg check in `get`).
         if let Some(bad) = addr.args.keys().next() {
             tracing::debug!(
                 addr = %addr.format(),
@@ -4236,22 +4133,21 @@ impl ProviderInner {
             return Err(GetError::NotFound);
         }
 
-        // Lint only where the module opts in with a golangci config; attach it as
-        // a hash-only dep so a config change re-keys the gate/fixer directly.
+        // Lint only where the module opts in with a golangci config. The config is
+        // a hash-only dep, so a change to it changes the key of the gate and of
+        // the fixer directly.
         let Some(config_addr) = self.golangci_config_addr(module_root_path) else {
             return Err(GetError::NotFound);
         };
 
-        // The ancestry variants — the same set `list` used to multiply these
-        // targets across, now folded into one target's deps.
         let vrefs: Vec<VariantRef> =
             variant::ancestry_variants_with_factors(&req.states, module_root)
                 .into_iter()
                 .map(|(v, _)| v)
                 .collect();
 
-        // One `_golist` read per variant, fanned out: they are independent and
-        // engine-cached (the `_lint-analyze` targets read the very same ones).
+        // One `_golist` read per variant, all at once: they are independent, and
+        // cached by the engine (the `_lint-analyze` targets read the same ones).
         // A package whose tests are off (`test = False`) is linted without them:
         // its test units are not targets (see `TEST_TARGET_NAMES`).
         let lint_tests = !pick_test_skip(&req.states, addr.package.as_str());
@@ -4263,8 +4159,7 @@ impl ProviderInner {
                 match this.read_golist_package(executor, &golist_addr).await {
                     Ok(pkg) => {
                         let units = lint_units(&pkg, lint_tests);
-                        // No buildable Go files under this variant's constraints
-                        // → no analysis unit to aggregate.
+                        // The variant's constraints leave no Go files to analyze.
                         if units.is_empty() {
                             return anyhow::Ok(None);
                         }
@@ -4286,11 +4181,10 @@ impl ProviderInner {
             return Err(GetError::NotFound);
         }
 
-        // Each build variant's units: plain, test and xtest (A3). Their build
-        // key is the variant coordinate (the addr args), the same for every unit
-        // of one variant, so under `run.tests` the gate drops the plain report of
-        // a build that has a test report: an opaque key, only ever compared for
-        // equality.
+        // Each build variant's units: plain, test and xtest. `build` is made of
+        // the addr args of the variant, so all units of one variant have the same
+        // one. With it, under `run.tests`, the gate drops the plain report of a
+        // build that also has a test report. It is only compared for equality.
         let this = &*self;
         let analyze_addrs: Vec<crate::plugingo::driver_lint::ReportDep> = analyzed
             .iter()
@@ -4344,11 +4238,10 @@ impl ProviderInner {
             return Ok(GetResponse::new(spec));
         }
 
-        // The fixer additionally stages the sources it rewrites. Union them
-        // across variants: a file the selected variant's constraints excluded is
-        // still linted (and so still fixable) under another one, and it must be a
-        // declared output or the engine has nowhere to write the fix back. A test
-        // unit's files are fixable too, so they are among them.
+        // The fixer also stages the sources it rewrites: those of all variants
+        // and of all units, tests included. A file that one variant's constraints
+        // exclude is linted under another, so it can get a fix. The engine writes
+        // a fix back only to a declared output.
         let addrs_per_variant =
             futures::future::try_join_all(analyzed.iter().map(|(_, _, golist_addr, _)| {
                 self.read_golist_package_addrs(Arc::clone(&req.executor), golist_addr)
@@ -4356,11 +4249,11 @@ impl ProviderInner {
             .await
             .map_err(GetError::Other)?;
 
-        // Keyed by basename (a Go package's files are flat, so basenames are
-        // unique in it) → source addr. `resolve_package_addrs` maps files 1:1 in
-        // order, so `go_files[i]` is the addr of `pkg.go_files[i]`. `BTreeMap`
-        // keeps the two emitted lists aligned, deduped and in a stable order, so
-        // the spec — and the target's input hash — is reproducible.
+        // From file name to source addr. All files of a Go package are in one
+        // directory, so a file name is unique in it. `resolve_package_addrs` keeps
+        // the order, so `pkg_addrs.go_files[i]` is the addr of `pkg.go_files[i]`.
+        // The `BTreeMap` gives both lists of the spec one stable order, so the
+        // target's input hash is reproducible.
         let mut by_file: BTreeMap<String, String> = BTreeMap::new();
         for ((_, pkg, _, units), pkg_addrs) in analyzed.iter().zip(addrs_per_variant.iter()) {
             for unit in units {
@@ -4389,7 +4282,7 @@ impl ProviderInner {
 
     /// The target whose `lint.facts` an analysis unit reads for the import
     /// whose archive is `dep` (a `build_lib`/`build_test_lib` addr), with the
-    /// same args (D12):
+    /// same args:
     ///
     /// - a first-party package in a module with a golangci config: its analyze
     ///   unit, the one its archive compiles (the test unit for a test lib);
@@ -4397,13 +4290,13 @@ impl ProviderInner {
     ///   (`@heph/go/std:_lint-facts`), whose directory holds every standard
     ///   package's facts;
     /// - any other package: its `_lint-facts`, the fixed producer set under the
-    ///   default config. The importer's config is not an input of it (A15), so
-    ///   a config edit does not move any `_lint-facts` key.
+    ///   default config. The importer's config is not an input of it, so an edit
+    ///   of a config does not change any `_lint-facts` key.
     ///
-    /// None for a first-party test lib in a config-less module (only an
-    /// external test unit imports a test lib, its own package's, see
-    /// `lint_xtest_p_lib_name`): the importer keeps the types-only stand-in
-    /// for it.
+    /// None for a first-party test lib in a module without a config: the
+    /// importer keeps the stand-in for it, which has types only. Only an
+    /// external test unit imports a test lib, that of its own package (see
+    /// `lint_xtest_p_lib_name`).
     fn lint_facts_addr(&self, dep: &Addr) -> Option<Addr> {
         use crate::plugingo::driver_lint::LintVariant;
         use crate::plugingo::driver_lint_facts::LINT_FACTS_TARGET;
@@ -4437,11 +4330,10 @@ impl ProviderInner {
     }
 
     /// The addr of the module's golangci-lint config, if the module root (the
-    /// `go.mod` directory) holds one. Lint/format targets exist ONLY for modules
-    /// that have such a config — the presence of a `.golangci.yml`/`.golangci.yaml`
-    /// at the module root is what opts a module into linting. The returned addr
-    /// (a workspace-relative `fs:file`) is a hashed input to the lint/format
-    /// targets, so editing the config re-lints the module.
+    /// `go.mod` directory) holds one. A `.golangci.yml`/`.golangci.yaml` there
+    /// opts the module into linting: a module without one has no lint or format
+    /// targets. The returned addr (a workspace-relative `fs:file`) is a hashed
+    /// input of those targets, so editing the config lints the module again.
     fn golangci_config_addr(&self, module_root: &Path) -> Option<Addr> {
         for name in [".golangci.yml", ".golangci.yaml"] {
             let abs = module_root.join(name);
@@ -4453,9 +4345,9 @@ impl ProviderInner {
         None
     }
 
-    /// What the module's golangci config makes its analyze targets stage
-    /// (D15, D18; see [`lint_staging`]): read once per request and file
-    /// version for all of the module's analyze targets, off the reactor
+    /// What the module's golangci config makes its analyze targets stage (see
+    /// [`lint_staging`]). The config is read off the async runtime, once per
+    /// request and file version for all of the module's analyze targets
     /// ([`lint_staging::StagingCache`]). A config edit reaches the next spec.
     async fn lint_staging(
         &self,
@@ -4481,8 +4373,8 @@ impl ProviderInner {
             .await
     }
 
-    /// Build the cache key for `collect_*_libs`. Imports are sorted+deduped so
-    /// distinct caller-side orderings of the same logical input set hash to one entry.
+    /// Build the cache key for `collect_*_libs`. Imports are sorted and deduped,
+    /// so the same set in another order finds the same entry.
     fn libs_key(
         root_imports: &[String],
         extra_imports: &[String],
@@ -4527,7 +4419,7 @@ impl ProviderInner {
         .await
     }
 
-    /// Resolve direct imports only (no recursion) — correct for compile steps.
+    /// Resolve direct imports only (no recursion). A compile step needs no more.
     async fn collect_direct_libs(
         &self,
         executor: Arc<dyn ProviderExecutor>,
@@ -4554,7 +4446,7 @@ impl ProviderInner {
     ///
     /// `go test` compiles the xtest against P's test variant (`p [p.test]`,
     /// `build_test_lib`) whenever P has in-package test files, so the xtest
-    /// sees what an `export_test.go` exports; so does heph, except in one
+    /// sees what an `export_test.go` exports. heph does the same, except in one
     /// case. When something the xtest imports itself imports P (the xtest
     /// cycle, `bsfilter_test → bsquery → bsfilter`), `go test` recompiles that
     /// importer against `p [p.test]` too. heph does not, so that importer's
@@ -4636,21 +4528,20 @@ impl ProviderInner {
             return Ok(Arc::clone(hit));
         }
         let data = if go_mod_path.exists() {
-            // Stays inline: one small `read_to_string`, from a sync fn, memoized
-            // per module. Not worth an async hop onto the blocking pool.
+            // Not moved to the blocking pool: this is one small read per module,
+            // from a sync function.
             let content = hproc::process_supervisor::block_or_inline(
                 enclose!((go_mod_path) move || std::fs::read_to_string(&go_mod_path)),
             )
             .with_context(|| format!("reading {}", go_mod_path.display()))?;
 
-            // Start from go.mod's explicit requires, then fill in modules that
-            // appear only in go.sum. An untidied go.mod (pre-1.17 / never
-            // tidied) omits indirect requires, so a thirdparty package's
-            // transitive imports (e.g. golang.org/x/net behind oauth2) would
-            // otherwise fail to resolve to a module version and get dropped from
-            // the importcfg. go.mod entries win on conflict — they carry the
-            // authoritative/replace intent — so go.sum only adds modules go.mod
-            // doesn't already pin.
+            // Start from go.mod's requires, then add the modules that are only in
+            // go.sum. A go.mod that is not tidy, or is older than Go 1.17, omits
+            // indirect requires. Without go.sum, the transitive imports of a
+            // thirdparty package (e.g. golang.org/x/net behind oauth2) would
+            // resolve to no module version and be missing from the importcfg. A
+            // module that go.mod pins keeps that version, which is the
+            // authoritative one.
             let mut requires = parse_go_mod_requires(&content);
             let go_sum_path = module_root.join("go.sum");
             if go_sum_path.exists() {
@@ -4690,28 +4581,27 @@ impl ProviderInner {
     /// What `roots` reach: the lib (if any) of each and those of all it
     /// imports, deps first, each once ([`PackageTable::libs`]).
     ///
-    /// One walk, all of it this `get`'s own. It first makes sure every package
-    /// reached is listed: one no walk has listed yet is listed through this
-    /// `get`'s executor, whoever else is asking for it, and the walk goes on
-    /// from what it imports. So this `get` waits for the engine only, and for
-    /// nothing the engine has not been asked for by this `get`: a dependency
-    /// cycle through any of it is the engine's to report. Nothing here waits
-    /// for another walk, and no lock is held across an await.
+    /// Each `get` does its own walk. The walk first makes sure that every package
+    /// it reaches is listed. It lists a package that no walk has listed yet
+    /// through this `get`'s executor, even if another walk is asking for it too,
+    /// and goes on from the imports. So this `get` waits only for the engine, and
+    /// only for what it asked the engine for itself: the engine can report a
+    /// dependency cycle through any of it. Nothing here waits for another walk,
+    /// and no lock is held across an await.
     ///
-    /// A listing another walk has read makes no call to the engine, not even
+    /// A listing that another walk has read makes no call to the engine, not even
     /// to note the dependency. Within a request that `_golist` is built, so
     /// nothing it needs can be waiting for this `get`. In a long-lived process
-    /// it may be from an earlier request, stale, and rebuilding right now. That
-    /// is safe too: this `get` does not wait for it, and the `get` of
-    /// `p:build_lib`, which the spec made here depends on, records its own
-    /// edge to `p:_golist`. A listing that failed is kept nowhere.
+    /// the listing may be stale, from an earlier request, while its `_golist`
+    /// builds again. That is safe too. This `get` does not wait for it, and the
+    /// `get` of `p:build_lib`, which the spec made here depends on, records its
+    /// own edge to `p:_golist`. A listing that failed is not kept.
     ///
-    /// A package another walk is asking for is left for last, which saves
-    /// engine calls. It is taken over as soon as this walk sees that nobody is
-    /// asking any more: whenever a listing of its own completes.
+    /// A package that another walk is asking for is left for last, which saves
+    /// engine calls. Whenever a listing of its own completes, this walk checks
+    /// those packages again, and asks for each that no walk is asking for.
     ///
-    /// Then the libs are read off the listings in one pass, without hashing a
-    /// path.
+    /// Then one pass over the listings gives the libs, without hashing a path.
     async fn import_closure(
         &self,
         executor: &Arc<dyn ProviderExecutor>,
@@ -4758,9 +4648,9 @@ impl ProviderInner {
                             Known::Nothing => listings.push(walk.list(id, package)),
                         }
                     }
-                    // Go on from what the other walks listed meanwhile, and
-                    // ask at once for all that none is asking for any more:
-                    // the walk it was left to failed, or was dropped.
+                    // Go on from what the other walks listed meanwhile. Ask at
+                    // once for each package that no walk is asking for: the walk
+                    // it was left to failed or was dropped.
                     later.retain(|id| {
                         let Some(package) = table.packages.get(*id) else {
                             return false;
@@ -4775,9 +4665,9 @@ impl ProviderInner {
                     if !todo.is_empty() {
                         continue;
                     }
-                    // Nothing of its own to wait for, and other walks are
-                    // asking for all that is left: ask for one of those too,
-                    // rather than wait for a walk.
+                    // This walk has no listing to wait for, and other walks are
+                    // asking for all that is left. Ask for one of those too:
+                    // a walk must not wait for another.
                     if listings.is_empty()
                         && let Some(id) = later.pop()
                         && let Some(package) = table.packages.get(id)
@@ -4832,12 +4722,10 @@ impl ProviderInner {
         } = key;
         let go_mod = self.load_go_mod(module_root)?;
 
-        // Dedupe the top-level set so we don't fan out the same import_path
-        // twice (also halves cache lookups for repeated entries between
-        // `root_imports` and `extra_imports`), and sort it so the resulting lib
-        // order is deterministic. The go_compile cache key sorts at the hash
-        // boundary too, but keeping both lanes deterministic avoids surprising
-        // any other consumer of `TransitiveDeps.libs`.
+        // Dedupe, so that an import in both `root_imports` and `extra_imports`
+        // is resolved once. Sort, so that the order of the libs is
+        // deterministic for every consumer of `TransitiveDeps.libs`. The
+        // `go.compile` driver also sorts what it hashes.
         let mut imports: Vec<&str> = root_imports
             .iter()
             .chain(extra_imports)
@@ -4865,8 +4753,8 @@ impl ProviderInner {
                 go_mod_requires,
                 workspace_module_path,
                 module_root,
-                // Direct-libs lane: `_sub` is dropped below, so don't pay to
-                // produce it (see `resolve_import`).
+                // `_sub` is dropped below, so do not pay to produce it (see
+                // `resolve_import`).
                 false,
             )
         }))
@@ -4882,17 +4770,18 @@ impl ProviderInner {
 
     /// Resolve one import path: returns `(import_path, Option<lib Addr>, sub_imports)`.
     ///
-    /// `need_sub_imports` is the caller's declaration that it will actually read
-    /// the third element. Only the transitive walk ([`Self::import_closure`])
-    /// does; the direct-libs lane drops it on the floor. For a **stdlib** import
-    /// the sub-imports are the *sole* reason to touch `_golist` — the lib addr is
-    /// derived syntactically by [`encode_stdlib`] — so resolving one there costs a
-    /// full `executor.result()` (and, cold, a sandboxed `go list`) per std package
-    /// per importer for a value that is then discarded. First-party/thirdparty
-    /// still read it unconditionally: the read doubles as the
-    /// no-buildable-files probe that decides whether the dep is emitted at all
-    /// (see the `NoGoFilesError` arm below), and their `_golist` is needed by the
-    /// dep's own `build_lib` regardless, so it is shared rather than extra.
+    /// `need_sub_imports` says whether the caller reads the third element. Only
+    /// the transitive walk ([`Self::import_closure`]) does.
+    ///
+    /// For a **stdlib** import, the sub-imports are the only reason to read
+    /// `_golist`: [`encode_stdlib`] makes the lib addr from the path alone. A
+    /// read that nobody needs would cost an `executor.result()` per std package
+    /// and importer, and a sandboxed `go list` when nothing is cached.
+    ///
+    /// For the other imports `_golist` is always read. It also says whether the
+    /// package has buildable files, and so whether there is a dep at all (see the
+    /// `NoGoFilesError` arm below). The read costs nothing extra, because the
+    /// dep's own `build_lib` needs the same `_golist`.
     #[expect(
         clippy::too_many_arguments,
         reason = "all parameters are required, no natural grouping"
@@ -4919,10 +4808,9 @@ impl ProviderInner {
                 "_golist".to_string(),
                 vref.listing().to_args(),
             );
-            // Propagate golist errors instead of swallowing them: a missing or
-            // partial closure here turns into a broken link step downstream
-            // ("cannot find package errors (using -importcfg)") that's
-            // impossible to root-cause from the user's side.
+            // Propagate golist errors. A closure with a package missing breaks
+            // the link step later ("cannot find package errors (using
+            // -importcfg)"), and that error does not show the user the cause.
             let sub_imports = self
                 .read_golist_package(Arc::clone(&executor), &golist_addr)
                 .await
@@ -4950,12 +4838,11 @@ impl ProviderInner {
 
         let sub_imports = match self.read_golist_package(executor, &golist_addr).await {
             Ok(p) => p.imports.clone(),
-            // The dep's directory has Go files but none are buildable for these
-            // factors (all excluded by build constraints). Its `build_lib`
-            // resolves to NotFound (see the NoGoFilesError arm in `handle_get`),
-            // so there's no lib to link against — drop the import instead of
-            // failing the importer's get_spec, exactly as an unresolvable import
-            // returns `None` above.
+            // The dep's directory has Go files, but build constraints exclude all
+            // of them for these factors. Its `build_lib` resolves to `NotFound`
+            // (see the `NoGoFilesError` arm in `handle_get`), so there is no lib
+            // to link against. Drop the import, as for one that does not resolve
+            // above, or the importer's `get_spec` would fail.
             Err(e) if downcast_chain_ref::<NoGoFilesError>(&e).is_some() => {
                 return Ok((import_path.to_string(), None, vec![]));
             }
@@ -4970,8 +4857,7 @@ impl ProviderInner {
     /// Resolve an import path to a heph `build_lib` Addr.
     ///
     /// `workspace_module` is the workspace module's path (from go.mod) when
-    /// `import_path` lies in it, `None` otherwise — the caller has already
-    /// made that check.
+    /// `import_path` lies in it, `None` otherwise. The caller makes that check.
     fn resolve_import_to_addr(
         &self,
         import_path: &str,
@@ -4980,10 +4866,9 @@ impl ProviderInner {
         workspace_module: Option<&str>,
         go_mod_requires: &[(String, String)],
     ) -> Option<Addr> {
-        // Check if it's a first-party import (in the workspace module).
-        // We use workspace_module_path (from go.mod) rather than root_pkg.module.path
-        // because root_pkg may itself be a third-party package — its sub-packages must
-        // still be resolved as third-party, not mapped into the workspace.
+        // First-party: in the workspace module. The path comes from go.mod, not
+        // from the importer's module: a third-party importer's own module is not
+        // the workspace's, and its packages must resolve as third-party.
         if let Some(workspace_module_path) = workspace_module {
             let rel_suffix = import_path
                 .strip_prefix(workspace_module_path)
@@ -5071,10 +4956,10 @@ fn build_testmain_spec(
         );
     }
 
-    // Tell the `go_testmain` driver which file set to analyze. Without `mode`
-    // it analyzes BOTH test_go_files and xtest_go_files from the golist, which
-    // breaks the split-bin design (xtestmain tries to open internal test files
-    // that weren't staged → "No such file or directory").
+    // Tell the `go.testmain` driver which files to analyze. Without `mode` it
+    // analyzes both the test_go_files and the xtest_go_files of the golist. The
+    // two test binaries are separate, so the xtest one would then open internal
+    // test files that are not staged ("No such file or directory").
     let mode = if !test_file_addrs.is_empty() && !xtest_file_addrs.is_empty() {
         "both"
     } else if !xtest_file_addrs.is_empty() {
@@ -5106,9 +4991,9 @@ use hplugin::provider::{ProbeRequest, ProbeResponse};
 
 #[cfg(test)]
 mod tests {
-    /// Every entrypoint family, the bench ones included (D23), is a known test
-    /// target name, so `test.skip` gates it and `get` reaches it; and a
-    /// runnable one, so `list` gates it to the host.
+    /// Every entrypoint family, the bench ones included, is a known test target
+    /// name, so `test.skip` applies to it and `get` reaches it. It is also a
+    /// runnable name, so `list` lists it only for the host.
     #[test]
     fn ide_families_are_test_target_names() {
         for name in super::target_attached::FAMILY_NAMES {
@@ -5118,9 +5003,8 @@ mod tests {
         }
     }
 
-    /// Runtime for provider construction in plain #[test]s (and uniform in
-    /// async ones): with_tag_task spawns on a handle, so give it one that
-    /// outlives the process.
+    /// The runtime every test gives its provider, plain `#[test]`s included. The
+    /// provider's memoizers spawn on it, so it lives as long as the process.
     fn test_runtime() -> tokio::runtime::Handle {
         static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
         RT.get_or_init(|| {
@@ -5230,9 +5114,8 @@ mod tests {
         }
     }
 
-    /// The function's whole job: the cache follows the *calling BUILD file's*
-    /// module, so a target in a nested module gets that module's cache rather
-    /// than the root's.
+    /// The cache is that of the module of the *calling BUILD file*, so a target
+    /// in a nested module does not get the root's.
     #[tokio::test]
     async fn test_gocache_addr_follows_the_callers_module() {
         let d = two_module_workspace();
@@ -5249,8 +5132,8 @@ mod tests {
         );
     }
 
-    /// Two packages *in the same module* must land on one cache — otherwise the
-    /// sharing that makes this worth having is gone.
+    /// Two packages *in the same module* must get one cache: sharing it is what
+    /// the function is for.
     #[tokio::test]
     async fn test_gocache_addr_is_one_cache_per_module_not_per_package() {
         let d = two_module_workspace();
@@ -5261,9 +5144,9 @@ mod tests {
         );
     }
 
-    /// `gotool` defaults to the plugin's configured toolchain, so an unqualified
-    /// call names the same cache the generated Go targets already use. A default
-    /// that disagreed would hand out an addr for a cache nothing else writes.
+    /// `gotool` defaults to the plugin's configured toolchain, so a call without
+    /// it names the cache that the generated Go targets use. Any other default
+    /// would name a cache that nothing else writes.
     #[tokio::test]
     async fn test_gocache_addr_defaults_to_the_configured_toolchain() {
         let d = two_module_workspace();
@@ -5309,8 +5192,8 @@ mod tests {
         assert_eq!(v, Value::String("//mylib:build@v=release".into()));
     }
 
-    // Omitting `variant` returns the magic host-default `build` addr (bare, no
-    // `@v`) — the provider serves it as a `group` to the host-matching variant.
+    // Without `variant`, the function returns the bare `build` addr (no `@v`).
+    // The provider serves it as a `group` of the variant that matches the host.
     #[tokio::test]
     async fn test_build_addr_without_variant_returns_magic_addr() {
         let args = FnArgs {
@@ -5402,12 +5285,9 @@ mod tests {
             .unwrap_or(false)
     }
 
-    /// Skipping is fine on a dev machine without Go; in CI it is a broken job.
-    ///
-    /// A runner without `go` turns every test behind this macro green instantly
-    /// — indistinguishable from a suite that passed. That is how these 463 tests
-    /// came to finish in 0.55s on CI's macOS leg (62s on linux) with nobody
-    /// noticing. Under `CI` a missing `go` is a hard failure instead.
+    /// A dev machine without Go skips the test. Under `CI`, a missing `go` is a
+    /// failure: every test behind `require_go!` would pass without running, and
+    /// the job would look the same as one that ran them.
     fn no_go_or_panic() {
         assert!(
             std::env::var_os("CI").is_none(),
@@ -5494,8 +5374,8 @@ mod tests {
         source_map: HashMap<String, String>,
         /// The variant declarations this workspace has. Served from
         /// `states_under`, and used to turn an addr's `v` into the `GOOS`/`GOARCH`
-        /// the mocked `go list` runs under — so a `_golist` really does see a
-        /// different file set per variant, as it does in production.
+        /// the mocked `go list` runs under. So a `_golist` sees a different file
+        /// set per variant, as it does in production.
         states: Vec<State>,
     }
 
@@ -5528,9 +5408,9 @@ mod tests {
     }
 
     impl ProviderExecutor for GoListTestExecutor {
-        // The test fixtures are single-module workspaces (go.mod at root), so the
-        // module universe = the variants declared at the root. Serve them for
-        // `states_under` of the root prefix; deeper prefixes have no declarations.
+        // The test fixtures are workspaces of one module (go.mod at the root) and
+        // declare all their variants at the root. So only the root prefix has
+        // states.
         fn states_under<'a>(
             &'a self,
             prefix: &'a hmodel::htpkg::PkgBuf,
@@ -5551,21 +5431,19 @@ mod tests {
                         addr.format()
                     );
                 }
-                // The debug tree lists through the ordinary `_golist` targets
-                // (`VariantRef::listing`); one asked for in it is a second
-                // `go list` of every package the debug build reaches.
+                // A debug build uses the ordinary `_golist` targets
+                // (`VariantRef::listing`). With `_golist` targets of its own, it
+                // would run `go list` a second time for every package it reaches.
                 anyhow::ensure!(
                     !addr.args.contains_key(factors::DEBUG_ARG),
                     "GoListTestExecutor: a `_golist` in the debug tree: {}",
                     addr.format()
                 );
 
-                // Resolve the addr's variant against the declared states so the
-                // mocked `go list` runs with that variant's `GOOS`/`GOARCH` —
-                // build constraints must select a different file set per variant
-                // here just as they do in production. Falls back to host factors
-                // for an addr with no `v` (or a name this workspace never
-                // declared).
+                // Resolve the addr's variant against the declared states, so the
+                // mocked `go list` runs with that variant's `GOOS`/`GOARCH`. An
+                // addr with no `v`, or with a name that this workspace does not
+                // declare, gets the host's factors.
                 let factors = addr
                     .args
                     .get("v")
@@ -5712,7 +5590,7 @@ mod tests {
         )
     }
 
-    /// Addr with no variant args — for the variant-free targets
+    /// Addr with no variant args, for the variant-free targets
     /// (`format`/`format-check`, `download`, `_go_mod`).
     fn make_bare_addr(package: &str, name: &str) -> Addr {
         Addr::new(PkgBuf::from(package), name.to_string(), Default::default())
@@ -5735,9 +5613,8 @@ mod tests {
         }
     }
 
-    /// Write a minimal `.golangci.yml` at a fixture's module root so its lint and
-    /// format targets are enabled — the provider synthesizes them only for
-    /// modules that opt in with a golangci config at the go.mod root.
+    /// Write a minimal `.golangci.yml` at a fixture's module root. Only a module
+    /// that has one there has lint and format targets.
     fn enable_golangci(root: &Path) {
         std::fs::write(
             root.join(".golangci.yml"),
@@ -5759,8 +5636,8 @@ mod tests {
         .expect("build provider")
     }
 
-    /// A `govet` build addr resolves verbatim, with the *host's* factors added:
-    /// the tool always runs natively, whatever platform the analyzed code targets.
+    /// A `govet` build addr gets the *host's* factors: the tool runs on the host,
+    /// whatever platform the analyzed code targets.
     #[test]
     fn test_govet_tool_addr_source_build_gets_host_factors() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -5781,7 +5658,7 @@ mod tests {
         assert_eq!(addr.format(), govet::default_addr());
     }
 
-    /// Explicit args win over the host default — e.g. pinning a linux tool binary.
+    /// Explicit args win over the host's factors, e.g. to pin a linux binary.
     #[test]
     fn test_govet_tool_addr_keeps_explicit_args() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -5848,14 +5725,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::write(root.join("go.mod"), "module example.com/x\n").unwrap();
-        // root/heph-home (core skip dir, non-dotted so the dot-rule can't mask
-        // it), root/internal (glob skip), root/src (kept).
+        // root/heph-home is skipped as a directory. Its name has no dot, or the
+        // rule for dotted names would skip it too. root/internal is skipped by a
+        // glob, and root/src is kept.
         let home = root.join("heph-home");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(root.join("internal")).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
-        // Built-in (byte-compared) prunes: dot/underscore prefixes and the
-        // go-convention `vendor` / `testdata` dirs.
+        // Always skipped: names that start with a dot or an underscore, and Go's
+        // `vendor` and `testdata` directories.
         std::fs::create_dir_all(root.join(".hidden")).unwrap();
         std::fs::create_dir_all(root.join("_ignored")).unwrap();
         std::fs::create_dir_all(root.join("vendor")).unwrap();
@@ -6053,10 +5931,9 @@ mod tests {
 
     #[test]
     fn collect_go_packages_through_enabled_walker_matches_uncached() {
-        // The package walk reads each dir through the shared CachedWalker. With a
-        // real (enabled) walker backing it the discovered package set must be
-        // identical to a raw, uncached walk — the walker is transparent, it only
-        // caches the `readdir` by directory mtime.
+        // The package walk reads each directory through the shared CachedWalker,
+        // which caches the `readdir` by directory mtime. An enabled walker must
+        // give the same packages as an uncached walk.
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::write(root.join("go.mod"), "module example.com/x\n").unwrap();
@@ -6086,7 +5963,7 @@ mod tests {
         let walker = CachedWalker::open(&dbdir.path().join("fswalk.db"));
         let mut cached = Vec::new();
         collect_go_packages(&walker, root, &pkgs, false, &skip, &mut cached);
-        // Second walk: now served from the walker's cache; still identical.
+        // The second walk is served from the walker's cache.
         let mut cached2 = Vec::new();
         collect_go_packages(&walker, root, &pkgs, false, &skip, &mut cached2);
 
@@ -6129,10 +6006,10 @@ mod tests {
             .collect())
     }
 
-    /// What a package imports comes first, in import order, a package many
-    /// import comes once, where it was first met, and the package itself comes
-    /// last. The order is a function of the listings alone, so a spec is the
-    /// same on every run; the drivers sort at the hash as well.
+    /// The imports of a package come before it, in import order. A package that
+    /// several others import comes once, where the walk first meets it. The order
+    /// is a function of the listings alone, so a spec is the same on every run.
+    /// The drivers also sort what they hash.
     #[test]
     fn libs_come_deps_first_each_once_in_import_order() {
         // Diamond: top → {left, right}; left → shared; right → shared.
@@ -6267,8 +6144,8 @@ mod tests {
         }
     }
 
-    /// Go refuses packages that import each other. The walk says which, and
-    /// hangs on none.
+    /// Go refuses packages that import each other. The walk names them in its
+    /// error, and does not hang.
     #[test]
     fn libs_report_an_import_cycle() {
         let err = |graph, roots| format!("{:#}", libs_in(graph, &[], roots).expect_err("cycle"));
@@ -6322,10 +6199,10 @@ mod tests {
     #[test]
     fn test_load_go_mod_merges_go_sum_for_indirect_modules() {
         require_go!();
-        // An untidied go.mod that directly requires oauth2 but not x/net, with a
-        // go.sum that carries x/net's selected version. load_go_mod must expose
-        // x/net so that oauth2/internal's import of x/net/context/ctxhttp can
-        // resolve to a thirdparty addr instead of being silently dropped.
+        // A go.mod that is not tidy: it requires oauth2 but not x/net, and only
+        // go.sum has x/net's version. load_go_mod must return x/net too. Without
+        // it, the import of x/net/context/ctxhttp in oauth2/internal is silently
+        // dropped.
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("go.mod"),
@@ -6348,7 +6225,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert_eq!(net.0, "golang.org/x/net");
         assert_eq!(net.1, "v0.0.0-20190108225652-1e06a53dbb7e");
 
-        // go.mod-listed module still resolves, and only once (no go.sum dup).
+        // A module that go.mod lists is there once: go.sum adds no second entry.
         let oauth2 = find_module_for_import("golang.org/x/oauth2", &data.requires).unwrap();
         assert_eq!(oauth2.1, "v0.0.0-20200107190931-bf48bf16ab8d");
         let oauth2_count = data
@@ -6418,12 +6295,11 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(out.contains_key("pkg"));
     }
 
-    // Regression: pkg_cache used to wrap executor.result inside the once
-    // closure, so cache-hit waiters bypassed the executor entirely. A target-
-    // dep cycle could then hide as a memoizer deadlock instead of surfacing
-    // as a synchronous CycleError. The fix hoists executor.result out of the
-    // closure; every caller must route through it so result_addr's
-    // dep_dag.add_dep runs for waiters too.
+    // Every caller must go through the executor, also one that finds the package
+    // in the cache, because the executor registers the dep edge of the caller.
+    // Without that edge, a cycle between targets is a deadlock in the memoizer
+    // and not a `CycleError`. The counter also counts `note_dep`, which calls
+    // `result` by default.
     #[tokio::test]
     async fn read_golist_package_calls_executor_for_every_caller() {
         require_go!();
@@ -6497,22 +6373,17 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         listed.expect("the package");
     }
 
-    // Regression: a target name the go provider doesn't own (e.g. a buildfile
-    // codegen target sharing a Go package dir) must resolve to NotFound WITHOUT
-    // resolving `_golist`. Otherwise the `label(go_src)` query that `_golist`
-    // pulls in re-enters get_spec for this same addr, trips a false CycleError,
-    // and `Engine::query` silently drops the target — so `q codegen .` misses
-    // targets that `q all .` (addr-only match, no get_spec) finds. No `go`
-    // binary needed: a correct provider bails before any `go list`.
+    // A target name that the go provider does not own (e.g. a buildfile codegen
+    // target in a Go package's directory) must be `NotFound` WITHOUT resolving
+    // `_golist`. The `label(go_src)` query in `_golist` calls `get_spec` for this
+    // same addr, which would report a false `CycleError`. `Engine::query` would
+    // then silently drop the target: `q codegen .` would miss targets that `q
+    // all .` finds, because the latter matches on the addr and needs no spec.
     #[tokio::test]
     async fn foreign_target_name_not_found_without_golist_resolve() {
-        // `Provider::new` resolves GOROOT via `go env`, so this needs `go` even
-        // though the guard short-circuits before any go list / query.
         require_go!();
 
-        // `Provider::new` enables the foreign-name guard by default, so a name
-        // this provider doesn't own resolves to NotFound without touching the
-        // executor (no `go list`, no `label(go_src)` query).
+        // The guard for foreign names is on by default in `Provider::new`.
         struct BailExecutor {
             calls: Arc<std::sync::atomic::AtomicUsize>,
         }
@@ -6643,12 +6514,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             .collect()
     }
 
-    /// A stdlib import's `build_lib` addr is derived syntactically
-    /// (`encode_stdlib`), so on the direct-libs lane its `_golist` is read for
-    /// exactly one thing — the sub-imports — which `resolve_libs` then
-    /// discards. That made every `build_lib` in the tree force an
-    /// `executor.result()` (cold: a sandboxed `go list`) per std package it
-    /// directly imports, for a value nobody reads.
+    /// `encode_stdlib` makes a stdlib import's `build_lib` addr from the path
+    /// alone, and `build_lib` does not use the sub-imports. If it read `_golist`,
+    /// every `build_lib` would cost an `executor.result()` per std package it
+    /// imports, and a sandboxed `go list` when nothing is cached.
     #[tokio::test]
     async fn build_lib_does_not_resolve_stdlib_golist_for_direct_deps() {
         require_go!();
@@ -6666,7 +6535,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             std_golist_reads(&seen)
         );
 
-        // ...and the dep is still wired, so this isn't passing by resolving nothing.
+        // The dep must be there: resolving nothing would pass the check above.
         let deps = match resp.target_spec.config.get("deps").unwrap() {
             Value::Map(m) => m,
             _ => panic!("expected deps map"),
@@ -6678,9 +6547,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// The counterpart: the transitive walk really does need the sub-imports to
-    /// recurse, so `build` must still read them. Guards against "optimizing" the
-    /// read away wholesale and silently truncating the link closure.
+    /// The transitive walk needs the sub-imports to go on, so `build` must read
+    /// them. Without that read, packages are silently missing from the link.
     #[tokio::test]
     async fn build_still_resolves_stdlib_golist_for_the_transitive_closure() {
         require_go!();
@@ -6758,8 +6626,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         libs_of(p, executor, "top").await.expect("collect")
     }
 
-    /// What one walk finished, the next one takes: it lists only its own
-    /// packages, and links what it would have linked on its own.
+    /// A walk uses the listings of the walks that ended before it. It lists only
+    /// the packages they did not, and links what it would link on its own.
     #[tokio::test]
     async fn a_finished_closure_is_reused_by_another_root() {
         require_go!();
@@ -6790,9 +6658,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(asked[1].starts_with("//other:_golist"), "{asked:?}");
     }
 
-    /// A failed listing is not remembered, and neither is a result without it:
-    /// the same provider then gives what a clean one does. `top` was
-    /// listed, though not finished, and is not listed again.
+    /// A failed listing is not kept, and neither is a result that misses it: the
+    /// same provider then gives what a new one gives. The listing of `top`
+    /// succeeded, so `top` is not listed again.
     #[tokio::test]
     async fn a_listing_that_failed_once_leaves_nothing_behind() {
         require_go!();
@@ -6822,8 +6690,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// A package many others import is listed once per walk, not once per
-    /// path to it.
+    /// A package that many others import is listed once per walk, not once per
+    /// import path to it.
     #[tokio::test]
     async fn a_wide_diamond_is_listed_once_per_package() {
         require_go!();
@@ -6861,7 +6729,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     type Hold = BoxFuture<'static, anyhow::Result<()>>;
     type HoldOf = dyn Fn(&str) -> Option<Hold> + Send + Sync;
 
-    /// Holds the listings `hold` returns something for, told their package.
+    /// Holds each listing for whose package `hold` returns something.
     struct HeldExecutor {
         inner: Arc<dyn ProviderExecutor>,
         hold: Box<HoldOf>,
@@ -6891,7 +6759,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             })
         }
 
-        /// Until `n` more held listings were asked for.
+        /// Waits until `n` more held listings were asked for.
         async fn asked(&self, n: u32) {
             soon("the listings are asked for", self.asked.acquire_many(n))
                 .await
@@ -6904,7 +6772,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// `f`, which only a hang makes take this long.
+    /// Waits for `f`. Only a hang makes it reach the timeout.
     async fn soon<F: std::future::Future>(what: &str, f: F) -> F::Output {
         tokio::time::timeout(std::time::Duration::from_secs(30), f)
             .await
@@ -6958,9 +6826,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     /// Two `get`s that need the same imports at once each ask the engine for
-    /// them: one that waited for the other instead would hide its dependency,
-    /// and a cycle through it would hang. Both get what one alone gets, in the
-    /// same order.
+    /// them. A `get` that waited for the other instead would hide its dependency
+    /// from the engine, and a cycle through it would hang. Both get what one
+    /// alone gets, in the same order.
     #[tokio::test]
     async fn concurrent_walks_each_ask_the_engine_and_agree() {
         require_go!();
@@ -6988,8 +6856,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert_eq!(b, alone);
     }
 
-    /// The same for a compile, whose two `get`s need the very same answer:
-    /// neither waits for the other to work it out.
+    /// The same for the direct libs of a compile. The two `get`s need the same
+    /// answer, and neither waits for the other to work it out.
     #[tokio::test]
     async fn concurrent_direct_libs_each_ask_the_engine_and_agree() {
         require_go!();
@@ -7023,9 +6891,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert_eq!(b.libs, want);
     }
 
-    /// Packages that import each other are refused by every walk that meets
-    /// them, those at the same time and those after: no walk waits inside the
-    /// cycle, and none leaves an answer another would take.
+    /// Every walk that meets packages that import each other reports an error,
+    /// whether the walks run at the same time or one after another. No walk waits
+    /// inside the cycle, and none leaves an answer that another would use.
     #[tokio::test]
     async fn every_walk_reports_a_go_import_cycle() {
         require_go!();
@@ -7100,9 +6968,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// Many walks at once in parallel, a third of them failing and a third
-    /// dropped at some listing: each that is left ends, with what a walk alone
-    /// gives.
+    /// Many walks in parallel, of which a third fail and a third are dropped at
+    /// some listing. Each of the others ends, with what a walk alone gives.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn walks_survive_others_that_fail_or_are_dropped() {
         require_go!();
@@ -7128,7 +6995,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             let walks: Vec<_> = (0..WALKS)
                 .map(|n| {
                     let root = roots[(n + round) % roots.len()];
-                    // The listing it asks for that ends it, if any does.
+                    // The number of the listing that ends this walk, if one does.
                     let last = (n + round) % 7;
                     let nth = AtomicUsize::new(0);
                     let executor = HeldExecutor::over(Arc::clone(&replay), move |_| {
@@ -7144,7 +7011,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                 })
                 .collect();
             for (n, root, mut task, executor) in walks {
-                // One that never got to the listing that ends it survives.
+                // A walk that never reaches the listing that ends it survives.
                 let end = tokio::select! {
                     end = soon("a walk left behind", &mut task) => Some(end.expect("no panic")),
                     () = executor.asked(1), if n % 3 == 2 => None,
@@ -7219,10 +7086,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// A walk leaves to another what that one is asking for. When the other
-    /// ends before it read any of it, the walk asks for all of it at once: one
-    /// at a time would make every survivor of a failed walk list its packages
-    /// in sequence.
+    /// A walk leaves the packages that another walk is asking for to that walk.
+    /// When the other ends before it has read any of them, the first asks for all
+    /// of them at once. One at a time would be slow: every walk that survives a
+    /// failed one would list its packages in sequence.
     async fn takes_over<F: std::future::Future<Output = ()>>(end: impl FnOnce(Stuck) -> F) {
         const WIDTH: usize = 5;
         let dir = wide_diamond(1, WIDTH);
@@ -7274,8 +7141,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         takes_over(Stuck::ends_failed).await;
     }
 
-    /// It does not first wait for all it asked for itself: one slow listing of
-    /// its own would hold up what it could be listing meanwhile.
+    /// A walk does not first wait for every listing of its own: one slow listing
+    /// would delay the packages that it can list meanwhile.
     #[tokio::test]
     async fn a_busy_walk_takes_over_from_one_that_was_dropped() {
         require_go!();
@@ -7386,12 +7253,12 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         Some((addr, imports))
     }
 
-    /// D12 (one std facts target): an analyzed package, and an unlinted
-    /// package's `_lint-facts`, read every std import's facts from ONE
-    /// `@heph/go/std:_lint-facts` dep (its `facts` output, at the archive's
-    /// args) plus the hashed list of std imports; no per-package std
-    /// `_lint-facts` exists, and the std target is a `go.lint_std_facts` with no
-    /// labels and only the govet tool as a dep.
+    /// An analyzed package, and an unlinted package's `_lint-facts`, read the
+    /// facts of every std import from ONE dep: the `facts` output of
+    /// `@heph/go/std:_lint-facts`, at the archive's args. They also hash the list
+    /// of their std imports. No std package has a `_lint-facts` of its own. The
+    /// std target is a `go.lint_std_facts` with no labels, and its only dep is
+    /// the govet tool.
     #[tokio::test]
     async fn test_lint_facts_wiring_for_std_imports() {
         require_go!();
@@ -7438,7 +7305,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             "{deps:?}"
         );
 
-        // Per-package std `_lint-facts` are gone.
+        // A std package has no `_lint-facts` of its own.
         assert!(matches!(
             provider_get(&p, make_addr("@heph/go/std/fmt", "_lint-facts")).await,
             Err(GetError::NotFound)
@@ -7455,12 +7322,12 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert_eq!(
             deps.keys().collect::<Vec<_>>(),
             vec!["govet_tool"],
-            "no config, no sources, no per-package deps (A15)"
+            "no config, no sources, no per-package deps"
         );
     }
 
-    /// A15: the std `_lint-facts` does not depend on the config — the same spec
-    /// under two different `.golangci.yml`s, while `_lint-analyze` moves.
+    /// The std `_lint-facts` does not depend on the config: its spec is the same
+    /// under two different `.golangci.yml`s.
     #[tokio::test]
     async fn test_lint_facts_spec_ignores_the_config() {
         require_go!();
@@ -7486,8 +7353,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     /// An unlinted first-party package (its module has no config) has a
-    /// `_lint-facts`, type-checked at the module's `go` directive; in a linted
-    /// module it has none (its `_lint-analyze` carries the facts).
+    /// `_lint-facts`, type-checked at the module's `go` directive. In a linted
+    /// module it has none, because its `_lint-analyze` writes the facts.
     #[tokio::test]
     async fn test_lint_facts_first_party_only_without_config() {
         require_go!();
@@ -7516,9 +7383,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         ));
     }
 
-    /// A module with no `go` line: its unlinted package's facts are
-    /// type-checked at cmd/go's default language, as its compile and its lint
-    /// are, while `run.go` is golangci-lint's own default.
+    /// In a module with no `go` line, the facts of an unlinted package are
+    /// type-checked at cmd/go's default language version, as its compile and its
+    /// lint are. `run.go` gets golangci-lint's own default.
     #[tokio::test]
     async fn test_lint_facts_first_party_without_go_line() {
         require_go!();
@@ -7535,7 +7402,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert_eq!(config_str(&spec, "run_go"), "go1.22");
     }
 
-    /// Which target an import's facts come from, by kind of package (D12).
+    /// Which target an import's facts come from, by kind of package.
     #[test]
     fn test_lint_facts_addr_by_kind() {
         let sandbox = copy_fixture("with_dep");
@@ -7592,7 +7459,6 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         // From-source govet, as heph's own repo configures it.
         let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
 
-        // The analyze target (`_lint-analyze`) runs heph-govet and produces facts+report.
         let resp = provider_get(&p, make_addr("cmd", "_lint-analyze"))
             .await
             .unwrap();
@@ -7602,7 +7468,6 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             Value::Map(m) => m,
             _ => panic!("expected deps map"),
         };
-        // The unitchecker binary is staged for every analyze target.
         assert!(
             deps.keys().any(|k| k == "govet_tool"),
             "_lint-analyze must stage the heph-govet tool: got {:?}",
@@ -7643,10 +7508,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(out.contains_key("facts") && out.contains_key("report"));
     }
 
-    /// With `govet` left at its default (what every consuming workspace gets), the
-    /// analyze and format targets stage the plugin's own heph-govet, not a
-    /// from-source build: a workspace consuming the plugin has no
-    /// `tools/heph-govet` package to build.
+    /// With the default `govet`, the analyze and format targets stage the plugin's
+    /// own heph-govet. They must not build it from source: a workspace that uses
+    /// the plugin has no `tools/heph-govet` package.
     #[tokio::test]
     async fn test_lint_and_format_stage_the_plugins_govet_by_default() {
         require_go!();
@@ -7677,9 +7541,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    // The user-facing `lint` target is the gate: it depends on `_lint-analyze`'s report
-    // output and fails on findings, leaving fact production (and caching) to the
-    // always-exit-0 analyze target.
+    // `lint-check` is the gate: it reads the report of `_lint-analyze` and fails on
+    // findings. `_lint-analyze` itself exits 0 with findings, so its facts are
+    // produced and cached.
     #[tokio::test]
     async fn test_lint_gate_depends_on_analyze_report() {
         require_go!();
@@ -7708,9 +7572,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    // The user-facing `lint` (fixer) target consumes `_lint-analyze`'s report (for the
-    // suggested fixes) plus the package sources, and rewrites the sources in
-    // place. It resolves through the go provider like the gate.
+    // `lint` is the fixer: it reads the suggested fixes in the report of
+    // `_lint-analyze`, and rewrites the package's sources in place.
     #[tokio::test]
     async fn test_lint_fix_consumes_report_and_sources() {
         require_go!();
@@ -7809,9 +7672,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             .collect()
     }
 
-    // Formatting targets resolve through the go provider: `format-check` is the
-    // check gate (no outputs), `format` rewrites sources in place: its one
-    // `in_place` output is the very glob its `""` group stages.
+    // `format-check` is the gate and has no outputs. `format` rewrites the sources
+    // in place: its one `in_place` output is the glob that its `""` group stages.
     #[tokio::test]
     async fn test_format_targets_resolve() {
         use crate::plugingo::driver_format::{format_sources_addr, format_sources_pattern};
@@ -7845,7 +7707,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(deps.iter().any(|(k, _)| k == "govet_tool"), "tool staged");
         assert_eq!(format_source_deps(&fix.target_spec), sources);
 
-        // The output is derived at parse, not carried in the spec.
+        // The spec does not hold the output: the driver derives it at parse.
         let fix_def = parse_format_spec(fix.target_spec).await;
         assert_eq!(
             format_outputs(&fix_def),
@@ -7860,19 +7722,18 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// Formatting is syntactic: it must cover every `.go` file in the package,
-    /// including the ones the current variant's build constraints exclude.
-    /// Sourcing the list from `_golist` (i.e. `go list`'s `GoFiles`) left
-    /// `foo_windows.go` unformatted forever on a workspace with no windows
-    /// variant — and `_test.go` files unformatted everywhere.
+    /// Formatting is syntactic: it must cover every `.go` file in the package. A
+    /// list from `_golist` (the `GoFiles` of `go list`) would leave out every
+    /// `_test.go` file, and `foo_windows.go` in a workspace with no windows
+    /// variant.
     #[tokio::test]
     async fn test_format_covers_constraint_excluded_and_test_files() {
         require_go!();
         let sandbox = copy_fixture("with_dep");
         enable_golangci(sandbox.path());
-        // Neither of these is in `go list`'s GoFiles for the host variant: the
-        // first is excluded by its filename build constraint (no test host is
-        // both windows and plan9), the second is a test file.
+        // Neither file is in `go list`'s GoFiles for the host variant. Build
+        // constraints exclude the first (no test host is both windows and
+        // plan9), and the second is a test file.
         let pkg_dir = sandbox.path().join("cmd");
         std::fs::write(
             pkg_dir.join("only_windows.go"),
@@ -7885,9 +7746,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let fix = provider_get(&p, make_bare_addr("cmd", "format"))
             .await
             .unwrap();
-        // The sources are one fs glob over the package directory — no
-        // `go list`, so no build constraint and no test-file filter between
-        // the directory and what is staged.
+        // The sources are one fs glob over the package directory, so no build
+        // constraint and no filter of test files applies to them.
         let pattern = crate::plugingo::driver_format::format_sources_pattern("cmd");
         assert_eq!(
             format_source_deps(&fix.target_spec),
@@ -7901,7 +7761,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             .collect();
         assert_eq!(outputs, vec![pattern.clone()]);
 
-        // And the pattern covers both files `go list` would have dropped.
+        // The pattern covers both files that `go list` leaves out.
         use wax::Program as _;
         let glob =
             wax::Glob::new(&pattern).unwrap_or_else(|e| panic!("{pattern:?} must compile: {e}"));
@@ -7915,8 +7775,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// A state declaring `host` plus a second, cross-compiled variant — the
-    /// two-variant ancestry the aggregation tests need.
+    /// A state that declares `host` and a second, cross-compiled variant, for the
+    /// tests of the lint aggregation.
     fn two_variant_state() -> State {
         let cross = Value::Map(HashMap::from([
             ("goos".to_string(), Value::String("windows".into())),
@@ -7939,9 +7799,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// `provider_get` with a custom variant declaration — threaded into both the
-    /// request's ancestry states and the executor, so the mocked `_golist` runs
-    /// under each variant's own factors.
+    /// `provider_get` with custom variant declarations. Both the request and the
+    /// executor get them, so the mocked `_golist` runs under each variant's own
+    /// factors.
     async fn provider_get_with_states(
         p: &Provider,
         addr: Addr,
@@ -7983,10 +7843,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// The gate aggregates: one `_lint-analyze` report dep per declared variant,
-    /// off a single bare addr. Selecting one variant instead would report on
-    /// whichever subset of the package's files that variant's build constraints
-    /// happen to admit.
+    /// The gate is one bare addr, with one `_lint-analyze` report dep per declared
+    /// variant. One variant alone would report only on the files that its build
+    /// constraints select.
     #[tokio::test]
     async fn test_lint_check_aggregates_every_variants_report() {
         require_go!();
@@ -8019,18 +7878,18 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// The fixer unions its sources across variants: a file only one variant's
-    /// build constraints admit is still analyzed under that variant, so its fix
-    /// must have somewhere to land. Under the old per-variant fixer it was both
-    /// unfixable from the other variant AND claimed as a `codegen = in_place`
-    /// output by two targets at once.
+    /// The fixer's sources are those of all variants. A file that only one
+    /// variant's build constraints select is analyzed under that variant, so it
+    /// can get a fix, and the engine writes a fix only to a declared output. With
+    /// one fixer per variant, two targets would declare the same file as a
+    /// `codegen = in_place` output.
     #[tokio::test]
     async fn test_lint_fix_unions_sources_across_variants() {
         require_go!();
         let sandbox = copy_fixture("with_dep");
         enable_golangci(sandbox.path());
-        // One file per variant, each invisible to the other's `go list`. Note the
-        // filenames: `_windows.go` is itself a build constraint, so the
+        // One file per variant, which the other's `go list` leaves out. A name
+        // that ends in `_windows.go` is itself a build constraint, so the
         // non-windows file must not be named `not_windows.go`.
         let pkg_dir = sandbox.path().join("cmd");
         std::fs::write(
@@ -8070,8 +7929,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                 "{expected} must be a fixable output: {out:?}"
             );
         }
-        // Each path claimed exactly once — the whole point of one fixer instead
-        // of one per variant.
+        // Each path is declared exactly once.
         let mut sorted = out.clone();
         sorted.sort();
         sorted.dedup();
@@ -8080,7 +7938,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             out.len(),
             "duplicate in_place claims: {out:?}"
         );
-        // Sources and outputs stay index-aligned and deduped the same way.
+        // One source for each output.
         assert_eq!(dep_group(&resp.target_spec, "").len(), out.len());
     }
 
@@ -8132,9 +7990,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         names
     }
 
-    /// A3: a package with in-package and external tests has three lint units per
-    /// build, all on one build key, so the gate can drop the plain report of a
-    /// build that has a test report.
+    /// A package with in-package and external tests has three lint units per
+    /// build. All three have the same build key, so the gate can drop the plain
+    /// report of a build that has a test report.
     #[tokio::test]
     async fn test_lint_check_reads_every_lint_unit_of_a_build() {
         require_go!();
@@ -8173,9 +8031,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(reports[0].contains(":_lint-analyze@"), "{reports:?}");
     }
 
-    /// A race build has no lint: golangci-lint lints the ordinary build only,
-    /// so every lint target addressed with `race=1` is not found, while the
-    /// same targets of the ordinary build resolve.
+    /// A race build has no lint, because golangci-lint lints the ordinary build
+    /// only. Every lint target with `race=1` is not found, and the same target of
+    /// the ordinary build resolves.
     #[tokio::test]
     async fn test_no_lint_targets_under_race() {
         require_go!();
@@ -8265,8 +8123,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// The fixer stages the test units' files too, so a fix to a `_test.go` file
-    /// has somewhere to land.
+    /// The fixer stages the test units' files too, or it could not fix a
+    /// `_test.go` file.
     #[tokio::test]
     async fn test_lint_fix_sources_include_test_files() {
         require_go!();
@@ -8298,8 +8156,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     /// A module's config is read once per request for all of its analyze
-    /// targets, concurrent lookups included; an edit mid-request is read
-    /// again, and so is the config in the next request.
+    /// targets, concurrent lookups included. It is read again after an edit
+    /// during the request, and in the next request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lint_staging_reads_the_config_once_per_request() {
         require_go!();
@@ -8350,8 +8208,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     /// The test unit lints the package with its in-package tests, against the
-    /// archives `build_test_lib` compiles with; the plain unit keeps its own
-    /// files (and so its facts) unchanged.
+    /// archives `build_test_lib` compiles with. The plain unit has only the
+    /// package's own files, so tests do not change its facts.
     #[tokio::test]
     async fn test_lint_analyze_test_unit_spec() {
         require_go!();
@@ -8403,10 +8261,11 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// The external test package is `P_test`, sees P's test variant (unlike
-    /// `build_xtest_lib`), as `go vet` does, so it sees what an
-    /// `export_test.go` exports: it reads P's types and facts from P's test
-    /// unit. An import that itself imports P (pkga) keeps its plain unit's.
+    /// The external test package `P_test` sees what an `export_test.go` exports,
+    /// as in `go vet`: it reads P's types and facts from P's test unit. It does
+    /// so in the xtest cycle of this fixture too, where `build_xtest_lib` keeps
+    /// the plain P. An import that itself imports P (pkga) keeps the types and
+    /// facts of its plain unit.
     #[tokio::test]
     async fn test_lint_analyze_xtest_unit_spec() {
         require_go!();
@@ -8461,8 +8320,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// A test-only package has no plain unit: its test units are the lint, and
-    /// its external test package reads P's types and facts from the test unit.
+    /// A test-only package has no plain unit, so only its test units are linted.
+    /// Its external test package reads P's types and facts from the test unit.
     #[tokio::test]
     async fn test_lint_units_of_a_test_only_package() {
         require_go!();
@@ -8488,8 +8347,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// `test = False` drops the test units with the rest of the package's test
-    /// targets: the gate reads the plain unit alone.
+    /// `test = False` also removes the test units, so the gate reads the plain
+    /// unit alone.
     #[tokio::test]
     async fn test_lint_without_tests_when_tests_are_off() {
         require_go!();
@@ -8510,9 +8369,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         ));
     }
 
-    /// A stale `lint@v=NAME` (from when the gate/fixer were variant-selected)
-    /// names no target: not found, rather than silently linting a now-wider set
-    /// of files — and not an error, so GC can reclaim entries cached under it.
+    /// `lint@v=NAME` names no target. It is not found, not an error, so that gc
+    /// can delete the cache entries of such an address.
     #[tokio::test]
     async fn test_lint_rejects_a_variant_arg() {
         require_go!();
@@ -8552,10 +8410,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// None of the user-facing lint/format targets carry a variant, so `list`
-    /// emits exactly one bare addr each no matter how many variants a module
-    /// declares. `format` is variant-free outright; `lint-check`/`lint` aggregate
-    /// the per-variant `_lint-analyze` units, which stay internal (unlisted).
+    /// No user-facing lint or format target has a variant, so `list` gives one
+    /// bare addr for each, however many variants a module declares. `format` does
+    /// not depend on a variant. `lint-check` and `lint` aggregate the
+    /// `_lint-analyze` units of all variants, which are internal and not listed.
     #[tokio::test]
     async fn list_emits_lint_and_format_once_and_variant_free() {
         require_go!();
@@ -8563,8 +8421,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         enable_golangci(sandbox.path());
         let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
 
-        // Two variants in ancestry: `host` (so runnable targets list) and a
-        // second, cross-compiled one.
+        // Two variants: `host`, or no runnable target would be listed, and a
+        // cross-compiled one.
         let cross = Value::Map(HashMap::from([
             ("goos".to_string(), Value::String("linux".into())),
             ("goarch".to_string(), Value::String("arm64".into())),
@@ -8610,15 +8468,14 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                 listed[0]
             );
         }
-        // The variant-scoped analysis unit stays internal: the aggregators pull
-        // it in as a dep, so listing it too would run every variant's analysis
-        // twice over in a `//...` sweep.
+        // The analysis unit of a variant is internal: `lint-check` and `lint`
+        // reach it as a dep.
         assert!(
             !addrs.iter().any(|a| a.name == "_lint-analyze"),
             "_lint-analyze must stay unlisted: {addrs:?}"
         );
-        // The contrast: `build` genuinely is variant-selected, so it stays
-        // multiplied across the two declared variants (plus the bare host-default).
+        // `build` does have a variant, so it is listed once for each of the two
+        // declared variants, and once bare for the host's.
         assert_eq!(
             addrs
                 .iter()
@@ -8629,9 +8486,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// A stale `format@v=NAME` (e.g. carried over from when formatting was
-    /// variant-parameterized) names no target: not found, never silently
-    /// formatting something else.
+    /// `format@v=NAME` names no target, so it is not found.
     #[tokio::test]
     async fn test_format_rejects_a_variant_arg() {
         require_go!();
@@ -8646,14 +8501,14 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    // Lint/format targets exist ONLY for modules that opt in with a golangci
-    // config at the go.mod root. Without one, get resolves them to NotFound and
-    // list omits them entirely (while the build/test targets stay).
+    // A module without a golangci config beside its go.mod has no lint or format
+    // targets: `get` gives `NotFound` and `list` leaves them out. Its build and
+    // test targets stay.
     #[tokio::test]
     async fn test_lint_targets_absent_without_golangci_config() {
         require_go!();
         let sandbox = copy_fixture("with_dep");
-        // Deliberately NO `.golangci.yml`.
+        // The fixture has no `.golangci.yml`.
         let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
 
         for name in [
@@ -8664,8 +8519,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             "format-check",
             "format",
         ] {
-            // Only the internal `_lint-analyze` unit carries a variant; the
-            // user-facing gate/fixer and the formatters are bare.
+            // Only the internal `_lint-analyze` unit has a variant.
             let addr = if name == "_lint-analyze" {
                 make_addr("cmd", name)
             } else {
@@ -8692,12 +8546,12 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     // `provider_state(provider="go", lint=False)` opts a package out of the
-    // user-facing lint targets, exactly as `test=False` does for tests: `get`
-    // resolves `lint-check`/`lint` to NotFound and `list` omits them.
+    // user-facing lint targets, as `test=False` does for tests: `get` resolves
+    // `lint-check`/`lint` to `NotFound` and `list` leaves them out.
     //
-    // Two things deliberately survive: the `format`/`format-check` family (a
-    // different tool with a different verdict), and the internal `_lint-analyze`
-    // unit, whose `lint.facts` a still-linted importer needs.
+    // It does not remove `format` and `format-check`, which are not linting, or
+    // the internal `_lint-analyze` unit: an importer that is still linted needs
+    // its `lint.facts`.
     #[tokio::test]
     async fn test_lint_disabled_by_provider_state() {
         require_go!();
@@ -8738,7 +8592,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             );
         }
 
-        // Non-recursive: the sibling package keeps its lint targets.
+        // Only that package opts out: its sibling keeps its lint targets.
         provider_get_with_states(&p, make_bare_addr("lib", "lint-check"), states.clone())
             .await
             .expect("lint = False at `cmd` must not reach `lib`");
@@ -8749,12 +8603,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    // A `.golangci.yaml` (the other YAML extension) opts a module in just as
-    // `.golangci.yml` does.
-    /// A18: `lint-inspect` resolves where `lint-check` does, with the
-    /// heph-govet binary and the config staged beside the reports, and the
-    /// module's path and `run.go`; it carries no label and is never listed, so
-    /// no selection runs it.
+    /// `lint-inspect` resolves where `lint-check` does. It stages the heph-govet
+    /// binary and the config beside the reports, and gets the module's path and
+    /// `run.go`. It has no label and is not listed, so no selection runs it.
     #[tokio::test]
     async fn test_lint_inspect_resolves_unlisted() {
         require_go!();
@@ -8799,26 +8650,23 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    // Regression: an imported package whose directory has Go files that are all
-    // excluded by build constraints (here a never-set `//go:build` tag, modeling
-    // a goos/goarch-excluded package) resolves its `build_lib` to NotFound via
-    // NoGoFilesError. Resolving the *importer's* deps must drop that import
-    // rather than fail the importer's get_spec — otherwise a query touching the
-    // importer dies with "read _golist for …: no Go files in package …".
+    // Build constraints can exclude all Go files of an imported package. Here a
+    // `//go:build` tag that is never set does, as a goos/goarch would. The
+    // `build_lib` of that package is `NotFound`, and its *importer* must drop the
+    // import. Without this, a query that reaches the importer fails with "read
+    // _golist for …: no Go files in package …".
     #[tokio::test]
     async fn test_dep_constrained_importer_skips_unbuildable_dep() {
         require_go!();
         let sandbox = copy_fixture("dep_constrained");
         let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
 
-        // The excluded dep itself is NotFound (no buildable Go files).
         let lib_res = provider_get(&p, make_addr("lib", "build_lib")).await;
         assert!(
             matches!(lib_res, Err(GetError::NotFound)),
             "constraint-excluded lib must be NotFound"
         );
 
-        // The importer's get_spec must still succeed, with the unbuildable dep dropped.
         let resp = provider_get(&p, make_addr("cmd", "build_lib"))
             .await
             .expect("cmd build_lib get_spec must succeed despite unbuildable dep");
@@ -8826,8 +8674,6 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             Value::Map(m) => m,
             _ => panic!("expected deps map"),
         };
-        // Dep addrs live in the group values; the excluded lib's `//lib:build_lib`
-        // addr must not appear in any group.
         let has_lib = deps.values().any(|v| match v {
             Value::List(items) => items
                 .iter()
@@ -8936,8 +8782,6 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    // ---- race ----
-
     // ---- the runner reaches every generated target ----
 
     fn spec_with(driver: &str, cfg: &[(&str, Value)]) -> hplugin::provider::TargetSpec {
@@ -8967,9 +8811,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         Arc::clone(&p.inner)
     }
 
-    /// D5, I8: `//@heph/go/toolchain/host:go` is the host toolchain target,
-    /// served before any package is decoded, and it takes the plugin's runner
-    /// like every Go target.
+    /// `//@heph/go/toolchain/host:go` is the host toolchain target. It is served
+    /// before any package is decoded, and takes the plugin's runner like every Go
+    /// target.
     #[tokio::test]
     async fn host_toolchain_target_is_synthesized_under_the_plugin_runner() {
         let p = Provider::with_config(
@@ -8993,8 +8837,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(resp.target_spec.labels.iter().any(|l| l == "go-toolchain"));
     }
 
-    /// The host toolchain has one address: args would name a second target
-    /// with the same spec, so they are refused, naming the address to use.
+    /// The host toolchain has one address. Args would name a second target with
+    /// the same spec, so they are refused, and the error names the address.
     #[tokio::test]
     async fn host_toolchain_target_refuses_args() {
         let p = Provider::with_config(
@@ -9023,8 +8867,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(err.contains(&host.format()), "{err}");
     }
 
-    /// D29: the probe is served from its address alone, and keeps the
-    /// consumer's runner — never the plugin's.
+    /// The probe is served from its address alone. It keeps the consumer's
+    /// runner, and never takes the plugin's.
     #[tokio::test]
     async fn probe_target_keeps_the_consumers_runner() {
         let p = Provider::with_config(
@@ -9052,8 +8896,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// D29: pinned mode has no probe; host and target name one per toolchain
-    /// and effective runner, and every spelling of a pair names one probe.
+    /// Pinned mode has no probe. Host and target mode have one per toolchain and
+    /// effective runner, and every spelling of a pair names the same probe.
     #[test]
     fn probe_address_follows_toolchain_and_runner() {
         let pkg = PkgBuf::from("app");
@@ -9090,7 +8934,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     /// The plugin runner the probe tests configure, and the same runner under
-    /// another address (D35).
+    /// another address.
     const PLUGIN_RUNNER: &str = "//tools/devenv:runner";
     const RENAMED_RUNNER: &str = "//tools/env:runner";
 
@@ -9102,8 +8946,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     /// every probe-consuming driver.
     fn probe_fixture() -> tempfile::TempDir {
         let sandbox = copy_fixture("with_dep");
-        // gocritic reads GOROOT, so the analyze targets stage the toolchain
-        // (D15).
+        // gocritic reads GOROOT, so the analyze targets stage the toolchain.
         std::fs::write(
             sandbox.path().join(".golangci.yml"),
             "version: \"2\"\nlinters:\n  enable: [gocritic]\n",
@@ -9141,7 +8984,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             make_bare_addr("@heph/go/thirdparty/example.com/x@v1.0.0", "download"),
             // The standard library's facts read the GOROOT's sources.
             make_addr(crate::plugingo::target_std::STD_PKG, "_lint-facts"),
-            // An analyze target whose config enables gocritic (D15).
+            // An analyze target whose config enables gocritic.
             make_addr("lib", "_lint-analyze"),
         ] {
             let resp = provider_get(&p, addr.clone())
@@ -9160,7 +9003,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     /// The probe a spec reads: its `toolchain_probe` must be exactly one
-    /// `${runtime_read://…}`, the unhashed kind (D25, D27).
+    /// `${runtime_read://…}`, the unhashed kind.
     fn probe_ref(spec: &hplugin::provider::TargetSpec) -> Option<Addr> {
         spec.config
             .get("toolchain_probe")
@@ -9219,8 +9062,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         Some(input.r#ref.r#ref.format())
     }
 
-    /// D23, D27: every managed spec reads the probe of its toolchain in host
-    /// and target mode, as a runtime read, and none in pinned mode.
+    /// In host and target mode, every managed spec reads the probe of its
+    /// toolchain, as a runtime read. In pinned mode there is no probe to read.
     #[tokio::test]
     async fn probe_target_is_a_dep_only_for_launcher_modes() {
         require_go!();
@@ -9247,10 +9090,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// X6's condition, D29: the probe a consumer reads is keyed only by inputs
-    /// that consumer takes — its toolchain tool and its effective runner — in
-    /// every mode, under the plugin runner or none, and for a target that names
-    /// its own runner.
+    /// The read of a probe is unhashed. That is correct only if the probe's key
+    /// comes from inputs that the consumer has too: its toolchain tool and its
+    /// effective runner. This must hold in host and target mode, with and without
+    /// a plugin runner, and for a target that names its own runner.
     #[tokio::test]
     async fn probe_reference_is_a_subset_of_the_consumers_inputs() {
         require_go!();
@@ -9272,7 +9115,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                     check(spec, plugin_runner).await;
                 }
             }
-            // A target naming its own runner, which wins over the plugin's.
+            // A target's own runner wins over the plugin's.
             let inner = provider_with_runner(Some(PLUGIN_RUNNER));
             for own in ["local", "//tools/ci:runner", ":runner"] {
                 for mut spec in managed_specs(sandbox.path(), gotool, None).await {
@@ -9290,7 +9133,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// D35: renaming the runner target re-keys no Go target. The probe
+    /// Renaming the runner target changes the key of no Go target. The probe
     /// reference names the runner, and the runner is an input, but neither
     /// address reaches a def hash.
     #[tokio::test]
@@ -9318,9 +9161,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// The whole point: a bash target this plugin generates — the std install,
-    /// the thirdparty download, a link — runs in the environment too. Half a
-    /// build in the named environment is two toolchains, not a partial win.
+    /// A bash target that this plugin generates runs in the environment too. If
+    /// only some targets did, one build would use two toolchains.
     #[tokio::test]
     async fn a_generated_bash_target_gets_the_runner() {
         let inner = provider_with_runner(Some("//tools/devenv:runner"));
@@ -9343,9 +9185,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// Gated on the driver, because a spec carrying a key its driver does not
-    /// know is a hard parse error. `textfile` has no `runner`, so a blanket
-    /// apply would turn every generated textfile target into a build failure.
+    /// A key that a driver does not know is a parse error. `textfile` has no
+    /// `runner`, so with one every generated textfile target would fail.
     #[tokio::test]
     async fn a_driver_without_a_runner_field_is_left_alone() {
         let inner = provider_with_runner(Some("//tools/devenv:runner"));
@@ -9359,9 +9200,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// A runner already on the spec came from something more specific — today
-    /// `provider_state(provider = "go", test = {"runner": ...})`, which is how a
-    /// package says its tests run somewhere other than its build.
+    /// A runner already on the spec comes from something more specific:
+    /// `provider_state(provider = "go", test = {"runner": ...})`, with which a
+    /// package runs its tests somewhere other than its build.
     #[tokio::test]
     async fn a_more_specific_runner_is_not_overwritten() {
         let inner = provider_with_runner(Some("//tools/devenv:runner"));
@@ -9376,8 +9217,6 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// A workspace that configures no runner is untouched — this must cost
-    /// nothing and change nothing for everyone who does not use it.
     #[tokio::test]
     async fn no_configured_runner_changes_nothing() {
         let inner = provider_with_runner(None);
@@ -9386,10 +9225,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(!spec.config.contains_key("runner"));
     }
 
-    /// Under a runner the host's `PATH` must come back out of the pass-through:
-    /// a target's own environment wins over the runner's, so forwarding the
-    /// host's `PATH` would select the host's `go` *inside* the environment —
-    /// the object-version mismatch this plugin's runner support exists to avoid.
+    /// Under a runner, the host's `PATH` must not be passed through. A target's
+    /// own environment wins over the runner's, so the host's `PATH` would select
+    /// the host's `go` *inside* the runner's environment. The objects of the
+    /// build would then come from two Go versions.
     #[tokio::test]
     async fn the_host_path_is_dropped_under_a_runner() {
         let inner = provider_with_runner(Some("//tools/devenv:runner"));
@@ -9446,24 +9285,24 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         p.inner.cctool.clone()
     }
 
-    /// Unset `cctool` falls back to the host `cc` via hostbin — the same shape
-    /// `gotool = "//@heph/bin:go"` uses for the Go toolchain.
+    /// Without `cctool`, the host's `cc` is used through hostbin, as `gotool =
+    /// "//@heph/bin:go"` does for the Go toolchain.
     #[test]
     fn cctool_defaults_to_hostbin() {
         assert_eq!(cctool_from(&opts_with(&[])), "//@heph/bin:cc");
     }
 
-    /// …and can be pointed at any target, so a workspace can supply a hermetic
-    /// compiler instead of the host's.
+    /// `cctool` can be any target, so a workspace can supply a hermetic compiler
+    /// instead of the host's.
     #[test]
     fn cctool_option_overrides_the_default() {
         let opts = opts_with(&[("cctool", "//toolchain:gcc")]);
         assert_eq!(cctool_from(&opts), "//toolchain:gcc");
     }
 
-    /// A misspelled option must be rejected rather than silently ignored — a
-    /// typo'd `cctool` would otherwise fall back to the host compiler and quietly
-    /// undo the hermeticity the user was configuring.
+    /// A misspelled option must be rejected, not ignored. A misspelled `cctool`
+    /// would otherwise silently use the host's compiler, and the build would not
+    /// be hermetic.
     #[test]
     fn unknown_option_is_rejected() {
         let opts = opts_with(&[("cctoolz", "//toolchain:gcc")]);
@@ -9483,9 +9322,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// Bare `test_race@v=host` — the user-facing entry point. It must resolve,
-    /// and its binary dep must be the *race* flavour of `build_test`: the whole
-    /// mechanism is that `race=1` gets threaded onto every derived address.
+    /// `test_race@v=host` is what a user asks for. It must resolve, and its binary
+    /// dep must be the *race* build of `build_test`: every address derived from it
+    /// has `race=1`.
     #[tokio::test]
     async fn test_race_deps_on_the_race_flavour_of_build_test() {
         require_go!();
@@ -9514,8 +9353,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// The ordinary `test` target is untouched: no `race` arg anywhere, so its
-    /// address — and every cache key beneath it — is what it always was.
+    /// The ordinary `test` target has no `race` arg anywhere, so race support
+    /// changes neither its address nor any cache key below it.
     #[tokio::test]
     async fn ordinary_test_carries_no_race_arg() {
         require_go!();
@@ -9536,10 +9375,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(!bin.contains("race"), "{bin}");
     }
 
-    /// A link spec's importcfg entries (`import_paths`), after checking that
-    /// the `go.link` driver parses the spec: every entry has exactly one
-    /// archive in its lib group, so a group the importcfg does not name is
-    /// never what a test reads as "in the link".
+    /// A link spec's importcfg entries (`import_paths`). First it checks that the
+    /// `go.link` driver parses the spec: every entry then has exactly one archive
+    /// in its lib group. So a test cannot take a group that the importcfg does
+    /// not name for a package that is in the link.
     async fn link_import_paths(spec: &hplugin::provider::TargetSpec) -> Vec<String> {
         assert_eq!(spec.driver, listed::DRIVER_LINK);
         driver_link::parse_for_test(spec.clone())
@@ -9557,9 +9396,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// The race link must include `runtime/race`, which carries the TSan runtime.
-    /// Nothing imports it — `go build -race` injects it — so if the provider
-    /// stops seeding it the link fails on undefined `__tsan_*` symbols.
+    /// The race link must include `runtime/race`, which holds the TSan runtime. No
+    /// package imports it: `go build -race` adds it, and so must the provider.
+    /// Without it the link fails on undefined `__tsan_*` symbols.
     #[tokio::test]
     async fn race_build_test_link_includes_the_race_runtime() {
         require_go!();
@@ -9591,7 +9430,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             matches!(resp.target_spec.config.get("race"), Some(Value::Bool(true))),
             "a race test link passes -race"
         );
-        // And every staged archive must be a race one, stdlib included —
+        // Every staged archive must be a race one, those of the stdlib too:
         // mixing instrumented and uninstrumented archives is a link error.
         for (name, value) in &deps {
             if let Value::List(v) = value {
@@ -9604,7 +9443,6 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// An ordinary `build_test` must NOT drag `runtime/race` in.
     #[tokio::test]
     async fn non_race_build_test_omits_the_race_runtime() {
         require_go!();
@@ -9625,9 +9463,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(!resp.target_spec.config.contains_key("race"));
     }
 
-    /// A `race` value other than `1` is rejected rather than ignored. Silently
-    /// treating it as "no race" would build without instrumentation and report a
-    /// clean run — the one failure mode a user cannot spot.
+    /// A `race` value other than `1` is rejected, not ignored. Without this, the
+    /// test would run without the race detector and pass, and the user could not
+    /// see that no race was looked for.
     #[tokio::test]
     async fn bogus_race_arg_is_rejected() {
         require_go!();
@@ -9696,7 +9534,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     /// `test_debug` runs the debug tree's binary, not `:test`'s: its `bin` dep
-    /// is `build_test` with `debug=1`, while `:test`'s carries no `debug`.
+    /// is `build_test` with `debug=1`, and that of `:test` has no `debug`.
     #[tokio::test]
     async fn test_debug_runs_the_debug_tree_binary() {
         require_go!();
@@ -9723,8 +9561,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// The debug link stages only debug archives, the standard library's
-    /// included: a dependency an editor steps into is never the optimized one.
+    /// The debug link stages only debug archives, those of the standard library
+    /// too, so an editor never steps into optimized code of a dependency.
     /// It also lists through the ordinary `_golist` targets
     /// ([`GoListTestExecutor`] refuses a debug one), and keeps DWARF.
     #[tokio::test]
@@ -9873,8 +9711,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     /// Under a variant that strips (`-s -w`), only the debug tree's test link
     /// overrides the flags, with `-s=false -w=false` after the variant's (the
     /// linker's last setting wins), so the binary delve runs keeps its DWARF.
-    /// `:test`'s link takes the variant's ldflags exactly as written, as it
-    /// did before the debug tree existed, so its key does not move.
+    /// `:test`'s link takes the variant's ldflags exactly as written, so the
+    /// debug tree does not change its key.
     #[tokio::test]
     async fn only_the_debug_tree_test_link_keeps_dwarf_under_a_stripping_variant() {
         require_go!();
@@ -9944,12 +9782,11 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             .replace(toolchain::DEFAULT_GO_VERSION, "GOVERSION")
     }
 
-    /// `:test` and the ordinary tree under it are byte for byte what they were
-    /// before the debug tree existed. The digest was taken on the code before
-    /// the change; a debug tree that leaked into an ordinary spec (an arg, a
-    /// gcflag, a config key) moves it. The test link's std closure differs
-    /// between Go releases, so it is checked by address instead: no ordinary
-    /// dep names the debug tree.
+    /// The debug tree changes no byte of `:test` or of the ordinary tree under
+    /// it. An arg, a gcflag or a config key of the debug tree in an ordinary spec
+    /// changes the digest. The std packages that a test links differ between Go
+    /// releases, so the test link is checked by address instead: no ordinary dep
+    /// names the debug tree.
     #[tokio::test]
     async fn the_ordinary_test_tree_is_unchanged_by_the_debug_tree() {
         require_go!();
@@ -9968,13 +9805,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             text.push('\n');
         }
         let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()));
-        // Retaken when compile and link stopped carrying the `gosdk` dep (D8),
-        // then when golist did, then when std:install took the toolchain as a
-        // tool with `GOENV=off` (D3, D20), then when its prelude took `go`
-        // from `PATH`, then when it refused a `go` that is not one of `$TOOL_GO`,
-        // then when compiles took the module's `go` line (`module_go_version`),
-        // then when compiles split off their export data and every lib ref
-        // named its group (`|export`, `|a`).
+        // Any change to an ordinary spec changes this digest. Record it again
+        // only for a change that is meant for the ordinary tree, never for one
+        // that is meant for the debug tree.
         assert_eq!(
             digest, "27804bf7b2dfb1cbb4e966912c06e67fdd4f72cbd1b62ed3abc98ae652b78d4a",
             "the ordinary tree changed:\n{text}"
@@ -10005,21 +9838,17 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     // ---- with_test_cycle ----
-    // pkgb has internal _test.go (no cycle: internal tests can't import pkga
-    // because pkga imports pkgb — Go rejects). pkgb also has xtest
-    // (`package pkgb_test`) that DOES import pkga — Go allows this because
-    // pkgb_test is a distinct package.
+    // pkga imports pkgb. pkgb has internal tests, which cannot import pkga: Go
+    // refuses the cycle. It also has external tests (`package pkgb_test`), which
+    // do import pkga: Go allows that, because pkgb_test is another package.
     //
-    // The bug was: combining internal and xtest into one `build_test` bin
-    // forced testmain to reference both P=build_test_lib (for internal tests)
-    // AND P_test=build_xtest_lib (for xtest). xtest_lib was compiled against
-    // P=normal build_lib, so the linker (providing P=build_test_lib) found a
-    // fingerprint mismatch on pkga (which imports P=normal).
+    // So the internal and the external tests are two binaries. One binary would
+    // need two archives of P (pkgb): `build_test_lib` for the internal tests, and
+    // the plain `build_lib` that pkga is compiled against. The linker takes one,
+    // and refuses the other with a fingerprint mismatch.
     //
-    // Fix: split into separate `build_test` (internal) and `build_xtest`
-    // (xtest) bins. Internal bin doesn't include pkga at all (Go rejects
-    // cycle there). Xtest bin uses P=normal everywhere — testmain_xtest
-    // imports `_xtest "P_test"` only, never P directly.
+    // `build_test` (internal) does not include pkga. `build_xtest` (external)
+    // uses the plain P everywhere: its testmain imports only P_test, never P.
 
     #[tokio::test]
     async fn test_with_test_cycle_build_test_uses_test_lib_for_p() {
@@ -10033,8 +9862,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             Value::Map(m) => m,
             _ => panic!("expected map"),
         };
-        // Internal bin's importcfg entry for pkgb's import path must point at
-        // build_test_lib (not normal build_lib).
+        // The internal binary links pkgb's build_test_lib, not its build_lib.
         let pkgb_group = deps
             .iter()
             .find(|(k, _)| k.as_str() == "lib_example_com_with_test_cycle_pkgb")
@@ -10072,8 +9900,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             Value::Map(m) => m,
             _ => panic!("expected map"),
         };
-        // pkgb (P) must be NORMAL build_lib — xtest_lib was compiled against
-        // it; mismatch would occur if xtest bin substituted test_lib here.
+        // pkgb (P) must be the plain build_lib, which build_xtest_lib is
+        // compiled against. With build_test_lib the link would fail.
         let pkgb_group = deps
             .get("lib_example_com_with_test_cycle_pkgb")
             .expect("xtest bin must include pkgb's lib group");
@@ -10095,7 +9923,6 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             pkgb_addr
         );
 
-        // P_test must point at build_xtest_lib.
         let pkgb_test_group = deps
             .get("lib_example_com_with_test_cycle_pkgb_test")
             .expect("xtest bin must include pkgb_test (xtest_lib) group");
@@ -10112,7 +9939,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             pkgb_test_addr
         );
 
-        // pkga (the cycle dep) must be normal build_lib — no `for_test_of` flavoring.
+        // pkga (the import that makes the cycle) must be the plain build_lib.
         let pkga_group = deps
             .iter()
             .find(|(k, _)| k.contains("pkga"))
@@ -10189,9 +10016,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    // The xtest cycle keeps P plain in the xtest's compile as well as its
-    // link (`test_with_test_cycle_build_xtest_uses_normal_p_and_xtest_lib`),
-    // so the two agree.
+    // In the xtest cycle, the xtest's compile uses the plain P. So does its link
+    // (`test_with_test_cycle_build_xtest_uses_normal_p_and_xtest_lib`), and the
+    // two must agree.
     #[tokio::test]
     async fn test_with_test_cycle_build_xtest_lib_uses_normal_p() {
         require_go!();
@@ -10215,8 +10042,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
 
     #[tokio::test]
     async fn test_with_embed_no_separate_embed_target() {
-        // The `embed` target is gone — the go_compile driver resolves the
-        // embedcfg in-process.
+        // The `go.compile` driver resolves the embedcfg in-process.
         require_go!();
         let sandbox = copy_fixture("with_embed");
         let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
@@ -10231,8 +10057,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         require_go!();
         let sandbox = copy_fixture("simple_lib");
         let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
-        // A root variant pinning linux/amd64; resolving `build_lib@v=x` must thread
-        // those factors into the go_compile config.
+        // The root variant `x` is linux/amd64, and the config of `build_lib@v=x`
+        // must have those factors.
         let variant = Value::Map(HashMap::from([
             ("goos".to_string(), Value::String("linux".into())),
             ("goarch".to_string(), Value::String("amd64".into())),
@@ -10292,7 +10118,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             Value::Map(m) => m,
             _ => panic!("expected deps map"),
         };
-        // No separate `embed` target; the compile reads golist's package.bin.
+        // The compile reads the embeds from golist's package.bin.
         assert!(
             !deps.contains_key("embed"),
             "build_lib must not dep on a separate embed target"
@@ -10381,10 +10207,11 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// Hostbin's `@heph/bin` sits under the root go.mod as a non-existent dir,
-    /// which first-party decoding accepts for codegen. The Go provider must
-    /// neither list nor resolve targets there: a listed `build_lib` matched
-    /// `label(go-build)` and hostbin then failed with "cannot find binary path".
+    /// Hostbin's `@heph/bin` looks like a directory under the root go.mod that does
+    /// not exist, and first-party decoding accepts such a one, for codegen. The Go
+    /// provider must neither list nor resolve targets there. Otherwise its
+    /// `build_lib` matches `label(go-build)`, and hostbin fails with "cannot find
+    /// binary path".
     #[tokio::test]
     async fn test_other_providers_at_package_is_not_go() {
         require_go!();
@@ -10413,8 +10240,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         provider_list_with_states(p, package, vec![host_variant_state()]).await
     }
 
-    /// `provider_list` with custom states — threaded into both the request and the
-    /// executor, as `provider_get_with_states` does for `get`.
+    /// `provider_list` with custom states. Both the request and the executor get
+    /// them, as in `provider_get_with_states`.
     async fn provider_list_with_states(
         p: &Provider,
         package: &str,
@@ -10438,16 +10265,17 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             .collect()
     }
 
-    /// The completeness fix: a library target must list a variant declared at a
-    /// **sibling** package (reachable only via the module universe / `states_under`),
-    /// not just the package's own ancestry. Entry targets stay ancestry-scoped.
+    /// A library target must be listed for a variant that a **sibling** package
+    /// declares, not only for those of its own package and its ancestors. Such a
+    /// variant comes from `states_under`. An entry target is listed only for the
+    /// variants of its package and its ancestors.
     #[tokio::test]
     async fn list_library_enumerates_sibling_variant_from_universe() {
         let sandbox = copy_fixture("simple_lib"); // a library package at the module root
         let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
 
-        // `release` declared ONLY at sibling package `other` — not in the root
-        // lib's ancestry. `states_under` (the module universe) surfaces it.
+        // Only the package `other` declares `release`, so the root lib finds it
+        // only through `states_under`.
         struct SiblingUniverse;
         impl ProviderExecutor for SiblingUniverse {
             fn result<'a>(
@@ -10507,18 +10335,17 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                 && a.args.get("vp").map(String::as_str) == Some("other")),
             "sibling-declared variant must be listed on build_lib: {addrs:?}"
         );
-        // build (entry) is ancestry-scoped — nothing declared in ancestry, so it
-        // is not listed.
+        // build is an entry target, and neither the package nor an ancestor
+        // declares a variant, so it is not listed.
         assert!(
             !addrs.iter().any(|a| a.name == "build"),
             "entry target must not list a variant absent from ancestry: {addrs:?}"
         );
     }
 
-    /// Module-bounding: `states_under` walks by path prefix, so a variant
-    /// declared inside a **nested submodule** (its own `go.mod`) is returned too.
-    /// The root module's `list` must NOT enumerate it — that variant is a
-    /// different module's target. Only the same-module (root) variant is listed.
+    /// `states_under` goes by path prefix, so it also returns a variant that a
+    /// **nested module** (with its own `go.mod`) declares. The root module's
+    /// `list` must NOT use it, because it belongs to another module.
     #[tokio::test]
     async fn list_library_excludes_nested_submodule_variant() {
         let ws = tempfile::tempdir().unwrap();
@@ -10535,8 +10362,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         .unwrap();
         let p = Provider::new(ws.path().to_path_buf(), test_runtime()).unwrap();
 
-        // `release` declared at the root module ("") AND at the nested submodule
-        // ("nested"). `states_under("")` returns both by prefix.
+        // The root module ("") and the nested one ("nested") both declare
+        // `release`, and `states_under("")` returns both.
         struct NestedUniverse;
         impl ProviderExecutor for NestedUniverse {
             fn result<'a>(
@@ -10599,7 +10426,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                 .any(|a| a.name == "build_lib" && a.args.get("vp").map(String::as_str) == Some("")),
             "root-module variant must be listed: {addrs:?}"
         );
-        // The nested submodule's variant must NOT be — it's a different module.
+        // The nested module's variant must NOT be listed.
         assert!(
             !addrs
                 .iter()
@@ -10634,8 +10461,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// The race targets are discoverable, so `heph query` shows them and a user
-    /// does not have to know the name from documentation alone.
+    /// The race targets are listed, so a user finds them with `heph query`.
     #[tokio::test]
     async fn test_list_with_test_includes_race_targets() {
         require_go!();
@@ -10650,10 +10476,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    // `list` now emits the full candidate set unconditionally for any dir
-    // under a go.mod; `get` is what filters by inspecting the `_golist` result.
-    // For a package with no `_test.go` files, build_test/test must resolve to
-    // NotFound via the per-arm `pkg.test_go_files.is_empty()` guard.
+    // `list` gives every candidate target for any directory under a go.mod, and
+    // `get` filters them with the `_golist` result. So for a package with no
+    // `_test.go` files, `get` must give NotFound for build_test and test.
     #[tokio::test]
     async fn test_simple_lib_no_test_targets_via_get() {
         require_go!();
@@ -10708,9 +10533,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    // A test-only package (only `package pkg_test` xtest files) has empty
-    // GoFiles, so `build_lib` must resolve to NotFound via the per-arm
-    // `pkg.go_files.is_empty()` guard.
+    // A package with only external test files (`package pkg_test`) has no
+    // GoFiles, so its `build_lib` must resolve to NotFound.
     #[tokio::test]
     async fn test_test_only_pkg_build_lib_not_found_via_get() {
         require_go!();
@@ -10722,9 +10546,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         ));
     }
 
-    // test_only fixture has ONLY xtest_go_files (package pkg_test) — no
-    // internal _test.go and no go.go. So `build_test`/`test` (internal-only
-    // since the split) return NotFound; the xtest variant exists.
+    // The test_only fixture has ONLY external test files (package pkg_test).
+    // `build_test` and `test` are for internal tests, so they are NotFound, and
+    // the xtest targets exist.
     #[tokio::test]
     async fn test_test_only_build_xtest_exists() {
         require_go!();
@@ -10758,9 +10582,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(matches!(result, Err(GetError::NotFound)));
     }
 
-    // Regression: xtest-only package's `build_xtest` previously hard-coded P =
-    // build_lib in importcfg, even though build_lib doesn't exist for a pkg
-    // with no GoFiles. `pick_xtest_p_lib_name` now skips the P slot entirely.
+    // A package with only external tests has no GoFiles, and so no `build_lib`.
+    // Its `build_xtest` must have no importcfg entry for P, or it would depend on
+    // a target that does not exist.
     #[tokio::test]
     async fn xtest_only_build_xtest_omits_p_slot() {
         require_go!();
@@ -10792,9 +10616,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     // ---- test_only_internal ----
-    // Only internal `package pkg` _test.go file. GoFiles is empty;
-    // TestGoFiles is non-empty. build_lib/build_xtest/build_xtest_lib must
-    // resolve NotFound; build_test/test/build_test_lib must succeed.
+    // The package has only internal test files (`package pkg`): TestGoFiles but no
+    // GoFiles. build_lib, build_xtest and build_xtest_lib must be NotFound, and
+    // build_test, test and build_test_lib must resolve.
 
     #[tokio::test]
     async fn test_only_internal_build_lib_not_found() {
@@ -10864,9 +10688,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     // ---- test_xtest_only ----
-    // Both internal _test.go (package pkg) and external x_test.go
-    // (package pkg_test) present. xtest imports the internal package, which
-    // has no GoFiles → P's xtest slot must use build_test_lib, not build_lib.
+    // The package has internal (`package pkg`) and external (`package pkg_test`)
+    // test files, but no GoFiles. The external tests import P, so they must use
+    // its build_test_lib: it has no build_lib.
 
     #[tokio::test]
     async fn test_xtest_only_build_lib_not_found() {
@@ -10899,9 +10723,6 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             .unwrap();
     }
 
-    // P (the internal pkg) has only TestGoFiles, so xtest_lib and xtest bin
-    // must both reference build_test_lib for P (not build_lib, which doesn't
-    // exist).
     #[tokio::test]
     async fn test_xtest_only_build_xtest_p_slot_uses_test_lib() {
         require_go!();
@@ -11007,9 +10828,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             Value::List(v) => v,
             _ => panic!("s_files must be a list"),
         };
-        // Only assert the asm wiring when the package actually has .s files on
-        // this platform; the go_compile driver derives the asm/symabis/pack
-        // steps from s_files at run time.
+        // Check the asm deps only when the package has .s files on this platform.
+        // The `go.compile` driver derives the asm, symabis and pack steps from
+        // `s_files` when it runs.
         if !s_files.is_empty() {
             let deps = match cfg.get("deps").unwrap() {
                 Value::Map(m) => m,
@@ -11112,8 +10933,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
 
     #[test]
     fn pick_test_skip_struct_form_leaves_tests_enabled() {
-        // A deeper struct-form `test = {env: ...}` re-enables tests even when a
-        // recursive root disabled them — the struct implies tests run.
+        // A deeper `test = {env: ...}` enables tests again under a recursive root
+        // that disables them: a struct means that the tests run.
         let states = vec![
             with_recursive(state_with_test_skip("", true)),
             state_with_test_map(
@@ -11186,8 +11007,6 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(!pick_lint_skip(&states, "src/foo"));
     }
 
-    /// The two toggles are independent: `test = False` says nothing about lint,
-    /// and `lint = False` says nothing about tests.
     #[test]
     fn lint_and_test_toggles_are_independent() {
         let states = vec![state_with_test_skip("foo", true)];
@@ -11265,7 +11084,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
 
     #[test]
     fn pick_test_env_applies_only_to_exact_package_not_ancestors() {
-        // State at ancestor `foo` must NOT leak into `foo/bar`'s test targets.
+        // The state of the ancestor `foo` must NOT reach `foo/bar`'s test targets.
         let states = vec![state_with_test_map(
             "foo",
             vec![(
@@ -11292,9 +11111,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(pick_test_env(&states, "foo").is_err());
     }
 
-    /// C25: a `test` state `get` would reject lists the test driver as
-    /// unknown — the entry takes the spec path — and is never a `list` error.
-    /// A good chain lists `bash` under a `pre_run` and `exec` without one.
+    /// A `test` state that `get` rejects is never an error of `list`. `list` gives
+    /// the test driver as unknown instead, so the engine reads the spec to know
+    /// it. For a good state, `list` gives `bash` with a `pre_run` and `exec`
+    /// without one.
     #[test]
     fn pick_test_env_failure_leaves_driver_unknown() {
         let kind = GoPackageKind::FirstParty {
@@ -11314,7 +11134,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             "a chain get rejects lists no family"
         );
         assert_eq!(listed::facts("test", false, cx).driver(), None);
-        // The labels are still known: only the driver depended on the state.
+        // The labels are still known: only the driver depends on the state.
         assert_eq!(
             listed::facts("test", false, cx).labels(),
             Some(&["go-test".to_string(), "test".to_string()][..])
@@ -11338,8 +11158,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// Example 8: a runner on the package's tests, the chain's or the
-    /// plugin's, lists no entrypoint family, since an entrypoint refuses
+    /// A package whose tests have a runner, from a `provider_state` or from the
+    /// plugin, lists no entrypoint family, because an entrypoint refuses
     /// `runner`.
     #[test]
     fn a_test_runner_lists_no_ide_entrypoints() {
@@ -11360,9 +11180,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
 
     #[test]
     fn pick_test_env_errors_on_unknown_key() {
-        // `test = {"skip": True}` is a mistake — tests are disabled with the
-        // bool `test = False`, not a `skip` key. Must fail closed, not silently
-        // ignore the typo.
+        // `test = {"skip": True}` is a mistake: `test = False` disables tests, not
+        // a `skip` key. It must be an error, not be ignored.
         let states = vec![state_with_test_map(
             "foo",
             vec![("skip", Value::Bool(true))],
@@ -11393,8 +11212,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert_eq!(env.pre_run, vec!["a", "b", "c"]);
     }
 
-    /// The `test = {"runner": ...}` state is how a package says its tests run
-    /// somewhere other than the bare host — a devenv shell, a container.
+    /// With `test = {"runner": ...}`, a package runs its tests somewhere other than
+    /// directly on the host, e.g. in a devenv shell or a container.
     #[test]
     fn pick_test_env_reads_the_runner() {
         let states = vec![state_with_test_map(
@@ -11405,9 +11224,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert_eq!(env.runner.as_deref(), Some("//tools/devenv:runner"));
     }
 
-    /// Absent is the overwhelmingly common case and must stay distinguishable
-    /// from empty: an empty string is not an address, and emitting one would
-    /// fail the target rather than mean "no runner".
+    /// An empty runner means no runner, as an absent one does. An empty string is
+    /// not an address, so on a spec it would fail the target.
     #[test]
     fn pick_test_env_runner_is_absent_by_default_and_when_empty() {
         let none = pick_test_env(&[], "foo").unwrap();
@@ -11420,9 +11238,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert_eq!(pick_test_env(&empty, "foo").unwrap().runner, None);
     }
 
-    /// A typo in the `test = {...}` map must be rejected by name rather than
-    /// silently dropped — otherwise a misspelled `runner` reads as "my tests
-    /// run in devenv" while they run on the host.
+    /// An unknown key in the `test = {...}` map must be an error that names it.
+    /// Otherwise the tests of a package with a misspelled `runner` would silently
+    /// run on the host.
     #[test]
     fn pick_test_env_rejects_an_unknown_key() {
         let states = vec![state_with_test_map(
@@ -11475,11 +11293,11 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             .resources
     }
 
-    /// D15: a recursive `test.resources` reaches a descendant's run targets
-    /// (`test`, and `test_race`, the same target built with the race detector)
-    /// on the def; the build of the test binary keeps the default; a deeper
-    /// state overrides one pool and keeps the rest; a bad amount fails at `get`
-    /// naming the run target.
+    /// A recursive `test.resources` reaches the defs of a descendant's run targets:
+    /// `test`, and `test_race`, the same target built with the race detector. The
+    /// build of the test binary keeps the default. A deeper state overrides one
+    /// pool and keeps the rest. A bad amount fails at `get`, and the error names
+    /// the run target.
     #[tokio::test]
     async fn go_test_state_resources_reach_the_run_targets() {
         require_go!();
@@ -11545,10 +11363,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(err.contains("resources.cpu"), "names the pool: {err}");
     }
 
-    /// D7/U7: heph sets neither `GOMAXPROCS` nor `GOMEMLIMIT` on anything the
-    /// Go provider generates — a Go process sizes itself from the host, and no
-    /// Go def hash moves. Covers every spec a test package resolves to and the
-    /// in-process Go drivers' env, which comes from `go_tool_env`.
+    /// heph sets neither `GOMAXPROCS` nor `GOMEMLIMIT` on anything the Go provider
+    /// generates. A Go process sizes itself from the host, and resources reach no
+    /// Go def hash. The test covers every spec a test package resolves to, and the
+    /// env of the in-process Go drivers, which comes from `go_tool_env`.
     #[tokio::test]
     async fn go_targets_set_no_gomaxprocs_or_gomemlimit() {
         require_go!();
@@ -11610,7 +11428,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
 
     #[test]
     fn pick_test_env_pre_run_applies_only_to_exact_package() {
-        // pre_run at ancestor `foo` must NOT leak into `foo/bar`'s test targets.
+        // The pre_run of the ancestor `foo` must NOT reach `foo/bar`'s test
+        // targets.
         let states = vec![state_with_test_map(
             "foo",
             vec![(
@@ -11740,9 +11559,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// D4: `runtime_deps` never put anything beside the binary; it is refused
-    /// with the rewrite to `${runtime_read://…}` in a flag, in either shape and
-    /// even when empty, rather than as an unknown key.
+    /// `runtime_deps` puts nothing beside the binary, so it is refused, in either
+    /// shape and even when empty. The error is not the one for an unknown key: it
+    /// says what to write instead, `${runtime_read://…}` in a flag.
     #[test]
     fn link_runtime_deps_is_refused_with_the_rewrite() {
         for value in [
@@ -11790,9 +11609,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert_eq!(link.flags, ok);
     }
 
-    /// D5: a user `link.deps` group may not land on one of the plugin's own
-    /// groups, spelled exactly or as a name the exec driver would give the
-    /// same variables; any other name, a near miss included, is the user's.
+    /// A group in a user's `link.deps` must not have the name of one of the
+    /// plugin's own groups, or a name for which the exec driver makes the same
+    /// variables. Any other name is allowed, even a similar one.
     #[test]
     fn pick_link_refuses_the_plugins_group_names() {
         let group = |name: &str| {
@@ -11859,7 +11678,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             ),
         ];
         let link = pick_link(&states, "foo/bar").unwrap();
-        // Same group name from ancestor + self accumulates shallow->deep.
+        // A group that both declare holds the ancestor's deps first, then the
+        // package's own.
         assert_eq!(
             link.deps,
             BTreeMap::from([(
@@ -11895,7 +11715,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             ),
         ];
         let link = pick_link(&states, "foo/bar").unwrap();
-        // shallow->deep order: ancestor flag first, then the package's own.
+        // The ancestor's flag comes first, then the package's own.
         assert_eq!(link.flags, vec!["-s".to_string(), "-w".to_string()]);
     }
 
@@ -11939,18 +11759,15 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                 "test target {name} must not appear in list when test.skip=True: {names:?}"
             );
         }
-        // Non-test targets still emitted.
+        // The other targets are still listed.
         assert!(names.iter().any(|n| n == "build_lib"));
         assert!(names.iter().any(|n| n == "_golist"));
     }
 
-    /// `list` is deliberately a *candidate* set — which targets a package really
-    /// has is only known once `go list` has run, so `get` narrows it. But every
-    /// candidate must at least be a name this provider **owns**: a name `get`
-    /// declines outright is a phantom that shows up in `heph query //...` and can
-    /// never be built, whatever the package contains. `embed` / `embed_xtest`
-    /// were exactly that after the `go_compile` driver absorbed the embedcfg —
-    /// listed for every first-party package, resolvable for none.
+    /// `list` gives *candidates*: only `go list` tells which targets a package
+    /// really has, so `get` narrows them. But every candidate must be a name that
+    /// this provider **owns**. A name that `get` always refuses would be in `heph
+    /// query //...` for every package, and could never be built.
     #[tokio::test]
     async fn list_only_emits_names_the_provider_owns() {
         let sandbox = copy_fixture("with_test");
@@ -11968,9 +11785,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// Runnable `test`/`xtest` targets execute the built binary, so `list` emits
-    /// them only for ancestry variants matching the host `goos`/`goarch`. The
-    /// cross-compilable `build_test`/`build_xtest` list for *every* variant.
+    /// `test` and `xtest` run the built binary, so `list` gives them only for the
+    /// variants that match the host's `goos`/`goarch`. `build_test` and
+    /// `build_xtest` can be cross-compiled, and are listed for *every* variant.
     #[tokio::test]
     async fn list_runnable_test_targets_only_for_host_variant() {
         let sandbox = copy_fixture("with_test");
@@ -12069,8 +11886,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             vec!["cross".to_string(), "host".to_string()],
             "build_xtest must list every variant: {addrs:?}"
         );
-        // The magic host-default `build` (bare, no `@v`) is listed once alongside
-        // the per-variant `build@v=…`.
+        // The bare `build` (no `@v`) is listed once, beside the `build@v=…` of
+        // each variant.
         assert!(
             addrs
                 .iter()
@@ -12079,8 +11896,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// The magic host-default `build`: a bare `//pkg:build` on a `main` package
-    /// resolves to a `group` target forwarding to `build@v=<host-matching variant>`.
+    /// A bare `//pkg:build` of a `main` package resolves to a `group` of
+    /// `build@v=NAME`, where NAME is the variant that matches the host.
     #[tokio::test]
     async fn magic_build_returns_group_forwarding_to_host_variant() {
         require_go!();
@@ -12101,8 +11918,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// No ancestry variant matches the host os/arch → the magic bare `build` does
-    /// not resolve (there is nothing to forward to). Checked before `go list`.
+    /// When no variant matches the host's os/arch, the bare `build` does not
+    /// resolve: it has no target to group. This is checked before `go list`.
     #[tokio::test]
     async fn magic_build_not_found_without_host_variant() {
         let sandbox = copy_fixture("with_dep");
@@ -12134,12 +11951,11 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// Regression: the magic bare `build` on a NON-main package (a library or a
-    /// directory that only holds go sub-packages) must resolve to a self-addr
-    /// `NotFound` — exactly like the real `build@v=…` — so the codegen/query
-    /// walks skip it, rather than emitting a `group` whose `build@v=…` dep can't
-    /// resolve (which surfaced as a cross-addr `target not found` in
-    /// `heph tool gen-gitignore`).
+    /// The bare `build` of a package that is NOT main (a library, or a directory
+    /// that holds only sub-packages) must itself be `NotFound`, as `build@v=…` is.
+    /// The codegen and query walks then skip it. A `group` whose `build@v=…` dep
+    /// does not resolve would fail those walks with `target not found` for another
+    /// addr.
     #[tokio::test]
     async fn magic_build_not_found_for_non_main_package() {
         require_go!();
@@ -12153,11 +11969,11 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// Unknown addr args are rejected. A legacy `build@goos=…,goarch=…` (a
-    /// pre-variant BUILD dep) must NOT be hijacked by the magic host-default nor
-    /// silently ignored — it names no target, so it is `NotFound`. Not an error:
-    /// caches written before variants still hold entries under such addrs, and
-    /// `heph tool gc` reclaims an entry only when its addr is not found.
+    /// Unknown addr args name no target. `build@goos=…,goarch=…`, the form from
+    /// before variants existed, must NOT resolve as the bare `build`, with its args
+    /// ignored. It is `NotFound`, not an error: older caches hold entries under
+    /// such addrs, and `heph tool gc` deletes an entry only when its addr is not
+    /// found.
     #[tokio::test]
     async fn unknown_build_addr_arg_is_rejected() {
         let sandbox = copy_fixture("with_dep");
@@ -12177,8 +11993,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// Unknown args are rejected on non-`build` targets too (the check is general,
-    /// not build-specific).
+    /// Unknown args are rejected on targets other than `build` too.
     #[tokio::test]
     async fn unknown_addr_arg_rejected_on_build_lib() {
         let sandbox = copy_fixture("with_dep");
@@ -12280,16 +12095,16 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             .iter()
             .find(|s| s.contains("label(go_src)"))
             .expect("go_src query addr present");
-        // This fixture's go package is the *root* package, whose subtree is the whole
-        // workspace (synthetic `//@heph/…` namespaces included) — so it keeps the
-        // exact-package scope. Every other package scopes to its subtree, so a
-        // generator in a sub-package is reachable; see `default_scope`.
+        // This fixture's go package is the *root* package. Its subtree is the whole
+        // workspace, with the synthetic `//@heph/…` packages, so its scope is the
+        // package alone. The scope of every other package is its subtree (see
+        // `default_scope`).
         assert!(
             !go_src_query.contains("..."),
             "the root package must keep an exact scope, got: {go_src_query}"
         );
-        // `tree_output` is what keeps the widened scope honest: a target in the
-        // subtree is only a source if its codegen output lands in *this* package.
+        // `tree_output` keeps only the targets whose codegen output is in *this*
+        // package: no other target of the scope is a source of it.
         assert!(
             go_src_query.contains("tree_output("),
             "go_src query must carry tree_output, got: {go_src_query}"
@@ -12364,10 +12179,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    // Cheapest-first by resolution tier: the engine evaluates `&&` left-to-right
-    // and resolves each term at its cheapest tier — `scope` (addr, no IO) <
-    // `label` (spec/`get_spec`) < `tree_output` (def/`get_def`). Freeze that
-    // order in both source-set queries: `label` before `tree_output`.
+    // The engine evaluates `&&` from left to right, so the cheapest term must come
+    // first. The scope needs only the addr, `label` needs `get_spec`, and
+    // `tree_output` needs `get_def`.
     #[test]
     fn source_set_queries_order_label_before_tree_output() {
         let go_src = compute_pkg_src_addrs("pkg", &[])
@@ -12391,9 +12205,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    /// A non-root package scopes its source query to its own subtree, so a generator
-    /// in a sub-package is reachable. The root package does not: its subtree is the
-    /// whole workspace, including the synthetic `//@heph/…` provider namespaces.
+    /// The source query of a package covers its subtree, so it finds a generator in
+    /// a sub-package. That of the root package does not: its subtree is the whole
+    /// workspace, with the synthetic `//@heph/…` packages of the providers.
     #[test]
     fn default_scope_is_the_subtree_except_at_the_root() {
         assert_eq!(default_scope("app"), "//app/...");
@@ -12493,9 +12307,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
 
     #[test]
     fn compute_pkg_src_addrs_excludes_go_embed_src_lane() {
-        // Decoupling guarantee: `_golist`'s source set pulls the `go_src` lane but
-        // never `go_embed_src`, so an expensive asset build (frontend bundle) can
-        // never block `go list` / query / metadata.
+        // `_golist` takes the `go_src` targets but never the `go_embed_src` ones, so
+        // a slow asset build (e.g. a frontend bundle) never blocks `go list` or a
+        // query.
         let addrs = compute_pkg_src_addrs("pkg", &[]).unwrap();
         assert!(
             addrs.iter().any(|s| s.contains("label(go_src)")),
@@ -12507,12 +12321,12 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    // The `go_src`/`go_embed_src`/`go_test_data` labels are only ever carried by
-    // buildfile-emitted codegen targets. Every one of these label queries must
-    // exclude the `go` provider, so resolving them never spec-resolves the go
-    // provider's own targets (which drags in the golist/std graph) just to reject
-    // them on the label — and never re-enters `get_spec` for the very addr being
-    // resolved.
+    // No target of the go provider has the label `go_src`, `go_embed_src` or
+    // `go_test_data`: only codegen targets in BUILD files do. So the queries for
+    // these labels must exclude the `go` provider. Otherwise a query would resolve
+    // the specs of the provider's own targets, with the golist and std graph, only
+    // to reject them on the label. It would also call `get_spec` again for the addr
+    // that is being resolved.
     #[test]
     fn label_queries_exclude_the_go_provider() {
         let exclude = format!("{}=go", hplugin_query::pluginquery::EXCLUDE_PROVIDER_ARG);
@@ -12544,10 +12358,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    // Regression: the root non-go glob (`**/*` minus `.go`) also captured
-    // `go.mod`/`go.sum`, which the modfiles (`_go_mod`) lane already delivers
-    // into `_golist` as `fs:file` deps. Both producing the same sandbox file is
-    // an output collision, so the glob must exclude the module files.
+    // `_golist` gets `go.mod` and `go.sum` from `_go_mod`, as `fs:file` deps. If the
+    // glob for non-Go files had them too, two deps would write the same sandbox
+    // file, which is an output collision.
     #[test]
     fn compute_pkg_src_addrs_glob_excludes_module_files() {
         let addrs = compute_pkg_src_addrs("", &[]).unwrap();
@@ -12565,12 +12378,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
     }
 
-    // Regression: a BUILD file declaring only `go_codegen_deps` (no
-    // `go_codegen_root=true`) on an ancestor package must still inject those
-    // deps into a descendant `_golist` sandbox. Previously the deps lookup was
-    // nested inside the root-marker check, so without the marker the codegen
-    // target never ran and `_golist` for an empty (codegen-only) directory
-    // hit NoGoFilesError.
+    // An ancestor's BUILD file can declare `go_codegen_deps` without
+    // `go_codegen_root=true`. The `_golist` of a descendant must still get those
+    // deps. Without them the codegen target does not run, and `_golist` of a
+    // directory that holds only generated files fails with NoGoFilesError.
     #[tokio::test]
     async fn golist_appends_codegen_deps_without_root_marker() {
         require_go!();

@@ -1,6 +1,6 @@
-//! Many features that heph and the plugins do not both have, at once: all that the plugins provide, all
-//! that heph provides, and all that a component can do besides. One workspace uses every kind of
-//! component. What needs none of the features is built as with all of them, and the rest is refused.
+//! Turns off many features at once: all that the plugins provide, all that heph provides, and all the
+//! optional abilities of components. One workspace uses every kind of component. A target that needs
+//! none of the missing features is built the same as with all of them. Every other target is refused.
 
 use super::engine::{built_in, made, target};
 use super::features_off::{Built, REFUSED, built, lacking, noted, uses};
@@ -32,12 +32,12 @@ fn value(json: &Json) -> Value {
         Json::Array(all) => Value::List(all.iter().map(value).collect()),
         Json::String(text) => Value::String(text.clone()),
         Json::Bool(is) => Value::Bool(*is),
-        // No target here has one of the others.
+        // No target here has a null or a number.
         Json::Null | Json::Number(_) => Value::Null(),
     }
 }
 
-/// A target of a driver of heph's own.
+/// A target of one of heph's own drivers.
 fn heph(addr: &str, driver: &str, options: &Json) -> TargetSpec {
     let options = options.as_object().expect("a map").iter();
     TargetSpec {
@@ -47,7 +47,7 @@ fn heph(addr: &str, driver: &str, options: &Json) -> TargetSpec {
     }
 }
 
-/// The targets, each of which notes in `ran` that it runs.
+/// The targets. Each writes to the file `ran` when it runs.
 fn targets(ran: &str) -> Vec<TargetSpec> {
     let runner = json!({"version": 1, "fingerprint": "f", "runner": "elsewhere",
                         "config": {"do": "wraps", "route": "direct"}});
@@ -89,19 +89,19 @@ fn targets(ran: &str) -> Vec<TargetSpec> {
     ]
 }
 
-/// What the workspace has, but for what no caller asks for.
+/// The targets of the workspace that the tests build directly.
 const TARGETS: [&str; 6] = [
     "//a:own",
     "//a:in_runner",
     "//a:shown",
     "//a:made",
-    // The provider of a plugin has it, and is told of `//a:asked` for that.
+    // A plugin's provider has this target, and asks heph for `//a:asked` to make it.
     "//a:reads_quietly",
     "//a:runner.json",
 ];
 
-/// The workspace by a heph whose cache is in `home` and whose remote cache is in a plugin. The files
-/// of the notes are in `notes`, wherever the heph is.
+/// The workspace in a heph that has its cache in `home` and its remote cache in a plugin. The files that
+/// the tests read back are in `notes`, whatever `home` is.
 fn workspace(home: &Path, notes: &Path, heard: &Path, off: &[&Feature]) -> Arc<Engine> {
     let uri = format!("toy://whole-whole/{}", notes.display());
     let remote = RemoteCacheDef {
@@ -122,7 +122,8 @@ fn workspace(home: &Path, notes: &Path, heard: &Path, off: &[&Feature]) -> Arc<E
         let ran = notes.join("ran");
         let targets = targets(ran.to_str().expect("a path"));
         let mut plugins = PLUGINS.to_vec();
-        // It is refused as a whole: `what_needs_a_feature_is_refused`.
+        // Without the provider feature, heph refuses this plugin as a whole. The test
+        // `what_needs_a_feature_is_refused` covers that.
         plugins.retain(|name| *name != "fixture" || !off.contains(&&f::PROVIDER));
         let mut engine = lacking(off, |without| {
             built_in(
@@ -140,7 +141,7 @@ fn workspace(home: &Path, notes: &Path, heard: &Path, off: &[&Feature]) -> Arc<E
         engine.register_managed_driver(bash).expect("the driver");
         engine
     };
-    // Its hook panics without it.
+    // The hook of the workspace panics if this file does not exist.
     std::fs::write(heard, "").expect("a file");
     let mut it = engine();
     let backends = it.finish_remote_caches(MissingBackend::Fail);
@@ -150,7 +151,7 @@ fn workspace(home: &Path, notes: &Path, heard: &Path, off: &[&Feature]) -> Arc<E
             why.contains(&without("open_caches", &f::CACHE_BACKEND)),
             "{why}"
         );
-        // For a command that can do without.
+        // A command that can work without the remote cache skips the missing backend.
         it = engine();
         let backends = it.finish_remote_caches(MissingBackend::Skip);
         backends.expect("it is left out");
@@ -162,7 +163,7 @@ fn workspace(home: &Path, notes: &Path, heard: &Path, off: &[&Feature]) -> Arc<E
     it
 }
 
-/// What whoever names a component of the plugin is told where it is loaded without the `kind`.
+/// The error for a user who names a component of `plugin`, when the plugin is loaded without that `kind`.
 fn without(plugin: &str, kind: &Feature) -> String {
     let kinds = match kind.name {
         "credential_presenter" => "presenters".to_owned(),
@@ -176,7 +177,7 @@ fn without(plugin: &str, kind: &Feature) -> String {
     )
 }
 
-/// The runs that `ran` has since this was asked last, in no order.
+/// The runs written to the file `ran` since the last call, sorted by name.
 fn runs(notes: &Path) -> Vec<String> {
     let (runs, _) = noted(&notes.join("ran"));
     let mut runs: Vec<_> = runs.split_whitespace().map(str::to_owned).collect();
@@ -184,7 +185,7 @@ fn runs(notes: &Path) -> Vec<String> {
     runs
 }
 
-/// Each target that is not in `refused`, by a heph with `off`, and the runs that it takes.
+/// Builds each target that is not in `refused`. Returns what was built, and the runs that it took.
 async fn all(
     engine: &Arc<Engine>,
     notes: &Path,
@@ -203,8 +204,8 @@ fn text_of(file: &Path) -> String {
     std::fs::read_to_string(file).expect("a file")
 }
 
-/// Waits until each hook that a [`workspace`] without `off` has made is gone, which it writes last. The
-/// file has to be there until then.
+/// Waits until each hook that a [`workspace`] without `off` has made is gone. A hook writes that as its
+/// last line. The file must exist until then.
 async fn gone(heard: &Path, off: &[&Feature]) {
     let hooks = 1 + usize::from(off.contains(&&f::CACHE_BACKEND));
     let gone = async {
@@ -216,7 +217,7 @@ async fn gone(heard: &Path, off: &[&Feature]) {
     assert!(gone.is_ok(), "{hooks} hooks: {}", text_of(heard));
 }
 
-/// Builds `addr`, and waits until heph has written that to its remote caches.
+/// Builds `addr`, and waits until heph has written the result to its remote caches.
 async fn written(engine: &Arc<Engine>, addr: &str) {
     let addr = parse_addr(addr).expect("an address");
     let state = engine.new_state();
@@ -234,9 +235,9 @@ async fn written(engine: &Arc<Engine>, addr: &str) {
     written.expect("its writes to the remote cache end");
 }
 
-/// Without `off`, those of the targets that are in `refused` do not run, each with its text. All others
-/// are the same to their keys, and a cache hit after a heph with all features, and the other way round:
-/// also out of the remote cache, where a plugin still has that.
+/// Without `off`, the targets in `refused` do not run, and each fails with its text. All others give the
+/// same output under the same keys. They are cache hits after a heph with all features has built them,
+/// and the other way round. They also hit the remote cache, if a plugin still provides it.
 async fn only_these_are_refused(off: &[&Feature], refused: &[(&str, String)]) {
     for first in [true, false] {
         let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -244,7 +245,7 @@ async fn only_these_are_refused(off: &[&Feature], refused: &[(&str, String)]) {
         std::fs::create_dir(&notes).expect("a directory");
         std::fs::write(notes.join("ran"), "").expect("a file");
         let [home, elsewhere] = ["home", "elsewhere"].map(|home| dir.path().join(home));
-        // Each heph's hook has a file of its own: it may still write when its heph is gone.
+        // Each heph's hook has a file of its own, because it may still write after its heph is gone.
         let heph = |home: &Path, on, heard: &str| {
             let off = if on { &[] } else { off };
             workspace(home, &notes, &notes.join(heard), off)
@@ -255,7 +256,7 @@ async fn only_these_are_refused(off: &[&Feature], refused: &[(&str, String)]) {
         assert_eq!(runs(&notes), ["own"], "first on: {first}");
         let (before, ran) = all(&engine, &notes, refused).await;
         for (addr, Built { text, .. }) in &before {
-            // Each has what its plugins gave it.
+            // Each output has the text that its plugins gave it.
             let has = match *addr {
                 "//a:own" => "own",
                 "//a:in_runner" => "in f",
@@ -281,7 +282,7 @@ async fn only_these_are_refused(off: &[&Feature], refused: &[(&str, String)]) {
             }
         };
         if first && off.contains(&&f::HOOK) {
-            // The plugin has let go of its hook, which writes that.
+            // The plugin has dropped its hook. The hook writes a line for that, but none for a target.
             let heard = text_of(&heard);
             assert!(!heard.contains("//"), "there is no hook: {heard}");
         } else {
@@ -293,7 +294,7 @@ async fn only_these_are_refused(off: &[&Feature], refused: &[(&str, String)]) {
         let own = built(elsewhere, "//a:own").await;
         let (_, there) = before.first().expect("its first target");
         assert_eq!(own, *there, "first on: {first}");
-        // Both hephs need the plugin's cache for a hit in it.
+        // A remote hit needs the plugin's cache backend in both hephs.
         let hit = off.iter().all(|off| **off != f::CACHE_BACKEND);
         let ran: &[&str] = if hit { &[] } else { &["own"] };
         assert_eq!(
@@ -323,7 +324,8 @@ async fn only_these_are_refused(off: &[&Feature], refused: &[(&str, String)]) {
     }
 }
 
-/// Without any that `off` has, whatever needs one is refused with the text that it has alone.
+/// Without all of `off`, whatever needs one of `names` is refused with the same text as when only that
+/// feature is missing.
 async fn what_needs_one_is_refused(off: &[&Feature], names: &[&str]) {
     let refused = REFUSED.iter().filter(|(of, ..)| names.contains(&of.name));
     let mut count = 0;
@@ -344,24 +346,25 @@ fn of(side: Side) -> Vec<&'static Feature> {
     all.filter(|feature| feature.side == side).collect()
 }
 
-/// It hangs if anything waits for what the other side does not have.
+/// Fails if `test` hangs. It hangs if anything waits for a feature that the other side does not have.
 async fn ends(test: impl Future<Output = ()>) {
     let ended = tokio::time::timeout(LONG * 4, test).await;
     ended.expect("it does not hang");
 }
 
-/// What is left of a plugin then is that it is loaded, but for one with a provider. heph's own targets
-/// are as they were.
+/// Each plugin is then loaded without any component, except one with a provider, which is refused. heph's
+/// own targets are built the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_all_that_plugins_provide_only_hephs_own_is_built() {
     let off = of(Side::Plugin);
     assert_eq!(off.len(), 14);
     let refused = [
         ("//a:in_runner", without("runs_elsewhere", &f::RUNNER)),
-        // It lacks its presenter too, which is asked for below: heph asks for the source first.
+        // Its presenter is missing too, but heph asks for the source first. The presenter is tested
+        // below.
         ("//a:shown", without("signs_in", &f::CREDENTIAL_SOURCE)),
         ("//a:made", without("makes", &f::DRIVER)),
-        // Its plugin is refused as a whole, so nobody has it.
+        // Its plugin is refused as a whole, so no provider has this target.
         ("//a:reads_quietly", "target not found".to_owned()),
     ];
     ends(only_these_are_refused(&off, &refused)).await;
@@ -385,13 +388,13 @@ async fn without_all_that_plugins_provide_only_hephs_own_is_built() {
     gone(&heard, &off).await;
 }
 
-/// Every component is there, with what it can always do: only what a target uses besides is refused.
+/// Every component is there, without its optional abilities. Only a target that uses one is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_any_ability_only_what_uses_one_is_refused() {
     let mut off = of(Side::Plugin);
     off.retain(|feature| feature.class != Class::Kind);
     assert_eq!(off.len(), 5);
-    // Its presenter renders config keys, which only a merge makes something of.
+    // The presenter of `//a:shown` renders config keys, and only the merge ability uses those.
     let merge = &f::CREDENTIAL_PRESENTER_MERGE;
     let why = format!(
         "the plugin was built without `{}`: {}; install a newer release of the plugin",
@@ -404,11 +407,12 @@ async fn without_any_ability_only_what_uses_one_is_refused() {
         "credential_presenter.listener",
         "credential_source.sign_in",
     ];
-    // Without the fifth, `runner.host_route`, nothing here is refused: `//a:in_runner` is built above.
+    // The fifth feature is `runner.host_route`. Nothing here is refused without it: `//a:in_runner` is
+    // built above.
     ends(what_needs_one_is_refused(&off, &names)).await;
 }
 
-/// Every component is there, and every target.
+/// Every component is there, and every target is built.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_all_that_heph_provides_every_target_is_the_same() {
     let off = of(Side::Heph);

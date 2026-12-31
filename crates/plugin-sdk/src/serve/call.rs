@@ -1,4 +1,4 @@
-//! What a call of heph's needs, whatever kind of component it is to.
+//! What every call from heph needs, for any kind of component.
 
 use super::runtime::{self, Component};
 use futures::future::select;
@@ -13,11 +13,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 
-/// The caller's wish to stop, as the author's code looks at it: it has cancelled the call, or dropped it
-/// before there was an answer. Only [`spawn`] makes one.
+/// The token that tells the author's code to stop. It is cancelled when the caller cancels the call, or
+/// drops it before there is an answer. Only [`spawn`] makes one.
 #[derive(Clone)]
 pub(super) struct Stop {
-    /// Of the call.
+    /// The context of the call.
     pub(super) cx: Cx,
     dropped: StdCancellationToken,
 }
@@ -46,9 +46,11 @@ impl Cancellable for Stop {
     }
 }
 
-/// Waits for the next poll. The body of a dropped call has none, so it ends where it waits for its token,
-/// as it does at any other await. Everybody else goes on: what the body has started beside itself, and the
-/// body if it waits in `block_in_place`.
+/// Waits for the next poll.
+///
+/// The body of a dropped call gets no next poll. So when it waits for its token, it ends there, as it
+/// does at any other await. Other waiters continue: the tasks that the body has started, and the body
+/// itself if it waits inside `block_in_place`.
 fn once_more() -> impl Future<Output = ()> {
     let mut polled = false;
     poll_fn(move |cx| {
@@ -60,7 +62,7 @@ fn once_more() -> impl Future<Output = ()> {
     })
 }
 
-/// Of a call without an answer yet: cancels its token when it is dropped.
+/// Exists while a call has no answer. Dropping it cancels the call's token.
 struct Unanswered(Option<StdCancellationToken>);
 
 impl Unanswered {
@@ -77,12 +79,15 @@ impl Drop for Unanswered {
     }
 }
 
-/// [`runtime::spawn`] for an op whose author's code gets a token, which `body` hands to it.
+/// [`runtime::spawn`] for an op whose author's code gets a cancellation token. `body` gets the token and
+/// passes it on.
 ///
-/// heph sends no cancel for a call that it drops. What the author's code has started beside itself, a
-/// program for one, goes on without it, and has only the token to stop by. The drop itself cancels that:
-/// the body may be waiting in `block_in_place`, where nothing else reaches it. After an answer nothing
-/// does: what the author's code leaves behind then is there on purpose.
+/// heph sends no cancel for a call that it drops, so the drop itself cancels the token. Only the token
+/// can stop what the author's code has started, for example a program. It is also the only thing that
+/// reaches a body that waits inside `block_in_place`.
+///
+/// After an answer, a drop does not cancel the token: what the author's code leaves running then is
+/// left on purpose.
 pub(super) fn spawn<T, F>(
     of: &Component,
     op: &'static str,
@@ -97,7 +102,8 @@ where
     let dropped = StdCancellationToken::new();
     let unanswered = Unanswered(Some(dropped.clone()));
     let answer = runtime::spawn(of, op, key, body(Stop { cx, dropped }));
-    // Dropped, this ends the body first (`answer`) and cancels its token then, which `once_more` needs.
+    // A drop of this future drops `answer` first, which ends the body, and then cancels the token.
+    // `once_more` needs this order.
     async move {
         let answer = answer.await;
         unanswered.answered();
@@ -105,7 +111,7 @@ where
     }
 }
 
-/// An address to send, not copied.
+/// The protocol's form of `addr`, which borrows its strings.
 pub(super) fn addr_view(addr: &Addr) -> pb::AddrView<'_> {
     let args = addr.args.iter().map(|(k, v)| (k.as_str(), v.as_str()));
     pb::AddrView {

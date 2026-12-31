@@ -1,5 +1,5 @@
-//! Option values that used to be accepted and silently meant something else
-//! (error-reporting D8): each is refused at parse, before anything runs.
+//! Option values that heph refuses at parse, before anything runs. Accepted,
+//! each would silently mean something that its author did not write.
 
 use crate::common::Workspace;
 use crate::source_location::{fail_in, text};
@@ -15,8 +15,8 @@ async fn fails(build: &str) -> String {
     failures.first().map(|f| text(f)).unwrap_or_default()
 }
 
-/// OPT-06: `env = "X"` became a variable with an empty name, and the run
-/// went ahead without `X`.
+/// Without this error, `env = "X"` becomes a variable with an empty name, and
+/// the target runs without `X`.
 #[tokio::test]
 async fn env_string_is_a_type_error() {
     let msg =
@@ -28,8 +28,8 @@ async fn env_string_is_a_type_error() {
     );
 }
 
-/// OPT-22: `heph.fs.glob("../q/*.txt")` from `p` answered `q/q.txt`, which
-/// every caller read as `p/q/q.txt`, a different and missing file.
+/// Without this error, `heph.fs.glob("../q/*.txt")` from `p` returns `q/q.txt`.
+/// Every caller reads that as `p/q/q.txt`, a different and missing file.
 #[tokio::test]
 async fn glob_outside_package_refused() {
     let msg = fails(
@@ -59,8 +59,8 @@ async fn glob_back_into_own_package_accepted() {
         .expect("a glob that stays in `p` builds");
 }
 
-/// OPT-27: `out = "/tmp/o"` was re-rooted to `p/tmp/o` and failed only after
-/// the run, on an `lstat`.
+/// Without this error, `out = "/tmp/o"` means `p/tmp/o`, and the target fails
+/// only after the run, on an `lstat`.
 #[tokio::test]
 async fn absolute_out_refused_at_parse() {
     let msg =
@@ -73,8 +73,8 @@ async fn absolute_out_refused_at_parse() {
     assert!(!msg.contains("lstat"), "refused before the run: {msg}");
 }
 
-/// OPT-27 for `support_files`, which goes through the same path rule as
-/// `out`: an absolute one is refused at parse too.
+/// `support_files` follows the same path rule as `out`: an absolute one is
+/// refused at parse too.
 #[tokio::test]
 async fn absolute_support_files_refused_at_parse() {
     let msg = fails(

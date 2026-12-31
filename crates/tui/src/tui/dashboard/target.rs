@@ -1,7 +1,7 @@
-//! The target screen (spec section 3): one target full screen, with tabs
-//! Overview · Log · Outputs under the dashboard's header. Overview reads
-//! only the model; Log and Outputs read through a [`TargetFeed`], off the
-//! render task (I7). Nothing drawn names a path into heph's home (I9).
+//! The target screen: one target full screen, with tabs Overview · Log ·
+//! Outputs under the dashboard's header. Overview reads only the model. Log
+//! and Outputs read through a [`TargetFeed`], off the render task, so a
+//! frame does no IO. The screen never shows a path into heph's home.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -67,23 +67,23 @@ pub struct TargetInputs<'a> {
     pub redact: &'a Redact,
     pub now_ms: u64,
     /// Drawn for `heph session attach`: the hints end in `q detach`, as the
-    /// list's do there (I11).
+    /// list's do there.
     pub detach: bool,
-    /// An attached view holding its ended session: this notice leads the
-    /// hints, then `q quit`, in place of `q detach`.
+    /// Set when the session of an attached view has ended: the hints start
+    /// with this notice, then `q quit` in place of `q detach`.
     pub ended: Option<&'a str>,
 }
 
 /// One open target screen. Dropping it ends its reader thread and closes
-/// the log it followed (I4).
+/// the log it followed.
 #[derive(Debug)]
 pub struct TargetScreen {
     id: Id,
     tab: TargetTab,
     feed: Option<TargetFeed>,
     pane: LogPane,
-    /// The state the log was last asked for in: a log that was not there
-    /// is asked for again once the target moves on.
+    /// The target's state when the log was last asked for. A missing log is
+    /// asked for again once this state changes.
     log_asked: Option<RowState>,
     outputs: Option<OutputsFound>,
     /// The end (`end_ms`) the outputs were read for.
@@ -380,9 +380,9 @@ impl TargetScreen {
                 }
             }
         }
-        // The log: asked for the first time the Log tab shows (a remote
-        // hit's is downloaded then, never before), and again when it was
-        // missing and the target has moved on.
+        // Ask for the log the first time the Log tab shows. The log of a
+        // remote hit is downloaded then, never before. Ask again when the log
+        // was missing and the target's state has changed.
         let missing = matches!(
             self.pane.state,
             PaneState::Closed | PaneState::Nothing(_) | PaneState::Unavailable(_)
@@ -464,10 +464,10 @@ impl TargetScreen {
                     ));
                     body.push(Line::default());
                 }
-                // The failure's whole error, which the line above cuts to its
-                // reason: a failure no exit status explains (a `meta:`, a def
-                // that did not resolve, an output the run never wrote) is
-                // otherwise told only by the end-of-run report.
+                // The failure's whole error; the line above shows only its
+                // reason. Without this, a failure that no exit status explains
+                // (a `meta:`, a def that did not resolve, an output the run
+                // never wrote) is explained only by the end-of-run report.
                 let error = (r.state == RowState::Failed)
                     .then(|| m.error(self.id))
                     .flatten();
@@ -477,8 +477,8 @@ impl TargetScreen {
                 }
                 let left = body_rows.saturating_sub(body.len());
                 match &self.pane.state {
-                    // Asked once the target ended: no log is not "not run
-                    // yet" for a target that failed.
+                    // The target failed, so a missing log does not mean "not
+                    // run yet".
                     PaneState::Nothing(_) if error.is_some() => {
                         body.push(Line::styled(" log: none kept", dim()));
                     }
@@ -594,8 +594,8 @@ fn state_words(m: &Model, id: Id, r: &Record, inp: &TargetInputs<'_>) -> (String
             None => ("⧗ waiting".into(), Style::default().fg(Color::Yellow)),
         },
         RowState::Running => {
-            // From the first op: a wait for admission or the lock is not
-            // running.
+            // Count from the first op: waiting for admission, a lock, a
+            // credential or an asset is not running.
             let first = m
                 .phases(id, inp.now_ms)
                 .iter()
@@ -695,7 +695,7 @@ fn row(label: &str, value: &str, cols: usize) -> Line<'static> {
 }
 
 /// The Overview: the facts, the timeline of phases on one time scale, and
-/// the log's state. No def or input hash (decided).
+/// the log's state. It leaves out the def hash and the input hash on purpose.
 fn overview(
     m: &Model,
     id: Id,
@@ -736,8 +736,8 @@ fn overview(
         let text = resources(s.declared.as_ref(), s.reserved.as_ref(), m);
         out.push(row("resources", &text, cols));
     }
-    // The timeout is known once the run hit it: `ExecuteStart` does not
-    // carry it, so a run going on shows no time left.
+    // The timeout is known only once the run hits it. `ExecuteStart` does not
+    // carry it, so a run in progress shows no time left.
     if let Some(abandoned) = d.and_then(Detail::timed_out) {
         let reason = m.reason(id).unwrap_or("timed out");
         let text = if abandoned {
@@ -749,8 +749,9 @@ fn overview(
         };
         out.push(row("timeout", &text, cols));
     }
-    // Waiting now: the shared formatter's words, as the Pending row and
-    // the spotlight say them. Admitted: how long and how.
+    // A target that waits shows the shared formatter's words, the same as the
+    // Pending row and the spotlight. An admitted one shows how long it waited
+    // and how it was admitted.
     if r.state == RowState::Blocked
         && let Some(w) = inp.waits.wait_words(m.addr(id), inp.now_ms)
     {
@@ -816,8 +817,8 @@ fn overview(
         PaneState::Ended(_) | PaneState::Read(_) => {
             format!("log · {} · tab to open", pane.status())
         }
-        // A failure the Log tab shows the error of: no log is not "not run
-        // yet" for a target that failed.
+        // The target failed, so a missing log does not mean "not run yet".
+        // The Log tab shows the error.
         PaneState::Nothing(_) if r.state == RowState::Failed && m.error(id).is_some() => {
             "log · none kept · tab shows the error".to_owned()
         }

@@ -348,9 +348,9 @@ impl PluginId {
         }
     }
 
-    /// The library's entry returned non-zero. Where heph sees why for itself,
-    /// that is told, since it says what to upgrade; otherwise the plugin's own
-    /// words, which may be none.
+    /// The library's entry returned non-zero. If heph itself sees why, the
+    /// message gives that reason, because it says what to upgrade. Otherwise it
+    /// gives the plugin's own words, which may be empty.
     #[must_use]
     pub fn entry_refused(&self, no: Option<&NoConnection>, words: &str) -> Refused {
         match no {
@@ -632,9 +632,9 @@ impl PluginId {
         }
     }
 
-    /// Rule 4. There is one sentence for one reason, so of several it is one
-    /// that no upgrade helps with: told second, it would come as a surprise
-    /// after the upgrade.
+    /// One side needs a feature of the other that is not on. The message gives
+    /// one reason. Of several, it gives one that no upgrade helps with.
+    /// Otherwise the user would learn of it only after the upgrade.
     fn unmet(&self, no: &NoConnection) -> Refused {
         let stuck = no.reasons.iter().find(|(_, r)| r.upgrade().is_none());
         let Some((&(side, _), &reason)) = stuck.or_else(|| no.reasons.iter().next()) else {

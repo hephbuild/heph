@@ -1,6 +1,6 @@
-//! What slow lazy fetches hold up, and what they don't. A slow download is a
-//! named pipe nobody has written to yet: the fetch that opens it waits there
-//! until the test writes.
+//! What slow lazy fetches delay, and what they do not. A slow download is a
+//! named pipe that has no writer yet: the fetch that opens it waits until the
+//! test writes.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -115,7 +115,8 @@ async fn slow_downloads_hold_up_nothing_else() {
     let stored = b"stored";
     let file = dir.path().join("stored");
     std::fs::write(&file, stored).expect("write");
-    // By an earlier heph: this one's `fetches` does not hold it.
+    // As an earlier heph would store it: this engine's `fetches` does not
+    // hold it.
     drop(
         store
             .ensure(&variant(stored), &FileSource::new(&file), &|| false)

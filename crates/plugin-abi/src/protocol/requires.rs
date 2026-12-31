@@ -1,8 +1,8 @@
 //! What the manifest of a native plugin says of its library: `host.requires` on `core.native`.
 //!
-//! Frozen, because every heph reads the manifests of every other: `protocol` and `needs`, by their
-//! names and with their meaning here. A heph passes over any other key, so a later one can add to
-//! this without shutting an earlier one out. The library's own hello decides in the end.
+//! The names and the meaning of `protocol` and `needs` are frozen, because every version of heph reads
+//! the manifests written for every other version. heph ignores any other key, so a later version can
+//! add one and earlier versions still read the manifest. The library's own hello decides in the end.
 
 use crate::agree::{Hello, NoConnection, Offer, PluginId, Refused, is_feature_name};
 use serde_json::{Map, Value};
@@ -66,9 +66,9 @@ impl Requires {
     pub fn check(&self, offer: &Offer<'_>) -> Result<(), Box<NoConnection>> {
         offer.check_manifest(self.protocol)?;
         let full = offer.full;
-        // The hello of a library that means by every number what heph does, and has all that heph
-        // needs: only the library itself can say otherwise. Of the numbers above heph's own, one
-        // stands for all.
+        // Assume a library that gives every number the same meaning as heph, and has all that heph
+        // needs: only the library itself can say otherwise. One number above heph's own is enough to
+        // stand for all of them.
         let min = self.protocol.0.max(full.min);
         let max = self.protocol.1.min(full.max.saturating_add(1));
         let digests = (min..=max).flat_map(|n| full.digest(n).copied().unwrap_or_default());
@@ -153,7 +153,7 @@ mod tests {
         );
     }
 
-    /// And the rule for all the others, whatever they hold.
+    /// Every other key is ignored, whatever it holds.
     #[test]
     fn skips_unknown_requires_key() {
         for value in [json!(1), json!(null), json!({"needs": 1}), json!(["x"])] {
@@ -183,7 +183,7 @@ mod tests {
         }
     }
 
-    /// Before the library is there, and with the words that its hello would give.
+    /// The message has the same words as the one that the library's hello would lead to.
     #[test]
     fn what_heph_lacks_is_said_before_the_library_is_there() {
         let max = heph_hello("heph").expect("a hello").max;
@@ -201,7 +201,7 @@ mod tests {
         };
         assert_eq!(refused(requires((1, max), &[])), None);
         assert_eq!(refused(requires((1, max), &[&of_heph])), None);
-        // However many numbers there will be.
+        // The library may speak any number of protocols above heph's.
         assert_eq!(refused(requires((1, u32::MAX), &[&of_heph])), None);
         assert_eq!(
             refused(requires((max + 1, max + 3), &[])).as_deref(),

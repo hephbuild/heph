@@ -2,23 +2,24 @@
 //!
 //! heph and a plugin agree on a number when they connect, and `plugin-abi` turns whatever the other
 //! side speaks into the newest messages, and back. The engine, the host's adapters and the SDK see
-//! those messages, and ask whether a feature is there. Code of theirs that asks for a number, or for
-//! what an old number had, is a second place that every later number has to be right in, and no test
-//! of today's number could notice.
+//! those messages, and ask whether a feature is there. If their code asked for a number, or for what
+//! an old number had, it would have to be right for every later number too. No test of the newest
+//! number could notice that it is not.
 //!
-//! The compiler refuses what it can: `protocol::wire` and `protocol::reshapes`, where the retired
-//! elements are, are private. What has to be public, since generated code outside the crate names it
-//! too, is refused here by its name.
+//! The compiler refuses what it can: `protocol::wire` and `protocol::reshapes`, which hold the
+//! retired elements, are private. Some items have to be public, because generated code outside the
+//! crate names them too. This gate refuses those by name.
 //!
-//! What it scans: the non-test code of every crate that depends on `plugin-abi`. The host and the SDK
-//! are read whole, for they hand its types around; elsewhere, only a file that names `plugin-abi`,
-//! since `number` and `since` are ordinary words. Comments and string literals are free.
+//! It scans the non-test code of every crate that depends on `plugin-abi`. The host and the SDK are
+//! read whole, because they pass its types on. Elsewhere it reads only a file that names
+//! `plugin-abi`, because `number` and `since` are ordinary words. Comments and string literals are
+//! not checked.
 
 use super::execrunner_gate::repo_root;
 use super::plugin_agnostic_gate::{Scanned, non_test_sources, scan};
 use std::path::Path;
 
-/// Read whole.
+/// The crates whose files are all read, also those that do not name `plugin-abi`.
 const WHOLE: [&str; 3] = [
     "crates/host-api",
     "crates/plugin-runtime",
@@ -31,7 +32,7 @@ const WORDS: [&str; 15] = [
     "Past", "Wire", "reshape", "reshapes", "revs", "vectors",
 ];
 
-/// What may be named all the same: below which path, what, and why.
+/// The exceptions: below which path, which word, and why.
 const ALLOWED: [(&str, &str, &str); 3] = [
     (
         "crates/host-api/src",
@@ -50,7 +51,8 @@ const ALLOWED: [(&str, &str, &str); 3] = [
     ),
 ];
 
-/// What a crate may hand on of `plugin-abi`, so that whoever depends on it can name that too.
+/// What a crate may re-export of `plugin-abi`, so that a crate that depends on it can name that too:
+/// in which file, which line, and why.
 const HANDED_ON: [(&str, &str, &str); 2] = [
     (
         "crates/plugin-sdk/src/serve/mod.rs",
@@ -138,7 +140,7 @@ fn offenders(rel: &Path, file: &Scanned, used: &mut Vec<&'static str>) -> Vec<St
     out
 }
 
-/// The crates whose manifest has `plugin-abi`, by the path that each such line has.
+/// The crates whose manifest depends on `plugin-abi`, found by the path in that line.
 fn dependents() -> Vec<String> {
     let crates = std::fs::read_dir(repo_root().join("crates")).expect("crates/");
     let mut out: Vec<String> = crates
@@ -178,14 +180,14 @@ fn only_plugin_abi_knows_the_protocols_numbers() {
          peer's messages to today's. If the word means something else here, give that another name.",
         found.join("\n  ")
     );
-    // An entry that nothing uses would let the next one in unseen.
+    // An exemption that nothing uses would hide a later offender.
     let entries = ALLOWED.iter().map(|(below, _, _)| below);
     for entry in entries.chain(HANDED_ON.iter().map(|(_, what, _)| what)) {
         assert!(used.contains(entry), "nothing uses the exemption `{entry}`");
     }
 }
 
-/// Everything a retired element can be named by from outside.
+/// The modules through which code outside the crate could name a retired element.
 #[test]
 fn the_retired_elements_are_private() {
     let path = repo_root().join("crates/plugin-abi/src/protocol/mod.rs");
@@ -204,7 +206,7 @@ fn the_retired_elements_are_private() {
     );
 }
 
-/// The gate itself, on lines that nobody has written.
+/// The gate itself, on made-up lines.
 #[test]
 fn a_made_up_line_is_found() {
     let found = |path: &str, text: &str| offenders(Path::new(path), &scan(text), &mut Vec::new());
@@ -235,7 +237,7 @@ fn a_made_up_line_is_found() {
         [format!("{engine}:1: names `convert`")]
     );
     assert_eq!(found(engine, "use std::convert::Infallible;"), [""; 0]);
-    // An author could name whatever the SDK hands on.
+    // A plugin author could name whatever the SDK re-exports.
     let sdk = "crates/plugin-sdk/src/serve/mod.rs";
     assert_eq!(
         found(sdk, "pub use plugin_abi::feature::Feature;"),

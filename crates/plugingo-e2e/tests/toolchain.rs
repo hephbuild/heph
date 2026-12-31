@@ -1,6 +1,7 @@
-//! The Go toolchain as a tool (spec "the Go toolchain is a tool, not a dep"):
-//! `gotool` naming a target, in both shapes the contract allows, the contract's
-//! errors as `heph run` reports them, and the probe environment.
+//! The Go toolchain is a tool of its consumers, not a dep. These tests cover
+//! `gotool` naming a target in both shapes it can have (a launcher and a tree),
+//! the errors for a wrong toolchain as `heph run` reports them, and the
+//! environment of the probe, the target that finds a toolchain's GOROOT.
 //!
 //! A launcher here is a `bash` target whose one output `bin/go` is a script
 //! `exec`ing the host Go, which is what a hostbin or nix wrapper is. Some
@@ -174,7 +175,7 @@ async fn run_err(ws: &Workspace, addr: &str) -> anyhow::Result<String> {
     }
 }
 
-/// The probe of `toolchain` for a consumer with no runner (D29).
+/// The probe of `toolchain` for a consumer with no runner.
 fn probe_addr(toolchain: &str) -> anyhow::Result<String> {
     let tool = heph::htaddr::parse_addr(toolchain)?.format();
     Ok(Addr::new(
@@ -188,7 +189,7 @@ fn probe_addr(toolchain: &str) -> anyhow::Result<String> {
     .format())
 }
 
-/// The record `toolchain`'s probe wrote (D32).
+/// The record `toolchain`'s probe wrote.
 async fn probe_record(ws: &Workspace, toolchain: &str) -> anyhow::Result<serde_json::Value> {
     let addr = probe_addr(toolchain)?;
     let raw = artifact_string(&*ws.run(&addr).await.with_context(|| format!("run {addr}"))?);
@@ -216,11 +217,10 @@ async fn hashin(ws: &Workspace, addr: &str) -> anyhow::Result<String> {
         .hashin)
 }
 
-/// A second GOROOT at `<dir>/goroot2`, a copy of the host `go` in its `bin/`
-/// and links to the rest of the host GOROOT: `go env GOROOT` run from it
-/// answers `<dir>/goroot2`, on Linux (`/proc/self/exe` is the copy) and macOS
-/// (the path as executed) alike. Two launchers then name two GOROOTs without a
-/// second Go.
+/// A second GOROOT at `<dir>/goroot2`: a copy of the host `go` in its `bin/`,
+/// and links to the rest of the host GOROOT. `go env GOROOT` run from it answers
+/// `<dir>/goroot2` on Linux (`/proc/self/exe` is the copy) and on macOS (the
+/// path as executed). So two launchers can name two GOROOTs without a second Go.
 fn second_goroot(dir: &Path, host: &str) -> anyhow::Result<String> {
     let root = dir.join("goroot2");
     std::fs::create_dir_all(root.join("bin"))?;
@@ -247,9 +247,10 @@ fn second_goroot(dir: &Path, host: &str) -> anyhow::Result<String> {
     Ok(root)
 }
 
-/// A hand-written `_golist` of std's `fmt` through `toolchain`, reading its
-/// probe as the provider's own consumers do: a Go consumer whose toolchain is
-/// not the plugin's `gotool`, which is the only way one request holds two.
+/// A hand-written `_golist` of std's `fmt` through `toolchain`, which reads the
+/// toolchain's probe as the provider's own consumers do. Its toolchain is not the
+/// plugin's `gotool`. Only such a target can bring a second toolchain into one
+/// request.
 fn golist_target(name: &str, toolchain: &str) -> anyhow::Result<String> {
     Ok(format!(
         "target(\n    name = {name},\n    driver = \"go.golist\",\n    import_path = \"fmt\",\n    \
@@ -264,10 +265,10 @@ fn golist_target(name: &str, toolchain: &str) -> anyhow::Result<String> {
     ))
 }
 
-/// The reported bug: `gotool` names a target whose only output is `bin/go`, a
-/// launcher script. Read-only staging links that output as a `bin` directory,
-/// and the old `std:install` prelude took the directory for a GOROOT tree and
-/// ran `bin/bin/go`. Every stage of a binary's build now runs through it.
+/// `gotool` names a target whose only output is `bin/go`, a launcher script, and
+/// every stage of a binary's build runs through it. Read-only staging links that
+/// output as a `bin` directory. If `std:install` took that directory for a GOROOT
+/// tree, it would run `bin/bin/go`, which does not exist.
 #[tokio::test]
 async fn gotool_target_launcher_installs_std_and_builds() -> anyhow::Result<()> {
     require_go!();
@@ -299,9 +300,9 @@ fn launcher_files_target(name: &str, goroot: &str, files: &[(&str, &str)], out: 
     )
 }
 
-/// `std:install` alone (where the reported bug failed), then a binary built
-/// and run, through the launcher toolchain `toolchain` (a BUILD file body for
-/// `//tools`), and its probe's record.
+/// Builds through the launcher toolchain `toolchain` (a BUILD file body for
+/// `//tools`): `std:install` alone, then a binary, which it runs. Checks the
+/// probe's record too.
 async fn launcher_builds(toolchain: &str) -> anyhow::Result<()> {
     let goroot = host_goroot()?;
     let dir = hcore::fsutil::tempdir()?;
@@ -331,8 +332,8 @@ async fn launcher_builds(toolchain: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The reported bug's family: a launcher whose one output is a flat `go` at
-/// the package root (`out = "go"`), not under `bin/`.
+/// A launcher whose one output is a `go` at the package root (`out = "go"`), not
+/// under `bin/`.
 #[tokio::test]
 async fn gotool_target_flat_go_launcher_installs_std_and_builds() -> anyhow::Result<()> {
     require_go!();
@@ -346,9 +347,8 @@ async fn gotool_target_flat_go_launcher_installs_std_and_builds() -> anyhow::Res
     .await
 }
 
-/// The reported bug's family: a launcher staging `bin/go` and `bin/gofmt`,
-/// each its own output group. `go` is found by name among the files, and
-/// `gofmt` is never taken for it.
+/// A launcher staging `bin/go` and `bin/gofmt`, each its own output group. `go`
+/// is found by name among the files, and `gofmt` is never taken for it.
 #[tokio::test]
 async fn gotool_target_go_and_gofmt_launcher_installs_std_and_builds() -> anyhow::Result<()> {
     require_go!();
@@ -362,9 +362,9 @@ async fn gotool_target_go_and_gofmt_launcher_installs_std_and_builds() -> anyhow
     .await
 }
 
-/// Target mode, tree shape: `gotool` names the pinned SDK target, which
-/// declares `support_files`, so it is read as a tree and GOROOT is path
-/// arithmetic. Its probe records `tree` and runs nothing.
+/// `gotool` names the pinned SDK target. It declares `support_files`, so it is
+/// read as a tree, and GOROOT is computed from the path of its `go`. Its probe
+/// records `tree` and runs nothing.
 #[tokio::test]
 async fn gotool_target_tree_builds() -> anyhow::Result<()> {
     require_go!();
@@ -378,8 +378,8 @@ async fn gotool_target_tree_builds() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I2 through `heph run`: a toolchain with no output named `go` fails naming
-/// the toolchain, the shape it was read as and why, and the fix.
+/// A toolchain with no output named `go` fails. The error names the toolchain,
+/// the shape it was read as and why, and the fix.
 #[tokio::test]
 async fn toolchain_without_go_names_the_target() -> anyhow::Result<()> {
     require_go!();
@@ -405,8 +405,8 @@ async fn toolchain_without_go_names_the_target() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I2 through `heph run`: a toolchain declaring `support_files` is a tree, so
-/// its `go` must be at `<GOROOT>/bin/go`; one at the top fails naming the
+/// A toolchain declaring `support_files` is a tree, so its `go` must be at
+/// `<GOROOT>/bin/go`. With a `go` at the top it fails, and the error names the
 /// toolchain, the shape, why, and the fix.
 #[tokio::test]
 async fn tree_toolchain_with_misplaced_go_names_the_target() -> anyhow::Result<()> {
@@ -438,11 +438,11 @@ async fn tree_toolchain_with_misplaced_go_names_the_target() -> anyhow::Result<(
     Ok(())
 }
 
-/// D19, D33: a toolchain shipped as one directory output stops working, and
-/// the error is the migration: it names the toolchain and says to declare `go`
-/// as the output and the rest of the tree as `support_files`. The engine
-/// refuses the tool before any Go driver runs; the migration reaches the user
-/// through the hint the toolchain's tool input carries (`TOOL_HINT_ANNOTATION`).
+/// A toolchain shipped as one directory output is refused, and the error says how
+/// to migrate it. It names the toolchain and says to declare `go` as the output
+/// and the rest of the tree as `support_files`. The engine refuses the tool before
+/// any Go driver runs, so this text comes from the hint on the toolchain's tool
+/// input (`TOOL_HINT_ANNOTATION`).
 #[tokio::test]
 async fn directory_output_toolchain_error_carries_the_migration() -> anyhow::Result<()> {
     require_go!();
@@ -476,10 +476,10 @@ async fn directory_output_toolchain_error_carries_the_migration() -> anyhow::Res
     Ok(())
 }
 
-/// D15: the probe runs with `GOTOOLCHAIN=local`, so a `go.mod` above its
-/// sandbox with a newer `go` line neither downloads a toolchain nor changes
-/// the answer: the launcher's own GOROOT. The control shows that the same
-/// `go.mod` does make `go env GOROOT` reach for go1.99 under `auto`.
+/// The probe runs with `GOTOOLCHAIN=local`. So a `go.mod` above its sandbox with
+/// a newer `go` line downloads no toolchain, and the answer stays the launcher's
+/// own GOROOT. The control shows that under `auto` the same `go.mod` makes
+/// `go env GOROOT` ask for go1.99.
 #[tokio::test]
 async fn launcher_probe_ignores_a_newer_go_mod() -> anyhow::Result<()> {
     require_go!();
@@ -534,10 +534,9 @@ async fn launcher_probe_ignores_a_newer_go_mod() -> anyhow::Result<()> {
 }
 
 /// `go.golist` writes the address of each file's producer into
-/// `package_addrs.bin`, so its key holds that address, of a source it names
-/// and of one that comes through a group, which the target itself does not
-/// name: renaming the producer moves the key, though it still writes the same
-/// file.
+/// `package_addrs.bin`, so its key holds that address. This is true for a source
+/// the target names, and for one that comes through a group. Renaming the
+/// producer moves the key, even when it writes the same file.
 #[tokio::test]
 async fn golist_key_holds_the_address_of_a_sources_producer() -> anyhow::Result<()> {
     require_go!();
@@ -604,8 +603,8 @@ const LINK: Link = Link {
 };
 
 /// The key of a `go.link` of `main` against two archives, in a fresh
-/// workspace. A key needs the inputs' content, not the link: no archive here
-/// is a real one, and no Go runs.
+/// workspace. A key needs the inputs' content and not the link, so the archives
+/// here are not real ones, and no Go runs.
 async fn link_key(link: &Link) -> anyhow::Result<String> {
     let dir = hcore::fsutil::tempdir()?;
     let root = dir.path().canonicalize()?;
@@ -646,9 +645,9 @@ async fn link_key(link: &Link) -> anyhow::Result<String> {
 }
 
 /// A link's key holds which archive each import path is linked from, by the
-/// archive's bytes: renaming the target that made one keeps the key, and
-/// swapping two archives between their import paths, the same set of bytes,
-/// moves it.
+/// archive's bytes. Renaming the target that made one keeps the key. Swapping two
+/// archives between their import paths moves it, although the set of bytes is the
+/// same.
 #[tokio::test]
 async fn link_key_holds_the_archive_of_each_import_path_not_its_address() -> anyhow::Result<()> {
     let base = link_key(&LINK).await?;
@@ -673,8 +672,8 @@ async fn link_key_holds_the_archive_of_each_import_path_not_its_address() -> any
 }
 
 /// The run sees where its toolchain is staged (GOROOT, for a tree), which is
-/// the package its files are in: their paths are in their hashout. So the key
-/// holds the package through the files, and not the target's name.
+/// the package its files are in. The paths of the files are in their hashout, so
+/// the key holds the package through them, and does not hold the target's name.
 #[tokio::test]
 async fn link_key_holds_the_toolchains_files_and_paths_not_its_name() -> anyhow::Result<()> {
     let base = link_key(&LINK).await?;
@@ -735,9 +734,9 @@ async fn compiled(group: &str, srcs: &str) -> anyhow::Result<(String, Vec<u8>)> 
     Ok((hashin(&ws, "//lib:lib").await?, archive))
 }
 
-/// The compiler writes a package's functions in the order it is given its
-/// files, and the order of the members of a relocated group is not in the
-/// consumer's key: the archive must not show it.
+/// The compiler writes a package's functions in the order of the files it is
+/// given. The order of the members of a relocated group is not in the consumer's
+/// key, so the archive must not depend on it.
 #[tokio::test]
 async fn compile_ignores_the_order_inside_a_relocated_group() -> anyhow::Result<()> {
     require_go!();
@@ -748,9 +747,9 @@ async fn compile_ignores_the_order_inside_a_relocated_group() -> anyhow::Result<
     Ok(())
 }
 
-/// The members of a transparent group are one dep's files, which the compile
-/// reads by path: reordering them moves neither the key nor the archive.
-/// Which dep comes first is the target's own order, and is in the key.
+/// The members of a transparent group are the files of one dep, which the compile
+/// reads in path order. So reordering them moves neither the key nor the archive.
+/// The order of the deps is the target's own, and is in the key.
 #[tokio::test]
 async fn compile_ignores_the_order_of_a_transparent_groups_members() -> anyhow::Result<()> {
     require_go!();
@@ -783,9 +782,9 @@ async fn compile_of_a_transparent_group_never_shares_a_key_with_another_order() 
     Ok(())
 }
 
-/// A gate reads the reports of its `i`-th `report` dep as of build
-/// `report_builds[i]`. Moving a report from one group to the next leaves the
-/// flat list of reports, and the def, as they were: the key must still move.
+/// A gate reads the reports of its `i`-th `report` dep as those of build
+/// `report_builds[i]`. Moving a report from one group to the next changes neither
+/// the flat list of reports nor the def, but the key must still move.
 #[tokio::test]
 async fn lint_gate_key_holds_which_build_a_report_is_of() -> anyhow::Result<()> {
     require_go!();
@@ -829,9 +828,9 @@ async fn lint_gate_key_holds_which_build_a_report_is_of() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Two toolchains in one request: two launchers, each `go` in its own package
-/// (one local name), naming two GOROOTs. Each consumer runs its own `go` with
-/// its own probe's GOROOT, and their cache keys differ.
+/// Two toolchains in one request: two launchers, both named `go`, in two packages
+/// and with two GOROOTs. Each consumer runs its own `go` with its own probe's
+/// GOROOT, and their cache keys differ.
 #[tokio::test]
 async fn two_toolchains_in_one_request_resolve_separately() -> anyhow::Result<()> {
     require_go!();
@@ -888,11 +887,10 @@ async fn two_toolchains_in_one_request_resolve_separately() -> anyhow::Result<()
     Ok(())
 }
 
-/// D29: one request holding a tree (the pinned SDK), and two target-mode
-/// launchers of one local name in different packages naming different
-/// GOROOTs. Each consumer reads its own probe: the tree's records `tree`, each
-/// launcher's its own GOROOT, and each launcher's consumer runs with that
-/// GOROOT.
+/// One request holds a tree (the pinned SDK) and two launchers with the same
+/// name, in different packages and with different GOROOTs. Each consumer reads its
+/// own probe. The tree's probe records `tree`, and each launcher's records its own
+/// GOROOT, which the launcher's consumer runs with.
 #[tokio::test]
 async fn mixed_toolchains_read_their_own_probe() -> anyhow::Result<()> {
     require_go!();
@@ -959,8 +957,8 @@ async fn mixed_toolchains_read_their_own_probe() -> anyhow::Result<()> {
 const STD_ARCHIVES_OUT: &str = "HEPH_TOOLCHAIN_E2E_STD_ARCHIVES_OUT";
 
 /// Every `.a` archive in `pkg`, each as its path, a newline and its bytes.
-/// The group's `list.json` is left out: it holds the sandbox's absolute paths,
-/// which differ between two workspaces whatever the environment.
+/// It leaves out the group's `list.json`, which holds the sandbox's absolute
+/// paths. Those differ between two workspaces whatever the environment.
 fn archives(pkg: &heph::engine::EResult) -> anyhow::Result<Vec<u8>> {
     use heph::hartifactcontent::WalkEntryKind;
     use std::io::Read as _;
@@ -982,11 +980,11 @@ fn archives(pkg: &heph::engine::EResult) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// D20: a host `GOFLAGS=-tags=purego`, and the same in a `go env -w` file
-/// under `HOME`, change no archive `std:install` builds in host mode.
+/// A host `GOFLAGS=-tags=purego`, and the same in a `go env -w` file under
+/// `HOME`, change no archive that `std:install` builds in host mode.
 ///
-/// `purego` swaps assembly for Go in `crypto/internal/fips140/sha256` and
-/// others (the control checks it does on this host), so a leak shows as
+/// `purego` replaces assembly with Go in `crypto/internal/fips140/sha256` and
+/// others (the control checks that it does on this host). So a leak shows as
 /// different archives under the same key. The environment is process-wide, so
 /// each build runs in a child process of this test binary with the env it
 /// needs, and writes its archives where the parent reads them.

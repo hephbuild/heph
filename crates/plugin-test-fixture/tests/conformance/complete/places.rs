@@ -1,4 +1,5 @@
-//! What crosses where, by hand: the types come from the fixture.
+//! Which types cross the interface at which place. This table is written by hand,
+//! and the shapes of the types come from the fixture.
 
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::FnSignature;
@@ -31,7 +32,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// JSON whose fields are looked at apart: an opaque body.
+/// A shape with a name of its own, whose fields are checked under that name. No
+/// script can write it.
 fn named(name: &'static str, of: fn() -> Shape) -> Shape {
     Shape::Named(name, of, None)
 }
@@ -44,7 +46,7 @@ fn arms(of: Vec<(&'static str, Option<Shape>)>) -> Shape {
     Shape::Arms(of)
 }
 
-/// `fields`, and one whose type is not one of Rust's.
+/// `fields`, and one more field, whose shape comes from no Rust type.
 fn and(fields: Shape, name: &'static str, of: Shape) -> Shape {
     let Shape::Fields(mut all) = fields else {
         return fields;
@@ -84,7 +86,7 @@ fn artifact_meta() -> Shape {
     and(of, "kind", named("MetaKind", kind))
 }
 
-/// A build's result: its artifacts, opened.
+/// A build's result: its artifacts, with their content.
 fn built() -> Shape {
     Shape::Fields(vec![
         ("artifacts", list(named("content", content))),
@@ -97,7 +99,7 @@ fn asset() -> Shape {
     fields! { "root": PathBuf, "is_file": bool, "files": Json }
 }
 
-/// What a source's calls are given beside their own request.
+/// What every call of a source gets beside its own request.
 fn asked_source(of: Shape) -> Shape {
     let all = fields! { "config": Json, "root": PathBuf, "state_dir": Option<PathBuf>,
     "kinds": Vec<MaterialKindDecl> };
@@ -154,7 +156,7 @@ fn run_def_output() -> Shape {
     and(fields! { "group": String }, "paths", paths)
 }
 
-/// What a run is shown of its def, which is less than a [`TargetDef`].
+/// The part of its def that a run can see, which is less than a [`TargetDef`].
 fn run_def() -> Shape {
     let input = || {
         fields! {
@@ -192,7 +194,7 @@ fn spec_and_meta() -> Shape {
     fields! { "spec": TargetSpec, "meta": Option<MetaDecl> }
 }
 
-/// The callbacks of a provider's calls and of a source's.
+/// The calls of a provider and of a source that can call back into heph.
 const PROVIDER: [&str; 2] = ["provider.get", "provider.list"];
 const SOURCE: [&str; 4] = [
     "source.probe",
@@ -212,7 +214,7 @@ pub fn places() -> BTreeMap<&'static str, Shape> {
     );
     add("gone", nothing());
 
-    // `host-api` has tests of its own for what an author gets out of these.
+    // The tests of `host-api` check what the author of a host gets from these.
     let solid = |names: &[&'static str]| {
         let names = names.iter();
         Shape::Fields(names.map(|name| (*name, Shape::Solid)).collect())
@@ -338,8 +340,9 @@ pub fn places() -> BTreeMap<&'static str, Shape> {
     add("provider.get asset", asset());
     add("heph asked asset", Shape::Leaf);
 
-    // What crosses is the event's own serialization, and `hook.rs` does not
-    // compile until it has a new kind, with its fields.
+    // An event crosses in its own serialized form. The fields are not checked
+    // here, because `hook.rs` does not compile until it has every kind of event
+    // with its fields.
     add("hook.events", Shape::Leaf);
     add("hook.close", nothing());
 
@@ -474,13 +477,14 @@ pub fn places() -> BTreeMap<&'static str, Shape> {
     all
 }
 
-/// A bare answer.
+/// The shape of an answer that is one value, without fields around it.
 fn fields_of_one<T: plugin_test_fixture::shape::Shaped>() -> Shape {
     T::shape()
 }
 
 /// Which of heph's lines hold which of the plugin's answers, by scenario and
-/// label, the first that fits; `None` for what the test itself says.
+/// label. The first entry that fits counts. `None` is for a line that is not
+/// checked as an answer, such as one that the test itself writes.
 pub const ANSWERS: &[(&str, &str, Option<&str>)] = &[
     ("*", "* wrote", None),
     ("*", "* exited", None),
@@ -495,15 +499,16 @@ pub const ANSWERS: &[(&str, &str, Option<&str>)] = &[
     ("assets*", "*", Some("function.call")),
     ("prepare_exec*", "//*", Some("driver.run")),
     ("cancel*", "//*", Some("driver.run")),
-    // Of these calls the scenario only keeps what tells one from another.
+    // The scenario records only the part of these answers that identifies the
+    // call.
     ("cancel*", "*", None),
     ("let_go", "*", None),
     ("timeout", "*", None),
     ("hooks", "*", None),
     ("callbacks", "*", None),
-    // The scenario is about its requests: these answers are other scenarios'.
+    // This scenario is about the requests. Other scenarios cover these answers.
     ("without_ids", "*", None),
-    // Nothing in them but errors, and an answer where one was lost.
+    // These hold only errors. An answer appears only where an error was lost.
     ("failures*", "*", None),
     ("panics_of_heph*", "*", None),
     ("log*", "closed", None),
@@ -653,7 +658,7 @@ pub const MEMBERS: &[Members] = &[
         "RunRequest",
         &[
             ("request_id", "driver.run"),
-            // What the plugin asks for a runner with.
+            // The plugin sends it when it asks heph for a runner.
             ("run_id", "driver.run prepare_exec"),
             ("target", "driver.run"),
             ("tree_root_path", "driver.run"),
@@ -709,7 +714,7 @@ pub const MEMBERS: &[Members] = &[
             ("prepare", "runner.prepare"),
             ("supplies_environment", "heph runner.declaration"),
             ("pins_presented_files", "heph runner.declaration"),
-            // It is asked for a route only where it has one.
+            // heph asks a runner for a route only where this is `Some`.
             ("host_route", "runner.route_to_client"),
             ("shutdown", "runner.shutdown"),
         ],
@@ -759,7 +764,7 @@ pub const MEMBERS: &[Members] = &[
         "SourceContext",
         &[
             ("root", "source.probe"),
-            // What it returns is what answers `env`.
+            // It returns the lookup that answers `env`.
             ("env_lookup", "source.probe env"),
             ("env", "source.probe env"),
             ("kinds", "source.probe"),
@@ -833,7 +838,8 @@ pub const MEMBERS: &[Members] = &[
     ),
 ];
 
-/// The ways any call can fail. What of an error arrives is in the recording.
+/// The ways in which any call can fail. The recording shows which parts of an
+/// error arrive.
 pub const WAYS: &[&str] = &[
     "text alone",
     "panic",
@@ -866,16 +872,18 @@ pub const PANICS: &[&str] = &[
     "backend.close",
     "hook.events",
     "hook.close",
-    // Its two refusals are answers.
+    // Its two kinds of refusal are answers, not errors.
     "host.check_requires",
     "runner.route_to_client",
     "runner.shutdown",
 ];
 
-/// Of those, the ones that are told when heph gives up, and whose script says so.
+/// The calls of [`PANICS`] that get a cancellation token. Their script can fail
+/// with a cancellation.
 pub const STOPS: &[&str] = &["runner.route_to_client"];
 
-/// Each call with an error to answer, and the ways only it has.
+/// Each call that can answer with an error, and the ways to fail that only it
+/// has.
 pub const FAILS: &[(&str, &[&str])] = &[
     ("create", NONE),
     ("function.call", NONE),

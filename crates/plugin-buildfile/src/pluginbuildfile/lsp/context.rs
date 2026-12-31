@@ -1,9 +1,9 @@
-//! heph's [`LspContext`] implementation: it teaches `starlark_lsp` about heph's
-//! globals (so the builtins complete and hover), resolves `load()` paths and
-//! target-address string literals, completes target addresses (listing through
-//! the engine, [`super::listing`]), and — as a side effect of evaluating each
-//! opened buffer — populates the per-document index the proxy uses for the
-//! document symbols and driver-schema completion.
+//! heph's [`LspContext`] implementation. It gives `starlark_lsp` heph's globals,
+//! so the builtins complete and hover. It resolves `load()` paths and
+//! target-address string literals, and completes target addresses, which it lists
+//! through the engine ([`super::listing`]). When it evaluates an opened buffer,
+//! it also fills the per-document index that the server uses for the document
+//! symbols and driver-schema completion.
 
 use super::handlers::pkg_of;
 use super::index::{DocIndex, SharedState};
@@ -42,8 +42,8 @@ pub(crate) struct HephLspContext {
     /// Packages and targets, as the engine lists them.
     listing: Listing,
     /// The server's runtime, captured at construction (the LSP context is
-    /// built on it): an evaluation that reaches the package walk needs one
-    /// entered, and the loop's thread has none of its own.
+    /// built on it). An evaluation that reaches the package walk must enter a
+    /// runtime, and the loop's thread has none of its own.
     runtime: tokio::runtime::Handle,
     pub(crate) shared: Arc<SharedState>,
 }
@@ -51,12 +51,12 @@ pub(crate) struct HephLspContext {
 /// The registered drivers as evaluation sees them (`heph.types.<driver>.Kwargs`),
 /// with the Starlark globals built from them.
 ///
-/// None until the registry snapshot lands: reading the schemas blocks on the
-/// engine, and the context is built on the loop's thread, which must not.
-/// The server hands the snapshot's [`DriverSource`] over when it lands
-/// ([`HephLspContext::set_drivers`]); until then a file that names a
-/// driver's `Kwargs` does not evaluate, so it gets no provenance. The server
-/// re-evaluates every open document as it lands.
+/// There are no drivers until the registry snapshot arrives. Reading the
+/// schemas blocks on the engine, and the context is built on the loop's thread,
+/// which must not block. The server then gives the context the snapshot's
+/// [`DriverSource`] ([`HephLspContext::set_drivers`]) and evaluates every open
+/// document again. Before that, a file that names a driver's `Kwargs` does not
+/// evaluate, so it gets no provenance.
 struct Drivers {
     source: DriverSource,
     /// Lazily built, shared across per-buffer evaluations; replaced with the
@@ -83,9 +83,9 @@ impl HephLspContext {
     ) -> HephLspContext {
         let root = engine.root().to_path_buf();
         let registry = engine.function_registry();
-        // Without the driver kwargs: they arrive with the registry snapshot,
-        // and the stock analysis never answers under `heph.types` (heph's
-        // `plugin_member` site replaces it there).
+        // Without the driver kwargs, which arrive with the registry snapshot.
+        // The stock analysis does not need them: it never answers under
+        // `heph.types`, where heph's `plugin_member` site replaces it.
         let doc_globals = build_globals(&registry, &DriverKwargs::default()).documentation();
         let core_members = crate::pluginbuildfile::run_file::heph_core_members(&doc_globals);
         let builtin_hovers = crate::pluginbuildfile::run_file::BuiltinHovers::new(&doc_globals);
@@ -129,10 +129,10 @@ impl HephLspContext {
         self.listing.take_progress()
     }
 
-    /// Evaluate with `source`'s drivers from now on: the registry snapshot
-    /// landed. The globals built without them are dropped, so they never
-    /// serve a file that names a driver's `Kwargs` as one that does not
-    /// evaluate.
+    /// Evaluate with `source`'s drivers from this call on. The server calls it
+    /// when the registry snapshot arrives. It drops the globals built without
+    /// the drivers, because a file that names a driver's `Kwargs` does not
+    /// evaluate with those.
     pub(crate) fn set_drivers(&self, source: DriverSource) {
         *self.drivers.lock().expect("drivers lock") = Drivers::new(source);
     }
@@ -170,7 +170,8 @@ impl HephLspContext {
         let (kwargs, globals) = {
             let drivers = self.drivers.lock().expect("drivers lock");
             (
-                // A fixed source never fails; no driver stands in if it did.
+                // A fixed source never fails. If it did, evaluation would see
+                // no driver.
                 drivers
                     .source
                     .kwargs()
@@ -190,20 +191,19 @@ impl HephLspContext {
             kwargs,
             globals,
             Arc::clone(&walker),
-            // Fresh package list per call, for the same reason: a session-lifetime
-            // one would freeze editor results — create a package and it would
-            // never appear. Within one buffer evaluation it still dedupes the
-            // walk. Note this passes only the always-on `.git` prune where the
-            // build passes the configured `fs.skip`, so the editor can see
-            // packages the build does not; a pre-existing divergence, now at least
-            // confined to a cell that is never shared with the build's.
+            // Fresh package list per call: with one list for the whole session, a
+            // new package would never appear in the editor. Within one buffer
+            // evaluation the list still saves repeated walks.
             //
-            // `.git` specifically must be pruned, not merely skipped as an
-            // optimization: a ref file's name is the branch name's raw bytes, so
-            // one `git checkout -b $'\xe9'` puts a name in `.git/refs/heads` that
-            // the walker refuses. Walking `.git` would fail the whole package
-            // list — and with it every completion — over something no build
-            // would ever have read.
+            // This list prunes only `.git`, and the build's list prunes the
+            // configured `fs.skip` too. So the editor can see packages that the
+            // build does not. The two never share a list.
+            //
+            // The `.git` prune is required for correctness. The name of a ref file
+            // is the raw bytes of the branch name, so `git checkout -b $'\xe9'`
+            // puts a name in `.git/refs/heads` that the walker refuses. A walk of
+            // `.git` would then fail the whole package list and every completion,
+            // over a file that no build reads.
             Arc::new(PackageList::new(
                 self.root.clone(),
                 self.patterns.clone(),
@@ -268,10 +268,10 @@ impl LspContext for HephLspContext {
             _ => return LspEvalResult::default(),
         };
         let filename = path.to_string_lossy().to_string();
-        // An open document's parse comes with the tokens the loop just built;
-        // a file read from disk for the stock analysis (a loaded file, say)
-        // comes without, and gets an AST and nothing else: no index, no
-        // overlay, no evaluation, so memory stays bounded by open documents.
+        // An open document's parse comes with the tokens the loop just built. A
+        // file read from disk for the stock analysis (for example a loaded file)
+        // comes without tokens and gets only an AST: no index, no overlay and no
+        // evaluation. So memory use depends only on the open documents.
         let staged = self.shared.take_tokens(uri);
 
         // Parse the AST for the stock analysis (symbols, hover, goto); parse
@@ -298,14 +298,14 @@ impl LspContext for HephLspContext {
             };
         };
 
-        // The name sets the resolver overlays on the tokens (D3): kept until
+        // The name sets the resolver overlays on the tokens. They are kept until
         // the next good parse replaces them.
         let overlay = super::site::overlay_of(&ast);
 
         // Static validation of `target` / `provider_state` keyword arguments
-        // against the engine's schemas (unknown key / wrong type → red squiggle).
-        // Runs off the parsed AST, so it works mid-edit without a full eval;
-        // shadowing and driver selection come from the resolver's helpers.
+        // against the engine's schemas. An unknown key or a wrong type becomes a
+        // diagnostic. It reads the parsed AST, so it needs no full evaluation.
+        // Shadowing and driver selection come from the resolver's helpers.
         let doc = super::site::Doc {
             text: &content,
             tokens: &tokens,
@@ -315,17 +315,17 @@ impl LspContext for HephLspContext {
         let mut diagnostics = super::diagnostics::validate(&ast, &doc, &*self.shared.engine);
         self.shared.set_overlay(uri.clone(), overlay);
 
-        // Best-effort evaluation to populate the provenance / driver index. A
-        // half-typed buffer (or one the engine rejects — an unknown key on a
-        // macro call fails the whole evaluation) simply yields no provenance;
-        // the source and its `load(...)` imports survive, so completion, hover
-        // and goto-definition keep working. We do not surface eval errors as
-        // diagnostics (they would be noisy while typing), but for one: a call
-        // that fails inside a Starlark plugin, whose code is not this file's.
+        // Evaluate to fill the provenance / driver index. The evaluation may fail:
+        // the buffer can be half typed, or one unknown key on a macro call fails
+        // the whole file. Then there is no provenance, but the source and its
+        // `load(...)` imports stay, so completion, hover and goto-definition keep
+        // working. Evaluation errors are not diagnostics, because there would be
+        // too many while the user types. The one exception is a call that fails
+        // inside a Starlark plugin, whose code is not in this file.
         //
-        // A Starlark plugin's module is not a workspace file: evaluated as
-        // one it would resolve its loads against the workspace and declare
-        // nothing anyway (its top level declares nothing), so it is not.
+        // The module of a Starlark plugin is not evaluated, because it is not a
+        // workspace file. Its loads would resolve against the workspace, and its
+        // top level declares nothing.
         let pkg = pkg_of(&self.root, &path);
         let plugin_module = scripted::module_at(&self.registry, &path).is_some();
         let evaluated = (!plugin_module).then(|| eval_parsed(ast.clone(), &pkg, &self.loader()));
@@ -580,13 +580,13 @@ mod tests {
     ///
     /// The engine's listing walks the workspace, which spawns on a runtime
     /// (`hcore::blocking::run`, `Engine::query`'s per-package tasks), and the
-    /// loop runs on a plain `std::thread`. `HephLspContext` captures the
-    /// server's `Handle` at construction and the listing enters it around
-    /// each engine call for exactly this reason.
+    /// loop runs on a plain `std::thread`. So `HephLspContext` captures the
+    /// server's `Handle` at construction, and the listing enters it around
+    /// each engine call.
     ///
-    /// Driven from a thread spawned outside the runtime, so the context's
-    /// captured handle is the *only* runtime in reach. Remove the `enter()`
-    /// and this panics.
+    /// The test calls from a thread spawned outside the runtime, so the captured
+    /// handle is the only runtime it can use. Without the `enter()`, this
+    /// panics.
     #[test]
     fn listing_works_from_a_thread_with_no_ambient_runtime() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -603,13 +603,12 @@ mod tests {
         assert_eq!(packages, ["mypkg"], "the listing must reach the LSP caller");
     }
 
-    /// Goto-definition must survive a buffer the engine refuses to evaluate.
+    /// Goto-definition must work in a buffer the engine refuses to evaluate.
     ///
-    /// An unknown key on a macro call is an eval error, and the index built from
-    /// a failed eval carries no provenance — but the `load(...)` imports that
-    /// drive cross-file goto-definition are read from the parse, so they must
-    /// still be there. Losing the jump exactly while the user is fixing the
-    /// error is the worst moment to lose it.
+    /// An unknown key on a macro call is an evaluation error, and the index of a
+    /// failed evaluation has no provenance. Cross-file goto-definition uses the
+    /// `load(...)` imports, which come from the parse, so they must still be
+    /// there. The user needs goto-definition most while fixing the error.
     #[test]
     fn loaded_symbols_survive_a_buffer_that_fails_to_evaluate() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -620,8 +619,8 @@ mod tests {
             .expect("runtime");
         let ctx = context(&rt, dir.path());
 
-        // `//lib` does not exist, so the load fails and the whole evaluation
-        // with it — the same shape as any other error in the file.
+        // `//lib` does not exist, so the load fails, and the whole evaluation
+        // with it, as for any other error in the file.
         let content = "load(\"//lib\", \"make_name\")\n\ntarget(name = make_name(\"t\"))\n";
         let uri = super::LspUri::File(dir.path().join("BUILD"));
         // An open document: the loop stages its tokens before the parse.

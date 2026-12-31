@@ -66,8 +66,8 @@ pub(crate) struct Explorer {
     status: Option<String>,
     /// `Some` while `/`-search is filtering the current level's dep list.
     search: Option<Search>,
-    /// `Some(addr)` while a drill into `addr` is being fetched — drives the
-    /// loading spinner and suppresses further drills until it resolves.
+    /// `Some(addr)` while a drill into `addr` is being fetched. It shows the
+    /// loading spinner and suppresses further drills until the fetch ends.
     loading: Option<Addr>,
 }
 
@@ -95,8 +95,8 @@ impl Explorer {
         self.path.last_mut().expect("explorer path is never empty")
     }
 
-    /// Indices into the current level's `deps` that are currently visible —
-    /// every dep, or just the search matches when a search is active.
+    /// Indices into the current level's `deps` that are visible: every dep, or
+    /// only the search matches when a search is active.
     fn visible(&self) -> Vec<usize> {
         let deps = &self.current().info.deps;
         match &self.search {
@@ -215,8 +215,8 @@ impl Explorer {
         }
     }
 
-    /// Whether `addr` already sits on the current drill chain (a dependency
-    /// cycle, or a diamond revisit) — surfaced so the user isn't misled.
+    /// Whether `addr` is already on the current drill chain. The list marks such
+    /// a dep, so the user sees that drilling into it visits a target again.
     fn on_path(&self, addr: &Addr) -> bool {
         self.path.iter().any(|l| &l.addr == addr)
     }
@@ -225,9 +225,8 @@ impl Explorer {
 /// Collect a target's *direct* deps for one level. Dedups deps by address
 /// (multiple inputs may reference the same target via different outputs).
 ///
-/// Uses `get_direct_def` (no transitive resolution) so each drill fetches only
-/// the next level — entering a dep is what pulls its children, never the whole
-/// transitive closure up front.
+/// Uses `get_direct_def` (no transitive resolution), so each drill fetches only
+/// the next level and never the whole transitive closure.
 async fn fetch_node(engine: &Arc<Engine>, addr: &Addr) -> anyhow::Result<NodeInfo> {
     let rs = engine.new_state();
     let def = engine
@@ -277,7 +276,7 @@ pub(crate) async fn run(
 
     let mut events = EventStream::new();
 
-    // Root load behind the spinner too — it can be slow (provider walk + parse).
+    // The root also loads behind the spinner: it can be slow (provider walk + parse).
     // A fetch error propagates via `?`: the TermGuard restores the terminal and
     // the error prints to stderr. A user quit during the load returns early.
     let root_fut: BoxFuture<anyhow::Result<NodeInfo>> = {
@@ -354,7 +353,7 @@ pub(crate) async fn run(
             }
         }
 
-        // Start a drill fetch in the background — unless one is already running.
+        // Start a drill fetch in the background, unless one is already running.
         if drill_in
             && pending.is_none()
             && let Some(dep) = explorer.selected()
@@ -604,8 +603,7 @@ fn render_dep_list(f: &mut ratatui::Frame, area: Rect, explorer: &mut Explorer) 
         })
         .collect();
 
-    // Solid white bar with black text — high contrast against the dim theme so
-    // the highlighted row is unmistakable.
+    // A solid white bar with black text stands out against the dim theme.
     let list = List::new(items).block(block).highlight_style(
         Style::default()
             .bg(Color::White)

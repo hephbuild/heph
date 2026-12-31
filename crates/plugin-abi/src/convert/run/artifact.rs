@@ -12,8 +12,8 @@ use hplugin::driver::outputartifact::{
 };
 use std::path::PathBuf;
 
-/// Fails for a content that only exists within heph: a view, one that a part
-/// of heph holds, and a cpio archive.
+/// Fails for a content that only exists within heph: a view, a content that a
+/// part of heph holds, and a cpio archive.
 pub fn output_artifact_to_pb(a: &OutputArtifact) -> anyhow::Result<pb::OutputArtifactRef> {
     take_apart!(let OutputArtifact {
         group,
@@ -22,8 +22,8 @@ pub fn output_artifact_to_pb(a: &OutputArtifact) -> anyhow::Result<pb::OutputArt
         content,
         hashout,
     } = a);
-    // The rules for a name and a path are heph's to hold, when it reads this: a
-    // plugin that is built could never take a refusal of its own back.
+    // heph checks the rules for a name and a path when it reads this message. A
+    // check here would stay forever in each built plugin.
     (|| {
         anyhow::Ok(pb::OutputArtifactRef {
             group: unless_empty(group),
@@ -37,10 +37,10 @@ pub fn output_artifact_to_pb(a: &OutputArtifact) -> anyhow::Result<pb::OutputArt
     .with_context(|| format!("the artifact {name:?}"))
 }
 
-/// An absent hash is an empty `hashout`. The schema says that heph computes it
-/// then, and whoever calls this for heph has to, before the artifact is stored
-/// (`content_hashout` of `driver-support`): an empty one would leave the
-/// content out of the keys of whoever depends on the target.
+/// An absent hash becomes an empty `hashout`. The caller on heph's side must then
+/// compute it before the artifact is stored (`content_hashout` of
+/// `driver-support`). An empty hash would leave the content out of the keys of
+/// every target that depends on this one.
 pub fn output_artifact_from_pb(a: pb::OutputArtifactRef) -> anyhow::Result<OutputArtifact> {
     let pb::OutputArtifactRef {
         group,
@@ -93,7 +93,7 @@ fn content_to_pb(c: &Content) -> anyhow::Result<pb::output_artifact_ref::Content
                 out_path,
                 // heph packs the file, and takes the executable bit from its mode.
                 x: _,
-                // Whether heph may read the file in place: it copies this one.
+                // It says whether heph may read the file in place. heph copies a file that crosses.
                 passthrough: _,
             } = file);
             Pb::from(pb::ContentFile {
@@ -111,7 +111,7 @@ fn content_to_pb(c: &Content) -> anyhow::Result<pb::output_artifact_ref::Content
                 __buffa_unknown_fields: Default::default(),
             })
         }
-        // Whether heph may take the file for itself: it leaves this one.
+        // `owned` says whether heph may take the file for itself. heph leaves a file that crosses.
         Content::TarPath(tar) => {
             take_apart!(let ContentPath { path, owned: _ } = tar);
             Pb::TarPath(path.clone())
@@ -138,7 +138,7 @@ fn content_from_pb(c: pb::output_artifact_ref::Content) -> anyhow::Result<Conten
             let out_path = not_empty(out_path, "ContentFile.out_path")?;
             check_inside(out_path.as_bytes(), "ContentFile.out_path")?;
             Content::File(made!(ContentFile::new(source_path, out_path) {
-                // Read only of a file used in place, which none that crossed is.
+                // heph reads `x` only for a file used in place, and never uses this one in place.
                 x: false,
                 passthrough: false,
             }))
@@ -168,8 +168,8 @@ fn content_from_pb(c: pb::output_artifact_ref::Content) -> anyhow::Result<Conten
 // ---- Names ----
 
 fn check_name(name: &str) -> anyhow::Result<()> {
-    // Often the name of the file that an author asked for, `my report.txt`, so
-    // it is held to what one file of the store can be called.
+    // The name is often that of a file that an author asked for, such as
+    // `my report.txt`. So any name that one file of the store can have is allowed.
     if name.is_empty() || name.len() > ARTIFACT_NAME_MAX_BYTES || name.contains(['/', '\0']) {
         bail!(
             "OutputArtifactRef.name is {name:?}, and it is 1 to {ARTIFACT_NAME_MAX_BYTES} bytes, \
@@ -179,7 +179,7 @@ fn check_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What heph's store puts behind a name.
+/// The suffixes that heph's store adds to a name.
 const ADDED: [&str; 5] = [".tar", ".zst", ".raw", ".tar.zst", ".tar.raw"];
 
 /// Whether two artifacts, each a type and a name, would be one file in heph's
@@ -192,8 +192,8 @@ pub fn one_name(a: (&Type, &str), b: (&Type, &str)) -> bool {
     a.0 == b.0 && (behind(a.1, b.1) || behind(b.1, a.1))
 }
 
-/// The rule for the names within a run. Those of what heph collects itself
-/// are heph's to add: only it knows them.
+/// The rule for the names within a run. It does not cover the artifacts that heph
+/// collects itself. heph must check those names, because only heph knows them.
 pub(super) fn names_fit(artifacts: &[OutputArtifact]) -> anyhow::Result<()> {
     for (i, a) in artifacts.iter().enumerate() {
         let clash = |b: &&OutputArtifact| one_name((&a.r#type, &a.name), (&b.r#type, &b.name));
@@ -208,8 +208,8 @@ pub(super) fn names_fit(artifacts: &[OutputArtifact]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Those that `f` can convert, for a run that failed: one that can't be told
-/// must not cost the error that says what went wrong.
+/// The artifacts of a failed run that `f` can convert. An artifact that can't be
+/// converted is left out, so the error that says what went wrong is not lost.
 pub(super) fn output_artifacts_that_cross<T, U>(
     artifacts: impl IntoIterator<Item = T>,
     f: impl Fn(T) -> anyhow::Result<U>,
@@ -239,9 +239,9 @@ pub struct ArtifactInfo {
     pub group: String,
 }
 
-/// The path is for a plugin on heph's machine, so it is only given where both
-/// sides agreed on `artifact.local_path`. It is left out as well where it
-/// isn't UTF-8. The artifact's bytes are the same without it.
+/// The path is for a plugin on heph's machine, so it is sent only if both sides
+/// agreed on `artifact.local_path`. A path that isn't UTF-8 is left out too. The
+/// plugin can read the same bytes without the path.
 pub fn artifact_info_to_pb(a: ArtifactInfo, features: &Features) -> pb::ArtifactInfo {
     let ArtifactInfo {
         artifact,

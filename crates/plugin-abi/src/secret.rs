@@ -1,5 +1,6 @@
 //! What debug output shows of a field marked `(heph.secret)`: that it is there and how long it is,
-//! never what is in it. Of a map it shows the keys, of a message, a number or an enum nothing.
+//! never what is in it. It shows the keys of a map. It shows nothing of a message, a number or an
+//! enum.
 //!
 //! The generated `Debug` of a message wraps such a field in [`Shown`]. A type without [`Hide`] does
 //! not compile there, so no form of a field can be forgotten.

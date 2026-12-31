@@ -1,7 +1,8 @@
 //! What the `heph tool codegen` commands change in the index. Each runs on the
-//! blocking pool under one target's codegen lock, which the engine took on the
-//! async side (J9): file IO first, then one transaction that only writes rows,
-//! published before it returns.
+//! blocking pool under the codegen lock of one target. The engine takes that
+//! lock on the async side, because a blocking job must never wait for a lock.
+//! Each does its file IO first, then one transaction that only writes rows. It
+//! publishes the commit before it returns.
 
 use super::TargetLockGuard;
 use super::fs::lstat_opt;
@@ -32,8 +33,8 @@ pub struct Discarded {
     pub outcome: DiscardOutcome,
 }
 
-/// Whether the row's bytes are only known from an import: its record is what
-/// the import found, not what heph wrote, so a delete needs `--force` (J5).
+/// Whether the row's bytes are only known from an import. Its record is what
+/// the import found, not what heph wrote, so a delete needs `--force`.
 /// A `dropped` row keeps the `output` its write-back set; an import sets none.
 pub fn imported_provenance(row: &Row) -> bool {
     row.state == RowState::Imported || row.output.is_none()
@@ -41,8 +42,8 @@ pub fn imported_provenance(row: &Row) -> bool {
 
 impl CodegenIndex {
     /// Set `seen_in_section` on the target's rows at `paths`, which the
-    /// section just written covers. Only ever set (J1). Returns how many
-    /// rows changed.
+    /// section just written covers. This never clears the flag. Returns how
+    /// many rows changed.
     pub fn mark_seen_in_section(
         &self,
         guard: &TargetLockGuard,
@@ -116,8 +117,8 @@ impl CodegenIndex {
     }
 
     /// `codegen discard`: delete each file at `paths` that the target's row
-    /// records, after a fresh, uncached hash equals the record (J5), and drop
-    /// its row. A file whose bytes differ, or whose row came from an import,
+    /// records, and drop its row. The delete needs a fresh, uncached hash that
+    /// equals the record. A file whose bytes differ, or whose row came from an import,
     /// is refused unless `force`. A pending row is always refused. `dry_run`
     /// changes nothing and reports what would happen.
     pub fn discard(

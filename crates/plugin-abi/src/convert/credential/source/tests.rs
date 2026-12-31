@@ -6,7 +6,7 @@ use super::*;
 use buffa::EnumValue;
 use serde_json::json;
 
-/// `v` as a plugin gets it today, and heph its answer: heph's own JSON.
+/// `v` after a round trip through heph's own JSON.
 fn today<T: serde::Serialize + serde::de::DeserializeOwned>(v: &T) -> T {
     serde_json::from_value(serde_json::to_value(v).expect("json")).expect("json")
 }
@@ -119,8 +119,8 @@ fn a_yield_that_says_nothing_or_twice_is_refused() {
 
 // ---- The calls with a context ----
 
-/// Each of the four calls: the context and the config arrive, and what lacks
-/// or can't be there is refused by the name of its own field.
+/// In each of the four calls, the context and the config arrive. The error for
+/// a missing or invalid part names the field.
 #[test]
 fn a_context_and_a_config_cross() {
     macro_rules! crosses {
@@ -243,7 +243,7 @@ fn acquired_message() -> pb::Acquired {
     acquired_to_pb(acquired(Some(ExpiryNote::Ttl), Some("d1"))).expect("out")
 }
 
-/// Material arrives as it does today, with where it came from.
+/// Material arrives whole, with where it came from.
 #[test]
 fn acquired_material_crosses() {
     let notes = NOTES.into_iter().map(Some).chain([None]);
@@ -263,16 +263,16 @@ fn acquired_material_crosses() {
     }
 }
 
-/// `Shown` says that it is there, so a missing token can be told from one
-/// that isn't shown.
+/// The debug text names the token without its value, so a reader can tell a
+/// hidden token from a missing one.
 #[test]
 fn hidden_material_still_shows_its_names() {
     let m = acquire_reply_to_pb(Acquired::Material(material())).expect("out");
     assert!(format!("{m:?}").contains("token"));
 }
 
-/// Different from today on purpose: today nothing can arrive that has no word
-/// here. The note is then left out, and the material counts as before.
+/// A newer plugin can send a note that this version does not know. The note is
+/// left out, and the material is still used.
 #[test]
 fn a_note_without_a_word_is_left_out() {
     let mut m = acquired_message();
@@ -309,7 +309,8 @@ fn acquired_material_that_lacks_something_is_refused() {
     );
 }
 
-/// What the user has to run is a list of commands, and never a text to split.
+/// What the user has to run is a list of commands, each a list of arguments. It
+/// is never a text to split.
 #[test]
 fn a_needed_login_crosses() {
     for (argv, reason) in [
@@ -348,7 +349,7 @@ fn sign_in_crosses() {
         "DescribeSignInRequest.config",
     );
 
-    // None at all, and one that keeps a state without a part, are two answers.
+    // No declaration and an empty declaration are two different answers.
     for d in [
         None,
         Some(SignInDecl::default()),
@@ -390,7 +391,7 @@ const TOKEN_ENDS: &str = "2026-09-08T10:41:00+00:00";
 fn report() -> SignInReport {
     let selection = |from| {
         let value = format!("{from:?}");
-        // An id twice stays, and the order too.
+        // Every selection has the same id: repeated ids and their order stay.
         ("role".to_owned(), Chosen { value, from })
     };
     SignInReport {
@@ -410,7 +411,8 @@ fn a_login_reply_crosses() {
     }
 }
 
-/// A login doesn't fail for it.
+/// An origin that this version does not know becomes [`ChoiceFrom::Other`]. It
+/// must not fail a login.
 #[test]
 fn a_choice_by_somebody_without_a_word_crosses() {
     let mut m = login_reply_to_pb(report());
@@ -472,8 +474,8 @@ fn a_login_reply_that_lacks_something_is_refused() {
 
 // ---- Times ----
 
-/// Different from today on purpose, where the text itself crosses: it is the
-/// same second, a part of one left out, in heph's own words for it.
+/// The message holds a time as a whole second, not as the source's text. What
+/// comes back is that second in heph's own format, without any fraction.
 #[test]
 fn a_time_is_the_second_it_is_in() {
     for (text, secs, back) in [
@@ -493,7 +495,7 @@ fn a_time_is_the_second_it_is_in() {
             1_788_882_060,
             "2026-09-08T15:41:00+00:00",
         ),
-        // A leap second is a part of the one before it.
+        // A leap second counts as part of the second before it.
         (
             "2016-12-31T23:59:60Z",
             1_483_228_799,
@@ -539,7 +541,8 @@ fn a_time_that_cannot_cross_is_refused() {
     );
 }
 
-/// The user has signed in by then. The other time stays.
+/// The user has already signed in when the times are sent, so a bad time must
+/// not fail the login. The other time stays.
 #[test]
 fn a_time_that_cannot_cross_is_not_known_and_fails_no_login() {
     // The last one is what Go prints for a time that was never set.
@@ -557,7 +560,6 @@ fn a_time_that_cannot_cross_is_not_known_and_fails_no_login() {
     }
 }
 
-/// The two times and nothing else say what they are of.
 #[test]
 fn the_times_of_a_session_do_not_change_places() {
     let life = Life {
@@ -634,7 +636,7 @@ fn surroundings_cross() {
         env_request_from_pb(pb::EnvRequest::default()),
         "EnvRequest.name is missing",
     );
-    // Set to nothing is not the same as not set.
+    // A variable that is set to an empty string is not the same as an unset one.
     for value in [Some(SECRET.to_owned()), Some(String::new()), None] {
         let m = sent(&env_reply_to_pb(value.clone()));
         hides(&m);
@@ -668,7 +670,7 @@ fn command() -> CommandRequest {
     }
 }
 
-/// Both ways to run a command, which have a message each.
+/// There are two ways to run a command, and each has its own message.
 #[test]
 fn a_command_crosses() {
     let bare = CommandRequest {
@@ -701,8 +703,8 @@ fn a_command_crosses() {
     );
 }
 
-/// Different from today on purpose, where the list crosses as it is: a
-/// process gets the same from both.
+/// heph's type has a list that can name a variable twice, and the message has a
+/// map. A process gets the same environment from both.
 #[test]
 fn the_last_of_a_name_holds_in_a_commands_environment() {
     let var = |name: &str, value: &str| (name.to_owned(), value.to_owned());
@@ -716,7 +718,7 @@ fn the_last_of_a_name_holds_in_a_commands_environment() {
     let m = sent(&run_interactive_request_to_pb(c.clone()));
     assert_eq!(run_interactive_request_from_pb(m).expect("back").env, holds);
 
-    // What a process that heph starts gets from the list today.
+    // What a process gets when it is started with the list itself.
     let mut process = std::process::Command::new("tool");
     process.envs(today(&c).env);
     let got = process.get_envs().map(|(name, value)| {
@@ -726,7 +728,8 @@ fn the_last_of_a_name_holds_in_a_commands_environment() {
     assert_eq!(got.collect::<Vec<_>>(), holds);
 }
 
-/// Different from today on purpose, where nanoseconds cross.
+/// heph's type holds nanoseconds and the message holds milliseconds, so the
+/// timeout is rounded up.
 #[test]
 fn a_timeout_is_never_shorter_than_asked_for() {
     for (timeout, ms) in [
@@ -764,7 +767,7 @@ fn how_a_command_ended_crosses() {
         CommandExit::Code(0),
         CommandExit::Code(-1),
         CommandExit::Signal(2),
-        // The time comes back to the nanosecond: it never left.
+        // The time comes back exact, because it is taken from the request.
         CommandExit::TimedOut(asked),
     ] {
         let m = sent(&run_interactive_reply_to_pb(e));
@@ -786,8 +789,7 @@ fn how_a_command_ended_crosses() {
     );
 }
 
-/// A wait for the user is a question with its options, each of them its own
-/// value whatever is in it.
+/// Each option is a value of its own, whatever characters are in it.
 #[test]
 fn a_choice_crosses() {
     let req = ChoiceRequest {
@@ -869,7 +871,7 @@ fn state_crosses() {
     let m = sent(&state_remove_request_to_pb(path));
     assert_eq!(state_remove_request_from_pb(m).expect("back"), path);
 
-    // An empty file is there.
+    // An empty file is not the same as no file.
     let secret = SECRET.as_bytes().to_vec();
     for content in [Some(secret.clone()), Some(vec![]), Some(vec![0xff]), None] {
         let m = sent(&state_read_reply_to_pb(content.clone()));

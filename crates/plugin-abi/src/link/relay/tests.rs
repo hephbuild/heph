@@ -1,6 +1,6 @@
-//! heph, a host and its guests, all in this process, over the real tables. The host opens a guest as heph's
-//! protocol has it: heph's root for the guest comes with the request, and the guest's goes with the
-//! reply.
+//! heph, a host and its guests, all in this process, over the real tables. The host opens a guest the way
+//! heph's protocol does: heph's root for the guest comes with the request, and the guest's root goes with
+//! the reply.
 #![allow(
     clippy::unwrap_in_result,
     reason = "the objects below are test code, though clippy only exempts #[test] functions"
@@ -47,7 +47,7 @@ struct Side {
     log: Mutex<Vec<String>>,
     kept: Mutex<Vec<Ref>>,
     gate: Mutex<(bool, Option<Waker>)>,
-    /// Hears of each future that waits at the gate.
+    /// Gets a message for each future that waits at the gate.
     waits: Sender<()>,
 }
 
@@ -102,7 +102,7 @@ impl Side {
             }
             gate.1 = Some(cx.waker().clone());
             drop(gate);
-            // A test that does not wait for it has let go of the other end.
+            // Fails when the test has dropped the receiver, because it does not wait for this.
             let _nobody = self.waits.send(());
             Poll::Pending
         })
@@ -382,7 +382,7 @@ fn an_object_comes_back_through_a_relay() {
     assert_eq!(heph.things(), 1, "the root of the host's own connection");
 }
 
-/// Of another guest, say. It is ended, and the guest hears nothing.
+/// For example, an object of another guest. The reference is ended, and the guest is not called.
 #[test]
 fn what_a_guest_never_sent_is_not_given_back_to_it() {
     let (host, heph, _waiting) = host();
@@ -441,7 +441,7 @@ fn a_dropped_call_ends_in_the_guest() {
     assert_eq!(guest.side.things(), 1);
 }
 
-/// The guest's thread wakes heph, and heph's the guest.
+/// The guest's side wakes a future that heph waits for, and heph's side one that the guest waits for.
 #[test]
 fn a_wake_from_another_thread_arrives() {
     let (host, heph, waiting) = host();
@@ -459,7 +459,7 @@ fn a_wake_from_another_thread_arrives() {
     }
 }
 
-/// From there nothing else may be sent, and the relay does not know which op is one.
+/// Only a one-way op may be sent from inside a call, and the relay does not know which ops are one-way.
 #[test]
 fn a_one_way_op_crosses_from_inside_a_call() {
     let (host, heph, _waiting) = host();
@@ -474,7 +474,7 @@ fn a_one_way_op_crosses_from_inside_a_call() {
     assert_eq!(heph.log(), ["called", "started"]);
 }
 
-/// `HEPH_GONE` would mean the host.
+/// The calls do not answer `HEPH_GONE`: that would mean that the host is gone.
 #[test]
 fn a_guest_that_is_gone_is_an_error_of_its_calls_alone() {
     let (host, heph, _waiting) = host();

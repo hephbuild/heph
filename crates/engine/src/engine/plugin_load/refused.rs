@@ -1,7 +1,7 @@
-//! The plugins that an engine was built without because they were refused, or
-//! failed to load. Only an engine that asks for it is
-//! ([`Engine::leave_out_refused_plugins`], [`Engine::leave_out_failed_plugins`]):
-//! any other fails, with every one of them in its error.
+//! The plugins that an engine was built without, because they were refused or
+//! failed to load. Only an engine that asks for it leaves plugins out
+//! ([`Engine::leave_out_refused_plugins`], [`Engine::leave_out_failed_plugins`]).
+//! Any other engine fails its load, with every one of them in its error.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -186,8 +186,8 @@ impl FailedPlugin {
     }
 }
 
-/// Which plugins that do not load are left out of an engine, which any other
-/// fails its load.
+/// Which plugins that do not load are left out of an engine. Any other plugin
+/// that does not load fails the engine's load.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum LeavesOut {
     #[default]
@@ -199,12 +199,12 @@ pub(crate) enum LeavesOut {
 }
 
 impl Engine {
-    /// From here on, a plugin that is refused is left out and kept in
-    /// [`Self::refused_plugins`], and the others load. For the commands that a
-    /// user gets out of it with, and no other: to `tool gc` the targets of such
-    /// a plugin would look like nobody's. A `url:` entry with no checksum is
-    /// left out too, unread, and kept nowhere. Anything else that is wrong with
-    /// a plugin stays an error.
+    /// After this call, a plugin that is refused is left out and kept in
+    /// [`Self::refused_plugins`], and the others load. Only the commands that a
+    /// user repairs the config with may call it: to `tool gc`, the targets of
+    /// such a plugin would look as if no plugin had them. A `url:` entry with no
+    /// checksum is left out too, unread, and kept nowhere. Anything else that is
+    /// wrong with a plugin stays an error.
     pub fn leave_out_refused_plugins(&mut self) {
         self.leaves_out = LeavesOut::Refused;
     }
@@ -328,8 +328,8 @@ impl NotLoaded {
         self.failed.push((at, FailedPlugin::builtin(name, why)));
     }
 
-    /// The manifest of the entry at `at` was not read, so whose it is cannot be
-    /// told.
+    /// The manifest of the entry at `at` was not read, so its plugin is not
+    /// known.
     pub(crate) fn unread(
         &mut self,
         at: usize,

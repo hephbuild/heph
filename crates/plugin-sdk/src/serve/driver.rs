@@ -1,4 +1,4 @@
-//! A driver, as heph asks it.
+//! Serves heph's calls to a driver.
 
 use super::call::{self, Stop};
 use super::components::Components;
@@ -33,8 +33,8 @@ pub(super) fn serve(driver: Arc<dyn ManagedDriver>, to: &mut Components<'_>) -> 
     to.add(decl, &driver::ABILITIES, entry.serve(to.features()))
 }
 
-/// What it says of itself in `create`'s reply. Where that fails, its schema is empty, and the rest as of
-/// a driver that says nothing.
+/// What the driver declares in the reply to `create`. If the author's code fails, the schema is empty
+/// and each other value is the default of the driver trait.
 fn decl(driver: &dyn ManagedDriver, of: &Component) -> pb::DriverDecl {
     let schema = of.says("schema", || driver.schema());
     let schema = schema.map(|schema| driver_schema_to_pb(&schema));
@@ -51,15 +51,14 @@ fn decl(driver: &dyn ManagedDriver, of: &Component) -> pb::DriverDecl {
     }
 }
 
-/// A driver, served.
 struct Served {
     driver: Held<Arc<dyn ManagedDriver>>,
-    /// As heph was told, which times a run by it.
+    /// The value that heph got in the reply to `create`. heph uses it to time a run.
     arms_run_clock: bool,
     of: Component,
 }
 
-// As a provider's: each method hands its work over before it first waits.
+// Each method hands its work to the plugin's runtime before its first `await`.
 impl driver::Driver for Served {
     type Abilities = ();
 
@@ -89,7 +88,7 @@ impl driver::Driver for Served {
         let def = request.target_def.into_option();
         let def = target_def_from_heph(def.context("ApplyTransitiveRequest.target_def")?);
         let def = def.context("ApplyTransitiveRequest.target_def")?;
-        // An absent one would add nothing, and read as success.
+        // Refuse an absent `transitive`: it would add nothing and look like a success.
         let sandbox = request.transitive.into_option();
         let sandbox = sandbox_from_pb(sandbox.context("ApplyTransitiveRequest.transitive")?);
         let sandbox = sandbox.context("ApplyTransitiveRequest.transitive")?;

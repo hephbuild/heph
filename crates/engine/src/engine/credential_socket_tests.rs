@@ -1,5 +1,5 @@
-//! The helper socket against a fake host (D6, D26): who may ask, what it
-//! answers with, and that it is gone when its run is.
+//! The helper socket against a fake host: who may ask, what it answers with,
+//! and that it is removed when its run ends.
 
 use super::*;
 use crate::engine::credential::{Acquired, CredentialCell, Rerun};
@@ -19,8 +19,8 @@ struct FakeHost {
     responded: AtomicUsize,
 }
 
-/// The chosen source, as a refresh re-runs it: mints `fresh`, optionally
-/// waiting for the test to let it finish.
+/// The chosen source, as a refresh runs it again. It mints `fresh`, and can
+/// wait until the test lets it finish.
 #[derive(Default)]
 struct Source {
     refreshes: AtomicUsize,
@@ -89,8 +89,8 @@ fn run_of(source: &Arc<Source>) -> FakeRun {
                     acquired_at: SystemTime::now(),
                     ..acquired(material("fresh", None))
                 })),
-                // The credential's own source failing in a refresh's
-                // flight, as the flight marks it (I-W6).
+                // The error that a refresh's flight gives when the
+                // credential's own source fails.
                 Some(Failure::Source) => Err(anyhow::anyhow!("the CLI exited 1: session expired")
                     .context(crate::engine::credential::AcquireFailed {
                         addr: credential,
@@ -225,8 +225,8 @@ async fn ask_off_thread(path: &Path, token: &str, presenter: &str) -> anyhow::Re
     Ok(String::from_utf8(out).expect("utf-8"))
 }
 
-/// Wrong token, another consumer's token and a foreign uid are refused, and
-/// the presenter is never reached: nothing is answered.
+/// A wrong token, another consumer's token and a foreign uid are refused, and
+/// the presenter is never reached.
 #[tokio::test]
 async fn socket_refuses_a_wrong_token_or_uid() {
     let root = short_root();
@@ -284,8 +284,9 @@ async fn socket_refuses_a_wrong_token_or_uid() {
     );
 }
 
-/// The run's frame owns the socket: it goes when the run exits, when it is
-/// cancelled (its task aborted), and when it is abandoned on a timeout.
+/// The run's frame owns the socket. The file is removed when the run exits,
+/// when it is cancelled (its task aborted), and when it is abandoned on a
+/// timeout.
 #[tokio::test]
 async fn helper_socket_is_unlinked_on_exit_cancel_and_timeout() {
     let root = short_root();
@@ -340,8 +341,8 @@ async fn helper_socket_is_unlinked_on_exit_cancel_and_timeout() {
     assert!(socket_files(root.path()).is_empty());
 }
 
-/// A file left at the name, by a process that died with this pid, is
-/// replaced rather than failing the bind.
+/// A dead process that had this pid can leave a file with the same name. The
+/// bind replaces it and does not fail.
 #[tokio::test]
 async fn a_stale_socket_file_is_replaced() {
     let root = short_root();
@@ -368,10 +369,10 @@ async fn a_stale_socket_file_is_replaced() {
     }
 }
 
-/// `$TMPDIR` is never consulted: the socket goes under [`SOCKET_ROOT`], and
-/// the longest name this process can give one fits the smaller `sun_path`
-/// (macOS's 104 bytes) for any uid. A root that would not fit is refused,
-/// naming the limit, never truncated.
+/// `$TMPDIR` is never used: the socket goes under [`SOCKET_ROOT`]. The longest
+/// name this process can give a socket fits the smaller `sun_path` (macOS's
+/// 104 bytes) for any uid. A root that would not fit is refused with an error
+/// that names the limit. The path is never truncated.
 ///
 /// [`SOCKET_ROOT`]: hexecrunner::session::SOCKET_ROOT
 #[test]
@@ -397,9 +398,9 @@ fn socket_path_fits_sun_path_with_a_long_tmpdir() {
     assert!(!long_root.exists(), "nothing is created for a refused root");
 }
 
-/// One socket per credentialed consumer however many credentials it presents,
-/// and at most [`MAX_CONNECTIONS`] connections served at once: the next waits
-/// for a slot rather than costing another descriptor.
+/// A consumer has one socket, however many credentials it presents. At most
+/// [`MAX_CONNECTIONS`] connections are served at once. The next one waits for
+/// a slot, and does not cost another descriptor.
 #[tokio::test]
 async fn socket_fds_are_bounded_by_credentialed_consumers() {
     let root = short_root();
@@ -431,7 +432,7 @@ async fn socket_fds_are_bounded_by_credentialed_consumers() {
         "connection {} was served with every slot taken",
         MAX_CONNECTIONS + 1
     );
-    // Another consumer's socket is not starved by this one.
+    // Another consumer's socket still answers.
     let token = other.add(entry("git", Arc::default(), material("o", None)));
     assert_eq!(
         ask_off_thread(other.path(), &token, "git")
@@ -450,10 +451,10 @@ async fn socket_fds_are_bounded_by_credentialed_consumers() {
     assert_eq!(answered, "answer:m2:");
 }
 
-/// A running target's helper is answered from what is valid, the cell's
-/// current material included, without a refresh. Nothing a fetch holds can
-/// make it wait: a fetch holds no lock on the cell (phase C's flights are
-/// keyed apart from `current`).
+/// A running target's helper is answered from valid material, the cell's
+/// current material included, without a refresh. A running fetch cannot make
+/// it wait: a fetch holds no lock on the cell, and its flights are kept apart
+/// from `current`.
 #[tokio::test]
 async fn valid_material_is_served_while_a_fetch_runs() {
     let root = short_root();
@@ -502,7 +503,7 @@ async fn valid_material_is_served_while_a_fetch_runs() {
     }
 }
 
-/// A command flight on `key` in `cell`, at its source and never ending.
+/// Start a command flight on `key` in `cell` whose source never ends.
 fn seed_running(cell: &CredentialCell, key: &str) {
     let _ = cell
         .flights
@@ -526,9 +527,8 @@ async fn the_request_body_reaches_the_presenter() {
     );
 }
 
-/// G12: a write operation is the presenter's to answer. The socket forwards
-/// it with its body like any other, and passes the presenter's (empty) answer
-/// through.
+/// The presenter answers a write operation. The socket forwards it with its
+/// body like any other, and passes the presenter's empty answer through.
 #[tokio::test]
 async fn a_write_operation_is_forwarded_to_the_presenter() {
     let root = short_root();
@@ -571,11 +571,10 @@ async fn lapsed_material_is_refreshed_once() {
     assert_eq!(source.refreshes.load(Ordering::SeqCst), 1);
 }
 
-/// D37, the helper half of `a_failed_refresh_is_not_rerun_per_call`: after
-/// one failed refresh, 100 concurrent and 100 serial helper calls during the
-/// same expiry run the source no more, and each fails fast naming the
-/// credential and the sign-in; once the store changes (a sign-in wrote it),
-/// the next call refreshes again.
+/// After one failed refresh, 100 concurrent and 100 serial helper calls during
+/// the same expiry do not run the source again. Each fails fast, and names the
+/// credential and the sign-in. Once a sign-in changes the store, the next call
+/// refreshes again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_refresh_is_not_rerun_per_call() {
     let root = short_root();
@@ -633,8 +632,9 @@ async fn a_failed_refresh_is_not_rerun_per_call() {
     assert_eq!(source.refreshes.load(Ordering::SeqCst), 1, "serial calls");
     assert_eq!(host.responded.load(Ordering::SeqCst), 0);
 
-    // A sign-in wrote the entry (material already past its point, so it is
-    // not adopted from the store): the next call refreshes, and is served.
+    // A sign-in writes the entry, so the next call refreshes and is served.
+    // The entry's material has already lapsed, so the refresh does not adopt
+    // it from the store.
     *source.fail.lock() = None;
     sign_in(root.path());
     assert_eq!(
@@ -659,9 +659,8 @@ fn sign_in(home: &Path) {
         .expect("put");
 }
 
-/// D37 re-arms on any store change, a failure included: a store that
-/// changed under a remembered failure runs the source once more, and a
-/// second failure is remembered against the new stamp.
+/// When the store changes after a remembered failure, the source runs once
+/// more. If it fails again, that failure is remembered too.
 #[tokio::test]
 async fn a_store_change_rearms_a_remembered_failure() {
     let root = short_root();
@@ -679,7 +678,7 @@ async fn a_store_change_rearms_a_remembered_failure() {
     ));
     // Each sign-in moves the entry's stamp and runs the source once more.
     // The store drops the lapsed entry when the refresh reads it, so the
-    // failure after it is remembered against no entry again.
+    // failure that follows is remembered with the stamp of a missing entry.
     for (step, (signs_in, refreshes)) in [(false, 1), (false, 1), (true, 2), (false, 2), (true, 3)]
         .into_iter()
         .enumerate()
@@ -698,8 +697,8 @@ async fn a_store_change_rearms_a_remembered_failure() {
     }
 }
 
-/// A cancelled refresh (D30) and a sign-in holding the credential lock (D33)
-/// are not the source failing: neither is remembered, and the next call
+/// A cancelled refresh, or a sign-in that holds the credential lock, does not
+/// mean that the source failed. Neither is remembered, and the next call
 /// refreshes.
 #[tokio::test]
 async fn a_cancelled_or_busy_refresh_is_not_remembered() {
@@ -730,8 +729,8 @@ async fn a_cancelled_or_busy_refresh_is_not_remembered() {
     }
 }
 
-/// The run ends while a helper waits on a refresh: the helper fails, naming
-/// why, rather than answering nothing.
+/// When the run ends while a helper waits on a refresh, the helper fails with
+/// the reason. Without this, the calling tool would get an empty answer.
 #[tokio::test]
 async fn a_helper_whose_socket_closes_mid_request_fails_loudly() {
     let root = short_root();
@@ -766,7 +765,7 @@ async fn a_helper_whose_socket_closes_mid_request_fails_loudly() {
     assert_eq!(host.responded.load(Ordering::SeqCst), 0);
 }
 
-/// Answers with the token once let through.
+/// Answers with the token once the test opens it.
 struct GatedHost {
     entered: tokio::sync::Semaphore,
     open: tokio::sync::Semaphore,
@@ -803,9 +802,9 @@ impl HelperHost for GatedHost {
     }
 }
 
-/// A run that ends while the presenter answers is sent no material: one
-/// whose hold closed gets the reason in its place, and a socket that is gone
-/// drops the call with the connection.
+/// A run that ends while the presenter answers is sent no material. If its
+/// live hold closed, the helper gets the reason instead. If the socket was
+/// dropped, the call ends with the connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_that_ends_while_the_presenter_answers_sends_no_material() {
     let root = short_root();

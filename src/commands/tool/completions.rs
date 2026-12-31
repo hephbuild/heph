@@ -29,11 +29,11 @@ pub const SHELLS: Shells<'static> = Shells(&[&Bash, &Elvish, &Fish, &Powershell,
 /// candidate ending in `:` is inserted with no space after it.
 ///
 /// Package completion offers `//pkg:`, `./sub:` and `../sib:`, each of which
-/// the user goes on to complete with a target name. clap's script suffixes
-/// only a candidate ending in `/` that way, so zsh closed the word after the
-/// `:` and the next `<TAB>` started a new argument. Bash needs no change (its
-/// script already sets `nospace` after `=`, `/` and `:`), and neither does fish
-/// (it adds no space after a `:`).
+/// the user goes on to complete with a target name. clap's script leaves the
+/// word open only after a candidate ending in `/`. With that script, zsh closes
+/// the word after the `:` and the next `<TAB>` starts a new argument. Bash
+/// needs no change (its script already sets `nospace` after `=`, `/` and `:`),
+/// and neither does fish (it adds no space after a `:`).
 ///
 /// Answering a completion request is clap's: [`EnvCompleter::write_complete`]
 /// delegates, so the escaping the script undoes is the one clap writes.

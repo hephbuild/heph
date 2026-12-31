@@ -1,12 +1,12 @@
 //! A `glob()` dep's cache key must cover *which path* holds *which bytes*.
 //!
-//! A consumer's `hashin` folds its def hash and the sorted hashouts of its
-//! input artifacts — no artifact names, no paths. A glob addr carries only the
-//! pattern, so each glob entry's hashout is the only place a matched file's
-//! path can reach the key. When it was a pure content hash, renaming a file
-//! (keeping its bytes) or swapping two files' contents left the sorted
-//! multiset unchanged, and the consumer served a result computed for a tree
-//! that no longer exists.
+//! A consumer's `hashin` covers its def hash and the sorted hashouts of its
+//! input artifacts. It has no artifact names and no paths. A glob addr has only
+//! the pattern, so the path of a matched file can reach the key only through
+//! the hashout of its glob entry. If that hashout covered only the content, the
+//! sorted hashouts would stay the same when a file is renamed, or when two
+//! files swap their contents. The consumer would then serve a result for a tree
+//! that does not exist any more.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -32,8 +32,8 @@ target(
 )
 "#;
 
-/// Run `//pkg:t` the way the *next* `heph` invocation would: a fresh engine
-/// over the same on-disk cache, so nothing in-memory carries over.
+/// Run `//pkg:t` as the *next* `heph` invocation would: with a fresh engine
+/// over the same on-disk cache, so nothing stays in memory from before.
 async fn run_fresh(ws: &Workspace) -> anyhow::Result<String> {
     let engine = ws.reopen()?;
     let rs = engine.new_state();
@@ -45,9 +45,9 @@ async fn run_fresh(ws: &Workspace) -> anyhow::Result<String> {
     Ok(common::artifact_string(&res))
 }
 
-/// Renaming a globbed file while keeping its bytes must re-run the consumer.
-/// `a_linux.go` → `a_darwin.go` under `*.go` is the real-world shape: same
-/// bytes, different meaning.
+/// A globbed file that is renamed and keeps its bytes must re-run the consumer.
+/// A real example is `a_linux.go` → `a_darwin.go` under `*.go`: the bytes are
+/// the same, but the meaning is different.
 #[tokio::test]
 async fn renaming_a_globbed_file_reruns_the_consumer() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -69,13 +69,13 @@ async fn renaming_a_globbed_file_reruns_the_consumer() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Swapping the contents of two globbed files leaves the multiset of content
-/// hashes unchanged; the consumer must still re-run.
+/// When two globbed files swap their contents, the set of content hashes stays
+/// the same. The consumer must still re-run.
 #[tokio::test]
 async fn swapping_two_globbed_files_contents_reruns_the_consumer() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    // Different lengths, so the walker's stat-based revalidation sees each
-    // rewrite even within one mtime tick.
+    // The lengths differ, so the walker, which compares stats, sees each
+    // rewrite even if the mtime does not change.
     ws.write_file("pkg/src/a.txt", "one");
     ws.write_file("pkg/src/b.txt", "three");
     ws.write_build_file("pkg", LISTING_BUILD);
@@ -94,12 +94,12 @@ async fn swapping_two_globbed_files_contents_reruns_the_consumer() -> anyhow::Re
     Ok(())
 }
 
-/// The go provider's source glob, through the real engine: rooted at the
-/// package (`<pkg>/**/*`) with its `.go`/module-file excludes. The fs driver
-/// compiles only the part past the literal prefix and matches it against the
-/// path with the prefix stripped, so this pins that the split is invisible: a
-/// near-miss sibling (`pkgx`), a same-named directory deeper in the tree
-/// (`other/pkg`) and excluded files stay out, and nested files stay in.
+/// The go provider's source glob, through the real engine. It is rooted at the
+/// package (`<pkg>/**/*`) and excludes `.go` and module files. The fs driver
+/// compiles only the part after the literal prefix, and matches it against the
+/// path without that prefix. This split must not change the result. A sibling
+/// with a similar name (`pkgx`), a directory with the same name deeper in the
+/// tree (`other/pkg`) and excluded files stay out. Nested files stay in.
 #[tokio::test]
 async fn package_rooted_glob_sources_exactly_its_own_tree() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -132,8 +132,8 @@ target(
     Ok(())
 }
 
-/// Waits up to 10s for `cond`: a request's data drops once the last task
-/// riding it lets go, which can trail the `drop` of its root handles.
+/// Waits up to 10s for `cond`. A request's data is dropped once the last task
+/// that uses it ends, which can be after the `drop` of its root handles.
 async fn eventually(cond: impl Fn() -> bool) -> bool {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while !cond() {
@@ -146,10 +146,10 @@ async fn eventually(cond: impl Fn() -> bool) -> bool {
 }
 
 /// The fs plugin memoizes a request's glob walks and compiled excludes under
-/// the request's id, in process-wide caches. Ending a request must drop its
-/// buckets — the engine reaches `pluginfs::forget_request` with the id the
-/// driver keyed them by — and only its own: a request still alive on the same
-/// engine keeps its memoized walk.
+/// the request's id, in process-wide caches. When a request ends, the engine
+/// must call `pluginfs::forget_request` with the id that the driver used as the
+/// key. That drops the entries of this request only: a request that is still
+/// alive on the same engine keeps its memoized walk.
 #[tokio::test]
 async fn an_ended_request_drops_its_glob_memos_and_a_live_one_keeps_them() -> anyhow::Result<()> {
     let ws = Workspace::new();

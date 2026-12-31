@@ -1,21 +1,18 @@
-//! `runner.json` — the file a runner target produces, and the only thing that
+//! `runner.json` is the file a runner target produces, and the only thing that
 //! decides how a target's command is rewritten.
 //!
-//! A runner is a *target*, because only a target has a hashout and only a
-//! hashout reaches a consumer's cache key without inventing a second hash
-//! component. Any driver can produce the file; a hand-written `text_file`
-//! target is a legitimate runner, which is what keeps this from being a
-//! plugin-only feature.
+//! A runner is a *target*, because only a target has a hashout, and only a
+//! hashout reaches a consumer's cache key without a second hash component. Any
+//! driver can produce the file. A hand-written `text_file` target is a valid
+//! runner, so a runner does not need a plugin.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The only `runner.json` schema version this host understands.
 ///
-/// Checked by exact match, not a range. The tree already has one version field
-/// that is written on every path and read on none (`RemoteManifest.version`);
-/// a version nobody enforces is decoration, and this one guards a file that
-/// decides where a build runs.
+/// Checked by exact match, not a range: this file decides where a build runs,
+/// so a version this host does not know must fail.
 pub const RUNNER_JSON_VERSION: u32 = 1;
 
 /// The name of the file a runner target must produce.
@@ -30,27 +27,26 @@ pub struct RunnerConfig {
 
     /// A digest of the environment this runner provides.
     ///
-    /// **This is the field the cache correctness of the whole feature rests
-    /// on.** A consumer keys on the runner target's *hashout* — the hash of
-    /// these bytes. A config that names only a reference (`{"root": "/x",
-    /// "profile": "ci"}`) is byte-identical after the environment it points at
-    /// changes, so the hashout does not move and every consumer serves results
-    /// built in the old environment. Declaring the digest in the file is what
-    /// makes the output change when the environment does.
+    /// **The cache is correct only if this field is.** A consumer keys on the
+    /// runner target's *hashout*, the hash of these bytes. A config that names
+    /// only a reference (`{"root": "/x", "profile": "ci"}`) keeps the same
+    /// bytes when the environment it points at changes. The hashout then does
+    /// not move, and every consumer serves results built in the old
+    /// environment. The digest in the file makes the output change when the
+    /// environment does.
     ///
-    /// It must be *derived*, never authored: hash the runner's own declared
-    /// inputs, or better, the resolved environment itself. A hand-written
-    /// runner with a copy-pasted fingerprint is a cache-poisoning foot-gun, so
-    /// the docs give a recipe and `heph inspect` surfaces the value.
+    /// It must be *derived*, never written by hand: hash the runner's own
+    /// declared inputs, or better, the resolved environment itself. A copied
+    /// fingerprint in a hand-written runner gives consumers wrong cache hits,
+    /// so the docs give a recipe and `heph inspect` shows the value.
     pub fingerprint: String,
 
     /// Which registered runner interprets `config`.
     ///
     /// A *name*, not an address: the address is what the consumer wrote and
-    /// what reaches the cache key; the name selects code. The indirection is
-    /// deliberate — it lets a hand-written `text_file` runner target name a
-    /// plugin's runner and get its mechanics without going through that
-    /// plugin's driver.
+    /// what reaches the cache key; the name selects code. This lets a
+    /// hand-written `text_file` runner target use a plugin's runner without
+    /// going through that plugin's driver.
     pub runner: String,
 
     /// Opaque to everything but the named runner, which validates its own
@@ -103,8 +99,8 @@ impl RunnerConfig {
 
 /// Configuration for the builtin `wrap` runner.
 ///
-/// A static rewrite, entirely data — which is why a wrap runner needs no plugin
-/// code at all.
+/// The rewrite is static and is only data, so a wrap runner needs no plugin
+/// code.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WrapConfig {
@@ -123,16 +119,14 @@ pub struct WrapConfig {
 
     /// Host environment variables pulled through at spawn time, by name.
     ///
-    /// **Unhashed, and named to say so.** In the exec driver `pass_env` means
-    /// "snapshotted at parse and hashed" while `runtime_pass_env` means "read
-    /// at run time, excluded from the key". A runner config is resolved at run
-    /// time, so a name list pulled at spawn has the latter semantics — offering
-    /// it as `pass_env` would read as hashed to anyone who knows this codebase
-    /// and silently inject ambient host state into every consumer's cache
-    /// entry.
+    /// **Unhashed, and the name says so.** In the exec driver `pass_env` means
+    /// "read at parse and hashed", and `runtime_pass_env` means "read at run
+    /// time, excluded from the key". These variables are read at spawn, so
+    /// only the second name is true. Under the name `pass_env` they would look
+    /// hashed, while host state silently reached every consumer's cache entry.
     ///
-    /// There is deliberately no hashed `pass_env` here: bake it into [`env`]
-    /// instead, where the runner target's hashout covers it.
+    /// There is no hashed `pass_env` here. Put the value into [`env`] instead,
+    /// where the runner target's hashout covers it.
     ///
     /// [`env`]: WrapConfig::env
     #[serde(default)]
@@ -158,8 +152,8 @@ mod tests {
         assert_eq!(cfg.fingerprint, "abc");
     }
 
-    /// The version must be enforced, not decorative — `RemoteManifest.version`
-    /// is the in-tree example of a field written everywhere and read nowhere.
+    /// Without this check, a file in a newer schema would be read with this
+    /// version's rules.
     #[test]
     fn an_unknown_version_is_rejected_by_name() {
         let err = RunnerConfig::parse(
@@ -194,8 +188,8 @@ mod tests {
         assert!(format!("{err:#}").contains("bogus"), "{err:#}");
     }
 
-    /// `pass_env` is deliberately absent from the wrap config: it would mean
-    /// the opposite of what it means in the exec driver.
+    /// The wrap config has no `pass_env`, because it would mean the opposite of
+    /// what it means in the exec driver.
     #[test]
     fn wrap_config_has_no_hashed_pass_env() {
         let err = serde_json::from_str::<WrapConfig>(r#"{"pass_env":["HOME"]}"#)

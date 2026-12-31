@@ -49,7 +49,8 @@ fn the_older_entry_is_enough() {
     assert_eq!(found(TWO, &new), (2, 2));
 }
 
-/// Also if it has the interface before this one: heph is what is too old.
+/// This holds also for a library that has the entry of the interface before the
+/// C layer: heph is too old, not the plugin.
 #[test]
 fn a_later_entry_only_needs_a_newer_heph() {
     let dir = Dir::new();

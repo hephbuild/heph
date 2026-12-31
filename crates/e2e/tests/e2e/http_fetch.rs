@@ -11,9 +11,9 @@ use std::io::{Read as _, Write as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A one-shot-per-request loopback HTTP server. Returns its base URL plus a
-/// counter of the requests it served — the whole point of caching a fetch is that
-/// the second build does not hit the network, and only the server can prove it.
+/// A loopback HTTP server that answers one request per connection, for at most
+/// `max_requests`. Returns its base URL and a counter of the requests it served.
+/// A cached fetch must not reach the network, and only the server can prove it.
 pub(crate) fn serve(body: &'static [u8], max_requests: usize) -> (String, Arc<AtomicUsize>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("addr"));
@@ -41,8 +41,8 @@ pub(crate) fn serve(body: &'static [u8], max_requests: usize) -> (String, Arc<At
 }
 
 const SCRIPT: &[u8] = b"#!/bin/sh\necho fetched-and-executed\n";
-/// Deliberately NOT `SCRIPT`'s sha256 (that is `74d5673…`) — the wrong checksum a
-/// tampered asset would hash to.
+/// Not the sha256 of `SCRIPT`, on purpose (that is `74d5673…`). To the driver,
+/// `SCRIPT` then looks like an asset that somebody changed.
 const WRONG_SHA: &str = "e11a1a5ba1b0f6d1a1e5d9b7e0a0f6e0a8b8e9e1e5f0a1b2c3d4e5f6a7b8c9d0";
 
 /// The `http_fetch` driver downloads a URL into a real target output: the fetched
@@ -81,8 +81,8 @@ target(
     Ok(())
 }
 
-/// A `sha256` mismatch fails the build — the fetched bytes never become an
-/// artifact, so a swapped remote asset cannot poison the cache.
+/// A `sha256` mismatch fails the build. The fetched bytes never become an
+/// artifact, so a replaced remote asset cannot get into the cache.
 #[tokio::test]
 async fn test_http_fetch_checksum_mismatch_fails_the_build() -> anyhow::Result<()> {
     let (url, _hits) = serve(SCRIPT, 2);
@@ -112,7 +112,7 @@ target(
 }
 
 /// The URL reads a declared param, so one target definition serves every
-/// platform — and each binds to its own URL (and its own cache entry).
+/// platform. Each platform has its own URL and its own cache entry.
 #[tokio::test]
 async fn test_http_fetch_url_reads_a_declared_param() -> anyhow::Result<()> {
     // Two args → two distinct URLs → two requests against the same target def.
@@ -151,8 +151,8 @@ target(
     Ok(())
 }
 
-/// Serve `body` to one request and hand back the `Authorization` header it
-/// carried (empty when none).
+/// Serves `body` to one request. The receiver gets the request's
+/// `Authorization` header, empty when there is none.
 fn serve_recording_auth(body: &'static [u8]) -> (String, std::sync::mpsc::Receiver<String>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("addr"));
@@ -226,8 +226,9 @@ target(
     Ok(())
 }
 
-/// A credential whose netrc names another host fails the fetch before the
-/// network, naming the host: never an anonymous request instead.
+/// A credential whose netrc names another host fails the fetch before any
+/// request, and the error names the host. The driver never sends an anonymous
+/// request instead.
 #[tokio::test]
 async fn test_http_fetch_with_credentials_for_another_host_fails() -> anyhow::Result<()> {
     let (url, hits) = serve(SCRIPT, 1);
@@ -274,9 +275,9 @@ target(
     Ok(())
 }
 
-/// A fetched binary consumed as a **tool** — the read-only, shared-stage path (what
-/// the go plugin's lint/format drivers use for heph-govet) — must still be
-/// executable in the consumer's sandbox.
+/// A fetched binary that is used as a **tool** must be executable in the
+/// consumer's sandbox. Tools are staged read-only from a shared stage, which is
+/// how the go plugin's lint and format drivers get `heph-govet`.
 #[tokio::test]
 async fn test_http_fetch_tool_is_executable_when_staged_read_only() -> anyhow::Result<()> {
     let (url, _hits) = serve(SCRIPT, 4);

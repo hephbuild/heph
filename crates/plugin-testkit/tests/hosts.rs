@@ -1,4 +1,4 @@
-//! What the author of a host tests it with: a guest on it, without the engine.
+//! Tests a host the way its author does: with a guest on it, without the engine.
 
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, ParamType};
@@ -16,7 +16,8 @@ use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Makes a function of each file in the directory of the entry: it answers with the file's text.
+/// Makes one function from each file in the directory of the entry. The function returns the file's
+/// text.
 struct Texts;
 
 impl Adapter for Texts {
@@ -112,9 +113,11 @@ impl Adapter for Keeps {
     }
 }
 
-/// A plugin with entries on two hosts. Whether this one is linked into heph or in a library, its guest has
-/// the same files with the same digests, which its driver may have in a def hash: a library of another
-/// host, one for each platform, is not among them.
+/// A guest gets the same files with the same digests, whether its host is linked into heph or loaded
+/// from a library. The guest's driver may put those digests into a def hash.
+///
+/// The plugin here also has a library that runs on another host. The guest does not get that library,
+/// because it differs on each platform.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guest_has_the_same_files_on_either_side_of_a_library() {
     let (home, dir) = (tempfile::tempdir(), tempfile::tempdir());

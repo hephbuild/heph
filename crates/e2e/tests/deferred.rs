@@ -7,16 +7,19 @@
 //! End-to-end coverage for deferred values: `${read://pkg:name}` in a driver
 //! option.
 //!
-//! These go through the real `Engine`, because what is being tested is the
-//! *wiring* — that the host's walk finds a reference wherever an author put it,
-//! that the edge it synthesizes is the right cell, that the producer's content
-//! reaches the consumer's key while the def stays pure, and that the value the
-//! driver ends up with is the bytes rather than the reference text.
+//! These go through the real `Engine`, because they test how the parts work
+//! together:
 //!
-//! The property that distinguishes this from every other build system's answer is
-//! in [`the_consumers_key_derives_from_the_producers_inputs`]: a change to the
-//! Terraform that *defines* a value re-runs the producer, and the consumer misses
-//! only if the value actually moved.
+//! - The host's walk finds a reference wherever an author put it.
+//! - The edge the host adds is hashed and staged as its kind requires.
+//! - The producer's content reaches the consumer's key, while the def holds only
+//!   the reference.
+//! - The driver gets the producer's bytes, not the reference text.
+//!
+//! A change to the Terraform that *defines* a value re-runs the producer, and the
+//! consumer misses only if the value changed. Two tests hold this:
+//! [`the_consumers_key_derives_from_the_producers_inputs`] and
+//! [`an_unchanged_value_leaves_the_consumer_hitting`].
 
 mod common;
 
@@ -48,9 +51,9 @@ async fn def_hash(engine: &Arc<heph::engine::Engine>, addr: &str) -> anyhow::Res
         .clone())
 }
 
-/// A producer whose value comes from a file it declares as a dep — the shape the
-/// documentation leads with, because it is the one that re-runs when the thing
-/// that *defines* the value changes and not otherwise.
+/// A producer whose value comes from a file it declares as a dep. The
+/// documentation shows this shape first, because it re-runs only when the file
+/// that *defines* the value changes.
 fn producer(name: &str, src: &str) -> String {
     format!(
         r#"target(name = "{name}-value", driver = "bash",
@@ -64,8 +67,8 @@ fn producer(name: &str, src: &str) -> String {
 // The value arrives
 // ---------------------------------------------------------------------------
 
-/// The case with no workaround today: `exec` mode has no shell, so a computed
-/// value cannot reach an argv through `$SRC_<GROUP>`.
+/// `exec` mode has no shell, so a computed value cannot reach an argv through
+/// `$SRC_<GROUP>`. Only a reference can put it there.
 #[tokio::test]
 async fn a_reference_in_exec_argv_becomes_the_producers_bytes() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -134,8 +137,8 @@ async fn surrounding_whitespace_is_trimmed_and_interior_whitespace_is_not() -> a
     Ok(())
 }
 
-/// A producer whose output is nothing but whitespace is empty, not a value —
-/// the trim must not turn "  \n" into a silently-accepted empty string.
+/// A producer whose output is only whitespace is empty, not a value. The trim
+/// must not turn "  \n" into an empty string that is accepted.
 #[tokio::test]
 async fn an_all_whitespace_output_is_empty_not_a_value() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -155,11 +158,11 @@ async fn an_all_whitespace_output_is_empty_not_a_value() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// `${src://…}` — the path, not the contents
+// `${src://…}`: the path, not the contents
 // ---------------------------------------------------------------------------
 
-/// The other kind: the sandbox *path* of a producer's artifact, which is
-/// `$SRC_<GROUP>` finally available in an exec argv and without a `deps` entry.
+/// `${src://…}` gives the sandbox *path* of a producer's artifact. It is the
+/// value of `$SRC_<GROUP>`, available in an exec argv and without a `deps` entry.
 #[tokio::test]
 async fn a_src_reference_resolves_to_the_staged_path() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -168,7 +171,7 @@ async fn a_src_reference_resolves_to_the_staged_path() -> anyhow::Result<()> {
         r#"target(name = "cfg", driver = "bash", out = "cfg.json", cache = False,
        run = ["printf '{\"a\":1}' > cfg.json"])"#,
     );
-    // exec mode: no shell, so this is the case with no workaround at all.
+    // exec mode has no shell, so nothing else can put the path in the argv.
     ws.write_build_file(
         "app",
         r#"target(name = "a", driver = "exec", out = "o.txt", cache = False,
@@ -182,9 +185,9 @@ async fn a_src_reference_resolves_to_the_staged_path() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `${src:}` and `$SRC_<GROUP>` are two spellings of one artifact, and they must
-/// agree — two answers on one machine would be a bug, and the FUSE sandbox
-/// redirects the root after the host has set it.
+/// `${src:}` and `$SRC_<GROUP>` are two spellings of one artifact, so they must
+/// give the same path. They can differ because the FUSE sandbox redirects the
+/// root after the host has set it.
 #[tokio::test]
 async fn a_src_reference_and_the_dep_group_give_the_same_path() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -203,8 +206,8 @@ async fn a_src_reference_and_the_dep_group_give_the_same_path() -> anyhow::Resul
     Ok(())
 }
 
-/// The third cell: staged like a `deps` edge, but the producer's `transitive`
-/// environment does **not** follow. Writing `${src://x:y}` asks for a path.
+/// A `${src://x:y}` edge is staged like a `deps` edge, but the producer's
+/// `transitive` environment does **not** follow. The reference asks for a path.
 #[tokio::test]
 async fn a_src_reference_does_not_import_the_producers_transitive_env() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -251,7 +254,7 @@ async fn a_src_reference_to_a_multi_file_producer_names_the_files() -> anyhow::R
     Ok(())
 }
 
-/// …and `|group` is how you narrow one, exactly as on a dep.
+/// `|group` narrows a producer with several outputs, exactly as on a dep.
 #[tokio::test]
 async fn a_src_reference_may_name_an_output_group() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -273,8 +276,8 @@ async fn a_src_reference_may_name_an_output_group() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A credential has no sandbox, so `${src:}` in one can never resolve — refused
-/// at the declaration rather than left to produce nothing.
+/// A credential has no sandbox, so `${src:}` in one can never resolve. It is
+/// refused at the declaration, instead of producing nothing.
 #[tokio::test]
 async fn a_src_reference_in_a_credential_is_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -294,7 +297,7 @@ async fn a_src_reference_in_a_credential_is_refused() -> anyhow::Result<()> {
 // ---------------------------------------------------------------------------
 
 /// A `template` var takes a reference, and the template sees the producer's
-/// bytes — beside a literal var, in one rendered file.
+/// bytes. A literal var works beside it in the same rendered file.
 #[tokio::test]
 async fn a_reference_in_template_vars_renders_the_producers_bytes() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -316,8 +319,8 @@ async fn a_reference_in_template_vars_renders_the_producers_bytes() -> anyhow::R
 
 /// `${resource:…}` is substituted in any deferrable field, a `template` var
 /// included: the rendered file holds the run's allotment (the default 1 cpu).
-/// A name that is not pool-shaped there is not heph's and renders as
-/// written; a pool-shaped one that is no pool is refused, as in any field.
+/// A name there that does not have the form of a pool name renders as written.
+/// One that has the form but names no pool is refused, as in any field.
 #[tokio::test]
 async fn a_resource_reference_in_template_vars_renders() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -357,8 +360,8 @@ target(name = "typo", driver = "template", src = file("conf.j2"), out = "typo",
     Ok(())
 }
 
-/// The rendered file follows the value, and the def does not: the def holds the
-/// reference, the input hash holds what the producer made of its inputs.
+/// The rendered file follows the value, and the def does not. The def holds the
+/// reference, and the input hash holds what the producer wrote.
 #[tokio::test]
 async fn a_template_re_renders_when_the_value_moves() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -394,12 +397,12 @@ async fn a_template_re_renders_when_the_value_moves() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The edge is `(hashed, not staged)`.
+/// The edge of a `${read://…}` is hashed and not staged.
 ///
-/// `runtime: true` would do two unwanted things: merge the *producer's*
-/// transitive tools, deps and env into every consumer, and stage its file into
-/// the consumer's sandbox. A credential target must not inherit Terraform's
-/// environment.
+/// `runtime: true` would do two unwanted things. It would merge the *producer's*
+/// transitive tools, deps and env into every consumer, and it would stage the
+/// producer's file into the consumer's sandbox. A credential target must not
+/// inherit Terraform's environment.
 #[tokio::test]
 async fn a_deferred_edge_is_hashed_and_not_staged() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -426,16 +429,16 @@ async fn a_deferred_edge_is_hashed_and_not_staged() -> anyhow::Result<()> {
         "the producer's environment must not reach the consumer"
     );
     assert_eq!(input.r#ref.r#ref.format(), "//infra:registry-value");
-    // The path through the config rides on the origin id, which is what lets
-    // `heph inspect deps` say *which field* wanted the edge.
+    // The origin id holds the path through the config, so `heph inspect deps`
+    // can say *which field* wanted the edge.
     assert!(input.origin_id.contains("run"), "{}", input.origin_id);
     Ok(())
 }
 
-/// **The def stays pure.** It holds the unresolved reference, which is what keeps
-/// `heph query` and `heph inspect def` from triggering a build — and it is why
-/// evaluation never blocks on one, the failure mode that made Nix forbid
-/// import-from-derivation in nixpkgs.
+/// The def holds the unresolved reference, so `heph query` and
+/// `heph inspect def` never trigger a build, and evaluation never waits for one.
+/// Nixpkgs forbids import-from-derivation because there evaluation does wait for
+/// builds.
 #[tokio::test]
 async fn the_def_holds_the_reference_and_resolving_it_builds_nothing() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -469,8 +472,8 @@ async fn the_def_holds_the_reference_and_resolving_it_builds_nothing() -> anyhow
         !counter.exists(),
         "resolving a def must not build the producer"
     );
-    // The positive control: without it this assertion cannot tell "the def did
-    // not build the producer" from "the producer could never have written there".
+    // Without this check, the assertion above cannot tell "the def did not build
+    // the producer" from "the producer could never have written there".
     ws.run("//app:a").await?;
     assert!(
         counter.exists(),
@@ -479,10 +482,9 @@ async fn the_def_holds_the_reference_and_resolving_it_builds_nothing() -> anyhow
     Ok(())
 }
 
-/// **The property no other build system has.** The consumer's key derives from
-/// what the value was *derived from*, not from the string — so a change to the
-/// producer's inputs that leaves the value alone is a hit, and one that moves it
-/// is a miss.
+/// The consumer's key covers the content the producer wrote, not the reference
+/// text. A change to the producer's inputs that changes the value is a miss, and
+/// the consumer's def hash does not move.
 #[tokio::test]
 async fn the_consumers_key_derives_from_the_producers_inputs() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -513,10 +515,8 @@ async fn the_consumers_key_derives_from_the_producers_inputs() -> anyhow::Result
     Ok(())
 }
 
-/// And the other half: a producer that re-runs but produces the same bytes leaves
-/// every consumer hitting. That is the difference between an edge and a string —
-/// Gradle's `ValueSource` re-running `git describe` invalidates the configuration
-/// cache every build; here it invalidates nothing unless the value moved.
+/// A producer that re-runs but produces the same bytes leaves every consumer
+/// hitting. The re-run invalidates nothing unless the value changed.
 #[tokio::test]
 async fn an_unchanged_value_leaves_the_consumer_hitting() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -547,8 +547,8 @@ async fn an_unchanged_value_leaves_the_consumer_hitting() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// The shape the feature invites: one value, many consumers. The producer builds
-/// once, and its bytes are read once.
+/// One value with many consumers is the common use. The producer builds once, and
+/// its bytes are read once.
 #[tokio::test]
 async fn many_consumers_of_one_producer_build_and_read_it_once() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -572,7 +572,7 @@ async fn many_consumers_of_one_producer_build_and_read_it_once() -> anyhow::Resu
         .collect();
     ws.write_build_file("app", &consumers);
 
-    // One request over all eight, which is what a build actually looks like.
+    // One request over all eight, as in a real build.
     let matcher = heph::htmatcher::Matcher::PackagePrefix("app".into());
     let results = ws.run_matcher(&matcher).await?;
     assert_eq!(results.len(), 8, "every consumer resolved");
@@ -612,14 +612,13 @@ async fn a_value_containing_a_reference_is_not_re_interpreted() -> anyhow::Resul
     Ok(())
 }
 
-/// A producer that fails takes its consumer down, naming the producer and
-/// showing its log — the same shape as any failing dependency, because that is
-/// what it is.
+/// A producer that fails also fails its consumer. The error names the producer
+/// and shows its log, as for any failing dependency.
 ///
-/// It is reached while computing the consumer's `hashin`, before anything
-/// substitutes, so the *field* that wanted it is not in this message. That is
-/// what `heph inspect deps` is for: the synthesized edge carries an `origin_id`
-/// naming the path through the config.
+/// The engine builds the producer while it computes the consumer's `hashin`,
+/// before it substitutes anything. The *field* that wanted the value is therefore
+/// not in this message. `heph inspect deps` shows it: the edge the host adds has
+/// an `origin_id` naming the path through the config.
 #[tokio::test]
 async fn a_failing_producer_names_itself_and_shows_its_log() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -641,7 +640,7 @@ async fn a_failing_producer_names_itself_and_shows_its_log() -> anyhow::Result<(
         "the producer's own output is the diagnostic: {msg}"
     );
 
-    // And the edge says which field wanted it.
+    // The edge says which field wanted it.
     let addr = heph::htaddr::parse_addr("//app:a")?;
     let def = Arc::clone(&ws.engine)
         .get_def(ws.engine.new_state(), &addr)
@@ -653,8 +652,9 @@ async fn a_failing_producer_names_itself_and_shows_its_log() -> anyhow::Result<(
         .find(|i| i.r#ref.r#ref.format() == "//infra:v")
         .map(|i| i.origin_id.clone())
         .expect("the edge exists");
-    // The kind is in the id, because one producer may be named by both, and
-    // the producer's index in the field, because one field may name several.
+    // The id holds the kind, because both kinds may name one producer. It also
+    // holds the producer's index in the field, because one field may name
+    // several.
     assert_eq!(origin, "option|read|run[1]|0", "{origin}");
     Ok(())
 }
@@ -720,11 +720,11 @@ async fn a_reference_in_a_graph_shaping_field_is_rejected() -> anyhow::Result<()
     Ok(())
 }
 
-/// `bash` mode is deferrable too, and the shell keeps every construct it had.
+/// `bash` mode is deferrable too, and every shell construct still works.
 ///
-/// The discriminator is the argument, not the kind name: a reference names an
-/// absolute address. `${read://a:b}` is an arithmetic error for a set `read` and
-/// `""` for an unset one — nobody writes it on purpose — while `${src:0:3}`,
+/// What makes a reference is its argument, an absolute address, not the kind
+/// name. In bash, `${read://a:b}` is an arithmetic error for a set `read` and
+/// `""` for an unset one, so nobody writes it on purpose. `${src:0:3}`,
 /// `${src::3}` and `${FOO:-d}` are real bash and are reproduced byte for byte.
 #[tokio::test]
 async fn a_bash_run_resolves_a_reference_and_leaves_every_shell_form_alone() -> anyhow::Result<()> {
@@ -749,7 +749,7 @@ async fn a_bash_run_resolves_a_reference_and_leaves_every_shell_form_alone() -> 
     Ok(())
 }
 
-/// And the PID idiom survives, because `$$` is not `${`.
+/// `$$`, the shell's PID, is left alone, because `$$` is not `${`.
 #[tokio::test]
 async fn a_bash_run_keeps_the_pid_idiom() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -767,9 +767,8 @@ async fn a_bash_run_keeps_the_pid_idiom() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Every shell construct has to survive being written in a deferrable field:
-/// heph expands nothing there, and a reservation that swallowed them would break
-/// BUILD files with nothing to do with this feature.
+/// heph leaves every shell construct in a deferrable field as it is. Expanding
+/// or refusing them would break BUILD files that use no reference.
 #[tokio::test]
 async fn an_unrelated_dollar_brace_still_works_everywhere() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -793,8 +792,8 @@ target(name = "e", driver = "exec", out = "o.txt", cache = False,
     Ok(())
 }
 
-/// A silently-empty value would reach the tool as an empty role, tag or registry.
-/// A stopped build is cheaper.
+/// An empty value would reach the tool as an empty role, tag or registry, with no
+/// error. A stopped build costs the user less.
 #[tokio::test]
 async fn an_empty_producer_output_fails_rather_than_substituting_nothing() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -813,8 +812,8 @@ async fn an_empty_producer_output_fails_rather_than_substituting_nothing() -> an
     Ok(())
 }
 
-/// Multi-line output is rejected rather than having its first line taken: a
-/// rejected surprise is cheaper than a silently wrong ARN.
+/// Multi-line output is rejected. Taking its first line could give a wrong ARN
+/// with no error.
 #[tokio::test]
 async fn a_multi_line_producer_output_is_rejected_not_truncated() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -835,8 +834,8 @@ async fn a_multi_line_producer_output_is_rejected_not_truncated() -> anyhow::Res
     Ok(())
 }
 
-/// Several outputs is ambiguous, and guessing is how a value silently becomes the
-/// wrong one. Name the groups and point at the fix.
+/// A producer with several outputs is ambiguous, and a guess could give the wrong
+/// value with no error. The error names the groups and the fix.
 #[tokio::test]
 async fn an_ambiguous_producer_names_its_groups() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -858,8 +857,8 @@ async fn an_ambiguous_producer_names_its_groups() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The bootstrap cycle a first-time author will hit: the producer needs the
-/// consumer. It must be named, not hung.
+/// A producer that needs its own consumer is a cycle that a new author will
+/// write. The build must name the cycle, not hang.
 #[tokio::test]
 async fn a_producer_that_needs_its_consumer_is_a_cycle_and_says_so() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -882,7 +881,7 @@ target(name = "consumer", driver = "exec", out = [], cache = False,
 }
 
 /// A reference to a target that does not exist is an ordinary resolution failure,
-/// which is one of the things making the producer a real node buys.
+/// because the producer is an ordinary node of the graph.
 #[tokio::test]
 async fn a_reference_to_a_missing_target_is_an_ordinary_resolution_failure() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -897,15 +896,15 @@ async fn a_reference_to_a_missing_target_is_an_ordinary_resolution_failure() -> 
 }
 
 // ---------------------------------------------------------------------------
-// The consumer the design was written for
+// Credentials
 // ---------------------------------------------------------------------------
 
-/// The motivating case: a credential's role ARN, which is not a constant — it
-/// differs per account, per environment, per developer sandbox, and it was
-/// already written down once in the Terraform that created the role.
+/// A credential's role ARN is not a constant. It differs per account, per
+/// environment and per developer sandbox, and the Terraform that created the role
+/// already holds it.
 ///
-/// This is also the shape a flat per-field schema could not describe: the
-/// reference sits three levels inside a list of maps.
+/// The reference is three levels inside a list of maps, which a flat per-field
+/// schema could not describe.
 #[tokio::test]
 async fn a_credential_presentation_reads_its_role_from_terraform() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -945,22 +944,19 @@ target(
     Ok(())
 }
 
-/// …and the producer reaches the **consumer's** key.
+/// The producer of a credential's deferred value reaches the **consumer's** key,
+/// as an ordinary hashed input of the consumer.
 ///
-/// This is the half the first implementation got wrong, and it is worth being
-/// precise about why. A credential's own `get_def` is never called on a build
-/// path — a reference resolves through `get_spec` + `parse_declaration` — so an
-/// edge appended to the credential's def would be resolved by nothing and reach
-/// no key at all. The ARN would then shape which account a target read from while
-/// every consumer's `hashin` stayed byte-identical: build against dev, edit the
-/// Terraform, build again, and the dev artifact is served as prod.
+/// An edge on the credential's own def would reach no key. A build never calls
+/// `get_def` on a credential: a reference to one resolves through `get_spec` and
+/// `parse_declaration`. The ARN would then select the account a target reads
+/// from, while every consumer's `hashin` stayed the same. Build against dev, edit
+/// the Terraform, build again, and the dev artifact is served as prod.
 ///
-/// So the producer rides to the consumer as an ordinary hashed input. The cost is
-/// over-invalidation — a role change rebuilds the targets that use it — which
-/// errs toward a spurious miss rather than a wrong build. It is also exactly why
-/// *material* stays on the other side of the line: material is unhashed because a
-/// target's output must be identical whichever identity produced it, which is not
-/// true of an ARN that selects an account.
+/// The cost is that a role change rebuilds the targets that use it. That is a
+/// miss that may be unnecessary, never a wrong build. Credential *material* stays
+/// unhashed, because a target's output must be identical whichever identity
+/// produced it. That is not true of an ARN that selects an account.
 #[tokio::test]
 async fn a_credentials_deferred_value_reaches_its_consumers_key() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -993,9 +989,8 @@ async fn a_credentials_deferred_value_reaches_its_consumers_key() -> anyhow::Res
     Ok(())
 }
 
-/// …while a credential change that carries *no* deferred value still reaches no
-/// consumer. The two together are the whole boundary: material is invisible to a
-/// key, a computed configuration value is not.
+/// A credential change that carries *no* deferred value reaches no consumer's key.
+/// A key never covers material, but it does cover a computed configuration value.
 #[tokio::test]
 async fn a_credential_change_with_no_deferred_value_still_rebuilds_nothing() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1027,8 +1022,7 @@ async fn a_credential_change_with_no_deferred_value_still_rebuilds_nothing() -> 
 // ---------------------------------------------------------------------------
 
 /// A reference in an `env` or `runtime_env` value reaches the process as the
-/// producer's bytes, in both modes — a value that comes in by name rather than
-/// by argv position.
+/// producer's bytes, in both modes.
 #[tokio::test]
 async fn a_reference_in_env_and_runtime_env_becomes_the_producers_bytes() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1064,8 +1058,8 @@ target(name = "b", driver = "bash", out = "o.txt", cache = False,
 }
 
 /// `runtime_env`'s text is outside the def hash, but a reference in it is still
-/// a hashed edge: the variable rebuilds when what it reads moves. The reference
-/// is not a way to sneak a computed value past the key.
+/// a hashed edge. The target rebuilds when what the variable reads changes, so a
+/// computed value cannot stay out of the key.
 #[tokio::test]
 async fn a_reference_in_runtime_env_moves_the_key_with_the_producer() -> anyhow::Result<()> {
     let ws = Workspace::new();

@@ -31,7 +31,7 @@ pub const DRIVER_NAME: &str = "asset_url";
 
 /// Bump to invalidate every resolved URL when what this driver writes changes.
 ///
-/// 2: the def hash no longer holds `src`'s address.
+/// Version 1 held `src`'s address in the def hash. Version 2 does not.
 const ASSET_URL_FORMAT_VERSION: u32 = 2;
 
 /// The dep input's origin id.

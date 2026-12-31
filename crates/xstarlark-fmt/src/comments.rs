@@ -1,17 +1,21 @@
-//! Comment re-association.
+//! Puts each comment back beside the code it belongs to.
 //!
-//! The Rust `starlark` parser discards comment tokens before building the AST,
-//! exposing them only as a flat, source-ordered list of spans via
-//! `AstModule::comments()`. The Go reference instead gets comments attached to
-//! each node (`.Before`/`.Suffix`/`.After`) for free.
+//! The Rust `starlark` parser discards comment tokens before building the AST.
+//! It exposes them only as a flat, source-ordered list of spans, through
+//! `AstModule::comments()`. In the Go reference (see the crate docs), the parser
+//! attaches comments to each node (`.Before`/`.Suffix`/`.After`).
 //!
-//! We bridge the gap with a position-driven cursor: comments are resolved to
-//! `(line, col, text)` once, then emitted lazily as the formatter walks the AST
-//! in source order. Standalone comments are flushed above the node they precede
-//! (`flush_before`), same-line comments become suffixes (`take_suffix`), and
-//! trailing comments are flushed either at a bracket close (`flush_list_close`,
-//! line-gated) or at a block dedent (`flush_block`, column-gated — the source
-//! column cleanly partitions nested trailing comments by depth).
+//! So this module resolves each comment to `(line, col, text)` once, and keeps a
+//! cursor into that list. The formatter walks the AST in source order and emits
+//! the comments it passes:
+//!
+//! - A comment on its own line goes above the node it precedes (`flush_before`).
+//! - A comment on the same line becomes a suffix (`take_suffix`).
+//! - A trailing comment inside brackets goes before the closing bracket,
+//!   selected by line (`flush_list_close`).
+//! - A trailing comment of a block goes at the end of the block, selected by
+//!   column (`flush_block`). The source column tells which of the nested blocks
+//!   it belongs to.
 
 use crate::printer::Printer;
 use crate::quote::format_comment;
@@ -27,8 +31,9 @@ struct Comment {
 pub(crate) struct CommentStore {
     items: Vec<Comment>,
     next: usize,
-    /// When measuring element widths we re-format expressions into a scratch
-    /// buffer; comment emission must be suppressed and must not consume.
+    /// Set while the formatter measures element widths, which formats
+    /// expressions into a scratch buffer. Comments must then be neither emitted
+    /// nor consumed.
     suppressed: bool,
 }
 
@@ -84,9 +89,9 @@ impl CommentStore {
     }
 
     /// Emit the next pending comment, advancing the cursor. A blank line is
-    /// inserted first when this comment was separated from the previously-emitted
-    /// one (`prev`) by a blank line in the source — so the grouping of adjacent
-    /// comment blocks (e.g. commented-out alternatives) is preserved.
+    /// inserted first when a blank line in the source separates this comment from
+    /// the previously emitted one (`prev`). This preserves the grouping of
+    /// adjacent comment blocks (e.g. commented-out alternatives).
     fn emit_next(&mut self, p: &mut Printer, prev: &mut Option<usize>) {
         let Some(c) = self.items.get(self.next) else {
             return;
@@ -102,10 +107,10 @@ impl CommentStore {
         self.next += 1;
     }
 
-    /// Seed the blank-line tracker for a trailing flush: a blank is wanted
-    /// before the first trailing comment when it is separated from the preceding
-    /// statement (`anchor`) — or the most recently emitted comment, whichever is
-    /// later in the source — by a blank line.
+    /// The line to pass as the first `prev` of a trailing flush: the preceding
+    /// statement (`anchor`) or the most recently emitted comment, whichever is
+    /// later in the source. A blank line between it and the first trailing
+    /// comment is then preserved.
     fn seed_prev(&self, anchor: Option<usize>) -> Option<usize> {
         let last_emitted = self
             .next
@@ -152,14 +157,14 @@ impl CommentStore {
         None
     }
 
-    /// Emit all pending comments above `close_line` — trailing comments inside a
-    /// bracketed list/call/dict before its closing delimiter.
+    /// Emit all pending comments above `close_line`: the trailing comments inside
+    /// a bracketed list/call/dict, before its closing delimiter.
     pub(crate) fn flush_list_close(&mut self, p: &mut Printer, close_line: usize) {
         self.flush_before(p, close_line);
     }
 
-    /// Emit pending comments indented at or deeper than `body_col` — the
-    /// trailing comments belonging to a block at this nesting level. When
+    /// Emit pending comments indented at or deeper than `body_col`: the trailing
+    /// comments that belong to a block at this nesting level. When
     /// `before_line` is set, only comments above that line are flushed (so a
     /// block's trailing comments don't reach into a following `elif`/`else`).
     /// `anchor` is the preceding statement's line, so a blank line between it and

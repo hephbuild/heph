@@ -67,7 +67,7 @@ pub fn build_lib_spec(
     };
 
     // .h headers next to the .s files plus sibling-package headers the asm
-    // `#include`s across the module — staged together in the `hdr` group.
+    // `#include`s across the module, staged together in the `hdr` group.
     let hdrs: Vec<String> = h_file_addrs
         .iter()
         .chain(extra_h_file_addrs.iter())
@@ -191,7 +191,7 @@ mod tests {
     }
 
     /// The toolchain is the driver's tool, declared from `go_version` in its
-    /// own parse: the spec deps on no SDK, in any mode.
+    /// own parse. So the spec has no SDK in its deps, in any mode.
     #[test]
     fn test_download_spec_deps_on_no_sdk() {
         for gotool in [V, crate::plugingo::toolchain::HOST, "//tc:go"] {

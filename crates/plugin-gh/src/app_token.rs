@@ -10,13 +10,13 @@
 //!    `repositories` and `permissions`.
 //!
 //! - **Probe**: the key's variable is set. No request, and no look at the key.
-//! - **Expiry**: GitHub's `expires_at` (an hour out). The host acquires again
-//!   once it nears, which runs all of the above again.
+//! - **Expiry**: GitHub's `expires_at`, one hour after the mint. The host
+//!   acquires again when it is near, which runs all of the above again.
 //! - **Never in heph's credential store**: the material derives from a host
-//!   variable, so it carries an [`env_digest`](Material::env_digest) (D22),
-//!   which the host refuses to persist. That is a digest of
-//!   the key's *public* half: it tells two keys apart, and the private key is
-//!   hashed nowhere.
+//!   variable, so it carries an [`env_digest`](Material::env_digest). The host
+//!   refuses to persist material that has one. That is a digest of the key's
+//!   *public* half: it tells two keys apart, and the private key is hashed
+//!   nowhere.
 //!
 //! The network rules are the `auth.http` source's: no redirect, no proxy, a
 //! bounded body, and no error quotes a header, a body or the key. A body is

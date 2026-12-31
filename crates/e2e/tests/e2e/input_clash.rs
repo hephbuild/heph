@@ -1,5 +1,5 @@
-//! Two inputs of one target that get in each other's way, through the real
-//! drivers and cache.
+//! Two inputs of one target whose paths clash, through the real drivers and
+//! cache.
 
 #![expect(
     clippy::panic_in_result_fn,

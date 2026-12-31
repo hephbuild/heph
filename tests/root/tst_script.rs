@@ -1,10 +1,10 @@
 //! `tst` must run both of its calls and fail if either did.
 //!
-//! The script lives in `devenv.nix` and has no test of its own otherwise: a
-//! regression to `|| true` would turn CI green over a red suite, and one back
-//! to `&&` would hide the doctests behind the first failing test again. Both are
-//! a one-word edit. This runs the script's own text against a stub `cargo` that
-//! records each call and fails the one it is told to.
+//! The script lives in `devenv.nix` and has no other test. With `|| true`
+//! between the calls, CI would pass over a failing suite. With `&&`, a failing
+//! test would hide the doctests. Either is a one-word edit. This test runs the
+//! script's own text against a stub `cargo` that records each call and fails the
+//! one it is told to.
 //!
 //! The calls are `cargo nextest run`, then `cargo test --doc`, because nextest
 //! does not run doctests.
@@ -16,7 +16,7 @@ use std::process::Command;
 /// Calls per `tst`: a nextest run and a doctest run.
 const CALLS: usize = 2;
 
-/// The body of `scripts.tst.exec`, with the lists Nix fills in filled in.
+/// The body of `scripts.tst.exec`, with values for the lists that Nix fills in.
 fn tst_script() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("devenv.nix");
     let devenv = std::fs::read_to_string(&path).expect("read devenv.nix");
@@ -107,8 +107,8 @@ fn each_pass_runs_nextest_then_the_doctests_of_the_same_scope() {
             .strip_prefix("test ")
             .unwrap_or_else(|| panic!("not a cargo test: {doc}"));
         assert!(doc_scope.contains("--doc"), "{doc}");
-        // The package selection is everything after the shared flags; the doc
-        // call must select at least what the nextest call did.
+        // The package selection is everything after the shared flags. The doc
+        // call must select at least what the nextest call selects.
         let selection = |call: &str| -> Vec<String> {
             call.split_whitespace()
                 .filter(|w| !w.starts_with("--no-") && *w != "--locked" && *w != "--doc")

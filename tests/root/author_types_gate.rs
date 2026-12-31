@@ -1,17 +1,20 @@
 //! Guards that a new field never breaks a plugin author's code.
 //!
 //! An author who takes a newer `plugin_sdk` should not have to edit anything.
-//! So each public type that they can name through `plugin_sdk` has to be able to
-//! grow: a struct that another crate can build with a literal, or an enum that
-//! another crate can match without a `_` arm, can't, and neither can a variant
-//! with fields that it can build or match in full. This reads the sources from
-//! `plugin_sdk`'s root, follows every `pub use` into heph's other crates, and
-//! fails on such a type.
+//! So each public type that they can name through `plugin_sdk` must be able to
+//! grow. Three things can't grow:
 //!
-//! heph's own crates are not authors: a new field has to be looked at wherever
-//! heph handles the type, and the compiler does that only while the type is
-//! exhaustive. They turn on the feature `in-tree`, which takes the attribute
-//! away; `plugin_sdk` never does (`the_sdk_is_what_an_author_sees`).
+//! - a struct that another crate can build with a literal,
+//! - an enum that another crate can match without a `_` arm,
+//! - a variant with fields that another crate can build or match in full.
+//!
+//! This test reads the sources from `plugin_sdk`'s root, follows every `pub use`
+//! into heph's other crates, and fails on such a type.
+//!
+//! heph's own crates are not authors. Wherever heph handles the type, someone must
+//! look at a new field, and the compiler points there only while the type is
+//! exhaustive. So heph's crates turn on the feature `in-tree`, which removes
+//! `non_exhaustive`. `plugin_sdk` never does (`the_sdk_is_what_an_author_sees`).
 //!
 //! What it doesn't see: a function whose signature changes, and a type that a
 //! public field has but that `plugin_sdk` doesn't name.
@@ -24,7 +27,7 @@ use syn::{
     UseTree, Visibility,
 };
 
-/// What an exhaustive type outside heph's tree is spelled with.
+/// The `cfg_attr` content of a type that is exhaustive only in heph's own tree.
 const IN_TREE: &str = r#"not(feature="in-tree"),non_exhaustive"#;
 
 /// The types that can't grow, each with why it never has to.
@@ -43,8 +46,9 @@ const CLOSED: &[(&str, &str)] = &[
 ];
 
 /// What `plugin_sdk` re-exports of other projects, each because a trait that
-/// authors implement has it in a signature, or needs it on its `impl`. So has
-/// the author of a relay, behind `unstable-relay`, the link's: those may change.
+/// authors implement has it in a signature, or needs it on its `impl`. The
+/// `plugin_abi::link` names are there for the author of a relay, behind the
+/// feature `unstable-relay`. Those may change.
 const THIRD_PARTY: &[&str] = &[
     "anyhow",
     "async_trait::async_trait",
@@ -484,8 +488,7 @@ fn every_type_that_an_author_sees_can_grow() {
 }
 
 /// The lines of `manifest` that an author's build reads: its `[dependencies]`,
-/// for each platform too. With `dev`, those that the crate's own tests read as
-/// well.
+/// including those of one platform. With `dev`, also the `[dev-dependencies]`.
 fn dependency_lines(manifest: &str, dev: bool) -> impl Iterator<Item = &str> {
     let mut here = false;
     manifest.lines().filter(move |line| {
@@ -496,8 +499,9 @@ fn dependency_lines(manifest: &str, dev: bool) -> impl Iterator<Item = &str> {
     })
 }
 
-/// No crate of an author's build turns `in-tree` on, nor of their tests' (as
-/// `plugin-testkit` does), and `plugin_sdk` names what it has one by one.
+/// No crate that an author or their tests build turns `in-tree` on.
+/// `plugin-testkit` does turn it on, so `plugin-example` must not depend on it.
+/// `plugin_sdk` lists its public names one by one.
 #[test]
 fn the_sdk_is_what_an_author_sees() {
     let author = repo_root()

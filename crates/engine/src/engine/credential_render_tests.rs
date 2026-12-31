@@ -1,7 +1,7 @@
 //! A rewrite of a run's credential files asks its presenters without the
-//! files' lock: what another rewrite, a teardown and a presenter that never
-//! answers do meanwhile. The presenter is held at a gate the test opens, so
-//! each test picks the moment.
+//! files' lock. These tests cover what another rewrite, a teardown and a
+//! presenter that never answers do meanwhile. The presenter is held at a gate
+//! that the test opens, so each test picks the moment.
 
 use super::gate_tests::{At, Gate, engine_with};
 use super::rewrite_tests::{FIXTURE_PLUGIN, cred, file_of, held, token};
@@ -13,16 +13,16 @@ use hplugin::credential::{
 use parking_lot::Mutex;
 use std::time::Duration;
 
-/// How soon what must not wait for a held presenter has to end: well under
-/// [`RENDER_BOUND`], which would end the presenter's call on its own.
+/// The time limit for what must not wait for a held presenter. It is well
+/// under [`RENDER_BOUND`], which would end the presenter's call on its own.
 const PROMPT: Duration = Duration::from_secs(10);
 
 /// The token [`Shared`] refuses to render.
 const REFUSED: &str = "s3cret-refused";
 
-/// `acme.shared`: a file of each credential's own and one document that
-/// every credential of the consumer is merged into, a line each. The call
-/// its gate is in waits there when what it is asked to render holds `holds`.
+/// `acme.shared`: a file of each credential's own, and one document that
+/// every credential of the consumer is merged into, one line each. The call
+/// that has the gate waits there when what it must render contains `holds`.
 struct Shared {
     gate: Arc<Gate>,
     holds: &'static str,
@@ -111,8 +111,8 @@ struct Harness {
     _home: hcore::fsutil::TempDir,
 }
 
-/// A test that fails leaves no thread waiting at the gate or merging
-/// without end, which the runtime's shutdown would wait for.
+/// A failed test must leave no thread that waits at the gate or merges
+/// without end: the runtime's shutdown would wait for it.
 impl Drop for Harness {
     fn drop(&mut self) {
         self.presenter.gate.set_open(true);
@@ -250,8 +250,8 @@ fn replaced(written: anyhow::Result<FilesWritten>) -> Vec<String> {
 }
 
 /// While `a`'s presenter waits, `b` is rewritten. `a`'s document is then
-/// merged from `b`'s new section, never written with its old one, though
-/// nothing of `a`'s own changed; and it is written once.
+/// merged from `b`'s new section and never written with its old one, though
+/// nothing of `a`'s own changed. The document is written once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_document_whose_neighbour_changed_meanwhile_is_merged_again() {
     for (at, merges_of_a) in [(At::Present, 1), (At::Merge, 2)] {
@@ -282,9 +282,9 @@ async fn a_document_whose_neighbour_changed_meanwhile_is_merged_again() {
     }
 }
 
-/// The run ends while a presenter is asked: teardown does not wait for it,
-/// the call is dropped, nothing of the rewrite is written, and no presenter
-/// is asked afterwards.
+/// When the run ends while a presenter is asked, teardown does not wait for
+/// it. The call is dropped, nothing of the rewrite is written, and no
+/// presenter is asked afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn teardown_does_not_wait_for_a_presenter() {
     for at in [At::Present, At::Merge] {
@@ -312,9 +312,9 @@ async fn teardown_does_not_wait_for_a_presenter() {
     }
 }
 
-/// A presenter that never answers fails its rewrite at the bound, as one
-/// that failed does: the old files stay, the error names it and holds no
-/// material, and the next rewrite is not kept waiting.
+/// A presenter that never answers fails its rewrite at the bound, with the
+/// same result as a presenter that fails. The old files stay, the error names
+/// the presenter and holds no material, and the next rewrite does not wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_presenter_that_never_answers_fails_the_rewrite() {
     for at in [At::Present, At::Merge] {
@@ -341,9 +341,9 @@ async fn a_presenter_that_never_answers_fails_the_rewrite() {
     }
 }
 
-/// A rewrite nobody waits for any more goes on by itself. Overtaken by one
-/// with newer material, it writes nothing: old material never replaces new.
-/// One that failed overtakes nothing.
+/// A rewrite goes on by itself when its caller stops waiting. If a rewrite
+/// with newer material overtakes it, it writes nothing: old material never
+/// replaces new. A rewrite that failed overtakes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_overtaken_rewrite_writes_nothing() {
     for at in [At::Present, At::Merge] {
@@ -370,11 +370,12 @@ async fn an_overtaken_rewrite_writes_nothing() {
     }
 }
 
-/// Each time `a`'s document is merged, a rewrite of `b` lands first, so what
-/// `a` merged is outdated again. Both end: `b` lands every time, and `a`
-/// lands with `b`'s last section once `b` keeps still, or fails after
-/// [`MERGE_ROUNDS`] more merges. That failure is no presenter's, so the run
-/// tries the files again after the floor, and then they land.
+/// Each time `a`'s document is merged, a rewrite of `b` is written first, so
+/// what `a` merged is outdated again. Both rewrites end. `b` is written every
+/// time. `a` is written with `b`'s last section once `b` stops changing, or
+/// fails after [`MERGE_ROUNDS`] more merges. No presenter caused that
+/// failure, so the run tries the files again after the floor, and then they
+/// are written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rewrites_that_keep_changing_under_each_other_end() {
     for (rewrites_of_b, lands) in [(3, true), (MERGE_ROUNDS, true), (usize::MAX, false)] {
@@ -425,9 +426,9 @@ async fn rewrites_that_keep_changing_under_each_other_end() {
     }
 }
 
-/// Ending a run drops the presenter call its rewrite waits for before the
-/// files' removal is queued on the blocking pool, whose jobs other runs'
-/// rewrites may all be holding.
+/// Ending a run first drops the presenter call that its rewrite waits for,
+/// and then queues the files' removal on the blocking pool. The rewrites of
+/// other runs may hold every thread of that pool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ending_run_drops_its_presenter_before_the_removal() {
     // Dropped after the harness, which opens the gate: a removal is never

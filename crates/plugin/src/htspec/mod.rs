@@ -9,14 +9,15 @@
 //! the parser and the LSP schema cannot drift.
 //!
 //! Field/value types implement [`FromSpecValue`] in one of four ways:
-//!   * the primitive + container impls below (`String`, `bool`, `u32`,
-//!     `NonZeroU64`, `Vec<String>`, the two `HashMap` shapes) — several are themselves unions
-//!     (e.g. `string | list[string]`), reusing `hcore::htvalue::parse_*`;
-//!   * `#[derive(SpecStruct)]` — a nested object with well-known keys
+//!   * the primitive and container impls below (`String`, `bool`, `u32`,
+//!     `NonZeroU64`, `Vec<String>`, the two `HashMap` shapes). Several are
+//!     themselves unions (e.g. `string | list[string]`) and reuse
+//!     `hcore::htvalue::parse_*`;
+//!   * `#[derive(SpecStruct)]`: a nested object with well-known keys
 //!     (`map[...]`);
-//!   * `#[derive(SpecEnum)]` — a string-valued enum;
-//!   * `#[derive(SpecUnion)]` — a value accepting one of several shapes; or a
-//!     hand-written impl for a bespoke shape (see [`TargetSpecCache`], the
+//!   * `#[derive(SpecEnum)]`: a string-valued enum;
+//!   * `#[derive(SpecUnion)]`: a value accepting one of several shapes; or a
+//!     hand-written impl for any other shape (see [`TargetSpecCache`], the
 //!     shared `cache` attribute).
 
 use anyhow::Context as _;
@@ -31,14 +32,14 @@ pub use htspec_derive::{Spec, SpecEnum, SpecStruct, SpecUnion};
 mod cache;
 pub use cache::{KEY_ON_INPUTS, KEY_ON_OUTPUT, TargetSpecCache, parse_cache_history};
 
-// The `Spec` derive macro emits `crate::htspec::DriverField` / `DriverSchema`
-// (portable across the monolith re-export and this crate). Re-export them here
-// so those expansions resolve wherever the macro is used.
+// The `Spec` derive macro emits `crate::htspec::DriverField` / `DriverSchema`.
+// Re-export them here so that those expansions resolve in this crate and in
+// every crate that re-exports `htspec` at its root.
 pub use crate::driver::{DriverField, DriverSchema};
 
 /// Context the `Spec` derive puts on a field's parse error: which option of
-/// the spec's config failed, so a diagnostic can point at it (D3).
-/// Displays as the derive always has, ``parse `key` ``.
+/// the spec's config failed, so a diagnostic can point at it.
+/// Displays as ``parse `key` ``.
 #[derive(Debug, Clone, Copy)]
 pub struct OptionContext {
     pub key: &'static str,
@@ -54,11 +55,11 @@ impl std::error::Error for OptionContext {}
 
 /// The error the `Spec` derive gives a config holding options it does not
 /// know (`keys`, sorted), with the options it does (`known`, in field order)
-/// so the error can suggest the nearest (D4).
+/// so the error can suggest the nearest.
 ///
 /// Its text carries the suggestion and the valid options inline, as
-/// `unknown option `dep`; did you mean `deps`? (valid options: deps, out)`:
-/// a cdylib driver's error crosses the plugin seam as text only. A host that
+/// `unknown option `dep`; did you mean `deps`? (valid options: deps, out)`,
+/// because this error of a cdylib driver reaches heph as text only. A host that
 /// holds the type builds a [`Diagnostic`](hcore::diagnostic::Diagnostic) from
 /// [`UnknownOptions::message`] and [`UnknownOptions::hints`] instead.
 #[derive(Debug, Clone)]
@@ -162,9 +163,9 @@ pub fn error_option(e: &anyhow::Error) -> Option<&str> {
 }
 
 /// What a `#[derive(Spec)]` struct knows about its own fields, for code that
-/// must name them as `'static` strings (a function signature's
+/// must name them as `'static` strings: a function signature's
 /// [`Param`](hcore::htvalue::signature::Param) borrows its name for
-/// `'static`, while a [`DriverField`] owns its own, as the plugin ABI wants).
+/// `'static`, while a [`DriverField`] owns its name.
 /// Implemented by the derive; see `hplugin::function::spec_params`.
 pub trait SpecFields {
     /// Each field's key, in field order: the literals the derive read them
@@ -176,8 +177,8 @@ pub trait SpecFields {
 }
 
 /// A type parsable from a spec's config [`Value`] that also describes its own
-/// accepted shape. Implemented for the primitive + container shapes specs use;
-/// implement it by hand (or via `#[derive(SpecUnion)]`) for bespoke union types.
+/// accepted shape. Implemented for the primitive and container shapes specs use;
+/// implement it by hand (or via `#[derive(SpecUnion)]`) for other union types.
 pub trait FromSpecValue: Sized {
     /// Parse a present config value into this type.
     fn from_spec_value(v: &Value) -> anyhow::Result<Self>;
@@ -189,25 +190,22 @@ pub trait FromSpecValue: Sized {
 /// Reject a value that carries a deferred reference in a field that cannot take
 /// one.
 ///
-/// This is where per-field safety lives, and it is why a driver needs no
-/// per-field annotation. Reserving the kinds inside the shared decoder means a
-/// reference in `out`, `deps`, `name`, a glob or an address filter is a parse
-/// error in every driver at once — and [`Deferred`](crate::driver::Deferred) is
-/// simply the one type that accepts one.
+/// The shared decoders of the string types call this, so a driver needs no
+/// per-field annotation. A reference in `out`, `deps`, `name`, a glob or an
+/// address filter is a parse error in every driver. Only
+/// [`Deferred`](crate::driver::Deferred) accepts one.
 ///
-/// It closes the reverse direction for free too: if a driver ever changes a field
-/// back from `Deferred<String>` to `String`, a spec containing a reference (e.g.
-/// in the buildfile provider's BUILD file) fails loudly instead of silently
-/// using the literal.
+/// If a driver changes a field from `Deferred<String>` to `String`, a spec
+/// containing a reference (e.g. in the buildfile provider's BUILD file) fails
+/// with an error. Without this check the field would silently use the literal.
 ///
-/// Only the kinds heph actually **resolves** are reserved —
-/// [`DEFERRED_KINDS`](hcore::template::DEFERRED_KINDS): `read`, `runtime_read`,
-/// `src`, `resource` and `endpoint`. `${FOO:-default}`, `${OUT}`, `${src:0:3}` (bash substring expansion),
-/// `${env:FOO}` (several tools' own template syntax) and `sed 's/${/X/'` all have
-/// to survive being written in an ordinary field: heph expands none of them, so
-/// none can be *misread* as something it does, and a reservation that swallowed
-/// them would break specs (e.g. BUILD files) with nothing to do with this
-/// feature.
+/// Only the kinds heph **resolves** are reserved
+/// ([`DEFERRED_KINDS`](hcore::template::DEFERRED_KINDS)): `read`, `runtime_read`,
+/// `src`, `resource` and `endpoint`. An ordinary field must still accept
+/// `${FOO:-default}`, `${OUT}`, `${src:0:3}` (bash substring expansion),
+/// `${env:FOO}` (several tools' own template syntax) and `sed 's/${/X/'`. heph
+/// expands none of them, and refusing them would break specs (e.g. BUILD files)
+/// that do not use deferred values.
 pub fn reject_deferred_reference(s: &str) -> anyhow::Result<()> {
     let Some(r) = hcore::template::first_deferred_ref(s) else {
         return Ok(());
@@ -298,15 +296,15 @@ impl FromSpecValue for crate::driver::MaxAgeLocal {
     }
 }
 
-/// Any decodable type becomes optional for free: absent or null is `None`.
+/// Any decodable type can be optional: absent or null is `None`.
 ///
-/// Blanket rather than one impl per `Option<T>`, so a nested config struct can
-/// have an optional field without the leaf type having to know about it.
+/// This is one blanket impl rather than one per `Option<T>`, so a nested config
+/// struct can have an optional field with no code for it in the leaf type.
 impl<T: FromSpecValue> FromSpecValue for Option<T> {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
-        // `T::from_spec_value` carries whatever gate `T` has — for `String` that
-        // is the deferred-reference reservation — so an optional field is
-        // protected by exactly the same rule as a required one, for free.
+        // `T::from_spec_value` applies the checks of `T` (for `String`, the
+        // refusal of a deferred reference), so an optional field follows the
+        // same rule as a required one.
         match v {
             Value::Null() => Ok(None),
             other => Ok(Some(T::from_spec_value(other)?)),
@@ -321,9 +319,8 @@ impl<T: FromSpecValue> FromSpecValue for Option<T> {
 /// A `{name: value}` map that keeps its keys in order.
 ///
 /// Strict where [`HashMap<String, String>`] is lenient: a bare string does not
-/// become `{"": s}`. The ordered form is used where the map *is* the document —
-/// a credential presentation's `env`, say — and a nameless entry has no meaning
-/// there.
+/// become `{"": s}`. The ordered form is for a map in which an entry without a
+/// name has no meaning, such as the `env` of a credential presentation.
 impl FromSpecValue for std::collections::BTreeMap<String, String> {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
         ordered_map(v, "{string: string}", String::from_spec_value)
@@ -336,10 +333,9 @@ impl FromSpecValue for std::collections::BTreeMap<String, String> {
 
 /// The same map, whose **values** may carry a deferred reference.
 ///
-/// This is the whole of what makes a field deferrable — the difference between
-/// a credential's `present.env`, where heph substitutes, and its `audience`,
-/// where the text would reach the tool verbatim, is one type parameter rather
-/// than a rule someone follows.
+/// The type parameter alone makes a field deferrable. heph substitutes in a
+/// credential's `present.env`, which has this type. It does not in the
+/// credential's `audience`, where the text would reach the tool verbatim.
 impl FromSpecValue for std::collections::BTreeMap<String, crate::driver::Deferred<String>> {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
         ordered_map(
@@ -357,8 +353,8 @@ impl FromSpecValue for std::collections::BTreeMap<String, crate::driver::Deferre
 /// A `{name: [string]}` map, keys required and order kept.
 ///
 /// Strict where [`HashMap<String, Vec<String>>`] is lenient about the *map*: a
-/// bare string or list does not become `{"": …}`, because here the key carries
-/// meaning (a platform, say) that cannot be defaulted. Each *value* takes
+/// bare string or list does not become `{"": …}`, because the key has a meaning
+/// (a platform, for example) that has no default. Each *value* takes
 /// either shape, as every list field does, and the type names both.
 impl FromSpecValue for std::collections::BTreeMap<String, Vec<String>> {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
@@ -377,9 +373,9 @@ impl FromSpecValue for std::collections::BTreeMap<String, Vec<String>> {
 /// A `{string: T}` map, keys checked and order preserved. `expected` is the
 /// shape the error names when `v` is not a map.
 ///
-/// Keys are never templates in any driver — the host's walk does not recurse
+/// Keys are never templates in any driver. The host's walk does not recurse
 /// into them, so a reference there would never be substituted and would become a
-/// variable literally named `${read://a:b}`. Refused here rather than per
+/// variable literally named `${read://a:b}`. This function refuses it for every
 /// driver.
 fn ordered_map<T>(
     v: &Value,
@@ -401,11 +397,9 @@ fn ordered_map<T>(
 
 /// The one field type that accepts a deferred reference.
 ///
-/// `spec_param_type` stays [`ParamType::String`] deliberately: to a spec's
-/// author (e.g. a BUILD file's) and to a language server this *is* a string
-/// field, and it accepts every string it
-/// did before. What changed is only that one more kind of string now means
-/// something.
+/// `spec_param_type` is [`ParamType::String`] on purpose: to a spec's author
+/// (e.g. a BUILD file's) and to a language server this *is* a string field. It
+/// accepts every string that a `String` field accepts, and a reference too.
 impl FromSpecValue for crate::driver::Deferred<String> {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
         let s = parse_string(v)?
@@ -418,8 +412,7 @@ impl FromSpecValue for crate::driver::Deferred<String> {
     }
 }
 
-/// Opts into references, so no reservation applies: this is one of the two types
-/// that accept one.
+/// The list form of a field that accepts references, so nothing is refused.
 impl FromSpecValue for Vec<crate::driver::Deferred<String>> {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
         Ok(parse_strings(v)?
@@ -450,7 +443,7 @@ impl FromSpecValue for u32 {
             Value::Uint(u) => i128::from(*u),
             _ => anyhow::bail!("invalid: expected int, got: {}", v.render()),
         };
-        // Said in a spec author's words: `u32` is not a type they wrote.
+        // The message names no `u32`: a spec's author does not know that type.
         u32::try_from(n).map_err(|_e| {
             anyhow::anyhow!(
                 "invalid: expected a non-negative integer of at most {}, got: {n}",
@@ -559,9 +552,8 @@ impl FromSpecValue for std::collections::HashMap<String, String> {
 /// reference.
 ///
 /// Strict where [`HashMap<String, String>`] is lenient: a bare string does not
-/// become `{"": s}`. An env entry is a variable, and a variable with no name is
-/// not one (OPT-06: `env = "X"` used to set nothing, silently). `None` is still
-/// no environment.
+/// become `{"": s}`. An env entry is a variable and needs a name; otherwise
+/// `env = "X"` would silently set nothing. `None` is no environment.
 ///
 /// Keys stay reserved: the host's walk does not recurse into them, so a
 /// reference there would never be substituted and would name a variable
@@ -645,8 +637,8 @@ mod tests {
         fields.iter().map(|f| (f.name.as_str(), f)).collect()
     }
 
-    /// The per-field gate, in the one place that gives it to every driver at
-    /// once. A reference in an ordinary field is a parse error, not a literal.
+    /// A reference in an ordinary field is a parse error, not a literal. The
+    /// shared decoder holds this rule for every driver.
     #[test]
     fn a_deferred_reference_is_rejected_in_an_ordinary_field() {
         let err = String::from_spec_value(&Value::String("${read://infra:role-arn}".to_string()))
@@ -654,8 +646,7 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("deferred value reference"), "{msg}");
 
-        // …and in the container shapes too, or the gate would cover `run` and
-        // miss `deps`.
+        // The container shapes refuse it too: `deps` is one of them.
         Vec::<String>::from_spec_value(&Value::List(vec![Value::String(
             "${read://a:b}".to_string(),
         )]))
@@ -673,17 +664,17 @@ mod tests {
         .expect_err("a map key");
     }
 
-    /// An unterminated `${` is a shell program's business. Refusing it in every
-    /// string field would fail a `run` containing `sed 's/${/X/'`, which has
-    /// nothing to do with deferred values.
+    /// An unterminated `${` is accepted. Refusing it in every string field would
+    /// fail a `run` containing `sed 's/${/X/'`, which has nothing to do with
+    /// deferred values.
     #[test]
     fn a_string_that_does_not_tokenize_is_left_alone() {
         String::from_spec_value(&Value::String("sed 's/${/X/'".to_string()))
             .expect("a shell program is not heph's business");
     }
 
-    /// An **unknown** kind is left alone: every shell construct has to survive
-    /// being written in an ordinary field, because heph expands nothing there.
+    /// An **unknown** kind is left alone: an ordinary field must accept every
+    /// shell construct, because heph expands nothing there.
     #[test]
     fn an_unrelated_dollar_brace_is_not_reserved() {
         for ok in [
@@ -698,9 +689,8 @@ mod tests {
         }
     }
 
-    /// `Deferred<String>` is the one type that accepts one — and it accepts every
-    /// string it did before, so retyping a field breaks no BUILD file that was
-    /// not already using a reference.
+    /// `Deferred<String>` accepts a reference, and every plain string too. So
+    /// changing a field's type from `String` to it breaks no BUILD file.
     #[test]
     fn deferred_accepts_both_a_reference_and_a_literal() {
         use crate::driver::Deferred;
@@ -738,11 +728,9 @@ mod tests {
         }
     }
 
-    /// An env-shaped map takes a reference in a value, never in a key, and no
-    /// bare string: a variable needs a name (OPT-06).
-    /// A reference heph split off is refused by every field that takes none,
-    /// with the same words as one that arrives as text: a decoder that
-    /// matches on `Value::String` must not call it a wrong type.
+    /// A field that takes no reference refuses one that heph already split off
+    /// (`Value::Template`) with the same words as one that arrives as text: a
+    /// decoder that matches on `Value::String` must not call it a wrong type.
     #[test]
     fn string_field_refuses() {
         use crate::driver::targetdef::DependentsKey;
@@ -787,6 +775,8 @@ mod tests {
         }
     }
 
+    /// An env-shaped map takes a reference in a value, never in a key, and no
+    /// bare string: a variable needs a name.
     #[test]
     fn a_deferred_env_map_accepts_references_in_values_only() {
         use crate::driver::Deferred;
@@ -871,7 +861,7 @@ mod tests {
 
     /// The per-field flag is the field's own type, not the driver's: the one
     /// `Deferred` field of a mixed spec says so, and its neighbours do not.
-    /// `${param:…}` is refused in every field without it (I4).
+    /// `${param:…}` is refused in every field without it.
     #[test]
     fn the_derive_flags_each_deferrable_field() {
         use crate::driver::Deferred;
@@ -909,11 +899,10 @@ mod tests {
         assert!(m.deps.is_empty() && m.out.is_empty());
     }
 
-    /// The whole-driver gate is derived from the field types, so that "one field
-    /// type changes and nothing else" is true. A separate attribute would be a
-    /// second thing to remember, and forgetting it fails the way this feature
-    /// exists to stop: the host refuses a reference and tells the author their
-    /// driver does not take one, when it plainly does.
+    /// The driver's `accepts_deferred` flag is derived from the field types, so
+    /// changing one field's type is enough. An author could forget a separate
+    /// attribute. The host would then refuse a reference and say that the driver
+    /// does not take one, although it does.
     #[test]
     fn the_derive_reports_whether_any_field_is_deferrable() {
         use crate::driver::Deferred;
@@ -934,7 +923,7 @@ mod tests {
         assert!(!Plain::schema().accepts_deferred);
         assert!(One::schema().accepts_deferred);
         assert!(InAList::schema().accepts_deferred);
-        // …and the field is still an ordinary string to the LSP.
+        // To the LSP the field is still an ordinary string.
         let one = One::schema();
         let by_name: HashMap<&str, &DriverField> =
             one.fields.iter().map(|f| (f.name.as_str(), f)).collect();
@@ -1003,12 +992,12 @@ mod tests {
         );
     }
 
-    /// OPT-01 (D4): a typo of an option of any `Spec`-derived driver names
-    /// the nearest option, as hints a host shows and inline in the text a
-    /// cdylib's error crosses the seam as, with the valid options listed.
-    /// Every driver's unknown-key check is this one expansion, so a derived
-    /// struct here stands for every spec driver (the spec put this test in
-    /// `htspec-derive`, which cannot run its own expansion).
+    /// The error for a mistyped option names the nearest option and lists the
+    /// valid ones. It does so in the hints a host shows, and inline in the text,
+    /// which is all that heph gets from a cdylib driver. Every `Spec`-derived
+    /// driver has its unknown-key check from this expansion, so one derived
+    /// struct stands for all of them. The test is here because `htspec-derive`
+    /// cannot run its own expansion.
     #[test]
     fn typo_option_did_you_mean_every_spec_driver() {
         use hcore::diagnostic::{Hint, HintKind};
@@ -1037,8 +1026,8 @@ mod tests {
         );
         assert_eq!(error_option(&err), Some("dep"), "the location stays");
 
-        // A nested `SpecStruct` uses the same expansion; a key nothing is
-        // near gets the valid options only.
+        // A nested `SpecStruct` uses the same expansion. A key with no near
+        // option gets the valid options only.
         let v = Value::Map(HashMap::from([
             ("a".to_string(), Value::String("x".to_string())),
             ("bees".to_string(), Value::Null()),
@@ -1249,10 +1238,10 @@ mod tests {
     }
 
     /// `from` borrows: the caller keeps its config and may parse the same map
-    /// again. This is what lets every driver's `parse` decode straight out of
-    /// the shared `Arc<TargetSpec>` instead of deep-cloning the config first —
-    /// a clone that, for a `go_compile` target, copied one entry per transitive
-    /// lib on every target of every run. A signature that took the map by value
+    /// again. So every driver's `parse` decodes straight out of the shared
+    /// `Arc<TargetSpec>` and does not deep-clone the config first. For a
+    /// `go_compile` target, such a clone copies one entry per transitive lib,
+    /// for every target of every run. A signature that took the map by value
     /// would fail to compile here.
     #[test]
     fn from_borrows_the_config_and_leaves_it_reusable() {
@@ -1266,7 +1255,7 @@ mod tests {
 
         assert_eq!(first.run, second.run);
         assert_eq!(first.mode, second.mode);
-        // The source map is untouched — `from` never drains it.
+        // The source map is untouched: `from` never drains it.
         assert_eq!(config.len(), 2);
     }
 

@@ -1,7 +1,7 @@
 package main
 
-// Suppression records (spec A16/A17, D21): the findings golangci-lint's
-// processors drop, each with why, under the report's "heph:meta".suppressed:
+// Suppression records: the findings that golangci-lint's processors drop, each
+// with the reason, under the report's "heph:meta".suppressed:
 //
 //	"suppressed": {
 //	  "nolint": {"count": 2, "sample": [
@@ -46,7 +46,7 @@ import (
 // suppressedSampleCap is how many records each reason keeps in a report.
 const suppressedSampleCap = 20
 
-// The reasons (A17). A new value is not a report version bump: readers print
+// The reasons. A new value is not a report version bump: readers print
 // an unknown one as it is.
 const (
 	reasonNolint          = "nolint"
@@ -66,7 +66,7 @@ var suppressionReasons = map[string]string{
 	"uniq_by_line":          reasonUniqByLine,
 }
 
-// aggregatedReasons are recorded per file with a count (A16).
+// aggregatedReasons are recorded per file with a count.
 var aggregatedReasons = map[string]bool{reasonGenerated: true, reasonPathExclusion: true}
 
 // suppressedRecord is one sample entry. A per-finding record has linter,
@@ -142,9 +142,9 @@ func (s *suppressions) add(reason string, rec suppressedRecord) {
 }
 
 // final sorts and caps each reason's records for the report. The processors'
-// input order is not deterministic (linters run concurrently), so the sample
-// is chosen after a sort on (file, line, column, linter, message), or the
-// file for an aggregated reason: the same package gives the same records.
+// input order is not deterministic (linters run concurrently). So the sample
+// is chosen after a sort on (file, line, column, linter, message), or on the
+// file for an aggregated reason, and the same package gives the same records.
 func (s *suppressions) final() map[string]*suppressedKind {
 	for _, k := range s.kinds {
 		slices.SortFunc(k.Sample, func(a, b suppressedRecord) int {
@@ -266,9 +266,9 @@ func (lc *lintConfig) seqItem(i int, value string, keys ...string) *yaml.Node {
 	return nil
 }
 
-// exclusionRule names the rule that dropped is: golangci-lint's
-// NewExclusionRules over one rule at a time, config rules then presets (its
-// own order), first match wins (A17).
+// exclusionRule names the rule that dropped is. It runs golangci-lint's
+// NewExclusionRules over one rule at a time, config rules then presets
+// (golangci-lint's own order). The first match wins.
 func (p *plan) exclusionRule(is *result.Issue) *namedRule {
 	s := &p.suppressed
 	if s.rules == nil {
@@ -329,10 +329,10 @@ func (p *plan) pathPattern(is *result.Issue) (by, at string) {
 }
 
 // nolintDirective is the `//nolint` directive that dropped is, read from the
-// filter's parsed ranges (D21): golangci-lint keeps them in unexported fields,
+// filter's parsed ranges. golangci-lint keeps them in unexported fields,
 // pinned by TestReflectedFieldsArePinned and TestMirroredSourceIsPinned. The
 // first range that matches wins, as in NolintFilter.shouldPassIssue. line is
-// the directive's own line (an expanded range's original one); 0 when no
+// the directive's own line (an expanded range's original one), or 0 when no
 // range matches.
 func nolintDirective(nf *processors.NolintFilter, is *result.Issue) (by string, line int, err error) {
 	bug := func(what string) error {

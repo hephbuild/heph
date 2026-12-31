@@ -1,8 +1,10 @@
-//! A plugin that runs on another plugin's host, through the built `heph` binary: what the commands exit
-//! with, and that a BUILD file can use it. What they say is `tool_plugin_hosts` of `crates/e2e`.
+//! A plugin that runs on another plugin's host, through the built `heph` binary: the exit codes of the
+//! commands, and that a BUILD file can use the plugin. `tool_plugin_hosts` of `crates/e2e` tests what the
+//! commands print.
 //!
 //! Both plugins are those of `docs/PLUGINS.md`. The host's library is `tests/fixture/text_host.rs`, an
-//! example of this package: `cargo build -p heph --examples` builds it for `--test root` alone.
+//! example of this package. `cargo test --test root` alone does not build it: run
+//! `cargo build -p heph --examples` first.
 
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
@@ -11,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// What cargo built of the example.
+/// The library that cargo built from the example.
 fn library() -> PathBuf {
     hplugin_runtime::built::example("heph", "text_host").expect("the library")
 }
@@ -87,7 +89,7 @@ impl Ws {
         std::fs::write(path, text).expect("write");
     }
 
-    /// `plugins:` with the guest first, and its host's plugin or not.
+    /// Writes `plugins:` with the guest first, then its host's plugin if `host` is true.
     fn configure(&self, host: bool) {
         let host = if host {
             "  - path: text/plugin.json\n"
@@ -117,7 +119,7 @@ impl Ws {
     }
 }
 
-/// `get`'s answer, once it has one, for at most 30 seconds.
+/// Calls `get` until it has an answer, for at most 30 seconds.
 fn within_time<T>(mut get: impl FnMut() -> Option<T>) -> Option<T> {
     let end = Instant::now() + Duration::from_secs(30);
     loop {
@@ -129,20 +131,21 @@ fn within_time<T>(mut get: impl FnMut() -> Option<T>) -> Option<T> {
     }
 }
 
-/// Whether there is a process, or a group, of that id: the null signal to it is delivered.
+/// Sends `signal` to the process `id`, or to a group if `id` is negative, and returns whether it was
+/// delivered. Signal 0 only checks that the process or group exists.
 fn signals(id: i32, signal: i32) -> bool {
     // SAFETY: only sends a signal.
     unsafe { libc::kill(id, signal) == 0 }
 }
 
-/// Ctrl-C while a guest hangs as it is opened, and as it is created: heph is gone, and so is the
-/// process that the guest had started.
+/// Ctrl-C while a guest hangs, either when it is opened or when it is created, ends heph and the
+/// process that the guest started.
 #[test]
 fn ctrl_c_ends_a_heph_whose_guest_hangs() {
     for host in ["hangs.opens", "hangs.creates"] {
         let ws = Ws::hanging(host);
         let mut heph = ws.command(&["run", "//:hi"]);
-        // As a terminal has it: the signal goes to the whole group.
+        // A terminal sends the signal to the whole group, so heph gets its own group.
         heph.process_group(0).stdout(Stdio::null());
         let mut heph = heph.stderr(Stdio::null()).spawn().expect("run heph");
         let group = -i32::try_from(heph.id()).expect("an id");
@@ -165,7 +168,7 @@ fn ctrl_c_ends_a_heph_whose_guest_hangs() {
     }
 }
 
-/// `list` never fails, `check` and a build do.
+/// Without the host's plugin, `list` still succeeds, but `check` and a build fail.
 #[test]
 fn a_guest_needs_its_hosts_plugin() {
     let ws = Ws::new();

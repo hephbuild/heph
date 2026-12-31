@@ -1,5 +1,6 @@
-//! Counts the uses of the plugin's port, so that the connection is closed once
-//! nothing of it is in use, and exactly once (rule "Connections").
+//! Counts the uses of the plugin's port, so that the connection is closed
+//! exactly once, when nothing of it is in use (rule "Connections" of
+//! `heph_plugin.rules.md`).
 //!
 //! Each thread counts in its own shard, so uses from many threads do not meet
 //! on one cache line.
@@ -49,9 +50,9 @@ impl Gate {
             .map(|_| Slot::Shard(shard))
     }
 
-    /// Begins a use also while closing waits for others, but not once it is
-    /// done. For ending a reference: the plugin has a right to learn of it for
-    /// as long as anything of its port runs.
+    /// Begins a use, also while closing waits for other uses, but not once
+    /// closing is done. It is for ending a reference: the plugin must learn of
+    /// that for as long as anything of its port runs.
     pub(super) fn enter_late(&self) -> Option<Slot> {
         self.enter().or_else(|| {
             // Relaxed, as in `enter`.

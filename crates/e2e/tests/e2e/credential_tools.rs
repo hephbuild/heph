@@ -1,9 +1,10 @@
-//! An `exec` credential source whose command comes from `tools` (stage 2).
+//! An `exec` credential source whose command comes from `tools`.
 //!
-//! The CLI is a target: built at the credential's first fetch, on the edge
-//! credential → tool, staged into a sandbox the engine keeps for its life,
-//! and run from there with the tools first on PATH. Its name is on no host
-//! PATH, so a fetch that succeeds ran the built tool.
+//! The CLI is a target. The credential's first fetch builds it, on the edge
+//! credential → tool, and stages it into a sandbox that the engine keeps for
+//! the engine's life. The command runs from there with the tools first on
+//! PATH. The CLI's name is on no host PATH, so a fetch that succeeds ran the
+//! built tool.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -20,7 +21,8 @@ use std::time::Duration;
 /// The CLI's name: on no host's PATH.
 const CLI: &str = "heph-e2e-cred-tool-cli";
 
-/// A bound on every test here: a fetch that waits on a lock it holds hangs.
+/// The time limit of every run here. Without it, a fetch that waits on a lock
+/// it holds hangs the test.
 const BOUND: Duration = Duration::from_secs(120);
 
 /// Lines in `path`; 0 when it does not exist.
@@ -37,7 +39,7 @@ struct Counters {
 }
 
 /// `//tools:cli`, a bash target whose output is [`CLI`], a script that
-/// prints `{"t":"tool:<where it ran from>"}`; it counts its builds and runs.
+/// prints `{"t":"tool:<where it ran from>"}`. Its builds and runs are counted.
 /// `slow` makes the build sleep after marking itself started.
 fn write_tool(ws: &Workspace, slow: bool) -> Counters {
     let built = ws.dir.path().join("tool-built");
@@ -79,8 +81,8 @@ fn write_script_tool(ws: &Workspace, name: &str, body: &str, extra: &str) {
     );
 }
 
-/// `//auth:t`, sourced from `sources`, presenting `T`; and `//app:a`, an
-/// uncached consumer printing it.
+/// `//auth:t`, which takes its material from `sources` and presents `T`, and
+/// `//app:a`, an uncached consumer that prints it.
 fn write_credential(ws: &Workspace, sources: &str, extra: &str) {
     ws.write_build_file(
         "auth",
@@ -98,13 +100,12 @@ fn write_credential(ws: &Workspace, sources: &str, extra: &str) {
     );
 }
 
-/// The exec source with the tool.
 fn tool_source() -> String {
     format!(r#"heph.auth.exec(["{CLI}"], fields = {{"t": "t"}}, tools = ["//tools:cli"])"#)
 }
 
 /// The usual fixture: the tool, and a credential whose one source runs it.
-/// Its material lives ten minutes, so [`refresh`] can lapse it.
+/// Its material lives ten minutes, so [`refresh`] can make it expire.
 fn tool_workspace() -> (Workspace, Counters) {
     let ws = Workspace::new();
     let counters = write_tool(&ws, false);
@@ -161,11 +162,12 @@ async fn run_on(engine: &Arc<heph::engine::Engine>, addr: &str) -> anyhow::Resul
     Ok(common::artifact_string(&r))
 }
 
-/// Re-run `//auth:t`'s first source as a helper callback's host side does
-/// once the material lapsed. The refresh shares the cell a run's first fetch
-/// published to (R-I13), so a usable entry there, or in the store, would be
-/// its answer: `engine`'s wall clock is first moved past the fixture's
-/// `ttl`, which lapses both, and the refresh runs the source.
+/// Re-runs `//auth:t`'s first source, as the host side of a helper callback
+/// does once the material has expired. The refresh shares the cell that a
+/// run's first fetch published to, so a usable entry there or in the store
+/// would be its answer. This function first moves `engine`'s wall clock past
+/// the fixture's `ttl`. Both entries then expire, and the refresh runs the
+/// source.
 async fn refresh(engine: &Arc<heph::engine::Engine>) -> anyhow::Result<String> {
     engine.advance_wall_clock(std::time::Duration::from_secs(11 * 60));
     let m = crate::credential_refresh::refresh_held(
@@ -177,9 +179,9 @@ async fn refresh(engine: &Arc<heph::engine::Engine>) -> anyhow::Result<String> {
     m.fields.get("t").cloned().context("no `t` field")
 }
 
-/// D2: with the CLI absent from the host PATH, the source acquires through
-/// the built tool, run from the kept sandbox's `bin/`, which is first on
-/// its PATH.
+/// When the CLI is not on the host PATH, the source acquires through the
+/// built tool. The tool runs from the kept sandbox's `bin/`, which is first
+/// on its PATH.
 #[tokio::test]
 async fn an_exec_source_runs_its_cli_from_a_tool_target() -> anyhow::Result<()> {
     let host_path = std::env::var_os("PATH").unwrap_or_default();
@@ -202,7 +204,7 @@ async fn an_exec_source_runs_its_cli_from_a_tool_target() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// I8: a chain walk resolves the tools' defs and builds none of them.
+/// A chain walk resolves the tools' defs and builds none of them.
 #[tokio::test]
 async fn a_tool_probe_builds_nothing() -> anyhow::Result<()> {
     let (ws, c) = tool_workspace();
@@ -223,8 +225,8 @@ async fn a_tool_probe_builds_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A tool that does not resolve skips its source, naming the tool; the next
-/// source wins.
+/// When a tool does not resolve, its source is skipped with a reason that
+/// names the tool, and the next source wins.
 #[tokio::test]
 async fn an_undeclared_tool_skips_the_source_naming_it() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -257,7 +259,7 @@ async fn an_undeclared_tool_skips_the_source_naming_it() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D12: an earlier source wins, so the exec source's tool is never built.
+/// An earlier source wins, so the exec source's tool is never built.
 #[tokio::test]
 async fn only_the_winning_sources_tools_are_built() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -268,9 +270,9 @@ async fn only_the_winning_sources_tools_are_built() -> anyhow::Result<()> {
        credentials = ["//auth:t"], run = ["printf 'ok' > o.txt"])"#,
     );
     // `HOME` is set wherever the suite runs, so the env source applies
-    // without the test touching the process environment. It gives `home`,
-    // not `t`, so the presentation names that, and the exec source maps its
-    // `t` to `home` too: every source must yield what the presenter reads.
+    // and the test does not touch the process environment. It gives `home`,
+    // not `t`, so the presentation reads `home`. Every source must yield what
+    // the presenter reads, so the exec source maps its `t` to `home` too.
     ws.write_build_file(
         "auth",
         &format!(
@@ -287,8 +289,8 @@ async fn only_the_winning_sources_tools_are_built() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I4, D8: the stored material's key is the declaration's: a new engine,
-/// with the tool's content changed, takes the stored entry and runs no
+/// The key of stored material comes from the declaration alone. So after the
+/// tool's content changes, a new engine takes the stored entry and runs no
 /// command.
 #[tokio::test]
 async fn tools_do_not_move_the_resolution_key() -> anyhow::Result<()> {
@@ -307,15 +309,15 @@ async fn tools_do_not_move_the_resolution_key() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I4: a tool's hashin is the same whether a credential uses it or not.
+/// A tool's hashin is the same whether a credential uses it or not.
 #[tokio::test]
 async fn a_credential_tool_is_an_ordinary_target() -> anyhow::Result<()> {
     let (used, _) = tool_workspace();
     run_on(&used.engine, "//app:a").await?;
     let alone = Workspace::new();
     write_tool(&alone, false);
-    // The counters' paths are in the run line, and differ per workspace:
-    // put `used`'s tool BUILD into `alone`.
+    // The counters' paths are in the run line and differ per workspace, so
+    // `alone` takes the tool's BUILD file from `used`.
     std::fs::copy(
         used.dir.path().join("tools/BUILD"),
         alone.dir.path().join("tools/BUILD"),
@@ -332,8 +334,8 @@ async fn a_credential_tool_is_an_ordinary_target() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// E1: an exec source without tools keys as it did and runs whatever the
-/// host PATH resolves, keeping no sandbox.
+/// An exec source without tools has a key that does not mention tools. It
+/// runs whatever the host PATH resolves, and keeps no sandbox.
 #[tokio::test]
 async fn exec_without_tools_keys_and_runs_as_today() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -353,14 +355,15 @@ async fn exec_without_tools_keys_and_runs_as_today() -> anyhow::Result<()> {
     assert_eq!(walk[0].label, "exec(sh)", "the label is as it was");
     assert_eq!(run_on(&ws.engine, "//app:a").await?, "host");
     assert!(kept_sandboxes(&ws.engine.home).is_empty());
-    // The key is the declaration serialized as before `tools` existed.
+    // The key is the serialized declaration. An empty `tools` must not appear
+    // in it, or entries stored before `tools` existed would not be found.
     let json = serde_json::to_string(&def.sources[0])?;
     assert!(!json.contains("tools"), "{json}");
     Ok(())
 }
 
-/// D19, I13: a tool that needs the credential it serves is a cycle, refused
-/// naming its path, never a hang.
+/// A tool that needs the credential it serves is a cycle. It is refused with
+/// an error that names its path, and never hangs.
 #[tokio::test]
 async fn a_tool_needing_its_own_credential_is_refused_naming_the_cycle() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -378,12 +381,12 @@ async fn a_tool_needing_its_own_credential_is_refused_naming_the_cycle() -> anyh
         Ok(v) => panic!("the cycle ran: {v}"),
         Err(e) => e,
     };
-    // The requested target records the cycle as its own failure, compacted
-    // (D7b): the record keeps the culprit typed, not the cause.
+    // The requested target records the cycle as its own failure. That record
+    // is compact: it keeps the culprit typed, but not the cause.
     let failure = hcore::hmemoizer::downcast_chain_ref::<hplugin::error::TargetFailure>(&e)
         .unwrap_or_else(|| panic!("a TargetFailure, got: {e:#}"));
     assert_eq!(failure.addr.format(), "//app:a", "{e:#}");
-    // The credential's own fetch fails with the typed cycle, its path
+    // The credential's own fetch fails with the typed cycle, whose path goes
     // through the tool.
     let addr = heph::htaddr::parse_addr("//auth:t")?;
     let chain = heph::engine::credential::Chain::root();
@@ -405,10 +408,10 @@ async fn a_tool_needing_its_own_credential_is_refused_naming_the_cycle() -> anyh
     Ok(())
 }
 
-/// I10, D29: once the run's material lapsed, a refresh runs the command in
-/// the sandbox the first fetch kept, resolving no tool: with the tool's
-/// package gone, it still runs. An engine that kept none refuses, without
-/// resolving anything.
+/// Once the run's material has expired, a refresh runs the command in the
+/// sandbox the first fetch kept, and resolves no tool. So it still runs when
+/// the tool's package is gone. An engine that kept no sandbox refuses the
+/// refresh, without resolving anything.
 #[tokio::test]
 async fn a_refresh_runs_in_the_kept_sandbox_with_no_result_lock() -> anyhow::Result<()> {
     let (ws, c) = tool_workspace();
@@ -429,7 +432,8 @@ async fn a_refresh_runs_in_the_kept_sandbox_with_no_result_lock() -> anyhow::Res
     Ok(())
 }
 
-/// A refresh refused for want of a kept sandbox, as the typed error.
+/// Checks that a refresh was refused, with the typed error, because no
+/// sandbox was kept.
 fn assert_refused_without_sandbox(got: anyhow::Result<String>) -> anyhow::Result<()> {
     let e = match got {
         Ok(v) => anyhow::bail!("refreshed with no kept sandbox: {v}"),
@@ -442,9 +446,9 @@ fn assert_refused_without_sandbox(got: anyhow::Result<String>) -> anyhow::Result
     Ok(())
 }
 
-/// D29: a `--force` rebuild of the tool while the sandbox holds its staged
-/// content completes, and a later refresh, once the run's material lapsed,
-/// still runs the command there.
+/// A `--force` rebuild of the tool completes while the sandbox holds its
+/// staged content. A later refresh, once the run's material has expired,
+/// still runs the command in that sandbox.
 #[tokio::test]
 async fn a_forced_rebuild_of_the_tool_during_a_run_does_not_hang_and_refresh_keeps_working()
 -> anyhow::Result<()> {
@@ -471,11 +475,11 @@ async fn a_forced_rebuild_of_the_tool_during_a_run_does_not_hang_and_refresh_kee
     Ok(())
 }
 
-/// Remove every disk store entry under `home`: the material lapsed on disk,
-/// as it has when the socket refreshes (a refresh reads the store first, and
-/// an entry still usable would be its answer). The engine's cell lapses too
-/// in a real refresh: [`refresh`] lapses it on the wall clock, a direct
-/// caller forgets it.
+/// Removes every disk store entry under `home`, as if the material had expired
+/// on disk. A refresh reads the store first, and an entry that is still usable
+/// would be its answer. In a real refresh the engine's cell has expired too:
+/// [`refresh`] moves the wall clock for that, and a direct caller forgets the
+/// cell.
 fn lapse_store(home: &Path) -> anyhow::Result<()> {
     for e in std::fs::read_dir(home.join("auth"))?.flatten() {
         if e.path().extension().is_some_and(|x| x == "json") {
@@ -485,7 +489,8 @@ fn lapse_store(home: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Rewrite `//tools:cli` so its build fails; it still counts its builds.
+/// Rewrites `//tools:cli` so that its build fails. Its builds are still
+/// counted.
 fn break_tool(ws: &Workspace, c: &Counters) {
     ws.write_build_file(
         "tools",
@@ -498,10 +503,11 @@ fn break_tool(ws: &Workspace, c: &Counters) {
     );
 }
 
-/// D29: material from the disk store runs no command and, presented as
-/// anything but a helper, builds no tool: with the tool now failing to
-/// build, the consumer of stored material still runs, and no sandbox is
-/// kept. A lapse during the run then has nowhere to refresh, and is refused.
+/// Material from the disk store runs no command. Unless a helper presents it,
+/// it builds no tool either. So the consumer of stored material still runs
+/// when the tool fails to build, and no sandbox is kept. If the material then
+/// expires during the run, there is no sandbox to refresh in, and the refresh
+/// is refused.
 #[tokio::test]
 async fn stored_material_builds_no_tool() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -527,9 +533,9 @@ async fn stored_material_builds_no_tool() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Phase B's store lookup keys a credential as its acquire does, with the
-/// keys of its source's own credentials folded in: stored material of a
-/// source that names a credential still builds no tool.
+/// The store lookup that decides whether to build tools uses the same key as
+/// the acquire, which includes the keys of the source's own credentials. So
+/// stored material of a source that names a credential still builds no tool.
 #[tokio::test]
 async fn stored_material_under_a_nested_credential_builds_no_tool() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -564,9 +570,9 @@ target(name = "t", driver = "auth.credential", ttl = "1h",
     Ok(())
 }
 
-/// D29: a helper is the presentation that refreshes mid-run, so stored
-/// material presented through one still has its tools built and its
-/// sandbox kept, in the walk's phase B, and a lapse then refreshes there.
+/// A helper is the presentation that refreshes during a run. So when a helper
+/// presents stored material, the chain walk still builds the tools and keeps
+/// the sandbox. When the material expires, the refresh runs there.
 #[tokio::test]
 async fn stored_material_presented_by_a_helper_prepares_the_kept_sandbox() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -617,9 +623,8 @@ async fn stored_material_presented_by_a_helper_prepares_the_kept_sandbox() -> an
     Ok(())
 }
 
-/// D30, D34: the request that installed the sandbox is cancelled; the
-/// sandbox stays, and a later refresh, once the run's material lapsed,
-/// runs the command there.
+/// The sandbox stays when the request that installed it is cancelled. A later
+/// refresh, once the run's material has expired, runs the command there.
 #[tokio::test]
 async fn a_cancelled_winner_does_not_remove_an_installed_sandbox() -> anyhow::Result<()> {
     let (ws, c) = tool_workspace();
@@ -646,8 +651,8 @@ async fn a_cancelled_winner_does_not_remove_an_installed_sandbox() -> anyhow::Re
     Ok(())
 }
 
-/// D30, D34, D37: the first requester is cancelled while its tool builds; a
-/// request after it fetches, and nothing remembered the cancellation.
+/// When the first requester is cancelled while its tool builds, nothing
+/// remembers the cancellation, and the next request fetches.
 #[tokio::test]
 async fn a_cancelled_first_fetch_requester_does_not_poison_waiters() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -683,8 +688,6 @@ async fn a_cancelled_first_fetch_requester_does_not_poison_waiters() -> anyhow::
     Ok(())
 }
 
-/// D32, I4: the consumer's def hash and hashin do not move when its
-/// credential's tool changes.
 #[tokio::test]
 async fn changing_the_credentials_tool_leaves_the_consumers_def_hash_and_hashin_unchanged()
 -> anyhow::Result<()> {
@@ -706,8 +709,8 @@ async fn changing_the_credentials_tool_leaves_the_consumers_def_hash_and_hashin_
     Ok(())
 }
 
-/// B2: a tools source's command runs in its kept sandbox's `ws/`, not in the
-/// checkout: a file it writes lands there, and `${workspace}` in a `run`
+/// The command of a source with tools runs in its kept sandbox's `ws/`, not in
+/// the checkout, so a file it writes lands there. `${workspace}` in a `run`
 /// argument names the workspace root.
 #[tokio::test]
 async fn a_tools_command_runs_in_its_kept_sandbox_and_reaches_the_workspace_by_token()
@@ -738,10 +741,10 @@ async fn a_tools_command_runs_in_its_kept_sandbox_and_reaches_the_workspace_by_t
     Ok(())
 }
 
-/// B3: a tool's `transitive` reaches the credential's command as it would a
-/// target's: its tools on PATH (behind the source's own), its runtime deps
-/// in the working directory, its env set; the source's own `env` wins a
-/// name.
+/// A tool's `transitive` reaches the credential's command as it reaches a
+/// target's. Its tools are on PATH (after the source's own), its runtime deps
+/// are in the working directory, and its env is set. When both set the same
+/// name, the source's own `env` wins.
 #[tokio::test]
 async fn a_tools_transitive_tools_deps_and_env_reach_the_command() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -766,8 +769,8 @@ async fn a_tools_transitive_tools_deps_and_env_reach_the_command() -> anyhow::Re
     Ok(())
 }
 
-/// B3: a tool may not hand `PATH` down to a credential's command, whose
-/// PATH starts with the tools' `bin/`.
+/// A tool may not pass `PATH` on to a credential's command, whose PATH starts
+/// with the tools' `bin/`.
 #[tokio::test]
 async fn a_tools_transitive_path_is_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();

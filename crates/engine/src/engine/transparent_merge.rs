@@ -1,12 +1,12 @@
-//! The result of a transparent target (a group): its members' results,
-//! merged. A transparent target never executes; reading it reads each member
-//! as that member's own reference selects it (D2), so a member `:m|y`
-//! contributes its `y` group alone, as it does to a consumer's key.
+//! The result of a transparent target (a group): the merged results of its
+//! members. A transparent target never executes. A read of it reads each member
+//! as that member's own reference selects it, so a member `:m|y` contributes
+//! only its `y` group, as it does to a consumer's key.
 //!
 //! Every member read goes through [`Engine::result_for_unfetched`], or
-//! [`Engine::result_for_no_files`] when no files are asked for; `tests/root`'s
-//! `consumer_reads_go_through_result_for` gate refuses a direct
-//! `result_addr` here (D9).
+//! [`Engine::result_for_no_files`] when no files are asked for. The test
+//! `consumer_reads_go_through_result_for` in `tests/root` refuses a direct
+//! `result_addr` here.
 
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::Input;
@@ -21,11 +21,13 @@ use std::sync::Arc;
 
 /// Whether a transparent target's inputs name exactly one distinct member addr.
 ///
-/// The unit is the *executing target*, not the input entry: a group may list one
-/// member twice under different output filters, and both entries resolve to the
-/// same addr-keyed `mem_locked_result` / `mem_execute_cache` cell, so only one
-/// execute — and therefore only one terminal wrapper — ever runs. Allocation-free
-/// on the hot path; the deduplicated list is materialized only for diagnostics.
+/// It counts *executing targets*, not input entries. A group may list one member
+/// twice under different output filters. Both entries resolve to the same
+/// `mem_locked_result` / `mem_execute_cache` cell, keyed by addr, so only one
+/// execute and one terminal wrapper ever run.
+///
+/// Does not allocate, because it is on the hot path. [`distinct_members`] builds
+/// the list, for diagnostics only.
 pub(crate) fn has_single_member<'a>(inputs: impl IntoIterator<Item = &'a Input>) -> bool {
     let mut members = inputs.into_iter().map(|input| &input.r#ref.r#ref);
     match members.next() {
@@ -35,8 +37,8 @@ pub(crate) fn has_single_member<'a>(inputs: impl IntoIterator<Item = &'a Input>)
 }
 
 /// The distinct member addrs of a transparent target, in declaration order.
-/// Diagnostics only — quadratic in the member count, which is why the hot-path
-/// check is [`has_single_member`].
+/// For diagnostics only: it is quadratic in the member count, so the hot path
+/// uses [`has_single_member`].
 pub(crate) fn distinct_members<'a>(inputs: impl IntoIterator<Item = &'a Input>) -> Vec<Addr> {
     let mut out: Vec<Addr> = Vec::new();
     for input in inputs {
@@ -61,9 +63,9 @@ pub(crate) struct GroupRead<'a> {
 
 impl Engine {
     /// The result of the transparent target `addr`, whose def is `def`: the
-    /// results of the members `read.outputs` selects ([`select`], the function
-    /// expansion uses, so a read takes what a consumer's records key: K4),
-    /// merged in declaration order.
+    /// results of the members that `read.outputs` selects, merged in declaration
+    /// order. [`select`] picks the members here and in expansion, so a read takes
+    /// the same members that a consumer's key records.
     pub(crate) async fn transparent_result(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -96,12 +98,11 @@ impl Engine {
         };
         let mut opts = opts.clone();
         // `--shell=<this group>`. A transparent target never executes, so it
-        // has no sandbox to enter — and unlike bare `--shell`, which reaches
-        // the member by simply riding the inlining, an address matches one
-        // addr and this is not one that can ever run. Refuse it here, where
-        // the members are in hand, rather than letting the run finish and
-        // report the addr as "not part of this run": naming them is what
-        // makes the message actionable.
+        // has no sandbox to enter. A bare `--shell` reaches the member through
+        // the inlining, but an address matches only the group itself. Refuse
+        // it here, where the members are known, so that the error can name
+        // them. Otherwise the run would finish and report the addr as "not
+        // part of this run".
         if rs.shell_target().is_some_and(|target| target.addr == *addr) {
             return Err(ShellNeedsSingleTarget::Group {
                 addr: addr.clone(),
@@ -109,41 +110,30 @@ impl Engine {
             }
             .into());
         }
-        // Dependencies are never interactive. The terminal goes to the
-        // single target the user named — never to something the engine
-        // pulled in on its behalf.
+        // Dependencies are never interactive: the terminal goes only to the
+        // single target the user named. Three places enforce this, and
+        // together they guarantee at most one live terminal wrapper per
+        // request, at any nesting depth:
         //
-        // A transparent group with two or more members is exactly that
-        // case: inlining is an implementation detail, and what the members
-        // *are* is the run's dependencies. So this gate and the
-        // `ResultOptions::default()` that dependency resolution already uses
-        // are one principle enforced at two points, not two rules that
-        // happen to agree — which is why `deps_never_inherit_the_terminal`
-        // guards the general form of what this line is an instance of.
-        // (Dependency resolution is doubly safe: deps are built by `meta`
-        // while computing the parent's `hashin`, and `meta` is memoized per
-        // addr with no `opts` in scope at all, so it *cannot* propagate a
-        // wrapper; `inputs_result_exec` then re-fetches them with
-        // `ResultOptions::default()`.)
+        // - Here: the members of a group of two or more are dependencies of
+        //   the run, so they do not get the terminal. A group of one is only
+        //   another name for its member, so `heph run //:dev` behaves like
+        //   running that member.
+        // - Dependency resolution. `meta` builds the deps while it computes
+        //   the parent's `hashin`. It is memoized per addr and has no `opts`,
+        //   so it cannot pass a wrapper on. `inputs_result_exec` then fetches
+        //   them again with `ResultOptions::default()`. The test
+        //   `deps_never_inherit_the_terminal` covers this.
+        // - `Engine::result` clears `interactive` for any matcher that is not
+        //   an `Addr`, because a selection names no single target.
         //
-        // A group of one is a *name*, not a fan-out — there is nothing to
-        // call a dependency — so inlining hands the terminal straight
-        // through and `heph run //:dev` behaves like running its one member.
-        //
-        // The third enforcement point is `Engine::result`, which clears
-        // `interactive` for any non-`Addr` matcher: a selection names no
-        // single target to give the terminal to. Together the three
-        // guarantee at most one live terminal wrapper per request, at any
-        // nesting depth.
-        //
-        // Sharing the terminal between siblings is not merely untidy: each
-        // member's wrapper builds its own `TtyReader`, so several readers
-        // race the same terminal input queue and a keystroke lands in
-        // whichever one the kernel picks; and the first member to finish
-        // resumes the TUI (re-enabling raw mode and clearing Ctrl-C
-        // suppression) underneath its live siblings — including the
-        // cursor-position query the resume re-anchor issues, whose reply a
-        // sibling's reader can swallow.
+        // Siblings that shared the terminal would break it. Each member's
+        // wrapper builds its own `TtyReader`, so the readers would race for
+        // the same input, and the kernel would pick which one gets a
+        // keystroke. The first member to finish would also resume the TUI
+        // while its siblings still run: that enables raw mode again and stops
+        // suppressing Ctrl-C. The resume also queries the cursor position,
+        // and a sibling's reader could take the reply.
         if !has_single_member(selection.iter()) {
             if opts.shell {
                 return Err(ShellNeedsSingleTarget::Group {
@@ -152,10 +142,8 @@ impl Engine {
                 }
                 .into());
             }
-            // `debug!`, not `info!` or a warning: nothing surprising
-            // happened. Dependencies have never been interactive, and these
-            // members are dependencies — there is no expectation to correct,
-            // only a "why didn't I get a prompt?" to answer under `-v`.
+            // `debug!`, because this is the normal behaviour of dependencies.
+            // The line only answers "why didn't I get a prompt?" under `-v`.
             let dropped_terminal = opts.interactive.take().is_some();
             if dropped_terminal {
                 tracing::debug!(
@@ -168,18 +156,18 @@ impl Engine {
             }
         }
 
-        // Each selected member is read by its own reference (a pass-through
-        // by its rewritten `:d|x`): the one place the merge iterates them.
+        // Each selected member is read by its own reference. A pass-through is
+        // read by its rewritten reference, `:d|x`.
         let futures: Vec<_> = selection
             .iter()
             .map(|member| {
                 let member = member.r#ref.clone();
                 enclose!((self => engine, rs, opts) async move {
-                    // The one surviving GrowStack site: group inlining
-                    // recurses without a task hop (deliberately — nothing
-                    // to memoize), so a deep group chain nests one boxed
-                    // poll frame per level. See the pinned 2 MiB
-                    // deep_transparent_group test.
+                    // Group inlining recurses without a task hop, because it
+                    // has nothing to memoize. A deep chain of groups
+                    // therefore nests one boxed poll frame per level, and
+                    // the stack has to grow. This is tested by
+                    // `deep_transparent_group_chain_completes_on_a_2mib_stack`.
                     let result = match no_files {
                         true => engine.result_for_no_files(rs, &member, &opts),
                         // The merged result's reader fetches.
@@ -206,8 +194,8 @@ impl Engine {
                 .extend(r.support_artifacts.iter().cloned());
             meta.extend(r.artifacts_meta.iter().cloned());
         }
-        // No key reads this result (D12): expansion keys each member on
-        // its own record, so this one allocation is the merge's alone.
+        // No key reads this result: expansion keys each member on its own
+        // record. Only a read of the merged result pays for this allocation.
         merged.artifacts_meta = meta.into();
         Ok(Arc::new(merged))
     }

@@ -1,13 +1,14 @@
-//! A setting that a plugin's presenter does not list, or gives another type: whoever declares the
-//! credential, it is refused before the credential is used.
+//! A credential can have a setting that its plugin's presenter does not list, or lists with another type.
+//! Such a setting is refused before the credential is used, however the credential is declared.
 
 use super::rewrites::{Counts, Uses};
 use super::*;
 use hengine::engine::engine::PluginDriver;
 use hplugin_buildfile::pluginbuildfile;
 
-/// The presenter `listens`, which lists one setting, `realm`, a text. The workspace has one credential,
-/// `//auth:made`, that is declared as `declared`, and `//app:uses`, which uses it.
+/// An engine with the presenter `listens`, which lists the settings `realm`, `flag`, `number`, `texts` and
+/// `one`. The workspace has the credential `//auth:made`, which the BUILD text `declared` declares, and
+/// `//app:uses`, which uses it.
 fn workspace(root: &Path, declared: &str) -> Arc<Engine> {
     let build = |package: &str, text: &str| {
         let dir = root.join(package);
@@ -48,7 +49,7 @@ fn workspace(root: &Path, declared: &str) -> Arc<Engine> {
     Arc::new(engine)
 }
 
-/// How a run of what uses the credential fails, if it does, with everything that heph has to say of it.
+/// Runs `//app:uses`. The error holds everything that heph reports about the failure.
 async fn uses(engine: &Arc<Engine>) -> Result<(), String> {
     let addr = parse_addr("//app:uses").expect("an address");
     let state = engine.new_state();
@@ -61,14 +62,14 @@ async fn uses(engine: &Arc<Engine>) -> Result<(), String> {
         .map_err(|why| format!("{why:#}: {:?}", state.take_failures()))
 }
 
-/// Why heph does not take the declaration itself, if it doesn't.
+/// Asks heph for the declaration of `//auth:made`, without using the credential.
 async fn declares(engine: &Arc<Engine>) -> Result<(), String> {
     let addr = parse_addr("//auth:made").expect("an address");
     let spec = engine.clone().get_spec(engine.new_state(), &addr).await;
     spec.map(drop).map_err(|why| format!("{why:#}"))
 }
 
-/// What becomes of `setting` in an argument of a function of `heph.auth`.
+/// Whether heph accepts `setting` in an argument of a function of `heph.auth`.
 async fn by_function(setting: &str) -> Result<(), String> {
     let root = hcore::fsutil::tempdir().expect("a workspace");
     let helper = format!(r#"{{"helper": {{"presenter": "listens", {setting}}}}}"#);
@@ -78,7 +79,7 @@ async fn by_function(setting: &str) -> Result<(), String> {
     declares(&workspace(root.path(), &made)).await
 }
 
-/// What becomes of `setting` in a target that names the driver itself.
+/// Whether a use of the credential accepts `setting`, in a target that names the driver itself.
 async fn by_target(setting: &str) -> Result<(), String> {
     let root = hcore::fsutil::tempdir().expect("a workspace");
     let source = r#"{"kind": "x.counts", "config": {"of": "lasting"}}"#;
@@ -92,8 +93,8 @@ async fn by_target(setting: &str) -> Result<(), String> {
     uses(&engine).await
 }
 
-/// heph has the settings from the presenter's declaration, and holds an argument of `heph.auth`'s
-/// functions to them: the BUILD file itself is wrong, and the plugin is not asked.
+/// heph knows the settings from the presenter's declaration, and checks the arguments of the functions of
+/// `heph.auth` against them. The error is then one of the BUILD file, and heph does not ask the plugin.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_function_takes_only_the_settings_that_a_presenter_lists() {
     for (setting, why) in [
@@ -106,8 +107,8 @@ async fn a_function_takes_only_the_settings_that_a_presenter_lists() {
     }
 }
 
-/// heph does not hold a target that names the driver itself to them. The SDK does, before it asks the
-/// presenter, whose author has written no `check`.
+/// heph does not check the settings of a target that names the driver itself. The SDK checks them before it
+/// asks the presenter, so the author of this presenter needs no `check` for that.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_presenter_refuses_a_setting_that_it_does_not_list() {
     for (setting, why) in [
@@ -125,13 +126,13 @@ async fn a_presenter_refuses_a_setting_that_it_does_not_list() {
     ] {
         let said = by_target(setting).await.expect_err(setting);
         assert!(said.contains(why), "{said}");
-        // In which credential, and not what the setting is.
+        // The error names the credential, and never shows the value of the setting.
         assert!(said.contains("//auth:made"), "{said}");
         assert!(!said.contains("made-up"), "{said}");
     }
 }
 
-/// heph may ask which fields a presenter reads before it asks for the check: its author's code sees no
+/// heph may ask which fields a presenter reads before it asks for the check. The author's code gets no
 /// unchecked setting there either.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_presenter_refuses_it_before_it_says_what_it_reads() {
@@ -161,7 +162,8 @@ async fn a_presenter_refuses_it_before_it_says_what_it_reads() {
     assert_eq!(reads.expect("its fields"), presenter.declaration().accepts);
 }
 
-/// One rule for both ways. No setting can be declared as required, so both let a missing one through.
+/// heph's check of a function argument and the SDK's check of a target accept the same settings. A
+/// presenter cannot declare a setting as required, so both accept a missing one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_function_and_a_target_take_the_same_settings() {
     for (setting, passes) in [

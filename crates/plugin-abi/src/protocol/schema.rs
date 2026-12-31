@@ -18,8 +18,8 @@ impl Protocol for PluginProtocol {
     const SCHEMA: &'static Schema = &Schema {
         features: features::ALL,
         create: ops::plugin::op::Create::ID,
-        // No feature has a C function yet. The first function added to `PortFns` stops this from
-        // compiling, so that somebody says here which feature needs it.
+        // No feature has a C function. The first function added to `PortFns` stops this from
+        // compiling, so that whoever adds it says here which feature needs it.
         carries: |_, PortFns {}| true,
         crosses,
         write_error: error::write::<pb::Error>,
@@ -37,7 +37,7 @@ fn crosses(feature: &Feature, Shares { files, process }: Shares) -> bool {
         "artifact.local_path" | "plugin.assets" => files,
         // The process that the plugin starts gets the descriptors of heph's own.
         "run.attached" => process,
-        // One that nobody has thought about is off everywhere, which the test below finds.
+        // A `link` feature without a line here is off everywhere, and the test below fails.
         _ => false,
     }
 }
@@ -73,8 +73,8 @@ mod tests {
 
     const SCHEMA: &Schema = PluginProtocol::SCHEMA;
 
-    /// Each `link` feature has its line in `crosses`, and by what it needs. Within one process there is
-    /// nothing that does not cross.
+    /// Each `link` feature has its line in `crosses`, with what it needs. Within one process every
+    /// feature crosses.
     #[test]
     fn every_link_feature_says_what_it_needs() {
         let on = |files, process| {

@@ -1,9 +1,9 @@
 //! Comparing a codegen target's files with the workspace tree.
 //!
-//! [`Generated::diff`] is the one answer to "does this file differ from the
-//! tree", for the write-back, for the frozen check, and for the question a hit
-//! asks before either: would the write-back do anything at all
-//! ([`Compared::of`])?
+//! [`Generated::diff`] is the only code that decides whether a file differs
+//! from the tree. The write-back and the frozen check use it. So does a cache
+//! hit, which first asks whether the write-back would do anything at all
+//! ([`Compared::of`]).
 
 use crate::engine::driver::targetdef::TargetDef;
 use crate::engine::driver::targetdef::path::CodegenMode;
@@ -53,9 +53,9 @@ impl Generated {
 
     /// How the tree differs from this entry at `dest`.
     ///
-    /// The write-back replaces whatever it cannot read. A frozen check reports
-    /// to a reader instead: a file that is missing is an empty one, one it
-    /// cannot read is an error, and symlinks are passed over.
+    /// The write-back replaces whatever it cannot read. A frozen check only
+    /// reports: a missing file counts as an empty one, a file it cannot read is
+    /// an error, and symlinks are skipped.
     pub(crate) fn diff(&self, dest: &Path, frozen: bool) -> anyhow::Result<EntryDiff> {
         match self {
             Self::File { bytes, x } => {
@@ -92,8 +92,8 @@ pub(crate) enum Compared {
     /// It would write a file, or report a difference. Also the answer when
     /// nothing was compared.
     Differs,
-    /// Nothing. This settles it for the request: the write-back passes these
-    /// outputs over, so an edit made since is left alone.
+    /// It would do nothing. This holds for the whole request: the write-back
+    /// skips these outputs, so an edit made after the comparison is kept.
     Same,
 }
 
@@ -146,8 +146,8 @@ impl Compared {
 mod tests {
     use super::*;
 
-    /// The write-back and the frozen check agree on every difference but the
-    /// ones [`Generated::diff`] names.
+    /// The write-back and the frozen check agree on every difference except the
+    /// ones that the docs of [`Generated::diff`] name.
     #[test]
     fn an_entry_differs_by_content_or_exec_bit() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;

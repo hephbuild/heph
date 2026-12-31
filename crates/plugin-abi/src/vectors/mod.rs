@@ -22,9 +22,10 @@
 //! refuse unrepresentable
 //! ```
 //!
-//! `call` is what the converter of an op makes of a request, `got` what it is
-//! answered. [`record`] writes these files, and holds the converters to them.
-//! [`agreement`] has the file of the handshake, `agree.vectors`.
+//! `call` is the call that the converter of an op makes from a request, and
+//! `got` is the answer to that call. [`record`] writes these files, and checks
+//! that the converters still do what is in them. [`agreement`] has the file of
+//! the handshake, `agree.vectors`.
 
 pub mod agreement;
 pub mod record;
@@ -55,7 +56,8 @@ pub enum Problem {
     Header,
     #[error("the file does not end in a line feed")]
     NoLineFeed,
-    /// A CR, a tab, a control byte, a byte order mark, anything not ASCII.
+    /// For example a CR, a tab or another control byte, a byte order mark, or
+    /// anything else that is not ASCII.
     #[error("a character that is not printable ASCII")]
     Character,
     #[error("a space at the end of the line")]
@@ -71,7 +73,7 @@ pub enum Problem {
     Ends { expected: &'static str },
     #[error("\"{name}\" is in the table twice")]
     DoubleName { name: String },
-    /// Only when writing: the value holds something no file can.
+    /// Only writing gives this: the value holds something that no file can hold.
     #[error("it would not be read back as it was written")]
     NotReadBack,
 }
@@ -93,18 +95,19 @@ pub struct Record {
 /// A function of a converter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Function {
-    /// A message, older to newer. Its name is without the package, a nested
-    /// one with dots.
+    /// Converts a message from older to newer. The name of the message leaves
+    /// out the package, and the name of a nested message has dots.
     Up(String),
-    /// A message, newer to older.
+    /// Converts a message from newer to older.
     Down(String),
-    /// An op this side calls, and the calls that were made in its place.
+    /// An op that this side calls, and the calls that were made in its place.
     Outbound { op: u32, calls: Vec<Call> },
-    /// An op this side is called with, likewise.
+    /// An op that the other side calls, and the calls that were made in its
+    /// place.
     Inbound { op: u32, calls: Vec<Call> },
 }
 
-/// One call a converted op made, and what it got for it.
+/// One call that a converted op made, and the reply to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
     pub op: u32,
@@ -118,7 +121,8 @@ pub enum End {
     Refuse(Refuse),
 }
 
-/// Why a converter refuses. The words are frozen, the sentences are not.
+/// Why a converter refuses. These words are frozen. The text of an error
+/// message is not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refuse {
     Malformed,
@@ -143,8 +147,8 @@ impl File {
         Ok(File { records })
     }
 
-    /// The one text of these records. Fails on a value that no file holds: no
-    /// records, a name that is none, op 0.
+    /// The only text for these records. Fails on a value that no file can hold:
+    /// no records, an invalid name, or op 0.
     pub fn write(&self) -> Result<String, Error> {
         let mut text = format!("{HEADER}\n");
         for record in &self.records {
@@ -280,8 +284,8 @@ impl<'a> Block<'a> {
     }
 }
 
-/// Everything below the header, cut at each empty line. None is empty, and
-/// there is at least one.
+/// Everything below the header, cut at each empty line. No block is empty, and
+/// there is at least one block.
 fn blocks(bytes: &[u8]) -> Result<Vec<Block<'_>>, Error> {
     const RECORD: &str = "a record after an empty line";
 

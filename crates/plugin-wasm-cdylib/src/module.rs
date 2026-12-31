@@ -1,16 +1,19 @@
-//! Proof of concept, may change or go: a WebAssembly module whose exports are functions.
+//! A WebAssembly module whose exports are plugin functions.
 //!
-//! What a module has to be, version 1:
+//! This is a proof of concept. It may change or be removed.
+//!
+//! Version 1 of the convention requires this of a module:
 //! - It imports nothing, so its functions are pure.
 //! - It exports `memory`, `alloc(len: i32) -> i32` and `describe() -> i64`. An `i64` is
-//!   `ptr << 32 | len`: UTF-8 JSON in the module's memory.
-//! - `describe` gives `{"greet": {"doc": "…", "params": {"name": "string"}, "returns": "string"}}`.
-//!   Types: `string`, `int`, `bool`, `any`. Every parameter is needed.
+//!   `ptr << 32 | len`, and points to UTF-8 JSON in the module's memory.
+//! - `describe` returns
+//!   `{"greet": {"doc": "…", "params": {"name": "string"}, "returns": "string"}}`.
+//!   The types are `string`, `int`, `bool` and `any`. Every parameter is required.
 //! - It exports each function that `describe` lists, as `(ptr: i32, len: i32) -> i64`. The arguments
 //!   are a JSON object without spaces, sorted by name, in memory from `alloc`. The answer is one
 //!   JSON value.
 //!
-//! `plugins/hello_wasm/hello.wat` is one.
+//! `plugins/hello_wasm/hello.wat` is an example.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
@@ -22,7 +25,7 @@ use wasmi::{
     StoreLimitsBuilder, TrapCode, ValType,
 };
 
-/// The version of the convention above: what a guest `requires`.
+/// The version of the convention in the module docs. A guest names it in `requires`.
 pub const VERSION: u64 = 1;
 
 /// The steps that one call may take, in millions.
@@ -32,7 +35,7 @@ const MEMORY_MIB: usize = 64;
 /// The tables that one call may have, and the elements in each.
 const TABLES: usize = 10;
 const TABLE_ELEMENTS: usize = 100_000;
-/// The longest answer, in MiB. All of it is in heph's memory at once.
+/// The longest answer, in MiB. It is limited because heph holds the whole answer in memory.
 const ANSWER_MIB: usize = 1;
 
 /// The type of a parameter or an answer.
@@ -74,7 +77,7 @@ impl Type {
     }
 }
 
-/// What `describe` says of a function.
+/// What `describe` says about a function.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Function {
@@ -84,7 +87,7 @@ pub struct Function {
     pub returns: Type,
 }
 
-/// A module that can be called, from any thread.
+/// A compiled module. Its functions can be called from any thread.
 #[derive(Debug)]
 pub struct Module {
     module: wasmi::Module,
@@ -97,9 +100,9 @@ impl Module {
         let mut config = Config::default();
         config
             .consume_fuel(true)
-            // The steps below bound what a module does, and this what it takes to compile it.
+            // This limits the cost of compiling a module. The fuel limits the cost of running it.
             .enforced_limits(EnforcedLimits::strict())
-            // Otherwise the first call of a function pays for compiling it.
+            // Without this, the first call of a function also compiles it.
             .compilation_mode(CompilationMode::Eager);
         let module =
             wasmi::Module::new(&Engine::new(&config), bytes).context("not a WebAssembly module")?;
@@ -129,8 +132,8 @@ impl Module {
         &self.functions
     }
 
-    /// Calls a function. Each call has a memory of its own, so nothing is left for the next one.
-    /// An error does not say which function failed: the SDK does.
+    /// Calls a function. Each call has its own memory, so a call cannot affect the next one.
+    /// An error does not name the function that failed, because the SDK adds the name.
     pub fn call(&self, function: &str, arguments: &Map<String, Value>) -> Result<Value> {
         let declared = self.functions.get(function);
         let declared = declared.with_context(|| format!("no function {function:?}"))?;
@@ -143,7 +146,8 @@ impl Module {
         if let Some(name) = declared.params.keys().find(|n| !arguments.contains_key(*n)) {
             bail!("the argument {name:?} is missing");
         }
-        // Sorted, whatever order the map has.
+        // The convention promises sorted arguments, and the order of a `serde_json::Map` depends on
+        // a feature of that crate.
         let sorted: BTreeMap<_, _> = arguments.iter().collect();
         let sorted = serde_json::to_string(&sorted).context("write the arguments as JSON")?;
 
@@ -173,8 +177,8 @@ fn check_export(
     Ok(())
 }
 
-/// Runs an export in a new instance of the module, with JSON for it if it takes any, and gives the
-/// text it answers with.
+/// Runs an export in a new instance of the module and returns the text that it answers with.
+/// `arguments` is the JSON for the export, or `None` if it takes no arguments.
 fn run(module: &wasmi::Module, function: &str, arguments: Option<&str>) -> Result<String> {
     let limits = StoreLimitsBuilder::new()
         .memories(1)
@@ -189,7 +193,7 @@ fn run(module: &wasmi::Module, function: &str, arguments: Option<&str>) -> Resul
         .set_fuel(MILLION_STEPS * 1_000_000)
         .context("limit the steps")?;
 
-    // This runs the module's `start` too.
+    // This also runs the module's `start` function.
     let instance = Instance::new(&mut store, module, &[]).map_err(stopped)?;
     let memory = instance
         .get_memory(&store, "memory")
@@ -240,18 +244,19 @@ fn run(module: &wasmi::Module, function: &str, arguments: Option<&str>) -> Resul
     Ok(text.to_owned())
 }
 
-/// Why wasmi stopped a module, with the limits in words.
+/// The error for a module that wasmi stopped. If the module exceeded a limit, the error states the
+/// limit.
 fn stopped(error: wasmi::Error) -> anyhow::Error {
     use InstantiationError as Start;
     let too_big = match error.kind() {
-        // What it starts with.
+        // The module's initial memory or tables are too big.
         ErrorKind::Instantiation(
             Start::TooManyMemories
             | Start::TooManyTables
             | Start::FailedToInstantiateMemory(MemoryError::ResourceLimiterDeniedAllocation)
             | Start::FailedToInstantiateTable(TableError::ResourceLimiterDeniedAllocation),
         ) => true,
-        // What it grows to.
+        // The module grew its memory or a table too much.
         kind => kind.as_trap_code() == Some(TrapCode::GrowthOperationLimited),
     };
     if too_big {
@@ -263,7 +268,7 @@ fn stopped(error: wasmi::Error) -> anyhow::Error {
     }
 }
 
-/// A function's type for a message, `(i32) -> (i64)`.
+/// The type of a function as text for a message, such as `(i32) -> (i64)`.
 fn signature(params: &[ValType], results: &[ValType]) -> String {
     let list = |types: &[ValType]| {
         let names = types.iter().map(|ty| format!("{ty:?}").to_lowercase());
@@ -272,7 +277,7 @@ fn signature(params: &[ValType], results: &[ValType]) -> String {
     format!("({}) -> ({})", list(params), list(results))
 }
 
-// With its path, so that rustfmt also finds it from `example/library.rs`.
+// Without the explicit path, rustfmt does not find this file from `example/library.rs`.
 #[cfg(test)]
 #[path = "module/tests.rs"]
 mod tests;

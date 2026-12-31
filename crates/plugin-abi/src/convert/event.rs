@@ -1,23 +1,22 @@
 //! What a hook is told (`event.proto`, and `EventsRequest` in `hook.proto`).
 //!
-//! Only heph writes events and only a plugin reads them. A plugin reads them
-//! into heph's own types, so that a hook written for those goes on working.
+//! Only heph writes events, and only a plugin reads them. A plugin reads them
+//! into heph's own types, so a hook written for those types keeps working.
 //!
-//! Nothing here can fail, since an error would cost the hook the events around
-//! it. An event that one side has no word for, or that lacks what it is about,
-//! is left out, and so is a field that can be absent.
+//! Nothing here can fail, because an error would lose the events around it. An
+//! event is left out if one side does not know it, or if it lacks a required
+//! field. An optional field that can't be sent or read is left out alone.
 //!
 //! heph's types hold most addresses, and some closed sets of words, as text.
-//! They cross typed: a text that heph itself can't read as an address, or a
-//! word that is none of the set, is left out too.
+//! The messages hold them typed. A text that heph itself can't read as an
+//! address, or a word that is not in the set, is left out too.
 //!
-//! What a hook misses, against the types that it reads:
+//! Some fields of the types that a hook reads hold less than heph's own:
 //!
-//! - what the schema has no place for is as it is from a heph that never had
-//!   it: empty, zero, `None` or `Unknown`;
-//! - why something other than a target or a file failed is not told, only that
-//!   it did, so the `error` of an `ExecuteEnd` and its like is one fixed text;
-//! - the `error` of a target that did not itself fail is a text made here.
+//! - A field that the schema does not have is empty, zero, `None` or `Unknown`.
+//! - When something other than a target or a file fails, the reason is not sent.
+//!   The `error` of an `ExecuteEnd` and of similar events is one fixed text.
+//! - When a target did not itself fail, its `error` is a text made here.
 
 mod end;
 mod texts;
@@ -51,13 +50,12 @@ macro_rules! fields {
 }
 use {fields, msg};
 
-/// What an event says of a step that failed, for which the schema has no more
-/// than that.
+/// The `error` of a failed step. The schema says only that the step failed.
 const STEP_FAILED: &str = "failed";
 
-/// The events that the schema has an arm for, in their order. The caller sends
-/// [`EVENTS_MAX`](crate::limits::EVENTS_MAX) at most in one request, and none
-/// that comes out empty.
+/// The events that the schema has an arm for, in their order. The caller puts at
+/// most [`EVENTS_MAX`](crate::limits::EVENTS_MAX) events in one request, and
+/// does not send a request that comes out empty.
 pub fn events_request_to_pb<'a>(
     events: impl IntoIterator<Item = &'a BuildEvent>,
 ) -> pb::EventsRequest {
@@ -80,7 +78,8 @@ pub fn event_to_pb(e: &BuildEvent) -> Option<pb::BuildEvent> {
         fetch,
     } = e;
     let for_cache_credential = match fetch {
-        // Without the field it would be ordinary work, whose failures count.
+        // An event without the field is ordinary work, whose failures count. So an event whose
+        // credential can't be sent is left out.
         Some(FetchScope { credential }) => addr(credential)?,
         None => MessageField::none(),
     };
@@ -91,7 +90,7 @@ pub fn event_to_pb(e: &BuildEvent) -> Option<pb::BuildEvent> {
     }))
 }
 
-/// `None` for an event that this build has no word for.
+/// `None` for an event that this build does not know.
 pub fn event_from_pb(e: pb::BuildEvent) -> Option<BuildEvent> {
     let fields!(pb::BuildEvent {
         at_unix_ms,
@@ -114,7 +113,7 @@ pub fn event_from_pb(e: pb::BuildEvent) -> Option<BuildEvent> {
 fn kind_to_pb(kind: &Event) -> Option<Kind> {
     Some(match kind {
         Event::RequestConfig {
-            // The `cpu` pool says it.
+            // The capacity of the `cpu` pool is the same number.
             max_workers: _,
             fail_fast,
             scratch_disabled,
@@ -149,7 +148,7 @@ fn kind_to_pb(kind: &Event) -> Option<Kind> {
             count: Some(count_to_pb(*count)),
         })),
         Event::ResultStart { addr: a } => Kind::from(msg!(pb::TargetStart { addr: addr(a)? })),
-        // `..` here and at `FileFailed`: the whole event goes to `end`, which names every field.
+        // `..` is right here and at `FileFailed`, because the functions in `end` name every field.
         Event::ResultEnd { .. } => Kind::from(end::target_end_to_pb(kind)?),
         Event::ResultOutputs { addr: a, groups } => Kind::from(msg!(pb::TargetOutputs {
             addr: addr(a)?,
@@ -319,7 +318,7 @@ fn kind_to_pb(kind: &Event) -> Option<Kind> {
         Event::PoolUsage {
             pool,
             held,
-            // `BuildConfig` has said it.
+            // `BuildConfig` has it.
             capacity: _,
             waiting,
             removals_pending: _,
@@ -357,7 +356,7 @@ fn kind_to_pb(kind: &Event) -> Option<Kind> {
             outcome,
             bytes,
             path_mismatch,
-            // The target's own end tells of it.
+            // The end of the target reports it.
             error: _,
         } => Kind::from(msg!(pb::ScratchPrepareEnd {
             addr: addr(a)?,
@@ -366,14 +365,14 @@ fn kind_to_pb(kind: &Event) -> Option<Kind> {
             pulled_bytes: (*bytes > 0).then_some(*bytes),
             path_mismatch: path_mismatch.then_some(true),
         })),
-        // How an on-demand plugin download goes is for heph's own displays only, for now.
+        // Only heph's own displays show the progress of an on-demand plugin download.
         Event::PluginAssetDownloadStart { .. }
         | Event::PluginAssetDownloadProgress { .. }
         | Event::PluginAssetDownloadRetry { .. }
         | Event::PluginAssetDownloadEnd { .. }
         | Event::PluginAssetWaitStart { .. }
         | Event::PluginAssetWaitEnd { .. } => return None,
-        // `..`: a hook is sent none of these, so none of their fields.
+        // `..` is right here, because a hook gets none of these events.
         Event::StaleOutputChanged { .. }
         | Event::GcTargetSwept { .. }
         | Event::GcFailureLogsSwept { .. }
@@ -734,7 +733,7 @@ fn name_of<E: Enumeration>(names: &[(&str, E)], value: Option<EnumValue<E>>) -> 
     found.map(|(name, _)| *name).unwrap_or_default().to_owned()
 }
 
-/// The value, if this build has a word for it.
+/// The value, if this build knows it.
 fn word<E: Enumeration>(v: Option<EnumValue<E>>) -> Option<E> {
     match v? {
         EnumValue::Known(e) => Some(e),
@@ -844,8 +843,8 @@ fn group_from_pb(g: pb::target_outputs::Group) -> OutputGroupSummary {
     }
 }
 
-/// An address that heph holds as text. The text is not logged: it isn't what
-/// it was taken for, so nobody knows what it is.
+/// An address that heph holds as text. A text that is no address is not logged,
+/// because nobody knows what it is.
 fn read_addr(text: &str) -> Option<pb::Addr> {
     let a = parse_addr(text).ok();
     if a.is_none() {
@@ -854,15 +853,15 @@ fn read_addr(text: &str) -> Option<pb::Addr> {
     sent_addr(&a?)
 }
 
-/// An event with an address that can't be sent stays behind: a hook's record
-/// of a build never fails the build.
+/// `None` for an address that can't be sent. It is no error, because telling a
+/// hook about a build must never fail the build.
 fn sent_addr(a: &Addr) -> Option<pb::Addr> {
     addr_to_pb(a)
         .inspect_err(|error| tracing::debug!(%error, "an address in an event is not sent"))
         .ok()
 }
 
-/// The same for a field that the schema requires.
+/// [`read_addr`] for a field that the schema requires.
 fn addr<P: ProtoBox<pb::Addr>>(text: &str) -> Option<MessageField<pb::Addr, P>> {
     read_addr(text).map(MessageField::some)
 }

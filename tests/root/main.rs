@@ -1,8 +1,8 @@
 //! The root package's integration tests, linked into one test binary.
 //!
-//! Each file was its own `tests/*.rs` binary, and each one linked all of
-//! `heph`. They are modules of one harness now; select a file with a name
-//! filter: `cargo test --test root ci_gate::`.
+//! Each file is a module, because every separate `tests/*.rs` binary links all
+//! of `heph` again. Select a file with a name filter:
+//! `cargo test --test root ci_gate::`.
 //!
 //! Five files stay separate binaries under `tests/`, because they touch state
 //! that belongs to the whole process and libtest runs a binary's tests as
@@ -14,8 +14,8 @@
 //!   - `handle_drop_reaps.rs`, `wait_with_output_pipe.rs` and
 //!     `process_watcher_stress.rs` exercise the process-wide child watcher
 //!     (reaping, the kqueue/pidfd registrations, a burst of concurrent
-//!     children), and are timing-sensitive regressions for it: any other
-//!     test spawning children in the same process changes what they measure;
+//!     children), and are sensitive to timing: any other test that spawns
+//!     children in the same process changes what they measure;
 //!   - `heph_cwd.rs` sets `HEPH_CWD`, which the cwd, root and cwd package
 //!     read once per process: its test must be the first to resolve them.
 //!

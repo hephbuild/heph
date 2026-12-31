@@ -1,9 +1,9 @@
-//! `heph.aws.sso_account` end to end: the aws plugin's `aws.sso_account`
-//! source, served across the plugin seam as its cdylib serves it, signing in
-//! through `Engine::run_source_login` with a scripted terminal and running a
-//! fake `aws` CLI from a tool target. The fake implements the three commands
-//! the source runs against files under the `HOME` it is given (the state's
-//! `home/`), as the real CLI does.
+//! `heph.aws.sso_account` end to end. The aws plugin's `aws.sso_account`
+//! source is served over the plugin interface, as its cdylib serves it. It
+//! signs in through `Engine::run_source_login` with a scripted terminal, and
+//! runs a fake `aws` CLI from a tool target. The fake implements the three
+//! commands the source runs, against files under the `HOME` it is given (the
+//! state's `home/`), as the real CLI does.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -26,10 +26,10 @@ const RECHOOSE: LoginRequest = LoginRequest {
     rechoose: true,
 };
 
-/// The fake CLI. `ROLES` is the file `list-account-roles` prints; the
-/// token file name is the SHA-1 of the session name `heph`, as the CLI names
-/// it. Every call is appended to `$HOME/calls`; a token in argv, an
-/// `AWS_PROFILE` or a config without the session fails it.
+/// The fake CLI. `ROLES` is the file `list-account-roles` prints. The token
+/// file name is the SHA-1 of the session name `heph`, as the CLI names it.
+/// Every call is appended to `$HOME/calls`. The CLI fails on a token in argv,
+/// on an `AWS_PROFILE`, and on a config without the session.
 const FAKE_AWS: &str = r#"#!/bin/sh
 case "$*" in *tok-*) echo "the access token reached argv" >&2; exit 7 ;; esac
 [ -n "$AWS_PROFILE" ] && { echo "AWS_PROFILE leaked" >&2; exit 9; }
@@ -64,8 +64,8 @@ esac
 "#;
 
 /// A workspace with the fake CLI as `//tools:aws` and `//auth:a` declared
-/// with `heph.aws.sso_account(...)` plus `extra` arguments; the roles file
-/// `list-account-roles` prints.
+/// with `heph.aws.sso_account(...)` plus `extra` arguments. Also returns the
+/// roles file that `list-account-roles` prints.
 fn workspace(roles: &[&str], extra: &str) -> (Workspace, PathBuf) {
     let ws = Workspace::new();
     let roles_file = ws.dir.path().join("roles.json");
@@ -114,8 +114,8 @@ fn calls(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// D65: never signed in, a build fails with the login hint (no source
-/// applies is not what it says), and runs nothing.
+/// When nobody ever signed in, a build fails with the login hint, not with
+/// "no source applies", and runs nothing.
 #[tokio::test]
 async fn sso_account_signed_out_build_hints_login() -> anyhow::Result<()> {
     let (ws, _) = workspace(&["Dev"], "");
@@ -127,7 +127,8 @@ async fn sso_account_signed_out_build_hints_login() -> anyhow::Result<()> {
 }
 
 /// The only role is taken without a prompt, and the build gets that role's
-/// credentials through the generated config; the token's scratch is gone.
+/// credentials through the generated config. The token's temporary file is
+/// gone.
 #[tokio::test]
 async fn sso_account_login_picks_the_only_role() -> anyhow::Result<()> {
     let (ws, _) = workspace(&["Dev"], "");
@@ -143,8 +144,8 @@ async fn sso_account_login_picks_the_only_role() -> anyhow::Result<()> {
         ("role", "Dev", ChoiceFrom::Only)
     );
     assert!(report.refreshable);
-    // The token file's `expiresAt` is the access token's expiry; the
-    // session's end is not in it.
+    // The token file's `expiresAt` is the expiry of the access token. The
+    // file does not say when the session ends.
     assert_eq!(
         report.token_expires.as_deref(),
         Some("2099-01-01T00:00:00+00:00")
@@ -169,8 +170,8 @@ async fn sso_account_login_picks_the_only_role() -> anyhow::Result<()> {
     assert_eq!(calls(&dir), ["login", "list", "export"]);
     // The CLI wrote its caches in the state.
     assert!(dir.join("home/.aws/sso/cache").is_dir());
-    // Signed in, with a role that still works: a plain login has nothing
-    // to do.
+    // The account is signed in and its role still works, so a plain login has
+    // nothing to do.
     assert!(matches!(
         login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?,
         heph::engine::credential::SourceLogin::Applies
@@ -192,8 +193,8 @@ async fn sso_account_declared_role_never_lists() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// No terminal and several roles: the typed refusal names the variable
-/// that answers it, built from the plugin and the account.
+/// With several roles and no terminal, the typed refusal names the variable
+/// that chooses the role. That name is built from the plugin and the account.
 #[tokio::test]
 async fn sso_account_no_terminal_names_the_role_variable() -> anyhow::Result<()> {
     let (ws, _) = workspace(&["Dev", "Ops"], "");
@@ -214,10 +215,10 @@ async fn sso_account_no_terminal_names_the_role_variable() -> anyhow::Result<()>
     Ok(())
 }
 
-/// A stored role the account no longer grants: the build's export fails,
-/// so a plain login goes ahead, drops the stored role and asks again. The
-/// CLI failed, which from heph's side is also what a revoked session looks
-/// like, so the login signs in again first.
+/// When the account does not grant the stored role any more, the build's
+/// export fails. A plain login then drops the stored role and asks again. It
+/// signs in again first, because heph cannot tell this CLI failure from a
+/// revoked session.
 #[tokio::test]
 async fn sso_account_stale_stored_role_is_chosen_again() -> anyhow::Result<()> {
     let (ws, roles) = workspace(&["Dev", "Ops"], "");
@@ -250,8 +251,8 @@ async fn sso_account_stale_stored_role_is_chosen_again() -> anyhow::Result<()> {
     let dir = state_dir(&ws, "a").await;
     assert_eq!(
         calls(&dir),
-        // The build's export, then login's own check of the source, both
-        // refused; then the sign-in and the list.
+        // The last four calls: the build's export and login's own check of
+        // the source, both refused, then the sign-in and the list.
         ["login", "list", "export", "export", "login", "list"]
     );
     next_invocation(&ws);
@@ -284,7 +285,8 @@ async fn sso_account_rechoose_asks_again_without_signing_in() -> anyhow::Result<
     Ok(())
 }
 
-/// An account where the user has no role: refused, nothing stored.
+/// A login to an account where the user has no role is refused, and nothing
+/// is stored.
 #[tokio::test]
 async fn sso_account_zero_roles_refused() -> anyhow::Result<()> {
     let (ws, _) = workspace(&[], "");
@@ -318,8 +320,8 @@ async fn sso_account_relogin_clears_the_cli_cache() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The session ended (an expired token the CLI cannot refresh): the build
-/// fails with the login hint, and a plain login signs in again.
+/// When the session has ended (an expired token the CLI cannot refresh), the
+/// build fails with the login hint, and a plain login signs in again.
 #[tokio::test]
 async fn sso_account_ended_session_hints_login_and_login_repairs() -> anyhow::Result<()> {
     let (ws, _) = workspace(&["Dev"], "");
@@ -350,9 +352,9 @@ async fn sso_account_ended_session_hints_login_and_login_repairs() -> anyhow::Re
     Ok(())
 }
 
-/// The session was revoked at the portal while its cached token still
-/// looks fresh: the build's export fails, and a plain login (no `--force`)
-/// signs in again instead of trusting the token, once.
+/// A session can be revoked at the portal while its cached token still looks
+/// valid. The build's export then fails, and a plain login (no `--force`)
+/// signs in again, once, and does not trust the token.
 #[tokio::test]
 async fn sso_account_revoked_session_plain_login_signs_in_again() -> anyhow::Result<()> {
     let (ws, _) = workspace(&["Dev"], r#", role = "Dev""#);
@@ -377,7 +379,7 @@ async fn sso_account_revoked_session_plain_login_signs_in_again() -> anyhow::Res
     Ok(())
 }
 
-/// Logout removes the state, the CLI's caches with it: the next build is
+/// Logout removes the state and the CLI's caches in it, so the next build is
 /// signed out.
 #[tokio::test]
 async fn sso_account_logout_signs_out() -> anyhow::Result<()> {

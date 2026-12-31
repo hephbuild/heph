@@ -1,19 +1,19 @@
-//! I8: memory grows with the number of failures, never with log size or
-//! graph depth. `failure_memory_slope_bounded` reads the heap a run holds,
-//! and the most it held at once, at N and 4N failures, with small and large
-//! logs, and bounds both slopes.
+//! Memory grows with the number of failures, never with log size or graph
+//! depth. `failure_memory_slope_bounded` reads the heap a run holds, and the
+//! most it held at once, at N and 4N failures, with small and large logs, and
+//! bounds both slopes.
 //!
 //! The heap is counted by this binary's own allocator ([`Counting`]), not
-//! read from `ru_maxrss`. A peak RSS is a high-water mark of pages, not of
-//! what is kept: darwin's malloc keeps freed large blocks resident, so on
-//! the macOS runners the 4 MiB-log slope read 68 KiB per failure on one run
-//! and below zero on the next, from the same tree. The allocator counts
-//! what is allocated and not yet freed, exactly, on every platform.
+//! read from `ru_maxrss`. A peak RSS measures pages, not what is kept. Darwin's
+//! malloc keeps freed large blocks resident, so from one tree the slope with
+//! 4 MiB logs can read 68 KiB per failure on one run and below zero on the
+//! next. The allocator counts exactly what is allocated and not yet freed, on
+//! every platform.
 //!
-//! A separate binary, not a module of `tests/e2e`: the counting allocator is
-//! the whole binary's, and each point runs in a process of its own — this
-//! binary, re-executed on `failure_memory_point` with the point in
-//! [`POINT_ENV`] — so nothing else runs while it counts.
+//! A separate binary, not a module of `tests/e2e`, because the counting
+//! allocator is the whole binary's. Each point runs in a process of its own, so
+//! nothing else runs while it counts. That process is this binary, re-executed
+//! on `failure_memory_point` with the point in [`POINT_ENV`].
 
 mod common;
 
@@ -98,11 +98,12 @@ const N: usize = 64;
 /// The small and the large log, 4x apart.
 const SMALL_LOG: usize = 1024 * 1024;
 const LARGE_LOG: usize = 4 * 1024 * 1024;
-/// I8's bound: heap per failure, held after the run and at the peak.
+/// The most heap, in bytes, that each failure may add, held after the run and
+/// at the peak.
 const SLOPE_MAX: f64 = 64.0 * 1024.0;
-/// How far apart the two logs' slopes may be, as a share of [`SLOPE_MAX`]
-/// (I8's 10%): 6.4 KiB, which a run that kept even 0.25% of each log
-/// would cross (1 MiB vs 4 MiB logs).
+/// How far apart the two logs' slopes may be, as a share of [`SLOPE_MAX`]. This
+/// is 6.4 KiB, which a run that kept even 0.25% of each log would cross (1 MiB
+/// vs 4 MiB logs).
 const SLOPE_SPREAD: f64 = 0.1;
 /// Targets each point runs at once. The peak heap is the held heap plus
 /// what the running targets have in flight, so it is only comparable
@@ -180,10 +181,10 @@ fn per_failure(at_n: u64, at_4n: u64) -> f64 {
     (at_4n as f64 - at_n as f64) / (3 * N) as f64
 }
 
-/// I8: the heap a run holds, and the most it holds at once, grow by at most
-/// 64 KiB per failure from N to 4N failures, and by the same with 4x the
-/// log (within [`SLOPE_SPREAD`] of the bound: two slopes near zero are too
-/// close for a ratio).
+/// The heap a run holds, and the most it holds at once, grow by at most 64 KiB
+/// per failure from N to 4N failures. With 4x the log they grow by the same,
+/// within [`SLOPE_SPREAD`] of the bound. The spread is a share of the bound
+/// because two slopes near zero are too close for a ratio.
 #[test]
 fn failure_memory_slope_bounded() {
     let points = [SMALL_LOG, LARGE_LOG].map(|log| (log, measure(N, log), measure(4 * N, log)));
@@ -253,8 +254,8 @@ fn failure_memory_point() {
     let ws = load.workspace_with_parallelism(Some(PARALLELISM));
     let (rs, held) = rt.block_on(async {
         let run = load.run(&ws.engine).await;
-        // The slot writes land in the background: what is held is read
-        // once they have.
+        // The slot writes run in the background. What is held is read once
+        // they are done.
         ws.engine.failure_slots().writes_drained().await;
         run
     });

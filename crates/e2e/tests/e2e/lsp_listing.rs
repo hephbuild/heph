@@ -1,7 +1,7 @@
 //! The engine's listing as the BUILD-file LSP sees it (`EngineLsp`): every
 //! provider answers, so a package with no BUILD file is listed with its
-//! targets. Driven from a thread that has entered a runtime but is not one of
-//! its workers, as the LSP's loop is.
+//! targets. The tests call it from a thread that has entered a runtime but is
+//! not one of its workers, as the LSP's loop does.
 
 use heph::engine::EngineLsp;
 use heph::engine::fault_provider::{FaultProvider, Faults};
@@ -30,9 +30,9 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("runtime")
 }
 
-/// The listing is what resolves, not what providers list: a candidate whose
-/// `get` says it does not exist (go's `test` in a package with no tests) and
-/// one whose `get` fails are both left out, and the targets around them stay.
+/// The listing holds what resolves, not what providers list. It leaves out a
+/// candidate whose `get` says it does not exist (go's `test` in a package with
+/// no tests) and one whose `get` fails. The other targets stay.
 #[test]
 fn engine_lists_only_targets_that_resolve() {
     let rt = runtime();

@@ -1,18 +1,20 @@
 package main
 
-// T1 (spec I1, A7): heph-govet's findings equal golangci-lint v2.14.0's, for a
+// The parity test: heph-govet's findings equal golangci-lint v2.14.0's, for a
 // corpus of fixture modules crossed with configs.
 //
 // The oracle is golangci-lint built from heph-govet's own module graph (the
 // `tool` directive in go.mod), so both sides run the same analyzers at the same
-// pins. The heph side is the pipeline the go_lint driver runs: one unitchecker
-// cfg per package and per test variant (`go list -export -deps -test`), facts
-// (vetx) handed from a linted package to its dependents, and the gate's A3 rule
-// over the reports: a package's plain report is dropped where its test variant
-// (`p [p.test]`) was linted, unless `run.tests` is false; an xtest drops nothing.
+// pins. The heph side is the pipeline the go_lint driver runs:
+//   - one unitchecker cfg per package and per test variant
+//     (`go list -export -deps -test`);
+//   - facts (vetx) handed from a linted package to its dependents;
+//   - the gate's choice of reports. A package's plain report is dropped where
+//     its test variant (`p [p.test]`) was linted, unless `run.tests` is false.
+//     An xtest drops nothing.
 //
-// Each case names every finding it tolerates on one side only, with the reason;
-// an exemption that matches nothing fails the case, so the list cannot go stale.
+// Each case names every finding it tolerates on one side only, with the reason.
+// An exemption that matches nothing fails the case, so the list cannot go stale.
 
 import (
 	"bytes"
@@ -34,14 +36,15 @@ import (
 	"golang.org/x/tools/go/analysis/unitchecker"
 )
 
-// contextcheckEnv lets a re-executed heph-govet run contextcheck (D8, O18):
-// TestMain sets contextcheckAllowed from it. Production never reads it.
+// contextcheckEnv lets a re-executed heph-govet run contextcheck, which it
+// otherwise refuses. TestMain sets contextcheckAllowed from it. Production never
+// reads it.
 const contextcheckEnv = "HEPH_GOVET_TEST_CONTEXTCHECK"
 
 // parityModulePath is every fixture module's path.
 const parityModulePath = "example.com/m"
 
-// parityFinding is what I1 compares: (file, line, col, linter, message).
+// parityFinding is what the parity test compares of a finding.
 type parityFinding struct {
 	File    string
 	Line    int
@@ -75,7 +78,7 @@ type parityCase struct {
 	exempt []exemption
 	// minFindings guards against a vacuous pass: golangci must report at least this many.
 	minFindings int
-	// contextcheck lets heph-govet run contextcheck (O18).
+	// contextcheck lets heph-govet run contextcheck (contextcheckEnv).
 	contextcheck bool
 	// factsModules are other modules heph lints too (a linted module in the
 	// workspace): their packages give facts to the module's, and their
@@ -84,13 +87,13 @@ type parityCase struct {
 	// cgo needs a C compiler. heph-govet gets a cgo package's compiled files
 	// (cgo's output, in GOCACHE) as `go list -compiled` names them.
 	cgo bool
-	// stubFacts are unlinted packages whose facts-only run (D12) is skipped,
-	// so their importers get withVetxForEveryImport's empty stub instead: the
-	// negative control for facts that flow from unlinted dependencies.
+	// stubFacts are unlinted packages whose facts-only run is skipped, so their
+	// importers get withVetxForEveryImport's empty stub instead: the negative
+	// control for facts that flow from unlinted dependencies.
 	stubFacts []string
-	// unstaged runs heph-govet without D15's staged toolchain and go.mod, as
-	// the heph provider runs it for a config that names none of its trigger
-	// linters (plugin-go's lint_staging.rs): PATH is then empty.
+	// unstaged runs heph-govet without the staged toolchain and go.mod, as the
+	// heph provider runs it for a config that names no linter that needs them
+	// (plugin-go's lint_staging.rs). PATH is then empty.
 	unstaged bool
 }
 
@@ -122,8 +125,8 @@ func buildOracle(t *testing.T) string {
 }
 
 // cleanupOracle removes buildOracle's directory when the test binary ends
-// (TestMain): a t.TempDir would go with the first test that built it, and
-// the 60 MB binary used to outlive every run.
+// (TestMain). A t.TempDir would go with the first test that built it, and
+// without this call every run would leave a 60 MB binary behind.
 func cleanupOracle() {
 	if golangciBin != "" {
 		_ = os.RemoveAll(filepath.Dir(golangciBin))
@@ -260,7 +263,8 @@ func lintUnitVariant(p *listedPackage, factsModules []string) string {
 }
 
 // runHeph lints the module the way heph does: a unitchecker cfg per package and
-// test variant, dependencies first, facts handed on, then the gate's A3 rule.
+// test variant, dependencies first, facts handed on, then the gate's choice
+// between a package's plain and test reports.
 func runHeph(t *testing.T, root, cfg string, c parityCase) []parityFinding {
 	t.Helper()
 	args := []string{"list", "-e", "-export", "-deps", "-test", "-json=ImportPath,Name,Dir,Export,ForTest," +
@@ -344,7 +348,8 @@ func runHeph(t *testing.T, root, cfg string, c parityCase) []parityFinding {
 		}
 		hephArgs := []string{"-heph-root=" + root, "-heph-variant=" + variant,
 			"-heph-module-dir=" + filepath.Dir(p.Module.GoMod)}
-		// D15's staging, as the heph provider adds it for the module's config.
+		// The staged Go and go.mod, as the heph provider adds them for the
+		// module's config.
 		if !c.unstaged {
 			hephArgs = append(hephArgs, stagedArgs(t, filepath.Dir(p.Module.GoMod), p.Module.Path)...)
 		}
@@ -372,7 +377,8 @@ func runHeph(t *testing.T, root, cfg string, c parityCase) []parityFinding {
 		reports = append(reports, unitReport{path: path, variant: variant, report: parseReport(t, stdout.String())})
 	}
 
-	// The gate's A3 selection (driver_lint.rs select_reports), then its union.
+	// The gate's choice of reports (driver_lint.rs select_reports), then its
+	// union.
 	withTest := map[string]bool{}
 	for _, r := range reports {
 		if r.variant == "test" {
@@ -391,7 +397,7 @@ func runHeph(t *testing.T, root, cfg string, c parityCase) []parityFinding {
 		}
 		for _, f := range r.report.all() {
 			if f.FixOnly {
-				continue // the fixer's only (D26); golangci-lint without --fix drops it
+				continue // for the fixer only; golangci-lint without --fix drops it
 			}
 			pf := parityFinding{File: f.File, Line: f.Line, Column: f.Column, Linter: f.Linter, Message: f.Message}
 			if !seen[pf] {
@@ -467,10 +473,10 @@ func cmpFinding(a, b parityFinding) int {
 
 // skipUnderRace skips a test that runs heph-govet over a module's whole
 // import closure, standard library included. Under -race every one of those
-// runs is the race-instrumented test binary, and T1 alone outran go test's
-// 10-minute timeout in CI. CI runs these tests in a step of their own, without
-// -race; the collectors' concurrency has its own race test
-// (TestCollectorsUnderConcurrency).
+// runs is the race-instrumented test binary, and the parity test alone takes
+// longer than go test's 10-minute timeout in CI. CI runs these tests in a step
+// of their own, without -race. The collectors' concurrency has its own race
+// test (TestCollectorsUnderConcurrency).
 func skipUnderRace(t *testing.T) {
 	t.Helper()
 	if raceEnabled {
@@ -514,9 +520,9 @@ func joinFindings(fs []parityFinding) string {
 	return b.String()
 }
 
-// TestParityComparatorFails is T1's negative control: the comparison reports a
-// seeded difference on either side, an exemption on the wrong side does not
-// hide it, and an exemption that matches nothing is itself a failure.
+// The negative control of the parity test: the comparison reports a seeded
+// difference on either side, an exemption on the wrong side does not hide it,
+// and an exemption that matches nothing is itself a failure.
 func TestParityComparatorFails(t *testing.T) {
 	a := parityFinding{File: "p/p.go", Line: 3, Column: 2, Linter: "errcheck", Message: "Error return value is not checked"}
 	b := parityFinding{File: "p/p.go", Line: 7, Column: 1, Linter: "gosec", Message: "G101: Potential hardcoded credentials"}

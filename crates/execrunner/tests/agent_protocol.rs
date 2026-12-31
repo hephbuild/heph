@@ -2,10 +2,10 @@
 //!
 //! In production the agent is `heph __runner-agent` and the client is
 //! `heph __runner-exec`, so a fully faithful test needs the release binary and
-//! belongs in `bin-e2e`. What is testable here is everything that actually
-//! carries risk: the `SCM_RIGHTS` handshake, `dup2` onto the target's stdio,
-//! exit-status and signal fidelity, and — the one nobody would notice
-//! regressing — that a target dies when its client goes away.
+//! belongs in `bin-e2e`. These tests cover the parts that carry risk: the
+//! `SCM_RIGHTS` handshake, `dup2` onto the target's stdio, and the exit status
+//! or signal that is reported. They also check that a target dies when its
+//! client goes away, a regression that nobody would notice otherwise.
 //!
 //! These drive the same `exec_via_agent` the real client calls. A test that
 //! reimplemented the handshake would prove the test right, not the client.
@@ -75,7 +75,7 @@ fn sh(script: &str) -> ExecRequest {
 }
 
 /// stdout as a real file, so the assertion is on bytes the target wrote through
-/// the descriptor the agent was handed — not on anything the protocol relayed.
+/// the descriptor the agent was handed, not on anything the protocol relayed.
 fn capture() -> std::fs::File {
     tempfile::tempfile().expect("tempfile")
 }
@@ -111,14 +111,13 @@ fn output_reaches_the_passed_descriptor() {
     );
 }
 
-/// The agent `env_clear`s and applies exactly what the client forwarded. If it
-/// let a target inherit its own environment instead, the developer's ambient
-/// state would reach every build unhashed, under a fingerprint-pinned key.
+/// A target gets the agent's own environment, and the variables of the request
+/// go over it.
 #[test]
 fn the_target_gets_the_agents_environment_with_the_requests_on_top() {
     // The agent is the process the launch put *inside* the environment, so its
-    // own `environ` is the environment — that is what agent mode is for. The
-    // request is the target's own, and wins where the two disagree.
+    // own `environ` is the environment. The request holds the target's own
+    // variables, and wins where the two disagree.
     //
     // SAFETY: set before the agent thread forks anything; this test process is
     // the only writer.
@@ -249,11 +248,11 @@ impl tracing::Subscriber for Capture {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// E8, O9: a credential fetch run through the agent prints its material on
-/// stdout, which the agent hands over as a descriptor and never reads, so no
-/// tracing event or span, at any level, carries it: not on success, not on
-/// a failing exit. The canary is assembled by the target, so the request
-/// itself does not hold it.
+/// A credential fetch run through the agent prints its material on stdout. The
+/// agent hands stdout over as a descriptor and never reads it. So no tracing
+/// event or span, at any level, carries the material, whether the fetch
+/// succeeds or fails. The target assembles the canary, so the request itself
+/// does not hold it.
 #[test]
 fn the_runner_agent_never_logs_fetch_stdout() {
     const CANARY: &str = "XR-FETCH-STDOUT-CANARY-91f3";
@@ -261,7 +260,7 @@ fn the_runner_agent_never_logs_fetch_stdout() {
     INSTALL.call_once(|| {
         tracing::subscriber::set_global_default(Capture).expect("the only global subscriber");
     });
-    // The capture has teeth: it records what is logged.
+    // Shows that the capture records what is logged.
     tracing::trace!(probe = "xr-capture-probe", "installed");
     let agent = Agent::start();
     for exit in [0, 3] {
@@ -285,7 +284,7 @@ fn the_runner_agent_never_logs_fetch_stdout() {
 }
 
 /// A target killed by a signal must be reported as signalled, not as an exit
-/// code that merely encodes one — heph's `ExitStatus` distinguishes them and so
+/// code that merely encodes one. heph's `ExitStatus` distinguishes them, and so
 /// does every consumer of it.
 #[test]
 fn a_signalled_target_is_reported_as_signalled() {
@@ -335,27 +334,21 @@ fn a_missing_program_fails_the_request() {
     }
 }
 
-/// **The one that matters.** heph killing the client does not kill the target —
-/// different session, different process tree. The agent watches for the
-/// client's socket closing and escalates; if it does not, a cancelled build
-/// leaves compilers running inside a sandbox the cleaner is deleting.
+/// A forwarded signal reaches the target, and does not end the session.
 ///
-/// Asserts the process is *gone*, not that a call returned.
-/// **A forwarded signal reaches the target, and does not end the session.**
-///
-/// The target lives in the agent's session, so the kernel can never deliver it
-/// a terminal signal — the controlling terminal belongs to the client's
-/// session, and a process group does not span sessions. Ctrl+C lands on the
+/// The kernel can never deliver a terminal signal to the target. The
+/// controlling terminal belongs to the client's session, the target is not in
+/// that session, and a process group does not span sessions. Ctrl+C reaches the
 /// client, which relays the number here.
 ///
-/// Before this, the client simply died of it, which the agent reads as "the
-/// client is gone" and escalates to `SIGKILL`. Under `--shell` that meant a
-/// Ctrl+C at an interactive prompt tore down the whole session instead of
-/// interrupting the command running inside it.
+/// If the client died of the signal instead, the agent would read that as "the
+/// client is gone" and escalate to `SIGKILL`. Under `--shell`, a Ctrl+C at an
+/// interactive prompt would then end the whole session instead of interrupting
+/// the command that runs inside it.
 ///
-/// The target traps `INT` and exits 42, so the assertion distinguishes "the
-/// signal arrived and the target decided what to do" from "something killed
-/// it" — a killed target reports `Signaled`, not `Exited(42)`.
+/// The target traps `INT` and exits 42. So the assertion distinguishes a target
+/// that handled the signal from one that was killed, which reports `Signaled`
+/// and not `Exited(42)`.
 ///
 /// It loops on the builtin `:`, not on a command. bash drops a `SIGINT` that
 /// arrives just as a command it waits for ends (10 of 20,000), and the loop
@@ -382,7 +375,7 @@ fn a_signal_from_the_client_reaches_the_target() {
 
     wait_for_pid(&pidfile).expect("the target should have started");
 
-    // One byte, the signal number — what the client's handler writes.
+    // One byte, the signal number: what the client's handler writes.
     use std::io::Write as _;
     conn.write_all(&[libc::SIGINT as u8])
         .expect("forward SIGINT");
@@ -395,6 +388,12 @@ fn a_signal_from_the_client_reaches_the_target() {
     );
 }
 
+/// heph killing the client does not kill the target, which is in a different
+/// session and a different process tree. The agent watches for the client's
+/// socket closing and escalates. If it does not, a cancelled build leaves
+/// compilers running inside a sandbox the cleaner is deleting.
+///
+/// Asserts that the process is *gone*, not that a call returned.
 #[test]
 fn a_target_dies_when_its_client_disconnects() {
     let agent = Agent::start();
@@ -408,8 +407,8 @@ fn a_target_dies_when_its_client_disconnects() {
 
     let pid = {
         let devnull = std::fs::File::open("/dev/null").expect("/dev/null");
-        // Dropping this socket at the end of the scope is the whole test: it is
-        // exactly what the agent sees when heph SIGKILLs the client.
+        // Dropped at the end of the scope. The agent sees exactly this when
+        // heph SIGKILLs the client.
         let _conn = start_via_agent(
             &agent.socket,
             &req,
@@ -444,7 +443,7 @@ fn target_with_a_sigint_ignoring_grandchild(dir: &Path) -> (ExecRequest, PathBuf
 }
 
 /// A relayed Ctrl+C ends the target, and with it everything left in the
-/// target's group — as it does for a target heph runs itself. The grandchild
+/// target's group, as it does for a target heph runs itself. The grandchild
 /// ignores the SIGINT, so only the agent's SIGKILL to the group once the
 /// target is reaped can end it.
 #[test]
@@ -467,8 +466,8 @@ fn a_relayed_signal_kills_what_is_left_of_the_targets_group() {
     use std::io::Write as _;
     conn.write_all(&[libc::SIGINT as u8])
         .expect("forward SIGINT");
-    // How the shell reports dying of it (an exit code or the signal) is the
-    // shell's business; only what it leaves behind is the agent's.
+    // The shell decides how it reports dying of it: an exit code or the
+    // signal. The agent is responsible only for what the shell leaves behind.
     let outcome = await_reply(conn);
     assert_ne!(
         outcome,
@@ -515,17 +514,17 @@ fn a_disconnect_kills_what_is_left_of_the_targets_group() {
     );
 }
 
-/// The agent's teardown — what it runs when heph is gone — kills every target
-/// still in flight, and everything in each target's group.
+/// The agent runs its teardown when heph is gone. It kills every target still in
+/// flight, and everything in each target's group.
 ///
 /// Each target runs in a session of its own, so the agent's `killpg` on its own
-/// group never reached one. A target that timed out under a session runner
-/// whose heph exited inside the agent's cancel grace (or a heph hard-killed
-/// mid-run) was left running with its workers, reparented to init.
+/// group never reaches one. Without this teardown, a target can be left running
+/// with its workers, reparented to init. That happens when heph is hard-killed
+/// mid-run, or exits inside the agent's cancel grace after a target timed out.
 ///
-/// The client stays connected throughout: what is under test is the agent's
-/// own way out, not the per-target cancel a disconnect starts — which would
-/// end the target on its own after the grace and make the test pass either way.
+/// The client stays connected throughout. A disconnect would start the
+/// per-target cancel, which ends the target on its own after the grace, and the
+/// test would pass without the teardown.
 #[test]
 fn the_agents_teardown_kills_every_target_in_flight() {
     let agent = Agent::start();
@@ -559,8 +558,7 @@ fn the_agents_teardown_kills_every_target_in_flight() {
 
 /// Two targets in flight at once must each get their own descriptors. If the
 /// agent let one request's stdio leak into the next fork, heph's reader would
-/// never see EOF on the first — the stray-descendant hang `setsid` exists to
-/// prevent, reintroduced through another door.
+/// never see EOF on the first, and would hang.
 #[test]
 fn concurrent_targets_do_not_share_descriptors() {
     let agent = Agent::start();
@@ -628,7 +626,7 @@ fn wait_until_gone(pid: i32, within: Duration) -> bool {
 
 /// Whether `pid` is gone or a zombie, polled to a deadline. A killed orphan
 /// is reaped by whichever ancestor adopted it, which this process does not
-/// control; a zombie is as dead as it gets.
+/// control. So a zombie counts as dead.
 fn wait_until_dead(pid: i32, within: Duration) -> bool {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
@@ -649,14 +647,14 @@ fn wait_until_dead(pid: i32, within: Duration) -> bool {
 /// A session whose launch command dies must fail immediately, not wait out the
 /// handshake window.
 ///
-/// Found by an example: a container image that cannot execute the agent left
-/// `docker run` exiting on the spot, and the build then sat for the full
-/// handshake timeout — minutes of looking hung with nothing reporting why. The
-/// launch here exits before the agent it was asked to run ever starts.
+/// With a container image that cannot execute the agent, `docker run` exits at
+/// once. If nothing notices, the build waits for the full handshake timeout:
+/// it looks hung for minutes, and nothing reports why. The launch here exits
+/// before the agent it was asked to run ever starts.
 ///
 /// `/bin/sh -c 'exit 1'` rather than `/bin/false`: `/bin/sh` is the one binary
 /// this repo's suites treat as present everywhere (see `proc_exec`'s own
-/// tests), and `/bin/false` is genuinely absent on some of the hosts here.
+/// tests), and `/bin/false` is absent on some of the hosts that run them.
 #[test]
 fn a_session_whose_launch_dies_fails_fast() {
     use execrunner::registry::{RunnerCtx, RunnerRegistry};

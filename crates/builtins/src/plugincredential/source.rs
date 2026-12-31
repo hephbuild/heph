@@ -4,14 +4,13 @@
 //! > succeed?"**. The first applicable source *is* the source; an acquire failure
 //! > is terminal, not a fallthrough.
 //!
-//! Every reader's first instinct is the opposite, which is why it is written at
-//! the top of the module that implements it. It is what makes the ordering
-//! meaningful — `oidc` sits above `exec` because on a laptop its probe fails
-//! cleanly and on a runner it wins — and it is why `exec`'s probe being merely
-//! "the program exists" is sufficient. If a chain fell through on failure, a
-//! misconfigured role in CI would silently fall back to whatever ambient identity
-//! the runner happened to have, which is precisely the class of accident this
-//! feature exists to prevent.
+//! This rule gives the order its meaning. `oidc` sits above `exec` because its
+//! probe fails cleanly on a laptop and succeeds on a runner. It is also why the
+//! probe of `exec` only has to check that the program exists.
+//!
+//! If a chain fell through on failure, a misconfigured role in CI would silently
+//! fall back to whatever ambient identity the runner has. Credentials exist to
+//! prevent that.
 
 use super::present::{Presentation, str_map, string, strings};
 use hcore::htvalue::Value;
@@ -22,15 +21,15 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// The key `heph.auth.literal(v)` returns its value under, and the one a
-/// literal serializes under in the resolution key (D21). The SDK's, because
+/// literal serializes under in the resolution key. The SDK defines it, because
 /// a vendor plugin's functions write it too.
 pub use hplugin::credential::declare::LITERAL_KEY;
 
-/// The field a text read raw lands in when its source declares no kind.
+/// The field that raw text lands in when its source declares no kind.
 pub const RAW_FIELD: &str = "value";
 
 /// Whether a text source reads its text raw: no field map names a JSON path
-/// and nothing names an expiry. Literals alone leave it raw (D21), so
+/// and nothing names an expiry. Literals alone leave it raw, so
 /// `fields = {"username": heph.auth.literal("deploy")}` over a command printing
 /// a bare token yields the token and `username`.
 pub fn reads_raw(fields: &FieldMap, expires: Option<&str>) -> bool {
@@ -38,9 +37,9 @@ pub fn reads_raw(fields: &FieldMap, expires: Option<&str>) -> bool {
 }
 
 /// A source's declared material kind, looked up among the registered kinds
-/// the host hands every source beside its config (D4, G3): the auth plugin
-/// knows none but its own, so the kinds a vendor plugin declares reach a
-/// source this way (`CredentialSource::yields`, `SourceContext::kinds`).
+/// the host hands every source beside its config. The auth plugin knows only
+/// its own kinds, so the kinds a vendor plugin declares reach a source this way
+/// (`CredentialSource::yields`, `SourceContext::kinds`).
 #[derive(Clone, Copy, Debug)]
 pub struct Declared<'a> {
     /// The declared kind.
@@ -50,9 +49,9 @@ pub struct Declared<'a> {
 }
 
 impl<'a> Declared<'a> {
-    /// The kind named `yields` among `kinds`, or `None` when it declares
-    /// none. A name no registered kind has is refused, listing those that
-    /// are.
+    /// The kind named `yields` among `kinds`, or `None` when the source
+    /// declares none. A name that no registered kind has is refused, and the
+    /// error lists the registered ones.
     pub fn find(
         yields: Option<&str>,
         kinds: &'a [MaterialKindDecl],
@@ -85,10 +84,10 @@ impl<'a> Declared<'a> {
         self.kind.fields.iter().map(String::as_str)
     }
 
-    /// The kind against the field names a source declares, by name (D4,
-    /// I14): a kind of files is not a text source's kind, and a field that
-    /// belongs to another kind would make the material two kinds at once.
-    /// Returns the required fields `named` lacks.
+    /// Checks the field names a source declares against the kind, by name. A
+    /// text source cannot declare a kind of files, and a field that belongs to
+    /// another kind would make the material two kinds at once. Returns the
+    /// required fields `named` lacks.
     fn missing(&self, named: &[&str]) -> anyhow::Result<Vec<&'a str>> {
         let kind = self.name();
         if self.kind.fields.is_empty() {
@@ -118,8 +117,8 @@ impl<'a> Declared<'a> {
     }
 }
 
-/// The field a raw text lands in for a source that declares `kind` and names
-/// `named` itself (its literals): the one field of the kind nothing else
+/// The field raw text lands in for a source that declares `kind` and names
+/// `named` itself (its literals): the one field of the kind that nothing else
 /// supplies. `kind = "bearer"` puts a bare token in `token`; `kind =
 /// "basic"` with a literal `username` puts it in `password`.
 pub fn declared_raw_field<'a>(kind: Declared<'a>, named: &[&str]) -> anyhow::Result<&'a str> {
@@ -141,7 +140,7 @@ pub fn declared_raw_field<'a>(kind: Declared<'a>, named: &[&str]) -> anyhow::Res
 }
 
 /// A source that declares `kind` and names its fields: each field the kind
-/// requires must be among them, by name (D4, I14).
+/// requires must be among them, by name.
 pub fn declared_fields_cover(kind: Declared<'_>, named: &[&str]) -> anyhow::Result<()> {
     let missing = kind.missing(named)?;
     if missing.is_empty() {
@@ -157,7 +156,7 @@ pub fn declared_fields_cover(kind: Declared<'_>, named: &[&str]) -> anyhow::Resu
 }
 
 /// The field a text source's raw text lands in, or `None` when it reads JSON
-/// (`raw` false). Undeclared: `value`, as always. Declared: the kind's field
+/// (`raw` false). Undeclared: `value`. Declared: the kind's field
 /// ([`declared_raw_field`]), and a JSON source must name every required
 /// field ([`declared_fields_cover`]).
 pub fn text_raw_field<'a>(
@@ -232,8 +231,9 @@ pub fn env_vars<'a>(names: &'a [String], fields: &'a BTreeMap<String, String>) -
     vars
 }
 
-/// A declared material kind's name. Which kinds exist is the registry's: the
-/// host checks the name when the credential is parsed ([`Declared::find`]).
+/// A declared material kind's name. Only the registry knows which kinds exist,
+/// so the host checks the name when it parses the credential
+/// ([`Declared::find`]).
 fn parse_material_kind(v: &Value) -> anyhow::Result<String> {
     let name = string(v, "kind")?;
     if name.is_empty() {
@@ -242,8 +242,8 @@ fn parse_material_kind(v: &Value) -> anyhow::Result<String> {
     Ok(name)
 }
 
-/// The kinds the tests register: the auth plugin's own, and a `keypair` as
-/// a plugin declares one.
+/// The kinds the tests register: the auth plugin's own, and a `keypair`,
+/// declared as a plugin would declare it.
 #[cfg(test)]
 pub(crate) fn test_kinds() -> Vec<MaterialKindDecl> {
     let mut kinds: Vec<MaterialKindDecl> = super::presenters::presenters()
@@ -319,9 +319,8 @@ fn field_map(v: &Value, what: &str) -> anyhow::Result<FieldMap> {
 
 /// The fixed `when` vocabulary.
 ///
-/// Policy, not logic, and deliberately not an expression language: the moment it
-/// becomes one, BUILD files start containing credential-selection programs that
-/// nobody can audit.
+/// It is deliberately not an expression language. With one, BUILD files would
+/// contain credential-selection programs that nobody can audit.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum When {
     /// A CI job: the conventional `CI` variable says so, or a registered CI
@@ -414,13 +413,13 @@ impl When {
 pub const CI_ENV: &str = "CI";
 
 /// Whether the conventional [`CI_ENV`] says this is a CI job: set, non-empty
-/// and not `false` (ASCII case folded). Which system it is, the core does not
-/// know: `ci:<name>` asks a CI detector a plugin registered.
+/// and not `false` (ASCII case folded). The core does not know which system it
+/// is: `ci:<name>` asks a CI detector that a plugin registered.
 pub fn conventional_ci(env: &dyn Fn(&str) -> Option<String>) -> bool {
     env(CI_ENV).is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("false"))
 }
 
-/// `ci:<name>` names no registered CI detector.
+/// The error for a `ci:<name>` that names no registered CI detector.
 fn unknown_ci_detector(name: &str, detectors: &[CiDetector]) -> String {
     let known: Vec<&str> = detectors.iter().map(|d| d.name.as_str()).collect();
     let known = if known.is_empty() {
@@ -448,21 +447,22 @@ pub fn check_when(when: &When, detectors: &[CiDetector]) -> anyhow::Result<()> {
 /// One way to obtain material.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum SourceKind {
-    /// Host environment variables. Probes that each is set.
+    /// Host environment variables. The probe checks that each is set.
     ///
-    /// Named one of two ways, never both: `names`, each landing in the field
-    /// [`env_fields`] picks (its name lowercased), or `fields`, material
-    /// field → variable, for a variable whose name is not the field's.
+    /// They are named in one of two ways, never both: `names`, each landing in
+    /// the field [`env_fields`] picks (its name lowercased), or `fields`,
+    /// material field → variable, for a variable whose name is not the field's.
     Env {
-        /// Left out of the serialization when empty (a `fields` source), so
-        /// a `names` source keeps the resolution key it always had.
+        /// Left out of the serialization when empty (a `fields` source).
         #[serde(skip_serializing_if = "Vec::is_empty")]
         names: Vec<String>,
         /// Material field → host variable. Sorted by field, so a map's
-        /// iteration order never reaches the key; left out of it when empty.
+        /// iteration order never reaches the key. Left out of the key when
+        /// empty, so a `names` source keeps the resolution key it had before
+        /// `fields` existed.
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         fields: BTreeMap<String, String>,
-        /// The material kind it declares (D4), as [`SourceKind::Exec`]'s;
+        /// The material kind it declares, as [`SourceKind::Exec`]'s;
         /// one variable then lands in the kind's field ([`env_fields`]).
         #[serde(skip_serializing_if = "Option::is_none")]
         yields: Option<String>,
@@ -470,9 +470,9 @@ pub enum SourceKind {
     /// A file on the host, read raw or picked apart as JSON.
     File {
         path: String,
-        /// Material field → a JSON path, or a literal (D21): a path serializes
-        /// as the bare string it always did, a literal tagged, so path-only
-        /// maps keep their resolution keys.
+        /// Material field → a JSON path, or a literal. A path serializes as a
+        /// bare string and a literal is tagged, so a map of paths only keeps
+        /// the resolution key it had before literals existed.
         fields: FieldMap,
         expires: Option<String>,
         /// As [`SourceKind::Exec`]'s.
@@ -488,19 +488,18 @@ pub enum SourceKind {
     /// One command whose **stdout** is the credential.
     ///
     /// There is no way to name files this command wrote, because a command that
-    /// writes files is a target — see [`SourceKind::Target`].
+    /// writes files is a target: see [`SourceKind::Target`].
     Exec {
         run: Vec<String>,
         /// As [`SourceKind::File`]'s.
         fields: FieldMap,
         expires: Option<String>,
-        /// A *list* of argvs: some tools keep more than one login store, and
+        /// A *list* of argvs, because some tools keep more than one login store.
         /// `heph auth login` runs them when the source is stale: skipped by the
         /// probe, or chosen and failing to acquire.
         login: Vec<Vec<String>>,
-        /// Where the probe and the command run. Both, necessarily: probing the
-        /// host for a program that lives in a devenv shell answers the wrong
-        /// question.
+        /// Where both the probe and the command run. A probe of the host would
+        /// not find a program that lives in a devenv shell.
         runner: Option<String>,
         /// Targets whose outputs provide the program: built by the engine at
         /// the credential's first fetch, staged into a sandbox the credential
@@ -527,16 +526,17 @@ pub enum SourceKind {
         /// existed.
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
-        /// Host variables passed to the command, as set where heph acquires,
-        /// over the acquire allowlist and under `env`, which wins a name: how
-        /// a source picks up a login a variable selects (a profile, a config
-        /// directory). Exact names, sorted, each `[A-Za-z_][A-Za-z0-9_]*`.
+        /// Host variables passed to the command, with the values they have where
+        /// heph acquires. They override the acquire allowlist, and `env`
+        /// overrides them. With them a source uses the login that a variable
+        /// selects (a profile, a config directory). Exact names, sorted, each
+        /// `[A-Za-z_][A-Za-z0-9_]*`.
         ///
-        /// The names are part of the declaration; the values reach the
+        /// The names are part of the declaration. The values reach the
         /// resolution key as a digest keyed with the home's secret
         /// ([`SourceDecl::pass_env_digest`]), so material acquired under one
-        /// value is never served under another. Never a target's key. Left
-        /// out of the serialization when empty, as `env` is.
+        /// value is never served under another. They never reach a target's
+        /// key. Left out of the serialization when empty, as `env` is.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         pass_env: Vec<String>,
         /// How long the command may run before it is stopped and the source
@@ -546,23 +546,24 @@ pub enum SourceKind {
         /// resolution key, and a source that sets it keeps its cached material.
         #[serde(skip)]
         timeout: std::time::Duration,
-        /// The material kind it declares (D4): the kind is then checked by
-        /// name, and a raw stdout lands in the kind's one field instead of
-        /// `value` ([`text_raw_field`]). Left out of the serialization when
-        /// unset, so an undeclared source keeps its resolution key (D8).
+        /// The material kind it declares. The kind is then checked by name, and
+        /// a raw stdout lands in the kind's one field instead of `value`
+        /// ([`text_raw_field`]). Left out of the serialization when unset, so
+        /// an undeclared source keeps the resolution key it had before `yields`
+        /// existed.
         #[serde(skip_serializing_if = "Option::is_none")]
         yields: Option<String>,
         /// How long material that reports no expiry lives, set when it is
-        /// acquired, before the credential's own `ttl`, which then fills in
-        /// only for sources that set none. Whole seconds in the key, and left
-        /// out of it when unset.
+        /// acquired. The credential's own `ttl` applies only to sources that
+        /// set none. Whole seconds in the key, and left out of it when unset.
         #[serde(
             skip_serializing_if = "Option::is_none",
             serialize_with = "ser_ttl_secs"
         )]
         ttl: Option<Duration>,
     },
-    /// Host paths and variables exposed in place — a CLI's `~/.config/<tool>`.
+    /// Host paths and variables exposed in place, such as a CLI's
+    /// `~/.config/<tool>`.
     /// Nothing is copied into the credential store.
     Passthrough {
         paths: BTreeMap<String, String>,
@@ -572,16 +573,13 @@ pub enum SourceKind {
     /// `HEPH_OIDC_TOKEN` or the file `HEPH_OIDC_TOKEN_FILE` names. Yields
     /// `${id_token}`.
     Oidc { audience: String },
-    /// One `GET` whose response is the credential, read as [`SourceKind::Exec`]
-    /// reads stdout: a cloud metadata server, a local token endpoint.
-    ///
     /// A source kind a plugin registers, declared as
     /// `{"kind": "<plugin>.<name>", "config": {...}, "tools": [...]}`. A dotted
     /// `kind` is always a component: no builtin kind will ever contain a dot.
-    /// Whether it exists is the engine's kind check, as for an unknown
-    /// material kind. The config is opaque to core, and keyed with its map
-    /// keys sorted recursively ([`CanonicalJson`]), never in whatever order
-    /// `serde_json`'s map happens to keep.
+    /// The engine's kind check decides whether it exists, as for an unknown
+    /// material kind. The config is opaque to core. It is keyed with its map
+    /// keys sorted recursively ([`CanonicalJson`]), because the order of
+    /// `serde_json`'s map depends on a cargo feature.
     Component {
         component: String,
         config: CanonicalJson,
@@ -590,10 +588,13 @@ pub enum SourceKind {
         #[serde(skip_serializing_if = "Vec::is_empty")]
         tools: Vec<String>,
     },
+    /// One `GET` whose response is the credential, read as [`SourceKind::Exec`]
+    /// reads stdout: a cloud metadata server, a local token endpoint.
+    ///
     /// `$NAME` in `url` and in a header value is a host variable, read at
-    /// acquire ([`super::requests`]); material fetched with one is never
-    /// persisted (D22). The declaration, templates unexpanded, is the key:
-    /// with no `$NAME`, it is the request.
+    /// acquire ([`super::requests`]). The key holds the declaration with its
+    /// templates unexpanded, not the values, so material fetched with a `$NAME`
+    /// is never persisted.
     Http {
         url: String,
         /// Header name → value template. Sorted, so a map's iteration order
@@ -604,8 +605,9 @@ pub enum SourceKind {
         fields: FieldMap,
         /// As [`SourceKind::File`]'s, or a JWT's `exp` ([`Expires::JwtExp`]).
         expires: Option<Expires>,
-        /// What the probe does beyond checking each `$NAME` is set. It does
-        /// not decide which material the request yields: never in the key.
+        /// What the probe does beyond checking that each `$NAME` is set. It
+        /// does not decide which material the request yields, so it is never
+        /// in the key.
         #[serde(skip)]
         probe: HttpProbe,
         /// How long the request may take: [`REQUEST_DEFAULT_TIMEOUT`] unless
@@ -653,12 +655,12 @@ pub enum SourceKind {
     Target { addr: String },
 }
 
-/// Where an `http` source reads its material's expiry (R-D11).
+/// Where an `http` source reads its material's expiry.
 ///
-/// Untagged, so a path serializes as the bare string every `expires` always
-/// was: an existing source keeps its resolution key. Only `http` takes the
-/// JWT form; every other text source's `expires` is a path, and an `exec`
-/// printing an id_token gains no expiry from it.
+/// Untagged, so a path serializes as a bare string, and a source written before
+/// the JWT form existed keeps its resolution key. Only `http` takes the JWT
+/// form. Every other text source's `expires` is a path, so an `exec` that
+/// prints an id_token gets no expiry from it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub enum Expires {
@@ -713,7 +715,7 @@ impl Expires {
     }
 
     /// The path of a source kind that reads no JWT: every text source but
-    /// `http` (R-D11).
+    /// `http`.
     fn path_only(e: Option<Self>, kind: &str) -> anyhow::Result<Option<String>> {
         match e {
             None => Ok(None),
@@ -762,20 +764,20 @@ pub struct SocketRequest {
 /// The methods a `socket` source's request may use.
 pub(crate) const SOCKET_METHODS: &[&str] = &["GET", "POST"];
 
-/// The longest Unix socket path a `socket` source may name: `sun_path` is 104
-/// bytes on macOS (with its terminating NUL) and 108 on Linux, and the
-/// smaller is the budget, so a declaration that works on one works on both.
+/// The Unix socket path a `socket` source names must be shorter than this.
+/// `sun_path` is 104 bytes on macOS (with its terminating NUL) and 108 on Linux.
+/// heph uses the smaller one, so a declaration that works on one works on both.
 pub const SUN_PATH_MAX: usize = 104;
 
 /// How long an `http` or `socket` source's request may take when the source
-/// sets no `timeout`: a token endpoint answers in milliseconds, and a hung
-/// one must fail the source rather than the build's patience.
+/// sets no `timeout`. A token endpoint answers in milliseconds, and a hung one
+/// must fail the source instead of blocking the build.
 pub const REQUEST_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The `kind` of an inline source. [`SourceDecl::parse_inline`] matches on this,
-/// exhaustively, and a spelling becomes one only through [`InlineKind::ALL`] —
-/// the list the schema renders — so the parser cannot accept a kind the schema
-/// does not list, nor the schema list one without a parser arm.
+/// The `kind` of an inline source. [`SourceDecl::parse_inline`] matches on this
+/// exhaustively, and a spelling becomes one only through [`InlineKind::ALL`],
+/// the list the schema renders. So the parser cannot accept a kind the schema
+/// does not list, and the schema cannot list a kind without a parser arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InlineKind {
     Env,
@@ -817,9 +819,9 @@ impl InlineKind {
 }
 
 /// How long an `exec` source's command may run when the source sets no
-/// `timeout`: long enough for a vendor CLI that waits on a browser sign-in or
-/// a device code, short enough that a hung one fails rather than blocking the
-/// build until Ctrl-C.
+/// `timeout`. It is long enough for a vendor CLI that waits on a browser sign-in
+/// or a device code, and short enough that a hung one fails instead of blocking
+/// the build until Ctrl-C.
 pub const EXEC_DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 impl SourceKind {
@@ -839,9 +841,10 @@ impl SourceKind {
 }
 
 /// A component source's config: JSON whose maps serialize with their keys
-/// sorted, at every depth, by an explicit sort. `serde_json`'s own map order
-/// is a cargo feature away from insertion order (`preserve_order`), and a
-/// dependency turning it on would otherwise re-key every component source.
+/// sorted, at every depth, by an explicit sort. The cargo feature
+/// `preserve_order` switches `serde_json`'s own map to insertion order. Without
+/// the explicit sort, a dependency that turns it on would change the key of
+/// every component source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalJson(pub serde_json::Value);
 
@@ -909,9 +912,9 @@ fn component_config(v: &Value, what: &str) -> anyhow::Result<serde_json::Value> 
     })
 }
 
-/// Whether `kind` names a plugin's component (`<plugin>.<name>`), each half
-/// a plugin-style name. A dotted name that is not one is refused, never read
-/// as a builtin.
+/// `kind` when it names a plugin's component (`<plugin>.<name>`), where each
+/// half follows the rules of a plugin name. Any other dotted name is refused,
+/// never read as a builtin.
 fn component_kind(kind: &str) -> anyhow::Result<Option<&str>> {
     let Some((plugin, name)) = kind.split_once('.') else {
         return Ok(None);
@@ -938,14 +941,12 @@ pub struct SourceDecl {
     pub kind: SourceKind,
     pub when: Option<When>,
     /// Credentials presented to this source's own acquire subprocess, exactly as
-    /// they would be to a consumer. A source that shells out to a secret manager
-    /// has to authenticate to the secret manager; this is that, and it costs
-    /// nothing new to implement because the acquire subprocess is just another
-    /// consumer of the presentation machinery.
+    /// they would be to a consumer. A source that runs a secret manager's CLI
+    /// uses them to authenticate to the secret manager.
     pub credentials: Vec<String>,
     /// Overrides the credential's presentation, for this source only. Required
-    /// when two sources yield genuinely different material shapes — a token file
-    /// and a key pair are not the same thing.
+    /// when two sources yield different material shapes, such as a token file and
+    /// a key pair.
     pub present: Option<Presentation>,
     /// Shown when this source's probe fails. Every kind ships a default.
     pub hint: Option<String>,
@@ -1062,11 +1063,11 @@ impl SourceDecl {
     }
 
     /// A digest of the host values its `pass_env` hands the command, or
-    /// `None` for a source that passes none: what the host folds, keyed with
-    /// the home's secret, into the resolution key (as `pass-env:<keyed>`),
-    /// so a stored entry is served only under the values it was acquired
-    /// with. `host` is how the command's values are read
-    /// ([`SourceContext::env`]: unset and empty are one).
+    /// `None` for a source that passes none. The host keys it with the home's
+    /// secret and folds it into the resolution key (as `pass-env:<keyed>`), so
+    /// a stored entry is served only under the values it was acquired with.
+    /// `host` is how the command's values are read ([`SourceContext::env`],
+    /// which treats unset and empty as the same).
     ///
     /// [`SourceContext::env`]: hplugin::credential::source::SourceContext::env
     pub fn pass_env_digest(&self, host: impl Fn(&str) -> Option<String>) -> Option<String> {
@@ -1080,8 +1081,8 @@ impl SourceDecl {
     }
 
     /// Whether `name` reaches its command through `pass_env`: named there and
-    /// not set by its own `env`, which wins a name. So a conflict on `name`
-    /// can say which of the two put it in the command's environment.
+    /// not set by its own `env`, which overrides it. An error about a conflict
+    /// on `name` uses this to say which of the two set it.
     pub fn passes_env(&self, name: &str) -> bool {
         let SourceKind::Exec { pass_env, env, .. } = &self.kind else {
             return false;
@@ -1111,9 +1112,8 @@ impl SourceDecl {
             SourceKind::File { path, .. } => format!("file({path})"),
             SourceKind::Exec { run, tools, .. } => {
                 let program = run.first().map(String::as_str).unwrap_or("");
-                // Where the program comes from is part of what the source is:
-                // a tool target's, or whatever this host's PATH (or the
-                // runner's) resolves. Without tools the label is as it was.
+                // The label says where the program comes from: a tool target,
+                // or else the PATH of this host (or of the runner).
                 if tools.is_empty() {
                     format!("exec({program})")
                 } else {
@@ -1126,8 +1126,8 @@ impl SourceDecl {
                 format!("passthrough({})", names.join(","))
             }
             SourceKind::Oidc { .. } => "oidc".to_string(),
-            // No query: a label is printed by status, explain and every
-            // failure, and a query is where a URL carries a key.
+            // The query is left out because it can carry a key, and status,
+            // explain and every failure print the label.
             SourceKind::Http { url, .. } => {
                 format!(
                     "http({})",
@@ -1136,8 +1136,8 @@ impl SourceDecl {
             }
             SourceKind::Socket { path, .. } => format!("socket({path})"),
             SourceKind::Target { addr } => format!("target({addr})"),
-            // The config is the plugin's, and may be long: the component
-            // names the source, and its probe's reason says the rest.
+            // The config is left out because it belongs to the plugin and may
+            // be long. The reason its probe gives says the rest.
             SourceKind::Component {
                 component, tools, ..
             } => {
@@ -1152,12 +1152,11 @@ impl SourceDecl {
 
     /// What to tell a human when this source's probe fails.
     ///
-    /// Every kind ships a default so a chain that applies nowhere is never a bare
-    /// "no source applies": the fix is attached to the line that failed. An
-    /// author who knows better overrides it with `hint`.
+    /// Every kind has a default, so when no source applies, each line that failed
+    /// comes with its fix. An author overrides it with `hint`.
     ///
-    /// `sign_in_repairs` is the walk's typed verdict on this source's skip
-    /// (the engine's `WalkStep::sign_in_repairs`): an exec source offers its
+    /// `sign_in_repairs` says whether signing in would fix this source's skip
+    /// (the engine's `WalkStep::sign_in_repairs`). An exec source offers its
     /// `login` only then, never for a program that is not there.
     pub fn default_hint(&self, sign_in_repairs: bool) -> String {
         match &self.kind {
@@ -1247,7 +1246,7 @@ impl SourceDecl {
     /// Parse one chain entry.
     ///
     /// A bare string is an address; a dict is an inline source. There is no `ref`
-    /// kind to learn, because an address already is one.
+    /// kind, because an address already is a reference.
     pub fn parse(v: &Value) -> anyhow::Result<Self> {
         match v {
             Value::String(_) | Value::Template(_) => Ok(Self {
@@ -1269,10 +1268,10 @@ impl SourceDecl {
 
     fn parse_inline(m: &std::collections::HashMap<String, Value>) -> anyhow::Result<Self> {
         // Every field below is read through `string`/`strings`/`str_map`, which
-        // refuse a deferred reference — nothing here is a template, so the text
-        // would reach a subprocess, an OIDC endpoint or a file path verbatim. The
-        // one place a reference belongs is a `present` template, which
-        // `Presentation::parse` handles.
+        // refuse a deferred reference. heph does not substitute references here,
+        // so the text would reach a subprocess, an OIDC endpoint or a file path
+        // verbatim. Only a `present` template may hold a reference, and
+        // `Presentation::parse` handles it.
         let kind_name = m
             .get("kind")
             .ok_or_else(|| {
@@ -1300,17 +1299,17 @@ impl SourceDecl {
             .map(|v| field_map(v, "fields"))
             .transpose()?
             .unwrap_or_default();
-        // A path for every text source; `http` alone may name a JWT (R-D11),
-        // so each other kind takes the path back out with `path_only`.
+        // A path for every text source. Only `http` may name a JWT, so each
+        // other kind takes the path back out with `path_only`.
         let expires = m.get("expires").map(Expires::parse).transpose()?;
         let login = m
             .get("login")
             .map(parse_login)
             .transpose()?
             .unwrap_or_default();
-        // `kind` names the source kind in the dict, so the material kind a
-        // source declares (D4) travels as `yields`; the constructors take it
-        // as `kind`.
+        // `kind` names the source kind in the dict, so the dict carries the
+        // material kind a source declares as `yields`. The constructors take
+        // it as `kind`.
         let yields = m.get("yields").map(parse_material_kind).transpose()?;
         let ttl = m.get("ttl").map(parse_source_ttl).transpose()?;
 
@@ -1548,11 +1547,11 @@ impl SourceDecl {
                 SourceKind::Passthrough { paths, login }
             }
             InlineKind::Oidc => {
-                // An `oidc` source reads the token the environment carries; it
-                // selects nothing. A provider a plugin registers is that
-                // plugin's function, which `heph.auth.oidc` calls; a
-                // hand-written dict cannot, so one naming any provider is
-                // pointed at the function (G8, D7).
+                // An `oidc` source reads the token the environment carries, and
+                // selects no provider. A provider is a function of the plugin
+                // that registers it. `heph.auth.oidc` calls that function, but
+                // a hand-written dict cannot, so the error for a dict that
+                // names a provider points at `heph.auth.oidc`.
                 if let Some(v) = m.get("provider") {
                     let named = match v {
                         Value::String(p) if !p.is_empty() => format!(" (here {p:?})"),
@@ -1698,10 +1697,10 @@ pub const WORKSPACE_TOKEN: &str = "workspace";
 /// Check an `exec` source's `tools` on the declaration, where its author sees it.
 ///
 /// Each entry must parse as a dependency address (`//pkg:name`, `:name`,
-/// optionally `|output`); the package it is relative to is the credential's,
-/// which the engine supplies when it resolves it. `tools` with a `runner` is
-/// refused: the runner owns the command's `PATH`, so the tools would not be
-/// where the command looks.
+/// optionally `|output`). It is relative to the credential's package, which the
+/// engine supplies when it resolves the address. `tools` with a `runner` is
+/// refused: the runner owns the command's `PATH`, so the command would not find
+/// the tools.
 fn validate_exec_tools(tools: &[String], runner: Option<&str>) -> anyhow::Result<()> {
     if tools.is_empty() {
         return Ok(());
@@ -1722,15 +1721,13 @@ fn validate_exec_tools(tools: &[String], runner: Option<&str>) -> anyhow::Result
 
 /// Check an `exec` source's `env` on the declaration, where its author sees it.
 ///
-/// `PATH` is refused because the probe answers "does `run[0]` resolve" against
-/// the host's (or the runner's) `PATH`: a source that replaced it would run a
-/// program other than the one the probe found, and the chain would have chosen
-/// it for the wrong reason. A tool from elsewhere is a `runner`'s job.
+/// `PATH` is refused because the probe looks up `run[0]` on the host's (or the
+/// runner's) `PATH`. A source that replaced `PATH` could run a program other
+/// than the one the probe found. A tool from elsewhere needs a `runner`.
 ///
-/// A value is a template with exactly one token, `${workspace}`, plus `$$` for
-/// a literal `$`. Anything else is refused rather than passed through, so a
-/// shell-ism like `${HOME}` fails here instead of reaching the vendor CLI as
-/// literal text.
+/// A value is a template that understands one token, `${workspace}`, plus `$$`
+/// for a literal `$`. Anything else is refused, so shell syntax like `${HOME}`
+/// fails here instead of reaching the vendor CLI as literal text.
 fn validate_exec_env(env: &BTreeMap<String, String>) -> anyhow::Result<()> {
     for (name, value) in env {
         if name.is_empty() || name.contains('=') || name.contains('\0') {
@@ -1750,8 +1747,8 @@ fn validate_exec_env(env: &BTreeMap<String, String>) -> anyhow::Result<()> {
 }
 
 /// An `env` source's `fields`: material field → host variable. A literal is
-/// refused: a fixed value is not read from the environment, and an `env`
-/// source with one is an `exec` or `file` source's job.
+/// refused, because a fixed value is not read from the environment. An `exec`
+/// or `file` source can hold one.
 fn env_field_map(fields: &FieldMap) -> anyhow::Result<BTreeMap<String, String>> {
     if fields.is_empty() {
         anyhow::bail!("an `env` credential source's `fields` must name at least one variable");
@@ -1774,13 +1771,14 @@ fn env_field_map(fields: &FieldMap) -> anyhow::Result<BTreeMap<String, String>> 
         .collect()
 }
 
-/// Check an `exec` source with `tools`'s `run` arguments on the declaration.
+/// Check the `run` arguments of an `exec` source with `tools` on the
+/// declaration.
 ///
 /// Its command runs in its kept sandbox, not in the workspace, so a
 /// workspace file is named `${workspace}/…` (or by an absolute path). The
 /// arguments after `run[0]` are templates as `env` values are; `run[0]` is
 /// the tools' file name and stays literal. A source without tools runs in
-/// the workspace root and its `run` is passed as written, as it always was.
+/// the workspace root and its `run` is passed as written.
 fn validate_exec_run(run: &[String], tools: &[String]) -> anyhow::Result<()> {
     if tools.is_empty() {
         return Ok(());
@@ -1791,9 +1789,9 @@ fn validate_exec_run(run: &[String], tools: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `value` is a template whose one token is `${workspace}`, with `$$` for a
-/// literal `$`, and no NUL byte. `what` names the value: "`env` value for
-/// `X`".
+/// Checks that `value` is a template whose only token is `${workspace}`, with
+/// `$$` for a literal `$`, and that it has no NUL byte. `what` names the
+/// value: "`env` value for `X`".
 fn check_workspace_template(value: &str, what: &str) -> anyhow::Result<()> {
     if value.contains('\0') {
         anyhow::bail!("an `exec` source's {what} contains a NUL byte");
@@ -1816,7 +1814,7 @@ fn check_workspace_template(value: &str, what: &str) -> anyhow::Result<()> {
 }
 
 /// An `exec` source's `env` with `${workspace}` resolved to `root`, ready to
-/// set on its command, its `login` and its in-sandbox refresh — all three run
+/// set on its command, its `login` and its in-sandbox refresh. All three run
 /// against the same workspace, so all three see the same values.
 pub fn render_exec_env(
     env: &BTreeMap<String, String>,
@@ -1832,8 +1830,8 @@ pub fn render_exec_env(
 
 /// Each `pass_env` name the source's own `env` does not set, with its host
 /// value (`None` when unset): what the command is handed, in `pass_env`'s
-/// (sorted) order. A name `env` sets is `env`'s, and its host value reaches
-/// neither the command nor the key.
+/// (sorted) order. When `env` sets a name, its host value reaches neither the
+/// command nor the key.
 pub(crate) fn passed_env(
     pass_env: &[String],
     env: &BTreeMap<String, String>,
@@ -1847,7 +1845,8 @@ pub(crate) fn passed_env(
 }
 
 /// A digest of [`passed_env`]: each name, then its value or the mark of an
-/// unset one, each part length-prefixed so no two lists share one.
+/// unset one. Each part has a length prefix, so two different lists never hash
+/// the same bytes.
 fn pass_env_digest(passed: &[(String, Option<String>)]) -> String {
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     let mut put = |b: &[u8]| {
@@ -1867,10 +1866,10 @@ fn pass_env_digest(passed: &[(String, Option<String>)]) -> String {
     format!("{:032x}", h.digest128())
 }
 
-/// An `exec` source's `run` as its command gets it: with `tools`, every
-/// argument after `run[0]` has `${workspace}` resolved to `root` (the
-/// command runs in its kept sandbox, so a relative path names nothing in the
-/// workspace); without, `run` as written.
+/// An `exec` source's `run` as its command gets it. With `tools`, every
+/// argument after `run[0]` has `${workspace}` resolved to `root`, because the
+/// command runs in its kept sandbox, where a relative path names nothing in the
+/// workspace. Without `tools`, `run` as written.
 pub fn render_exec_run(
     run: &[String],
     tools: &[String],
@@ -1916,8 +1915,8 @@ fn render_workspace(
     .with_context(|| format!("the `exec` source's {}", what()))
 }
 
-/// `login` is a list of argvs, but one argv is by far the common case, so a
-/// single flat list of strings is accepted and read as one command.
+/// `login` is a list of argvs. Most sources have one argv, so a flat list of
+/// strings is accepted and read as one command.
 fn parse_login(v: &Value) -> anyhow::Result<Vec<Vec<String>>> {
     match v {
         Value::List(items) => {
@@ -1937,11 +1936,6 @@ fn parse_login(v: &Value) -> anyhow::Result<Vec<Vec<String>>> {
     }
 }
 
-/// Reject a key that means nothing for this kind.
-///
-/// A silently-ignored `login` on an `oidc` source is a workflow the author
-/// believes exists and does not, which surfaces much later as an expiry nobody
-/// can repair.
 /// An `http` or `socket` source's `timeout`, [`REQUEST_DEFAULT_TIMEOUT`]
 /// when unset.
 fn parse_request_timeout(
@@ -2007,6 +2001,10 @@ fn parse_socket_request(v: &Value) -> anyhow::Result<SocketRequest> {
     })
 }
 
+/// Reject a key that means nothing for this kind.
+///
+/// If heph ignored a `login` on an `oidc` source, the author would believe that
+/// a sign-in exists, and would learn otherwise only when the credential expires.
 fn reject(
     m: &std::collections::HashMap<String, Value>,
     allowed: &[&str],
@@ -2095,7 +2093,7 @@ mod tests {
     }
 
     /// `timeout` on an exec source: 5m when unset, parsed as a duration, refused
-    /// when zero or not a duration — and never part of the resolution key, so
+    /// when zero or not a duration. It is never part of the resolution key, so
     /// setting it keeps the source's cached material.
     #[test]
     fn an_exec_source_timeout_defaults_and_reaches_no_key() {
@@ -2125,7 +2123,7 @@ mod tests {
     }
 
     /// `env` on an exec source: `${workspace}` is the only token, `$$` the only
-    /// escape, and `PATH` is the probe's to answer.
+    /// escape, and `PATH` is refused.
     #[test]
     fn an_exec_source_env_takes_the_workspace_token_and_nothing_else() {
         let d = exec_with_env(map(&[
@@ -2191,9 +2189,9 @@ mod tests {
         SourceDecl::parse(&map(&m))
     }
 
-    /// B2: a tools source runs in its kept sandbox, so its `run` arguments
+    /// A source with `tools` runs in its kept sandbox, so its `run` arguments
     /// after `run[0]` take `${workspace}` (and `$$`) as `env` values do, and
-    /// nothing else; `run[0]` stays the tools' literal file name. A source
+    /// nothing else. `run[0]` stays the tools' literal file name. A source
     /// without tools passes `run` as written, `$` included.
     #[test]
     fn a_tools_sources_run_takes_the_workspace_token() {
@@ -2229,10 +2227,10 @@ mod tests {
         }
     }
 
-    /// A declaration using none of the new fields serializes as it did before
-    /// them: the serialization is the credential store's resolution key, so a
-    /// new key would make every existing cached credential unreachable after
-    /// an upgrade, and re-acquire it.
+    /// A declaration that uses none of the later fields serializes as it did
+    /// before they existed. The serialization is the credential store's
+    /// resolution key, so if it changed, every credential cached before an
+    /// upgrade would be unreachable and acquired again.
     #[test]
     fn an_unchanged_declaration_keeps_its_resolution_key() {
         let d = SourceDecl::parse(&map(&[
@@ -2247,9 +2245,9 @@ mod tests {
         );
     }
 
-    /// R-D11: an `http` source's `expires` path keeps the bare-string key it
-    /// always had; the JWT form is a dict in the key, so a source that
-    /// switches between the two never shares material.
+    /// An `http` source's `expires` path is a bare string in the key, as it was
+    /// before the JWT form existed. The JWT form is a dict in the key, so a
+    /// source that switches between the two never shares material.
     #[test]
     fn an_http_expires_path_keeps_its_key_and_jwt_exp_is_a_dict() {
         let http = |expires: Value| {
@@ -2292,9 +2290,9 @@ mod tests {
         }
     }
 
-    /// D8: a declared `kind` and a source `ttl` reach the resolution key
-    /// (`yields`, and the ttl in whole seconds), each only when set: the
-    /// declaration above, with neither, keeps its bytes.
+    /// A declared `kind` and a source `ttl` reach the resolution key (`yields`,
+    /// and the ttl in whole seconds), each only when set, so a declaration with
+    /// neither keeps its key.
     #[test]
     fn a_declared_kind_and_ttl_reach_the_key_only_when_set() {
         let d = SourceDecl::parse(&map(&[
@@ -2324,10 +2322,10 @@ mod tests {
         format!("{:#}", SourceDecl::parse(&map(pairs)).expect_err("refused"))
     }
 
-    /// D4, I14: a declared kind is checked by name when the declaration is
-    /// parsed. A raw text fills the kind's one field nothing else supplies;
-    /// a JSON field map must name each field the kind holds; a field of
-    /// another kind, `files`, and an unknown kind are refused.
+    /// A declared kind is checked by name when the declaration is parsed. A raw
+    /// text fills the kind's one field that nothing else supplies. A JSON field
+    /// map must name each field the kind requires. A field of another kind,
+    /// `files`, and an unknown kind are refused.
     #[test]
     fn a_declared_kind_checks_by_name_not_structure() {
         let raw = FieldMap::new();
@@ -2361,7 +2359,7 @@ mod tests {
                 false,
                 None,
             ),
-            // A field no kind owns rides along.
+            // A field that no kind owns is accepted.
             (bearer, lit("registry"), true, Some("token")),
         ] {
             assert_eq!(
@@ -2406,8 +2404,8 @@ mod tests {
         }
 
         // Through the source, with the registered kinds handed beside its
-        // config: an unknown kind, `files`, and a mismatch. The parser
-        // takes any name; which kinds exist is the registry's.
+        // config: an unknown kind, `files`, and a mismatch. The parser takes any
+        // name, because only the registry knows which kinds exist.
         let exec = |yields: &str, fields: Option<Value>| {
             let mut pairs = vec![
                 ("kind", s("exec")),
@@ -2433,7 +2431,8 @@ mod tests {
             unknown.contains("unknown material kind \"Bearer\""),
             "case-sensitive"
         );
-        // A kind of an unconfigured plugin's: the remedy is its entry.
+        // The kind may come from a plugin that is not configured, so the error
+        // points at the `plugins:` entry.
         assert!(
             unknown.contains("`plugins:`") && unknown.contains("`heph tool plugin list`"),
             "{unknown}"
@@ -2443,7 +2442,7 @@ mod tests {
             exec("keypair", Some(map(&[("token", s("t"))]))).contains("`token` is bearer's"),
             "a JSON field of another kind"
         );
-        // A kind on a source that reads no text is not a key it takes.
+        // A source that reads no text does not take `yields`.
         assert!(
             parse_err(&[
                 ("kind", s("passthrough")),
@@ -2454,9 +2453,9 @@ mod tests {
         );
     }
 
-    /// D4: an env source with a declared kind puts one variable in the
-    /// kind's field; variables that already are the kind's fields stay as
-    /// they are; anything else is refused when the kinds are checked.
+    /// An env source with a declared kind puts one variable in the kind's
+    /// field. Variables that already are the kind's fields stay as they are.
+    /// Anything else is refused when the kinds are checked.
     #[test]
     fn a_declared_env_kind_maps_one_variable() {
         let kinds = test_kinds();
@@ -2493,9 +2492,9 @@ mod tests {
         }
     }
 
-    /// `fields` lands each variable in the field it is mapped to, and with a
-    /// declared kind must name every field the kind requires: the error
-    /// names the one it misses.
+    /// `fields` puts each variable in the field it is mapped to. With a declared
+    /// kind it must name every field the kind requires, and the error names the
+    /// missing one.
     #[test]
     fn env_field_pairs_map_variables_and_name_a_missing_required_field() {
         let kinds = test_kinds();
@@ -2601,9 +2600,9 @@ mod tests {
         }
     }
 
-    /// `pass_env_digest`: `None` without `pass_env`; set and unset differ, as
-    /// two values do; a name the source's `env` sets is `env`'s, so its host
-    /// value moves nothing.
+    /// `pass_env_digest` is `None` without `pass_env`. Set and unset differ, as
+    /// two values do. When the source's `env` sets a name, its host value does
+    /// not change the digest.
     #[test]
     fn pass_env_digest_holds_set_and_unset_values_env_does_not_override() {
         let host = |pairs: &'static [(&'static str, &'static str)]| {
@@ -2661,9 +2660,9 @@ mod tests {
         );
     }
 
-    /// D4: a source with no declared kind is typed from its fields as
-    /// before: a raw text is `value`, a JSON map its keys, an env variable
-    /// its name lowercased — none of them refused for being no kind.
+    /// A source with no declared kind is typed from its fields: a raw text is
+    /// `value`, a JSON map its keys, an env variable its name lowercased. None
+    /// of them is refused for matching no kind.
     #[test]
     fn an_undeclared_source_is_still_typed_from_its_fields() {
         assert_eq!(
@@ -2678,8 +2677,8 @@ mod tests {
         );
     }
 
-    /// A source's `ttl` is a duration of at least a second, on `exec` and
-    /// `file` only; it parses into whole seconds.
+    /// A source's `ttl` is a duration of at least a second. `exec` and `file`
+    /// take it, `env` does not. It parses into whole seconds.
     #[test]
     fn a_source_ttl_parses_on_exec_and_file() {
         for kind in ["exec", "file"] {
@@ -2730,7 +2729,7 @@ mod tests {
         assert_eq!(
             exec(vec![]).expect("no tools").label(),
             "exec(cloud)",
-            "E1: a source without tools labels as before"
+            "the label of a source without tools names only the program"
         );
         // `runner = "local"` is this host, not a runner: no conflict.
         exec(vec![
@@ -2778,8 +2777,8 @@ mod tests {
 
     #[test]
     fn there_is_no_produces_on_an_inline_exec_source() {
-        // A command that writes files is a target, so naming files here has to
-        // fail loudly rather than be quietly ignored.
+        // A command that writes files is a target, so naming files here must
+        // fail instead of being ignored.
         let err = SourceDecl::parse(&map(&[
             ("kind", s("exec")),
             ("run", list(&["x"])),
@@ -2789,12 +2788,12 @@ mod tests {
         assert!(format!("{err:#}").contains("`produces`"), "{err:#}");
     }
 
-    /// The failure the whole mechanism exists to remove, and the one place it
-    /// could still have shipped: a driver that opts in wholesale and then
-    /// substitutes in only some of its fields.
+    /// A driver that accepts deferred references but substitutes them in only
+    /// some of its fields must refuse them in the others. Without this, the text
+    /// of the reference is used as the value.
     ///
-    /// Whether heph split it already or not, and in the fields matched on by
-    /// hand too.
+    /// This holds whether or not heph has already split the reference, and also
+    /// in the fields that the parser matches on by hand.
     #[test]
     fn a_reference_in_a_hand_parsed_source_field_is_refused() {
         let text = "${read://infra:role}";
@@ -2853,7 +2852,7 @@ mod tests {
         ]))
         .expect_err("an audience selects the token, so it is hashed and cannot be deferred");
 
-        // And the standing rule that a runner spec is never deferrable.
+        // A runner spec is never deferrable.
         SourceDecl::parse(&map(&[
             ("kind", s("exec")),
             ("run", list(&["secrets"])),
@@ -2902,10 +2901,10 @@ mod tests {
         }
     }
 
-    /// D7: an inline `oidc` dict cannot reach the plugin that declares a
-    /// provider, and the auth plugin's own needs no name, so a dict naming
-    /// any `provider` (the old `generic` included) is refused at parse,
-    /// pointing at the function for both.
+    /// An inline `oidc` dict cannot reach the plugin that declares a provider,
+    /// and the auth plugin's own provider needs no name. So a dict that names
+    /// any `provider`, `generic` included, is refused at parse, and the error
+    /// points at the function for both.
     #[test]
     fn an_inline_oidc_with_a_plugin_provider_points_at_the_function() {
         for (provider, quoted) in [
@@ -3008,7 +3007,7 @@ mod tests {
             serde_json::to_string(&CanonicalJson(serde_json::Value::Object(reversed))).unwrap(),
             r#"{"alpha":{"b":true,"y":2},"list":[{"k1":"1","k2":"2"}],"zeta":"z"}"#
         );
-        // No config is an empty one; tools left out of the key when none.
+        // No config is an empty one, and an empty `tools` is left out of the key.
         let bare = SourceDecl::parse(&map(&[("kind", s("vendor.thing"))])).expect("parses");
         assert_eq!(bare.config().unwrap(), serde_json::json!({}));
         assert!(!serde_json::to_string(&bare).unwrap().contains("tools"));
@@ -3082,7 +3081,7 @@ mod tests {
         }
     }
 
-    /// G8: `when = "ci"` is the conventional `CI` (set, non-empty, not
+    /// `when = "ci"` is the conventional `CI` (set, non-empty, not
     /// `false` in any case) or any registered detector.
     #[test]
     fn plain_ci_follows_the_conventional_variable_or_any_detector() {
@@ -3106,9 +3105,9 @@ mod tests {
         );
     }
 
-    /// G8: `ci:<name>` holds when that detector matches, never on `CI`
-    /// alone; a name no plugin registered is refused at parse and skipped
-    /// with the same text at probe.
+    /// `ci:<name>` holds when that detector matches, never on `CI` alone. A name
+    /// that no plugin registered is refused at parse, and skipped with the same
+    /// text at probe.
     #[test]
     fn a_named_ci_asks_its_registered_detector() {
         let d = detectors();
@@ -3206,9 +3205,9 @@ mod tests {
         }
     }
 
-    /// An exec source has no `tools`, so its hint never says to add one: it
-    /// names where the program is looked up (this host's PATH, or its runner),
-    /// and a path is created, not installed.
+    /// The hint of an exec source without `tools` never says to add one. It
+    /// names where the program is looked up (this host's PATH, or its runner).
+    /// For a program given as a path, it says to create it, not to install it.
     #[test]
     fn an_exec_hint_names_where_the_program_is_looked_up() {
         let exec = |program: &str, runner: Option<&str>| SourceDecl {
@@ -3248,8 +3247,8 @@ mod tests {
         }
     }
 
-    /// An exec source with a `login` offers it only when the walk says a
-    /// sign-in repairs its skip (typed), never for a missing program.
+    /// An exec source with a `login` offers it only when the walk says that a
+    /// sign-in repairs its skip, never for a missing program.
     #[test]
     fn an_exec_hint_offers_the_sign_in_only_when_it_repairs() {
         let d = SourceDecl {

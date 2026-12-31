@@ -5,9 +5,10 @@ edition = "2024";
 //
 // How this grows. An older plugin gets only what it knows: heph leaves an event of a newer kind out
 // of the batch, and a newer field out of its event. Where heph has a newer value for a field whose
-// type is an enum, or a message with a `oneof`, it leaves the field out; so every such field here can
-// be absent, which means that there is something to say that this plugin has no word for, unless its
-// comment gives absence another meaning. An event that says nothing without the field is left out.
+// type is an enum, or a message with a `oneof`, it leaves the field out. So every such field here can
+// be absent. That means that there is something to say that this plugin has no word for, unless the
+// field's comment gives absence another meaning. An event that says nothing without the field is left
+// out.
 //
 // Texts are for people: a program decides by the typed fields, since the words change. heph blanks the
 // secrets it knows in the texts of a failure. It does not blank names, addresses and the paths of logs.
@@ -24,7 +25,7 @@ message BuildEvent {
   // When it happened: milliseconds since 1970 in UTC, by the clock of the machine. It can jump back.
   uint64 at_unix_ms = 1;
   // The work was done to get this credential, which a remote cache needs, and not for a target that
-  // the user asked for; if it fails, heph builds without that cache. Absent: ordinary work.
+  // the user asked for. If it fails, heph builds without that cache. Absent: ordinary work.
   Addr for_cache_credential = 2;
   oneof kind {
     BuildConfig build_config = 3;
@@ -296,9 +297,9 @@ enum CacheTier {
 }
 
 // Whether a target came from a cache: what a hit rate is made of. At most once for a target in a
-// build. Not sent for a target that no cache could have, such as one with `cache = False`, nor where
-// heph failed or was stopped before it knew, nor where it is neither a hit nor a miss, in a way that
-// this plugin has no word for.
+// build. Not sent for a target that no cache could have, such as one with `cache = False`. Not sent
+// where heph failed or was stopped before it knew. Not sent where it is neither a hit nor a miss, in a
+// way that this plugin has no word for.
 message CacheOutcome {
   message Hit {
     // Absent: from a cache of a kind that this plugin has no word for.
@@ -351,7 +352,7 @@ message RemoteCacheReadEnd {
 }
 
 // heph sends a target's outputs to the remote caches. Nothing waits for it: it may start and end long
-// after the target's `target_end`, and if it fails the build does not.
+// after the target's `target_end`, and if it fails, the build does not fail.
 message RemoteCacheWriteStart {
   Addr addr = 1;
 }

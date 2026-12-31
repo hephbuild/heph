@@ -39,8 +39,8 @@ pub fn render_failures_to_string(failures: &[Arc<TargetFailure>], color: bool) -
 
 /// Each failure's record drawn by [`render_failure`] under `ctx`, a blank
 /// line between two. A process that failed while its output streamed has
-/// no box: its one line said it then (D6.1c), and only what failed after
-/// its exit is told here, in lines of its own (U43).
+/// no box, because one line already reported it at that time. Only what failed
+/// after its exit is reported here, in separate lines.
 fn render_failures<'a>(
     failures: impl Iterator<Item = &'a Arc<TargetFailure>>,
     ctx: &RenderCtx,
@@ -71,12 +71,12 @@ fn render_failures<'a>(
 /// ```
 ///
 /// The stage is said in words (`could not be loaded`), not by its key
-/// (`spec`): the key is the machine contract and travels on the
-/// `SelectionIncomplete` event.
+/// (`spec`). The key is for programs, and the `SelectionIncomplete` event
+/// carries it.
 ///
-/// A provider whose package listing failed is its own sentence (STAGE-05),
-/// `provider go could not list packages: <cause>`, and is not counted in the
-/// header: it lost every package of that provider, not one scope the walk
+/// A provider whose package listing failed gets its own sentence,
+/// `provider go could not list packages: <cause>`. The header does not count
+/// it: it lost every package of that provider, not one scope the walk
 /// skipped. With nothing else skipped the header has no count.
 fn render_incomplete(
     report: &crate::engine::discovery::GapReport,
@@ -98,8 +98,8 @@ fn render_incomplete(
             } else {
                 format!("provider {}", group.provider)
             };
-            // The stage is the fact: a listing that failed lost the
-            // provider's whole listing, so the scope is not shown.
+            // A listing that failed lost the provider's whole listing, so
+            // the scope is not shown.
             for example in &group.examples {
                 let rows = gap_rows(&example.record, example.own, ctx);
                 let mut rows = rows.iter();
@@ -170,12 +170,12 @@ fn render_incomplete(
     out
 }
 
-/// The block's sentence on what the skips cost a run that matched something
-/// (PV-5), said per kind with no double negative: `Targets that matched
-/// were still processed; 1 package could not be listed, so its targets are
-/// not in this selection.` A package that could not be read or listed lost
-/// its targets, a failed package listing lost its packages, and a target
-/// that could not be loaded or resolved may have matched.
+/// The block's sentence on what the skips cost a run that matched something,
+/// said per kind with no double negative: `Targets that matched were still
+/// processed; 1 package could not be listed, so its targets are not in this
+/// selection.` A package that could not be read or listed lost its targets. A
+/// failed package listing lost its packages. A target that could not be loaded
+/// or resolved may have matched.
 fn still_processed(report: &crate::engine::discovery::GapReport) -> String {
     use crate::engine::discovery::Stage;
     let count = |stages: &[Stage]| -> usize {
@@ -228,9 +228,8 @@ fn still_processed(report: &crate::engine::discovery::GapReport) -> String {
 }
 
 /// The block's first line, and [`IncompleteSelection`]'s text: `selection
-/// incomplete: 3 skipped while matching `//...``, the count leaving out
-/// failed package listings (STAGE-05), and gone when nothing else was
-/// skipped.
+/// incomplete: 3 skipped while matching `//...``. The count leaves out failed
+/// package listings, and there is no count when nothing else was skipped.
 fn incomplete_headline(report: &crate::engine::discovery::GapReport) -> String {
     let listings: usize = report
         .groups
@@ -260,9 +259,9 @@ pub fn incomplete_selection(
 
 /// A command whose selector walk skipped part of the workspace. It acted on
 /// everything that resolved, and exits non-zero with the "incomplete
-/// selection" block — the same rule [`require_non_empty`] applies to an empty
+/// selection" block. [`require_non_empty`] applies the same rule to an empty
 /// selection: a CI job that skipped part of what it was asked to cover must not
-/// go green.
+/// pass.
 ///
 /// Built like [`FailedTargets`]: interactive mode defers the render to
 /// [`render_anyhow`], after the viewport is torn down; otherwise it prints at
@@ -354,10 +353,10 @@ pub fn require_complete_selection(gaps: &crate::engine::Gaps) -> anyhow::Result<
 }
 
 /// True when the error is a cancel: every failure it carries is a
-/// `CancelledError` (U39, [`hplugin::error::is_cancelled`], the one rule the
-/// engine records by and `main` exits by). A cancellation is never recorded
-/// as a [`TargetFailure`]; it aborts the build but is not a target fault, so
-/// commands surface it separately from the failure registry.
+/// `CancelledError`. [`hplugin::error::is_cancelled`] is the one rule, for what
+/// the engine records and for the exit code of `main`. A cancellation is never
+/// recorded as a [`TargetFailure`]: it aborts the build but is not a target
+/// fault, so commands report it separately from the failure registry.
 pub fn is_cancelled(e: &anyhow::Error) -> bool {
     hplugin::error::is_cancelled(e)
 }
@@ -365,17 +364,14 @@ pub fn is_cancelled(e: &anyhow::Error) -> bool {
 /// Fold a keep-going batch into the single `res` that [`finalize`] expects.
 ///
 /// `Engine::result` reports keep-going failures INSIDE its `Ok`
-/// (`BatchResult::errors`); they are normally duplicated into the failure
-/// registry, which `finalize` renders. This fold must still exist: an error
-/// class the registry declines to record (a request-property marker leaking
-/// out of a conversion boundary) would otherwise be dropped on the floor —
-/// the run prints its "err N" summary, then exits 0 in silence, which a
-/// 308-failure lint run did. The registry branch still wins the rendering
-/// whenever it has entries; this is the belt for when it does not.
+/// (`BatchResult::errors`). They are normally also in the failure registry,
+/// which `finalize` renders whenever it has entries. This fold covers an error
+/// that the registry declines to record, such as a request-property marker that
+/// leaks out of a conversion boundary. Without it, the run prints its "err N"
+/// summary, then exits 0 with no error.
 ///
 /// Cancellation collapses to [`CancelledError`] only when nothing else
-/// failed — a genuine failure must never be masked by the cancellations it
-/// caused.
+/// failed: the cancellations that a genuine failure caused must never hide it.
 pub fn fold_batch(
     batch: crate::engine::BatchResult,
 ) -> anyhow::Result<Vec<(Addr, Arc<crate::engine::EResult>)>> {
@@ -399,12 +395,11 @@ pub fn fold_batch(
 
 /// Reject a run whose selector chose nothing.
 ///
-/// `heph run //pkg:gone` already exits 1 — the addr arm resolves the addr and
-/// gets `TargetNotFound`. Only the *selector* arm was silent: a label no target
-/// carries, an unbuilt variant, or a scope that misses the tree produced an
-/// empty batch with no errors, which folded to `Ok` and exited 0. A run that
-/// built nothing is indistinguishable from a run that had nothing to do, which
-/// is how a CI job goes green having done no work.
+/// `heph run //pkg:gone` exits 1 without this, because resolving the addr
+/// gives `TargetNotFound`. A selector gives no error: a label no target
+/// carries, an unbuilt variant, or a scope that misses the tree produces an
+/// empty batch, which folds to `Ok`. Without this check the run exits 0, and a
+/// CI job passes having done no work.
 ///
 /// Scoped to `run`. A `query` that matches nothing is a legitimate answer, and
 /// `validate` over an empty scope has nothing to prove.
@@ -421,10 +416,11 @@ pub fn require_non_empty(
     Ok(results)
 }
 
-/// A selection whose every match was a family (I2): nothing ran, and the
-/// answer is how to run one, not "check your selector". Typed: `family` is
-/// the least skipped family's address and `missing` its unbound params, read
-/// from its meta (empty when its spec did not resolve).
+/// A selection whose every match was a family, a target with a required param.
+/// Selections skip families, so nothing ran, and the answer is how to run one,
+/// not "check your selector". `family` is the least skipped family's address.
+/// `missing` is its unbound params, read from its meta (empty when its spec did
+/// not resolve).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnlyFamilies {
     pub count: usize,
@@ -485,10 +481,10 @@ pub async fn only_families(
     }
 }
 
-/// [`require_non_empty`], unless the selector walk skipped something. Then an
-/// empty match is answered by what was skipped — the "incomplete selection"
-/// block `finalize` prints — not by "check your selector", which would send
-/// the user after a typo that is not there.
+/// [`require_non_empty`], unless the selector walk skipped something. Then the
+/// answer to an empty match is what was skipped, in the "incomplete selection"
+/// block that `finalize` prints. "Check your selector" would make the user look
+/// for a typo that is not there.
 pub fn require_non_empty_unless_incomplete(
     results: Vec<(Addr, Arc<crate::engine::EResult>)>,
     gaps: &crate::engine::Gaps,
@@ -575,34 +571,33 @@ impl FinalizeRequest for Arc<crate::engine::request_state::RequestState> {
     }
 }
 
-/// Paved-road command finalizer. The single construct every command ends with.
+/// The end of a command.
 ///
-/// One place owns the awkward truth that a command's *outcome* lives in two
-/// channels: the per-request failure registry (rich, deduped `TargetFailure`s,
-/// recorded when a provider/driver runs a target) and the returned `res`. Given
-/// `ctx`, the request state `rs`, an engine `res`, and `body` (the success
-/// output), it resolves them (pausing the TUI only for the success/error output
-/// that prints inline):
+/// A command's *outcome* is in two places: the per-request failure registry
+/// (deduped `TargetFailure`s, recorded when a provider/driver runs a target) and
+/// the returned `res`. This function resolves both, given `ctx`, the request
+/// state `rs`, an engine `res`, and `body` (the success output). It pauses the
+/// TUI only for the success/error output that prints inline:
 ///
 /// - registry non-empty → exit with [`FailedTargets`]; interactive mode defers the
 ///   render to `render_anyhow` (after the viewport is torn down), non-interactive
-///   mode renders here. The returned `res` is a collateral marker, dropped;
+///   mode renders here. The returned `res` only repeats the failure and is dropped;
 /// - registry empty, `res` Ok → run `body` on the value, then exit `Ok` (or with
 ///   the body's error);
 /// - registry empty, `res` Err → a cancellation exits `cancelled`; any other error
 ///   is a genuine non-registry failure propagated to `render_anyhow`.
 ///
 /// Commands whose outcome isn't a single `Result` (e.g. `run`'s fail-fast
-/// batch) fold it into one `res` before calling — a cancellation among batch
-/// errors becomes `Err(CancelledError)`. A command that prints incrementally
+/// batch) fold it into one `res` before calling: when nothing but cancellations
+/// failed, it is `Err(CancelledError)`. A command that prints incrementally
 /// and needs no end-of-run output passes `|_| Ok(())`.
 ///
 /// One more outcome applies to a command whose walk ran
 /// [`Discovery::KeepGoing`](crate::engine::Discovery) and passes its sink as
-/// `gaps`: anything skipped — and the command not cancelled — emits one
-/// `SelectionIncomplete` event, renders the "incomplete selection" block after
-/// any failure boxes (and after a genuine error, the body's included), and
-/// exits non-zero even when the success body ran.
+/// `gaps`. When the walk skipped anything and the command was not cancelled,
+/// this emits one `SelectionIncomplete` event. It renders the "incomplete
+/// selection" block after any failure boxes (and after a genuine error, the
+/// body's included), and exits non-zero even when the success body ran.
 pub(crate) async fn finalize<T>(
     ctx: &impl FinalizeCtx,
     rs: &impl FinalizeRequest,
@@ -615,8 +610,8 @@ pub(crate) async fn finalize<T>(
     let printed: anyhow::Result<()> = crate::tui::paused!(ctx, {
         match res {
             Ok(val) => body(val),
-            // A cancellation is surfaced by `finish_exit`; any other error
-            // is a genuine non-registry failure → `render_anyhow`.
+            // `finish_exit` reports a cancellation. Any other error is a
+            // genuine non-registry failure, for `render_anyhow`.
             Err(e) if !cancelled => Err(e),
             Err(_) => Ok(()),
         }
@@ -656,18 +651,17 @@ async fn take_failure_outcome(
     }
     // The failures the line backend printed as they failed, box rows
     // included: their boxes are left out below. Asked before the
-    // failures are taken, so the answer covers every one of them; empty
-    // on the interactive backend, whose report is unchanged.
+    // failures are taken, so the answer covers every one of them. Empty
+    // on the interactive backend, which prints none of them live.
     let printed_live = ctx.failures_printed().await;
-    // Each saying whether `heph log <addr>` would find its log: the
-    // report and the CI box point at it on the same answer. One printed
-    // live carried that answer then and is not asked again — but it is
-    // still taken, so the exit code and telemetry count it.
-    // A failure told in its one line after a streamed run gets no box, so
-    // no `log:` row to ask about either. This only decides which records
-    // are asked: every failure is taken, and one with something that
-    // failed after its exit still gets the lines naming it (U43), which
-    // read no `log_readable`.
+    // The filter only decides which failures are asked whether
+    // `heph log <addr>` would find their log. The report and the CI box use
+    // that answer. Every failure is taken, so the exit code and telemetry
+    // count it.
+    // Two kinds are not asked. One printed live carried the answer then. One
+    // reported in one line after a streamed run gets no box, so it has no
+    // `log:` row. If something failed after its exit, it still gets the lines
+    // that name it, which do not read `log_readable`.
     let failures = rs
         .take_failures_with_logs_where(|f| {
             !f.record.told_streamed() && !printed_live.contains(&f.addr)
@@ -676,18 +670,18 @@ async fn take_failure_outcome(
     if failures.is_empty() {
         return Ok(incomplete);
     }
-    // The caller's `res` is a collateral marker here — dropped either way.
+    // The caller's `res` only repeats the failure, so both branches drop it.
     if ctx.interactive() {
         // Do NOT render here: mid-run the TUI is only *paused*, so the
-        // resume re-anchor and the final viewport collapse would wipe the
-        // boxes off screen. Carry the failures out; `render_anyhow` in
-        // `main` prints them once the viewport is fully torn down.
-        // The records are gathered here; the report reads the disk only
+        // resume re-anchor and the final viewport collapse would erase the
+        // boxes. Carry the failures out; `render_anyhow` in `main` prints
+        // them once the viewport is fully torn down.
+        // The records are gathered here. The report reads the disk only
         // when it renders: each box's log tail from the failure slot and
-        // its excerpt from the source file. Both are checked then against
-        // what was recorded: a slot a newer run refilled reads `log
-        // replaced by a newer failed run` (its `fill_id`), and a file
-        // edited since eval, whose span no longer fits, is named by
+        // its excerpt from the source file. It then checks both against
+        // what was recorded. A slot that a newer run refilled (another
+        // `fill_id`) reads `log replaced by a newer failed run`. A file
+        // edited since eval, whose span does not fit, is named by
         // `file:line` with no excerpt.
         let home = rs.heph_home();
         let report = ReportContext::gather(
@@ -703,14 +697,13 @@ async fn take_failure_outcome(
             .with_report(report)
             .into_error())
     } else {
-        // No viewport, so nothing ever repaints stderr and there is no
-        // reason to defer. Print at the failure site: deferring to `main`
-        // would push the diagnostics behind the backend's end-of-run
-        // summary *and* its unbounded background-upload drain, invert the
-        // errors-then-verdict order every other build tool prints, and lose
-        // them entirely if a second ctrl-c aborts during that drain.
-        // (Interactive has no such choice — teardown must come first, so it
-        // necessarily prints verdict-then-errors.)
+        // No viewport repaints stderr, so print at the failure site. If
+        // `main` printed the diagnostics, they would come after the
+        // backend's end-of-run summary *and* its unbounded wait for
+        // background uploads. The errors would then follow the verdict,
+        // unlike in other build tools, and a second ctrl-c during that wait
+        // would lose them. (Interactive mode must tear down first, so there
+        // the verdict does come before the errors.)
         Err(FailedTargets::reported_to_stderr(
             failures,
             incomplete,
@@ -727,8 +720,8 @@ async fn take_failure_outcome(
 }
 
 /// Map the cancelled flag to an exit result for the no-failures path. Registry
-/// failures never reach here — they exit as [`FailedTargets`]. A
-/// [`CancelledError`], so `main` reads it as a cancel: exit 130.
+/// failures never reach here: they exit as [`FailedTargets`]. The error is a
+/// [`CancelledError`], so `main` reads it as a cancel and exits 130.
 pub(crate) fn finish_exit(cancelled: bool) -> anyhow::Result<()> {
     if cancelled {
         return Err(CancelledError.into());
@@ -740,19 +733,17 @@ pub(crate) fn finish_exit(cancelled: bool) -> anyhow::Result<()> {
 /// process exits non-zero with its diagnostics on screen. The two constructors
 /// differ only in *when* the boxes are printed:
 ///
-/// - [`FailedTargets::deferred`] (interactive) — nothing is printed yet. Mid-run
-///   the TUI is only *paused*, so a render there is re-anchored over by the resume
-///   and then erased by the final viewport collapse. [`render_anyhow`], called
-///   from `main` after full teardown, prints the boxes on a terminal nothing
-///   repaints over.
-/// - [`FailedTargets::reported`] (non-interactive) — the constructor itself does
-///   the printing, at the failure site so the boxes precede the end-of-run summary
-///   and the background-work drain. `render_anyhow` only claims the error.
+/// - [`FailedTargets::deferred`] (interactive): nothing is printed yet. Mid-run
+///   the TUI is only *paused*, so its resume and the final viewport collapse would
+///   erase the boxes. [`render_anyhow`], called from `main` after full teardown,
+///   prints them on a terminal that nothing repaints.
+/// - [`FailedTargets::reported`] (non-interactive): the constructor prints, at the
+///   failure site, so the boxes come before the end-of-run summary and the wait for
+///   background work. `render_anyhow` only claims the error.
 ///
-/// Either way the failures ride *in* the error rather than behind an opaque
-/// "already rendered" marker, so the late render can reproduce them and
-/// downcasting callers (telemetry's failure classifier) still see a target
-/// failure.
+/// Both carry the failures *in* the error, not an opaque "already rendered"
+/// marker. So the late render can print them, and callers that downcast
+/// (telemetry's failure classifier) still see a target failure.
 #[derive(Debug)]
 pub struct FailedTargets {
     failures: Vec<Arc<TargetFailure>>,
@@ -816,7 +807,7 @@ impl BoxRequest {
     }
 }
 
-/// The `stopped by --fail-fast` lines (RUN-24), after a blank line, when
+/// The `stopped by --fail-fast` lines, after a blank line, when
 /// fail-fast stopped anything.
 fn push_stopped(out: &mut String, stopped: Option<&FailFastStopped>) {
     if let Some(s) = stopped {
@@ -830,7 +821,7 @@ fn push_stopped(out: &mut String, stopped: Option<&FailFastStopped>) {
 }
 
 impl FailedTargets {
-    /// Failures not yet printed — [`render_anyhow`] renders them.
+    /// Failures not yet printed: [`render_anyhow`] renders them.
     pub fn deferred(failures: Vec<Arc<TargetFailure>>) -> Self {
         Self {
             failures,
@@ -866,9 +857,9 @@ impl FailedTargets {
 
     /// [`render_to_string`](Self::render_to_string), leaving out the box of
     /// each failure in `printed_live`: the line backend printed its block,
-    /// tail and box rows included, the moment it failed, and the box would
-    /// only say it again. The failure stays in [`failures`](Self::failures)
-    /// all the same, so the exit code and telemetry still count it.
+    /// tail and box rows included, when it failed, and the box would only
+    /// repeat it. The failure stays in [`failures`](Self::failures), so the
+    /// exit code and telemetry still count it.
     fn render_except(&self, printed_live: &HashSet<Addr>, color: bool) -> String {
         let mut out = match &self.report {
             Some(report) => report.render(color),
@@ -902,15 +893,14 @@ impl FailedTargets {
     }
 
     /// Print the failures to `out` and record that it happened, so
-    /// [`render_anyhow`] stays quiet later. A failure in `printed_live` gets
-    /// no box: its live block was printed (tracked by the line backend's view,
-    /// [`AppContext::failures_printed`](crate::tui::app::AppContext::failures_printed),
-    /// never assumed), and it ends with the box's rows.
+    /// [`render_anyhow`] prints nothing later. A failure in `printed_live` gets
+    /// no box: its live block was printed, and it ends with the box's rows. The
+    /// line backend's view tracks what it printed
+    /// ([`AppContext::failures_printed`](crate::tui::app::AppContext::failures_printed)).
     ///
-    /// Printing lives *in* the constructor on purpose: `rendered` is a promise
-    /// about what is already on the terminal, and a caller that sets it without
-    /// printing produces a non-zero exit with no diagnostics at all — the exact
-    /// bug this module exists to prevent, and one no test of the marker can see.
+    /// The constructor itself prints, because `rendered` states what is already
+    /// on the terminal. A caller that set it without printing would exit
+    /// non-zero with no diagnostics, and no test of the marker can see that.
     pub fn reported(
         failures: Vec<Arc<TargetFailure>>,
         incomplete: Option<crate::engine::discovery::GapReport>,
@@ -929,8 +919,8 @@ impl FailedTargets {
     }
 
     /// [`FailedTargets::reported`], with what `req` read from the request:
-    /// the cause lines name paths under its workspace relative to it (D2),
-    /// and the boxes are followed by what `--fail-fast` stopped.
+    /// the cause lines name paths under its workspace relative to it, and the
+    /// boxes are followed by what `--fail-fast` stopped.
     pub fn reported_in(
         failures: Vec<Arc<TargetFailure>>,
         incomplete: Option<crate::engine::discovery::GapReport>,
@@ -953,7 +943,7 @@ impl FailedTargets {
         this
     }
 
-    /// [`FailedTargets::reported`] against the real stderr — what `finalize` uses.
+    /// [`FailedTargets::reported`] on the real stderr, for `finalize`.
     /// What it printed is recorded in `session`, so an attached viewer prints
     /// the report too.
     pub fn reported_to_stderr(
@@ -991,13 +981,12 @@ impl FailedTargets {
     /// A representative [`TargetFailure`] is the chain's root, with `FailedTargets`
     /// layered on top as context.
     ///
-    /// The asymmetry that makes this necessary: `anyhow::Error::chain()` traverses
-    /// `Error::source()`, but `downcast_ref` does *not* — it only walks the context
-    /// layers anyhow itself built. So a failure reachable only through `source()`,
-    /// or held in a struct field, is invisible to every caller that asks "did a
-    /// target fail?" (telemetry's classifier), which would bucket the tool's most
-    /// common failure as a generic error. `TargetFailure` is `Clone` for exactly
-    /// this kind of resurfacing.
+    /// `anyhow::Error::chain()` traverses `Error::source()`, but `downcast_ref`
+    /// does *not*: it only walks the context layers anyhow itself built. So a
+    /// caller that asks "did a target fail?" cannot see a failure reachable only
+    /// through `source()`, or held in a struct field. Telemetry's classifier is
+    /// such a caller, and would count heph's most common failure as a generic
+    /// error. `TargetFailure` is `Clone` so that it can be the root here.
     pub fn into_error(self) -> anyhow::Error {
         match self.failures.first().map(|f| f.as_ref().clone()) {
             Some(representative) => anyhow::Error::new(representative).context(self),
@@ -1058,7 +1047,7 @@ fn frozen_record(fc: &FrozenCheckError) -> hcore::failure::FailureRecord {
 /// and colour-explicit so each arm is assertable without capturing stderr.
 /// Every line is heph's text: paths under the workspace are named relative
 /// to it by `rel` (the session's, empty before bootstrap resolved one), and
-/// control bytes are shown escaped (D2).
+/// control bytes are shown escaped.
 ///
 /// `Some("")` is a deliberate case: [`FailedTargets::reported`] already
 /// printed at the failure site, so the error is handled but adds no output.
@@ -1067,8 +1056,8 @@ pub(crate) fn render_anyhow_in(
     color: bool,
     rel: &WorkspaceRel,
 ) -> Option<String> {
-    // Registry failures from `finalize`. Interactive runs deferred their render
-    // to here — the viewport is torn down and nothing repaints over stderr now.
+    // Registry failures from `finalize`. Interactive runs defer their render to
+    // here, where the viewport is torn down and nothing repaints stderr.
     if let Some(ft) = downcast_chain_ref::<FailedTargets>(e) {
         // An empty set is not a failure anyone can act on: claim nothing so the
         // caller logs rather than exiting non-zero in silence.
@@ -1096,8 +1085,9 @@ pub(crate) fn render_anyhow_in(
         ..RenderCtx::default()
     };
     if let Some(tf) = downcast_chain_ref::<TargetFailure>(e) {
-        // Told already, in its one line after the output (D6.1c): only
-        // what failed after its exit is left to tell (U43).
+        // For a run whose output streamed, one line after the output
+        // already reported the failure. Then `render_failure` gives only
+        // what failed after its exit.
         return Some(render_failure(&tf.record, &ctx));
     }
     // A frozen-check failure that arrived outside a `TargetFailure` still gets
@@ -1105,7 +1095,7 @@ pub(crate) fn render_anyhow_in(
     if let Some(fc) = downcast_chain_ref::<FrozenCheckError>(e) {
         return Some(render_box(&frozen_record(fc), &ctx));
     }
-    // A read's missing target (D7, GRAPH-13): the headline, then each
+    // A read's missing target: the headline, then each
     // suggestion on its own line, as a box shows them.
     if let Some(m) = downcast_chain_ref::<crate::engine::MissingTarget>(e) {
         let mut out = format!("error: {}\n", message(&m.message, &ctx.redact, rel));
@@ -1116,11 +1106,12 @@ pub(crate) fn render_anyhow_in(
         }
         return Some(out);
     }
-    // A family the address leaves unbound (I2), refused by a read that needs
-    // its def (`inspect deps|def|hashin`), or an address or config its
-    // params refuse (I3, I4): its diagnostic's headline and its hints
-    // (`--param`, the attach files, the value rules), as a missing
-    // target's, never the chain it rides.
+    // Two refusals. One is a family with a required param that the address
+    // does not bind, refused by a read that needs its def (`inspect
+    // deps|def|hashin`). The other is an address or config that the target's
+    // params refuse. Each prints its diagnostic's headline and its hints
+    // (`--param`, the attach files, the value rules), as a missing target
+    // does, and never the chain that carries it.
     if (crate::engine::refusal::<crate::engine::FamilyUnbound>(e).is_some()
         || crate::engine::refusal::<crate::engine::ParamError>(e).is_some())
         && let Some(d) = hplugin::diagnostic::find_diagnostic(e)
@@ -1136,23 +1127,24 @@ pub(crate) fn render_anyhow_in(
     render_chain(e, &ctx)
 }
 
-/// `e`'s cause chain, for an error no record carries: `error: <top>`, then
-/// each cause under it on a row of its own, `├─▶` and the last `╰─▶`, a
-/// cause's further lines under its first; then the log tail of a failed run
-/// whose tail the chain holds in memory (a credential producer's), framed
-/// as a box frames it; then `help: <hint>` for each hint, the diagnostic's
-/// own first, then the chain's
-/// ([`chain_hints`](crate::engine::chain_hints), what a record's box shows
-/// as its hints). `None` when every frame is empty.
+/// `e`'s cause chain, for an error no record carries, in this order:
+///
+/// - `error: <top>`, then each cause under it on its own row, `├─▶` and the
+///   last `╰─▶`, a cause's further lines under its first;
+/// - the log tail of a failed run whose tail the chain holds in memory (a
+///   credential producer's), framed as a box frames it;
+/// - `help: <hint>` for each hint, the diagnostic's own first, then the chain's
+///   ([`chain_hints`](crate::engine::chain_hints), what a record's box shows
+///   as its hints).
+///
+/// `None` when every frame is empty.
 ///
 /// The frames are the walker's ([`hcore::hmemoizer::frames`]): a shared
-/// memoizer error is its own frames, not one joined line. An empty frame
-/// (data riding the chain) is left out, and so are the frames whose words
-/// are said elsewhere or by nobody: hints, which are the `help:` rows,
-/// refresh events, and a driver call's plumbing. A stage frame stays: it
-/// names the target whose step failed, which nothing else here does. Each
-/// is heph's message: workspace paths relative, controls shown escaped,
-/// never obeyed (D2).
+/// memoizer error gives its own frames, not one joined line. Some frames are
+/// left out: an empty frame (it only carries data), hints (they are the
+/// `help:` rows), refresh events, and the frame of a driver call. A stage frame
+/// stays: only it names the target whose step failed. Each frame is heph's
+/// message: workspace paths are relative, and control bytes are shown escaped.
 fn render_chain(e: &anyhow::Error, ctx: &RenderCtx) -> Option<String> {
     use hplugin::diagnostic::{DriverCall, HintFrame, RefreshEventsFrame};
     let frames: Vec<String> = hcore::hmemoizer::frames(e)
@@ -1176,9 +1168,10 @@ fn render_chain(e: &anyhow::Error, ctx: &RenderCtx) -> Option<String> {
         };
         push_lines(&mut out, first, more, &text(frame));
     }
-    // A failed run's log tail held in memory (a credential producer's: its
-    // outputs are material, so nothing of it reached the disk), scrubbed by
-    // the fill: framed as a box frames it, since no record carries it here.
+    // A failed run's log tail held in memory. It is a credential producer's:
+    // its outputs are credential material, so nothing of it reached the disk.
+    // The code that filled the slot already scrubbed it. No record carries it
+    // here, so it is framed as a box frames it.
     if let Some(log) = hcore::hmemoizer::find::<crate::engine::failure_slot::FailureSlot>(e)
         .and_then(|s| {
             s.log
@@ -1222,8 +1215,8 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    /// What a load marks its error with for an editor is not printed: one
-    /// plugin's error and several read as they do unmarked.
+    /// The marks that a load puts on its error for an editor are not printed.
+    /// The errors of one plugin and of several read the same as unmarked.
     #[test]
     fn the_marks_of_a_failed_load_are_not_printed() {
         use hplugin::load_error::{PluginFileError, PluginsNotLoaded};
@@ -1254,8 +1247,8 @@ mod tests {
         }
     }
 
-    /// How a user reads that plugins do not load: one that says all itself in
-    /// one sentence, and of several, each on a line with its causes.
+    /// What a user reads when plugins do not load. One plugin's error is
+    /// printed as it is. Of several, each is on a line with its causes.
     #[test]
     fn plugins_that_do_not_load_are_printed_as_they_say() {
         let refused = || anyhow::anyhow!("plugin \"a\" needs a newer heph. Upgrade heph.");
@@ -1279,10 +1272,10 @@ mod tests {
         render_anyhow_in(e, color, &WorkspaceRel::default())
     }
 
-    /// Q4: what reaches `main` is heph's text, so it names paths under the
-    /// session's workspace relative to it once bootstrap set one, and shows
-    /// a control byte escaped either way — the generic chain and a target's
-    /// box alike.
+    /// What reaches `main` is heph's text. It names paths under the session's
+    /// workspace relative to it once bootstrap set one, and always shows a
+    /// control byte escaped. This holds for the generic chain and for a
+    /// target's box.
     #[test]
     fn render_anyhow_relative_and_escaped() {
         let ws = tempfile::tempdir().unwrap();
@@ -1434,11 +1427,11 @@ mod tests {
         );
     }
 
-    /// An invocation whose credential comes from a producer target, whose
-    /// own credential lapsed while the producer waited to start: each frame
-    /// on a row of its own, the producer's failure reached through the
-    /// memoizer that shared it, and the lapse's advice as `help:`, not glued
-    /// to the sentence.
+    /// An invocation takes its credential from a producer target, and the
+    /// producer's own credential lapsed while the producer waited to start.
+    /// Each frame is on its own row, with the producer's failure reached
+    /// through the memoizer that shared it. The lapse's advice is a separate
+    /// `help:` row.
     #[test]
     fn a_lapse_behind_a_producer_source_renders_one_frame_per_row_with_its_help() {
         use crate::engine::credential::{AcquireFailed, CredentialLapsed, LapseCause};
@@ -1453,7 +1446,7 @@ mod tests {
             left: Some(Duration::from_secs(300)),
             waited: Duration::from_secs(360),
             cause: LapseCause::OutlivedByWait { rounds: 3 },
-            // No sign-in shortens a wait: offered no command even so.
+            // A sign-in does not shorten a wait, so no command is offered.
             sign_in: true,
         };
         // The producer's run reaches the consumer's acquisition through a
@@ -1482,11 +1475,11 @@ mod tests {
         );
     }
 
-    /// The reported run: a producer's own credential whose source has a
-    /// sign-in handed back material that had already expired. The failure
-    /// offers `heph auth login` for that credential first, then says why it
-    /// is the fix; a source with no sign-in is offered no command, and the
-    /// lapse's whole advice.
+    /// The source of a producer's own credential has a sign-in, and returned
+    /// material that had already expired. The failure offers `heph auth login`
+    /// for that credential first, then says why it is the fix. For a source
+    /// with no sign-in, it offers no command and gives the lapse's whole
+    /// advice.
     #[test]
     fn a_lapse_whose_source_signs_in_offers_heph_auth_login() {
         use crate::engine::credential::{AcquireFailed, CredentialLapsed, LapseCause};
@@ -1541,9 +1534,9 @@ mod tests {
     }
 
     /// An invocation whose credential's producer target failed: the chain
-    /// names the producer's run and how it ended, then the producer's log
-    /// tail the slot holds in memory (its outputs are material), framed as a
-    /// box frames it.
+    /// names the producer's run and how it ended. Then comes the producer's log
+    /// tail, framed as a box frames it. The slot holds the tail in memory,
+    /// because the producer's outputs are credential material.
     #[test]
     fn a_failed_producer_source_renders_its_run_and_its_log_tail() {
         use crate::engine::credential::AcquireFailed;
@@ -1664,15 +1657,15 @@ mod tests {
 
     #[test]
     fn render_anyhow_reproduces_every_deferred_failure_box() {
-        // Regression: in interactive TUI mode the registry failures used to be
-        // printed mid-run inside a `paused!` block, where the resume re-anchor +
-        // final viewport collapse wiped them. `finalize` now carries them out and
-        // `render_anyhow` (called post-teardown in `main`) reproduces the boxes.
+        // Boxes printed mid-run inside a `paused!` block are lost in interactive
+        // TUI mode: the resume re-anchor and the final viewport collapse erase
+        // them. So `finalize` carries the failures out, and `render_anyhow`
+        // (called after teardown in `main`) must print every box.
         //
-        // Asserting the exact bytes is the point: a `render_anyhow(&e) == true`
-        // check passes even with the `FailedTargets` arm deleted, because the
-        // generic cause-chain fallback also claims the error — it just prints one
-        // plain line instead of two boxes.
+        // The test asserts the exact bytes, because a `render_anyhow(&e) == true`
+        // check passes even with the `FailedTargets` arm deleted: the generic
+        // cause-chain fallback also claims the error, but prints one plain line
+        // instead of two boxes.
         let e = FailedTargets::deferred(two_failures()).into_error();
         let out = render_anyhow_to_string(&e, false).expect("handled");
         assert_eq!(
@@ -1681,8 +1674,8 @@ mod tests {
         );
     }
 
-    /// PV-7: a failure its one line told after its streamed output gets no
-    /// box at exit either: not from the deferred registry, not as a lone
+    /// A failure that one line reported after its streamed output gets no box
+    /// at exit: not from the deferred registry, and not as a lone
     /// `TargetFailure`. One that failed after its streamed run still does.
     #[test]
     fn render_anyhow_skips_a_failure_told_streamed() {
@@ -1709,8 +1702,8 @@ mod tests {
         assert_eq!(render_anyhow_to_string(&lone, false).as_deref(), Some(""));
     }
 
-    /// A failure told in its streamed line whose `failure_out` keep failed
-    /// after the exit (U43): what every renderer has left to say of it.
+    /// A failure already reported in its streamed line, whose `failure_out`
+    /// could not be kept after the exit. Renderers report only the second part.
     fn told_then_not_kept(addr: &str) -> FailureRecord {
         let mut r = rec(addr, "exit status 1");
         r.streamed = true;
@@ -1723,8 +1716,8 @@ mod tests {
         r
     }
 
-    /// The lines [`told_then_not_kept`]`(addr)` is told in, and nothing of
-    /// its exec failure, which its streamed line told.
+    /// The lines that report [`told_then_not_kept`]`(addr)`. They leave out its
+    /// exec failure, which its streamed line reported.
     fn not_kept_lines(addr: &str) -> String {
         format!(
             "✗ {addr} · failure_out not kept: create output tar: Not a directory\n  \
@@ -1732,9 +1725,10 @@ mod tests {
         )
     }
 
-    /// U43: what failed after a streamed failure's exit is told at exit, in
-    /// its lines and not its box, from the deferred registry and as a lone
-    /// `TargetFailure` alike; one told in full still gets nothing.
+    /// What failed after a streamed failure's exit is reported when heph exits,
+    /// in separate lines and not in a box. This holds from the deferred
+    /// registry and as a lone `TargetFailure`. A failure already reported in
+    /// full gets nothing.
     #[test]
     fn render_anyhow_tells_what_failed_after_a_streamed_exit() {
         let mut told = rec("//p:told", "exit status 1");
@@ -1766,8 +1760,8 @@ mod tests {
         );
     }
 
-    /// U43: the CI end prints the after-exit lines of a streamed failure,
-    /// between the boxes as any failure is, and no box for it.
+    /// The CI report prints the after-exit lines of a streamed failure in its
+    /// place between the boxes, and no box for it.
     #[test]
     fn render_failures_tells_what_failed_after_a_streamed_exit() {
         let failures = [
@@ -1784,10 +1778,10 @@ mod tests {
         );
     }
 
-    /// U43: `take_failure_outcome` takes a streamed failure told in full and
-    /// one with something that failed after its exit, and the interactive
-    /// report it carries out tells the second in its lines and the first
-    /// not at all; the exit code counts both.
+    /// `take_failure_outcome` takes two streamed failures: one already reported
+    /// in full, and one where something also failed after its exit. The
+    /// interactive report that it returns has lines for the second only. The
+    /// exit code counts both.
     #[tokio::test]
     async fn take_failure_outcome_carries_the_after_exit_lines() -> anyhow::Result<()> {
         let mut told = rec("//p:told", "exit status 1");
@@ -1812,7 +1806,7 @@ mod tests {
             Some(format!("\n{}", not_kept_lines("//p:kept")))
         );
 
-        // The CI end prints them where it takes them, the same lines.
+        // The CI report prints the same lines, at the failure site.
         let rs = FakeRs::new(failures());
         let e = take_failure_outcome(&FakeCtx::new(false), &rs, None, false)
             .await
@@ -1828,8 +1822,8 @@ mod tests {
         Ok(())
     }
 
-    /// U3: a culprit three deep names how the request reached it, under its
-    /// cause; one that was itself requested gets no row.
+    /// A culprit three levels deep names how the request reached it, under its
+    /// cause. One that was itself requested gets no row.
     #[test]
     fn failure_box_shows_reached_by() {
         let mut deep = rec("//p:t", "boom");
@@ -1848,15 +1842,15 @@ mod tests {
 
     #[test]
     fn render_anyhow_stays_quiet_for_failures_rendered_at_the_site() {
-        // Non-interactive runs print the boxes at the failure site so they land
-        // ahead of the summary and the background drain. The error still travels up
-        // for the exit code, and `render_anyhow` must claim it — but print nothing,
-        // or every failing CI run shows its diagnostics twice.
+        // Non-interactive runs print the boxes at the failure site, before the
+        // summary and the wait for background work. The error is still returned
+        // for the exit code. `render_anyhow` must claim it but print nothing, or
+        // every failing CI run shows its diagnostics twice.
         let mut sink: Vec<u8> = Vec::new();
         let e = FailedTargets::reported(two_failures(), None, &HashSet::new(), &mut sink, false)
             .into_error();
-        // The constructor is what printed them — the only way to make the `rendered`
-        // promise — so the flag cannot drift from what is actually on the terminal.
+        // Only the constructor that prints sets `rendered`, so the flag always
+        // matches what is on the terminal.
         assert_eq!(
             String::from_utf8(sink).expect("utf8"),
             render_failures_to_string(&two_failures(), false),
@@ -1871,9 +1865,9 @@ mod tests {
 
     #[test]
     fn empty_failed_targets_is_not_claimed_as_handled() {
-        // `finalize` guards on a non-empty registry, so this is latent — but an
-        // empty set used to render nothing *and* report itself handled, which is a
-        // non-zero exit with no output at all. Fall through to `main`'s log instead.
+        // `finalize` never builds an empty set. If an empty set rendered nothing
+        // *and* reported itself handled, heph would exit non-zero with no output.
+        // Unclaimed, it reaches `main`'s log instead.
         let e = FailedTargets::deferred(vec![]).into_error();
         assert_eq!(render_anyhow_to_string(&e, false), None);
     }
@@ -1881,10 +1875,10 @@ mod tests {
     #[test]
     fn failed_targets_stays_downcastable_as_a_target_failure() {
         // Telemetry's classifier asks `downcast_chain_ref::<TargetFailure>`, which
-        // searches anyhow's context layers and not `Error::source()`. Holding the
-        // failures in a struct field alone would therefore report the tool's most
-        // common failure mode as a generic error; `into_error` keeps a
-        // representative failure in the chain so both downcasts land.
+        // searches anyhow's context layers and not `Error::source()`. With the
+        // failures only in a struct field, it would count heph's most common
+        // failure as a generic error. `into_error` keeps a representative failure
+        // in the chain, so both downcasts succeed.
         let e = FailedTargets::deferred(two_failures());
         assert_eq!(e.to_string(), "2 target(s) failed");
         let e = e.into_error();
@@ -1892,8 +1886,8 @@ mod tests {
         assert_eq!(tf.addr.format(), "//simple_fail:d1");
         let ft = downcast_chain_ref::<FailedTargets>(&e).expect("all failures carried");
         assert_eq!(ft.failures().len(), 2);
-        // And the render still goes through the `FailedTargets` arm — the whole set,
-        // not just the representative that makes the downcast work.
+        // The render still goes through the `FailedTargets` arm: it prints the
+        // whole set, not only the representative that makes the downcast work.
         assert_eq!(
             render_anyhow_to_string(&e, false),
             Some(render_failures_to_string(&two_failures(), false))
@@ -1948,14 +1942,11 @@ mod tests {
         hmodel::htaddr::parse_addr(s).expect("addr")
     }
 
-    /// Keep-going failures inside an `Ok` batch must fold into `res` — the
-    /// registry normally duplicates them, but an unrecorded class (the
-    /// silent-exit-0 lint incident) must still fail the run.
     #[test]
     fn empty_result_set_is_a_failed_run() {
-        // The bug: a selector matching nothing folded to `Ok(vec![])` and exited
-        // 0, so a typo'd label or an out-of-scope matcher "succeeded" having
-        // built nothing.
+        // A selector that matches nothing folds to `Ok(vec![])`. Without this
+        // error, a run with a typo in a label or an out-of-scope matcher exits 0
+        // having built nothing.
         let err = require_non_empty(vec![]).err().expect("empty must fail");
         let rendered = format!("{err:#}");
         assert!(
@@ -2007,16 +1998,17 @@ mod tests {
             ok: vec![],
             errors: vec![],
         };
-        // Guard the shape rather than the emptiness: `fold_batch` on a clean
-        // batch is `Ok`, and only `require_non_empty` decides emptiness — so a
-        // future change that makes `fold_batch` itself reject empty would be
-        // caught here as a double rejection.
+        // Only `require_non_empty` rejects an empty batch. `fold_batch` must
+        // return `Ok` for a batch with no errors, even an empty one.
         assert!(
             fold_batch(batch).is_ok(),
             "fold_batch must not judge emptiness"
         );
     }
 
+    /// Keep-going failures inside an `Ok` batch must fold into `res`. The
+    /// registry normally holds them too, but one that it does not record must
+    /// still fail the run. Otherwise the run exits 0 with no error.
     #[test]
     fn fold_batch_surfaces_keep_going_errors() {
         let batch = crate::engine::BatchResult {
@@ -2042,7 +2034,8 @@ mod tests {
         assert!(fold_batch(batch).is_ok());
     }
 
-    /// All-cancelled collapses to the cancellation `finalize` recognises…
+    /// A batch with only cancellations collapses to the cancellation that
+    /// `finalize` recognises.
     #[test]
     fn fold_batch_collapses_pure_cancellation() {
         let batch = crate::engine::BatchResult {
@@ -2055,7 +2048,7 @@ mod tests {
         assert!(is_cancelled(&err), "{err:#}");
     }
 
-    /// …but a genuine failure is never masked by the cancellations it caused.
+    /// The cancellations that a genuine failure caused never hide it.
     #[test]
     fn fold_batch_prefers_genuine_failures_over_cancellation() {
         let batch = crate::engine::BatchResult {
@@ -2155,10 +2148,10 @@ mod tests {
         gaps
     }
 
-    /// S1: an example is its record's rows, as a box draws them, never the
-    /// error's chain: a skip another target or a file caused names it (`in
-    /// //c:z`) unless its location is in that file, then says where, each
-    /// row under the first.
+    /// An example is its record's rows, as a box draws them, never the error's
+    /// chain. A skip that another target or a file caused names it (`in
+    /// //c:z`), unless its location is in that file. Then the example says
+    /// where. Each row is under the first.
     #[test]
     fn an_incomplete_example_is_its_records_rows() {
         use crate::engine::discovery::Stage;
@@ -2239,10 +2232,9 @@ mod tests {
         );
     }
 
-    /// STAGE-05: a failed package listing is a sentence of its own, named
-    /// for its provider, and the header counts only the other skips. The
-    /// sentence is the same whatever words the scope holds: nothing reads
-    /// them.
+    /// A failed package listing gets its own sentence, which names its
+    /// provider, and the header counts only the other skips. The sentence is
+    /// the same whatever words the scope holds: nothing reads them.
     #[test]
     fn package_listing_failure_is_its_own_sentence_and_not_counted() {
         use crate::engine::discovery::Stage;
@@ -2277,7 +2269,7 @@ mod tests {
                 "    - exec: `go`",
             ]
         );
-        // PV-5: what the failed listings cost, with no double negative.
+        // What the failed listings cost, with no double negative.
         assert!(
             render_incomplete(&only_listings, false, &ctx).contains(
                 "\n  Targets that matched were still processed; 2 package listings failed, so \
@@ -2377,7 +2369,7 @@ mod tests {
             require_non_empty_unless_incomplete(vec![], &gaps).is_ok(),
             "the skips are the answer; `finalize` reports them"
         );
-        // STAGE-04: and the block they are reported in says nothing ran.
+        // The block that reports the skips says nothing ran.
         let report = gaps.report();
         assert!(report.nothing_matched);
         let block = render_incomplete(&report, false, &RenderCtx::default());
@@ -2388,8 +2380,8 @@ mod tests {
         assert!(!block.contains("still processed"), "{block}");
     }
 
-    /// I8: after a Ctrl-C stop with two root failures seen, the interactive
-    /// report prints and lists both; a target the stop ended is no block, and
+    /// After a Ctrl-C stop with two root failures seen, the interactive report
+    /// prints and lists both. A target that the stop ended gets no block, and
     /// nothing says it stopped.
     #[tokio::test]
     async fn report_after_ctrl_c_lists_every_root() -> anyhow::Result<()> {
@@ -2504,8 +2496,8 @@ mod tests {
             "{out}"
         );
 
-        // Every failure printed live: the block alone, still pointing up at
-        // them, with no blank line standing in for the boxes.
+        // Every failure printed live: the block alone. It still says the
+        // failures are above, and no blank line replaces the boxes.
         let mut sink: Vec<u8> = Vec::new();
         drop(FailedTargets::reported(
             two_failures(),
@@ -2548,9 +2540,9 @@ mod tests {
     #[tokio::test]
     async fn finalize_defers_the_render_only_when_interactive() -> anyhow::Result<()> {
         // Interactive: the boxes must NOT be printed here. Mid-run the TUI is only
-        // paused, so anything printed under `paused!` is re-anchored over by the
-        // resume and erased by the final viewport collapse. Carry them out instead,
-        // without pausing at all.
+        // paused, so its resume and the final viewport collapse would erase
+        // anything printed under `paused!`. `finalize` carries the failures out
+        // instead, without pausing.
         let ctx = FakeCtx::new(true);
         let rs = FakeRs::new(two_failures());
         let res: anyhow::Result<u8> = Ok(1);
@@ -2562,8 +2554,8 @@ mod tests {
         assert_eq!(ft.failures().len(), 2);
         assert_eq!(ctx.pauses.get(), 0, "no pause on the failure path");
 
-        // Non-interactive: no viewport, nothing repaints stderr — render here so
-        // the boxes precede the end-of-run summary and the background drain.
+        // Non-interactive: no viewport repaints stderr. Render here, so the boxes
+        // come before the end-of-run summary and the wait for background work.
         let ctx = FakeCtx::new(false);
         let rs = FakeRs::new(two_failures());
         let res: anyhow::Result<u8> = Ok(1);
@@ -2582,9 +2574,8 @@ mod tests {
 
     #[tokio::test]
     async fn finalize_prefers_failures_over_cancellation() -> anyhow::Result<()> {
-        // A cancellation that arrives alongside recorded failures must still surface
-        // the failures — the targets genuinely failed, and ctrl-c after the fact
-        // does not make that less true.
+        // A cancellation together with recorded failures must still report the
+        // failures: the targets did fail before the ctrl-c.
         for interactive in [true, false] {
             let ctx = FakeCtx::new(interactive);
             let rs = FakeRs::new(two_failures());
@@ -2640,9 +2631,9 @@ mod tests {
         Ok(())
     }
 
-    /// I8: the CI box gains `log: heph log <addr>` as its very last line,
-    /// after the fixes, exactly where a `full log:` line is printed; a
-    /// failure with no kept log (its tail in memory only) gets none.
+    /// The CI box ends with `log: heph log <addr>`, after the fixes, when it
+    /// has a `full log:` line. A failure whose log cannot be read back ends
+    /// with `log: none kept`.
     #[test]
     fn ci_report_names_heph_log() {
         let dir = tempfile::tempdir().unwrap();
@@ -2667,7 +2658,7 @@ mod tests {
             "{rendered}"
         );
 
-        // The engine's answer decides: only the last line moves.
+        // The engine's answer decides: only the last line changes.
         if let Some(l) = r.left_behind.as_mut() {
             l.log_readable = Some(false);
         }
@@ -2680,10 +2671,9 @@ mod tests {
     }
 
     /// The box's `sandbox:` row, between `full log:` and `log:`, for each
-    /// fate out of the ordinary: kept (with the path the user opted in
-    /// for), removed for credential material in spite of the flag, left
-    /// behind an abandoned run. A sandbox removed as the default, or no
-    /// fate, gets no row.
+    /// unusual fate: kept (with the path the user opted in for), removed for
+    /// credential material in spite of the flag, or left behind by an
+    /// abandoned run. A sandbox removed by default, or no fate, gets no row.
     #[test]
     fn failure_box_names_an_unusual_sandbox_fate() {
         use hplugin::error::SandboxFate;
@@ -2735,9 +2725,9 @@ mod tests {
     }
 
     /// The end of a non-interactive run prints no box for a failure whose
-    /// live block the line backend printed — the block carried its tail and
-    /// its rows — and the full box, tail framed, for one it did not; both
-    /// stay in the error for the exit code.
+    /// live block the line backend printed, because the block had its tail and
+    /// its rows. For any other failure it prints the full box, tail framed.
+    /// Both stay in the error for the exit code.
     #[test]
     fn ci_end_leaves_out_a_failure_printed_live() {
         let dir = tempfile::tempdir().unwrap();
@@ -2763,9 +2753,9 @@ mod tests {
         assert!(boxed.contains("  log: heph log //web:lint\n"), "{boxed}");
     }
 
-    /// The printed set holds the typed address the end carried: of two
-    /// variants of one target, the end leaves out the one printed live,
-    /// args and all, and boxes its sibling.
+    /// The printed set holds typed addresses, args included. Of two variants
+    /// of one target, the end of the run leaves out the one printed live and
+    /// prints a box for the other.
     #[test]
     fn ci_end_leaves_out_a_variant_printed_live() {
         let boom = |a: &str| failure(a, rec(a, "boom"));
@@ -2787,8 +2777,8 @@ mod tests {
     }
 
     /// `finalize` on the line backend asks which failures were printed live
-    /// before taking them: a failure printed live is taken all the same, so
-    /// the run still exits non-zero for it.
+    /// before taking them. It still takes a failure printed live, so the run
+    /// exits non-zero for it.
     #[tokio::test]
     async fn finalize_counts_a_failure_printed_live() -> anyhow::Result<()> {
         let ctx = FakeCtx::new(false).printed_live(&["//simple_fail:d1", "//simple_fail:d2"]);
@@ -2805,9 +2795,9 @@ mod tests {
     }
 
     /// The CI box: the cause line is heph's message, so it names workspace
-    /// paths relative and shows a control byte escaped; the log box is the
-    /// tool's output and keeps both as printed (D2). The interactive report
-    /// does the same through `message` (`report.rs`).
+    /// paths relative and shows a control byte escaped. The log box is the
+    /// tool's output and keeps both as printed. The interactive report does
+    /// the same through `message` (`report.rs`).
     #[test]
     fn relpath_in_cause_not_in_log_box() {
         let ws = tempfile::tempdir().unwrap();

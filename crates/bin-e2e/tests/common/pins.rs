@@ -37,7 +37,7 @@ impl Pin {
             .strip_prefix('r')
             .and_then(|n| n.parse().ok())
             .context("does not start with `r<N>`")?;
-        // Of a release with a version: anything else may be another file tomorrow.
+        // Only a file of a release with a version: the file behind any other url can change.
         let path = url.strip_prefix("https://github.com/").unwrap_or_default();
         let path: Vec<&str> = path.split('/').collect();
         anyhow::ensure!(
@@ -67,11 +67,11 @@ impl Pin {
         self.url.rsplit_once('/').unwrap_or_default().0
     }
 
-    /// Its path in the suite's cache folder, where it is downloaded once. Its bytes are the pinned
-    /// ones whenever this is `Ok`, also when it was there already.
+    /// Its path in the suite's cache folder, where it is downloaded once. When this is `Ok`, the
+    /// bytes are the pinned ones, also for a file that was there already.
     fn fetch(&self) -> Result<PathBuf> {
-        // Of cargo, for the integration tests of this workspace: below `target/`, so it outlives a
-        // run and goes with the worktree.
+        // cargo gives this folder to integration tests. It is below `target/`, so it outlives a
+        // run and is deleted with the worktree.
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join("plugins-lock")
             .join(&self.sha256);
@@ -81,7 +81,7 @@ impl Pin {
             return Ok(path);
         }
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-        // Beside where it goes, then moved: two tests may want one file at once.
+        // Download to the same folder, then move: two tests may want one file at once.
         let part = tempfile::NamedTempFile::new_in(&dir).context("create a file to download to")?;
         let curl = Command::new("curl")
             .args(["-fsSL", "--retry", "5", "--retry-all-errors"])
@@ -130,7 +130,7 @@ pub fn lock() -> Result<Vec<Pin>> {
     parse(LOCK)
 }
 
-/// The files that have to be pinned of a number, with these plugins.
+/// The files that must be pinned of a number: those of heph and of these plugins.
 pub fn files_of(plugins: &[String]) -> Vec<String> {
     let mut files: Vec<String> = plugins.iter().map(|p| format!("plugin-{p}.json")).collect();
     for (os, arch) in PLATFORMS {
@@ -153,15 +153,15 @@ fn fetch(number: u32, file: &str) -> Result<PathBuf> {
         .fetch()
 }
 
-/// The numbers that are pinned, lowest first. None is an error, so that a test of each of them
-/// can't pass without having run.
+/// The numbers that are pinned, lowest first. It is an error if there are none. Otherwise a test
+/// that loops over them would pass without testing anything.
 pub fn numbers() -> Result<Vec<u32>> {
     let numbers: BTreeSet<u32> = lock()?.iter().map(|pin| pin.number).collect();
     anyhow::ensure!(!numbers.is_empty(), "plugins.lock pins nothing");
     Ok(numbers.into_iter().collect())
 }
 
-/// The plugins that are pinned of a number, by their manifests. None is an error too.
+/// The plugins that are pinned of a number, by their manifests. It is an error if there are none.
 pub fn plugins(number: u32) -> Result<Vec<String>> {
     let plugins: BTreeSet<String> = lock()?
         .iter()
@@ -176,14 +176,14 @@ pub fn plugins(number: u32) -> Result<Vec<String>> {
     Ok(plugins.into_iter().collect())
 }
 
-/// Puts the published manifest of a pinned plugin into `dir`, as it is, with this platform's
+/// Puts the unchanged published manifest of a pinned plugin into `dir`, with this platform's
 /// library beside it. heph checks the library against the manifest.
 pub fn place_plugin(number: u32, plugin: &str, dir: &Path) -> Result<PathBuf> {
     let (os, arch) = host_os_arch();
     let mut placed = Vec::new();
     for file in [format!("plugin-{plugin}.json"), lib_file(plugin, os, arch)] {
         let to = dir.join(&file);
-        // Never a link: a test that writes to it would change the cache folder.
+        // Never a link: a test that writes to the file would change the cache folder.
         std::fs::copy(fetch(number, &file)?, &to)
             .with_context(|| format!("place {}", to.display()))?;
         placed.push(to);
@@ -213,15 +213,16 @@ fn targets(plugin: &str) -> Result<&'static [&'static str]> {
         "gh" => &["//gh:url", "//gh:presented"],
         // A provider that finds the package, and the drivers behind its target.
         "go" => &["//lib:build_lib@v=host"],
-        // A provider and a driver; what a driver is told of its run; a function, and a credential's
-        // presentation.
+        // In order: a provider and a driver; the allotment that a driver receives; a function and a
+        // credential's presentation.
         TEST_PLUGIN => &["//given:greet", "//app:allot", "//app:said"],
         other => anyhow::bail!("there is no target for the plugin {other}"),
     })
 }
 
-/// Whether one of heph's own drivers runs the target. Its input hash is then heph's to change, with
-/// its coreutils for one, and says nothing of the plugin.
+/// Whether one of heph's own drivers runs the target. The input hash of such a target can differ
+/// between two hephs, for example when the builtin coreutils change. It says nothing about the
+/// plugin.
 fn is_hephs(target: &str) -> bool {
     ["//gh:presented", "//app:said"].contains(&target)
 }
@@ -317,8 +318,8 @@ impl<'a> Fixture<'a> {
             .with_context(|| format!("no outcome of {target} in {out}"))
     }
 
-    /// Builds the plugin's targets, checks that the first run runs and that a second one is a cache
-    /// hit, and gives what there is to compare.
+    /// Builds the plugin's targets and returns what there is to compare. It checks that the first
+    /// run runs them and that the second one is a cache hit.
     pub fn observe(&self) -> Result<Observed> {
         let mut seen = Observed {
             keys: BTreeMap::new(),
@@ -368,7 +369,7 @@ impl<'a> Fixture<'a> {
                     "the plugin gave {:?} and {texts:?}",
                     seen.declared
                 );
-                // The hook heard of the run and wrote its report.
+                // The hook received the run's events and wrote its report.
                 anyhow::ensure!(self.summary().is_file(), "the plugin's hook wrote nothing");
             }
             "go" => {

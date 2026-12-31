@@ -1,32 +1,33 @@
 //! How material reaches a consumer.
 //!
-//! A presentation is the *shape* a credential arrives in, and nothing else. The
-//! rule it exists to enforce is the sharpest one in the design:
+//! A presentation is the *shape* a credential arrives in, and nothing else. It
+//! has one rule:
 //!
-//! > A presentation may carry only **material** and the handles needed to use it
-//! > — keys, tokens, a token-file path, a helper argv. Anything that **selects
+//! > A presentation may carry only **material** and the handles needed to use
+//! > it: keys, tokens, a token-file path, a helper argv. Anything that **selects
 //! > content** (a region, an account, a project, a profile in the ambient
 //! > config) is an ordinary hashed input on the consumer.
 //!
-//! A helper's profile name (e.g. a presenter's `profile`) is a handle,
-//! not one of those: it names the section heph writes for this credential, and
-//! the consumer's own hashed command selects it.
+//! A helper's profile name (e.g. a presenter's `profile`) is a handle. It names
+//! the section heph writes for this credential, and the consumer's own hashed
+//! command selects it.
 //!
-//! heph cannot check that rule mechanically, and it is worth being precise about
-//! how far the vocabulary gets. Four keys and a small template grammar mean a
-//! *key* like `region` beside them is rejected outright — there is nowhere to
-//! put it; a helper's config is its presenter's, which refuses keys it does
-//! not read, and a presenter declares the variables that select content so the
-//! host refuses them. A content-selecting **value** in `env` under any other
-//! name is not caught: nothing from the outside tells it apart from a handle
-//! such as a role name.
+//! heph can check only a part of that rule:
 //!
-//! What keeps that sound is the contract rather than the parser: a target whose
-//! *output* depends on which identity ran it is not cacheable and says so with
-//! `cache = False`. That is a deliberate, recorded decision — making it
-//! structural would cost CI its remote sharing on every private fetch — and the
-//! audit it owes in exchange is `heph auth explain` plus a documented rule, not a
-//! check. See `docs/CREDENTIALS.md`, "The rule that is easiest to get wrong".
+//! - A presentation has four keys, so a *key* like `region` beside them is
+//!   refused.
+//! - A helper's config belongs to its presenter, which refuses keys it does not
+//!   read.
+//! - A presenter declares the variables that select content, and the host
+//!   refuses them.
+//! - A **value** in `env` that selects content under any other name is not
+//!   caught. heph cannot tell it from a handle such as a role name.
+//!
+//! For that last case there is only a contract: a target whose *output* depends
+//! on which identity ran it is not cacheable, and says so with `cache = False`.
+//! No check enforces it, because that would stop CI from sharing the result of
+//! any private fetch through the remote cache. `heph auth explain` is there to
+//! audit it. See `docs/CREDENTIALS.md`, "The rule that is easiest to get wrong".
 
 use anyhow::Context as _;
 use hcore::htvalue::Value;
@@ -39,15 +40,14 @@ use std::collections::BTreeMap;
 /// tool's behalf, and its configuration.
 ///
 /// Each protocol is a **third-party wire format with exactly one correct
-/// encoding**, which is why it is a presenter in the plugin that owns the
-/// format rather than something an author hand-rolls. The auth plugin knows
-/// none of them: `presenter` names the component (`<plugin>` or
-/// `<plugin>.<name>`, as `heph tool plugin list` lists it), and the rest of the
-/// dict is opaque here — it goes to that presenter as its config, which the
-/// presenter checks at parse.
+/// encoding**. So it is a presenter in the plugin that owns the format, and
+/// authors do not write it by hand. The auth plugin knows none of them.
+/// `presenter` names the component (`<plugin>` or `<plugin>.<name>`, as
+/// `heph tool plugin list` lists it). The rest of the dict is opaque here: it is
+/// the config of that presenter, which checks it at parse.
 ///
-/// Serialized flat, `{"presenter": …, <config keys, sorted>}`, which is what
-/// the resolution key covers.
+/// Serialized flat, `{"presenter": …, <config keys, sorted>}`. The resolution
+/// key covers that text.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Default)]
 pub struct Helper {
     /// The presenter component.
@@ -69,19 +69,20 @@ impl Helper {
     }
 }
 
-/// `${netrc:<field>}`, what `heph.auth.netrc` writes for its `login` and
-/// `password`, and why a value cannot be one netrc token: the template
-/// renderer's, which the SDK owns since presenters in several plugins share it.
+/// The kind of `${netrc:<field>}`, which `heph.auth.netrc` writes for its
+/// `login` and `password`, and why a value cannot be one netrc token. Both
+/// belong to the template renderer, which is in the SDK because presenters in
+/// several plugins share it.
 pub use hplugin::credential::kit::{NETRC_KIND, NetrcTokenProblem};
 
 /// How material reaches the sandbox.
 ///
-/// Three shapes, in preference order, and they compose: a helper may be a
-/// `files` config plus an `env` pointing at it plus the callback argv.
+/// The shapes compose: a helper may be a `files` config, an `env` that points at
+/// it, and the callback argv.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Default, SpecStruct)]
 pub struct Presentation {
-    /// Name → template. Injected as **runtime** environment — never `env`, never
-    /// `pass_env` — so it cannot reach a def hash by construction.
+    /// Name → template. Injected as **runtime** environment, never through the
+    /// target's `env` or `pass_env`, so it cannot reach a def hash.
     pub env: BTreeMap<String, Deferred<String>>,
     /// Name → content template. Written by the host at `0600` under the sandbox
     /// root, beside the workspace directory and never inside it, and deleted at
@@ -94,8 +95,9 @@ pub struct Presentation {
     /// netrc credential of the same target into the one file `NETRC` names.
     /// What `heph.auth.netrc` returns.
     ///
-    /// Left out of the serialization when unset, so a declaration without it
-    /// keeps the resolution key (and the cached material) it had before.
+    /// Left out of the serialization when unset. Otherwise every declaration
+    /// without it would get another resolution key and lose the material that
+    /// an older heph cached.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub netrc: Option<Netrc>,
 }
@@ -103,10 +105,10 @@ pub struct Presentation {
 /// A netrc presentation: one `machine <m> login <login> password <password>`
 /// entry per machine.
 ///
-/// Typed rather than a `files` template so the host can merge the entries of
-/// every netrc credential a target holds into one file, refuse a machine two
-/// of them cover, and still tell a driver which credential covers which host
-/// (`CredentialMount::netrc`).
+/// It is typed, and not a `files` template, so that the host can merge the
+/// entries of every netrc credential of a target into one file. The host also
+/// refuses a machine that two of them cover, and tells a driver which credential
+/// covers which host (`CredentialMount::netrc`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Default, SpecStruct)]
 pub struct Netrc {
     /// The hosts this credential covers, one entry each.
@@ -125,8 +127,8 @@ pub const NETRC_ENV: &str = "NETRC";
 pub const NETRC_FILE: &str = "netrc";
 
 impl Netrc {
-    /// The machines, lowercased: what two credentials are compared by, since
-    /// a host name is case-insensitive.
+    /// The machines in lower case, to compare two credentials: a host name is
+    /// case-insensitive.
     pub fn machine_keys(&self) -> impl Iterator<Item = String> + '_ {
         self.machines.iter().map(|m| m.to_ascii_lowercase())
     }
@@ -140,13 +142,12 @@ impl Presentation {
             && self.netrc.is_none()
     }
 
-    /// The presenter calls this presentation is rendered by, in order: the
-    /// template presenter for `env`/`files`, then `netrc`, then the helper's
-    /// presenter.
+    /// The presenter calls that render this presentation, in order: the template
+    /// presenter for `env`/`files`, then `netrc`, then the helper's presenter.
     ///
-    /// Each call carries the presenter's slice of the declaration and the
-    /// presentation's helper presenter, which the host turns into the callback
-    /// argv every presenter of it renders `${helper:…}` from.
+    /// Each call holds the presenter's part of the declaration and the name of
+    /// the presentation's helper presenter. The host turns that name into the
+    /// callback argv, from which every presenter renders `${helper:…}`.
     pub fn calls(&self) -> anyhow::Result<Vec<PresenterCall<'_>>> {
         use anyhow::Context as _;
         let helper = self.helper.as_ref().map(|h| h.presenter.as_str());
@@ -179,7 +180,7 @@ impl Presentation {
 /// The builtin netrc presenter's component.
 pub const NETRC_PRESENTER: &str = "auth.netrc";
 
-/// One presenter call of a [`Presentation`]: which presenter, its slice of the
+/// One presenter call of a [`Presentation`]: which presenter, its part of the
 /// declaration, and the presentation's helper presenter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PresenterCall<'a> {
@@ -195,14 +196,13 @@ pub struct PresenterCall<'a> {
 impl Presentation {
     /// Parse a presentation from its BUILD-file value, then check it.
     ///
-    /// Accepts the map form written by hand and the dicts the `heph.auth.*`
-    /// presets return — which are the same thing, deliberately: a preset is a
-    /// function returning a value the author could have typed.
+    /// The value is a dict written by hand or returned by a `heph.auth.*` preset.
+    /// Both have the same form.
     ///
-    /// The parse is `#[derive(SpecStruct)]`: the key set, the per-field decoding
-    /// and the unknown-key refusal all come from the field list, so the parser
-    /// and the schema cannot drift. What stays here is the part that is not
-    /// parsing — the emptiness rule and [`validate`](Self::validate).
+    /// `#[derive(SpecStruct)]` does the parsing: the key set, the decoding of
+    /// each field and the refusal of unknown keys come from the field list, so
+    /// the parser and the schema cannot differ. This function adds the refusal
+    /// of an empty presentation and [`validate`](Self::validate).
     pub fn parse(v: &Value) -> anyhow::Result<Self> {
         use anyhow::Context as _;
         let out = Self::from_spec_value(v).context(
@@ -221,22 +221,22 @@ impl Presentation {
         Ok(out)
     }
 
-    /// Reject a template referring to a kind that does not exist here.
+    /// Refuse a template that refers to a kind that does not exist here, a bad
+    /// file name and a bad netrc.
     ///
-    /// Done on the declaration so a typo is reported once, at the source, rather
-    /// than once per consumer at acquisition time — and long before any material
-    /// has been fetched, which is the point at which a mistake is cheapest.
+    /// The check is on the declaration, so a mistake is reported once and before
+    /// any material is fetched. At acquisition time it would be reported once
+    /// per consumer.
     fn validate(&self) -> anyhow::Result<()> {
         // A presented file's name becomes one path component under the run's
-        // credential directory. Anything else escapes it — and the teardown that
-        // deletes those files only removes that directory, so an escaped `0600`
-        // token would be left behind with nothing to collect it. Checked on the
-        // declaration, where the author can see it.
+        // credential directory. Any other name could write outside it. The
+        // teardown removes only that directory, so a `0600` token outside it
+        // would never be deleted.
         for name in self.files.keys() {
             validate_file_name(name)?;
         }
-        // The helper's config is its presenter's to check (its `check`, at
-        // parse): which of its fields are templates is the presenter's to say.
+        // The helper's config is not checked here. Only its presenter knows which
+        // of the fields are templates, and its `check` runs at parse.
         let netrc = self
             .netrc
             .iter()
@@ -270,8 +270,8 @@ impl Presentation {
 }
 
 impl Netrc {
-    /// Every machine one netrc token, and at least one: an entry with no
-    /// machine covers nothing, and heph writes no `default` entry.
+    /// There is at least one machine, and each is one netrc token. A netrc with
+    /// no machine covers nothing, because heph writes no `default` entry.
     fn validate(&self) -> anyhow::Result<()> {
         if self.machines.is_empty() {
             anyhow::bail!(
@@ -312,15 +312,15 @@ pub fn validate_file_name(name: &str) -> anyhow::Result<()> {
 /// The key of a helper dict that names its presenter.
 pub use hplugin::credential::HELPER_PRESENTER_KEY;
 
-/// What a helper dict says instead of naming its presenter, when it says
-/// `dialect`: a key this plugin no longer reads, refused rather than ignored.
+/// The key that helper dicts written for an older heph name their presenter by.
+/// It is refused, not ignored, so that the error can say what to write.
 const LEGACY_HELPER_KEY: &str = "dialect";
 
-/// `helper = "<component>"` — the shorthand for a presenter that needs no
-/// config — or `{"presenter": "<component>", …config}`.
+/// `helper = "<component>"`, the shorthand for a presenter that needs no config,
+/// or `{"presenter": "<component>", …config}`.
 ///
-/// Which keys the config holds is the presenter's to say: it checks them at
-/// parse, through the engine. Here the dict is only split and converted.
+/// Here the dict is only split and converted. The presenter checks the keys of
+/// its config at parse, through the engine.
 fn parse_helper(v: &Value) -> anyhow::Result<Option<Helper>> {
     let name_it = || {
         format!(
@@ -376,8 +376,8 @@ fn parse_helper(v: &Value) -> anyhow::Result<Option<Helper>> {
             name_it()
         );
     }
-    // `env`/`files` and `netrc` are rendered by these two already; a helper
-    // naming one would render the presentation twice.
+    // These two already render `env`/`files` and `netrc`. A helper that names one
+    // would render the presentation twice.
     for (own, key) in [
         (hplugin::credential::TEMPLATE_PRESENTER, "`env`/`files`"),
         (NETRC_PRESENTER, "`netrc`"),
@@ -407,9 +407,9 @@ fn to_json(v: &Value) -> anyhow::Result<serde_json::Value> {
         Value::String(s) => J::String(s.clone()),
         Value::Template(t) => J::String(t.text().to_owned()),
         Value::List(items) => J::Array(items.iter().map(to_json).collect::<anyhow::Result<_>>()?),
-        // A BUILD dict is a `HashMap`, and the resolution key covers this
-        // JSON: build the object from a sorted iterator, so its key order is
-        // the keys' order whatever serde_json's `preserve_order` is.
+        // A BUILD dict is a `HashMap`, and the resolution key covers this JSON.
+        // So the object is built from a sorted iterator, which gives sorted keys
+        // with or without serde_json's `preserve_order`.
         Value::Map(m) => J::Object(
             m.iter()
                 .map(|(k, v)| Ok((k.clone(), to_json(v)?)))
@@ -420,12 +420,11 @@ fn to_json(v: &Value) -> anyhow::Result<serde_json::Value> {
     })
 }
 
-// `sources` is an ordered, heterogeneous list — a bare address or one of five
-// inline kinds, discriminated by `kind` — which is the one shape the derive's
-// field types cannot describe, so [`SourceDecl::parse`] dispatches by hand. The
-// three helpers below exist only to carry the field name into the message; the
-// decoding itself is the shared `FromSpecValue` every other driver uses, so
-// "what is a string here" has exactly one answer workspace-wide.
+// An entry of `sources` is a bare address or an inline source of the kind its
+// `kind` names. The derive's field types cannot describe that, so
+// [`SourceDecl::parse`] dispatches by hand. The three helpers below add the field
+// name to the error. They decode with `FromSpecValue`, as every other driver
+// does, so a string means the same thing everywhere.
 
 pub(crate) fn string(v: &Value, what: &str) -> anyhow::Result<String> {
     use anyhow::Context as _;
@@ -446,9 +445,9 @@ pub(crate) fn str_map(v: &Value, what: &str) -> anyhow::Result<BTreeMap<String, 
 mod tests {
     use super::*;
 
-    /// The resolution key covers this JSON: a template is its text in it. In a
-    /// source's options (`component_config`) a template is refused, as its
-    /// text is.
+    /// The resolution key covers this JSON, where a template is its text. In a
+    /// source's options (`component_config`) a template is refused, and so is
+    /// the same text as a plain string.
     #[test]
     fn a_template_hashes_as_its_text() {
         let text = "${read://a:b}";
@@ -487,8 +486,8 @@ mod tests {
         }
     }
 
-    /// D7: a presentation is the template presenter, then netrc, then its
-    /// helper's presenter, each with its slice of the declaration.
+    /// A presentation is the template presenter, then netrc, then its helper's
+    /// presenter, each with its part of the declaration.
     #[test]
     fn a_presentation_maps_to_its_presenter_calls_in_order() {
         let p = Presentation {
@@ -521,8 +520,8 @@ mod tests {
             Some(&serde_json::json!(["git.example"]))
         );
 
-        // A helper alone is one call, to the component it names, with an
-        // empty config when it has none; nothing at all is none.
+        // A helper alone is one call, to the component it names, with an empty
+        // config when it has none. An empty presentation makes no call.
         let only = Presentation {
             helper: Some(helper("y", &[])),
             ..Presentation::default()
@@ -543,8 +542,8 @@ mod tests {
         assert_eq!(p.env.get("API_TOKEN").map(|d| d.raw()), Some("${token}"));
     }
 
-    /// I3 / D16: a presentation refuses `${runtime_read://…}` in every template
-    /// field, naming it, while `${read://…}` is accepted in the same place.
+    /// A presentation refuses `${runtime_read://…}` in every template field and
+    /// names it in the error, but accepts `${read://…}` in the same place.
     #[test]
     fn runtime_read_allowed_or_refused_per_driver() {
         Presentation::parse(&map(&[(
@@ -567,9 +566,9 @@ mod tests {
         }
     }
 
-    /// A deferred value belongs in a presentation template, where heph
-    /// substitutes it, and nowhere else in a credential — because nothing else in
-    /// a credential is rendered, so the text would reach the tool verbatim.
+    /// A deferred value is allowed only in a presentation template. heph renders
+    /// nothing else in a credential, so elsewhere the text would reach the tool
+    /// as it is written.
     #[test]
     fn a_deferred_reference_outside_a_presentation_template_is_refused() {
         // The value of an `env`/`files` entry is a template: allowed.
@@ -586,18 +585,17 @@ mod tests {
             format!("{err:#}").contains("does not accept one"),
             "{err:#}"
         );
-        // A helper's handles are its presenter's to refuse
-        // (`kit::no_deferred`, in its `check`).
+        // In a helper's handles, the presenter refuses it (`kit::no_deferred`,
+        // in its `check`).
     }
 
     #[test]
     fn a_region_has_nowhere_to_go() {
-        // The design's sharpest rule, enforced by the vocabulary rather than by
-        // a check: there is no key a region fits in.
+        // A region selects content, so a presentation has no key for it.
         let err = Presentation::parse(&map(&[("region", s("eu-west-1"))])).expect_err("must fail");
         let msg = format!("{err:#}");
-        // The derive names the offending key; the context says where a region
-        // does belong.
+        // The derive names the refused key, and the context says where a region
+        // belongs.
         assert!(msg.contains("region"), "{msg}");
         assert!(msg.contains("hashed input on the consumer"), "{msg}");
     }
@@ -633,9 +631,9 @@ mod tests {
         assert!(format!("{err:#}").contains("presents nothing"), "{err:#}");
     }
 
-    /// G1: the dict names its presenter, and everything else is that
-    /// presenter's config — opaque here, and serialized flat with sorted keys,
-    /// which is what the resolution key covers.
+    /// The dict names its presenter, and everything else is that presenter's
+    /// config. The config is opaque here and is serialized flat with sorted
+    /// keys. The resolution key covers that text.
     #[test]
     fn a_helper_names_its_presenter_and_the_rest_is_its_config() {
         let p = Presentation::parse(&map(&[(
@@ -658,8 +656,8 @@ mod tests {
             serde_json::to_string(&h).expect("serialize"),
             r#"{"presenter":"x.proto","hosts":["h.example"],"on":true,"zone":"b"}"#
         );
-        // A deferred value in the config is the presenter's to accept or
-        // refuse (its `check`): auth cannot tell a template from a handle.
+        // The presenter's `check` accepts or refuses a deferred value in the
+        // config, because auth cannot tell a template from a handle.
         Presentation::parse(&map(&[(
             "helper",
             map(&[("presenter", s("x")), ("role", s("${read://infra:a}"))]),
@@ -667,8 +665,9 @@ mod tests {
         .expect("opaque to auth");
     }
 
-    /// A nested dict in a helper's config serializes with sorted keys
-    /// whatever order the BUILD map iterates in: the resolution key covers it.
+    /// A nested dict in a helper's config serializes with sorted keys. In the
+    /// iteration order of the BUILD map, the resolution key would change between
+    /// runs.
     #[test]
     fn a_nested_helper_dict_serializes_in_key_order() {
         let keys: Vec<String> = (0..32).map(|i| format!("k{i:02}")).collect();
@@ -710,9 +709,9 @@ mod tests {
         assert!(h.config.is_empty());
     }
 
-    /// A helper that names no presenter is refused generically: a leftover
-    /// `dialect` says to name the component and where they are listed, and
-    /// maps nothing.
+    /// A helper that names no presenter is refused. For a `dialect` key, the
+    /// error says to name the component and where components are listed. It does
+    /// not translate the old value to a component.
     #[test]
     fn a_helper_without_a_presenter_is_refused() {
         let cases: Vec<(&str, Value, &str)> = vec![
@@ -749,7 +748,8 @@ mod tests {
     }
 
     /// `env`/`files` and `netrc` already render through auth's own two
-    /// presenters; a helper naming one is refused rather than rendered twice.
+    /// presenters. A helper that names one is refused, because the presentation
+    /// would be rendered twice.
     #[test]
     fn a_helper_naming_auths_own_presenters_is_refused() {
         for own in ["auth.template", "auth.netrc"] {

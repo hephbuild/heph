@@ -1,6 +1,6 @@
-//! The single adopt path (R-I16) and the cell's refresh: single flight,
-//! failure memory on the entry's own stamp, busy, the process cap, and the
-//! sources a refresh cannot re-run (R-I5, R-I7, R-I13).
+//! The single adopt path and the cell's refresh: single flight, failure memory
+//! on the entry's own stamp, busy, the process cap, and the sources a refresh
+//! cannot re-run.
 
 use super::*;
 use crate::engine::credential::{HeldCredentials, ResolvedCredential};
@@ -90,9 +90,9 @@ fn counting(calls: &Arc<AtomicUsize>, key: &str, life: u64) -> FakeRun {
     })
 }
 
-/// A source run that always fails, counting its calls: `//auth:c`'s own
-/// source, in a flight a refresh started, as the command flight marks it
-/// (I-W6), so the cell remembers it.
+/// A source run that always fails, counting its calls. The failure is marked as
+/// the command flight marks it: `//auth:c`'s own source failed, in a flight
+/// that a refresh started. So the cell remembers it.
 fn failing(calls: &Arc<AtomicUsize>) -> FakeRun {
     let calls = Arc::clone(calls);
     Arc::new(move || {
@@ -140,9 +140,10 @@ fn engine(dir: &std::path::Path) -> Arc<Engine> {
     Arc::new(Engine::new(crate::engine::Config::for_tests(dir)).expect("engine"))
 }
 
-/// A run of `//auth:consumer` presented `held` as a templated file
-/// (`tok` = `${token}`): its rs, its log (seeded with the held token's
-/// needles), its teardown and the qualifying credential's index.
+/// A run of `//auth:consumer` that was presented `held` as a templated file
+/// (`tok` = `${token}`): its request state, its log (seeded with the held
+/// token's needles), its teardown, and the index of the credential whose files
+/// can be rewritten.
 struct Run {
     rs: Arc<RequestState>,
     consumer: Addr,
@@ -229,9 +230,9 @@ impl Run {
     }
 }
 
-/// R-I16: by the time the refreshed token's file is renamed into place, it
-/// is already in every redaction set (plugin logs, the consumer's failure
-/// scrub, the run's live log) and held.
+/// When the refreshed token's file is renamed into place, the token is already
+/// held and in every redaction set (plugin logs, the consumer's failure scrub,
+/// the run's live log). Otherwise the target could print it unscrubbed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refreshed_material_is_scrubbed_before_the_file_is_renamed() {
     let home = tempfile::tempdir().expect("home");
@@ -296,9 +297,10 @@ async fn refreshed_material_is_scrubbed_before_the_file_is_renamed() {
     drop(run.teardown);
 }
 
-/// R-I16, the BLOCKER: run A refreshes and publishes in the cell; run B's
-/// helper, asked next, serves the cell's material only after adopting it,
-/// so it is in B's consumer's failure scrub and B's files.
+/// Run A refreshes and publishes in the cell. Run B's helper, asked next,
+/// adopts the cell's material before it serves it, so the material is in the
+/// failure scrub of B's consumer and in B's files. Without this, B's consumer
+/// can leak a token that only run A scrubs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cell_material_served_by_another_runs_helper_is_scrubbed_for_this_consumer() {
     let home = tempfile::tempdir().expect("home");
@@ -339,11 +341,10 @@ async fn cell_material_served_by_another_runs_helper_is_scrubbed_for_this_consum
     drop((a.teardown, b.teardown));
 }
 
-/// R-E6, the documented exemption: a run without log capture (an
-/// invocation's, `log: None`) keeps its spawn-time needles, so a refreshed
-/// token the target prints to the terminal is not scrubbed there; its
-/// failure scrub still learns the refreshed token, and the file is
-/// rewritten.
+/// A known limitation: a run without log capture (an invocation's,
+/// `log: None`) keeps the needles it was spawned with. A refreshed token that
+/// the target prints to the terminal is not scrubbed there. The run's failure
+/// scrub still gets the refreshed token, and the file is rewritten.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_without_log_capture_still_updates_the_failure_scrub() {
     let home = tempfile::tempdir().expect("home");
@@ -353,8 +354,8 @@ async fn a_run_without_log_capture_still_updates_the_failure_scrub() {
     let run = present(&engine, home.path(), &held).await;
     let calls = Arc::new(AtomicUsize::new(0));
     let cell = Arc::new(CredentialCell::default());
-    // The run's log stands in for what the terminal would have scrubbed
-    // with: this run hands the live credential none.
+    // This run gives the live credential no log. The test uses the run's own
+    // log to stand for what the terminal scrubs with.
     let uncaptured = LiveRun::new(
         &run.rs,
         Some(&run.consumer),
@@ -385,9 +386,9 @@ async fn a_run_without_log_capture_still_updates_the_failure_scrub() {
     drop(run.teardown);
 }
 
-/// R-I1, R-I16: a refresh that finishes after teardown is held and scrubbed
-/// from plugin logs only: no file comes back, the run's own redaction sets
-/// are untouched.
+/// The material of a refresh that finishes after teardown is held, and scrubbed
+/// from plugin logs only. No file comes back, and the run's own redaction sets
+/// do not change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refresh_finishing_after_teardown_publishes_no_file_event_or_scrub() {
     let home = tempfile::tempdir().expect("home");
@@ -447,13 +448,13 @@ async fn a_refresh_finishing_after_teardown_publishes_no_file_event_or_scrub() {
     assert_eq!(live.held().material.fields.get("token"), Some(&new));
 }
 
-/// I-W6, R-I7: a failed flight records its failure before it leaves the
-/// map, and a refresh's flight reads the memory before its source runs. The
-/// flight here has no waiter that records anything after it (as one whose
-/// waiters all detached, or the window between its entry going and its
-/// waiters' `finish`): a flight created after it, by a refresh that found
-/// no flight, runs no source, and a refresh arriving after it reads the
-/// memory.
+/// A failed flight records its failure before it leaves the map, and a
+/// refresh's flight reads the memory before its source runs.
+///
+/// The flight here has no waiter that records the failure after it. That is
+/// the state when all its waiters detached, or between the removal of its map
+/// entry and its waiters' `finish`. A refresh that found no flight and creates
+/// the next one runs no source. A refresh that arrives later reads the memory.
 #[tokio::test]
 async fn a_failed_flight_is_remembered_before_it_leaves_the_map() {
     let home = tempfile::tempdir().expect("home");
@@ -509,11 +510,11 @@ async fn a_failed_flight_is_remembered_before_it_leaves_the_map() {
     assert_eq!(calls.load(Ordering::SeqCst), 1, "no source run");
 }
 
-/// R-I13: a refresh that missed a flight which already finished creates the
-/// next one, and that flight answers from what the first published in the
-/// cell before it left the map: no second source run. (The window between a
-/// holder's own check of the cell and its join; the command flight's
-/// re-check under the lock, which the fake mirrors.)
+/// A flight can finish between a holder's own check of the cell and its join.
+/// That holder then creates the next flight, which answers from what the first
+/// published in the cell before it left the map. The source does not run a
+/// second time. The command flight checks the cell again under the lock, and
+/// the fake does the same.
 #[tokio::test]
 async fn a_flight_after_a_finished_one_answers_from_the_cell() {
     let home = tempfile::tempdir().expect("home");
@@ -557,8 +558,8 @@ async fn a_flight_after_a_finished_one_answers_from_the_cell() {
     assert_eq!(calls.load(Ordering::SeqCst), 1, "no second source run");
 }
 
-/// R-I7: a failed refresh is remembered on the cell until the entry's own
-/// stamp moves; a sign-in writing the entry re-arms it.
+/// A failed refresh is remembered on the cell until the entry's own stamp
+/// moves. After a sign-in writes the entry, the next refresh runs the source.
 #[tokio::test]
 async fn a_failed_refresh_ahead_is_remembered_until_the_entry_changes() {
     let home = tempfile::tempdir().expect("home");
@@ -580,7 +581,7 @@ async fn a_failed_refresh_ahead_is_remembered_until_the_entry_changes() {
         matches!(&first, Outcome::Failed { reason: FailReason::SourceExit { code: None }, message, .. } if message.contains("says no")),
         "{first:?}"
     );
-    // Another run on the same cell is told too, with no source run.
+    // Another run on the same cell gets the failure too, with no source run.
     let other = live_on(
         &cell,
         failing(&calls),
@@ -604,10 +605,10 @@ async fn a_failed_refresh_ahead_is_remembered_until_the_entry_changes() {
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // A sign-in: the entry is written. It expires exactly when the held
-    // material does, so the refresh does not adopt it as fresher (R-D5) and
-    // runs the source: a second `token(.., 3600)` made across a second
-    // boundary would expire 1s later and be adopted instead.
+    // A sign-in writes the entry. It expires exactly when the held material
+    // does, so the refresh does not adopt it as fresher and runs the source. A
+    // second `token(.., 3600)` could be made in the next second, expire 1s
+    // later, and be adopted instead.
     let signed_in = Material {
         expires_at: held_expires_at,
         ..token("signed-in", 0)
@@ -637,12 +638,13 @@ async fn a_failed_refresh_ahead_is_remembered_until_the_entry_changes() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
-/// The interleavings of two refreshes of one cell, one failing while the
-/// other is between reading the memory and joining: the failure is the
-/// other's answer, and no second source run starts. Without the stamp
-/// (`stamp`), as when no entry exists; with an entry the failing refresh
-/// dropped as lapsed, so the other read a stamp the failure is not
-/// remembered against.
+/// Two refreshes of one cell. One fails while the other is between reading the
+/// memory and joining. The failure is the other's answer, and no second source
+/// run starts.
+///
+/// `entry` says whether the store holds an entry. Without one, there is no
+/// stamp to read. With one, the failing refresh drops it as lapsed, so the
+/// other has read a stamp that the failure is not remembered against.
 async fn a_failure_recorded_since_a_refresh_began_is_its_answer(entry: bool) {
     let home = tempfile::tempdir().expect("home");
     let key = "interleaved-key";
@@ -665,11 +667,11 @@ async fn a_failure_recorded_since_a_refresh_began_is_its_answer(entry: bool) {
             )
             .expect("put");
     }
-    // The second refresh notes the memory and reads the stamp...
+    // The second refresh notes the memory and reads the stamp.
     let seen = cell.live.seen();
     let stamp = store.entry_stamp(key);
     assert_eq!(stamp.is_some(), entry);
-    // ...while the first fails, dropping the lapsed entry as it reads it.
+    // Then the first fails, and drops the lapsed entry as it reads it.
     let live = live_on(
         &cell,
         failing(&calls),
@@ -690,8 +692,8 @@ async fn a_failure_recorded_since_a_refresh_began_is_its_answer(entry: bool) {
         "{first:?}"
     );
     assert_eq!(store.entry_stamp(key), None, "the lapsed entry is dropped");
-    // ...then reads the memory: the failure is its answer, so it creates
-    // no flight and runs no source.
+    // The second then reads the memory. The failure is its answer, so it
+    // creates no flight and runs no source.
     let joined = cell.live.join(key, seen, stamp);
     assert!(
         joined.is_some_and(|m| m.contains("says no")),
@@ -710,7 +712,8 @@ async fn a_failure_recorded_since_a_refresh_began_is_its_answer_over_a_dropped_e
     a_failure_recorded_since_a_refresh_began_is_its_answer(true).await;
 }
 
-/// R-I7: another credential's entry moving is not this entry moving.
+/// A remembered failure is held against the credential's own entry, not against
+/// the whole store.
 #[tokio::test]
 async fn an_unrelated_credential_write_does_not_rearm_a_failed_refresh() {
     let home = tempfile::tempdir().expect("home");
@@ -747,7 +750,7 @@ async fn an_unrelated_credential_write_does_not_rearm_a_failed_refresh() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-/// R-I6: a credential lock held past the bound is `busy`, not remembered:
+/// A credential lock held past the bound is `busy`. It is not remembered, so
 /// the next attempt runs the source.
 #[tokio::test]
 async fn a_busy_credential_lock_is_retried_and_not_remembered() {
@@ -787,7 +790,7 @@ async fn a_busy_credential_lock_is_retried_and_not_remembered() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
-/// R-I13: however many credentials lapse together, at most
+/// However many credentials lapse together, at most
 /// [`REFRESH_CLI_MAX`] source runs are in flight in the process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refresh_cli_runs_never_exceed_the_process_cap() {
@@ -831,8 +834,8 @@ async fn refresh_cli_runs_never_exceed_the_process_cap() {
     assert!(peak <= REFRESH_CLI_MAX, "{peak} source runs at once");
 }
 
-/// R-I13: every holder of a cell that lapses together shares one source
-/// run, and each adopts its result.
+/// Holders of one cell whose material lapses together share one source run, and
+/// each adopts its result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn holders_of_one_cell_share_one_source_run() {
     let home = tempfile::tempdir().expect("home");
@@ -853,8 +856,8 @@ async fn holders_of_one_cell_share_one_source_run() {
         })
     };
     let cell = Arc::new(CredentialCell::default());
-    // Its own permits: the process's are shared with every other test in
-    // the binary, whose flights may hold them all.
+    // The test needs its own permits. Every other test in the binary shares
+    // the process's, and their flights may hold them all.
     let mut refresher = Refresher::fake(env_def(), 0, fake);
     refresher.permits = Some(Arc::new(tokio::sync::Semaphore::new(REFRESH_CLI_MAX)));
     let refresher = Arc::new(refresher);
@@ -872,8 +875,8 @@ async fn holders_of_one_cell_share_one_source_run() {
             tokio::spawn(async move { (live.refresh().await, live) })
         })
         .collect();
-    // The source is held until every holder waits on a flight: a holder
-    // arriving after the run finished answers from the cell, and would
+    // The source is blocked until every holder waits on a flight. A holder
+    // that arrives after the run finished answers from the cell, and would
     // pass without sharing the run.
     tokio::time::timeout(Duration::from_secs(30), async {
         while cell.flights.waiters() < 8 {
@@ -895,8 +898,8 @@ async fn holders_of_one_cell_share_one_source_run() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-/// R-I1, R-I12: the sole waiter stopping kills the source's run and
-/// remembers nothing; a waiter stopping while another waits does not.
+/// When the only waiter stops, the source's run is killed and nothing is
+/// remembered. When one waiter stops while another waits, the run continues.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sole_waiter_stopping_drops_the_run_and_a_shared_one_survives() {
     let home = tempfile::tempdir().expect("home");
@@ -944,15 +947,15 @@ async fn a_sole_waiter_stopping_drops_the_run_and_a_shared_one_survives() {
     };
     let wait = |l: Arc<LiveCredential>| tokio::spawn(async move { l.refresh().await });
 
-    // Sole waiter, stopped: the run is dropped, nothing remembered.
+    // The only waiter stops: the run is dropped and nothing is remembered.
     let sole = wait(live());
     while started.load(Ordering::SeqCst) == 0 {
         tokio::task::yield_now().await;
     }
     sole.abort();
     drop(sole.await);
-    // The flight is its own task: its token, cancelled by the last waiter
-    // leaving, drops the run there.
+    // The flight is its own task. The last waiter cancels its token on
+    // leaving, and the run is dropped in that task, so the test waits for it.
     tokio::time::timeout(Duration::from_secs(10), async {
         while dropped.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
@@ -966,7 +969,7 @@ async fn a_sole_waiter_stopping_drops_the_run_and_a_shared_one_survives() {
         "nothing remembered"
     );
 
-    // Two waiters, one stopped: the other still gets the run's material.
+    // One of two waiters stops: the other still gets the run's material.
     let (one, two) = (wait(live()), wait(live()));
     while started.load(Ordering::SeqCst) < 2 {
         tokio::task::yield_now().await;
@@ -981,10 +984,9 @@ async fn a_sole_waiter_stopping_drops_the_run_and_a_shared_one_survives() {
     assert_eq!(started.load(Ordering::SeqCst), 2);
 }
 
-/// A refresh of a hold under `key` while the store holds a fresher valid
-/// entry under the same key, by a credential whose `persist` is `!memory_only`.
-/// What the refresh answered, how many times the source ran, and what the
-/// cell published.
+/// Refreshes a hold while the store holds a fresher valid entry under the same
+/// key. The credential's `persist` is `!memory_only`. Returns what the refresh
+/// answered, how many times the source ran, and what the cell published.
 async fn refresh_over_a_fresher_entry(
     memory_only: bool,
     tag: &str,
@@ -1022,8 +1024,8 @@ async fn refresh_over_a_fresher_entry(
     (outcome, calls.load(Ordering::SeqCst), cell.current())
 }
 
-/// R-D5, R-I13: a store entry another process refreshed, before its own
-/// refresh point, is adopted with no source run, `from: store`.
+/// A store entry that another process refreshed, and that is not yet due for a
+/// refresh itself, is adopted with no source run, `from: store`.
 #[tokio::test]
 async fn a_fresher_store_entry_is_adopted_without_a_source_run() {
     let (outcome, calls, published) = refresh_over_a_fresher_entry(false, "store-hit").await;
@@ -1042,10 +1044,10 @@ async fn a_fresher_store_entry_is_adopted_without_a_source_run() {
     assert!(published.is_some_and(|a| a.from_disk), "published");
 }
 
-/// `persist = False`: a mid-run refresh never reads the store, even though
-/// `persist` is off the key and an entry written before the credential
-/// turned it off sits under the same key. The source runs, and what is
-/// published is its material, not the entry's.
+/// With `persist = False`, a refresh during a run never reads the store.
+/// `persist` is not part of the key, so an entry written before the credential
+/// turned it off can be under the same key. The source runs, and its material
+/// is published, not the entry's.
 #[tokio::test]
 async fn a_memory_only_refresh_runs_its_source_over_a_fresher_store_entry() {
     let (outcome, calls, published) = refresh_over_a_fresher_entry(true, "memory-only").await;
@@ -1068,8 +1070,8 @@ async fn a_memory_only_refresh_runs_its_source_over_a_fresher_store_entry() {
     );
 }
 
-/// R-D4: a source giving material that expires no later than what is held
-/// is `still_current`, and nothing is adopted.
+/// When the source gives material that expires no later than what is held, the
+/// outcome is `still_current` and nothing is adopted.
 #[tokio::test]
 async fn a_token_that_did_not_move_is_still_current() {
     let home = tempfile::tempdir().expect("home");
@@ -1091,7 +1093,7 @@ async fn a_token_that_did_not_move_is_still_current() {
     );
 }
 
-/// R-I5 (user decision O-R8): a target or runner-target source reports
+/// A source that is a target, or that runs in a runner target, reports
 /// `cannot_refresh{target_source}` and runs nothing.
 #[tokio::test]
 async fn a_target_source_reports_cannot_refresh() {
@@ -1106,7 +1108,7 @@ async fn a_target_source_reports_cannot_refresh() {
     );
     let live = LiveCredential::with_parts(
         &addr("c"),
-        // Expiring now: not usable, so the helper's question refreshes.
+        // It expires at once, so it is not usable and `current` refreshes.
         acquired(token("target-old", 0), "target-key"),
         cell,
         Arc::new(Refresher::fake(
@@ -1132,11 +1134,11 @@ async fn a_target_source_reports_cannot_refresh() {
     );
 }
 
-/// A credential a credential command named is acquired under its parent's
-/// chain, whose keys are part of its cell and its store key. Its live hold
-/// is on that cell, and its refresher re-runs under the same keys (and
-/// nothing else of the walk), so a refresh reads and writes the entry the
-/// first fetch did rather than the consumer-level one.
+/// A credential that a credential command named is acquired under its parent's
+/// chain, whose keys are part of its cell and its store key. Its live hold is
+/// on that cell, and its refresher re-runs under the same keys, without the
+/// rest of the walk. So a refresh reads and writes the entry of the first
+/// fetch, not the consumer-level one.
 #[tokio::test]
 async fn a_nested_helper_presentation_refreshes_under_its_chain_keys() {
     let dir = tempfile::tempdir().expect("dir");
@@ -1162,8 +1164,8 @@ async fn a_nested_helper_presentation_refreshes_under_its_chain_keys() {
         &engine.credential_cache.cell(&c.format(), &[])
     ));
 
-    // A target's own presentation of the same credential is the
-    // consumer-level cell, refreshed under no keys.
+    // A target's own presentation of the same credential uses the
+    // consumer-level cell, which is refreshed under no parent keys.
     let direct = LiveCredential::new(
         &engine,
         &c,
@@ -1180,9 +1182,8 @@ async fn a_nested_helper_presentation_refreshes_under_its_chain_keys() {
 }
 
 /// A rename that fails (a full disk, a permission) is `write_failed`, not
-/// `render_failed`: the new material is held, the old file stays, and the
-/// next refresh writes the held material's files again without running the
-/// source.
+/// `render_failed`. The new material is held and the old file stays. The next
+/// refresh writes the held material's files again without running the source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_write_is_write_failed_and_rewritten_without_the_source() {
     let home = tempfile::tempdir().expect("home");
@@ -1244,9 +1245,9 @@ async fn a_failed_write_is_write_failed_and_rewritten_without_the_source() {
     drop(run.teardown);
 }
 
-/// R-I5: holders of one cell under different keys (different sources of
-/// the chain) share neither its refresh in flight, whose material is not
-/// theirs, nor its remembered failure.
+/// Holders of one cell under different keys (different sources of the chain) do
+/// not share a refresh in flight, because its material is not theirs. They do
+/// not share a remembered failure either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn holders_under_another_key_share_the_cell_not_its_refresh() {
     let home = tempfile::tempdir().expect("home");
@@ -1262,8 +1263,8 @@ async fn holders_under_another_key_share_the_cell_not_its_refresh() {
     };
     let held = |live: &LiveCredential| live.held().material.fields.get("token").cloned();
 
-    // In flight: key a's source hangs until released; key b's refresh
-    // runs its own source meanwhile.
+    // In flight: key a's source blocks until the test releases it. Meanwhile
+    // key b's refresh runs its own source.
     let (a_calls, b_calls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let gated: FakeRun = {
@@ -1337,10 +1338,10 @@ async fn holders_under_another_key_share_the_cell_not_its_refresh() {
     assert_eq!(failed_calls.load(Ordering::SeqCst), 1);
 }
 
-/// A failure's reason comes from its types: a source's own failure (an
-/// [`AcquireFailed`]) is `source_exit`, a command's exit keeps its code,
-/// and anything untyped (the store refusing the write, a declaration that
-/// does not resolve, the kind check) is `other`, never a source's exit.
+/// A failure's reason comes from its types. A source's own failure (an
+/// [`AcquireFailed`]) is `source_exit`, and a command's exit keeps its code.
+/// Anything untyped (the store refuses the write, a declaration does not
+/// resolve, the kind check fails) is `other`, never a source's exit.
 #[test]
 fn a_failure_is_typed_from_its_errors_never_guessed() {
     let c = addr("c");
@@ -1382,11 +1383,12 @@ fn a_failure_is_typed_from_its_errors_never_guessed() {
     }
 }
 
-/// D37: a consumer's first fetch takes a remembered refresh failure as its
-/// answer only when it is the credential's own source failing, typed, and
-/// only while the entry's stamp is the one it was remembered against. A
-/// credential the source needed failing, the declaration changing, or a
-/// failure the refresh itself raised (no error) are walked again.
+/// A consumer's first fetch takes a remembered refresh failure as its answer
+/// only when its type says that the credential's own source failed, and only
+/// while the entry's stamp is the one it was remembered against. The fetch
+/// walks the chain again when a credential the source needed failed, when the
+/// declaration failed, or when the refresh itself raised the failure (no
+/// error).
 #[test]
 fn a_first_fetch_reuses_only_its_own_sources_failure() {
     let c = addr("c");

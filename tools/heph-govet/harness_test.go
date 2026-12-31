@@ -1,9 +1,9 @@
 package main
 
-// A fixture harness for heph-govet's own tests, built so the parity test (T1)
-// can reuse it: one package per unit, a unitchecker cfg shaped like the one the
-// heph go_lint driver writes, and heph-govet run as a subprocess (unitchecker
-// calls os.Exit) through the test binary's re-exec (TestMain in vetx_test.go).
+// A fixture harness for heph-govet's own tests, the parity test included. Each
+// unit is one package, with a unitchecker cfg shaped like the one heph's go_lint
+// driver writes. heph-govet runs as a subprocess, because unitchecker calls
+// os.Exit: the test binary re-executes itself (TestMain in vetx_test.go).
 
 import (
 	"bytes"
@@ -42,19 +42,20 @@ type unit struct {
 	nonGo      []string          // the cfg's NonGoFiles, relative to the package's directory
 	compiled   []string          // absolute; when set, the cfg's GoFiles (cgo's output) instead of files
 	wd         string            // heph-govet's working directory; "" is the package's directory
-	bare       bool              // no staged toolchain: run without -heph-goroot/-heph-gomod/-heph-gotmp (D15)
+	bare       bool              // no staged toolchain: run without -heph-goroot/-heph-gomod/-heph-gotmp
 }
 
 // testGoroot is the GOROOT of the `go` on the test's PATH: the toolchain the
-// harness stages for D15's linters, as heph stages the workspace's.
+// harness stages for the linters that read one (staging.go), as heph stages the
+// workspace's.
 var testGoroot = sync.OnceValues(func() (string, error) {
 	out, err := exec.Command("go", "env", "GOROOT").Output()
 	return strings.TrimSpace(string(out)), err
 })
 
-// stagedArgs are the D15 flags heph passes when the module's config names a
-// toolchain linter: the test's Go, root's go.mod (written when the unit has
-// none) and a scratch directory for the toolchain's caches.
+// stagedArgs are the flags heph passes when the module's config names a linter
+// that reads the toolchain: the test's Go, root's go.mod (written when the unit
+// has none) and a scratch directory for the toolchain's caches.
 func stagedArgs(t *testing.T, root, module string) []string {
 	t.Helper()
 	goroot, err := testGoroot()

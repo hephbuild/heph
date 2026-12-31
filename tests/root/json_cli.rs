@@ -1,7 +1,5 @@
 //! The output flags at the process boundary, on `heph query`: what reaches
-//! stdout, what reaches stderr, and the exit code, for the cases the spec
-//! pins at the CLI (`bad_jq_fails_before_the_engine`,
-//! `incomplete_list_is_unclosed`, `jq_runtime_error_exits_1`).
+//! stdout, what reaches stderr, and the exit code.
 //!
 //! Drives the built `heph` binary: what is under test is `main`'s exit code
 //! and the bytes on each stream. `codegen_json_cli.rs` covers the same rules
@@ -65,12 +63,11 @@ fn describe(out: &Output) -> String {
     )
 }
 
-/// I2: a filter that does not parse, an unknown function, a removed builtin
-/// and an unknown field each fail with stdout empty, before anything
-/// starts: the broken BUILD file is never evaluated, and no session is
-/// recorded under `HOME`. A filter that does not compile exits 1 (U15, the
-/// spec's `jq_compile_error_exits_1`); an unknown field is clap's usage
-/// error, 2.
+/// A filter that does not parse, an unknown function, a removed builtin and
+/// an unknown field each fail with stdout empty, before anything starts. The
+/// broken BUILD file is never evaluated, and no session is recorded under
+/// `HOME`. A filter that does not compile exits 1; an unknown field is clap's
+/// usage error, 2.
 #[test]
 fn bad_jq_fails_before_the_engine() {
     let ws = workspace(true);
@@ -112,10 +109,10 @@ fn bad_jq_fails_before_the_engine() {
     );
 }
 
-/// D10: a list the walk could not complete is left without its `]`, the
-/// command exits non-zero, and stderr says why: a package that failed to
-/// evaluate under the default keep-going, and a mid-stream error under
-/// `--fail-fast`.
+/// A list that the walk could not complete is left without its `]`, so that no
+/// JSON reader takes it as whole. The command exits non-zero, and stderr says
+/// why. Two cases: a package that fails to evaluate under the default
+/// keep-going, and an error in the middle of the stream under `--fail-fast`.
 #[test]
 fn incomplete_list_is_unclosed() {
     let ws = workspace(true);
@@ -125,8 +122,8 @@ fn incomplete_list_is_unclosed() {
         args.extend(extra);
         let out = run(ws.path(), home.path(), &args);
         let what = format!("{extra:?}\n{}", describe(&out));
-        // `incomplete_json_unterminated_exits_nonzero` (E7, P16): exit 1, no
-        // `]`, the human reason on stderr and no JSON `{"incomplete"}` record.
+        // Exit 1, no `]`, the reason on stderr as text and no JSON
+        // `{"incomplete"}` record.
         assert_eq!(out.status.code(), Some(1), "{what}");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.starts_with('['), "the list was started: {what}");
@@ -222,8 +219,8 @@ fn fields_help_on_a_closed_pipe_exits_0() {
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
 }
 
-/// A filter that fails while it runs exits 1 (U15), and the results it
-/// printed before the error stay on stdout.
+/// A filter that fails while it runs exits 1, and the results it printed
+/// before the error stay on stdout.
 #[test]
 fn jq_runtime_error_exits_1() {
     let ws = workspace(false);

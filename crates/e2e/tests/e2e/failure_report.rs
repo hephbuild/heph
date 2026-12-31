@@ -2,8 +2,8 @@
 //! engine runs targets that keep `failure_out` files, write `in_place` fixes,
 //! are killed, time out or are abandoned, and the test reads the block each
 //! one gets. The pure rendering rules are unit tests in
-//! `src/commands/errors/report.rs`; this is what a real failure slot, fixes
-//! list and sandbox fate make of them.
+//! `src/commands/errors/report.rs`. These tests apply them to a real failure
+//! slot, a real list of fixes and a real sandbox.
 #![expect(
     clippy::panic,
     clippy::panic_in_result_fn,
@@ -18,8 +18,8 @@ use heph::htaddr::parse_addr;
 use std::sync::Arc;
 
 /// Resolve `addr`, which must fail, and render the report its request
-/// would print: `took_down`, `was_cancelled` and the home all from the
-/// request, as `finalize` gathers them.
+/// would print. `took_down`, `was_cancelled` and the home all come from the
+/// request, as in `finalize`.
 async fn run_report(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<String> {
     run_report_with(engine, addr, &ResultOptions::default()).await
 }
@@ -93,11 +93,11 @@ fn ends_with_log(report: &str, addr: &str) {
     assert_eq!(last, format!("  log: heph log {addr}"), "{report}");
 }
 
-/// The pointer follows what `heph log` would find, not a path on disk: a
-/// failure whose only log is a remote hit's (in the engine's index, not
-/// fetched, no path anywhere) still ends with `heph log <addr>`, and one
-/// with no log at all says "none kept" — in the report and in the CI box
-/// alike, the box's other lines unchanged.
+/// The pointer follows what `heph log` would find, not a path on disk. A
+/// failure whose only log is a remote hit's still ends with
+/// `heph log <addr>`: that log is in the engine's index, is not fetched and
+/// has no path. A failure with no log at all says "none kept". The report and
+/// the CI box both do this, and the other lines of the box do not change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failure_report_points_at_any_log_the_engine_holds() -> anyhow::Result<()> {
     use crate::common::{build_engine, run_drain};
@@ -119,8 +119,8 @@ async fn failure_report_points_at_any_log_the_engine_holds() -> anyhow::Result<(
     for addr in ["//p:t", "//p:never"] {
         let a = parse_addr(addr)?;
         let failure = TargetFailure::new(a.clone());
-        // The record the engine compacts from a run that failed: only a
-        // failure in or after the run has a log to name, or none of.
+        // The record the engine makes from a run that failed. Only a failure
+        // in or after the run gets a `log:` row, even for "none kept".
         let mut record = failure.record.as_ref().clone();
         record.diagnostic.message = "boom".to_owned();
         record.failed_in = hcore::events::FailedIn::Exec;
@@ -171,11 +171,11 @@ async fn failure_report_points_at_any_log_the_engine_holds() -> anyhow::Result<(
     Ok(())
 }
 
-/// RUN-19: a run that failed having written nothing keeps no log, so its
-/// record has none (`log`, `log_readable` and the record's reference all
-/// absent: nobody asked whether one is readable) and neither the report nor
-/// the CI box has a row about one: no `(no output)`, no `full log:`, no
-/// `log:` (not even `log: none kept`), nowhere `heph log`.
+/// A run that failed and wrote nothing keeps no log. Its record has no `log`,
+/// no `log_readable` and no reference to a log, because nothing asked whether
+/// one is readable. Neither the report nor the CI box has a row about a log:
+/// no `(no output)`, `full log:` or `log:` (not even `log: none kept`), and
+/// no `heph log`.
 #[tokio::test]
 async fn a_run_that_wrote_nothing_has_no_log_rows() -> anyhow::Result<()> {
     use heph::commands::errors::FailedTargets;
@@ -228,9 +228,9 @@ async fn a_run_that_wrote_nothing_has_no_log_rows() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A failed `in_place` target with `failure_out`: the block names the fixes
-/// written, a restore command quoting a path with a space and a non-ASCII
-/// one, and the kept files grouped with `heph inspect failure`; it ends with
+/// The block of a failed `in_place` target with `failure_out` names the fixes
+/// written. Its restore command quotes a path with a space and a non-ASCII
+/// path. It groups the kept files, with `heph inspect failure`. It ends with
 /// `heph log`, and no line points into heph's home.
 #[tokio::test]
 async fn failure_report_failure_outputs() -> anyhow::Result<()> {
@@ -254,8 +254,8 @@ target(
 
     let addr = "//web:lint";
     let report = run_report(&ws.engine, addr).await?;
-    // The exit status read through the memoizer's shared wrapper, which
-    // every recorded failure's source is.
+    // The source of every recorded failure is the memoizer's shared wrapper.
+    // The report must find the exit status through it.
     assert!(
         report.starts_with(&format!("\n✗ {addr} · exit status 1\n")),
         "{report}"
@@ -323,9 +323,9 @@ fn n_fixes(n: usize) -> Workspace {
     ws
 }
 
-/// Ten fixes are all named, and restored by name; an eleventh is `+1 more`,
-/// and the restore goes through the list `heph inspect failure` names. A
-/// target with no `failure_out` has no `outputs:` row.
+/// Up to ten fixes are all named, and restored by name. With eleven, the last
+/// is `+1 more`, and the restore uses the list that `heph inspect failure`
+/// names. A target with no `failure_out` has no `outputs:` row.
 #[tokio::test]
 async fn failure_report_fix_counts() -> anyhow::Result<()> {
     let addr = "//fix:upper";
@@ -406,12 +406,12 @@ async fn failure_report_killed_by_signal() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// U6, D6.1c "execution went fine, then a later step failed", through the
-/// real bash driver: a run that streamed, exited 0 and never wrote its
-/// declared `out`. The failure is past the run (`AfterRun`, not
-/// `BeforeRun`: the process ran, and its log is the run's), so it is not
-/// told in a one-liner and its box points at the log instead of repeating
-/// it. The PTY form is bin-e2e `streamed_then_missing_output_box_without_log`.
+/// The run succeeds, then a later step fails, through the real bash driver:
+/// the run streams, exits 0 and never writes its declared `out`. The process
+/// ran and the log is the run's, so the failure is `AfterRun`, not
+/// `BeforeRun`. It is not told in one line: it gets a box, which points at
+/// the log and does not repeat it. The same test under a PTY is bin-e2e
+/// `streamed_then_missing_output_box_without_log`.
 #[tokio::test]
 async fn streamed_then_missing_output_box_without_log() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -468,15 +468,15 @@ async fn streamed_then_missing_output_box_without_log() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Options whose wrapper lends the run a terminal: its output streams, as
-/// the sole selected target's does.
+/// Options whose wrapper gives the run a terminal. Its output streams, as it
+/// does for a target that is the only one selected.
 fn streaming() -> ResultOptions {
     streaming_told().0
 }
 
 /// [`streaming`], whose wrapper also renders the streamed line from the
-/// `RunEnd` its run returned, as `terminal_tap::finish_run` does, into the
-/// returned slot: what the terminal was told before the report.
+/// `RunEnd` of its run, as `terminal_tap::finish_run` does. The returned slot
+/// holds that line: what the terminal shows before the report.
 fn streaming_told() -> (ResultOptions, Arc<std::sync::Mutex<String>>) {
     let told = Arc::new(std::sync::Mutex::new(String::new()));
     let slot = Arc::clone(&told);
@@ -519,8 +519,8 @@ async fn told_then_report(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<(S
     Ok((told, report))
 }
 
-/// CQ B1: the streamed line is the exec failure's alone, one line: what
-/// failed after the exit is told once, by the report's lines of its own.
+/// The streamed line is one line, about the exec failure only. What failed
+/// after the exit is told once, by its own lines in the report.
 fn told_once(addr: &str, told: &str) {
     assert_eq!(
         told,
@@ -529,9 +529,9 @@ fn told_once(addr: &str, told: &str) {
     );
 }
 
-/// The report of a streamed failure has no box (U43): the streamed line
-/// told the exec failure, so the report holds only the lines naming what
-/// failed after the exit.
+/// The report of a streamed failure has no box. The streamed line already
+/// told the exec failure, so the report holds only the lines that name what
+/// happened after the exit.
 fn no_box(report: &str) {
     assert!(!report.contains('│'), "no box:\n{report}");
     assert!(
@@ -540,10 +540,10 @@ fn no_box(report: &str) {
     );
 }
 
-/// U43: a streamed `in_place` run that wrote fixes and exited 1. Its
-/// streamed line (`✗ //fix:upper · exit status 1 · heph log`) was told
-/// before the write-back, so it cannot name the fixes: a line of their own
-/// names them, with the restore, and the failure gets no box.
+/// A streamed `in_place` run that wrote fixes and exited 1. Its streamed line
+/// (`✗ //fix:upper · exit status 1 · heph log`) is printed before the
+/// write-back, so it cannot name the fixes. A separate line names them, with
+/// the restore command, and the failure gets no box.
 #[tokio::test]
 async fn streamed_in_place_fixes_get_their_line() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -570,9 +570,9 @@ async fn streamed_in_place_fixes_get_their_line() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// U43: a streamed run whose `failure_out` could not be kept (the tar's
-/// directory is a file the run wrote) is told in a line of its own, naming
-/// why, and gets no box.
+/// A streamed run whose `failure_out` could not be kept, because the tar's
+/// directory is a file the run wrote. A separate line says why, and the
+/// failure gets no box.
 #[tokio::test]
 async fn streamed_failure_out_not_kept_gets_its_line() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -621,10 +621,9 @@ target(
     Ok(())
 }
 
-/// U43: a streamed `in_place` run whose source moved while it ran. The
-/// guard's refusal joins the error after the streamed line was told, so a
-/// line of its own says why nothing was written, and the failure gets no
-/// box.
+/// A streamed `in_place` run whose source changed while it ran. The guard's
+/// refusal joins the error after the streamed line is printed, so a separate
+/// line says why nothing was written. The failure gets no box.
 #[tokio::test]
 async fn streamed_in_place_moved_source_gets_its_line() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -654,10 +653,10 @@ async fn streamed_in_place_moved_source_gets_its_line() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// U43: a streamed `in_place` run whose write-back itself fails (here the
-/// source's directory is read-only). The streamed line was told before the
-/// write, so a line of its own says nothing was written, with the write's
-/// error under it, and the failure gets no box.
+/// A streamed `in_place` run whose write-back itself fails, because the
+/// source's directory is read-only. The streamed line is printed before the
+/// write, so a separate line says that nothing was written, with the write's
+/// error. The failure gets no box.
 #[tokio::test]
 async fn streamed_in_place_failed_write_gets_its_line() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -678,8 +677,8 @@ async fn streamed_in_place_failed_write_gets_its_line() -> anyhow::Result<()> {
     let report = report?;
     assert_eq!(std::fs::read_to_string(&src)?, "hello", "nothing written");
     no_box(&report);
-    // The write's error on the line itself, with no "the error says why"
-    // and no second "fixes not written" (PV).
+    // The write's error is on the line itself, with no "the error says why"
+    // and no second "fixes not written".
     let head = format!("✗ {addr} · fixes not written: the write failed: ");
     let line = row(&report, &head);
     assert!(line.len() > head.len(), "the write's error: {report}");
@@ -693,11 +692,11 @@ async fn streamed_in_place_failed_write_gets_its_line() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// U43: a streamed `in_place` run whose managed layer could not collect
-/// its fixes, nor keep its `failure_out` (the tars' directory is a file the
-/// run wrote). Each is told in a line of its own, naming why, and the
-/// failure gets no box: the driver's typed context, not only its text,
-/// reaches the record.
+/// A streamed `in_place` run whose managed layer could neither collect its
+/// fixes nor keep its `failure_out`, because the tars' directory is a file
+/// the run wrote. A separate line says why for each, and the failure gets no
+/// box. For this, the driver's typed context must reach the record, not only
+/// its text.
 #[tokio::test]
 async fn streamed_in_place_collect_failure_gets_its_lines() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -720,7 +719,7 @@ async fn streamed_in_place_collect_failure_gets_its_lines() -> anyhow::Result<()
     );
     told_once(addr, &told);
     no_box(&report);
-    // Once for each fact: the collect's error, the keep's.
+    // Once for the error of the collect, and once for the error of the keep.
     assert_eq!(
         format!("{told}{report}")
             .matches("create output tar")
@@ -743,10 +742,11 @@ async fn streamed_in_place_collect_failure_gets_its_lines() -> anyhow::Result<()
     Ok(())
 }
 
-/// RUN-20: a streamed run that kept its `failure_out` matches says so after
-/// its streamed line, which was told before they were kept: what it kept
-/// and the command that lists it, the box's text under the old TUI's
-/// `kept:`. No box, and nothing of the exec failure again.
+/// A streamed run that kept its `failure_out` matches says so after its
+/// streamed line, which is printed before they are kept. The line has the
+/// label `kept:`, then the same text as the box: what was kept, and the
+/// command that lists it. There is no box, and the exec failure is not told
+/// again.
 #[tokio::test]
 async fn streamed_failure_out_kept_gets_its_line() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -773,9 +773,9 @@ target(
     Ok(())
 }
 
-/// RUN-25: under `--keep-failed-sandboxes`, a streamed run's kept sandbox
-/// is named after its streamed line, as the box names it: the sandbox's
-/// path, then `(kept)`. No box.
+/// Under `--keep-failed-sandboxes`, a line after the streamed one names the
+/// kept sandbox as the box does: the sandbox's path, then `(kept)`. There is
+/// no box.
 #[tokio::test]
 async fn streamed_kept_sandbox_gets_its_line() -> anyhow::Result<()> {
     let ws = Workspace::keeping_failed_sandboxes();
@@ -797,11 +797,11 @@ async fn streamed_kept_sandbox_gets_its_line() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// U6, D6.1c "failed before it ran", through the real bash driver: an
-/// option the driver refuses fails the parse, under a wrapper that would
-/// have streamed. The process never ran, so the record is `BeforeRun`, not
-/// streamed, and the box is the full one: the refusal, no pointer and no
-/// `log:` row. The PTY form is bin-e2e `streamed_target_bad_option_full_box`.
+/// A failure before the run, through the real bash driver: the driver refuses
+/// an option, so the parse fails, under a wrapper that would stream the run.
+/// The process never ran, so the record is `BeforeRun` and not streamed. The
+/// box is the full one: it has the refusal, no pointer and no `log:` row. The
+/// same test under a PTY is bin-e2e `streamed_target_bad_option_full_box`.
 #[tokio::test]
 async fn streamed_target_bad_option_full_box() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -932,10 +932,10 @@ async fn failure_report_abandoned_timeout_leaves_sandbox() -> anyhow::Result<()>
 }
 
 /// The two ways heph's own work after an exit fails here, for the `Fixer`s of
-/// `codegen_in_place`: `blocked`, where neither the fixes nor the
-/// `failure_out` can be collected from the sandbox, and `read_only`, where the
-/// fixes cannot be written, since the source and its directory are read-only.
-/// (Not to root, for whom these tests fail.)
+/// `codegen_in_place`. In `blocked`, neither the fixes nor the `failure_out`
+/// can be collected from the sandbox. In `read_only`, the fixes cannot be
+/// written, because the source and its directory are read-only. Root can still
+/// write there, so these tests fail when root runs them.
 const AFTER_EXIT: [&str; 2] = ["blocked", "read_only"];
 
 /// `text`, of the package `p` and without the names of the tars that could
@@ -963,9 +963,9 @@ fn after_exit_workspace() -> anyhow::Result<htestkit::Workspace> {
     Ok(ws)
 }
 
-/// What heph itself fails at after the exit of a loaded plugin's driver
-/// reads as after a builtin's: the lines after the streamed one are the same,
-/// the streamed line leaves them out, and neither gets a box.
+/// When heph itself fails after the exit, the report is the same for a loaded
+/// plugin's driver as for a builtin one. The lines after the streamed one are
+/// the same, the streamed line leaves them out, and neither gets a box.
 #[tokio::test]
 async fn a_loaded_drivers_after_exit_lines_read_as_a_builtins() -> anyhow::Result<()> {
     let ws = after_exit_workspace()?;
@@ -1004,12 +1004,12 @@ async fn a_loaded_drivers_after_exit_lines_read_as_a_builtins() -> anyhow::Resul
     Ok(())
 }
 
-/// What failed after the exit reaches `--json` typed, from the record: a
-/// `failure_out` keep that failed is `failure.not_kept`, its error chain's
-/// frames, and the write-back's failure `failure.fixes_not_written` with its
-/// cause's name and its error's frames.
-/// `inspect failure --json` says the same, and a loaded plugin's driver
-/// reads as a builtin's.
+/// What failed after the exit reaches `--json` typed, from the record. A
+/// `failure_out` that could not be kept is `failure.not_kept`, with the frames
+/// of its error chain. A failed write-back is `failure.fixes_not_written`,
+/// with the name of its cause and the frames of its error.
+/// `inspect failure --json` says the same, and the result is the same for a
+/// loaded plugin's driver as for a builtin one.
 #[tokio::test]
 async fn after_exit_facts_are_typed_in_json() -> anyhow::Result<()> {
     use serde_json::{Value, json};
@@ -1057,9 +1057,9 @@ async fn after_exit_facts_are_typed_in_json() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A driver that parses as bash and whose run fails under its own
-/// diagnostic, over frames whose text spans lines: a multi-line context
-/// and an aggregate (`2 errors:\n  [0] …`).
+/// A driver that parses as bash and whose run fails with its own diagnostic.
+/// Under it are frames whose text has several lines: a multi-line context and
+/// an aggregate (`2 errors:\n  [0] …`).
 struct MultiLineCauses {
     bash: heph::pluginexec::Driver,
 }
@@ -1107,9 +1107,9 @@ impl heph::engine::driver_managed::ManagedDriver for MultiLineCauses {
     }
 }
 
-/// Each cause is one line wherever the record is shown: one `- ` row each
-/// in the box, in both modes, and on the streamed line, whatever lines its
-/// frame's text spans.
+/// Each cause is one line wherever the record is shown, even if the text of
+/// its frame has several lines. That is one `- ` row in the box, in both
+/// modes, and one line in the streamed form.
 #[tokio::test]
 async fn a_multi_line_cause_is_one_row() -> anyhow::Result<()> {
     use heph::tui::failure_report::{RenderCtx, RenderMode, render_box, streamed_exec_line};
@@ -1180,11 +1180,11 @@ async fn a_multi_line_cause_is_one_row() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// R6-3: a BUILD file that fails outside starlark (a plugin function that
-/// does not exist) is located at the file alone. The box's header names the
-/// file, its message says the file did not evaluate, the error's own frame
-/// is the cause, with its path relative to the workspace, and no `at` row
-/// repeats the file the header names.
+/// A BUILD file that fails outside starlark (here, a plugin function that does
+/// not exist) is located at the file alone. The box's header names the file,
+/// and its message says that the file did not evaluate. The cause is the
+/// error's own frame, with its path relative to the workspace. No `at` row
+/// repeats the file that the header names.
 #[tokio::test]
 async fn a_non_starlark_eval_failure_shows_its_cause_relative() -> anyhow::Result<()> {
     let ws = Workspace::new();

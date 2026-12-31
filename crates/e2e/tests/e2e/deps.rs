@@ -214,7 +214,8 @@ target(
     Ok(())
 }
 
-// Transitive dep does not leak when not depending on the intermediary
+// A transitive dep does not reach a target that does not depend on the
+// intermediary.
 #[tokio::test]
 async fn test_transitive_dep_not_leaked_without_dep() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -246,15 +247,15 @@ target(
     Ok(())
 }
 
-// A dep that declares no transitive sandbox is skipped by the transitive
-// collector without disturbing the deps that do declare one.
+// The transitive collector skips a dep that declares no transitive sandbox, and
+// this does not affect the deps that do declare one.
 //
 // The collector numbers each merged sandbox by its position in the consumer's
-// runtime input list, and that number ends up in the merged tool/dep ids — so a
-// skip that renumbered would silently move def hashes and invalidate cached
-// artifacts. Here `plain` sorts before `carrier` in the consumer's inputs, so
-// `carrier`'s sandbox is *not* at position 0: if skipping `plain` shifted it,
-// or dropped it, `$SRC_HIDDEN` would not resolve.
+// runtime input list, and that number is part of the merged tool and dep ids.
+// So a skip that changed the numbers would silently move def hashes and
+// invalidate cached artifacts. Here `plain` sorts before `carrier` in the
+// consumer's inputs, so `carrier`'s sandbox is *not* at position 0. If skipping
+// `plain` moved or dropped it, `$SRC_HIDDEN` would not resolve.
 #[tokio::test]
 async fn test_transitive_survives_a_preceding_dep_without_one() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -293,11 +294,11 @@ target(
     Ok(())
 }
 
-/// Build `addr` through a *fresh* engine over `ws`'s root — a second `heph`
-/// invocation's view of the same on-disk cache — and wait for the cache write to
-/// land. A fresh engine is the point: everything memoized per-engine (the spec,
-/// the def, and every `HashMap` built while producing them) is rebuilt, which is
-/// what a per-process hash instability needs in order to show.
+/// Builds `addr` through a *fresh* engine over `ws`'s root, and waits for the
+/// cache write to land. This is how a second `heph` invocation sees the same
+/// on-disk cache. A fresh engine rebuilds everything that is memoized per
+/// engine: the spec, the def, and every `HashMap` built while producing them.
+/// Only then can a hash that differs between processes show.
 async fn run_in_a_fresh_engine(ws: &Workspace, addr_str: &str) -> anyhow::Result<()> {
     use heph::engine::{Engine, OutputMatcher, ResultOptions};
     use std::sync::Arc;
@@ -336,15 +337,14 @@ async fn run_in_a_fresh_engine(ws: &Workspace, addr_str: &str) -> anyhow::Result
     Ok(())
 }
 
-/// Revisions the cache holds for `addr`, read destructively via `clean` — the
-/// count of distinct `hashin`s the runs above produced. A stable hash means one
-/// revision no matter how many times it ran; one revision per run means the
-/// cache never hits and every build is cold.
+/// The number of revisions the cache holds for `addr`, which is the number of
+/// distinct `hashin`s its runs produced. It counts them with `clean`, which
+/// removes them. A stable hash gives one revision however often the target ran.
+/// One revision per run means that the cache never hits.
 ///
-/// The targets under test must raise `cache.history`: it defaults to 1, and the
-/// post-write GC enforces it, so a target left at the default keeps exactly one
-/// revision whether or not its hash is stable — an oracle that reads "stable"
-/// for every input.
+/// The targets under test must raise `cache.history`. It defaults to 1, and the
+/// GC after each write enforces it. A target with the default keeps exactly one
+/// revision even if its hash is not stable, so the test would always pass.
 async fn revisions(ws: &Workspace, addr_str: &str) -> anyhow::Result<usize> {
     let engine = ws.reopen()?;
     let m = heph::htmatcher::Matcher::Addr(heph::htaddr::parse_addr(addr_str)?);
@@ -356,10 +356,11 @@ async fn revisions(ws: &Workspace, addr_str: &str) -> anyhow::Result<usize> {
 }
 
 // A transitive sandbox with more than one dep group must hash the same in every
-// process. The group ids are built by enumerating the parsed `{group: [dep]}`
-// map, whose iteration order is randomized per `HashMap` instance, and each id
-// reaches this consumer's def hash as an `Input::origin_id`. One group is always
-// index 0 — hence stable, and hence why every other fixture here misses this.
+// process. The group ids come from enumerating the parsed `{group: [dep]}` map,
+// and each id reaches this consumer's def hash as an `Input::origin_id`. The
+// iteration order of a `HashMap` is random per instance, so it must not set the
+// ids. The other fixtures here cannot show this, because a single group always
+// has index 0.
 #[tokio::test]
 async fn test_multi_group_transitive_hashes_the_same_every_run() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -400,11 +401,11 @@ target(
     Ok(())
 }
 
-// The same property for the *consumer* side: the transitive collector numbers
-// each merged sandbox by its position in the consumer's input list, and that
-// number lands in the merged ids. With more than one dep group, that list is
-// assembled by iterating a `HashMap`, so the position — and the hash — is drawn
-// from a per-process random order.
+// A *consumer* with more than one dep group must also hash the same in every
+// process. The transitive collector numbers each merged sandbox by its position
+// in the consumer's input list, and that number is part of the merged ids. If
+// the list followed the iteration order of a `HashMap`, the position and the
+// hash would be random per process.
 #[tokio::test]
 async fn test_multi_group_consumer_hashes_the_same_every_run() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -445,9 +446,10 @@ target(
     Ok(())
 }
 
-// The deps of one transitive group share an `origin_id`, and so one list file that
-// holds the files of all of them. The exec driver reads that file once per id, not
-// once per dep: reading it for each would put every path in `$SRC_G` twice.
+// The deps of one transitive group share an `origin_id`, and so they share one
+// list file that holds the files of all of them. The exec driver must read that
+// file once per id. If it read it once per dep, every path would be in `$SRC_G`
+// twice.
 #[tokio::test]
 async fn test_transitive_group_with_two_deps_lists_each_once() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -506,15 +508,15 @@ async fn test_direct_cyclic_dep_detected() -> anyhow::Result<()> {
     Ok(())
 }
 
-// Diamond deps with cache=false should not deadlock when parallelism is constrained.
-// B1 and B2 both depend on the same leaf. With the old semaphore placement (acquired
-// before resolving deps), B1 and B2 each hold a permit while waiting for the leaf to
-// acquire one — deadlock. The fix moves the semaphore inside execute(), after dep
-// resolution, so no permit is held while waiting for deps.
+// Diamond deps with cache=false must not deadlock when parallelism is limited.
+// `B1` and `B2` both depend on the same leaf. A target must take its permit inside
+// execute(), after its deps are resolved. If `B1` and `B2` took their permits before
+// that, each would hold one while it waits for the leaf, and the leaf could never
+// get one.
 #[tokio::test]
 async fn test_no_deadlock_diamond_deps() -> anyhow::Result<()> {
-    // parallelism=1 → 2 semaphore permits, just enough to trigger the deadlock with 2
-    // concurrent mid-nodes each waiting for the leaf.
+    // parallelism=1 gives 2 permits. Two middle targets that each hold one while they
+    // wait for the leaf are enough to cause the deadlock.
     let ws = common::Workspace::with_parallelism(1);
     ws.write_build_file(
         "diamond",
@@ -552,9 +554,9 @@ async fn test_indirect_cyclic_dep_detected() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Every input's named output is checked before `link`, at expansion (K3).
-/// Under keep-going each one that does not exist is reported; under
-/// fail-fast, the first in input order.
+/// The named output of every input is checked at expansion, before `link`.
+/// Keep-going reports each one that does not exist. Fail-fast reports the first
+/// in input order.
 #[tokio::test]
 async fn link_reports_each_missing_named_output() -> anyhow::Result<()> {
     let ws = Workspace::with_static(vec![
@@ -609,10 +611,11 @@ async fn link_reports_each_missing_named_output() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A `cache = False` producer runs on every build, but a cached consumer keys
-/// on what it *produced*: the same bytes again leave the consumer a hit, and
-/// only bytes that moved re-run it. `oci.runner` is never cached and relies on
-/// this, so a target running in its container is not rebuilt on every build.
+/// A `cache = False` producer runs on every build, but the key of a cached
+/// consumer holds what it *produced*. The same bytes leave the consumer a hit,
+/// and only changed bytes re-run it. `oci.runner` is never cached and relies on
+/// this: without it, a target that runs in its container is rebuilt on every
+/// build.
 #[tokio::test]
 async fn an_uncached_producer_with_unchanged_bytes_leaves_its_consumer_cached() -> anyhow::Result<()>
 {

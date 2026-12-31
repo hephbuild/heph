@@ -1,19 +1,19 @@
-//! A Go **tree** toolchain staged the way every Go consumer stages it: a tool,
-//! read-only, one line per file (I3). Does its `go` report the GOROOT the
-//! managed drivers compute by arithmetic, and does the `std:install` prelude,
-//! which asks `go env GOROOT` instead, agree (I7)?
+//! A Go **tree** toolchain, staged as every Go consumer stages it: a tool,
+//! read-only, one line per file. Its `go` must report the GOROOT that the managed
+//! drivers compute from the tool's path. The `std:install` prelude, which asks
+//! `go env GOROOT` instead, must agree.
 //!
 //! `cmd/go` finds its GOROOT from its own executable path. Linux reads that
-//! path from `/proc/self/exe`, symlinks resolved, so a `go` linked *out of* the
-//! tree lands in the stage, holds no `pkg/tool`, and fails; macOS reports the
-//! path as executed. A layout that works on one OS and fails on the other is
-//! the failure this pins, so the test runs on every platform CI has (the
-//! `ci-go-smoke` profile names this binary).
+//! path from `/proc/self/exe`, with symlinks resolved. So a `go` linked *out of*
+//! the tree resolves into the stage, which holds no `pkg/tool`, and fails. macOS
+//! reports the path as executed. A layout can thus work on one OS and fail on the
+//! other, so the test runs on every platform CI has (the `ci-go-smoke` profile
+//! names this binary).
 //!
 //! The tree is taken from the host GOROOT: `bin/go` and `bin/gofmt` are the
 //! tool's outputs, as the pinned SDK's are, and `go.env`, `VERSION` and one file
-//! of `pkg/tool/<platform>` are its `support_files`. `go env GOROOT` needs no
-//! more of a GOROOT than a `pkg/tool` directory, so the rest stays behind.
+//! of `pkg/tool/<platform>` are its `support_files`. `go env GOROOT` only needs a
+//! `pkg/tool` directory in a GOROOT, so the test copies nothing else.
 //!
 //! It runs once in the OS sandbox and once under FUSE, where the host can mount.
 
@@ -66,8 +66,8 @@ fn smallest_pkg_tool(goroot: &Path) -> anyhow::Result<(String, String)> {
     Ok((platform, file))
 }
 
-/// The toolchain target: a tree, shaped as the pinned SDK's is, each tool its
-/// own output group (a tool reference holds every group it selects to one file).
+/// The toolchain target: a tree with the shape of the pinned SDK's. Each tool is
+/// its own output group, because a tool reference allows one file per group.
 fn toolchain_build(goroot: &Path) -> anyhow::Result<String> {
     let (platform, file) = smallest_pkg_tool(goroot)?;
     let g = goroot.display();
@@ -91,9 +91,10 @@ fn toolchain_build(goroot: &Path) -> anyhow::Result<String> {
 }
 
 /// The consumer: takes the toolchain in the tool group `go`, as `std:install`
-/// does, and reports each spelling's answer as `key=value` lines. `canon`
-/// resolves symlinks, because Linux reports GOROOT that way and macOS does not
-/// (its temp directory is under `/var`, a link to `/private/var`).
+/// does, and reports the GOROOT that each way of asking gives, as `key=value`
+/// lines. `canon` resolves symlinks, because Linux reports GOROOT that way and
+/// macOS does not (its temp directory is under `/var`, a link to
+/// `/private/var`).
 fn consumer_build() -> String {
     let probe_env = plugin_go::plugingo::go_probe_env_shell();
     let prelude = plugin_go::plugingo::go_run_prelude().join("\n");
@@ -158,7 +159,8 @@ fn workspace(fuse: bool) -> anyhow::Result<Workspace> {
     .build()
 }
 
-/// Build the consumer in `ws` and check every spelling against the arithmetic.
+/// Build the consumer in `ws` and check that every reported GOROOT is the one
+/// computed from the tool's path.
 async fn assert_goroot_agrees(ws: &Workspace, goroot: &Path, leg: &str) -> anyhow::Result<()> {
     ws.write_build_file(TOOLCHAIN_PKG, &toolchain_build(goroot)?);
     ws.write_build_file("use", &consumer_build());
@@ -172,7 +174,7 @@ async fn assert_goroot_agrees(ws: &Workspace, goroot: &Path, leg: &str) -> anyho
     let get = |k: &str| r.get(k).copied().unwrap_or("<absent>");
 
     assert_eq!(get("tool_files"), "2", "{leg}: go and gofmt\n{report}");
-    // I3: per-file staging puts `go` inside the tree, never a link out of it.
+    // Per-file staging puts `go` inside the tree, never a link out of it.
     assert_eq!(get("tree_go_is_file"), "yes", "{leg}\n{report}");
     assert_eq!(
         get("tree_go_is_symlink"),
@@ -217,13 +219,13 @@ async fn staged_tree_go_reports_its_goroot() -> anyhow::Result<()> {
     let os = workspace(false)?;
     assert_goroot_agrees(&os, &goroot, "OS sandbox").await?;
 
-    // The FUSE leg runs only where a FUSE sandbox can be mounted, and the
-    // support check cannot say so: it opens `/dev/fuse` on Linux and looks for
-    // macFUSE's bundle on macOS, while the mount can still be refused. CI's
-    // Linux runners refuse it (`allow_other` needs `user_allow_other` in
-    // /etc/fuse.conf) and its macOS runners have no macFUSE, so in CI this leg
-    // is skipped. The OS workspace above was built from the same builder, so
-    // a skip is a mount failure, printed with its reason, never a build one.
+    // The FUSE leg runs only where a FUSE sandbox can be mounted. The support
+    // check is not enough: it opens `/dev/fuse` on Linux and looks for
+    // macFUSE's bundle on macOS, and the mount can still be refused. CI's Linux
+    // runners refuse it (`allow_other` needs `user_allow_other` in
+    // /etc/fuse.conf) and its macOS runners have no macFUSE, so CI skips this
+    // leg. The OS workspace above comes from the same builder. So a skip is a
+    // mount failure, printed with its reason, and never a build failure.
     match heph::sandboxfuse::support_check() {
         heph::sandboxfuse::FuseSupport::Unavailable(reason) => {
             eprintln!("skipping the FUSE leg: {reason}");

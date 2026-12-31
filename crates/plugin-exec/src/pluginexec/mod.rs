@@ -33,17 +33,16 @@ use xxhash_rust::xxh3::Xxh3Default;
 
 const SHELL_INIT_SH: &str = include_str!("./init.sh");
 
-/// 2: the def hash holds the names of the dep and tool groups, no longer their
+/// 2: the def hash holds the names of the dep and tool groups, not their
 /// inputs.
 const EXEC_DEF_FORMAT_VERSION: u32 = 2;
 
 /// Supplies the builtin-utility shim directory, on demand.
 ///
-/// A closure rather than a path so the directory is materialized only when a
-/// target actually runs — and a closure rather than a dependency on the
-/// `coreutils` crate so that *this* crate, which most of the workspace links,
-/// does not drag forty utility crates into every build and test binary that
-/// merely wants the exec driver.
+/// It is a closure, not a path, so the directory is created only when a target
+/// runs. It is not a dependency on the `coreutils` crate, because most of the
+/// workspace links this crate: every build and test binary that wants the exec
+/// driver would then link about forty utility crates too.
 pub type CoreutilsShims = Arc<dyn Fn() -> anyhow::Result<PathBuf> + Send + Sync>;
 
 pub struct Driver {
@@ -52,36 +51,33 @@ pub struct Driver {
     search_path: Vec<String>,
     /// Workspace-wide default exec runner, from the driver's `runner:` option.
     ///
-    /// A per-target field alone would mean editing every BUILD file to move a
-    /// workspace into an environment, which is the wrong shape for the main use
-    /// case. Resolved in `parse`, where it becomes the same hashed `Input` an
-    /// explicit `runner =` would — a default that reached the child without
-    /// reaching the cache key would serve every previously-cached artifact
-    /// unchanged when it was switched on.
+    /// It moves a whole workspace into an environment without an edit to every
+    /// BUILD file. `parse` turns it into the same hashed `Input` as an explicit
+    /// `runner =`. A default that reached the child but not the cache key would
+    /// keep serving the artifacts cached before it was set.
     default_runner: Option<String>,
     /// Whether this driver puts heph's builtin utilities on its targets' PATH,
-    /// from the `coreutils:` option. On by default — the whole point is that a
-    /// recipe behaves the same on both hosts without opting in. A driver built
-    /// directly rather than from options starts off, because only a host that
-    /// knows the heph home can supply the shims.
+    /// from the `coreutils:` option. The option defaults to on, so a recipe
+    /// behaves the same on both hosts. A driver built directly, not from
+    /// options, starts with it off: only a host that knows the heph home can
+    /// supply the shims.
     coreutils_enabled: bool,
-    /// The toolbox version to hash, and how to get its shim directory —
-    /// supplied by the host, which is the thing that knows the heph home.
-    /// `None` while the toolbox is off.
+    /// The toolbox version to hash, and how to get its shim directory. The host
+    /// supplies both, because it knows the heph home. `None` while the toolbox
+    /// is off.
     coreutils: Option<(u32, CoreutilsShims)>,
-    /// Resolved on first use and reused: the steady-state cost is one `stat`.
+    /// Resolved on first use and reused.
     coreutils_dir: std::sync::OnceLock<PathBuf>,
     /// True when this driver wraps the target's command in a shell, so `argv[0]`
-    /// is *ours* rather than the target's. Only then may it be resolved on the
-    /// ambient PATH — see [`Driver::resolve_shell`].
+    /// is the driver's and not the target's. Only then may it be resolved on
+    /// the ambient PATH: see [`Driver::resolve_shell`].
     wraps_in_shell: bool,
     /// The absolute shell, resolved once on first use.
     shell_path: std::sync::OnceLock<PathBuf>,
     wrap_run: fn(&std::path::Path, &[String]) -> anyhow::Result<Vec<String>>,
     wrap_run_shell: fn(&std::path::Path, &[String]) -> anyhow::Result<Vec<String>>,
-    /// Whether this driver's `run` may hold a deferred reference.
-    ///
-    /// False for bash — see [`TargetSpec::run`](spec::TargetSpec::run).
+    /// Whether this driver's `run`, `env` and `runtime_env` may hold a deferred
+    /// reference. See [`spec::TargetSpec::run`].
     run_is_deferrable: bool,
 }
 
@@ -89,8 +85,8 @@ pub struct Driver {
 struct TargetDef {
     /// The command, still holding any `${read://…}` an author wrote.
     ///
-    /// Unresolved deliberately: a `TargetDef` must be a pure function of the
-    /// spec, so `heph query` and `heph inspect def` never trigger a build. The
+    /// Not resolved here: a `TargetDef` must be a pure function of the spec, so
+    /// that `heph query` and `heph inspect def` never trigger a build. The
     /// value arrives at `run`, through `RunRequest::resolve`.
     pub run: Vec<hplugin::driver::Deferred<String>>,
     /// Deps wired into SRC_*/LIST_* at runtime and in the cache key: the group
@@ -98,21 +94,19 @@ struct TargetDef {
     /// each (its `origin_id` and content, never its address or order). Built
     /// from `deps` and from transitive Deps with `hash=true, runtime=true`.
     pub dep_group_inputs: BTreeMap<String, Vec<Input>>,
-    /// Deps wired into SRC_*/LIST_* at runtime but intentionally excluded
-    /// from the def hash. Built from `runtime_deps` and from transitive
-    /// Deps with `hash=false, runtime=true`. Changing their addresses must
-    /// not invalidate the cache — that's the whole point of `runtime_deps`.
+    /// Deps wired into SRC_*/LIST_* at runtime but left out of the def hash:
+    /// a change to a runtime dep must not invalidate the cache. Built from
+    /// `runtime_deps` and from transitive Deps with `hash=false, runtime=true`.
     pub runtime_dep_group_inputs: BTreeMap<String, Vec<Input>>,
     /// Tools, keyed as `dep_group_inputs` are.
     pub tool_group_inputs: BTreeMap<String, Vec<Input>>,
     /// Declared outputs (`out`), normalized and keyed by group. Folded into
     /// the def hash: the paths are wired into `$OUT`/`$OUT_<group>` and decide
-    /// what the sandbox captures, so changing them is a semantic change to the
-    /// target. Kept as a BTreeMap so the hash does not depend on `spec.outputs`
-    /// HashMap iteration order.
+    /// what the sandbox captures. A BTreeMap, so the hash does not depend on
+    /// the iteration order of the `spec.outputs` HashMap.
     pub outputs: BTreeMap<String, Vec<Path>>,
-    /// Declared `support_files`, normalized. Hashed for the same reason as
-    /// `outputs` — they are packed into the target's artifact set.
+    /// Declared `support_files`, normalized. Hashed like `outputs`, because
+    /// they are packed into the target's artifact set.
     pub support_files: Vec<Path>,
     /// Unresolved like `run`, and for the same reason. `Deferred`'s `Hash` leaves
     /// out which target a `${read://…}` or a `${src://…}` names: the key binds
@@ -127,19 +121,17 @@ struct TargetDef {
     /// Exec runner for this target, already resolved (per-target field, then
     /// the driver default, then none).
     ///
-    /// Deliberately **absent from `Hash`**, like `hash_deps`. It reaches the
-    /// cache key the same way they do — through the hashout of the `Input`
-    /// `parse` emits for it, folded into `hashin` by the engine. Hashing the
-    /// address here as well would be redundant, and worse: two runner targets
-    /// at different addresses that emit byte-identical `runner.json` describe
-    /// the same environment and should share cache entries, which hashing the
-    /// address would prevent. Keeping it out also means every target that names
-    /// no runner hashes byte-identically to before this field existed.
+    /// **Absent from `Hash`**, like `hash_deps`. `parse` emits an `Input` for
+    /// it, and the engine folds that input's hashout into `hashin`. Two runner
+    /// targets that emit a byte-identical `runner.json` describe the same
+    /// environment and must share cache entries. Hashing the address here would
+    /// prevent that, and would move the recorded key of every target.
     pub runner: Option<TargetAddr>,
-    /// `entrypoint = True`: the target is invoked in the caller's world rather
-    /// than built (see [`entrypoint_mode`]). `None` for every other target, and
-    /// then absent from both the hash and the serialized def, so no existing
-    /// exec or bash def moves (pinned by `exec_def_hash_golden_populated`).
+    /// `entrypoint = True`: the target runs in the caller's environment and is
+    /// not built (see [`entrypoint_mode`]). `None` for every other target, and
+    /// then absent from both the hash and the serialized def, so the recorded
+    /// exec and bash defs keep their hashes (pinned by
+    /// `exec_def_hash_golden_populated`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entrypoint: Option<entrypoint_mode::EntrypointMode>,
 }
@@ -154,16 +146,18 @@ impl Hash for TargetDef {
         // here: an address, an id or an index would move the key on a rename
         // or a reorder the run cannot see.
         hash_group_names(&self.dep_group_inputs, state);
-        // runtime_dep_group_inputs intentionally excluded — runtime_deps
-        // (and runtime-only transitives) must not affect the cache key.
+        // Without runtime_dep_group_inputs: runtime_deps and runtime-only
+        // transitives must not affect the cache key.
         hash_group_names(&self.tool_group_inputs, state);
         hash_outputs_sans_codegen(&self.outputs, state);
         self.support_files.hash(state);
         self.env.hash(state);
         self.pass_env.hash(state);
-        // runtime_pass_env and runtime_env intentionally excluded
-        // Only when set: a target without the flag hashes exactly as before
-        // the flag existed. With it, `run` and `env` above plus these.
+        // Without runtime_pass_env and runtime_env, which must not affect the
+        // cache key either.
+        //
+        // `entrypoint` only when set, so the recorded keys of targets without
+        // the flag stay valid.
         if let Some(mode) = &self.entrypoint {
             "entrypoint".hash(state);
             mode.hash(state);
@@ -182,24 +176,24 @@ fn hash_group_names<H: std::hash::Hasher>(groups: &BTreeMap<String, Vec<Input>>,
 /// `outputs` as the def hash sees them: every path's `codegen_tree` read as
 /// [`CodegenMode::None`].
 ///
-/// No codegen mode reaches the def hash. The mode decides what happens to the
-/// tree after a run — copied back, written over the sources, or neither — and
-/// never what the run produces, so hashing it only cache-missed a target whose
-/// outputs did not change. `materialize_codegen_tree` takes the mode from the
-/// current def, not from the cache entry, so an entry filed under one mode is
-/// written back under the mode the def has now. That is sound because an
+/// No codegen mode reaches the def hash. The mode decides whether a run's
+/// outputs are copied back, written over the sources, or neither. It never
+/// changes what the run produces, so hashing it would miss the cache for
+/// identical outputs. `materialize_codegen_tree` takes the mode from the
+/// current def, not from the cache entry, so an entry stored under one mode is
+/// written back under the def's current mode. That is sound because an
 /// `in_place` transform must be idempotent (the `codegen` field's contract).
 ///
-/// The def itself keeps the real mode; `Path`'s derived `Hash` is untouched.
+/// The def itself keeps the real mode, and `Path`'s derived `Hash` still
+/// hashes it.
 ///
 /// Streamed, with no intermediate collection: this runs on every exec/bash def
-/// hash, warm runs included. It feeds the hasher exactly the sequence std's
-/// `Hash for BTreeMap<String, Vec<Path>>` does: the map's length, then per
-/// entry (in key order, which `outputs` already iterates in) the key as a
-/// `str`, the Vec's length, and each path. std writes both lengths through
-/// `Hasher::write_length_prefix`, whose default — the only one a stable
-/// `Hasher` can have — is `write_usize`. So a def with no codegen hashes
-/// byte-identically to hashing `outputs` directly (pinned by
+/// hash, warm runs included. It feeds the hasher the same sequence as std's
+/// `Hash for BTreeMap<String, Vec<Path>>`: the map's length, then per entry in
+/// key order the key as a `str`, the Vec's length, and each path. std writes
+/// both lengths through `Hasher::write_length_prefix`. A stable `Hasher` can
+/// only have its default, which is `write_usize`. So a def with no codegen has
+/// the same hash as if `outputs` were hashed directly (pinned by
 /// `exec_def_hash_golden_populated`).
 fn hash_outputs_sans_codegen<H: std::hash::Hasher>(
     outputs: &BTreeMap<String, Vec<Path>>,
@@ -267,8 +261,8 @@ fn bash_squote(s: &str) -> String {
 
 /// Convert a dep-map group name into a valid environment-variable name
 /// segment. POSIX env var names allow only `[A-Za-z0-9_]`; group names may
-/// contain other characters (`.`, `-`, `/`, etc.), so we uppercase and
-/// replace every char outside `[A-Z0-9_]` with `_`. The result is always
+/// contain other characters (`.`, `-`, `/`, etc.). So the name is uppercased,
+/// and every char outside `[A-Z0-9_]` becomes `_`. The result is always
 /// used with a leading `SRC_`/`OUT_`/`TOOL_` prefix, so the first-char
 /// (no leading digit) rule is already satisfied by the caller.
 fn env_key_segment(group: &str) -> String {
@@ -288,10 +282,9 @@ fn env_key_segment(group: &str) -> String {
 /// A `{group: [addr]}` spec attribute as a list ordered by group name.
 ///
 /// Every such attribute arrives as a `HashMap`, whose iteration order is
-/// randomized per instance. Consuming one in map order makes the resulting
-/// `def.inputs` order — and anything derived from an input's position in it —
-/// differ between processes, which is a moved def hash and a cache that can
-/// never hit. Order by the group name instead, which is content, not layout.
+/// randomized per instance. In map order, the order of `def.inputs`, and
+/// anything derived from an input's position in it, would differ between
+/// processes. A def hash that depends on that order never hits the cache.
 fn sorted_by_group(m: HashMap<String, Vec<String>>) -> Vec<(String, Vec<String>)> {
     let mut v: Vec<(String, Vec<String>)> = m.into_iter().collect();
     v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -412,13 +405,12 @@ pub(crate) fn build_tool_inputs(
 /// The annotations of every tool input, declared by the target or reached
 /// through a dependency's transitive closure alike.
 ///
-/// Tools are consumed read-only (executables on PATH, never mutated by the
-/// target), so the OS sandbox runner stages each one once into the shared
-/// stage dir and links it in, rather than copying every tool into every
-/// sandbox. `stage_per_file` forces the per-file link path: the tool consumer
-/// reads each input's file list and flattens every tool file into a `bin/` dir
-/// by basename, so it needs individual files listed — not the single
-/// subtree-root symlink the default staging emits.
+/// A target runs its tools and never changes them. So the OS sandbox runner
+/// stages each tool once into the shared stage dir and links it in, instead of
+/// copying every tool into every sandbox. `stage_per_file` forces one link per
+/// file. The code that consumes tools reads each input's file list and puts
+/// every tool file into a flat `bin/` dir by basename. The default staging
+/// lists only one symlink, to the root of the subtree.
 ///
 /// In the key, through each tool's record: a staged file has its write bits
 /// stripped, which a run can observe (and copy into an output).
@@ -564,10 +556,10 @@ pub(crate) const TOOLS_DIR_KEY: &str = "HEPH_TOOLS_DIR";
 const TOOLS_UNPACK_ROOT: &str = "tools";
 
 /// The host environment a `"*"` passthrough carries: all of it except
-/// [`TOOLS_DIR_KEY`], which only ever names the tools of the heph target this
-/// process runs inside, never anything of this target's. Left in, a nested
-/// heph would refuse every target with tools under `pass_env = ["*"]`, and
-/// hand a target without tools another sandbox's tool tree.
+/// [`TOOLS_DIR_KEY`]. When the host sets that one, heph itself runs inside a
+/// target, and the variable names that target's tools. If it were passed, a
+/// nested heph would refuse every target with tools under `pass_env = ["*"]`,
+/// and would give a target without tools another sandbox's tool tree.
 fn host_env_for_wildcard() -> impl Iterator<Item = (String, String)> {
     std::env::vars().filter(|(k, _)| k != TOOLS_DIR_KEY)
 }
@@ -760,12 +752,14 @@ fn render_shell_init(run: &[String]) -> anyhow::Result<String> {
 }
 
 /// `init.sh` in args mode, for the `--shell` of a run that accepts args
-/// (`RunOptions.args.is_some()`, even when empty; E11): one command line —
-/// exec's resolved argv, or bash's invocation of the script — each word
-/// quoted, followed by the args: the caller's (bash's positional parameters,
-/// kept in `__heph_args`), or a helper's own when it is given any. One line,
-/// so `run`, `xrun`, `show` and `showl` and no `runN`. Same template as
-/// exec's, its own branch, so the render without args does not move.
+/// (`RunOptions.args.is_some()`, even when empty).
+///
+/// It holds one command line: exec's resolved argv, or bash's invocation of the
+/// script, each word quoted. The args follow it: a helper's own when it is
+/// given any, otherwise the caller's (bash's positional parameters, kept in
+/// `__heph_args`). With one line there are `run`, `xrun`, `show` and `showl`,
+/// and no `runN`. It has its own branch of the template that
+/// [`render_shell_init`] uses, so it cannot change the render without args.
 pub(crate) fn render_args_shell_init(argv: &[String]) -> anyhow::Result<String> {
     let cmds = argv
         .iter()
@@ -811,10 +805,11 @@ const CALLER_PROMPT_COMMAND_ENV: &str = "__HEPH_PROMPT_COMMAND";
 /// What bash runs just before a `--shell`'s first prompt: `init.sh`, in the
 /// interactive shell itself, so its `"$@"` is the shell's.
 ///
-/// A failed source goes on to a session with no helpers, so it says so. `init.sh`
-/// clears this variable on its first lines; if it was never read, nothing has, and
-/// the failure path does, or this runs before every prompt and reaches every child.
-/// Built from bytes because a sandbox path need not be UTF-8.
+/// If `init.sh` fails, the session goes on without its helpers, so this prints a
+/// message. `init.sh` clears this variable on its first lines. If bash could not
+/// read `init.sh`, the failure path here clears it instead. Otherwise the command
+/// would run before every prompt and reach every child. Built from bytes because
+/// a sandbox path need not be UTF-8.
 fn shell_prompt_command(init: &std::path::Path) -> OsString {
     let mut out = b". '".to_vec();
     for &b in init.as_os_str().as_bytes() {
@@ -838,9 +833,9 @@ fn shell_prompt_command(init: &std::path::Path) -> OsString {
 
 /// The environment only a `--shell`'s bash needs, on top of the finished one.
 ///
-/// After the size filter, which must not be able to evict the variable that
-/// starts the session, and after the base env, whose `PROMPT_COMMAND` is the
-/// caller's. Nothing here is on the def, so none of it reaches a hash.
+/// Call it after the size filter, which must not drop the variable that starts
+/// the session, and after the base env, whose `PROMPT_COMMAND` is the caller's.
+/// Nothing here is on the def, so none of it reaches a hash.
 fn add_shell_env(env: &mut Vec<(OsString, OsString)>, init: &std::path::Path) {
     let caller = env
         .iter()
@@ -930,8 +925,8 @@ impl Driver {
                 };
                 bash_args_shell(sandbox_dir, &joined)
             },
-            // exec-mode argv has no shell, so a computed value has no other way
-            // in — and no `${src:0:3}` to collide with.
+            // An exec argv has no shell, so a computed value has no other way
+            // in, and there is no `${src:0:3}` it could be confused with.
             run_is_deferrable: true,
         }
     }
@@ -946,12 +941,11 @@ impl Driver {
             std::collections::HashMap::new();
         config.insert("run".to_string(), hcore::htvalue::Value::List(vec![]));
         std::sync::Arc::new(hdriver_support::driver_managed::ShellFallback {
-            // The host's directories, deliberately, unlike a build target. This
-            // is the interactive shell a human gets from `--shell` on a driver
-            // that has no shell mode of its own — its entire purpose is poking
-            // around, and a session with no `ls` on `PATH` would be useless. It
-            // builds nothing and reaches no cache key, so the argument for
-            // keeping the host out does not apply to it.
+            // Unlike a build target, this gets the host's directories. It is
+            // the interactive shell of `--shell` on a driver that has no shell
+            // mode of its own, and a person needs `ls` and the like on `PATH`
+            // there. It builds nothing and reaches no cache key, so the host's
+            // tools can do no harm.
             driver: std::sync::Arc::new(Driver::new_exec().with_host_path()),
             spec_template: std::sync::Arc::new(hplugin::provider::TargetSpec {
                 addr: Default::default(),
@@ -976,11 +970,10 @@ impl Driver {
                 bash_args_public(sandbox_dir, run.join("\n").as_str(), vec![])
             },
             wrap_run_shell: bash_args_shell,
-            // A reference names an absolute address, and `${read://a:b}` is not
-            // a bash construct anyone writes on purpose — with `read` set it is
-            // an arithmetic error, and unset it is the empty string. The forms
-            // bash *does* use (`${src:0:3}`, `${src::3}`, `${FOO:-d}`) fail
-            // `template::claims` and are reproduced byte for byte.
+            // `${read://a:b}` is no useful bash: it is an arithmetic error when
+            // `read` is set, and the empty string when it is not. The forms
+            // that bash scripts do use (`${src:0:3}`, `${src::3}`,
+            // `${FOO:-d}`) fail `template::claims` and stay byte for byte.
             run_is_deferrable: true,
         }
     }
@@ -1003,8 +996,7 @@ impl Driver {
         })
     }
 
-    /// Turn the toolbox on for a driver built directly rather than from
-    /// options — the constructors used by tests and by the shell fallback.
+    /// Turn the toolbox on for a driver built directly, not from options.
     #[cfg(test)]
     #[must_use]
     fn with_coreutils_enabled_for_test(mut self) -> Self {
@@ -1015,8 +1007,8 @@ impl Driver {
     /// Hand the driver the toolbox: the version that reaches the cache key, and
     /// a way to get the shim directory when a target runs.
     ///
-    /// A no-op unless `coreutils:` turned the toolbox on, so a host can call
-    /// this unconditionally without deciding policy.
+    /// Does nothing unless `coreutils:` turned the toolbox on, so a host can
+    /// always call it.
     #[must_use]
     pub fn with_coreutils(mut self, version: u32, shims: CoreutilsShims) -> Self {
         if self.coreutils_enabled {
@@ -1028,14 +1020,13 @@ impl Driver {
     /// The shim directory to put on a target's PATH, materialized on first use,
     /// or `None` when the toolbox is off for this driver.
     ///
-    /// Fallible on purpose. Degrading to `None` would run the target against the
-    /// host's utilities while its cache key claims heph's — a silently wrong
-    /// build, and the exact failure the version in that key exists to prevent.
+    /// A failure must not become `None`: the target would run without heph's
+    /// utilities while its cache key holds their version.
     fn coreutils_dir(&self) -> anyhow::Result<Option<&std::path::Path>> {
         let Some((_, shims)) = self.coreutils.as_ref() else {
-            // Configured on but never supplied is a host wiring bug, and the
-            // wrong thing to shrug off: the target would run against the host's
-            // utilities while nothing put heph's on its PATH.
+            // On in the config but never supplied is a bug in the host. Without
+            // this check the target would run without heph's utilities on its
+            // PATH, and nothing would say so.
             anyhow::ensure!(
                 !self.coreutils_enabled,
                 "`coreutils: true` is set but no shim directory was supplied to the \
@@ -1053,9 +1044,9 @@ impl Driver {
 
     /// Name the directories a target's `PATH` should end with.
     ///
-    /// The equivalent of the driver's `path:` option, for an embedder that
-    /// builds the driver directly rather than from config. A driver with none
-    /// gives its targets only their declared tools and heph's builtins — see
+    /// The equivalent of the driver's `path:` option, for code that builds the
+    /// driver directly and not from config. A driver with none gives its
+    /// targets only their declared tools and heph's builtins. See
     /// `docs/COREUTILS.md`.
     #[must_use]
     pub fn with_search_path(mut self, dirs: impl IntoIterator<Item = impl Into<String>>) -> Self {
@@ -1065,10 +1056,10 @@ impl Driver {
 
     /// The host's directories on the target's `PATH`.
     ///
-    /// For a test harness that needs a real `cat`/`sleep`/`printf` because it
-    /// is exercising the engine or process plumbing rather than `PATH` policy.
-    /// Spelled out per harness rather than defaulted, so anything depending on
-    /// the host says so.
+    /// For the fallback shell, and for a test harness that needs a real
+    /// `cat`/`sleep`/`printf` because it tests the engine or processes and not
+    /// `PATH`. It is never the default, so whatever depends on the host says
+    /// so.
     #[must_use]
     pub fn with_host_path(self) -> Self {
         self.with_search_path(["/usr/local/bin", "/usr/bin", "/bin"])
@@ -1076,19 +1067,19 @@ impl Driver {
 
     /// The absolute path of the shell this driver wraps commands in.
     ///
-    /// Resolved on the **ambient** `PATH` — the environment heph itself was
-    /// launched in — and spawned by absolute path, so the shell starts even
-    /// though the target's own `PATH` has no host directories on it. The two
-    /// are deliberately different things: the shell is the driver's
-    /// implementation detail, while everything the recipe runs *inside* it must
-    /// come from a declared tool or a builtin.
+    /// Resolved on the **ambient** `PATH`, the one heph itself was launched
+    /// with, and spawned by absolute path. So the shell starts although the
+    /// target's own `PATH` has no host directories on it. The shell belongs to
+    /// the driver. Everything the recipe runs inside it must come from a
+    /// declared tool or a builtin.
     ///
-    /// Two things this must never extend to. The `exec` driver's `argv[0]` is
-    /// the target's own command, and resolving that ambiently would hand back
-    /// the entire hole this change closes. And a target under a *runner* runs
-    /// somewhere else entirely — a container has its own filesystem, where a
-    /// path resolved from heph's `PATH` does not exist — so the caller only
-    /// reaches here for a local spawn.
+    /// Two cases must never get here:
+    ///
+    /// - The `exec` driver's `argv[0]`. It is the target's own command, and
+    ///   resolving it on heph's `PATH` would let a target run any host tool it
+    ///   did not declare.
+    /// - A target under a runner. Its command may run on another filesystem,
+    ///   such as a container's, where a path from heph's `PATH` does not exist.
     fn resolve_shell(&self, run: Vec<String>) -> anyhow::Result<Vec<String>> {
         let Some((program, rest)) = run.split_first() else {
             return Ok(run);
@@ -1112,18 +1103,17 @@ impl Driver {
     }
 
     /// A sandbox directory holding only the shell this driver spawned the
-    /// target with, for the target's `PATH` — or `None` unless this is the
-    /// `bash` driver spawning locally. Not `exec`, even under `--shell` where
-    /// heph does wrap it in bash: the recipe there is the target's own argv,
-    /// which never ran in a shell. Not under a runner, whose environment
-    /// supplies its own.
+    /// target with, for the target's `PATH`. `None` unless this is the `bash`
+    /// driver spawning locally. `exec` gets none, even under `--shell`, where
+    /// heph does wrap it in bash: its recipe is the target's own argv, which
+    /// never runs in a shell in a build. A runner's environment supplies its
+    /// own shell.
     ///
-    /// The recipe runs inside that shell already, so a nested `bash` (a
-    /// `bash -c`, a `#!/usr/bin/env bash` script) reaches the very binary
-    /// running it and nothing else: the host's other directories stay off
-    /// `PATH`. It goes in the suffix, behind the target's tools and the
-    /// environment (ahead of the builtins, which have no `bash`), so a target
-    /// that declares its own `bash` gets that one.
+    /// With it, a nested `bash` (a `bash -c`, a `#!/usr/bin/env bash` script)
+    /// reaches the binary that already runs the recipe, and nothing else of the
+    /// host is on `PATH`. It goes in the suffix, behind the target's tools and
+    /// the environment and ahead of the builtins, which have no `bash`. So a
+    /// target that declares its own `bash` gets that one.
     fn shell_bin_dir(
         &self,
         sandbox_dir: &std::path::Path,
@@ -1150,9 +1140,8 @@ impl Driver {
         Ok(Some(dir))
     }
 
-    /// The toolbox identity that reaches a target's cache key, or `None` when it
-    /// is off — in which case nothing is hashed at all, so a workspace that
-    /// never turns this on keeps the keys it has today.
+    /// The toolbox identity that reaches a target's cache key. `None` when the
+    /// toolbox is off, and then nothing is hashed for it.
     fn coreutils_version(&self) -> Option<u32> {
         self.coreutils.as_ref().map(|(version, _)| *version)
     }
@@ -1164,20 +1153,20 @@ impl Driver {
     fn def_hash(&self, def: &TargetDef, label: impl Fn() -> String) -> Vec<u8> {
         let mut h = DebugHasher::new(Xxh3Default::new(), label);
         def.hash(&mut h);
-        // The builtin utilities sit on this target's PATH without being
-        // declared, and nothing can tell which of them a shell command will
-        // invoke without parsing it — so the whole toolbox's identity goes
-        // in, or a heph upgrade that changes `cp` would keep serving
-        // artifacts the old one built. Hashed only when the toolbox is on,
-        // so a workspace that leaves it off keeps every key it has today.
-        // An entrypoint gets the toolbox too (behind the caller's PATH), so
-        // its never-cached def says so like any other.
+        // The builtin utilities are on this target's PATH without being
+        // declared, and heph cannot tell which of them a shell command runs. So
+        // the version of the whole toolbox goes in. Without it, a heph upgrade
+        // that changes `cp` would keep serving artifacts the old one built.
+        // Hashed only when the toolbox is on, so it moves no key of a
+        // workspace that leaves it off. An entrypoint gets the toolbox too,
+        // behind the caller's PATH, so its def hash holds it although that def
+        // is never cached.
         if let Some(version) = self.coreutils_version() {
             "coreutils".hash(&mut h);
             version.hash(&mut h);
-            // `tmpl` is one of those utilities, and what it renders is a
-            // function of the template renderer too — the same dependency
-            // the `template` driver's own def hash carries.
+            // `tmpl` is one of those utilities, and its output also depends on
+            // the template renderer. The `template` driver's def hash holds
+            // the same version.
             "tmpl".hash(&mut h);
             htemplate::TEMPLATE_FORMAT_VERSION.hash(&mut h);
         }
@@ -1192,8 +1181,8 @@ fn spec_path_to_target_path(
     pkg: &hmodel::htpkg::PkgBuf,
     codegen: &CodegenMode,
 ) -> anyhow::Result<Path> {
-    // The join would re-root `/tmp/o` to `<pkg>/tmp/o`, which the run never
-    // writes, and the target failed only after running, on an `lstat` (OPT-27).
+    // The join would turn `/tmp/o` into `<pkg>/tmp/o`, which the run never
+    // writes. The target would then fail only after its run, on an `lstat`.
     if raw.starts_with('/') {
         anyhow::bail!(
             "{} is absolute; outputs are relative to the package",
@@ -1229,20 +1218,18 @@ fn decode_path(opts: &hplugin::config::Options) -> anyhow::Result<Vec<String>> {
 
 /// `coreutils:` puts heph's builtin utilities on every target's PATH.
 ///
-/// **On by default.** The point of shipping them is that a recipe behaves the
-/// same on Linux and macOS without anyone opting in; a toolbox nobody enables
-/// fixes nothing. `coreutils: false` is the escape hatch for a workspace that
-/// genuinely wants the host's tools, and opting out is itself folded into the
-/// def hash, so it is a cache-visible decision rather than a silent one.
+/// **On by default**, so a recipe behaves the same on Linux and macOS.
+/// `coreutils: false` is for a workspace that wants the host's tools. The def
+/// hash holds the toolbox only when it is on, so turning it off moves the key.
 fn decode_coreutils(opts: &hplugin::config::Options) -> anyhow::Result<bool> {
     Ok(hplugin::config::decode_opt(opts, "exec/bash/sh driver", "coreutils")?.unwrap_or(true))
 }
 
 /// The workspace-wide default runner, from `options.runner`.
 ///
-/// Unlike its sibling `path` — which reaches the child's `PATH` and, today,
-/// no def hash at all — this must be indistinguishable from an explicit
-/// per-target `runner =` by the time `parse` is done. See `Driver::default_runner`.
+/// After `parse` it must look the same as an explicit per-target `runner =`,
+/// and so reach the cache key: see `Driver::default_runner`. The `path` option
+/// does not: it reaches the child's `PATH` but no def hash.
 fn decode_runner(opts: &hplugin::config::Options) -> anyhow::Result<Option<String>> {
     let runner: Option<String> =
         hplugin::config::decode_opt(opts, "exec/bash/sh driver", "runner")?;
@@ -1250,7 +1237,7 @@ fn decode_runner(opts: &hplugin::config::Options) -> anyhow::Result<Option<Strin
 }
 
 /// The output half of a build target's `--shell`: copies the PTY to the
-/// terminal with no log and no redaction (R22), and applies each live window
+/// terminal with no log and no redaction, and applies each live window
 /// size to the master, where the kernel signals the tool.
 async fn pty_session_output(
     mut source: impl tokio::io::AsyncRead + Unpin,
@@ -1305,8 +1292,8 @@ async fn pty_session_output(
                     // when wired to a tty).
                     let flushed = out.flush().await;
                     // `tokio::io::stdout` buffers, so a rejected write usually
-                    // surfaces at the flush rather than at `write_all` — take
-                    // whichever failed.
+                    // fails at the flush and not at `write_all`. Take whichever
+                    // failed.
                     if let Err(error) = wrote.and(flushed) {
                         dropped_bytes = dropped_bytes.saturating_add(n);
                         first_loss.get_or_insert(error);
@@ -1315,8 +1302,8 @@ async fn pty_session_output(
             }
         }
     }
-    // Not `SinkLoss`: there is no log.txt to send the reader to. See it for why
-    // this is said at all.
+    // Not `SinkLoss`, whose message names the log.txt: a session has none.
+    // `SinkLoss` says why the loss must be reported.
     if let Some(error) = first_loss {
         tracing::warn!(
             addr,
@@ -1330,9 +1317,8 @@ async fn pty_session_output(
 
 /// Write a redactor's held-back tail to the log and the sink.
 ///
-/// Shared by every exit from a tee loop — EOF *and* a read error — because a tail
-/// that is not flushed is output that silently disappears, which is the failure
-/// [`SinkLoss`] exists to make visible.
+/// A tee loop must call it when its stream ends. Otherwise the last bytes of the
+/// target's output are lost, and nothing says so.
 async fn flush_redacted(
     redactor: &mut Option<redact::Redactor>,
     log: Option<&Arc<std::sync::Mutex<std::fs::File>>>,
@@ -1360,17 +1346,15 @@ async fn flush_redacted(
 
 /// Output the sink refused, and why.
 ///
-/// The sink write used to be `drop(out.write_all(..).await)`. When it failed,
-/// the target's output vanished from the user's terminal while `log.txt` kept
-/// every byte — the two disagreed and nothing anywhere said why. That is how a
-/// non-blocking stdout (see `tui::tty`, where the bug was) went unnoticed long
-/// enough to read as a flaky test: `EAGAIN` on a full terminal queue is a
-/// *silent* truncation, and it only shows up under output large enough to fill
+/// A sink write that fails must be reported. Otherwise output is missing from the
+/// user's terminal while `log.txt` holds every byte, and nothing says why. One
+/// cause is a non-blocking stdout (see `tui::tty`): a write to a full terminal
+/// queue fails with `EAGAIN`, and only when the output is large enough to fill
 /// the queue.
 ///
-/// Counting is per-chunk, not per-byte: `write_all` does not report how far it
-/// got before failing, so the whole chunk in flight is charged. The number is a
-/// floor on what the terminal missed, and is reported as such.
+/// Counting is per chunk, not per byte: `write_all` does not report how far it
+/// got before it failed, so the whole chunk counts. The warning calls the number
+/// a minimum.
 #[derive(Default)]
 struct SinkLoss {
     dropped_bytes: usize,
@@ -1385,9 +1369,8 @@ impl SinkLoss {
         }
     }
 
-    /// Report once, at the end, rather than per failing chunk: the failure is
-    /// almost always the same error repeating for every chunk that follows, and
-    /// a warning per 8 KiB would bury the run's real output.
+    /// Report once, at the end. The same error almost always repeats for every
+    /// later chunk, and a warning per 8 KiB would hide the run's real output.
     fn finish(self, addr: &str, stream: &str) {
         if let Some(error) = self.first {
             tracing::warn!(
@@ -1406,40 +1389,33 @@ impl SinkLoss {
 /// Tee chunks from a [`proc_exec::OutputReader`] into the log file and the
 /// per-stream TUI sinks. Used in non-PTY mode, where the child's stdout and
 /// stderr pipes are drained on dedicated `std::thread`s (inside `proc_exec`
-/// on macOS) and surfaced to async-land over one `std::sync::mpsc`.
+/// on macOS) and reach this task over one `std::sync::mpsc`.
 ///
-/// **One reader, both streams, one loop.** The obvious shape — a tee per
-/// stream under `tokio::join!` — is wrong on macOS: `OutputReader::recv`
-/// parks the worker in `block_in_place`, so whichever tee is polled first
-/// owns the task until the child exits and the other stream is never read.
-/// Its chunks pile up in the drain channel and nothing reaches `log.txt` or
-/// the TUI until the target finishes. A build that is quiet on stdout and
-/// chatty on stderr — a compile — is the common case, so that was the common
-/// case. Merging the two streams into a single receiver makes fairness
-/// automatic rather than something the scheduler has to arrange.
+/// **One loop reads both streams.** One tee per stream under `tokio::join!`
+/// does not work on macOS: `OutputReader::recv` parks the worker in
+/// `block_in_place`, so the tee that is polled first keeps the task until the
+/// child exits, and the other stream is not read. For a compile, which writes
+/// little on stdout and much on stderr, nothing would reach `log.txt` or the
+/// TUI until the target finished.
 ///
-/// It also keeps `log.txt` from holding one stream's entire output followed by
-/// the other's: chunks are appended in the order this loop receives them. That
-/// is **not** the order the child wrote them in. The two pipes are drained by
-/// two threads, so each stream keeps its own order, but which of two chunks
-/// written close together on different streams lands first is a race: a
-/// compiler's `error:` line on stderr can land after the summary it printed
-/// on stdout. Keeping the streams apart is deliberate (error-reporting spec,
-/// U18); `docs/EXEC_RUNNERS.md` documents the interleaving.
+/// `log.txt` holds the chunks in the order this loop receives them. That is
+/// **not** always the order the child wrote them in. Two threads drain the two
+/// pipes, so each stream keeps its own order, but two chunks written close
+/// together on different streams race. A compiler's `error:` line on stderr
+/// can land after the summary it printed on stdout. heph does not merge the
+/// streams to prevent this; `docs/EXEC_RUNNERS.md` documents the interleaving.
 ///
-/// **Absorption is timed.** The child is throttled whenever this loop is
-/// slower than the child writes — on macOS by the bounded drain channel, on
-/// Linux by the 64 KiB kernel pipe. Backpressure is the design, but a
-/// throttled target is otherwise indistinguishable from a slow one, so the
-/// time is accumulated per stream and reported against the target's address.
-/// Measuring here rather than in the drain is what makes the diagnostic name
-/// a target and cover both platforms with no `cfg`.
+/// **The writes are timed.** The child is paused whenever this loop is slower
+/// than the child writes: on macOS by the bounded drain channel, on Linux by
+/// the 64 KiB kernel pipe. That is by design, but a paused target looks the
+/// same as a slow one. So the time is added up per stream and reported with
+/// the target's address. It is measured here and not in the drain, because
+/// here the address is known and both platforms share the code.
 ///
-/// `stdout_bytes`/`stderr_bytes` mirror `tee_stream`'s `bytes_read`: a
-/// post-wait drain timeout reports how much of each stream it actually got
-/// before giving up, rather than just "it timed out".
+/// `stdout_bytes`/`stderr_bytes` count what was read, so that a drain timeout
+/// after the child's exit can report how much of each stream arrived.
 ///
-/// `log` is `None` under `log_capture`: the sinks *are* the log then, and the
+/// `log` is `None` under `log_capture`: the sinks are the log then, and the
 /// host scrubs them, so `needles` is `None` too.
 #[expect(
     clippy::too_many_arguments,
@@ -1461,9 +1437,8 @@ async fn tee_output<'io>(
     let Some(mut reader) = reader else { return };
     let mut absorbed = SinkCost::default();
     let (mut lost_stdout, mut lost_stderr) = (SinkLoss::default(), SinkLoss::default());
-    // One redactor per stream, never one shared. The held-back tail is a
-    // property of *this* byte sequence; running both streams through one buffer
-    // would splice them together.
+    // One redactor per stream: it holds back the tail of one byte sequence, so
+    // a shared one would join the two streams together.
     let (mut red_out, mut red_err) = (
         needles.clone().map(redact::Redactor::new),
         needles.map(redact::Redactor::new),
@@ -1472,20 +1447,17 @@ async fn tee_output<'io>(
         let (stream, chunk) = match reader.recv().await {
             Ok(Some(c)) => c,
             Ok(None) => {
-                // Flush both redactors' held-back tails, or the last bytes of a
-                // target's output disappear. A refused write is recorded rather
-                // than dropped, for the same reason every other sink write here
-                // is — see [`SinkLoss`].
+                // Without this, the last bytes of a target's output are lost.
                 flush_redacted(&mut red_out, log.as_ref(), &mut stdout, &mut lost_stdout).await;
                 flush_redacted(&mut red_err, log.as_ref(), &mut stderr, &mut lost_stderr).await;
                 break;
             }
-            // One reader now carries both streams, so treating a read error as
-            // EOF would stop teeing the *other* stream too — `log.txt` would
-            // truncate with no note, and dropping the reader would SIGPIPE the
-            // child, failing the target for a reason unrelated to the cause.
-            // The failed stream has already retired itself (its drain dropped
-            // its sender / `close(id)` ran), so the survivor runs on.
+            // A read error is not EOF, because the reader carries both streams.
+            // To stop here would truncate the other stream in `log.txt` without
+            // a note, and dropping the reader would SIGPIPE the child, which
+            // fails the target for an unrelated reason. The failed stream is
+            // already closed (its drain dropped its sender, or `close(id)`
+            // ran), so the loop goes on with the other one.
             Err(e) => {
                 tracing::warn!(
                     addr,
@@ -1501,7 +1473,8 @@ async fn tee_output<'io>(
             proc_exec::StreamId::Stderr => stderr_bytes,
         };
         bytes_counter.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
-        // Scrubbed before the log write — see `tee_stream`.
+        // Scrubbed before the log write: the log can reach the cache and the
+        // reports, so a secret must not get into it.
         let redactor = match stream {
             proc_exec::StreamId::Stdout => red_out.as_mut(),
             proc_exec::StreamId::Stderr => red_err.as_mut(),
@@ -1523,7 +1496,7 @@ async fn tee_output<'io>(
             // Flush immediately so an interactive consumer sees each chunk
             // as it appears rather than at process exit.
             let flushed = out.flush().await;
-            // Same silent-truncation trap as the PTY path — see [`SinkLoss`].
+            // A failed write must be reported: see [`SinkLoss`].
             if let Err(e) = wrote.and(flushed) {
                 match stream {
                     proc_exec::StreamId::Stdout => &mut lost_stdout,
@@ -1549,9 +1522,6 @@ async fn tee_output<'io>(
 
 /// Cumulative time a target spent blocked while heph wrote the target's own
 /// output, per stream.
-///
-/// Split out of [`tee_output`] so the hot loop stays a loop: `record` is two
-/// adds and a compare per chunk.
 #[derive(Default)]
 struct SinkCost {
     stdout: std::time::Duration,
@@ -1559,16 +1529,16 @@ struct SinkCost {
     warned: bool,
 }
 
-/// How much accumulated blocked time makes a target *demonstrably* throttled
-/// by heph rather than slow on its own work. High enough that a chatty
-/// compile writing to a file never trips it; low enough to catch a genuinely
-/// stuck sink while the run is still going.
+/// How much accumulated blocked time shows that heph slows a target down, and
+/// not the target's own work. High enough that a compile with much output,
+/// written to a file, never reaches it. Low enough to report a stuck sink while
+/// the run is still going.
 const SINK_STALL_WARN: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl SinkCost {
-    /// Add this chunk's cost. Returns `true` exactly once — on the chunk that
-    /// takes the *combined* cost past [`SINK_STALL_WARN`]. Separated from the
-    /// emission so the threshold is testable without a subscriber.
+    /// Add this chunk's cost. Returns `true` exactly once, on the chunk that
+    /// takes the combined cost of both streams to [`SINK_STALL_WARN`]. The
+    /// caller logs the warning, so a test needs no subscriber.
     #[must_use]
     fn record(&mut self, stream: proc_exec::StreamId, elapsed: std::time::Duration) -> bool {
         let slot = match stream {
@@ -1583,8 +1553,8 @@ impl SinkCost {
         true
     }
 
-    /// Always reported, threshold crossed or not — the number is the answer to
-    /// "why did that target take so long", and it only exists here.
+    /// Always reported, also below the threshold: the number can explain why a
+    /// target took so long, and it only exists here.
     fn finish(&self, addr: &str) {
         let total = self.stdout.saturating_add(self.stderr);
         if self.warned {
@@ -1609,9 +1579,9 @@ impl SinkCost {
 }
 
 /// PTY-mode stdin pump: copies bytes from the parent's stdin (TtyReader or
-/// similar) into the PTY master via `AsyncPty`. Uses tokio `io::copy` since
-/// `AsyncPty` is a normal tokio AsyncWrite over an `AsyncFd` — `EVFILT_READ`
-/// / `EVFILT_WRITE` wake reliability is fine on macOS.
+/// similar) into the PTY master via `AsyncPty`. Uses tokio `io::copy`, because
+/// `AsyncPty` is a normal tokio AsyncWrite over an `AsyncFd`, and
+/// `EVFILT_READ`/`EVFILT_WRITE` wakes are reliable for it on macOS.
 async fn pump_stdin_pty(
     mut src: &mut (dyn tokio::io::AsyncRead + Send + Sync + Unpin),
     mut sink: hproc::pty::AsyncPty,
@@ -1628,27 +1598,18 @@ async fn pump_stdin_pty(
 /// Await `io` for up to [`proc_exec::DRAIN_DEADLINE`], reporting how long it
 /// actually took and whether the deadline elapsed.
 ///
-/// By the time this runs the child has already exited, so anything it wrote is
-/// already read or sitting in the pipe — `io` arriving late means something
-/// else (typically a surviving descendant sharing the same stdout/stderr fd)
-/// still holds the write end open. The caller warns in that case rather than
-/// silently discarding the timeout, so a truncated log.txt tail is diagnosable
-/// instead of vanishing unremarked — mirroring `proc_exec`'s own abandonment
-/// log, whose window this now shares.
+/// The child has already exited when this runs, so all it wrote is already read
+/// or in the pipe. If `io` is late, something else still holds the write end
+/// open, typically a surviving descendant with the same stdout/stderr fd. The
+/// caller then logs a warning, so a truncated `log.txt` tail has an
+/// explanation.
 ///
-/// **The deadline is `proc_exec`'s, not a local number.** It was an
-/// independent 50 ms, which is not a bound on "a descendant is holding the
-/// pipe" — it is a bound on *how promptly this task gets polled after the EOF
-/// wake*, and under a burst of short-lived targets that loses the race
-/// routinely. A `go` std build (a few hundred `sh -c 'mv …'` targets, each a
-/// couple of milliseconds and silent) produced tens of these warnings per
-/// couple of minutes with `stdout_bytes=0 stderr_bytes=0` — a `mv` forks
-/// nothing, so there was never a descendant to abandon. Each false positive
-/// cost that target 50 ms and, worse, abandoned the tee of a target whose
-/// stderr is the only diagnostic it will ever produce. `DRAIN_DEADLINE` is
-/// the window `proc_exec` already documents as the one knob for this, and
-/// spending it only lengthens the genuinely-stuck case, which is a bug you
-/// want to see.
+/// **The deadline is `proc_exec`'s own, and must not be a shorter local one.** A
+/// short deadline, such as 50 ms, measures how soon this task is polled after
+/// the EOF wake, not whether a descendant holds the pipe. With hundreds of
+/// short targets at once it expires for targets that have no descendant. Each
+/// false timeout abandons the tee, and may lose the only stderr the target
+/// wrote. The longer deadline costs time only when the pipe really is held.
 ///
 /// Returns `(waited, timed_out)`. `timeout` polls the inner future before the
 /// delay, so a drain that lands exactly on the deadline still counts as
@@ -1663,46 +1624,35 @@ async fn drain_bounded(io: impl std::future::Future<Output = ()>) -> (std::time:
 
 /// Pump bytes from an async source into a [`proc_exec::StdinPump`].
 ///
-/// **The write runs on its own task, and that is load-bearing.** On macOS
-/// `StdinPump::write_all` is a synchronous `write` under `block_in_place`,
-/// which blocks — not `Pending` — once the child's 64 KiB stdin pipe fills
-/// and the child is not reading. Sharing a task with [`tee_output`] would
-/// then close a cycle with no participant able to break it: the tee stops
-/// draining, the bounded drain channel fills, the child blocks in `write(2)`
-/// on its *output*, so it never gets as far as reading the input we are
-/// blocked writing. (Before the drain was bounded this healed by luck — the
-/// child could still run to completion into an unbounded buffer and exit,
-/// giving our write `EPIPE`.)
+/// **The write must run on its own task.** On macOS `StdinPump::write_all` is a
+/// synchronous `write` under `block_in_place`. Once the child's 64 KiB stdin
+/// pipe is full and the child does not read, it blocks the task instead of
+/// returning `Pending`. On the task of [`tee_output`] that is a deadlock: the
+/// tee stops draining, the bounded drain channel fills, and the child blocks in
+/// `write(2)` on its output. So the child never reads the input that this write
+/// waits for.
 ///
-/// `src` is borrowed from the request and cannot be spawned, but the pump is
-/// `'static`, so the split goes the other way: the borrowed reader stays on
-/// this task and hands bytes to the spawned writer over a channel. Linux is
-/// unaffected either way — its pump is a genuine `AsyncWrite` — but it runs
-/// the same code so the two backends keep one shape.
+/// `src` is borrowed from the request, so it cannot move to a spawned task. It
+/// stays on this task and sends its bytes over a channel to the spawned writer.
+/// Linux has a true `AsyncWrite` pump and no such deadlock, but both platforms
+/// run the same code.
 ///
-/// Reproduced and covered by
-/// `tests::test_run_slow_sink_does_not_deadlock_with_concurrent_stdin`: a
-/// child that writes past the drain bound before reading stdin, against a
-/// sink paced slower than it can drain, hangs indefinitely with the write
-/// inlined on this task and completes once it is spawned. An earlier attempt
-/// to build this reproducer (512 KiB of stdin into a child writing 4 MiB of
-/// output, no artificial sink delay) did not wedge — the missing ingredient
-/// was a consumer slow enough to leave the drain channel genuinely full,
-/// which a real terminal or a loaded TUI can be and an in-memory `Vec` sink
-/// never is.
+/// `tests::test_run_slow_sink_does_not_deadlock_with_concurrent_stdin` covers
+/// this. The deadlock needs a sink slow enough to keep the drain channel full.
+/// A real terminal or a loaded TUI can be that slow; an in-memory `Vec` never
+/// is.
 async fn pump_stdin(
     src: &mut (dyn tokio::io::AsyncRead + Send + Sync + Unpin),
     mut sink: proc_exec::StdinPump,
     cancel: tokio::sync::oneshot::Receiver<()>,
 ) {
     use tokio::io::AsyncReadExt;
-    // Small: this is a keystroke relay, and a deep queue would only delay the
-    // EOF that `shutdown` below turns into the child's end-of-input.
+    // Small: this carries keystrokes, and a long queue would only delay the
+    // EOF that `shutdown` below sends to the child.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
-    // Deliberately not awaited. If the child never reads its stdin this task
-    // stays parked in `write` until the child exits and the pipe gives it
-    // `EPIPE` — joining it here would drag that park back onto the tee's task,
-    // which is the whole thing we are avoiding.
+    // Do not join this task. If the child never reads its stdin, the task stays
+    // blocked in `write` until the child exits and the pipe returns `EPIPE`. A
+    // join here would block the tee's task for as long.
     tokio::spawn(async move {
         while let Some(chunk) = rx.recv().await {
             if sink.write_all(&chunk).await.is_err() {
@@ -1749,11 +1699,10 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
 
     fn schema(&self) -> hplugin::driver::DriverSchema {
         hplugin::driver::DriverSchema {
-            // Per driver, not per spec: `exec` and `bash` share one spec type and
-            // disagree about exactly one field. `#[derive(Spec)]` reports `true`
-            // because `run` is a `Deferred`, and bash overrides it — which is
-            // also what makes the host refuse a reference before bash's own
-            // parse ever sees one.
+            // Per driver, not per spec: `exec` and `bash` share one spec type,
+            // for which `#[derive(Spec)]` reports `true` because `run` is a
+            // `Deferred`. When this is `false`, the host refuses a reference
+            // before the driver's own parse.
             accepts_deferred: self.run_is_deferrable,
             ..spec::TargetSpec::schema()
         }
@@ -1780,8 +1729,8 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             entrypoint_mode::refuse_fields(&req.target_spec.config, &addr, &self.name)?;
             let spec = spec::TargetSpec::from(&req.target_spec.config)
                 .with_context(|| format!("the entrypoint `{}` target {addr}", self.name))?;
-            // exec has no shell to expand `$SRC_x` in its argv (R19); bash
-            // expands it natively.
+            // exec has no shell to expand `$SRC_x` in its argv; bash expands
+            // it itself.
             if !self.wraps_in_shell {
                 entrypoint_mode::refuse_literal_closure_vars(&spec.run, &addr)?;
             }
@@ -1803,10 +1752,9 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             spec::TargetSpec::from(&req.target_spec.config)?
         };
         let is_entrypoint = spec.entrypoint;
-        // Belt and braces with the host's whole-driver gate: the host refuses a
-        // reference for a driver whose schema says no, and this catches the same
-        // mistake if a driver is ever constructed outside that path. Named at the
-        // element, because a multi-line bash `run` is otherwise a hunt.
+        // The host already refuses a reference for a driver whose schema does not
+        // accept one. This check covers a driver that is used without the host.
+        // The error names the element, which is hard to find in a long `run`.
         if !self.run_is_deferrable {
             for (i, r) in spec.run.iter().enumerate() {
                 hplugin::htspec::reject_deferred_reference(r.raw())
@@ -1820,8 +1768,8 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             }
         }
 
-        // H7: a build can read each of these and no `hashin` holds them, so
-        // its output is not a function of its `hashin`.
+        // A build can read each of these and no `hashin` holds them, so its
+        // output is not a function of its `hashin`.
         if spec.cache.dependents_key == hplugin::driver::targetdef::DependentsKey::Hashin {
             for (field, set) in [
                 ("runtime_deps", !spec.runtime_deps.is_empty()),
@@ -1844,8 +1792,8 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
         let read_only_groups: std::collections::HashSet<String> =
             spec.read_only_deps.iter().cloned().collect();
 
-        // Each named as its option, so a bad address's diagnostic points at
-        // that option of the declaring call (D3).
+        // Each call names its option, so the error for a bad address points at
+        // that option of the declaring call.
         use hplugin::htspec::OptionContext;
         let dep_inputs = build_dep_inputs(
             &pkg,
@@ -1888,16 +1836,16 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
         // repeated one refused; see `scratch::inputs`.
         let scratch_inputs = hdriver_support::scratch::inputs(&spec.scratch, &pkg)?;
 
-        // Credential references. The same `hashed: false, runtime: false` edge a
-        // scratch uses, told apart by its annotation — and for a sharper reason
-        // than scratch's; see `credential::inputs`.
+        // Credential references: the same `hashed: false, runtime: false` edge a
+        // scratch uses, told apart by its annotation. See `credential::inputs`
+        // for why nothing about them may be hashed.
         let credential_inputs = hdriver_support::credential::inputs(&spec.credentials, &pkg)?;
 
         let tool_inputs = build_tool_inputs(&pkg, spec.tools)?;
         let tool_group_inputs = grouped(&tool_inputs);
         // `"*"` is a wildcard: pass through every host env var. Snapshotted at
-        // parse time and hashed like any other pass_env (so the input hash
-        // captures the whole environment — only use it on uncached targets).
+        // parse and hashed like any other pass_env, so the key holds the whole
+        // environment. It is only useful on uncached targets.
         // A name listed beside `"*"` is passed as named, so the one name the
         // wildcard leaves out (`HEPH_TOOLS_DIR`) is still checked when written.
         let named = spec
@@ -1911,10 +1859,11 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             named.collect()
         };
 
-        // `pass_env` by its hashed snapshot: what the host passes is what would
-        // be replaced, `"*"` included, and a name the host starts exporting
-        // moves the def hash, so this check sees it. `apply_transitive` checks
-        // again once a dependency's tools and env have joined.
+        // Checks the hashed `pass_env` snapshot, `"*"` included, because heph
+        // would replace the values the host passes. When the host starts to
+        // export a name, the def hash moves and this check runs again.
+        // `apply_transitive` repeats it once a dependency's tools and env have
+        // joined.
         check_tool_root_keys(&req.target_spec.addr, &tool_group_inputs, || {
             spec.env
                 .keys()
@@ -1932,8 +1881,6 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
                 )
         })?;
 
-        // Built before the def hash — `outputs` and `support_files` are part of
-        // the hashed def, so they have to exist by the time we hash it.
         let output_groups = spec
             .outputs
             .iter()
@@ -1952,20 +1899,20 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             .iter()
             .map(|p| spec_path_to_target_path(p, &pkg, &CodegenMode::None))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        // A set: no run is shown their order, so it moves no key. That of
-        // `out` does, since `$OUT` lists a group's paths as declared.
+        // Sorted, because no run is shown their order, so it must not move a
+        // key. The order of `out` does move it: `$OUT` lists a group's paths as
+        // declared.
         support_files.sort_by(|a, b| kind_and_text(&a.content).cmp(&kind_and_text(&b.content)));
 
-        // Never on exec's own def: it reaches no hash, no env, argv or LIST
-        // file, and no sandbox mkdir (D19). Only the engine's def carries it.
+        // Only the engine's def carries it, never exec's own. So it reaches no
+        // hash, no env, argv or LIST file, and no directory is created for it
+        // in the sandbox.
         let failure_outputs = spec::failure_outputs(&spec.failure_out, pkg.as_str())?;
 
         // Per-target field wins, then the driver's workspace-wide default.
-        // `"local"` is the explicit opt-out — the one value that is not an
-        // address, so a per-package override of a workspace default can be
-        // spelled without inventing a second knob. An entrypoint takes neither:
-        // `runner` was refused above, and the default is for sandboxed
-        // targets (D24).
+        // `"local"` opts a target out of that default. It is the one value that
+        // is not an address. An entrypoint takes neither: `runner` was refused
+        // above, and the default is for sandboxed targets.
         let (runner_spec, from_default) = if is_entrypoint {
             (None, true)
         } else if spec.runner.is_empty() {
@@ -1984,19 +1931,17 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
                          literal \"local\"; got {raw:?}"
                     )
                 })?;
-                // A runner target written with the `exec`/`bash` driver would
-                // otherwise inherit the workspace-wide default and become its
-                // own runner — the headline configuration cycling on the very
-                // first build. Only the *implicit* default is excluded: an
-                // explicit `runner = <self>` is a mistake the author made and
-                // must surface as the dependency cycle it is, not be silently
-                // turned into a local spawn.
+                // Without this, a default runner target written with the
+                // `exec`/`bash` driver would be its own runner, and the first
+                // build would fail on the cycle. Only the default is skipped.
+                // An explicit `runner = <self>` is the author's mistake, and
+                // must fail as a dependency cycle instead of running locally.
                 //
-                // This is what `parse` can see. A runner target whose own
-                // *dependencies* are exec targets still needs an explicit
-                // `runner = "local"`; without one it gets a CycleError rather
-                // than a hang, because the runner is a hashed Input and the
-                // engine's synchronous cycle check covers it.
+                // `parse` can see no further than this. If the dependencies of
+                // a runner target are exec targets, they still need an explicit
+                // `runner = "local"`. Without it they get a CycleError and not
+                // a hang: the runner is a hashed Input, which the engine's
+                // synchronous cycle check covers.
                 if from_default && target.r#ref == req.target_spec.addr {
                     None
                 } else {
@@ -2005,8 +1950,8 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             }
         };
 
-        // hashed + NOT runtime: the config keys the cache but never enters the
-        // sandbox. `runtime: false` also keeps `collect_transitive_deps` from
+        // Hashed but not runtime: the runner config is in the cache key but never
+        // in the sandbox. `runtime: false` also keeps `collect_transitive_deps` from
         // merging the runner target's own tools/deps/env into every consumer.
         let runner_input = runner.as_ref().map(|target| Input {
             dep_name: String::new(),
@@ -2044,8 +1989,8 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             .entrypoint
             .as_ref()
             .map(entrypoint_mode::EntrypointMode::engine_attribute);
-        // Never cached. The engine forces this again from the def's
-        // `entrypoint` (D43); saying it here too keeps `inspect def` honest.
+        // Never cached. The engine forces this too, from the def's `entrypoint`.
+        // It is set here so that `inspect def` shows it.
         let cache = if is_entrypoint {
             hplugin::driver::targetdef::CacheConfig::off()
         } else {
@@ -2084,14 +2029,14 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
                 pty: true,
                 hash,
                 // On the engine's def only, never on exec's `TargetDef`, so
-                // `Hash for TargetDef` cannot reach it (U5).
+                // `Hash for TargetDef` cannot reach it.
                 resources: spec.resources,
-                // Same: the engine enforces it, and no hash sees it.
+                // Not hashed either. The engine enforces it.
                 timeout: spec.timeout,
-                // Same again. To bash `${raed://a:b}` is the substring of
-                // `raed` at the offset `//a:b`, an arithmetic error whenever
-                // `raed` is set, so nobody means it. An `exec` program may mean
-                // anything by it.
+                // Not hashed either. To bash, `${raed://a:b}` is the substring
+                // of `raed` at the offset `//a:b`, an arithmetic error whenever
+                // `raed` is set, so it can only be a typo. To an `exec` program
+                // the same text can have a meaning.
                 strict_references: self.wraps_in_shell,
                 ..Default::default()
             },
@@ -2113,10 +2058,10 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             &mut xdef.dep_group_inputs,
             &mut xdef.runtime_dep_group_inputs,
         );
-        // A dependency's `transitive` tools may add groups, and its env names
-        // (a transitive `Pass` among them, whatever the host has). The
-        // target's own names, the `pass_env` snapshot included, are rechecked
-        // against the groups it now has.
+        // A dependency's `transitive` may add tool groups and env names. A
+        // transitive `Pass` counts even when the host does not set the name.
+        // The target's own names, the `pass_env` snapshot included, are checked
+        // again against all the groups.
         check_tool_root_keys(&def.addr, &xdef.tool_group_inputs, || {
             req.sandbox
                 .env
@@ -2154,11 +2099,11 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
                     }
                 }
                 EnvValue::Literal(v) => {
-                    // The host's walk covers the target's own config, not what a
-                    // dep hands down, so no reference here has an edge or an
-                    // allotment check (`${resource:…}` included): it would reach
-                    // the process as text, or `resolve` would call it a heph bug.
-                    // Refuse it as the author's instead.
+                    // The host resolves references in the target's own config,
+                    // not in what a dep hands down. So a reference here has no
+                    // edge, and `${resource:…}` no allotment check. It would
+                    // reach the process as text, or `resolve` would report a
+                    // heph bug. Refuse it as the author's mistake instead.
                     hplugin::htspec::reject_deferred_reference(&v)
                         .with_context(|| format!("transitive `env.{name}`"))?;
                     if env.hash {
@@ -2224,7 +2169,7 @@ impl Driver {
         }
     }
 
-    /// The `--shell` argv of a run that accepts args (E11): an interactive
+    /// The `--shell` argv of a run that accepts args: an interactive
     /// bash reading no config, with `init.sh` in args mode written for
     /// [`add_shell_env`] to start, and whose positional parameters are the
     /// caller's args (appended by the caller after `--`).
@@ -2268,17 +2213,17 @@ impl Driver {
         hcore::hmemoizer::set_phase("pluginexec:sandbox_setup");
         let mut rreq = req.request;
         // The caller's side of the run (cwd, base env, args, stdio). Default
-        // for every build; honoured field by field below, never by asking what
-        // kind of target this is (N8).
+        // for every build. The code below must look at each field, and never at
+        // what kind of target this is.
         let options = std::mem::take(&mut rreq.options);
         // The target's `timeout` runs from the spawn below to the process's
         // exit: everything before and after is heph's work, not the target's.
         let clock = std::mem::take(&mut rreq.clock);
         let def = rreq.target.def::<TargetDef>();
 
-        // Resolved here, by the host's map, and nowhere else — a driver that
-        // forgot would run the command with the reference text as an argument.
-        // `resolve` takes `&RunRequest`, so forgetting is a compile error.
+        // Resolved only here, with the host's values. Without it the command
+        // would get the text of the reference as an argument. A `Deferred` is
+        // not a `String`, so leaving this out does not compile.
         let resolved_run: Vec<String> = def
             .run
             .iter()
@@ -2287,7 +2232,7 @@ impl Driver {
         // A run that accepts args gets them appended to the command; bash's
         // inline `-c` form needs a `$0` first so they land in `"$@"`. In
         // `--shell` they are the shell's positional parameters instead, and
-        // its `run` appends them (E11).
+        // its `run` appends them.
         let caller_args: Vec<OsString> = match &options.args {
             None => Vec::new(),
             Some(args)
@@ -2309,16 +2254,13 @@ impl Driver {
             } else {
                 (self.wrap_run)(&rreq.sandbox_dir, &resolved_run)?
             };
-            // `argv[0]` is ours whenever we wrapped the command in a shell —
-            // either because this is the bash driver, or because shell mode
-            // wrapped an exec target.
+            // `argv[0]` is the driver's whenever the command is wrapped in a
+            // shell: by the bash driver, or by shell mode for an exec target.
             //
-            // Only for a *local* spawn, though. Under a runner the environment
-            // is the runner's, and an absolute path resolved from heph's own
-            // PATH is meaningless there: a container has its own filesystem,
-            // and `/nix/store/…/bash` does not exist inside it. The shell has
-            // to come from the environment the target actually runs in, which
-            // is exactly what naming a runner asks for.
+            // Only a local spawn resolves it on heph's PATH. Under a runner,
+            // the shell must come from the runner's environment. An absolute
+            // path from heph's PATH, such as `/nix/store/…/bash`, may not exist
+            // there: a container has its own filesystem.
             if def.runner.is_none() && (self.wraps_in_shell || shell) {
                 self.resolve_shell(wrapped)?
             } else {
@@ -2334,15 +2276,14 @@ impl Driver {
         if shell && let Ok(term) = std::env::var("TERM") {
             env.insert("TERM".to_string(), term);
         }
-        // The host directories are deliberately absent. A target sees its own
-        // tools and heph's builtins, and nothing else: a recipe that reaches for
-        // an undeclared host binary is reaching outside its cache key, and the
-        // failure should say so rather than silently succeed on one machine.
-        // `path:` names directories back for a workspace that needs them.
+        // No host directories by default: a target sees its own tools and heph's
+        // builtins. An undeclared host binary is in no cache key, so a recipe
+        // that uses one must fail instead of working on one machine only. The
+        // `path:` option adds directories for a workspace that needs them.
         //
         // A run with a base env (the caller's) takes its `PATH` from there
-        // instead: the target's tools still lead and the builtins still trail
-        // it, composed by `hexecrunner` below.
+        // instead. `hexecrunner` puts the target's tools before it and the
+        // builtins after it.
         if def.runner.is_none() && !self.search_path.is_empty() && options.base_env.is_none() {
             env.insert("PATH".to_string(), self.search_path.join(":"));
         }
@@ -2465,8 +2406,7 @@ impl Driver {
                 writeln!(list_f, "{file}")
                     .with_context(|| format!("write to dep list (group={group})"))?;
             }
-            // Explicit, so a failed write is an error rather than lost in
-            // `BufWriter`'s drop.
+            // Explicit, because the drop of a `BufWriter` ignores a failed write.
             list_f
                 .flush()
                 .with_context(|| format!("flush dep list (group={group})"))?;
@@ -2475,8 +2415,8 @@ impl Driver {
         // `$TOOL_<G>_ROOT` per group, set into `env` once passthrough is applied.
         let mut tool_roots: BTreeMap<String, std::collections::BTreeSet<PathBuf>> = BTreeMap::new();
         // `$HEPH_TOOLS_DIR`: the tree every tool is staged into. Every tool
-        // input carries `TOOLS_UNPACK_ROOT`, so every member agrees; one that
-        // does not is refused below rather than picked by group order.
+        // input carries `TOOLS_UNPACK_ROOT`, so all of them have the same tree.
+        // One that has another is refused below.
         let mut tools_dir: Option<PathBuf> = None;
         let tool_bin_dir = if !def.tool_group_inputs.is_empty() {
             let bin_dir = req.sandbox_dir.join("bin");
@@ -2492,14 +2432,14 @@ impl Driver {
             // staged path: never the order the tools are listed in, which the
             // cache key leaves out.
             //
-            // The tools of a group, and the outputs of each, are RunInputs
-            // sharing one origin_id; the bridge appends every one's file path
-            // to the same list file. The engine holds each output to 1 file: at link
-            // (engine/link.rs) when its declaration counts them, else at run
-            // over its artifacts (`Engine::inputs_result_exec`).
+            // The tools of a group, and the outputs of each, are RunInputs that
+            // share one origin_id. The file path of every one is in the same
+            // list file. The engine makes sure that each output is one file: at
+            // link (engine/link.rs) when its declaration says how many it has,
+            // else at run from its artifacts (`Engine::inputs_result_exec`).
             let mut linked: HashMap<OsString, String> = HashMap::new();
-            // `Fmt` and `fmt` are two tools on Linux; of the two names a Mac
-            // holds one.
+            // `Fmt` and `fmt` are two tools on Linux, but a Mac can hold only one
+            // of the two names.
             let mut names = hcore::case_clash::refused_here().then(CaseNames::default);
             for (group, inputs) in &def.tool_group_inputs {
                 let tool_key = tool_key(group);
@@ -2511,17 +2451,15 @@ impl Driver {
                 // group holds and never on their order, which is not in the
                 // cache key.
                 let roots = tool_roots.entry(tool_root_key(group)).or_default();
-                // Per-group dedup for $TOOL_<G> values. `linked` is process-wide
-                // (avoids EEXIST on symlink); `group_seen` is per-group so each
-                // TOOL_<G> reflects that group's references without duplicates
-                // when one group lists the same filename via multiple inputs.
+                // `linked` covers all groups, so that no symlink is created
+                // twice. `group_seen` covers one group: its $TOOL_<G> lists each
+                // filename once, even when several of its inputs have it.
                 let mut group_seen: std::collections::HashSet<std::ffi::OsString> =
                     std::collections::HashSet::new();
                 let mut files: Vec<String> = Vec::new();
                 for (origin_id, inputs) in tools_by_precedence(group, inputs) {
-                    // Filter to Dep-type — Support inputs that travel with the
-                    // tool target's deps share its origin_id but must not be
-                    // symlinked into bin/.
+                    // Dep-type inputs only: the tool's Support inputs share its
+                    // origin_id but must not be symlinked into bin/.
                     //
                     // Every member, not the first: each tool of the id has its
                     // own `source_addr`, and all append to the one list file.
@@ -2655,12 +2593,12 @@ impl Driver {
             env.insert(k.clone(), rreq.resolve(v)?.to_string());
         }
 
-        // After every passthrough: heph owns these names. A declared or hashed
-        // passed name is refused at parse (`check_tool_root_keys`); this is for
-        // `runtime_pass_env = ["*"]`, whose host `TOOL_ROOT` neither replaces
-        // heph's value nor survives for a group with no root. The names a group
-        // with no root leaves unset are also taken out of an entrypoint's base
-        // env below, which `layer_env` would otherwise keep.
+        // After every passthrough, because heph owns these names. A declared or
+        // hashed passed name is refused at parse (`check_tool_root_keys`), but
+        // `runtime_pass_env = ["*"]` can still bring in a `TOOL_ROOT` of the
+        // host. It must not replace heph's value, nor stay for a group with no
+        // root. The name of such a group is also removed from an entrypoint's
+        // base env below, which `layer_env` would otherwise keep.
         let mut unset_tool_roots: Vec<String> = Vec::new();
         for (key, roots) in tool_roots {
             if roots.is_empty() {
@@ -2680,8 +2618,8 @@ impl Driver {
             }
             env.insert(key, value);
         }
-        // Heph's name for a target with tools, as the roots are: a target
-        // without tools is not checked at parse, so its own value stands.
+        // heph owns this name only for a target with tools. A target without
+        // tools is not checked at parse and keeps its own value.
         match tools_dir {
             Some(dir) => {
                 let dir = dir.into_os_string().into_string().map_err(|dir| {
@@ -2697,19 +2635,17 @@ impl Driver {
         }
 
         // Scratch caches: each declaration names the variable its tool reads the
-        // directory from, so a consumer needs no wiring of its own — declaring
-        // `env = "GOCACHE"` is what makes `scratch = [...]` sufficient.
+        // directory from (`env = "GOCACHE"`), so `scratch = [...]` is all a
+        // consumer writes.
         //
-        // The value is the *canonical* slot path the host resolved, not the
-        // in-sandbox symlink: tools bake absolute paths into their cache entries,
-        // so every consumer must see one stable string or the cache restores and
-        // is inert. Set after `runtime_env` and before PATH, and never hashed —
-        // the path contains the engine home, so hashing it would make every cache
-        // key machine-specific.
+        // The value is the canonical slot path the host resolved, not the
+        // in-sandbox symlink. Tools write absolute paths into their cache
+        // entries, so with a path that changes, the cache is restored but never
+        // used. Never hashed: the path contains the engine home, so every cache
+        // key would depend on the machine.
         //
-        // A collision with the target's own env is rejected rather than resolved:
-        // silently winning either way leaves one of the two settings inoperative
-        // with nothing to see.
+        // A collision with the target's own env is an error. If either value
+        // won, the other setting would have no effect and nothing would say so.
         for m in &rreq.scratch {
             let dir = m.dir.to_str().ok_or_else(|| {
                 anyhow::anyhow!("scratch dir for {} is not valid UTF-8: {:?}", m.addr, m.dir)
@@ -2729,24 +2665,21 @@ impl Driver {
             env.insert(m.env.clone(), dir.to_string());
         }
 
-        // Credentials. The host already walked the chain, acquired the material
-        // and wrote every presented file into this run's sandbox at 0600; what is
-        // left is what a driver can actually do — set some environment, and
-        // put a directory on PATH for the one protocol (Docker's) that
-        // resolves a helper by executable name.
+        // Credentials. The host has already walked the chain, acquired the
+        // material and written every presented file into this run's sandbox at
+        // 0600. The driver sets the environment, and puts a directory on PATH
+        // for the one protocol (Docker's) that finds a helper by executable
+        // name.
         //
-        // Set last so a credential is never shadowed by the target's own `env`:
-        // the point of naming a credential is to get that identity, and a target
-        // that also sets the variable has written a conflict rather than an
-        // override. A collision is refused rather than resolved, exactly as for
-        // scratch — silently winning either way leaves one of the two
-        // inoperative with nothing to see.
+        // Set last, so that the check sees every name the target sets. A
+        // collision with the target's own `env` is an error, as for scratch: if
+        // either value won, the other would have no effect and nothing would
+        // say so.
         //
-        // A name the host reserves (`PATH`, `HOME`, a loader hook, a name it
-        // sets for the run) is refused here too, whoever rendered it: the host
-        // checks a presenter's output against its declaration, and this is the
-        // last place a presented name can still reach the run's environment
-        // (D20).
+        // The host checks a presenter's output against its declaration. A name
+        // the host reserves (`PATH`, `HOME`, a loader hook, a name it sets for
+        // the run) is refused here too, because this is the last place where a
+        // presented name can reach the run's environment.
         let mut credential_env_names: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         let mut credential_path_prefix: Vec<OsString> = Vec::new();
@@ -2776,10 +2709,9 @@ impl Driver {
                 .extend(m.path_prefix.iter().map(|p| p.as_os_str().to_os_string()));
         }
 
-        // Values this target's output must be scrubbed of, before any byte of it
-        // reaches `log.txt` — which is packed into the cache as an artifact and
-        // lifted into the failure event. `None` for every target that declares no
-        // credentials.
+        // Values to scrub from this target's output before any byte of it
+        // reaches `log.txt`, which goes into the cache as an artifact and into
+        // the failure event. `None` for a target that declares no credentials.
         //
         // Under `log_capture` the host's writers are the log: it scrubs them
         // itself, so nothing is scrubbed (or written) here.
@@ -2790,29 +2722,23 @@ impl Driver {
             redact::Needles::new(rreq.credentials.iter().flat_map(|m| m.redact.iter()))
         };
 
-        // The target's own tools lead, wherever it ends up running — composed by
-        // `hexecrunner` rather than spliced into the string here, because under
-        // a runner the rest of `PATH` is not known until the runner (or its
-        // agent) has had its say.
+        // The target's own tools come first on `PATH`, wherever it runs.
+        // `hexecrunner` composes the string, because under a runner the rest of
+        // `PATH` is known only once the runner (or its agent) has provided it.
         //
-        // A credential helper shim comes right after the target's tools (D20):
-        // a presenter names its shims, and a declared tool of the same name is
-        // what the target asked for, so the tool wins and the shim fills the
-        // gap. The shims still go ahead of the environment's own `PATH`, so a
-        // host-installed helper of that name never shadows the presentation.
+        // A credential helper shim comes right after the target's tools. A
+        // declared tool of the same name wins, because the target asked for it.
+        // The shims go before the environment's own `PATH`, so a helper that is
+        // installed on the host never shadows the presentation.
         //
-        // The builtins go in the *suffix*, behind everything the environment
-        // provides. They are what heph supplies rather than what the target
-        // declared, so they fill a gap rather than win an argument: a workspace
-        // that names a devenv or nix runner pinned that environment's `sed` on
-        // purpose, and heph's arriving in front of it would be a silent
-        // downgrade inside a cache key that claims the environment. A target
-        // that declares its own tool still beats both — that is `prefix`.
+        // The builtins go in the suffix, behind all that the environment
+        // provides. A workspace that names a devenv or nix runner pins that
+        // environment's `sed`. If heph's came first, the run would use another
+        // `sed` than the one its cache key stands for.
         //
-        // It also means the builtins do not reach a runner carrying the
-        // environment out of band, which is what we want: the shim directory is
-        // a host path holding symlinks into a host-platform binary, and a
-        // container's filesystem is not this one.
+        // The suffix also does not reach a runner that carries the environment
+        // out of band. That is intended: the shim directory is a host path with
+        // symlinks to a host binary, and a container has another filesystem.
         let coreutils_dir = self.coreutils_dir()?;
         let shell_dir = self.shell_bin_dir(
             &req.sandbox_dir,
@@ -2825,8 +2751,8 @@ impl Driver {
                 .into_iter()
                 .chain(credential_path_prefix)
                 .collect(),
-            // No fallback. It carried `/usr/local/bin:/usr/bin:/bin` to the seam
-            // for a local spawn, which is precisely what this change removes.
+            // A fallback would put the host's directories on a local target's
+            // `PATH`.
             fallback: None,
             // The shell the target already runs in, then the builtins: the
             // builtins stay last, and neither names a program the other has.
@@ -2837,11 +2763,11 @@ impl Driver {
                 .collect(),
         };
 
-        // Created for a captured run only. Nothing is teed from a run on the
-        // caller's terminal, inherited or on a PTY, and a `--shell` is
-        // interactive: no log, no redaction, and so no artifact (R22). Under
-        // `log_capture` the host keeps the log from the writers, so the
-        // driver writes and returns none of its own.
+        // Created for a captured run only. A run on the caller's terminal,
+        // inherited or on a PTY, and a `--shell` are interactive: no log, no
+        // redaction, and so no artifact. Under `log_capture` the host keeps the
+        // log from the writers, so the driver writes and returns none of its
+        // own.
         let captured = !shell && matches!(options.stdio, hplugin::driver::RunStdio::Captured);
         let writes_log = captured && !log_capture;
         let output_log_path = req.sandbox_dir.join("log.txt");
@@ -2864,17 +2790,17 @@ impl Driver {
         // Drop overlong entries and evict longest until under the limit.
         let env_vec: Vec<(String, String)> = env.into_iter().collect();
         let argv_len = program.len() + args_os.iter().map(|a| a.len()).sum::<usize>();
-        // Credential names are protected from the size limiter: its eviction
-        // order is longest-first, which is precisely a session token, and
-        // `ARG_MAX` differs by operating system — so without this the same BUILD
-        // file would keep the credential on Linux and drop it on macOS, then run
-        // unauthenticated or against whatever ambient identity the host had.
+        // Credential names are protected from this filter. It drops the longest
+        // entries first, and a session token is long. `ARG_MAX` differs by
+        // operating system, so the same BUILD file could keep the credential on
+        // Linux and lose it on macOS. The target would then run unauthenticated,
+        // or with whatever identity the host has.
         let env_vec = filterenv::filter_long_env(env_vec, argv_len, &credential_env_names)?;
-        // The run's own layers sit on the caller's base env, which is neither
-        // filtered nor converted: it reaches the process byte for byte (E6),
-        // except a `TOOL_<G>_ROOT` (or `HEPH_TOOLS_DIR`) heph leaves unset for
-        // this run's tools: heph owns those names, so the caller's value must
-        // not stand in for one.
+        // The run's own variables go on top of the caller's base env, which is
+        // neither filtered nor converted: it reaches the process byte for byte.
+        // The exception is a `TOOL_<G>_ROOT` (or `HEPH_TOOLS_DIR`) that heph
+        // leaves unset for this run's tools. heph owns those names, so the
+        // caller's value must not take their place.
         let has_base_env = options.base_env.is_some();
         let mut base_env = options.base_env.unwrap_or_default();
         if !unset_tool_roots.is_empty() {
@@ -2892,9 +2818,9 @@ impl Driver {
 
         let cwd = match options.cwd {
             Some(cwd) => {
-                // Checked here so a deleted or mistyped directory is named as
-                // such; `chdir` failing in the child surfaces as a bare ENOENT
-                // that reads like a missing program.
+                // Checked here so that the error names the directory. A failed
+                // `chdir` in the child is a bare ENOENT, which looks like a
+                // missing program.
                 anyhow::ensure!(
                     cwd.is_dir(),
                     "the run's working directory {cwd:?} does not exist or is not a directory \
@@ -2909,20 +2835,18 @@ impl Driver {
         // The runner was resolved at parse and is already a hashed input, so
         // the host's lookup here is a memoizer hit.
         let runner_ref = match &def.runner {
-            // Whole, `|group` included: the host refuses one (D3).
+            // Pass the whole reference: the host refuses one with a `|group`.
             Some(target) => RunnerRef::target(rreq.run_id, target),
             None => RunnerRef::local(),
         };
         // Formatted only on the error path. The spawn error stays a typed
-        // `io::Error` so the NotFound and E2BIG arms can say what was
-        // configured — and `spawned_as` carries the program that was
-        // *actually* executed, which under a runner is the wrapper rather than
-        // the target's own command.
+        // `io::Error`, so the NotFound and E2BIG arms can recognize it.
+        // `spawned_as` holds the program that was executed, which under a runner
+        // is the wrapper and not the target's own command.
         let spawn_error = |e: std::io::Error, spawned_as: &hexecrunner::SpawnedAs| {
             let program = run.first().map_or("", String::as_str);
-            // Under a runner the program that failed to exec is the wrapper,
-            // not the target's command — say which, or the message sends the
-            // reader looking for the wrong binary.
+            // Under a runner the program that failed to exec is the wrapper. The
+            // message must say so, or the reader looks for the wrong binary.
             let via = match &def.runner {
                 Some(target) => format!(
                     " (via exec runner {}, which spawned {:?})",
@@ -2943,9 +2867,9 @@ impl Driver {
                     },
                 )
             } else if e.kind() == std::io::ErrorKind::NotFound {
-                // RUN-07: the program, when it is a word looked up on PATH
-                // and not a runner's wrapper, gets the `declare_tool` hint; the cwd is
-                // named only when it is in fact missing.
+                // A program that is a word looked up on PATH, and not a runner's
+                // wrapper, gets the `declare_tool` hint. The cwd is named only
+                // when it is missing.
                 let (message, hint) = not_found::spawn_not_found(
                     &not_found::SpawnFailed {
                         program,
@@ -2963,7 +2887,7 @@ impl Driver {
 
         // The caller's own terminal, on heph's fds or on the PTY the host owns
         // and pumps. Either way nothing is teed and the driver only spawns and
-        // waits (E6).
+        // waits.
         let (foreground, on_pty) = match options.stdio {
             hplugin::driver::RunStdio::Captured => (None, None),
             hplugin::driver::RunStdio::Inherit(fg) => (Some(fg), None),
@@ -2975,9 +2899,9 @@ impl Driver {
         if let Some(mut fg) = foreground {
             drop(output_log);
             hcore::hmemoizer::set_phase("pluginexec:spawn");
-            // Out before the command captures it: this driver fires it itself,
+            // Taken before the command captures it. This driver fires it itself,
             // after its own cancel check below, so a late signal cannot make
-            // the run read as cancelled.
+            // the run look cancelled.
             let on_exit = fg.on_exit.take();
             let cmd = hexecrunner::foreground::ForegroundCommand::new(
                 PathBuf::from(program),
@@ -3009,14 +2933,14 @@ impl Driver {
             if ctoken.is_cancelled() {
                 anyhow::bail!("cancelled");
             }
-            // Reaped, and this run's outcome is settled: a signal heph gets
-            // from here on is a late one (R27), whatever heph still does.
+            // The child is reaped and the outcome of this run is settled. A
+            // signal that heph gets from here on must not change it.
             if let Some(on_exit) = on_exit {
                 on_exit.fire();
             }
             if exit != hplugin::error::Exit::Code(0) {
-                // Nothing was captured: no log artifact, never a handle into
-                // a sandbox that is about to be removed (R22).
+                // Nothing was captured, so there is no log artifact. A handle to
+                // one would point into a sandbox that is about to be removed.
                 return Err(
                     hplugin::error::ProcessFailed::new(exit.to_string(), Some(exit)).into(),
                 );
@@ -3033,9 +2957,9 @@ impl Driver {
 
         // Shell mode runs the child attached to a freshly-allocated PTY so bash
         // sees a real terminal and runs interactively. The parent forwards
-        // stdin/stdout via the PTY master, unteed and unredacted: the shell is
-        // the user's own session (R22). The non-shell case tees (`tee_output`
-        // on the merged OutputReader for piped stdio).
+        // stdin/stdout via the PTY master, with no log and no redaction: the
+        // shell is the user's own session. Otherwise stdio is piped, and
+        // `tee_output` reads the merged OutputReader.
         let pty_pair = if shell {
             Some(hproc::pty::open_pty().context("openpty")?)
         } else {
@@ -3049,9 +2973,9 @@ impl Driver {
             hproc::pty::set_winsize(master, size).context("set pty winsize")?;
 
             // Copy the parent's line discipline (ICRNL/ONLCR/etc.) onto the
-            // slave so bash sees a standard cooked terminal. Must run BEFORE
-            // we put the parent into raw mode below.
-            // With no terminal to copy from, the PTY's own defaults are as good.
+            // slave so bash sees a standard cooked terminal. This must run before
+            // the parent goes into raw mode below. With no terminal to copy
+            // from, the PTY's own defaults are good enough.
             if let Err(error) = hproc::pty::inherit_termios(slave) {
                 tracing::debug!(%error, "no terminal to copy termios from");
             }
@@ -3074,18 +2998,14 @@ impl Driver {
                 ctty: true,
             }
         } else {
-            // setsid: true so the child becomes its own process-group
-            // leader (pid == pgid). Without this, any descendant that
-            // double-forks (e.g. Go test runners spawning helper daemons)
-            // gets reparented to launchd on the immediate child's exit
-            // and keeps holding the stdout/stderr pipe write ends — the
-            // drain threads' `read()` then never returns 0 and
-            // `Handle::wait` blocks indefinitely waiting for EOF. With a
-            // pgid, the supervisor sidecar's `killpg(pid, SIGKILL)` on
-            // cancel/parent-death reaps the whole tree, and the bounded
-            // drain-join in `Handle::wait` can kill stragglers with the
-            // same call. No controlling terminal (ctty: false) since
-            // these are non-interactive children.
+            // setsid: true makes the child its own process-group leader
+            // (pid == pgid). A descendant that double-forks (e.g. a helper
+            // daemon of a Go test) outlives the child and keeps the write ends
+            // of the stdout/stderr pipes open, so the drain never sees EOF.
+            // With a pgid, one `killpg(pid, SIGKILL)` ends the whole tree: from
+            // the supervisor sidecar when the run is cancelled or heph dies,
+            // and from the bounded drain-join in `Handle::wait`. ctty: false,
+            // because these children are not interactive.
             let stdin = if rreq.stdin.is_some() {
                 proc_exec::StdioSpec::Piped
             } else {
@@ -3126,28 +3046,24 @@ impl Driver {
             None
         };
 
-        // Signal that cancels the stdin pump once the child has exited. Without
-        // it, shell mode would deadlock waiting on a parent-stdin read that
-        // nothing intends to satisfy.
+        // Cancels the stdin pump once the child has exited. Without it, shell
+        // mode would wait forever for the user to type something.
         let (stdin_cancel_tx, stdin_cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
-        // Build futures for the stdin pump and the output tee. The two modes
-        // differ in plumbing — PTY uses AsyncPty over the master fd (tokio
-        // IO driver, EVFILT_READ — reliable on macOS), pipe mode uses the
-        // off-tokio OutputReader / StdinPump from proc_exec.
+        // Build futures for the stdin pump and the output tee. A PTY uses
+        // AsyncPty over the master fd (tokio IO driver, EVFILT_READ, reliable
+        // on macOS). Pipe mode uses the OutputReader / StdinPump of proc_exec,
+        // which do not depend on tokio's IO driver.
         //
-        // Both live on one task under `join!` below, and in pipe mode the
-        // stdin pump's `write_all` can park that task (it is a synchronous
-        // write under `block_in_place` on macOS). Since `proc_exec::spawn`
-        // bounds the drain, a child that is simultaneously ignoring >64 KiB
-        // of stdin and producing more than the drain bound would deadlock:
-        // we would be blocked writing its stdin while it blocks writing its
-        // stdout. Nothing in `heph run` reaches pipe-mode stdin any more: a
-        // `--shell` is on a PTY, and a plain build is passed none at all, since
-        // stdin is no input of the cache key (`heph run`'s wrapper). The pump
-        // stays for the driver's API, which in-process tests use with a
-        // `Cursor`, and the deadlock shape is the reason a future stdin source
-        // on this path needs its own task, not another `join!` arm.
+        // Both futures share one task under `join!` below, so neither may block
+        // it. In pipe mode the write to the child's stdin can block, so
+        // [`pump_stdin`] spawns it on a task of its own. A new stdin source
+        // must do the same.
+        //
+        // `heph run` never uses pipe-mode stdin. A `--shell` is on a PTY, and a
+        // plain build gets no stdin, because the cache key does not hold it.
+        // The pump is there for callers of the driver's API, such as in-process
+        // tests that pass a `Cursor`.
         enum IoFutures<'r> {
             Pty {
                 stdin: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'r>>,
@@ -3155,7 +3071,7 @@ impl Driver {
             },
             Pipes {
                 stdin: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'r>>,
-                /// Single tee over both streams — see [`tee_output`].
+                /// One tee over both streams: see [`tee_output`].
                 output: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'r>>,
             },
         }
@@ -3230,23 +3146,19 @@ impl Driver {
         };
 
         hcore::hmemoizer::set_phase("pluginexec:wait_subprocess");
-        // `spawn_wait` puts the wait on its own task, which is mandatory
-        // rather than a preference: it parks its worker in `block_in_place`
-        // until the child exits, so sharing a task with the IO pumps would
-        // stop them draining and the child would wedge on a full pipe.
-        // `proc_exec` owns that rule now — the wait is only reachable through
-        // the spawn.
+        // `spawn_wait` puts the wait on its own task. The wait parks its worker
+        // in `block_in_place` until the child exits. On the task of the IO
+        // pumps it would stop them, and the child would hang on a full pipe.
         //
-        // Cancellation lives INSIDE the task via `wait_or_cancel`: it runs the
-        // SIGINT → grace → SIGKILL escalation with no `tokio::time` timer, so a
-        // Ctrl-C that races runtime teardown can't poll a timer on a
-        // shutting-down runtime (the "context found, but it is being shutdown"
-        // panic this design avoids). `ctoken` is a borrowed trait object, so we
-        // hand the task an owned `clone_arc`; the original borrow stays usable
-        // below for the post-wait cancellation check.
+        // The task also handles cancellation, with `wait_or_cancel`. It goes
+        // from SIGINT to SIGKILL after a grace period without a `tokio::time`
+        // timer. A timer that is polled while the runtime shuts down panics
+        // ("context found, but it is being shutdown"), and Ctrl-C can cause
+        // that. The task needs an owned `clone_arc`, because `ctoken` is
+        // borrowed.
         //
-        // The clock stops as the wait returns, before the post-wait drain: the
-        // process has exited, and what is left is heph's.
+        // The clock stops when the wait returns, before the post-wait drain:
+        // the process has exited, and the rest of the time is heph's.
         let wait_task = handle.spawn_wait(ctoken.clone_arc());
         let wait_handle = async {
             let waited = wait_task.await;
@@ -3255,10 +3167,10 @@ impl Driver {
         };
         tokio::pin!(wait_handle);
 
-        // Drive the IO pumps alongside the wait. On a clean exit we briefly
-        // drain residual IO before checking status; on cancellation
-        // `wait_or_cancel` has already reaped the child, so we skip the drain
-        // (the runtime may be tearing down) and surface `cancelled` below.
+        // Drive the IO pumps alongside the wait. When the child exits, drain the
+        // remaining IO for a short time before the status check. On
+        // cancellation, `wait_or_cancel` has already reaped the child. The
+        // drain is then skipped, because the runtime may be shutting down.
         let wait_res = match io_futures {
             IoFutures::Pty { stdin, stdout } => {
                 let io = async {
@@ -3342,14 +3254,14 @@ impl Driver {
         };
 
         hcore::hmemoizer::set_phase("pluginexec:post_wait_status_check");
-        // Cancellation takes precedence over whatever the wait task returned
-        // (`wait_or_cancel` surfaces an io error on cancel) so we preserve the
-        // `Err("cancelled")` contract callers and tests rely on.
+        // Cancellation takes precedence over what the wait task returned:
+        // `wait_or_cancel` returns an io error on cancel, but callers rely on
+        // `Err("cancelled")`.
         //
-        // The log rides on it: a run cancelled at its `timeout` is a failure
-        // to the engine, whose failure box shows what it printed. A real
-        // cancellation skips the failure slot, so it costs nothing there. Best
-        // effort — a log path that cannot be described does not replace the
+        // The error carries the log. A run cancelled at its `timeout` is a
+        // failure to the engine, whose failure box shows what it printed. A
+        // real cancellation skips the failure slot, so the log costs nothing
+        // there. An error while attaching the log must not replace the
         // cancellation.
         if ctoken.is_cancelled() {
             let log = if writes_log {
@@ -3368,12 +3280,12 @@ impl Driver {
             .context("wait task panicked")?
             .context("wait for child process")?;
         if !status.success() {
-            // Attach the log file as a `Log` artifact rather than its bytes;
-            // the diagnostic reads only the last N lines (the request's
-            // `--log-lines`) at classification time. The file outlives the
-            // read — a failed target's sandbox is reclaimed only at its next
-            // run. A `--shell` session wrote none, and printed everything it
-            // had to say.
+            // Attach the log file as a `Log` artifact, not its bytes: the
+            // diagnostic reads only the last N lines (the request's
+            // `--log-lines`), and does so later. The file still exists then,
+            // because a failed target's sandbox is removed only at its next
+            // run. A `--shell` session has no log: its output went to the
+            // terminal.
             let failed = anyhow::Error::new(hplugin::error::ProcessFailed::from_status(status));
             let log = if writes_log {
                 log_response(&output_log_path)?.artifacts
@@ -3406,8 +3318,8 @@ fn log_response(output_log_path: &std::path::Path) -> anyhow::Result<ManagedRunR
                     .parse()?,
                 out_path: "log.txt".to_string(),
                 x: false,
-                // Log lives in the sandbox (cleaned after caching): never
-                // passthrough — it must be packed into the cache.
+                // The log is in the sandbox, which is removed after caching,
+                // so it must be packed into the cache.
                 passthrough: false,
             }),
             hashout: "".to_string(),
@@ -3517,8 +3429,7 @@ mod tests {
     use hcore::hasync::StdCancellationToken;
     use hdriver_support::driver_managed::{InputList, ManagedDriver};
     use hmodel::htaddr::{Addr, parse_addr};
-    /// A `run` element, which is a `Deferred<String>` now that exec-mode argv can
-    /// carry a `${read://…}`. Aliased because the fixtures build a lot of them.
+    /// A `run` element. Aliased because the fixtures build a lot of them.
     use hplugin::driver::Deferred as D;
     use hplugin::driver::RunRequest;
     use hplugin::driver::targetdef::CacheConfig;
@@ -3528,10 +3439,10 @@ mod tests {
     mod run_options;
 
     /// Captures `tracing` events emitted on the calling OS thread while the
-    /// returned guard is alive. `#[tokio::test]`'s default `current_thread`
-    /// flavor keeps every task (including ones `tokio::spawn`ed by the code
-    /// under test) on this one thread, so the thread-local default this
-    /// installs covers the whole drive, not just the top-level future.
+    /// returned guard is alive. `#[tokio::test]` defaults to the
+    /// `current_thread` flavor, which keeps every task on this one thread. So
+    /// the thread-local subscriber also covers tasks that the code under test
+    /// spawns.
     #[derive(Clone, Default)]
     struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -3566,10 +3477,9 @@ mod tests {
         (hcore::blocking::set_default(&subscriber.into()), captured)
     }
 
-    /// `AsyncRead` double that always fails — `pty_session_output`'s real IO error
-    /// path (as opposed to clean `Ok(0)` EOF) has no other way to reach it,
-    /// since a real pipe/PTY essentially never produces a read error in a
-    /// controlled test.
+    /// `AsyncRead` double that always fails, to reach the read error path of
+    /// `pty_session_output`. A real pipe or PTY almost never gives a read error
+    /// in a test.
     struct FailingReader;
 
     impl tokio::io::AsyncRead for FailingReader {
@@ -3582,11 +3492,10 @@ mod tests {
         }
     }
 
-    /// `AsyncWrite` double that swallows writes and then refuses to flush with
-    /// `WouldBlock` — the shape a *non-blocking* stdout takes once the
-    /// terminal's output queue fills. Refusing at the flush rather than the
-    /// write is not incidental: `tokio::io::stdout` buffers, so that is where
-    /// the real `EAGAIN` surfaced.
+    /// `AsyncWrite` double that accepts writes and then refuses to flush with
+    /// `WouldBlock`, as a non-blocking stdout does once the terminal's output
+    /// queue is full. It fails at the flush and not at the write, because
+    /// `tokio::io::stdout` buffers and returns the real `EAGAIN` there.
     struct WouldBlockSink;
 
     impl tokio::io::AsyncWrite for WouldBlockSink {
@@ -3616,14 +3525,9 @@ mod tests {
         }
     }
 
-    /// Output the terminal refuses must be *reported*, not discarded.
-    ///
-    /// This is the regression for a silent truncation: the sink write was
-    /// `drop(out.write_all(..).await)`, so when stdout was accidentally
-    /// non-blocking (see `tui::tty`) heph read the target's output, wrote every
-    /// byte to `log.txt`, and dropped an arbitrary tail of it on the way to the
-    /// terminal — with nothing logged, and the two records silently disagreeing.
-    /// A user's only symptom was output that stopped mid-stream.
+    /// Output that the terminal refuses must be reported. Without this, a
+    /// non-blocking stdout (see `tui::tty`) loses part of a session's output,
+    /// and the user only sees that it stops.
     #[tokio::test]
     async fn pty_session_reports_output_the_sink_refused() {
         let (guard, log) = capture_tracing();
@@ -3647,8 +3551,7 @@ mod tests {
             "the refused output was not reported: {text}"
         );
         assert!(text.contains("//pkg:target"), "missing addr field: {text}");
-        // One 8 KiB read covers the whole payload, so the count is exact rather
-        // than merely a floor here.
+        // One 8 KiB read covers the whole payload, so the count is exact here.
         assert!(
             text.contains("dropped_bytes=4096"),
             "missing or wrong dropped byte count: {text}"
@@ -3679,27 +3582,18 @@ mod tests {
         );
     }
 
-    // `tee_output`'s own read-error path (the `Err(e) => { warn!(...); continue }`
-    // arm — see its doc comment on why a merged reader must not treat one
-    // stream's error as EOF for both) has no equivalent synthetic-fault test
-    // here: `proc_exec::OutputReader` wraps a real drain channel with no public
-    // constructor for injecting an IO error, the same constraint that made
-    // `tee_chunks`'s `ChunkSource` seam necessary before this merge — and that
-    // seam doesn't carry over to a merged single-reader design. The behavior
-    // it exists to prove (a read error does not stop the surviving stream) is
-    // exercised in proc_exec's own suite instead.
+    // The read error path of `tee_output` has no test here:
+    // `proc_exec::OutputReader` wraps a real drain channel and has no public
+    // constructor that could inject an IO error. The tests of proc_exec cover
+    // that a read error does not stop the other stream.
 
-    /// Regression for the post-wait drain: before the fix, whether
-    /// `tokio::time::timeout` elapsed was discarded (`_ = timeout(...).await`)
-    /// so a truncated tail vanished silently. `drain_bounded` is the extracted
-    /// decision — this proves it reports the timeout when time runs out on
-    /// stalled IO (a stand-in for a stray descendant still holding the pipe
-    /// open), which is what `run_inner` turns into `tracing::warn!` on both
-    /// the PTY and pipes branches.
+    /// `drain_bounded` must report that its deadline passed. `run_inner` logs a
+    /// warning from it, for a PTY and for pipes. Without this, a truncated log
+    /// tail has no explanation. The pending future stands for a descendant that
+    /// holds the pipe open.
     ///
-    /// Time is asserted against `proc_exec::DRAIN_DEADLINE` rather than a
-    /// literal: the point of the change this covers is that the two are one
-    /// knob, so a future divergence should fail here.
+    /// The time is compared with `proc_exec::DRAIN_DEADLINE` and not with a
+    /// literal, so that a separate, shorter deadline fails here.
     #[tokio::test]
     async fn drain_bounded_reports_the_deadline_elapsing() {
         let (waited, timed_out) = drain_bounded(std::future::pending::<()>()).await;
@@ -3719,17 +3613,15 @@ mod tests {
         assert!(waited < proc_exec::DRAIN_DEADLINE, "waited {waited:?}");
     }
 
-    /// The failing-target case the drain bound must not break: a descendant
-    /// holding the pipe write end open makes EOF unreachable, so the drain is
-    /// abandoned — but everything the child itself wrote was already in the
-    /// pipe when it exited, and `log.txt` is the *only* diagnostic a failed
-    /// target produces. Abandoning must therefore never cost the tail.
+    /// A drain that is abandoned must not lose the end of a failed target's
+    /// log. When a descendant holds the write end of the pipe open, EOF never
+    /// comes and the drain is abandoned. All that the child itself wrote was
+    /// already in the pipe when it exited, and `log.txt` is the only record of
+    /// why the target failed.
     ///
-    /// `sleep` inherits stdout/stderr and outlives the deadline, so the
-    /// abandon path is taken deterministically rather than by racing a wake.
-    /// The outer timeout is the test's failure mechanism, not the mechanism
-    /// under test: without a bound, a regression here hangs the suite instead
-    /// of failing it.
+    /// `sleep` inherits stdout/stderr and outlives the deadline, so the drain is
+    /// always abandoned here. The outer timeout is not under test: it makes a
+    /// regression fail instead of hang.
     #[tokio::test]
     async fn stray_descendant_does_not_truncate_a_failed_targets_log() -> anyhow::Result<()> {
         let driver = Driver::new_exec();
@@ -3850,8 +3742,8 @@ mod tests {
         }
     }
 
-    /// No tool group, no work: the declared names are never built, so a
-    /// target without `tools` pays nothing for the check.
+    /// Without a tool group the declared names are never built, so a target
+    /// without `tools` pays nothing for the check.
     #[test]
     fn tool_root_key_check_is_free_without_tool_groups() {
         let addr = parse_addr("//p:t").expect("addr");
@@ -3881,8 +3773,8 @@ mod tests {
         sb
     }
 
-    /// H7: `"inputs"` is refused beside each field a build can read and no
-    /// `hashin` holds, and it never reaches the target's own def hash.
+    /// `"inputs"` is refused beside each field that a build can read and no
+    /// `hashin` holds. It never reaches the target's own def hash.
     #[tokio::test]
     async fn hashin_mode_refusals() -> anyhow::Result<()> {
         use hcore::htvalue::Value;
@@ -3935,10 +3827,10 @@ mod tests {
         Ok(())
     }
 
-    /// `pass_env` is checked by its hashed snapshot: a name the host passes
-    /// (named, or exported under `"*"`) is refused at parse, and after
-    /// `apply_transitive` when the group arrives only from a dependency.
-    /// Unique variable names: `set_var` is process-global.
+    /// `pass_env` is checked by its hashed snapshot. A name that the host passes
+    /// (named, or exported under `"*"`) is refused at parse. When the group
+    /// arrives only from a dependency, it is refused after `apply_transitive`.
+    /// The variable names are unique because `set_var` is process-global.
     #[tokio::test]
     async fn tool_root_pass_env_snapshot_is_refused() -> anyhow::Result<()> {
         for name in [
@@ -4028,11 +3920,11 @@ mod tests {
         Ok(())
     }
 
-    /// heph run inside another heph target with tools inherits that target's
-    /// `HEPH_TOOLS_DIR`. A `"*"` passthrough leaves it out: a target with
-    /// tools under `pass_env = ["*"]` parses rather than being refused for a
-    /// name it never wrote, and its hashed snapshot does not carry the outer
-    /// sandbox's path. Named explicitly, it is still refused.
+    /// A heph that runs inside a target with tools inherits that target's
+    /// `HEPH_TOOLS_DIR`. `pass_env = ["*"]` leaves the variable out. Otherwise a
+    /// target with tools would be refused for a name it never wrote, and the
+    /// hashed snapshot would hold the outer sandbox's path. A target that names
+    /// the variable is still refused.
     #[tokio::test]
     async fn tools_dir_is_never_carried_by_a_wildcard() -> anyhow::Result<()> {
         unsafe {
@@ -4062,7 +3954,7 @@ mod tests {
                 "{wildcard:?}: snapshot carries the host's {TOOLS_DIR_KEY}"
             );
         }
-        // A target without tools: the wildcard leaves it out all the same.
+        // The wildcard leaves it out for a target without tools too.
         let parsed = parse_with(HashMap::from([("pass_env".to_string(), list(&["*"]))])).await?;
         assert!(
             !parsed
@@ -4085,7 +3977,6 @@ mod tests {
 
     #[test]
     fn env_key_segment_sanitizes_invalid_chars() {
-        // Plain names just uppercase.
         assert_eq!(env_key_segment("group"), "GROUP");
         assert_eq!(env_key_segment("G1_a"), "G1_A");
         // `.`, `-`, `/` (and other punctuation) become `_`, so the full
@@ -4093,7 +3984,7 @@ mod tests {
         assert_eq!(env_key_segment("my-group"), "MY_GROUP");
         assert_eq!(env_key_segment("my.group"), "MY_GROUP");
         assert_eq!(env_key_segment("a/b:c"), "A_B_C");
-        // Non-ASCII collapses to `_` rather than leaking bytes.
+        // A non-ASCII character becomes `_` too.
         assert_eq!(env_key_segment("café"), "CAF_");
     }
 
@@ -4135,7 +4026,7 @@ mod tests {
 
         let pkg = PkgBuf::from("a/b/rest");
 
-        // `./`-prefixed output path no longer leaks a `pkg/./sub` smell.
+        // A leading `./` is dropped, so the path is not `pkg/./sub`.
         let file = spec_path_to_target_path("./openapi/X.yaml", &pkg, &CodegenMode::Copy).unwrap();
         assert!(
             matches!(&file.content, Content::FilePath(p) if p == "a/b/rest/openapi/X.yaml"),
@@ -4144,7 +4035,7 @@ mod tests {
         );
         assert_eq!(file.codegen_tree, CodegenMode::Copy);
 
-        // Trailing slash classifies as a directory output.
+        // A trailing slash means a directory output.
         let dir = spec_path_to_target_path("./gen/", &pkg, &CodegenMode::None).unwrap();
         assert!(
             matches!(&dir.content, Content::DirPath(p) if p == "a/b/rest/gen/"),
@@ -4160,8 +4051,7 @@ mod tests {
             glob.content
         );
 
-        // A `..` that escapes the workspace root (more `..` than path depth) is a
-        // hard error.
+        // A path with enough `..` to leave the workspace root is an error.
         let err = spec_path_to_target_path("../../../../etc/passwd", &pkg, &CodegenMode::None)
             .unwrap_err();
         assert!(
@@ -4169,9 +4059,9 @@ mod tests {
             "got {err}"
         );
 
-        // An absolute path is refused, not re-rooted into the package (OPT-27),
-        // and the refusal says only that: no relative form is guessed, even
-        // for one that starts with the package's path.
+        // An absolute path is refused, and not read as relative to the package.
+        // The error suggests no relative form, even when the path starts with
+        // the package's path.
         for abs in ["/tmp/o", "/tmp/", "/tmp/*.o", "/a/b/rest/gen/x.txt"] {
             let err = spec_path_to_target_path(abs, &pkg, &CodegenMode::None).unwrap_err();
             assert_eq!(
@@ -4181,9 +4071,10 @@ mod tests {
         }
     }
 
-    /// A package whose path holds `[ ] * ?` (Next.js `app/[slug]`): the kind
-    /// is the user's `out`, and only the user's part of a glob is pattern
-    /// text — the package is escaped in front of it.
+    /// The path of a package can hold `[ ] * ?`, such as `app/[slug]` in
+    /// Next.js. Only the user's `out` decides whether an output is a file, a
+    /// directory or a glob. In a glob, the package's part is escaped, so only
+    /// the user's part is a pattern.
     #[test]
     fn spec_path_to_target_path_escapes_a_metachar_package() {
         use hmodel::htpkg::PkgBuf;
@@ -4212,17 +4103,17 @@ mod tests {
         assert_glob(content("*.txt", "app/[slug]"), "app/[[]slug[]]/*.txt");
         assert_glob(content("gen/**/*.go", "x/*/y?"), "x/[*]/y[?]/gen/**/*.go");
         assert_glob(content("[ab].txt", "a]b"), "a[]]b/[ab].txt");
-        // `..` pops the escaped component whole.
+        // `..` removes the whole escaped component.
         assert_glob(content("../*.txt", "app/[slug]"), "app/*.txt");
 
-        // The escaped pattern matches the literal package's files and no
-        // sibling its unescaped form would have read as a class.
+        // The escaped pattern matches the files of the literal package. Without
+        // the escape, `[slug]` is a character class and matches a sibling `s`.
         let pattern = glob::Pattern::new("app/[[]slug[]]/*.txt").unwrap();
         assert!(pattern.matches("app/[slug]/a.txt"));
         assert!(!pattern.matches("app/s/a.txt"));
 
-        // An ordinary package's patterns are byte-identical to what they
-        // were, so its def hashes do not move.
+        // Escaping leaves the pattern of an ordinary package as it is. Any
+        // other result would move the def hash of its targets.
         assert_glob(
             content("gen/**/*.go", "a/b-c/d_e.f"),
             "a/b-c/d_e.f/gen/**/*.go",
@@ -4309,8 +4200,8 @@ mod tests {
         ];
         let out = render_shell_init(&run).expect("render");
 
-        // Per-line run/xrun functions exist for every line, each a tiny O(1)
-        // delegator to the shared helper (no per-line command duplication).
+        // Every line has its run/xrun functions. Each one only calls the shared
+        // helper and holds no copy of the commands.
         for n in 1..=3 {
             assert!(
                 out.contains(&format!("run{n}() {{ __heph_run_upto {n}; }}")),
@@ -4322,19 +4213,18 @@ mod tests {
             );
         }
 
-        // Commands live once in the array; runN replays a prefix via the helper.
         assert!(out.contains("__heph_cmds=("), "missing cmds array: {out}");
         assert!(out.contains("'echo one'"), "array missing line 1: {out}");
         assert!(out.contains("'echo three'"), "array missing line 3: {out}");
-        // Each command is materialized exactly once as a quoted array element —
-        // no per-line duplication (the old runN bodies were O(n^2)).
+        // Each command is in the script once. If every `runN` held its own copy
+        // of the commands, the script would grow as O(n^2).
         assert_eq!(
             out.matches("'echo two'").count(),
             1,
             "command should appear once as a quoted array element: {out}"
         );
 
-        // show prints raw commands, showl prints numbered "N | line" form.
+        // `show` prints the raw commands, `showl` prints them with numbers.
         assert!(out.contains("show()"), "missing show: {out}");
         assert!(out.contains("showl()"), "missing showl: {out}");
         assert!(out.contains("1 │ echo one"), "showl line 1: {out}");
@@ -4347,7 +4237,7 @@ mod tests {
 
     #[test]
     fn test_render_shell_init_pads_line_numbers() {
-        // 10 lines -> numbers 1..10, width 2, so "1" is right-padded to " 1".
+        // The number 10 has two digits, so "1" is padded to " 1".
         let run: Vec<String> = (1..=10).map(|i| format!("echo {i}")).collect();
         let out = render_shell_init(&run).expect("render");
         assert!(out.contains(" 1 │ echo 1"), "line 1 not padded: {out}");
@@ -4356,8 +4246,8 @@ mod tests {
 
     #[test]
     fn test_render_shell_init_does_not_html_escape_cmds() {
-        // The template renders a shell script, not HTML — special chars must pass
-        // through verbatim, otherwise the generated bash is corrupted.
+        // The template renders a shell script and not HTML. An escaped special
+        // character would corrupt the generated bash.
         let run = vec!["a && b < c > d \"e\" 'f'".to_string()];
         let out = render_shell_init(&run).expect("render");
         assert!(
@@ -4368,18 +4258,19 @@ mod tests {
 
     #[test]
     fn test_bash_squote_escapes_single_quotes() {
-        // Commands like `awk -F'"' '/Dir/'` carry single quotes — the array
-        // element must use the `'\''` idiom so eval re-parses the original text.
+        // A command such as `awk -F'"' '/Dir/'` holds single quotes. The array
+        // element writes each one as `'\''`, so that `eval` parses the original
+        // text.
         assert_eq!(bash_squote("echo hi"), "'echo hi'");
         assert_eq!(bash_squote("a'b"), "'a'\\''b'");
-        // Multi-line command stays one token (newline preserved inside quotes).
+        // A multi-line command stays one token: its newlines are in the quotes.
         assert_eq!(bash_squote("if x; then\n  y\nfi"), "'if x; then\n  y\nfi'");
     }
 
     #[test]
     fn test_render_shell_init_quotes_array_elements() {
-        // A command containing single quotes must be safely single-quoted in the
-        // __heph_cmds array (otherwise the generated bash fails to parse).
+        // Without the quoting, a command that holds single quotes makes the
+        // generated bash fail to parse.
         let run = vec!["awk -F'\"' '/Dir/'".to_string()];
         let out = render_shell_init(&run).expect("render");
         assert!(
@@ -4388,10 +4279,9 @@ mod tests {
         );
     }
 
-    // Functionally validate that the generated bash parses and that `runN`
-    // replays exactly the first N commands — including a command with single
-    // quotes and a multi-line compound statement (the cases the array+eval
-    // design has to get right).
+    // Runs the generated bash: it parses, and `runN` replays exactly the first N
+    // commands. A command with single quotes and a multi-line compound statement
+    // are the cases that an array with `eval` can get wrong.
     #[test]
     fn test_render_shell_init_runn_executes_prefix() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4421,7 +4311,6 @@ mod tests {
         );
 
         let produced = std::fs::read_to_string(dir.path().join("out.txt")).expect("read out.txt");
-        // run2 → lines 1 and 2 only; line 3 ("c") must not run.
         assert_eq!(produced, "a\nb\n", "run2 should replay exactly lines 1-2");
     }
 
@@ -4436,9 +4325,9 @@ mod tests {
         assert!(!out.contains("{{"), "template tokens left: {out}");
     }
 
-    /// The exec/bash `init.sh`, byte for byte: the entrypoint's shell renders
-    /// from the same template, and must not move a byte of this one. Pinned as
-    /// a digest of the whole render, with and without commands.
+    /// The shell of `exec.entrypoint` renders from the same template as the
+    /// `init.sh` of exec and bash. A change for it must not move a byte of this
+    /// one, so the test pins a digest of the whole render.
     #[test]
     fn exec_shell_init_is_byte_identical() {
         let digest = |run: &[String]| {
@@ -4494,9 +4383,8 @@ mod tests {
             "path".to_string(),
             serde_yaml::from_str("[/nonexistent-test-search-dir]").expect("yaml"),
         );
-        // The toolbox is on by default, and this test is about the spawn
-        // diagnostic rather than about `PATH` composition — so it opts out
-        // rather than standing up a shim directory it would never look at.
+        // The toolbox is on by default and needs a shim directory. This test is
+        // about the spawn error, so it turns the toolbox off.
         opts.insert(
             "coreutils".to_string(),
             serde_yaml::from_str("false").expect("yaml"),
@@ -4524,9 +4412,9 @@ mod tests {
             panic!("missing binary must fail");
         };
         let msg = err.to_string();
-        // Names the program and the sandbox PATH it was searched in (not the
-        // ambient shell PATH), and points at the config knob that controls it —
-        // otherwise this reads as a bare ENOENT with no actionable next step.
+        // The message names the program, the sandbox PATH it was searched in
+        // (not the PATH of the user's shell), and the config option that
+        // controls it. A bare ENOENT would not tell the user what to do.
         assert!(
             msg.contains("definitely-not-a-real-binary-xyz"),
             "missing program name: {msg}"
@@ -4567,7 +4455,6 @@ mod tests {
         req.stdin = Some(&mut stdin);
         req.stdout = Some(&mut stdout);
 
-        // Use a timeout to detect the hang
         let _res = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             driver.run(make_req(req), &ctoken),
@@ -4598,7 +4485,7 @@ mod tests {
         let request_id = "test-request".to_string();
         let tmp = tempfile::tempdir()?;
 
-        // Use a pipe that will never resolve to simulate a hang
+        // A pipe that never gets data or an end, so the child hangs.
         let (mut reader, _writer) = io::duplex(64);
 
         let mut req = RunRequest::new(&request_id, &target_def, tmp.path());
@@ -4619,13 +4506,13 @@ mod tests {
         Ok(())
     }
 
-    /// Cancelling a child that ignores SIGINT must escalate through the grace
-    /// window to SIGKILL and return `Err("cancelled")` — without ever arming a
-    /// `tokio::time` timer in the cancel path. The escalation now lives inside
-    /// `proc_exec::Handle::wait_or_cancel` (timer-free), so a Ctrl-C racing
-    /// runtime teardown can't poll a timer on a shutting-down runtime (the
-    /// "A Tokio 1.x context was found, but it is being shutdown" panic).
-    /// Runs on the `multi_thread` flavor — the runtime shape that panicked.
+    /// Cancelling a child that ignores SIGINT waits for the grace period, sends
+    /// SIGKILL and returns `Err("cancelled")`.
+    ///
+    /// `proc_exec::Handle::wait_or_cancel` does this without a `tokio::time`
+    /// timer. A Ctrl-C can arrive while the runtime shuts down, and polling a
+    /// timer then panics with "A Tokio 1.x context was found, but it is being
+    /// shutdown". That panic happens on the `multi_thread` flavor.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancel_grace_escalates_without_panicking_timer() -> anyhow::Result<()> {
         let driver = Driver::new_bash().with_host_path();
@@ -4633,7 +4520,7 @@ mod tests {
 
         let target_def = EngineTargetDef {
             raw_def: Arc::new(TargetDef {
-                // Ignore SIGINT and hang, forcing the grace → SIGKILL path.
+                // Ignores SIGINT and hangs, so only SIGKILL ends it.
                 run: vec![D::new("trap '' INT; sleep 30".to_string())],
                 ..Default::default()
             }),
@@ -4655,8 +4542,8 @@ mod tests {
 
         let res = run_fut.await;
         let err = res.err().expect("cancelled run must error");
-        // The log rides as an outer, empty-`Display` frame; the message is
-        // the cause's.
+        // The outer error carries the log and displays as nothing. The message
+        // comes from its cause.
         assert_eq!(hcore::hmemoizer::chain_message(&err), "cancelled");
         assert!(
             hplugin::error::failure_log(&err).is_some(),
@@ -4666,17 +4553,16 @@ mod tests {
         Ok(())
     }
 
-    /// Regression for shell/build deadlock when the child needs concurrent
-    /// IO pump progress while the spawned wait task parks a worker. The
-    /// stdout drain on a dedicated `std::thread` (inside `proc_exec`) plus
-    /// the wait poll on a separate spawn must keep the pipe buffer
-    /// draining; without that, the child blocks on `write` and never exits.
+    /// The child's stdout must drain while the spawned wait task parks a
+    /// worker. `proc_exec` drains it on its own `std::thread`, and the wait runs
+    /// on a separate task. Without that, the pipe fills, the child blocks in
+    /// `write` and never exits.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_run_large_output_does_not_deadlock_multi_thread() -> anyhow::Result<()> {
         let driver = Driver::new_bash().with_host_path();
         let ctoken = StdCancellationToken::new();
-        // 256 KiB — bigger than macOS pipe buffers (16-64 KiB), so without
-        // a draining stdout pump the child would block on write forever.
+        // More than a macOS pipe buffer holds (16-64 KiB), so the child blocks
+        // on `write` forever if nothing drains its stdout.
         let payload_bytes: usize = 256 * 1024;
         let target_def = EngineTargetDef {
             raw_def: Arc::new(TargetDef {
@@ -4712,13 +4598,11 @@ mod tests {
         Ok(())
     }
 
-    /// The stall report triggers on the two streams' *combined* cost, not
-    /// each stream's on its own, and it fires once rather than per chunk.
+    /// The stall report adds up the cost of both streams, and is logged once.
     ///
-    /// Both halves matter: a target throttled 1.2 s on stdout and 1.2 s on
-    /// stderr is a target throttled 2.4 s, and a per-stream threshold would
-    /// stay silent through it. A per-chunk warn would bury the run in
-    /// hundreds of identical lines.
+    /// A target that waits 1.2 s on stdout and 1.2 s on stderr waits 2.4 s in
+    /// all, and a threshold per stream would not report it. A warning per chunk
+    /// would log hundreds of identical lines.
     #[test]
     fn sink_cost_reports_on_combined_stall_exactly_once() {
         let half = SINK_STALL_WARN / 2;
@@ -4728,7 +4612,7 @@ mod tests {
             !cost.record(proc_exec::StreamId::Stdout, half),
             "half the budget on one stream is not a stall",
         );
-        // The other stream carries the rest — neither alone would trip it.
+        // The other stream adds the rest. Neither reaches the threshold alone.
         assert!(
             cost.record(proc_exec::StreamId::Stderr, half),
             "the two streams' cost must be counted together",
@@ -4743,10 +4627,10 @@ mod tests {
         assert_eq!(cost.stdout, half.saturating_add(SINK_STALL_WARN));
     }
 
-    /// An `AsyncWrite` that records when its first byte landed. Lets a test
-    /// distinguish "streamed while the child was running" from "flushed in a
-    /// lump once the child exited" — which is the whole difference P7.2 is
-    /// about, and is invisible to a test that only inspects final contents.
+    /// An `AsyncWrite` that records when its first byte arrived. With it a test
+    /// can tell output that streams while the child runs from output that
+    /// arrives all at once after the exit. The final contents are the same in
+    /// both cases.
     #[derive(Clone, Default)]
     struct TimedSink(Arc<std::sync::Mutex<TimedSinkState>>);
 
@@ -4795,32 +4679,28 @@ mod tests {
         }
     }
 
-    /// Both of a target's output streams must reach their sinks *while it
-    /// runs*, not in a burst once it exits.
+    /// Both output streams of a target must reach their sinks while it runs, and
+    /// not only once it exits.
     ///
-    /// This is the regression for the head-of-line block between the two
-    /// tees. When stdout and stderr each had their own tee under
-    /// `tokio::join!`, the first one polled parked the shared task inside
-    /// `block_in_place` until the child exited, and the other stream reached
-    /// neither `log.txt` nor the TUI until then. A compile that is quiet on
-    /// stdout and chatty on stderr — the common case — showed nothing at all
-    /// while it ran.
+    /// One tee per stream under `tokio::join!` fails this. The tee that is
+    /// polled first parks the shared task in `block_in_place` until the child
+    /// exits, and the other stream does not reach `log.txt` or the TUI until
+    /// then. A compile usually writes to stderr and little to stdout, so it
+    /// would show nothing while it runs.
     ///
-    /// Deliberately symmetric: **both** streams speak early and both speak
-    /// again at the end. Under the old shape exactly one of them starved, but
-    /// which one depended on the order `join!` happened to poll — so a test
-    /// that only checked one stream would have been a coin flip. Checking
-    /// both fails under either order.
+    /// In this test both streams write early and again at the end. Two tees
+    /// would starve only one stream, and which one depends on the order in which
+    /// `join!` polls. So the test checks both.
     ///
-    /// macOS-only in effect: Linux's reader is a real `AsyncRead` that yields
-    /// rather than parking the task, so it streamed both ways already.
+    /// Only macOS can fail this way. The reader on Linux is a real `AsyncRead`,
+    /// which yields and does not park the task.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_run_streams_both_pipes_while_the_child_runs() -> anyhow::Result<()> {
-        /// The child's quiet stretch between its first and last writes.
+        /// How long the child writes nothing between its first and last writes.
         const MIDDLE: std::time::Duration = std::time::Duration::from_secs(1);
-        /// How much of that stretch a stream must beat to count as streamed.
-        /// Half, so a loaded runner cannot turn a real pass into a failure
-        /// while a starved stream (delta ~0) stays unambiguously red.
+        /// How long before the end a stream's first byte must arrive to count as
+        /// streamed. Half of `MIDDLE` leaves room for a loaded runner, and a
+        /// starved stream, whose difference is about 0, still fails.
         const EARLY_BY: std::time::Duration = std::time::Duration::from_millis(500);
 
         let driver = Driver::new_bash().with_host_path();
@@ -4878,11 +4758,11 @@ mod tests {
 
     /// `log.txt` must record the two streams in arrival order.
     ///
-    /// It is a returned `Log` artifact and the text `--log-lines` renders in
-    /// the failure box, so its byte order is user-visible. Before the merge,
-    /// on macOS, it held one stream's entire output followed by the other's —
-    /// a failing target's log claimed an ordering that never happened. The
-    /// sleeps make the true order unambiguous, so this is not a race.
+    /// Users see that order: `log.txt` is a returned `Log` artifact, and
+    /// `--log-lines` prints it in the failure box. With one tee per stream, the
+    /// log on macOS holds all of one stream and then all of the other, an order
+    /// that never happened. The sleeps make the true order certain, so this test
+    /// does not race.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_run_log_records_both_streams_in_arrival_order() -> anyhow::Result<()> {
         let driver = Driver::new_bash().with_host_path();
@@ -4915,13 +4795,14 @@ mod tests {
 
     /// Companion to `test_run_large_output_does_not_deadlock_multi_thread`.
     ///
-    /// That one clears the 64 KiB kernel pipe. This one clears the macOS
-    /// drain channel's own bound (`STREAM_DRAIN_CHUNKS` × `CHUNK_SIZE`,
-    /// 512 KiB) eight times over, on **both** streams at once, which is the
-    /// configuration that bounding introduces a deadlock risk into: a drain
-    /// thread blocked in `send` stops reading its pipe, so if the consumer
-    /// ever stops consuming — including because the *other* stream is
-    /// starving it — the child never exits. Every byte must still arrive.
+    /// That test writes more than the 64 KiB kernel pipe holds. This one writes
+    /// eight times what the macOS drain channel holds (`STREAM_DRAIN_CHUNKS` ×
+    /// `CHUNK_SIZE`, 512 KiB), on **both** streams at once.
+    ///
+    /// A bounded channel can deadlock there. A drain thread that blocks in
+    /// `send` stops reading its pipe. If the consumer then stops, for example
+    /// because the other stream starves it, the child never exits. Every byte
+    /// must still arrive.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_run_output_far_beyond_drain_bound_does_not_deadlock() -> anyhow::Result<()> {
         const PER_STREAM: usize = 4 * 1024 * 1024;
@@ -4930,11 +4811,10 @@ mod tests {
         let ctoken = StdCancellationToken::new();
         let target_def = EngineTargetDef {
             raw_def: Arc::new(TargetDef {
-                // Interleaved rather than sequential so both drains are live
-                // at once and each can stall the other. No pipeline: the
-                // wrapper runs under `pipefail`, and a producer killed by
-                // SIGPIPE when `head` exits would fail the target for
-                // reasons that have nothing to do with the drain.
+                // The two writers run at the same time, so that each drain can
+                // stall the other. There is no pipeline, because the wrapper
+                // runs under `pipefail`: when `head` exits, SIGPIPE would kill
+                // the producer and fail the target.
                 run: vec![D::new(format!(
                     "head -c {PER_STREAM} /dev/zero & head -c {PER_STREAM} /dev/zero >&2; wait"
                 ))],
@@ -4965,13 +4845,12 @@ mod tests {
         Ok(())
     }
 
-    /// An `AsyncWrite` that inserts a fixed delay before each write lands —
-    /// stands in for a human-paced consumer (a TUI repaint, a slow terminal)
-    /// draining `tee_output` slower than the child can produce.
+    /// An `AsyncWrite` that waits for a fixed delay before each write. It stands
+    /// for a consumer that is slower than the child, such as a TUI repaint or a
+    /// slow terminal.
     ///
-    /// The in-flight `Sleep` is held across polls rather than recreated each
-    /// time: a fresh timer on every `poll_write` call would reset its own
-    /// deadline on every wake and never elapse.
+    /// The `Sleep` is kept across polls. A new timer in every `poll_write` call
+    /// would start its delay again on every wake and never elapse.
     struct PacedSink {
         delay: std::time::Duration,
         sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
@@ -5023,50 +4902,37 @@ mod tests {
         }
     }
 
-    /// Regression for the cycle `pump_stdin`'s doc comment warns about: a
-    /// child that is simultaneously blocked in `write(2)` on its *output*
-    /// (because the consumer is slower than it is) and waiting to be read
-    /// from on its *input* must still finish, because the stdin write and the
-    /// output drain are on independent tasks.
+    /// A child must finish even when it blocks in `write(2)` on its output while
+    /// heph blocks on writing its stdin.
     ///
-    /// The script writes far more than the drain bound before it ever reads
-    /// stdin, and the sink is deliberately paced slower than the child can
-    /// produce — so by the time the child would read stdin, it is already
-    /// parked in `write(2)` on stdout. Concurrently, more stdin is queued
-    /// than the child's pipe (64 KiB) can hold, so `StdinPump::write_all`
-    /// blocks too. If that write ran on `tee_output`'s task (the pre-fix
-    /// shape — see `pump_stdin`), neither side could ever unblock the other:
-    /// the tee stops draining, the drain channel fills, the child's stdout
-    /// write never returns, and it never reaches the `cat` that would read
-    /// the input the write is blocked on. With the write on its own task,
-    /// `tee_output` keeps draining regardless, the child eventually finishes
-    /// writing, reads stdin, and the run completes.
+    /// The script writes far more than the drain channel holds before it reads
+    /// stdin, and the sink is slower than the child. So the child blocks on
+    /// stdout before it reads anything. The test also sends more stdin than the
+    /// child's 64 KiB pipe holds, so `StdinPump::write_all` blocks too.
+    ///
+    /// If that write ran on the task of `tee_output`, this would be a deadlock:
+    /// the tee stops draining, the drain channel fills, and the child never gets
+    /// to the `wc` that reads its stdin. [`pump_stdin`] gives the write its own
+    /// task, so `tee_output` continues to drain and the child finishes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_run_slow_sink_does_not_deadlock_with_concurrent_stdin() -> anyhow::Result<()> {
-        // Comfortably past STREAM_DRAIN_CHUNKS * CHUNK_SIZE (512 KiB) plus the
-        // 64 KiB pipe, so the child is guaranteed to still be blocked writing
-        // stdout when it would otherwise have moved on to `cat`.
+        // More than STREAM_DRAIN_CHUNKS * CHUNK_SIZE (512 KiB) plus the 64 KiB
+        // pipe, so the child is still blocked on stdout when stdin fills.
         const OUT_BYTES: usize = 900 * 1024;
-        // Comfortably past the child's 64 KiB stdin pipe, so `StdinPump`'s
-        // writer blocks on the real fd rather than finishing in one write.
+        // More than the child's 64 KiB stdin pipe, so the writer of `StdinPump`
+        // blocks on the fd and does not finish in one write.
         const STDIN_BYTES: usize = 200 * 1024;
-        // Slow enough that the sink cannot drain OUT_BYTES before the stdin
-        // write would need to block too (a handful of ms per 8 KiB chunk is
-        // already far above human typing speed; this pushes past it to make
-        // the overlap deterministic rather than a race).
+        // The delay per write. It is long enough that the stdin write blocks
+        // before the sink has drained OUT_BYTES.
         const SINK_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
 
         let driver = Driver::new_bash().with_host_path();
         let ctoken = StdCancellationToken::new();
         let target_def = EngineTargetDef {
             raw_def: Arc::new(TargetDef {
-                // `wc -c`'s count goes to a *file*, not stdout: stdout is
-                // deliberately paced slower than the child can produce (see
-                // `PacedSink` below) so its trailing bytes are subject to a
-                // separate, pre-existing loss window on process exit (see the
-                // comment further down) — routing the proof-of-stdin through
-                // the same channel would make this assertion flaky for a
-                // reason unrelated to what this test checks.
+                // The count of `wc -c` goes to a file and not to stdout. The
+                // sink of stdout is slow, so the end of stdout can be lost when
+                // the child exits (see below), and the count with it.
                 run: vec![D::new(format!(
                     "head -c {OUT_BYTES} /dev/zero; wc -c > stdin_byte_count.txt"
                 ))],
@@ -5094,33 +4960,17 @@ mod tests {
             "driver.run deadlocked: the stdin write and the output drain blocked on each other",
         )??;
 
-        // `head`'s zero bytes land on stdout, paced through the slow sink. A
-        // sanity floor, not a byte-exact count: proves the output actually
-        // streamed through the bounded channel under backpressure (not "zero
-        // bytes arrived, something short-circuited upstream"), without
-        // pinning down an exact loss margin — see the note below on why the
-        // tail is expected to be short here, and why the real proof this test
-        // cares about (did the child see all of stdin) is read from a file
-        // instead of stdout.
+        // Proves that the output went through the bounded channel to the slow
+        // sink. It is a minimum and not an exact count, because the end of
+        // stdout can be lost here. After the child exits, `run_inner` drains the
+        // output for at most `proc_exec::DRAIN_DEADLINE` (500 ms). A full
+        // channel takes about 320 ms at this delay, and more on a loaded machine.
         let zero_count = stdout.bytes.iter().filter(|&&b| b == 0).count();
         assert!(
             zero_count > OUT_BYTES / 3,
             "only {zero_count} of {OUT_BYTES} output bytes arrived — that's far more loss than \
              the known post-exit grace window accounts for, which points at something else",
         );
-        // Not asserted above, but worth recording: `driver.run`'s post-wait IO
-        // drain (`pluginexec::mod::Driver::run_inner`, the
-        // `pluginexec:post_wait_io_drain` phase) gives a consumer that is
-        // still behind only a fixed 50ms after the child exits before giving
-        // up on it — pre-existing, not introduced by this PR. Against a sink
-        // this slow (5ms/chunk), that window can't drain a full backlog
-        // (`STREAM_DRAIN_CHUNKS` chunks take ~320ms at this pace), so stdout's
-        // tail — and in one observed run, `wc -c`'s entire count — did not
-        // survive to the sink. #245 bounds *how much* can ever be in flight
-        // (at most one channel's worth, ~576 KiB) where the prior unbounded
-        // drain had no such bound — a real improvement — but the loss itself
-        // is not new, and it is why the byte count below is read from a file
-        // the child wrote directly rather than from this same stdout.
         let wc_path = tmp.path().join("stdin_byte_count.txt");
         let wc_str = std::fs::read_to_string(&wc_path)
             .with_context(|| format!("read {}", wc_path.display()))?;
@@ -5240,7 +5090,8 @@ mod tests {
         Ok(())
     }
 
-    /// Run `def`'s command under `allotment`; its trimmed stdout.
+    /// Runs the command of `def` under `allotment` and returns its trimmed
+    /// stdout.
     async fn run_allotted(
         def: TargetDef,
         allotment: Option<hplugin::driver::Allotment>,
@@ -5362,8 +5213,8 @@ mod tests {
         Ok(())
     }
 
-    /// Drives `parse()` with the given `extra` config keys merged on top of a
-    /// minimal exec spec (just `run`). Returns the resulting EngineTargetDef.
+    /// Parses a minimal exec spec (only `run`) with the config keys of `extra`
+    /// added.
     async fn parse_with(
         extra: HashMap<String, hcore::htvalue::Value>,
     ) -> anyhow::Result<hplugin::driver::targetdef::TargetDef> {
@@ -5402,12 +5253,12 @@ mod tests {
         let td = parse_with(extra).await?;
         let def = td.def::<TargetDef>();
 
-        // hash_deps must not appear in any pluginexec runtime wiring map.
+        // `hash_deps` are in neither map that fills SRC_*/LIST_*.
         assert!(def.dep_group_inputs.is_empty());
         assert!(def.runtime_dep_group_inputs.is_empty());
 
-        // They DO show up as engine inputs (so engine resolves them and folds
-        // their hashout into hashin) with hashed=true / runtime=false.
+        // They are inputs of the engine, which resolves them and adds their
+        // hashout to `hashin`.
         let hash_dep_input = td
             .inputs
             .iter()
@@ -5419,10 +5270,9 @@ mod tests {
     }
 
     /// A scratch reference is the one input with `hashed: false, runtime: false`.
-    /// Both halves matter: it materializes no artifacts (its declaration has
-    /// none), and it must not touch the consumer's cache key, because a target's
-    /// outputs are required to be identical whether its scratch is warm, cold, or
-    /// absent.
+    /// It puts no artifacts in the sandbox, because its declaration has none. It
+    /// must not change the consumer's cache key either: a target's outputs must
+    /// be the same with a warm scratch, a cold one or none.
     #[tokio::test]
     async fn test_parse_scratch_routes_a_non_hashed_non_runtime_input() -> anyhow::Result<()> {
         use hcore::htvalue::Value;
@@ -5433,8 +5283,8 @@ mod tests {
         let td = parse_with(extra).await?;
         let def = td.def::<TargetDef>();
 
-        // Not wired into any runtime routing map: a scratch is not a dep, and
-        // must never appear in SRC_*/LIST_*.
+        // A scratch is not a dep, so it is in none of the maps that fill
+        // SRC_*/LIST_*.
         assert!(def.dep_group_inputs.is_empty());
         assert!(def.runtime_dep_group_inputs.is_empty());
         assert!(def.tool_group_inputs.is_empty());
@@ -5457,8 +5307,8 @@ mod tests {
         Ok(())
     }
 
-    /// The property the whole design rests on: adding a scratch reference leaves
-    /// the def hash untouched, so it cannot reach any consumer's `hashin`.
+    /// Adding a scratch reference leaves the def hash as it is, so the scratch
+    /// cannot reach the `hashin` of any consumer.
     #[tokio::test]
     async fn test_parse_scratch_excluded_from_def_hash() -> anyhow::Result<()> {
         use hcore::htvalue::Value;
@@ -5476,12 +5326,12 @@ mod tests {
     }
 
     /// A change of how `run` is hashed invalidates every exec and bash target in
-    /// every workspace on upgrade, and a mixed fleet (laptops on N−1, CI on N,
-    /// one shared remote) double-populates the remote for the whole workspace.
+    /// every workspace on upgrade. While laptops and CI run different versions
+    /// of heph, a shared remote cache would also store every target twice.
     ///
-    /// The digest is pinned to a constant: a comparison against something that
-    /// also changed would pass while both drifted. Update this only alongside a
-    /// deliberate `EXEC_DEF_FORMAT_VERSION` bump, or a new key format.
+    /// The digest is a constant, because a comparison of two computed hashes
+    /// passes when both change. Update it only together with a deliberate
+    /// `EXEC_DEF_FORMAT_VERSION` bump, or a new key format.
     #[test]
     fn the_def_hash_of_a_reference_free_run_is_pinned() {
         use std::hash::{Hash as _, Hasher as _};
@@ -5498,7 +5348,7 @@ mod tests {
         );
     }
 
-    /// A fully populated exec spec — every hashed field set — at a fixed address.
+    /// An exec spec at a fixed address, with every hashed field set.
     fn golden_populated_config() -> HashMap<String, hcore::htvalue::Value> {
         use hcore::htvalue::Value;
         let s = |v: &str| Value::String(v.to_string());
@@ -5540,9 +5390,9 @@ mod tests {
             ),
             ("support_files".to_string(), list(&["testdata/*.json"])),
             ("runner".to_string(), s("//tools/devenv:runner")),
-            // Named but unset, so the golden does not depend on the host env;
-            // a set `pass_env` reaches the hash through the transitive literal
-            // below instead.
+            // The variable is unset, so the golden does not depend on the host's
+            // environment. The transitive literal below covers a `pass_env` that
+            // is set.
             (
                 "pass_env".to_string(),
                 list(&["HEPH_GOLDEN_SURELY_UNSET_VARIABLE"]),
@@ -5602,14 +5452,13 @@ mod tests {
         sb
     }
 
-    /// D47: the exec def hash of a *populated* spec, before and after
-    /// `apply_transitive`, pinned byte for byte, together with the shape of the
-    /// def and its inputs.
+    /// Pins the exec def hash of a spec with every hashed field set, before and
+    /// after `apply_transitive`, and the shape of the def and its inputs.
     ///
-    /// `the_def_hash_of_a_reference_free_run_is_pinned` covers an empty def
-    /// only; this one covers every hashed field, so refactoring `parse` and
-    /// `apply_transitive` into helpers shared with `exec.entrypoint` cannot move
-    /// an exec def hash unseen. Update only alongside a deliberate
+    /// `the_def_hash_of_a_reference_free_run_is_pinned` covers only an empty
+    /// def. `parse` and `apply_transitive` share helpers with
+    /// `exec.entrypoint`, so a change for that driver can move the hash of an
+    /// exec def. Update the pins only together with a deliberate
     /// `EXEC_DEF_FORMAT_VERSION` bump.
     #[tokio::test]
     async fn exec_def_hash_golden_populated() -> anyhow::Result<()> {
@@ -5641,8 +5490,8 @@ mod tests {
                 )
                 .await?
                 .target_def;
-            // The input list is the same for every driver here; listing it once
-            // keeps the golden readable.
+            // The input list is the same for every driver here, so the golden
+            // holds it once.
             let describe = |stage: &str, d: &hplugin::driver::targetdef::TargetDef| {
                 let inputs = if label == "exec" {
                     d.inputs
@@ -5683,8 +5532,8 @@ mod tests {
         Ok(())
     }
 
-    /// A config whose references are split has the def hash of the one that
-    /// holds them as text: splitting moves no key.
+    /// Splitting the references out of a config moves no key: the def hash is
+    /// the same as when the config holds them as text.
     #[tokio::test]
     async fn a_template_hashes_as_its_text() -> anyhow::Result<()> {
         use hcore::htvalue::Value;
@@ -5728,9 +5577,9 @@ mod tests {
         Ok(())
     }
 
-    /// `Input::origin` is display only: the golden def hashes the same with
-    /// every input's origin set to any value, and parse sets it from the
-    /// option it read, never from the origin id.
+    /// `Input::origin` is only for display. The golden def hashes the same
+    /// whatever the origin of its inputs. Parse sets the origin from the option
+    /// it read, never from the origin id.
     #[tokio::test]
     async fn input_origin_never_reaches_the_def_hash() -> anyhow::Result<()> {
         let ctoken = StdCancellationToken::new();
@@ -5806,8 +5655,8 @@ mod tests {
         Ok(())
     }
 
-    /// U5: a declared `resources` reaches the engine's def and moves neither
-    /// the parse nor the `apply_transitive` def hash of the golden config.
+    /// A declared `resources` reaches the engine's def. It moves the def hash of
+    /// the golden config neither at parse nor after `apply_transitive`.
     #[tokio::test]
     async fn declared_resources_reach_the_def_and_not_the_hash() -> anyhow::Result<()> {
         use hcore::htvalue::Value;
@@ -5857,7 +5706,8 @@ mod tests {
             ])),
         );
         let (declared, declared_applied) = parse(config).await?;
-        // As written: the engine parses them in the configured units at link.
+        // The def keeps the values as text. The engine parses them at link, in
+        // the configured units.
         assert_eq!(declared.resources.declared("cpu"), Some("1.5"));
         assert_eq!(declared.resources.declared("memory"), Some("4G"));
         assert_eq!(declared_applied.resources, declared.resources);
@@ -5866,10 +5716,11 @@ mod tests {
         Ok(())
     }
 
-    /// One id per (kind, group), whatever the group's name holds: a hashed and
-    /// an unhashed input never share one, nor a merged one and the target's
-    /// own. Every input goes by the name of its group. A hash-only kind has one
-    /// id for all its groups, as a run cannot see which it is in.
+    /// Each kind and group has its own origin id, whatever the group's name
+    /// holds. A hashed and an unhashed input never share an id, nor do a merged
+    /// input and one of the target's own. Every input carries the name of its
+    /// group. A hash-only kind has one id for all its groups, because a run
+    /// cannot see which group such an input is in.
     #[test]
     fn an_origin_id_is_of_one_kind_and_one_group() -> anyhow::Result<()> {
         use hplugin::driver::sandbox::{Dep, Mode, Sandbox, Tool};
@@ -5962,15 +5813,16 @@ mod tests {
                 i.origin_id
             );
         }
-        // Own deps, runtime deps and tools; merged deps of each (hash, runtime)
-        // but hash-only, and tools of each hash. Then own and merged hash-only
-        // deps, whose names are kept beside the id.
+        // Per group, 3 kinds of the target's own (deps, runtime deps, tools), 3
+        // of merged deps (each `hash` and `runtime` except hash-only) and 2 of
+        // merged tools (each `hash`). The last 2 are the own and the merged
+        // hash-only deps, whose names are kept beside the id.
         assert_eq!(kinds.len(), groups.len() * (3 + 3 + 2) + 2);
         assert_eq!(hash_only_names, groups.into_iter().collect());
         Ok(())
     }
 
-    /// A message about a group names its first deps, and says how many more.
+    /// A message about a group names its first deps and the number of the others.
     #[test]
     fn refs_label_is_bounded() -> anyhow::Result<()> {
         let inputs = build_tool_inputs(
@@ -6017,9 +5869,9 @@ bash parse: 832910459c0c779
 bash apply_transitive: 9f0935cc252e0c96
 "#;
 
-    /// `entrypoint = False` is no flag at all: the golden's exec and bash def
-    /// hashes, and a serialized def without any entrypoint key. With the flag,
-    /// the hash moves with the flag itself and with each of `run`, `env`,
+    /// `entrypoint = False` is the same as no flag: the exec and bash def hashes
+    /// are the golden's, and the serialized def has no entrypoint key. With the
+    /// flag on, the hash moves with the flag and with each of `run`, `env`,
     /// `workdir` and `args`.
     #[tokio::test]
     async fn exec_def_hash_flag_on_differs() -> anyhow::Result<()> {
@@ -6105,7 +5957,8 @@ bash apply_transitive: 9f0935cc252e0c96
     }
 
     /// A repeated reference would mount one directory twice and set one variable
-    /// twice. Collapsing it silently would hide a BUILD-file mistake.
+    /// twice. Dropping the second one silently would hide a mistake in the BUILD
+    /// file.
     #[tokio::test]
     async fn test_parse_scratch_rejects_a_duplicate_reference() -> anyhow::Result<()> {
         use hcore::htvalue::Value;
@@ -6185,8 +6038,8 @@ bash apply_transitive: 9f0935cc252e0c96
         let td = parse_with(extra).await?;
         let def = td.def::<TargetDef>();
 
-        // runtime_deps wire into the runtime-only SRC_*/LIST_* map (excluded
-        // from def.hash), and are NOT in the hashed dep_group_inputs map.
+        // `runtime_deps` are in the runtime-only map that fills SRC_*/LIST_*,
+        // which `def.hash` leaves out. They are not in the hashed map.
         assert!(def.dep_group_inputs.is_empty());
         assert_eq!(def.runtime_dep_group_inputs.len(), 1);
 
@@ -6210,8 +6063,7 @@ bash apply_transitive: 9f0935cc252e0c96
             )]),
         )]))
         .await?;
-        // Adding a `runtime_deps` entry must NOT change the per-target def
-        // hash; otherwise the cache key would depend on runtime-only state.
+        // Otherwise the cache key would depend on runtime-only state.
         assert_eq!(base.hash, with_runtime.hash);
         Ok(())
     }
@@ -6272,10 +6124,9 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// The runner reaches the cache key through its hashout, exactly as a
-    /// `hash_dep` does — so `def.hash` must not move. This is what makes
-    /// landing the feature invalidate nobody's cache, and what keeps two runner
-    /// targets that emit identical `runner.json` sharing entries.
+    /// The runner reaches the cache key through its hashout, as a `hash_dep`
+    /// does, so `def.hash` must not move. Otherwise two runner targets that
+    /// write the same `runner.json` could not share cache entries.
     #[tokio::test]
     async fn test_runner_excluded_from_def_hash() -> anyhow::Result<()> {
         let base = parse_with(HashMap::new()).await?;
@@ -6289,8 +6140,9 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// hashed, so it folds into `hashin`; not runtime, so it never reaches the
-    /// sandbox and its transitives never merge into the consumer's.
+    /// A runner is hashed, so it is part of `hashin`. It is not a runtime input,
+    /// so it never reaches the sandbox, and its transitives never merge into the
+    /// consumer's.
     #[tokio::test]
     async fn test_runner_is_a_hash_dep() -> anyhow::Result<()> {
         let def = parse_with(HashMap::from([("runner".to_string(), runner_val("//t:r"))])).await?;
@@ -6303,10 +6155,11 @@ bash apply_transitive: 9f0935cc252e0c96
             "must never be materialized into the sandbox"
         );
         assert_eq!(input.r#ref.r#ref.format(), "//t:r");
-        // A failure of it names the `runner` option, from this typed origin.
+        // When the runner fails, the message names the `runner` option from this
+        // origin.
         assert_eq!(input.origin, InputOrigin::Runner);
 
-        // And it must not be wired into SRC_*/LIST_* routing.
+        // It must not appear in SRC_*/LIST_*.
         let xdef = def.def::<TargetDef>();
         assert!(
             xdef.dep_group_inputs
@@ -6331,8 +6184,9 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// A bare word that is not the reserved `local` must say what the field
-    /// takes, rather than failing later as "target not found".
+    /// For a bare word other than the reserved `local`, the error says what the
+    /// field takes. Without this check, the target fails later with "target not
+    /// found".
     #[tokio::test]
     async fn test_runner_bare_word_is_rejected_with_the_shape() {
         let err =
@@ -6345,10 +6199,9 @@ bash apply_transitive: 9f0935cc252e0c96
         assert!(msg.contains("target address"), "{msg}");
     }
 
-    /// The driver option is the workspace-wide door, and it must produce
-    /// exactly the same Input an explicit field does — a default that reached
-    /// the child without reaching the key would serve stale artifacts when
-    /// switched on.
+    /// The driver option sets the runner for the whole workspace. It must produce
+    /// the same `Input` as an explicit field. A default that reaches the child
+    /// but not the key would serve stale artifacts once a workspace sets it.
     #[tokio::test]
     async fn test_driver_default_runner_hashes_like_an_explicit_field() -> anyhow::Result<()> {
         let mut driver = Driver::new_exec();
@@ -6395,9 +6248,9 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// The natural way to write a runner is an `exec`/`bash` target, which
-    /// would otherwise inherit the workspace-wide default and become its own
-    /// runner — the headline configuration cycling on the very first build.
+    /// A runner is usually an `exec` or `bash` target itself. If it took the
+    /// default runner of the workspace, it would be its own runner, and the
+    /// first build would fail with a cycle.
     #[tokio::test]
     async fn test_the_default_runner_does_not_become_its_own_runner() -> anyhow::Result<()> {
         let me = parse_addr("//tools/devenv:runner")?;
@@ -6432,10 +6285,9 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[tokio::test]
     async fn test_parse_hash_deps_excluded_from_def_hash() -> anyhow::Result<()> {
-        // hash_deps are tracked via their hashout (flows into hashin via the
-        // engine), not via the per-target def hash. So adding/changing a
-        // hash_dep does not change `def.hash` either — invalidation happens
-        // through the engine's input-result mixing.
+        // The engine adds the hashout of a `hash_dep` to `hashin`, and that is
+        // what invalidates the target. So a `hash_dep` does not change
+        // `def.hash`.
         let base = parse_with(HashMap::new()).await?;
         let with_hash = parse_with(HashMap::from([(
             "hash_deps".to_string(),
@@ -6450,12 +6302,12 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[tokio::test]
     async fn test_parse_input_order_stable_across_group_order() -> anyhow::Result<()> {
-        // `deps`/`tools` arrive as `HashMap`s, so two parses of the same spec
-        // iterate their groups in different orders. `def.inputs` order must not
-        // follow: the engine's transitive collector numbers each merged sandbox
-        // by an input's *position* in this list, and that number lands in the
-        // merged dep ids — i.e. in the def hash of a target that depends on
-        // this one. One group is always position 0; it takes two to show.
+        // `deps` and `tools` arrive as `HashMap`s, so two parses of the same spec
+        // iterate their groups in different orders. The order of `def.inputs`
+        // must not follow. The engine numbers each merged sandbox by the
+        // position of its input in this list. That number is part of the merged
+        // dep ids, and so of the def hash of a target that depends on this one.
+        // One group is always at position 0, so the test needs at least two.
         let groups = |prefix: &str| {
             hcore::htvalue::Value::Map(
                 ["a", "b", "c", "d", "e", "f", "g", "h"]
@@ -6497,8 +6349,8 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[tokio::test]
     async fn test_parse_deps_change_def_hash() -> anyhow::Result<()> {
-        // Plain `deps` are structural — they must invalidate the per-target
-        // def hash. (This is the property `runtime_deps` deliberately lacks.)
+        // Plain `deps` must change the def hash. `runtime_deps` deliberately do
+        // not.
         let base = parse_with(HashMap::new()).await?;
         let with_deps = parse_with(HashMap::from([(
             "deps".to_string(),
@@ -6513,8 +6365,8 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[tokio::test]
     async fn test_parse_env_value_change_def_hash() -> anyhow::Result<()> {
-        // Literal `env` values must invalidate the per-target def hash —
-        // changing an env value is a semantic change to the target's input.
+        // The target's process reads a literal `env` value, so the value is an
+        // input of the target.
         let with_v1 = parse_with(HashMap::from([(
             "env".to_string(),
             hcore::htvalue::Value::Map(HashMap::from([(
@@ -6537,8 +6389,6 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[tokio::test]
     async fn test_parse_env_key_change_def_hash() -> anyhow::Result<()> {
-        // Changing an env key (not just its value) must also invalidate the
-        // def hash.
         let with_foo = parse_with(HashMap::from([(
             "env".to_string(),
             hcore::htvalue::Value::Map(HashMap::from([(
@@ -6561,7 +6411,6 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[tokio::test]
     async fn test_parse_env_added_changes_def_hash() -> anyhow::Result<()> {
-        // Adding any env entry where there was none must change the def hash.
         let base = parse_with(HashMap::new()).await?;
         let with_env = parse_with(HashMap::from([(
             "env".to_string(),
@@ -6597,11 +6446,10 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[tokio::test]
     async fn test_parse_out_path_change_def_hash() -> anyhow::Result<()> {
-        // Renaming a declared output inside an existing group must invalidate
-        // the def hash. The group name is unchanged, so the cache manifest
-        // still has a blob for it — without the outputs in the hash this is a
-        // stale hit that serves the previously captured artifact and never
-        // reruns the target.
+        // Renaming an output inside a group must change the def hash. The group
+        // has the same name, so the cache manifest still has a blob for it.
+        // Without the outputs in the hash, that blob is a stale hit and the
+        // target never runs again.
         let with_a = parse_with(HashMap::from([(
             "out".to_string(),
             out_value(&[("", &["a.txt"])]),
@@ -6618,7 +6466,6 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[tokio::test]
     async fn test_parse_out_added_changes_def_hash() -> anyhow::Result<()> {
-        // Declaring an output where there was none must change the def hash.
         let base = parse_with(HashMap::new()).await?;
         let with_out = parse_with(HashMap::from([(
             "out".to_string(),
@@ -6631,8 +6478,8 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[tokio::test]
     async fn test_parse_out_group_rename_changes_def_hash() -> anyhow::Result<()> {
-        // Same paths under a different group name — the group is what `$OUT_*`
-        // and the cache manifest are keyed on, so it must be hashed too.
+        // `$OUT_*` and the cache manifest use the group name, so it must be
+        // hashed even when the paths are the same.
         let g1 = parse_with(HashMap::from([(
             "out".to_string(),
             out_value(&[("g1", &["a.txt"])]),
@@ -6649,9 +6496,9 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[tokio::test]
     async fn test_parse_out_hash_stable_across_group_order() -> anyhow::Result<()> {
-        // `spec.outputs` is a HashMap: two parses of the same spec can iterate
-        // its groups in different orders. The def hash must not depend on that,
-        // or identical targets thrash the cache between runs.
+        // `spec.outputs` is a `HashMap`, so two parses of the same spec can
+        // iterate its groups in different orders. If the def hash depended on
+        // that, the same target would miss the cache from one run to the next.
         let groups: &[(&str, &[&str])] = &[
             ("a", &["a.txt"]),
             ("b", &["b.txt"]),
@@ -6670,10 +6517,10 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// D13: no codegen mode reaches the def hash. The mode decides what happens
-    /// to the tree after a run, never what the run produces, so every mode —
-    /// and none — hashes like a plain target with the same `out`. The def still
-    /// carries the mode it was given.
+    /// No codegen mode reaches the def hash. The mode decides what happens to
+    /// the tree after a run, never what the run produces. So a target with any
+    /// mode hashes like a plain target with the same `out`. The def still holds
+    /// its mode.
     #[tokio::test]
     async fn codegen_is_off_the_def_hash() -> anyhow::Result<()> {
         let parse_mode = |mode: Option<&'static str>| async move {
@@ -6704,9 +6551,9 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// The streamed outputs hash feeds the hasher what std's `Hash` for the
-    /// `BTreeMap<String, Vec<Path>>` does, for any shape with no codegen: empty
-    /// map, empty group, several groups and paths.
+    /// The streamed hash of the outputs feeds the hasher the same bytes as std's
+    /// `Hash` for `BTreeMap<String, Vec<Path>>`. This holds for every shape
+    /// without codegen: an empty map, an empty group, several groups and paths.
     #[test]
     fn streamed_outputs_hash_matches_the_map_hash() {
         let path = |content: Content| Path {
@@ -6737,9 +6584,9 @@ bash apply_transitive: 9f0935cc252e0c96
         }
     }
 
-    /// I1: `failure_out` reaches no def hash — not parse's, not
-    /// `apply_transitive`'s — whatever its shape, and never becomes an output;
-    /// it reaches only the engine's `failure_outputs`.
+    /// `failure_out`, whatever its shape, reaches no def hash, neither at parse
+    /// nor after `apply_transitive`. It never becomes an output. It reaches only
+    /// the engine's `failure_outputs`.
     #[tokio::test]
     async fn failure_out_is_off_the_def_hash() -> anyhow::Result<()> {
         use hcore::htvalue::Value;
@@ -6821,18 +6668,18 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// D19: `failure_out` is no run surface. With and without it, the child
-    /// sees the same argv and environment, and the sandbox holds the same
-    /// pre-created directories — even when a `failure_out` path names a
-    /// directory, as an `out` path would have had created.
+    /// The run does not see `failure_out`. With and without it, the child gets
+    /// the same argv and environment, and the sandbox holds the same directories
+    /// at the start. heph creates the directory that an `out` path names, but not
+    /// one that a `failure_out` path names.
     #[tokio::test]
     async fn failure_out_reaches_no_env_or_mkdir() -> anyhow::Result<()> {
         use hcore::htvalue::Value;
         let driver = Driver::new_bash().with_host_path();
         let ctoken = StdCancellationToken::new();
         let s = |v: &str| Value::String(v.to_string());
-        // argv, the environment, then every directory in the sandbox, each
-        // sorted; volatile shell variables dropped.
+        // Prints argv, the sorted environment without the variables that the
+        // shell changes, and the sorted directories of the sandbox.
         let script = "printf 'argv:%s\\n' \"$0\" \"$@\"; \
                       env | grep -v -E '^(_|SHLVL|PWD|OLDPWD)=' | sort; \
                       echo dirs:; find \"$WORKSPACE_ROOT\" -type d | sort";
@@ -6855,7 +6702,8 @@ bash apply_transitive: 9f0935cc252e0c96
             }
             let def = parse_with_driver_at(&driver, parse_addr("//app:t")?, config).await?;
             assert_eq!(def.failure_outputs.is_empty(), failure_out.is_none());
-            // The same sandbox path every time, so paths in the env compare.
+            // The sandbox path is the same every time, because the environment
+            // holds it and the runs are compared.
             let sandbox = tmp.path().join("sandbox");
             if sandbox.exists() {
                 std::fs::remove_dir_all(&sandbox)?;
@@ -6883,8 +6731,8 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[tokio::test]
     async fn test_parse_support_files_change_def_hash() -> anyhow::Result<()> {
-        // support_files are packed into the target's artifact set, so changing
-        // them changes what a cache hit would serve.
+        // `support_files` are part of the target's artifacts, so changing them
+        // changes what a cache hit must serve.
         let with_a = parse_with(HashMap::from([(
             "support_files".to_string(),
             hcore::htvalue::Value::List(vec![hcore::htvalue::Value::String("a.txt".to_string())]),
@@ -6899,8 +6747,9 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// The order support files are declared in is in neither def, nor in the
-    /// hash. That of a group's outputs is: `$OUT` lists them in it.
+    /// Neither def holds the order in which support files are declared, and nor
+    /// does the hash. The order of a group's outputs is kept and hashed, because
+    /// `$OUT` lists them in that order.
     #[tokio::test]
     async fn support_files_are_a_set_and_outputs_a_list() -> anyhow::Result<()> {
         use hcore::htvalue::Value;
@@ -6933,8 +6782,8 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[tokio::test]
     async fn test_parse_outputs_reach_engine_target_def() -> anyhow::Result<()> {
-        // The EngineTargetDef outputs are now derived from the hashed def map —
-        // make sure every declared group still reaches the engine.
+        // The outputs of the engine's def come from the map in the hashed def.
+        // Every declared group must reach the engine.
         let td = parse_with(HashMap::from([(
             "out".to_string(),
             out_value(&[("bin", &["a.txt"]), ("lib", &["b.txt", "c.txt"])]),
@@ -6952,10 +6801,10 @@ bash apply_transitive: 9f0935cc252e0c96
         body: &str,
     ) -> anyhow::Result<std::path::PathBuf> {
         let path = dir.join(name);
-        // These tools are exec'd by the driver while sibling tests spawn their own
-        // subprocesses; a fork racing the write inherits the writable fd and the
-        // exec fails with ETXTBSY. `write_executable` takes the barrier that
-        // writing by hand would skip.
+        // Other tests spawn subprocesses at the same time. A fork during the
+        // write inherits the writable fd, and the driver's exec of this tool
+        // then fails with ETXTBSY. `write_executable` takes the barrier that
+        // prevents this.
         hcore::fsutil::write_executable(&path, format!("#!/bin/sh\n{body}").as_bytes())?;
         Ok(path)
     }
@@ -7024,8 +6873,8 @@ bash apply_transitive: 9f0935cc252e0c96
 
     /// A tool group with no root (its files are not under its package) leaves
     /// `TOOL_<G>_ROOT` unset, even when `runtime_pass_env = ["*"]` would carry
-    /// a host value of that name. Unique variable name: `set_var` is
-    /// process-global.
+    /// a host value of that name. The variable name is unique because `set_var`
+    /// is process-global.
     #[tokio::test]
     async fn rootless_tool_group_unsets_a_passed_host_root() -> anyhow::Result<()> {
         unsafe {
@@ -7078,8 +6927,9 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// `LIST_SRC_<G>` lists a group's files by staged path, whatever order the
-    /// def declares its deps in: the cache key leaves that order out.
+    /// `LIST_SRC_<G>` lists a group's files sorted by staged path, whatever the
+    /// order in which the def declares its deps. The cache key does not hold that
+    /// order, so the run must not see it.
     #[tokio::test]
     async fn dep_list_is_sorted_by_path() -> anyhow::Result<()> {
         let driver = Driver::new_exec().with_host_path();
@@ -7088,7 +6938,8 @@ bash apply_transitive: 9f0935cc252e0c96
         std::fs::create_dir_all(tmp.path().join("list"))?;
         const N: usize = 12;
         let origin = |i: usize| format!("dep|libs|{i}");
-        // The n-th declared dep's file names it, and sorts against it.
+        // The files sort in the reverse of the order in which the deps are
+        // declared.
         let file = |i: usize| format!("pkg/f{:02}.a", N - 1 - i);
         let addr = || {
             Addr::new(
@@ -7161,12 +7012,13 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// What `$LIST_SRC` and `$PATH`'s tools are over a list file and over what
-    /// a plugin on the numbered protocol has. They differ in one case, a
-    /// `read_only_deps` group whose directory heph linked in whole: `$SRC` is
-    /// that directory here (`$SRC_sdk/bin/go` is how targets use it) and would
-    /// be each file there. This driver is part of heph and only ever has a
-    /// file; behind that protocol its targets would change under one key.
+    /// This driver is part of heph and gets its inputs as a list file. A loaded
+    /// plugin gets them file by file, over the plugin protocol. Both hold the
+    /// same files, except for a `read_only_deps` group whose directory heph
+    /// linked in whole. There `$SRC` is the directory for a list file, and
+    /// targets rely on it (`$SRC_sdk/bin/go`). File by file, it is each file. If
+    /// this driver moved behind the protocol, its targets would change while
+    /// their keys stay the same.
     #[tokio::test]
     async fn both_ways_of_listing_hold_the_same_files() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -7241,9 +7093,9 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// A Support input sharing its origin_id with a Dep input stays out of
-    /// `SRC`/`LIST`: the Dep's list (listed after the Support) is what the
-    /// group's env and list file carry, line for line.
+    /// A Support input that has the same `origin_id` as a Dep input stays out of
+    /// `SRC` and `LIST`. The group's variables and list file hold exactly the
+    /// Dep's list, even though the Support comes first.
     #[tokio::test]
     async fn dep_list_routes_the_dep_not_a_support_sharing_its_origin() -> anyhow::Result<()> {
         let driver = Driver::new_exec().with_host_path();
@@ -7373,7 +7225,7 @@ bash apply_transitive: 9f0935cc252e0c96
         let tool_path = make_tool_binary(tmp.path(), "mytool", "echo mytool_output")?;
         let origin_id = "tool||0";
         let managed_input = make_tool_managed_input(origin_id, &tool_path, tmp.path())?;
-        // exec driver: "mytool" is resolved via the child PATH which will be set to bin_dir
+        // "mytool" resolves through the child's PATH, which holds `bin_dir`.
         let target_def = make_tool_target_def(vec!["mytool".to_string()], origin_id, "");
 
         let request_id = "test".to_string();
@@ -7400,12 +7252,12 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// O1: a tool that staged no files is named by the address the target
-    /// declared, never by its internal origin id.
+    /// When a tool staged no files, the error names it by the address that the
+    /// target declared, never by its internal origin id.
     #[tokio::test]
     async fn a_tool_with_no_files_is_named_by_its_address() -> anyhow::Result<()> {
         const PLANTED: &str = "tool|o1-origin|0";
-        // An empty list, then none at all.
+        // First an empty list file, then no list file.
         for listed in [true, false] {
             let driver = Driver::new_exec();
             let ctoken = StdCancellationToken::new();
@@ -7550,19 +7402,17 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// End-to-end regression for multi-output tool refs.
+    /// A tool target with one output group per program must give one symlink per
+    /// program in `bin/`.
     ///
-    /// A multi-output tool target (one Output group per program, each with
-    /// 1 FilePath) resolves to N `RunInput`s that share one `origin_id`.
-    /// `inputs_result_exec` (engine/execute.rs) creates one `RunInput` per
-    /// output artifact; the managed bridge then unpacks each one and APPENDS
-    /// the produced paths to the same `input_<origin_id>.list`. The tool
-    /// symlinker must end up with one symlink per binary in bin/.
+    /// Such a target resolves to N `RunInput`s that share one `origin_id`:
+    /// `inputs_result_exec` (engine/execute.rs) creates one per output artifact.
+    /// The managed bridge unpacks each one and appends its paths to the same
+    /// `input_<origin_id>.list`.
     ///
-    /// This goes through `ManagedDriverOs::run_inner` (the OS-copy sandbox
-    /// path — what the bridge dispatches to with FUSE off) with N real tar
-    /// artifacts, not pre-built list files, so it exercises the
-    /// unpack-then-symlink flow that production hits.
+    /// The test runs `ManagedDriverOs::run_inner`, which the bridge uses when
+    /// FUSE is off, on N real tar artifacts. So it covers the unpacking as well
+    /// as the symlinks.
     #[tokio::test]
     async fn test_multi_output_tool_via_bridge() -> anyhow::Result<()> {
         use hdriver_support::driver_managed_os::ManagedDriverOs;
@@ -7571,13 +7421,13 @@ bash apply_transitive: 9f0935cc252e0c96
         let ctoken = StdCancellationToken::new();
         let tmp = tempfile::tempdir()?;
 
-        // Pretend nix produced 4 wrapper scripts; each output group ships one.
+        // Four wrapper scripts such as nix writes, one per output group.
         let store_dir = tmp.path().join("store");
         std::fs::create_dir_all(&store_dir)?;
         let names = ["node", "npm", "npx", "yarn"];
 
-        // Build 4 tar artifacts, each containing one file at `pkg/bin/<name>`.
-        // Mirrors what ManagedDriverOs::run_inner packs at the end of run.
+        // Each tar holds one file at `pkg/bin/<name>`, like the ones that
+        // `ManagedDriverOs::run_inner` packs at the end of a run.
         let tar_dir = tmp.path().join("tars");
         std::fs::create_dir_all(&tar_dir)?;
         let origin_id = "tool||0";
@@ -7617,7 +7467,7 @@ bash apply_transitive: 9f0935cc252e0c96
             });
         }
 
-        // Exec target with one declared tool input matching the shared origin_id.
+        // The target declares one tool input, with the shared `origin_id`.
         let target_def = EngineTargetDef {
             addr: Addr::new(
                 hmodel::htpkg::PkgBuf::from("pkg"),
@@ -7682,16 +7532,15 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// Same shape but at the driver level, bypassing the bridge (the bridge
-    /// merges N inputs into one list file; this asserts the symlink loop is
-    /// correct given that already-merged state).
+    /// The case of `test_multi_output_tool_via_bridge` without the bridge. The
+    /// bridge merges N inputs into one list file. This test starts from such a
+    /// file and checks only the loop that makes the symlinks.
     #[tokio::test]
     async fn test_multi_output_tool_symlinks_all_binaries() -> anyhow::Result<()> {
         let driver = Driver::new_exec().with_host_path();
         let ctoken = StdCancellationToken::new();
         let tmp = tempfile::tempdir()?;
 
-        // Four real binary files on disk.
         let tool_dir = tmp.path().join("store");
         std::fs::create_dir_all(&tool_dir)?;
         let names = ["node", "npm", "npx", "yarn"];
@@ -7700,8 +7549,8 @@ bash apply_transitive: 9f0935cc252e0c96
             .map(|n| make_tool_binary(&tool_dir, n, "echo ok").expect("make tool"))
             .collect();
 
-        // One shared list file with all 4 paths (mirrors the bridge's append
-        // behavior when N RunInputs share an origin_id).
+        // One list file with all 4 paths. The bridge writes such a file when N
+        // `RunInput`s share an `origin_id`.
         let origin_id = "tool||0";
         let list_dir = tmp.path().join("ws");
         std::fs::create_dir_all(&list_dir)?;
@@ -7712,9 +7561,9 @@ bash apply_transitive: 9f0935cc252e0c96
         }
         std::fs::write(&list_path, contents)?;
 
-        // N ManagedRunInput, all sharing the same origin_id and list_path —
-        // exactly what `inputs_result_exec` + the managed bridge produce for
-        // an N-output tool ref.
+        // N `ManagedRunInput`s with the same `origin_id` and `list_path`, as
+        // `inputs_result_exec` and the managed bridge produce for a tool with N
+        // outputs.
         use hplugin::driver::{RunInput, inputartifact, outputartifact};
         let make_managed = || hdriver_support::driver_managed::ManagedRunInput {
             input: RunInput {
@@ -7807,10 +7656,10 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// Two tool inputs producing the same `bin/<filename>` are silently
-    /// deduped at symlink time — first wins, second is skipped. Address-level
-    /// uniqueness (no two engine inputs share `(r#ref, group)`) is enforced
-    /// upstream by `Sandbox::merge_sandbox`; here we just avoid EEXIST.
+    /// When two tool inputs have the same `bin/<filename>`, the first one gets
+    /// the symlink and the second is skipped silently. This only avoids EEXIST.
+    /// `Sandbox::merge_sandbox` already ensures that no two engine inputs share
+    /// `(r#ref, group)`.
     #[tokio::test]
     async fn overlapping_tool_filenames_dedupe_silently() -> anyhow::Result<()> {
         let driver = Driver::new_exec().with_host_path();
@@ -7884,9 +7733,8 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// Same source target referenced via two tool groups (e.g. `tools = [t]`
-    /// in two different groups) must not surface an overlap — symlink the
-    /// destination once and continue.
+    /// A target can name the same tool in two tool groups. That is not an
+    /// error: the driver makes the symlink once and continues.
     #[tokio::test]
     async fn same_source_tool_filename_dedupes_silently() -> anyhow::Result<()> {
         let driver = Driver::new_exec().with_host_path();
@@ -7900,8 +7748,7 @@ bash apply_transitive: 9f0935cc252e0c96
             BTreeMap::new(),
         );
 
-        // Two ManagedRunInputs from the same source target, distinct
-        // origin_ids (different tool groups).
+        // Two inputs from the same target. Each tool group has its `origin_id`.
         let mi_a =
             make_tool_managed_input_with_source("tool|g1|0", &tool_path, tmp.path(), src.clone())?;
         let mi_b = make_tool_managed_input_with_source("tool|g2|0", &tool_path, tmp.path(), src)?;
@@ -8032,8 +7879,8 @@ bash apply_transitive: 9f0935cc252e0c96
 
     // ---- builtin coreutils ----
 
-    /// A shim directory that looks like the real one, without depending on the
-    /// crate that builds it — the point of the closure this crate takes.
+    /// A shim directory that looks like the real one. This crate takes a closure
+    /// so that it does not depend on the crate that builds the real directory.
     fn fake_shims(root: &std::path::Path) -> CoreutilsShims {
         let root = root.to_path_buf();
         Arc::new(move || {
@@ -8060,12 +7907,10 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[test]
     fn coreutils_is_on_unless_turned_off() {
-        // The default is on: a toolbox nobody enables fixes nothing.
         let on = Driver::from_options_exec(&hplugin::config::Options::new()).expect("from_options");
         assert!(on.coreutils_enabled, "the toolbox must be on by default");
 
-        // And `coreutils: false` must still turn it off, since that is the
-        // escape hatch for a workspace that wants the host's tools.
+        // A workspace that does not want the builtins sets `coreutils: false`.
         let off = Driver::from_options_exec(&coreutils_opts(false)).expect("from_options");
         assert!(!off.coreutils_enabled);
         assert!(off.coreutils_version().is_none());
@@ -8073,9 +7918,8 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[test]
     fn a_driver_built_without_options_starts_off() {
-        // `new_exec` is what test harnesses and the shell fallback use. They
-        // have no heph home to materialize shims under, so the toolbox must not
-        // switch itself on there and then assert about missing shims.
+        // Test harnesses and the shell fallback use `new_exec`. They have no heph
+        // home to write shims in, so a toolbox that is on would fail for them.
         let d = Driver::new_exec();
         assert!(!d.coreutils_enabled);
         assert!(d.coreutils_version().is_none());
@@ -8083,8 +7927,8 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[test]
     fn coreutils_is_ignored_while_the_toolbox_is_off() {
-        // A host supplies the toolbox unconditionally; policy lives in the
-        // option, so an off driver must not resolve anything.
+        // The host always supplies the toolbox, and only the option decides
+        // whether it is used. So a driver with the option off resolves nothing.
         let tmp = tempfile::tempdir().expect("tempdir");
         let d = Driver::from_options_exec(&coreutils_opts(false))
             .expect("from_options")
@@ -8099,8 +7943,8 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[test]
     fn coreutils_on_without_a_supply_is_an_error_not_a_shrug() {
-        // Running against the host's utilities while the config says otherwise
-        // is the silently-wrong-build case; it has to be loud.
+        // Running without the builtins that the config asks for could give a
+        // wrong build silently, so it must be an error.
         let d = Driver::from_options_exec(&coreutils_opts(true)).expect("from_options");
         let err = d.coreutils_dir().expect_err("must not degrade quietly");
         assert!(
@@ -8119,8 +7963,8 @@ bash apply_transitive: 9f0935cc252e0c96
         let first = d.coreutils_dir().expect("shim dir").expect("enabled");
         assert!(first.join("cp").exists(), "cp shim is missing");
         assert!(first.join("install").exists(), "install shim is missing");
-        // Resolved once and reused — the steady-state cost is a cache read, not
-        // a directory walk per target.
+        // The directory is resolved once and reused, so a target costs a cache
+        // read and not a directory walk.
         let second = d.coreutils_dir().expect("shim dir").expect("enabled");
         assert_eq!(first, second);
     }
@@ -8135,17 +7979,16 @@ bash apply_transitive: 9f0935cc252e0c96
         let base = parse_with_driver(&off, HashMap::new()).await?;
         let with_toolbox = parse_with_driver(&on, HashMap::new()).await?;
 
-        // The utilities are on the target's PATH without being declared, so
-        // their identity has to reach the key: otherwise an upgrade that
-        // changes `cp` keeps serving artifacts the old one built.
+        // The utilities are on the target's PATH without a declaration, so their
+        // version must reach the key. Otherwise, after an upgrade that changes
+        // `cp`, heph still serves artifacts that the old `cp` built.
         assert_ne!(
             base.hash, with_toolbox.hash,
             "turning the toolbox on must move the def hash"
         );
 
-        // And the off path must be byte-identical to what it hashes today, or
-        // shipping this would invalidate every exec target in every workspace
-        // that never asked for it.
+        // With the toolbox off, the def hash must be the one without a toolbox.
+        // Otherwise a workspace that does not use it would lose its cache.
         let off_again = parse_with_driver(
             &Driver::from_options_exec(&coreutils_opts(false))?,
             HashMap::new(),
@@ -8155,8 +7998,8 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// Parse then `apply_transitive` with `sandbox`, the way the engine does for
-    /// a target that has transitive inputs.
+    /// Parses, then calls `apply_transitive` with `sandbox`, as the engine does
+    /// for a target that has transitive inputs.
     async fn parse_and_apply_transitive(
         driver: &Driver,
         sandbox: hplugin::driver::sandbox::Sandbox,
@@ -8176,9 +8019,9 @@ bash apply_transitive: 9f0935cc252e0c96
             .target_def)
     }
 
-    /// `apply_transitive` recomputes the def hash from scratch; it used to drop
-    /// the toolbox's version while doing so, so a target with transitive inputs
-    /// kept serving artifacts built by an older `cp` after a heph upgrade.
+    /// `apply_transitive` computes the whole def hash again, and must include the
+    /// version of the toolbox. Without it, a target with transitive inputs still
+    /// gets artifacts that an older `cp` built after a heph upgrade.
     #[tokio::test]
     async fn coreutils_version_survives_apply_transitive() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
@@ -8206,9 +8049,9 @@ bash apply_transitive: 9f0935cc252e0c96
              with transitive inputs"
         );
 
-        // With the toolbox off the transitive def hash is pinned: a workspace
-        // that leaves the toolbox off keeps every key it has. Update only
-        // alongside a deliberate `EXEC_DEF_FORMAT_VERSION` bump.
+        // The pin holds the keys of a workspace that turns the toolbox off.
+        // Update it only together with a deliberate `EXEC_DEF_FORMAT_VERSION`
+        // bump.
         let off = parse_and_apply_transitive(&Driver::new_exec(), sandbox).await?;
         assert_eq!(
             String::from_utf8_lossy(&off.hash),
@@ -8218,10 +8061,9 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// I3: a `${runtime_read://…}` is a label, and `run`, `env` and
-    /// `runtime_env` are where `exec` and `bash` take one. Accepted at parse
-    /// and kept unresolved, so the def — and its hash — holds the reference
-    /// text, never the value.
+    /// `exec` and `bash` accept a `${runtime_read://…}` in `run`, `env` and
+    /// `runtime_env`. Parse leaves it unresolved, so the def and its hash hold
+    /// the text of the reference, never the value.
     #[tokio::test]
     async fn runtime_read_allowed_or_refused_per_driver() -> anyhow::Result<()> {
         let s = |v: &str| hcore::htvalue::Value::String(v.to_string());
@@ -8257,9 +8099,10 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// A dep's transitive `env` is never walked for references, so one there
-    /// has no edge and no value. It is refused, hashed or not, rather than
-    /// reaching the process as text or failing at `resolve` as a heph bug.
+    /// heph does not look for references in the transitive `env` of a dep, so a
+    /// reference there has no edge and no value. It is refused, hashed or not.
+    /// Otherwise it would reach the process as text, or fail at `resolve` as if
+    /// heph had a bug.
     #[tokio::test]
     async fn a_reference_in_a_transitive_env_is_refused() -> anyhow::Result<()> {
         for reference in [
@@ -8286,9 +8129,9 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// A hashed transitive literal is the def's content: it lands in `env`
-    /// (not `pass_env`, which holds host snapshots only), and the target's own
-    /// `env` value for the name wins. An unhashed one goes to `runtime_env`.
+    /// A hashed transitive literal goes to `env`, because `pass_env` holds only
+    /// snapshots of the host. The target's own `env` value for the same name
+    /// wins. An unhashed literal goes to `runtime_env`.
     #[tokio::test]
     async fn a_hashed_transitive_literal_lands_in_env_under_the_targets_own() -> anyhow::Result<()>
     {
@@ -8343,10 +8186,9 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[test]
     fn the_shell_is_not_resolved_for_a_target_under_a_runner() {
-        // A runner's environment is somewhere else — a container has its own
-        // filesystem, and an absolute path resolved from heph's PATH does not
-        // exist inside it. Rewriting `argv[0]` here would hand the runner a
-        // program that cannot run.
+        // A runner can have its own filesystem, as a container does. An absolute
+        // path that was resolved from heph's PATH does not exist there, so a
+        // rewritten `argv[0]` could not run.
         let driver = Driver::new_bash();
         let argv = vec!["bash".to_string(), "-c".to_string(), "true".to_string()];
         let resolved = driver.resolve_shell(argv.clone()).expect("resolve");
@@ -8358,16 +8200,15 @@ bash apply_transitive: 9f0935cc252e0c96
             resolved.first().is_some_and(|p| p.contains('/')),
             "and that path is absolute; got {resolved:?}"
         );
-        // The runner case is decided by the caller in `run_inner`, which is
-        // covered end to end by `crates/e2e/tests/oci_runner.rs` — a container
-        // target whose `argv[0]` was rewritten to a host path cannot start.
+        // `run_inner` decides whether to call this for a target with a runner.
+        // `crates/e2e/tests/e2e/oci_runner.rs` covers that: a container target
+        // whose `argv[0]` is a host path cannot start.
     }
 
     #[tokio::test]
     async fn a_target_that_declares_nothing_gets_no_host_directories() -> anyhow::Result<()> {
-        // The point of dropping the host `PATH`: a recipe that reaches for an
-        // undeclared binary is reaching outside its own cache key, and must
-        // fail rather than silently succeed on whichever machine has it.
+        // An undeclared binary is not in the cache key. So a recipe that calls
+        // one must fail, and not succeed on the machines that have it.
         let home = tempfile::tempdir()?;
         let driver = Driver::new_bash()
             .with_coreutils_enabled_for_test()
@@ -8409,10 +8250,9 @@ bash apply_transitive: 9f0935cc252e0c96
                 "{host} must not be on a target's PATH; got: {path_out}"
             );
         }
-        // What is left is exactly the builtins — and the shell still started,
-        // which is the other half of the change: it is resolved on the ambient
-        // PATH and spawned by absolute path, so it runs even though the
-        // target's own PATH could never have found it.
+        // Only the builtins and the target's own shell are left. The shell
+        // started because heph resolves it on its own PATH and spawns it by
+        // absolute path.
         let shims = driver
             .coreutils_dir()?
             .expect("enabled")
@@ -8427,9 +8267,9 @@ bash apply_transitive: 9f0935cc252e0c96
         Ok(())
     }
 
-    /// The recipe already runs in bash, so `bash` inside it must resolve —
-    /// to that same binary — even though the host's directories are off its
-    /// `PATH`. Before the fix this printed `bash: bash: command not found`.
+    /// The recipe runs in bash, so `bash` inside it must resolve to that same
+    /// binary, although the host's directories are not on its `PATH`. Otherwise
+    /// the recipe fails with `bash: bash: command not found`.
     #[tokio::test]
     async fn a_bash_target_can_call_bash() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
@@ -8491,11 +8331,10 @@ bash apply_transitive: 9f0935cc252e0c96
 
     #[tokio::test]
     async fn coreutils_sits_behind_everything_the_environment_provides() -> anyhow::Result<()> {
-        // The precedence the whole design rests on. A target that declares a
-        // tool gets that one — `prefix` leads. The builtins are what *heph*
-        // supplies rather than what the target asked for, so they go last: they
-        // fill a gap the environment leaves and never shadow a binary it
-        // deliberately ships.
+        // `prefix` comes first, so a target that declares a tool gets that one.
+        // heph supplies the builtins without being asked, so they come last. They
+        // only add what the environment does not have, and never hide a binary
+        // that it ships.
         let home = tempfile::tempdir()?;
         let driver = Driver::new_bash()
             .with_coreutils_enabled_for_test()

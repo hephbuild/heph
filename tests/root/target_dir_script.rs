@@ -1,14 +1,14 @@
 //! A devenv script that builds must read its artifacts from the workspace it
 //! built.
 //!
-//! `target-dir` answers for `$DEVENV_ROOT` — wherever the shell was started —
-//! because `run-release` and friends are run against *other* projects. A
-//! script that has just run `cargo build` built the workspace it was run from
-//! instead, and in a second worktree those are different checkouts: `e2e` there
-//! built the worktree, then staged the main checkout's stale binaries and
-//! tested those, green. So such a script asks `target-dir .`.
+//! `target-dir` answers for `$DEVENV_ROOT`, the checkout where the shell was
+//! started, because scripts such as `run-release` run against *other* projects.
+//! But `cargo build` builds the workspace it is run from, and in a second
+//! worktree that is a different checkout. There, an `e2e` that asks for the bare
+//! `target-dir` builds the worktree, then stages and tests the main checkout's
+//! stale binaries, and passes. So a script that builds asks `target-dir .`.
 //!
-//! Cheap on purpose: one file read, string work, and two `cargo
+//! The test stays cheap: one file read, string work, and two `cargo
 //! locate-project` calls against empty manifests.
 
 use std::path::{Path, PathBuf};
@@ -28,8 +28,8 @@ pub(crate) fn scripts(devenv: &str) -> Vec<(String, String)> {
         let Some((name, after)) = after.split_once(".exec = ''") else {
             continue;
         };
-        // A name is one identifier; anything else is prose mentioning
-        // `scripts.` that happened to precede a later definition.
+        // A name is one identifier. Anything else is prose that mentions
+        // `scripts.` before a later definition.
         if name.contains(|c: char| c.is_whitespace() || c == '=') {
             continue;
         }
@@ -39,8 +39,8 @@ pub(crate) fn scripts(devenv: &str) -> Vec<(String, String)> {
     out
 }
 
-/// The body of `installPlugin`, the generator every `install-<p>-plugin`
-/// script comes from.
+/// The body of `installPlugin`, which generates every `install-<p>-plugin`
+/// script.
 fn install_plugin(devenv: &str) -> (String, String) {
     let (_, after) = devenv
         .split_once("installPlugin = p: ''")
@@ -70,7 +70,7 @@ fn a_script_that_builds_reads_the_target_dir_it_built() {
         );
         checked.push(name.as_str());
     }
-    // Not vacuous: the scripts this exists for were found and checked.
+    // Without this, a loop that finds no script passes.
     for want in ["e2e", "installPlugin", "install-release-build"] {
         assert!(checked.contains(&want), "{want} not checked: {checked:?}");
     }
@@ -120,14 +120,14 @@ fn target_dir_answers_for_the_shell_root_unless_given_a_dir() {
     let root = workspace(root.path());
     let worktree = workspace(other.path());
 
-    // Bare: the checkout the shell was started in, from anywhere — what
-    // `run-release` against another project needs.
+    // Without an argument: the checkout the shell was started in, from any
+    // directory. `run-release` against another project needs this.
     assert_eq!(
         target_dir(&root, &worktree, &[]),
         root.join("target").display().to_string()
     );
-    // `.`: the workspace the caller is in — what a script that just built
-    // needs.
+    // With `.`: the workspace the caller is in. A script that has just built
+    // needs this.
     assert_eq!(
         target_dir(&root, &worktree, &["."]),
         worktree.join("target").display().to_string()

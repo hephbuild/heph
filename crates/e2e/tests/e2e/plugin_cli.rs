@@ -181,9 +181,10 @@ fn register_dev_host(e: &mut Engine) {
     .expect("dev host");
 }
 
-/// A plugin on two hosts lists one row per host, sorted by name, each with
-/// the kinds it runs; a builtin runs on none, and lists the host it provides;
-/// every asset row has `url` and `platform`; nothing is at top level but today's keys and the new ones.
+/// A plugin on two hosts lists one `runs_on` entry per host, sorted by name,
+/// each with the kinds it runs. A builtin runs on none, and lists the host it
+/// provides. Every asset row has `url` and `platform`. The top level holds only
+/// the keys listed here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plugin_list_json_hosts() {
     let ws = Ws::new(&[("node/lib.txt", "lib")]);
@@ -267,8 +268,9 @@ async fn plugin_list_json_hosts() {
     }
 }
 
-/// Start-up or lazy, fetched or not: a lazy `url` asset is not fetched at
-/// load and is after a run used it; a `local` asset has `fetched: null`.
+/// The listing says whether an asset is start-up or lazy, and whether it is
+/// fetched. A lazy `url` asset is not fetched at load, and is fetched once a run
+/// uses it. A `local` asset has `fetched: null`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plugin_list_asset_states() {
     let ws = Ws::new(&[("node/data.txt", "data\n")]);
@@ -517,11 +519,11 @@ async fn an_unknown_key_loads_and_is_not_packed() {
     }
 }
 
-/// `pack` of a `local` Starlark plugin whose `src` is `.`: `src` published
-/// under its own name (`tar+zstd`, or `tar` under `--encoding tar`) without
-/// the manifest or `pack`'s own output, `entries` unchanged, all-`url`; the
-/// published manifest loaded from a counting server gives the same
-/// functions.
+/// `pack` of a `local` Starlark plugin whose `src` is `.` publishes `src` under
+/// its own name (`tar+zstd`, or `tar` under `--encoding tar`). The archive holds
+/// neither the manifest nor `pack`'s own output. `entries` is unchanged, and
+/// every asset has a `url`. The published manifest, loaded from a counting
+/// server, gives the same functions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plugin_pack_roundtrip() {
     let ws = Ws::new(&[]);
@@ -597,9 +599,9 @@ async fn plugin_pack_roundtrip() {
     assert_eq!(srv.hits("/plugin-node-src.tar.zst"), 1);
 }
 
-/// Per-platform variants are named `plugin-<plugin>-<asset>_<os>_<arch>.<ext>`,
-/// urls are relative to the manifest, `--base-url` makes them absolute, and
-/// the packed directory loads through `path:` (D44).
+/// Per-platform variants are named `plugin-<plugin>-<asset>_<os>_<arch>.<ext>`.
+/// Urls are relative to the manifest, and `--base-url` makes them absolute. The
+/// packed directory loads through `path:`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pack_writes_relative_urls() {
     let platforms = [("linux", "amd64"), ("linux", "arm64"), ("darwin", "arm64")];
@@ -692,9 +694,9 @@ async fn pack_writes_relative_urls() {
     }
 }
 
-/// Two outputs with one file name are refused, naming both assets, and
-/// nothing is written; the extension follows the encoding; the manifest is
-/// `plugin-<plugin>.json` with `sha256:<hex>` in its `.sha256` sidecar.
+/// Two outputs with one file name are refused: the error names both assets, and
+/// nothing is written. The extension follows the encoding. The manifest is
+/// `plugin-<plugin>.json`, with `sha256:<hex>` in the `.sha256` file beside it.
 #[test]
 fn pack_output_name_collision() {
     let ws = Ws::new(&[("node/b.txt", "b"), ("node/b2.txt", "b2")]);
@@ -803,11 +805,11 @@ fn files_holding(dir: &Path, want: &[u8]) -> Vec<(PathBuf, u32)> {
 }
 
 /// A native dev manifest's `lib`, a `local` file of mode 0755, is published
-/// as `zstd` with `executable: true` and `entries` kept. DEVIATION: the
-/// spec's "loads through `core.native`" needs a real cdylib, which
-/// `crates/e2e` cannot build; here the published manifest loads up to
-/// `core.native`'s `dlopen` of the decoded library, which the store holds
-/// executable. `crates/bin-e2e`'s native tests `dlopen` a real one.
+/// as `zstd` with `executable: true` and `entries` kept.
+///
+/// `crates/e2e` cannot build a real cdylib. So here the published manifest loads
+/// only up to `core.native`'s `dlopen` of the decoded library, which the store
+/// holds executable. The native tests of `crates/bin-e2e` `dlopen` a real one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plugin_pack_native_lib() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -878,8 +880,8 @@ async fn plugin_pack_native_lib() {
     );
 }
 
-/// A Starlark plugin with a `src` directory and a `local` file asset
-/// `tools` publishes both under their own names, all-`url`; the published
+/// A Starlark plugin with a `src` directory and a `local` file asset `tools`
+/// publishes both under their own names, each with a `url`. The published
 /// plugin serves `tools` as a plugin file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plugin_pack_local_extra_asset() {
@@ -996,11 +998,9 @@ async fn plugin_check_names_skipped_kinds() {
     );
 }
 
-/// `check` lists the platforms each asset covers; on a `url` manifest it
-/// fetches the start-up assets and no lazy one; it refuses `arch: aarch64`,
-/// `os: Linux` and an unknown encoding. DEVIATION: the spec puts this test
-/// in a unit layer; it loads through a real engine and the `crates/e2e`
-/// server fixture, so it lives here.
+/// `check` lists the platforms each asset covers. On a `url` manifest it
+/// fetches the start-up assets and no lazy one. It refuses `arch: aarch64`,
+/// `os: Linux` and an unknown encoding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plugin_check_lists_platforms() {
     let ws = Ws::new(&[]);
@@ -1106,11 +1106,10 @@ async fn plugin_check_lists_platforms() {
     }
 }
 
-/// `add` writes a `url:` entry whose checksum is the manifest's, prints the
-/// hosts with what runs on them, what this heph skips and the trust
-/// statement, and fetches no
-/// asset; the plugin then loads from the pin. A manifest it refuses, or a
-/// plugin already loaded, leaves `.hephconfig` byte-identical.
+/// `add` writes a `url:` entry whose checksum is the manifest's. It prints the
+/// hosts with what runs on them, what this heph skips, and the trust statement.
+/// It fetches no asset, and the plugin then loads from the pin. A manifest it
+/// refuses, or a plugin already loaded, leaves `.hephconfig` byte-identical.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plugin_add_writes_pin() {
     let ws = Ws::new(&[]);
@@ -1229,8 +1228,8 @@ fn function_rows(ws: &Ws) -> Value {
     serde_json::to_value(inspect_functions::rows(&ws.engine())).expect("rows serialize")
 }
 
-/// Each function carries `plugin`, `version`, `host`, `source` and `local`;
-/// rows are sorted by plugin, then name; the output is the same in two
+/// Each function carries `plugin`, `version`, `host`, `source` and `local`.
+/// Rows are sorted by plugin, then name. The output is the same in two
 /// workspaces with their own roots and stores, and holds no path on disk.
 /// A builtin's function has no version, host or source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

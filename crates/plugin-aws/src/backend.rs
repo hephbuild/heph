@@ -1,29 +1,32 @@
-//! The aws plugin's remote cache backend: `s3://` and `s3a://` caches (D16).
+//! The aws plugin's remote cache backend: `s3://` and `s3a://` caches.
 //!
 //! It builds an `object_store` S3 client for each cache and hands it to the
-//! `cache-objstore` kit, which owns the transfers, their stall bounds and the
-//! typing of a refused credential. What is S3's own lives here:
+//! `cache-objstore` kit. The kit owns the transfers, their stall bounds and
+//! the typing of a refused credential. This module holds what is specific to
+//! S3:
 //!
-//! - the environment: `HEPH_CACHE_<NAME>_*`, then `HEPH_S3_*`, then the
-//!   ambient `AWS_*`, the most specific that says anything taking the store
-//!   alone (see [`SchemeEnv`]), all read from the environment the host hands
-//!   the backend, never from the plugin's own process;
-//! - the cache's options, `endpoint` and `region` ([`OPTIONS`]), from
-//!   `.hephconfig`, which outrank all three, and the `http://` endpoint opt-in
-//!   to plaintext; any other option is refused;
-//! - the `https://` hosts of AWS's S3 (path style and virtual-hosted,
-//!   [`https_hosts`]), which the host refuses as a plain HTTP cache and
-//!   rewrites onto `s3://`. Any other S3-compatible store is reached as
+//! - The environment: `HEPH_CACHE_<NAME>_*`, then `HEPH_S3_*`, then the
+//!   ambient `AWS_*`. The most specific source that sets anything configures
+//!   the store alone (see [`SchemeEnv`]). The host hands the backend this
+//!   environment. The backend never reads the plugin's own process.
+//! - The cache's options, `endpoint` and `region` ([`OPTIONS`]), from
+//!   `.hephconfig`. They outrank all three sources. An `http://` endpoint
+//!   allows plaintext. Any other option is refused.
+//! - The `https://` hosts of AWS's S3, path style and virtual-hosted
+//!   ([`https_hosts`]). The host refuses them as a plain HTTP cache and
+//!   rewrites them onto `s3://`. Any other S3-compatible store is reached as
 //!   `s3://` with an `endpoint`: this backend knows the protocol, not who
-//!   serves it;
-//! - the cache's credential: with one, its `aws` material, asked of the host
-//!   ([`BackendContext::material`]) on each request, is the only identity the
-//!   store signs with; without one, requests go out unsigned. No key, token,
-//!   profile or instance endpoint from the environment signs ([`signs`]): a
-//!   signing setting in heph's namespaces on a cache naming no credential is
-//!   refused ([`cache_objstore::SigningSetting`]), an ambient one ignored;
-//! - S3's credential refusals in disguise: an expired session token is a
-//!   **400**, read from its `<Code>` ([`S3_AUTH_ERROR_CODES`]).
+//!   serves it.
+//! - The cache's credential. With one, the store signs only with its `aws`
+//!   material, which it asks of the host ([`BackendContext::material`]) on
+//!   each request. Without one, requests go out unsigned. No key, token,
+//!   profile or instance endpoint from the environment signs ([`signs`]). On
+//!   a cache that names no credential, a signing setting in heph's namespaces
+//!   is refused ([`cache_objstore::SigningSetting`]). An ambient one is
+//!   ignored.
+//! - The credential refusals that S3 does not answer with 401 or 403. An
+//!   expired session token is a **400**, recognized by its `<Code>`
+//!   ([`S3_AUTH_ERROR_CODES`]).
 
 use cache_objstore::{
     AuthError, Endpoint, MaterialCredential, NoCredential, ObjStoreBackend, SchemeEnv, Signing,
@@ -74,15 +77,15 @@ pub fn signs(key: &AmazonS3ConfigKey) -> bool {
 pub const S3_SCHEMES: &[&str] = &["s3", "s3a"];
 
 /// Environment-variable namespace for every `s3://` cache. Each name is the
-/// prefix plus the AWS setting name, so the translation is mechanical:
-/// `HEPH_S3_ACCESS_KEY_ID` for `AWS_ACCESS_KEY_ID`, `HEPH_S3_ENDPOINT_URL` for
-/// `AWS_ENDPOINT_URL`, and so on. object_store's own alias table accepts the
+/// prefix plus the AWS setting name: `HEPH_S3_ACCESS_KEY_ID` for
+/// `AWS_ACCESS_KEY_ID`, `HEPH_S3_ENDPOINT_URL` for `AWS_ENDPOINT_URL`, and so
+/// on. object_store's own alias table accepts the
 /// names with or without `aws_`, so the `AWS_` part of the name is optional and
 /// equivalent (`HEPH_S3_AWS_ACCESS_KEY_ID` names the same setting).
 ///
-/// A store kind is not always specific enough — two `s3://` caches can live in
-/// different accounts — so one cache's own `HEPH_CACHE_<NAME>_*` namespace,
-/// which the host hands in [`OpenRequest::cache_env_prefix`], outranks this.
+/// Two `s3://` caches can live in different accounts, so one cache's own
+/// `HEPH_CACHE_<NAME>_*` namespace outranks this one. The host hands it in
+/// [`OpenRequest::cache_env_prefix`].
 pub const S3_ENV_PREFIX: &str = "HEPH_S3_";
 
 /// The component's local name: it is the aws plugin's `aws.s3`.
@@ -127,10 +130,10 @@ pub fn https_hosts() -> Vec<HttpsHost> {
     }]
 }
 
-/// S3 error codes meaning the request's credentials are no good, which S3
-/// answers with a **400** rather than 401/403 — so object_store reports them
-/// as an opaque `Generic` error instead of `Unauthenticated`. The commonest is
-/// an expired `AWS_SESSION_TOKEN` (e.g. one exported from an SSO login).
+/// The S3 error codes for a refused credential that S3 answers with a
+/// **400**, not a 401 or 403. object_store reports them as an opaque
+/// `Generic` error, not as `Unauthenticated`. The most common is an expired
+/// `AWS_SESSION_TOKEN` (e.g. one exported from an SSO login).
 pub const S3_AUTH_ERROR_CODES: &[&str] = &["ExpiredToken", "InvalidToken", "TokenRefreshRequired"];
 
 /// Every cache backend this plugin provides.
@@ -199,11 +202,11 @@ fn build_retrying(
     let bucket = bucket_uri(&url);
     let prefixes = env_prefixes(req, S3_ENV_PREFIX);
     // Each builder's `ConfigKey::from_str` accepts only its own known aliases,
-    // so unrelated variables are skipped — unless they carry heph's prefix,
-    // which replaces the ambient environment outright ([`SchemeEnv`]). The
-    // list also carries a lifted-but-finite request timeout; see
-    // [`SchemeEnv::opts`] for why it sits where it does.
-    // No setting choosing who signs survives ([`signs`]): the cache's
+    // so unrelated ambient variables are skipped. An unknown setting with
+    // heph's prefix is an error, and a known one replaces the whole ambient
+    // environment ([`SchemeEnv`]). The list also holds a long but finite
+    // request timeout. [`SchemeEnv::opts`] explains its place in the order.
+    // No setting that chooses who signs is kept ([`signs`]): the cache's
     // credential signs, or nothing does.
     let signing = Signing {
         signs,
@@ -215,19 +218,19 @@ fn build_retrying(
     let mut builder = build_with_opts!(AmazonS3Builder, bucket, opts)
         .with_retry(retry)
         .with_http_connector(<StatusConnector>::default());
-    // Applied *after* the env fold so an endpoint/region written in
-    // `.hephconfig` wins over an ambient `AWS_ENDPOINT_URL` / `AWS_REGION` —
-    // the repo's own config is the more specific statement of where its cache
-    // lives.
+    // Applied after the environment, so an endpoint or region written in
+    // `.hephconfig` wins over `AWS_ENDPOINT_URL` or `AWS_REGION`. The repo's
+    // own config says more specifically where its cache is.
     if let Some(endpoint) = req.option(ENDPOINT) {
         builder = builder.with_endpoint(endpoint);
         if endpoint.starts_with("http://") {
-            // object_store refuses plaintext HTTP unless asked; spelling out
-            // `http://` in the config is the ask.
+            // object_store refuses plaintext HTTP unless told to allow it.
+            // An `http://` endpoint in the config allows it.
             builder = builder.with_allow_http(true);
         }
     }
-    // Wherever each came from: the store's errors quote it.
+    // Collected whether they come from the config or the environment, because
+    // the store's errors quote them and the backend must hide them.
     let mut endpoints = Vec::new();
     for key in [AmazonS3ConfigKey::Endpoint, AmazonS3ConfigKey::S3Endpoint] {
         if let Some(value) = builder.get_config_value(&key) {
@@ -257,8 +260,8 @@ fn build_retrying(
     Ok(assemble(Box::new(store), prefix, req.concurrency).hiding(endpoints))
 }
 
-/// The kit's backend over `store`, S3's disguised credential refusals
-/// classified. `concurrency` bounds the requests in flight.
+/// The kit's backend over `store`, with S3's credential refusals classified
+/// by [`classify_store_error`]. `concurrency` bounds the requests in flight.
 pub fn assemble(
     store: Box<dyn ObjectStore>,
     prefix: ObjPath,
@@ -282,8 +285,8 @@ fn reject_non_s3(url: &Url) -> anyhow::Result<ObjPath> {
     object_prefix(url)
 }
 
-/// Mark a store error that is an S3 credential rejection in disguise (see
-/// [`S3_AUTH_ERROR_CODES`]) as an [`AuthError`]; pass everything else through.
+/// Mark a store error whose code is one of [`S3_AUTH_ERROR_CODES`] as an
+/// [`AuthError`]. Pass every other error through.
 ///
 /// The status is crate-private in object_store, so the code is read from the
 /// response body it folds into the message. A `HEAD` response has no body and
@@ -304,9 +307,9 @@ pub fn classify_store_error(e: object_store::Error) -> object_store::Error {
 }
 
 /// Whether any link of `e`'s chain carries an S3 error body whose `<Code>` is
-/// one of [`S3_AUTH_ERROR_CODES`] — compared whole, so `ExpiredTokenFoo` or the
-/// code merely appearing elsewhere in the message (an object key) does not
-/// match.
+/// one of [`S3_AUTH_ERROR_CODES`]. The whole code is compared, so
+/// `ExpiredTokenFoo` does not match, nor does a code elsewhere in the message
+/// (in an object key).
 pub fn has_s3_auth_code(e: &(dyn std::error::Error + 'static)) -> bool {
     let mut link = Some(e);
     while let Some(err) = link {
@@ -326,7 +329,7 @@ pub fn has_s3_auth_code(e: &(dyn std::error::Error + 'static)) -> bool {
 /// `material` as an S3 signing credential: `access_key_id` and
 /// `secret_access_key` with an optional `session_token`, each under any of
 /// the spellings the `aws` kind declares (PascalCase too, as the AWS
-/// CLI spells them) — the same ones the host checked the material against.
+/// CLI spells them). The host checks the material against the same spellings.
 /// Any other material is refused naming what is missing, never with a value.
 pub fn aws_credential(material: &Material) -> anyhow::Result<AwsCredential> {
     let key_id = material.field(AWS_ACCESS_KEY_ID);

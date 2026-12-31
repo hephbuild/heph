@@ -3,18 +3,18 @@
 //!
 //! Every command here is a viewer. A viewer never records a session of its own
 //! (its apps say `records_session() == false`), ignores `HEPH_NO_SESSION`, and
-//! writes nothing — `heph session inflight` dropping `inflight.request` is the
-//! one exception the design names, and the source owns it.
+//! writes nothing. The one exception is `heph session inflight`: its source
+//! writes `inflight.request`.
 //!
 //! The commands run against `&[&dyn SessionSource]` and merge what the sources
-//! say, so a test (and later a daemon) is just another source.
+//! say, so a test can pass its own source.
 //!
-//! Exit codes are heph's (U15): 1 for this command's own failures (no such
-//! session, an ambiguous id, a format this heph cannot read, a lost session
-//! on attach, an in-flight request that went unanswered), 130 for a cancel.
-//! `attach` mirrors the session's end as 0, 1 or 130, and exits 0 on detach;
-//! a session that recorded another code (an older heph's) mirrors as 1, and
-//! `attach` names the code on stderr. See [`SessionExit`].
+//! Exit codes are heph's: 1 for this command's own failures (no such session,
+//! an ambiguous id, a format this heph cannot read, a lost session on attach,
+//! an in-flight request that went unanswered), 130 for a cancel. `attach`
+//! mirrors the session's end as 0, 1 or 130, and exits 0 on detach. A session
+//! that recorded another code (an older heph's) mirrors as 1, and `attach`
+//! names the code on stderr. See [`SessionExit`].
 
 mod attach;
 pub(crate) mod list;
@@ -243,9 +243,9 @@ pub struct SessionExit {
 
 impl SessionExit {
     /// The session's recorded exit code, mirrored as heph's: 0, 130 for a
-    /// cancel, 1 for anything else (U15). A code other than those three
-    /// (an older heph's, or not an exit status at all) is named on stderr
-    /// by `attach::exit_note`.
+    /// cancel, 1 for anything else. `attach::exit_note` names a code other
+    /// than those three (an older heph's, or not an exit status at all) on
+    /// stderr.
     pub fn mirrored(code: i32) -> Self {
         Self {
             code: match code {
@@ -299,7 +299,7 @@ pub(crate) enum Workspace<'a> {
     Editor(&'a crate::pluginbuildfile::LspWorkspaceRoot),
 }
 
-/// What a session is doing, as a viewer derives it — never stored.
+/// What a session is doing. A viewer derives it, and nothing stores it.
 /// `Unknown` is a session in a format this heph cannot read, and whatever a
 /// newer heph adds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, output::Shape)]
@@ -380,9 +380,9 @@ pub(crate) fn all_waiting(status: &crate::tui::session::SessionSnapshot) -> bool
     (!status.waiting.is_empty() || status.totals.waiting.total > 0) && every_running_waits(status)
 }
 
-/// No running target is outside a wait: from `running_unblocked`, or, from a
-/// writer that predates the count, by comparing the lists (exact when neither
-/// was cut).
+/// No running target is outside a wait. This comes from `running_unblocked`. An
+/// older heph does not write that count, so there it comes from comparing the
+/// lists, which is exact when neither was cut.
 pub(crate) fn every_running_waits(status: &crate::tui::session::SessionSnapshot) -> bool {
     match status.counts.running_unblocked {
         Some(n) => n == 0,
@@ -474,7 +474,7 @@ pub(crate) async fn list_all(
     Ok(out)
 }
 
-/// Find the session `arg` names (A12): an exact id; an all-digit argument as
+/// Find the session `arg` names: an exact id; an all-digit argument as
 /// the pid of a *live* session; then a unique prefix or a unique suffix of an
 /// id. Several matches list the candidates.
 pub(crate) async fn resolve(
@@ -544,7 +544,7 @@ fn ambiguous(arg: &str, candidates: &[&(usize, SessionEntry)], opts: ViewOpts) -
     anyhow::anyhow!(msg)
 }
 
-/// Refuse a session whose directory format this heph does not read (A6).
+/// Refuse a session whose directory format this heph does not read.
 pub(crate) fn require_known(
     entry: &SessionEntry,
 ) -> anyhow::Result<&crate::tui::session::SessionMeta> {
@@ -632,18 +632,19 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
 /// look-ahead and is never kept.
 const MAX_SGR_PARAMS: usize = 128;
 
-/// Whether recorded text's `c` is escaped: a control or format character
-/// (`hcore::diagnostic::is_terminal_control`, the one set every escaper uses:
-/// the bidi controls and marks are format characters, not `char::is_control`,
-/// but they reorder how the rest of a line is displayed, so recorded text
-/// could make a viewer show something it does not contain), or a newline or
-/// tab, which only [`escape_text`] keeps.
+/// Whether `c` is escaped in recorded text: a control or format character, or a
+/// newline or tab, which only [`escape_text`] keeps.
+///
+/// Every escaper uses the one set `hcore::diagnostic::is_terminal_control`. It
+/// holds the bidi controls and marks, which `char::is_control` does not. They
+/// reorder how the rest of a line is displayed, so recorded text could make a
+/// viewer show something it does not contain.
 fn is_escaped(c: char) -> bool {
     hcore::diagnostic::is_terminal_control(c) || c == '\n' || c == '\t'
 }
 
-/// One line of recorded text, made safe for a terminal: SGR sequences
-/// (`ESC[…m`) are dropped, every other control character — newlines included —
+/// One line of recorded text, made safe for a terminal. SGR sequences
+/// (`ESC[…m`) are dropped. Every other control character, newlines included,
 /// and every format character that reorders or hides text is escaped
 /// (`\u{1b}`, `\n`, `\u{202e}`). `attach` keeps SGR: see [`escape_replayed`].
 pub(crate) fn escape(s: &str) -> Cow<'_, str> {
@@ -660,7 +661,7 @@ pub(crate) fn escape_text(s: &str) -> Cow<'_, str> {
 /// `;` `:` then `m`, at most [`MAX_SGR_PARAMS`] parameter bytes) is kept when
 /// `color` (the viewer's stream takes colour) and dropped otherwise.
 /// Everything else is escaped as [`escape_text`] does: cursor moves, clears,
-/// OSC titles, any other CSI (an intermediate byte, a private marker), C1
+/// OSC titles, any other CSI (an intermediate byte, a private marker), `C1`
 /// controls, bidi controls, and a truncated, malformed or oversized sequence.
 pub(crate) fn escape_replayed(s: &str, color: bool) -> Cow<'_, str> {
     escape_with(s, true, color)
@@ -728,7 +729,7 @@ fn release_triple(v: &str) -> Option<(u64, u64, u64)> {
     nums.next().is_none().then_some(triple)
 }
 
-/// Whether `recorded` is a newer heph than `viewer` (A6). A dev build on either
+/// Whether `recorded` is a newer heph than `viewer`. A dev build on either
 /// side, or a version that does not parse, never warns.
 pub(crate) fn recorded_by_newer(recorded: &str, viewer: &str) -> bool {
     match (release_triple(recorded), release_triple(viewer)) {

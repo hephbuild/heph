@@ -78,9 +78,9 @@ pub(super) fn check_no_own_host(m: &Manifest) -> anyhow::Result<()> {
 }
 
 impl Engine {
-    /// Whether the plugin of `m` could be loaded beside those of this engine, as
-    /// far as its hosts go: each is registered, produces the kinds of the
-    /// entries it runs, and accepts their `requires` (I14).
+    /// Checks only the hosts of `m`, for loading its plugin beside those of this
+    /// engine: each is registered, produces the kinds of the entries it runs,
+    /// and accepts their `requires`.
     pub fn check_manifest_hosts(&self, m: &Manifest) -> anyhow::Result<()> {
         check_no_own_host(m)?;
         match self.why_hostless(m, &BTreeSet::new(), &NotLoaded::by(self)) {
@@ -89,14 +89,15 @@ impl Engine {
         }
     }
 
-    /// Says of each of `waiting`, which never got all of its hosts, why. Once
-    /// all that can be loaded is, or is `not_loaded`.
+    /// Says why each of `waiting` never got all of its hosts. Call it once every
+    /// other plugin is loaded or in `not_loaded`.
     pub(super) fn explain_hostless(
         &self,
         mut waiting: Vec<&Candidate<'_>>,
         not_loaded: &mut NotLoaded,
     ) {
-        // Again after each, since others may wait for a plugin that goes.
+        // Repeats after each removal, because others may wait for the removed
+        // plugin.
         loop {
             let names = waiting.iter().map(|c| c.name()).collect();
             let known = waiting.iter().enumerate().find_map(|(i, c)| {
@@ -109,8 +110,8 @@ impl Engine {
             let c = waiting.remove(i);
             not_loaded.plugin(c.at, c.plugin, why);
         }
-        // Each of the rest waits only for others of the rest, so there is a
-        // cycle, which it is on or leads to.
+        // Each remaining plugin waits only for other remaining ones. So there is
+        // a cycle, and each is on it or waits for a plugin that is.
         let runs_on: RunsOn<'_> = (waiting.iter())
             .map(|c| (c.name(), c.runs_on().collect()))
             .collect();

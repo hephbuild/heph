@@ -1,29 +1,30 @@
 //! The `credential` driver: declares what identity is needed, how it may be
 //! obtained, and the shape it is presented in.
 //!
-//! A credential is a target for the same reasons a `scratch` is. Settings live in
-//! exactly one place, so two consumers cannot disagree about which role to
-//! assume; the address gives packages, visibility and `heph query revdeps` for
-//! free; and `heph auth status` has something to enumerate. Inline credential
-//! config on each consumer would make "which credentials does this workspace
-//! need?" an unanswerable question.
+//! A credential is a target for the same reasons a `scratch` is:
 //!
-//! The contract everything here follows from:
+//! - Its settings are in one place, so two consumers cannot disagree about which
+//!   role to assume.
+//! - Its address gives it packages, visibility and `heph query revdeps`.
+//! - `heph auth status` can list every credential the workspace needs. It could
+//!   not if each consumer held its own inline config.
+//!
+//! Everything here follows from this contract:
 //!
 //! > A credential grants **access**; it is not an **input**. A target's outputs
 //! > must be identical whichever identity satisfied its credential requirement.
 //!
-//! This driver is only the **declaration**. It has no inputs, no outputs, never
-//! executes, and is never cached as a target — `parse` returns a def and `run` is
-//! inert. The chain walk, the acquisition, the store and the presentation all
-//! live in the engine, on behalf of the targets that reference it.
+//! This driver is only the **declaration**. It has no inputs and no outputs, and
+//! is never cached as a target: `parse` returns a def and `run` does nothing.
+//! The engine walks the chain, acquires, stores and presents the material, for
+//! the targets that reference the credential.
 //!
-//! # Why the parsing lives here rather than in the engine
+//! # Why the parsing is here and not in the engine
 //!
-//! Same reason as `scratch`: the engine reads a declaration from its *spec
-//! config* (a `raw_def` is opaque to the host by contract), so host and driver
-//! must agree about what a declaration means. Reading it through the same
-//! function both call is what makes that agreement structural.
+//! The reason is the same as for `scratch`. The engine reads a declaration from
+//! its *spec config*, because a `raw_def` is opaque to the host. So host and
+//! driver must agree about what a declaration means, and they do because both
+//! call the same function.
 
 pub mod functions;
 pub mod present;
@@ -55,7 +56,8 @@ pub const DRIVER_NAME: &str = "auth.credential";
 /// A parsed credential declaration.
 ///
 /// Public because the engine reads these settings when a consumer references the
-/// target — but note it reads them from the *spec config*, not from here.
+/// target. It parses them from the *spec config* with [`parse_declaration`], not
+/// from the driver's `raw_def`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CredentialDef {
     /// The ordered chain. The first applicable source is the source.
@@ -65,17 +67,16 @@ pub struct CredentialDef {
     /// A declared lifetime, for material whose source reports none.
     ///
     /// Set it *under* the true lifetime, never at it. Without one, material with
-    /// no expiry is never written to the disk cache — a one-hour session token
-    /// cached for an hour is a convenience; a long-lived API token written to
-    /// `<home>/auth/` is a durable secret at rest that nothing will ever clean up.
+    /// no expiry is never written to the disk cache. A long-lived API token in
+    /// `<home>/auth/` would be a secret on disk that nothing ever deletes.
     #[serde(serialize_with = "ser_ttl")]
     pub ttl: Option<Duration>,
     /// Whether material may be written to the disk tier (`<home>/auth/`).
     /// `false` keeps it in the acquiring process's memory only, so each `heph`
-    /// acquires it again, and so is everything derived from it.
+    /// acquires it again. Everything derived from it is kept in memory only too.
     ///
-    /// Not serialized, so it reaches no hash, the def hash included: it says
-    /// where material is kept, never which identity or what it is.
+    /// Not serialized, so it reaches no hash, not even the def hash. It says
+    /// where material is kept, never which identity it is for or what it is.
     #[serde(skip)]
     pub persist: bool,
 }
@@ -91,9 +92,9 @@ impl CredentialDef {
     /// The presentation a given source uses: its own override, or the
     /// credential's.
     ///
-    /// A source's override exists because a token file and a key pair are
-    /// genuinely different shapes — which is forced by the domain rather than
-    /// chosen. When the sources agree, `present` on the credential says so once.
+    /// A source can override it because sources can yield different shapes, such
+    /// as a token file and a key pair. When the sources agree, one `present` on
+    /// the credential is enough.
     pub fn presentation_for<'a>(
         &'a self,
         source: &'a SourceDecl,
@@ -113,29 +114,25 @@ impl CredentialDef {
     }
 }
 
-/// Parse and validate a credential declaration straight from a target spec.
-///
-/// The engine calls this when a consumer references a credential. Reading the
-/// spec config — which *is* host-visible — through the same function the driver
-/// uses keeps one implementation of the parsing and validation rules.
 /// The `credential` driver's config, as the author writes it.
 ///
-/// `#[derive(Spec)]` owns the key set, the per-field decoding, the unknown-key
-/// refusal and the LSP schema — so the parser and the schema are one thing, and
-/// the doc comments below are what `heph inspect schema` prints. Only the two
-/// fields whose *shape* the derive cannot express carry a `parse` function:
-/// `sources` is an ordered heterogeneous list, and `ttl` is a duration grammar.
+/// `#[derive(Spec)]` makes the key set, the decoding of each field, the refusal
+/// of unknown keys and the LSP schema, so the parser and the schema cannot
+/// differ. `heph inspect schema` prints the doc comments below. A field has a
+/// `parse` function when the derive cannot express its shape: `sources` is an
+/// ordered list of mixed kinds, and `ttl` is a duration.
 #[derive(hplugin::htspec::Spec)]
 struct CredentialSpec {
     /// Ordered ways to obtain this credential. Each is a target address or a
-    /// `heph.auth.*` constructor. The first *applicable* source is the source:
-    /// an acquire failure is terminal, not a fallthrough, so a misconfigured
-    /// role in CI cannot silently fall back to an ambient identity.
+    /// `heph.auth.*` constructor. The first *applicable* source is the one used.
+    /// If it fails to acquire, the credential fails and no later source is
+    /// tried, so a misconfigured role in CI cannot silently fall back to an
+    /// ambient identity.
     #[spec(required, parse = parse_sources, ty = ParamType::list(functions::source_entry_ty()))]
     sources: Vec<SourceDecl>,
     /// How the material reaches a consumer: `env` (name → template), `files`
     /// (name → content template, written 0600 and deleted at run end) and/or
-    /// `helper` (a callback protocol a plugin's presenter speaks). May
+    /// `helper` (a callback protocol a plugin's presenter speaks). It can
     /// instead be set per source, which is required when two sources yield
     /// different material shapes. A presentation carries material and handles
     /// only: anything that selects content (a region, an account, a project) is
@@ -156,8 +153,8 @@ struct CredentialSpec {
     persist: bool,
 }
 
-/// An ordered, heterogeneous list: each entry is a bare address or a
-/// `heph.auth.*` dict, and the index is part of every diagnostic.
+/// An ordered list whose entries are a bare address or a `heph.auth.*` dict.
+/// Every error names the index of its entry.
 fn parse_sources(v: &Value) -> anyhow::Result<Vec<SourceDecl>> {
     let Value::List(items) = v else {
         anyhow::bail!(
@@ -188,6 +185,10 @@ fn parse_ttl(v: &Value) -> anyhow::Result<Option<Duration>> {
     ))
 }
 
+/// Parse and validate a credential declaration from a target spec.
+///
+/// The engine calls this when a consumer references a credential, and the
+/// driver calls it in `parse`, so the rules have one implementation.
 pub fn parse_declaration(spec: &hplugin::provider::TargetSpec) -> anyhow::Result<CredentialDef> {
     let CredentialSpec {
         sources,
@@ -210,9 +211,9 @@ pub fn parse_declaration(spec: &hplugin::provider::TargetSpec) -> anyhow::Result
         ttl,
         persist,
     };
-    // A source that overrides nothing and a credential that presents nothing
-    // between them leave a consumer with no identity. Caught here so the failure
-    // names the declaration rather than surfacing as a 403 from a tool.
+    // If neither a source nor the credential has a presentation, a consumer gets
+    // no identity. The check is here so that the error names the declaration.
+    // Otherwise the user sees only a 403 from a tool.
     for (i, s) in def.sources.iter().enumerate() {
         def.presentation_for(s)
             .with_context(|| format!("sources[{i}]"))?;
@@ -232,12 +233,10 @@ impl hplugin::driver::Driver for Driver {
 
     fn schema(&self) -> DriverSchema {
         DriverSchema {
-            // `mentions_deferred` reads the *declared* field types, and it does
-            // not follow a nested `SpecStruct` — `present` is an
-            // `Option<Presentation>`, whose `env`/`files` are the maps of
-            // `Deferred<String>` that actually take a reference. So the one bit
-            // the wire carries is set here, next to the derive that computes the
-            // rest, the same way `bash` overrides it in the other direction.
+            // The derive cannot compute this one. `mentions_deferred` reads the
+            // *declared* field types and does not follow a nested `SpecStruct`.
+            // `present` is an `Option<Presentation>`, and the fields that take
+            // a reference are the `Deferred<String>` maps inside it.
             accepts_deferred: true,
             ..CredentialSpec::schema()
         }
@@ -251,16 +250,14 @@ impl hplugin::driver::Driver for Driver {
         let def = parse_declaration(&req.target_spec)
             .with_context(|| format!("credential {}", req.target_spec.addr))?;
 
-        // The def hash covers the declaration so the graph sees a target that
-        // changes when its config does. It does NOT reach any consumer's
-        // `hashin`: a credential is referenced with `hashed: false`, precisely
-        // because a target's outputs must be identical whichever identity
-        // satisfied its requirement.
+        // The def hash covers the declaration, so the target changes when its
+        // config does. It does NOT reach any consumer's `hashin`: a credential is
+        // referenced with `hashed: false`, because a target's outputs must be
+        // identical whichever identity satisfied its requirement.
         //
-        // Serialized rather than field-by-field because the declaration is a
-        // tree, and a hand-written walk of it would be one more place for the
-        // hash and the type to drift apart. Nothing secret is in it: a
-        // declaration says how to obtain material, never what the material is.
+        // The hash covers the serialized tree, because a hand-written walk could
+        // miss a field of the type. Nothing secret is in it: a declaration says
+        // how to obtain material, never what the material is.
         let mut h = Xxh3::new();
         h.update(
             serde_json::to_vec(&def)
@@ -276,8 +273,8 @@ impl hplugin::driver::Driver for Driver {
                 raw_def: Arc::new(def),
                 hash,
                 // Never cached as a target (the default `CacheConfig::off()`).
-                // Material has a lifetime of its own, managed by the credential
-                // store, which is a different thing.
+                // The credential store keeps the material, which has a lifetime
+                // of its own.
                 ..Default::default()
             },
         })
@@ -298,11 +295,10 @@ impl hplugin::driver::Driver for Driver {
         _req: RunRequest<'a, 'io>,
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<RunResponse> {
-        // Reachable and not an error, exactly as for `scratch`: resolving a
-        // declaration directly (`heph run //auth:cloud`) executes it like any other
-        // target, and a declaration is inert by construction. Acquiring material
-        // here would be wrong twice over — it would put a secret behind an
-        // ordinary `run`, and it would make a build sign someone in.
+        // Reachable and not an error, as for `scratch`: `heph run //auth:cloud`
+        // executes a declaration like any other target, and there is nothing to
+        // do. It must not acquire material: an ordinary `run` would then produce
+        // a secret, and a build would sign someone in.
         Ok(RunResponse::default())
     }
 
@@ -457,8 +453,8 @@ mod tests {
         assert_ne!(parse("55m").await, parse("6h").await);
     }
 
-    /// `persist` defaults to true, parses `False`, refuses a non-bool, and
-    /// reaches no hash: where material is kept is not what it is.
+    /// `persist` defaults to true, parses `False` and refuses a non-bool. It
+    /// reaches no hash, because it only says where material is kept.
     #[tokio::test]
     async fn persist_defaults_on_and_reaches_no_hash() {
         use hplugin::driver::Driver as _;

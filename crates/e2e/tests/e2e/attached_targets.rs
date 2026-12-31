@@ -7,10 +7,10 @@
 //! Attached targets: a target's `doc`, `params`, `attach` and `endpoints`, over the
 //! real engine and BUILD files.
 //!
-//! What the engine does with params after `get` (I4): an address takes only
-//! declared args, on every target, `${param:k}` is substituted only into deferrable
-//! fields, and a value never re-enters templating. And what never reaches a
-//! hash (I1): the metadata itself.
+//! What the engine does with params after `get`: on every target, an address
+//! takes only declared args. `${param:k}` is substituted only into deferrable
+//! fields, and a value never re-enters templating. The metadata itself never
+//! reaches a hash.
 
 use crate::common::{Workspace, run_drain_events};
 use hcore::events::CacheOutcomeKind;
@@ -64,7 +64,7 @@ fn s(v: &str) -> hcore::htvalue::Value {
 }
 
 /// A target with `params` refuses an undeclared arg, naming the declared
-/// ones, and every value breaking a `ParamValue` rule (the spec's table).
+/// ones, and every value breaking a `ParamValue` rule.
 #[tokio::test]
 async fn params_declared_only() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -184,9 +184,9 @@ target(name = "sh", driver = "bash", run = "echo ${param:offset} > $OUT", out = 
     Ok(())
 }
 
-/// A value reaches the def hash through the config it is substituted into
-/// (I1): two values, two hashes; a default in use moves the bare address; an
-/// explicit default and an omitted one are the same exec config.
+/// A value reaches the def hash through the config it is substituted into. Two
+/// values give two hashes. A change to a default in use moves the bare address's
+/// hash. An explicit default and an omitted one are the same exec config.
 #[tokio::test]
 async fn param_substitution_reaches_def_hash() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -239,10 +239,10 @@ target(
     Ok(())
 }
 
-/// `${param:x}` only in a deferrable field (I4): a BUILD file is refused at
-/// evaluation, at the `target()` call, in `deps`, `out`, `runner` and
-/// `labels`; any other provider after `get`, by the engine. A deferrable
-/// field (bash's `run`) takes one.
+/// `${param:x}` is allowed only in a deferrable field, such as bash's `run`. In
+/// `deps`, `out`, `runner` and `labels`, a BUILD file is refused at evaluation,
+/// at the `target()` call. The engine refuses any other provider's spec after
+/// `get`.
 #[tokio::test]
 async fn param_ref_only_in_deferrable_fields() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -348,9 +348,9 @@ async fn param_ref_only_in_deferrable_fields() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A bound value is inserted verbatim and never templated again (I4): a
-/// reference-shaped value is refused before anything is staged, and two
-/// values that would join into a `${…}` are refused.
+/// A bound value is inserted verbatim and never templated again. A value that
+/// looks like a reference is refused before anything is staged, and two values
+/// that would join into a `${…}` are refused.
 #[tokio::test]
 async fn param_value_never_retemplated() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -390,8 +390,8 @@ target(name = "j", driver = "bash", run = "echo ${param:a}${param:b} > $OUT", ou
     Ok(())
 }
 
-/// `${param:nope}` names no declared param and is refused; in a target with
-/// no params, bash's `${param:offset}` is somebody else's text.
+/// `${param:nope}` names no declared param and is refused. In a target with no
+/// params, bash's `${param:offset}` is not a reference and is left alone.
 #[tokio::test]
 async fn param_undeclared_reference() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -440,9 +440,9 @@ async fn outcome(e: &Arc<Engine>, addr: &str) -> anyhow::Result<CacheOutcomeKind
         .ok_or_else(|| anyhow::anyhow!("no cache outcome for {addr}"))
 }
 
-/// Editing a doc, an attach, or an unused param declaration moves neither
-/// the def hash nor the cache hit (I1). Endpoints are an entrypoint's alone,
-/// never cached: `endpoint_never_hashed` covers them.
+/// Editing a doc, an attach, or an unused param declaration does not move the
+/// def hash, and the target still hits the cache. Only an entrypoint has
+/// endpoints, and it is never cached: `endpoint_never_hashed` covers them.
 #[tokio::test]
 async fn doc_attach_params_never_hashed() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -518,8 +518,8 @@ async fn existing_def_hashes_unchanged() -> anyhow::Result<()> {
         got.push((a, def_hash_of(&ws.engine, a).await?));
     }
     assert_eq!(got, FIXTURE_HASHES.map(|(a, h)| (a, h.to_string())));
-    // 5c8ec15ea gave `//p:b@x=1` `//p:b`'s hash; `b` declares no params, so
-    // the arg is now refused rather than ignored.
+    // `b` declares no params, so the arg is refused. If it were ignored,
+    // `//p:b@x=1` would have the hash of `//p:b`.
     let err = def_hash_of(&ws.engine, "//p:b@x=1")
         .await
         .expect_err("an arg on a target without params");
@@ -652,8 +652,8 @@ async fn result_err(e: &Arc<Engine>, addr: &str) -> anyhow::Error {
 }
 
 /// `get_def`, a build, and a dep on a family refuse with the typed
-/// `FamilyUnbound` naming the missing param; the type survives the result
-/// path's failure record (D7b), and so does a `ParamError`.
+/// `FamilyUnbound` naming the missing param. The type survives the result
+/// path's failure record, and so does a `ParamError`.
 #[tokio::test]
 async fn family_unbound_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -709,10 +709,10 @@ async fn family_unbound_refused() -> anyhow::Result<()> {
     assert_eq!(data.missing, ["test"]);
     assert_eq!(data.attach, ["p/a_test.go"]);
 
-    // The bind hint: `heph run` (`offer_run_param`) tells the family it
-    // requested to take `--param`, and a family reached through a dependent
-    // the address form its `deps` can write; without the offer, always the
-    // address form (board r1 product-vision 2).
+    // The bind hint. For the family that `heph run` requested
+    // (`offer_run_param`), it is the `--param` command. For a family reached
+    // through a dependent, it is the address form, which `deps` can hold.
+    // Without the offer, it is always the address form.
     for (requested, offer, want) in [
         (
             "//p:fam",
@@ -792,8 +792,8 @@ async fn family_bound_runs() -> anyhow::Result<()> {
 }
 
 /// `//...`, `label("dev")` and a package matcher skip the family before the
-/// entrypoint check and count it; a target whose params all default is not a
-/// family and builds; a non-family entrypoint is still refused.
+/// entrypoint check and count it. A target whose params all default is not a
+/// family and builds. A non-family entrypoint is still refused.
 #[tokio::test]
 async fn family_skipped_by_selections() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -895,14 +895,14 @@ target(name = "plain", driver = "bash", run = "echo p > $OUT", out = "p.txt", la
 }
 
 /// A family named by its address under an `and` (`heph run //p:fam` with a
-/// label filter) is refused with `FamilyUnbound`, as the bare address is,
-/// rather than skipped silently and the run doing nothing. Under `heph run`
-/// the bind hint is the `--param` command, as for the bare address.
+/// label filter) is refused with `FamilyUnbound`, as the bare address is. If it
+/// were skipped, the run would do nothing and say nothing. Under `heph run` the
+/// bind hint is the `--param` command, as for the bare address.
 ///
 /// An `and` is an intersection: a family is refused only when the filter
-/// would select it. One that excludes it (a label it does not carry) selects
-/// nothing, exactly as it does for any target — neither refused nor counted
-/// as a skipped family.
+/// would select it. A filter that excludes it (a label it does not carry)
+/// selects nothing, as for any target. The family is then neither refused nor
+/// counted as skipped.
 #[tokio::test]
 async fn family_named_under_an_and_is_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -974,11 +974,11 @@ async fn family_named_under_an_and_is_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The same rule when the matcher needs the def to decide (`tree_output`,
-/// which a family, having no def, cannot answer): a family the selection
-/// names is refused with `FamilyUnbound`, by `heph run` and by a query
-/// target, rather than the selection running nothing. A filter its spec
-/// already excludes it by (a label it does not carry) still selects nothing.
+/// The same rule holds when the matcher needs the def to decide, as
+/// `tree_output` does. A family has no def, so it cannot answer. `heph run` and
+/// a query target refuse a family the selection names with `FamilyUnbound`,
+/// instead of running nothing. A filter that its spec already fails (a label it
+/// does not carry) still selects nothing.
 #[tokio::test]
 async fn family_named_under_a_def_reading_matcher_is_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1121,10 +1121,10 @@ async fn query_row(e: &Arc<Engine>, addr: &str, walk: bool) -> anyhow::Result<se
 }
 
 /// `query --json` on a family it names outright lists it with `deps` and
-/// `hashin` null, which it has neither of, instead of failing on its
-/// refusal; the fields read from the spec are still there. Bound, it has
-/// both (the row filled for the address as given: the walk does not select
-/// a bound address).
+/// `hashin` null, because it has neither. It does not fail on the refusal, and
+/// the fields read from the spec are still there. Bound, the family has both.
+/// That row is filled for the address as given, because the walk does not
+/// select a bound address.
 #[tokio::test]
 async fn query_on_a_family() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1155,11 +1155,14 @@ async fn walked(e: &Arc<Engine>, m: &Matcher) -> anyhow::Result<Vec<String>> {
     Ok(out)
 }
 
-/// A walk that resolves defs skips a family, which has none (I2): `heph
-/// validate` reports nothing about it, the codegen walks pass over it, a
-/// query on a def fact (`tree_output`) leaves it out, on the selection walk
-/// and on a query target's, and the listed-fact check does not resolve its
-/// def to check a listed `has_codegen`.
+/// A walk that resolves defs skips a family, which has none:
+///
+/// - `heph validate` reports nothing about it.
+/// - The codegen walks pass over it.
+/// - A query on a def fact (`tree_output`) leaves it out, on the selection walk
+///   and on a query target's.
+/// - The listed-fact check does not resolve its def to check a listed
+///   `has_codegen`.
 #[tokio::test]
 async fn def_walks_skip_families() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1304,10 +1307,10 @@ async fn bind_hint(e: &Arc<Engine>, rs: Arc<heph::engine::request_state::Request
         .to_owned()
 }
 
-/// `--param k=v` merges into the one address being run (D13), beside the
-/// args it already binds; the exact command the `FamilyUnbound` hint prints
-/// builds the family, in both of its forms; a selection, a key given twice and
-/// an invalid key or value are refused before anything builds.
+/// `--param k=v` merges into the one address being run, beside the args it
+/// already binds. The exact command the `FamilyUnbound` hint prints builds the
+/// family, in both of its forms. A selection, a key given twice and an invalid
+/// key or value are refused before anything builds.
 #[tokio::test]
 async fn run_param_flag() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1475,20 +1478,18 @@ impl heph::engine::driver_managed::ManagedDriver for RecordsParse {
     }
 }
 
-/// `parse_request_never_carries_meta` (I1), the engine half: a driver
-/// receives the spec and nothing else. `ParseRequest` has no field for the
-/// metadata (`RecordsParse::parse`'s destructuring stops compiling if one is
-/// added), and
-/// the spec a recording driver sees carries none of it in its config either,
-/// although the provider answered every field of it. The wire half is
-/// `plugin-abi`'s `parse_request_never_carries_meta`.
+/// A driver receives the spec and nothing of the metadata. `ParseRequest` has no
+/// field for it: `RecordsParse::parse`'s destructuring stops compiling if one is
+/// added. The spec a recording driver sees carries none of it in its config
+/// either, although the provider answered every field of it. `plugin-abi`'s
+/// `parse_request_has_no_place_for_meta` covers the plugin protocol.
 #[tokio::test]
 async fn parse_request_never_carries_meta() -> anyhow::Result<()> {
     let target = heph::pluginstatictarget::Target {
         addr: "//p:t".to_owned(),
         driver: "recparse".to_owned(),
-        // An entrypoint that reads its endpoint: only an entrypoint may
-        // declare one (EP2), so this is the shape that reaches `parse`.
+        // An entrypoint that reads its endpoint. Only an entrypoint may
+        // declare one, so any other target would not reach `parse`.
         run: Some("echo ${endpoint:debug}".to_owned()),
         raw_config: std::collections::HashMap::from([(
             "entrypoint".to_owned(),
@@ -1557,9 +1558,9 @@ fn families_without_user() -> String {
 }
 
 /// A selection skips families on the listed `family` fact, but reconciles a
-/// package's listings only where one of them says `family: true`: a package
+/// package's listings only where one of them says `family: true`. A package
 /// of plain targets, all listed `family: false`, costs no reconcile on a
-/// warm run (board r1 feature-quality 1).
+/// warm run.
 #[tokio::test]
 async fn family_skip_reconciles_only_where_a_family_is_listed() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1589,11 +1590,10 @@ target(name = "b", driver = "bash", run = "echo b > $OUT", out = "b.txt")
     Ok(())
 }
 
-/// A deferrable string that mentions `${param:` but does not tokenize (an
-/// unterminated `${` elsewhere in it) is refused with a typed `ParamError`
-/// in a target that declares params: the reference could not be
-/// substituted. A target with no params is never walked (board r1
-/// code-quality m2).
+/// A deferrable string can mention `${param:` and still not tokenize, because of
+/// an unterminated `${` elsewhere in it. In a target that declares params, it is
+/// refused with a typed `ParamError`, because the reference could not be
+/// substituted. A target with no params is never walked.
 #[tokio::test]
 async fn param_ref_in_malformed_template_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1640,9 +1640,9 @@ async fn query_deps(e: &Arc<Engine>, group: &str) -> anyhow::Result<Vec<String>>
 }
 
 /// A query target (a BUILD `query(...)` dep) skips a family as every
-/// multi-target selection does (I2): a group over a package holding one,
-/// by package or by label, builds without it. Named outright it is kept, and
-/// its build refuses with `FamilyUnbound` (board r1 code-quality M1).
+/// multi-target selection does. A group over a package holding one, by package
+/// or by label, builds without it. A family named outright is kept, and its
+/// build refuses with `FamilyUnbound`.
 #[tokio::test]
 async fn query_target_skips_families() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1682,10 +1682,10 @@ target(name = "named", driver = "group", deps = [query("//p:fam")])
 }
 
 /// A query target whose matcher names a family under an `and` with a label
-/// (`//p:fam && label(dev)`) keeps it as a dep, as the bare address does, and
-/// its build refuses it with `FamilyUnbound` rather than the dep set coming
-/// out silently empty. The `and` is an intersection: a label that excludes
-/// the family leaves no dep, exactly as for any target, and the group builds.
+/// (`//p:fam && label(dev)`) keeps it as a dep, as the bare address does. Its
+/// build refuses it with `FamilyUnbound`. Without this, the dep set would be
+/// empty and nothing would say so. The `and` is an intersection: a label that
+/// excludes the family leaves no dep, as for any target, and the group builds.
 #[tokio::test]
 async fn query_target_names_a_family_under_an_and() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1718,9 +1718,9 @@ target(name = "excl", driver = "group", deps = [query("//p:fam && label(nope)")]
 }
 
 /// `${param:…}` in a target whose driver is not registered reports the
-/// unknown driver, not a param refusal: without the driver's schema no option
+/// unknown driver, not a param refusal. Without the driver's schema no option
 /// is deferrable, and `NotDeferrable` would blame the reference for a typo in
-/// `driver` (board r1 product-vision 5).
+/// `driver`.
 #[tokio::test]
 async fn param_ref_with_unknown_driver_reports_the_driver() -> anyhow::Result<()> {
     let ws = Workspace::new();

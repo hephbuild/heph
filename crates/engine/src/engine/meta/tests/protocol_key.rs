@@ -1,11 +1,11 @@
-//! What crosses the plugin protocol keys as it did, and every mark of
-//! `protocol/marks.txt` is true.
+//! A value that crosses the plugin protocol has the same key as before it
+//! crossed, and every mark of `protocol/marks.txt` is true.
 //!
-//! The marks are tested from the file and from the schema, not from a list
-//! kept here: each field of a message is changed on the wire, one at a time,
-//! by its type, and the changed message goes through the converter and into
-//! heph's own key functions. So a new mark is tested as it is added, or this
-//! fails and says what it has no message for.
+//! The marks are read from the file and from the schema, not from a list kept
+//! here. Each field of a message is changed on the wire, one at a time, by its
+//! type. The changed message goes through the converter and into heph's own key
+//! functions. So a new mark is tested as soon as it is added, or the test fails
+//! and names the field that it has no message for.
 
 use super::super::*;
 use super::test_engine;
@@ -44,13 +44,13 @@ use std::path::{Path as FsPath, PathBuf};
 
 const PACKAGE: &str = "heph.protocol.";
 
-/// Fields marked `keyed` that are in no key today, though a change of them is
-/// accepted. A field is `keyed` too when heph only decides by it what it
-/// stores, serves or keeps, so most of these are right as they are marked.
+/// Fields marked `keyed` that are in no key, although a change of them is
+/// accepted. A field is also `keyed` when heph only uses it to decide what it
+/// stores, serves or keeps, so the mark is right for most of these.
 ///
-/// For each: where heph reads it, and why a result stored under the key can't
-/// be wrong for a target that differs in this field alone. A row that no
-/// longer holds fails the test.
+/// Each row says where heph reads the field, and why a result stored under the
+/// key can't be wrong for a target that differs in this field alone. A row that
+/// is not true fails the test.
 const IN_NO_KEY: &[Exception] = &[
     Exception {
         field: "CacheConfig.enabled",
@@ -157,15 +157,15 @@ const TRANSITIVE_ID: &str = "Harmless. It only names an entry of what a target p
 
 struct Exception {
     field: &'static str,
-    /// The enum values that move no key; the field's others do. `None`: no
-    /// change of the field does.
+    /// The enum values that move no key. The other values of the field do.
+    /// `None`: no change of the field moves a key.
     only: Option<&'static [&'static str]>,
     why: &'static str,
 }
 
-/// Fields that no message can change alone, because the receiver refuses it:
-/// they say again what another field says. So nothing can differ in them
-/// under one key.
+/// Fields that no message can change alone. They repeat what another field
+/// says, and the receiver refuses a message where the two disagree. So two
+/// messages with one key cannot differ in them.
 const REFUSED_ALONE: &[(&str, &str)] = &[
     ("Template.parts", FOLLOWS_FROM_TEXT),
     ("TemplatePart.reference", FOLLOWS_FROM_TEXT),
@@ -180,7 +180,8 @@ const FOLLOWS_FROM_TEXT: &str = "the parts have to spell `Template.text`, which 
 
 // ---- Keys, by heph's own functions ----
 
-/// What tells one build from another, as text to compare.
+/// Computes the keys that distinguish one build from another, as text to
+/// compare.
 struct Keys(
     Engine,
     #[expect(dead_code, reason = "held")] tempfile::TempDir,
@@ -192,8 +193,8 @@ impl Keys {
         Self(engine, dir)
     }
 
-    /// What `r` contributes: every target here has content of its own, so
-    /// another address is another content.
+    /// What `r` contributes. Every target here has its own content, so another
+    /// address means another content.
     fn content(r: &Addr) -> Vec<ArtifactMeta> {
         let hashout = |of: &str| format!("{of} of {r}");
         vec![
@@ -223,8 +224,8 @@ impl Keys {
         self.0.hashin(&def, deps).expect("hashin")
     }
 
-    /// The target's own key, and what a dependent that asks for its source
-    /// map has of it in its own.
+    /// The target's own key, and what the key of a dependent that asks for its
+    /// source map holds about it.
     fn of_def(&self, driver: &str, def: &TargetDef) -> String {
         let own = self.hashin(driver, def);
         let entries: Arc<[ArtifactMeta]> = match def.dependents_key() {
@@ -238,9 +239,9 @@ impl Keys {
         format!("{own} {}", hex::encode(record))
     }
 
-    /// The key of the target that a spec makes, by a driver that hashes every
-    /// option it is given, and that of an `exec` target that takes what the
-    /// spec passes on.
+    /// Two keys. One is of the target that a spec makes, with a driver that
+    /// hashes every option it is given. The other is of an `exec` target that
+    /// takes what the spec passes on.
     fn of_spec(&self, spec: &TargetSpec) -> anyhow::Result<String> {
         let def = TargetDef {
             addr: spec.addr.clone(),
@@ -262,8 +263,8 @@ impl Keys {
         Ok(format!("{own} {}", self.of_def("exec", &consumer)))
     }
 
-    /// What a dependent has in its key of a target whose run ended so: the
-    /// hashes in the manifest that heph stored for it.
+    /// What the key of a dependent holds about a target whose run gave this
+    /// reply: the hashes in the manifest that heph stored for the target.
     fn of_run(&self, bytes: &[u8]) -> anyhow::Result<String> {
         let reply = pb::RunReply::decode_from_slice(bytes)?;
         let features = Features::new(features::ALL, |_| None);
@@ -375,8 +376,8 @@ fn path(content: Content, codegen_tree: CodegenMode, collect: bool) -> Path {
     }
 }
 
-/// A def with every field set, and two inputs: a role goes with one pair of
-/// `hashed` and `runtime`, so no single input can take each of them.
+/// A def with every field set. It has two inputs, because a role goes with one
+/// pair of `hashed` and `runtime`, so one input cannot have all the values.
 fn full_def() -> TargetDef {
     let file = |p: &str| Content::FilePath(p.to_owned());
     let dir = |p: &str| Content::DirPath(p.to_owned());
@@ -527,7 +528,7 @@ fn rich_sandbox() -> Sandbox {
     sandbox
 }
 
-/// A spec with every field set, but for templates, which only heph makes.
+/// A spec with every field set except templates, which only heph makes.
 fn full_spec() -> TargetSpec {
     let config = [
         ("string", s("s")),
@@ -563,8 +564,8 @@ fn template(text: &str) -> Value {
     Value::Template(Box::new(Template::of(text).expect("a template")))
 }
 
-/// One message with everything in it, and the key of what it says. `key`
-/// fails where the receiver refuses the message.
+/// One message with every field set, and the function that computes the key of
+/// its content. `key` fails if the receiver refuses the message.
 struct Root {
     message: &'static str,
     bytes: Vec<u8>,
@@ -666,7 +667,7 @@ fn roots() -> Vec<Root> {
             key: Box::new({
                 let keys = Arc::clone(&keys);
                 move |bytes| {
-                    // They have to outlive every key.
+                    // The files must exist for as long as keys are computed.
                     let _files = &files;
                     keys.of_run(bytes)
                 }
@@ -724,8 +725,8 @@ fn roots() -> Vec<Root> {
 
 // ---- What a run answers ----
 
-/// The files that [`passed`] names, and those that its changed paths do, each
-/// with a content of its own.
+/// The files that [`passed`] names, and the files that its changed paths name.
+/// Each has its own content.
 fn run_files() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     for name in ["file", "filex", "file1", "tar", "tarx", "tar1"] {
@@ -742,8 +743,8 @@ fn run_files() -> tempfile::TempDir {
     dir
 }
 
-/// A run that passed, with an artifact of every form. None says its hash: with
-/// one, heph takes the plugin's word for the content.
+/// A run that passed, with an artifact of every form. No artifact gives its
+/// hash: heph trusts a hash that the plugin gives and does not read the content.
 fn passed(files: &tempfile::TempDir) -> pb::RunReply {
     use pb::output_artifact_ref::Content as Pb;
     let at = |name: &str| Some(files.path().join(name).to_str().expect("utf-8").to_owned());
@@ -875,8 +876,8 @@ fn declared_target() -> pb::DeclaredTarget {
     }
 }
 
-/// The package `a/b`, whose BUILD file only calls a function that answered
-/// with a reply, as the provider of BUILD files reads it.
+/// The package `a/b`, as the provider of BUILD files reads it. Its BUILD file
+/// only calls a function, whose answer is a given reply.
 struct Called {
     provider: hplugin_buildfile::pluginbuildfile::Provider,
     _root: tempfile::TempDir,
@@ -955,9 +956,9 @@ impl Called {
     }
 }
 
-/// The def hash of a target whose option names the param `x`, once heph has
-/// put its value there. A target that heph refuses to bind has no key, and so
-/// no result: that is a key of its own here.
+/// The def hash of a target whose option names the param `x`, after heph
+/// replaced the name with the value. A target that heph refuses to bind has no
+/// key and no result. This function gives that case a key of its own.
 fn key_of_params(bytes: &[u8]) -> anyhow::Result<String> {
     let spec = exec_spec("//a:t", &[("run", s("echo ${param:x}"))]);
     let meta = pb::TargetMeta::decode_from_slice(bytes)?;
@@ -971,8 +972,8 @@ fn key_of_params(bytes: &[u8]) -> anyhow::Result<String> {
     )
 }
 
-/// The def hash of a target that the provider `go` makes in `a/b` from the
-/// states that are its own and of that package.
+/// The def hash of a target that the provider `go` makes in `a/b`, from the
+/// states that belong to `go` and to that package.
 fn key_of_state(bytes: &[u8]) -> anyhow::Result<String> {
     let state = spec::state_from_pb(pb::State::decode_from_slice(bytes)?)?;
     Ok(made_from(&state))
@@ -1031,7 +1032,8 @@ fn changes(message: &DynamicMessage) -> Vec<Change> {
         fields.any(|f| f.name() == name && message.has(f))
     };
     if of == "RunReply" && has("output") {
-        // By hand: an empty failure is refused, since it has no error.
+        // Built by hand: the receiver refuses an empty failure, which has no
+        // error.
         all.push(Change {
             fields: vec!["RunReply.failure".to_owned()],
             how: "a failed run".to_owned(),
@@ -1070,7 +1072,8 @@ fn new_values(pool: &Arc<DescriptorPool>, kind: FieldKind, now: Option<&Wire>) -
             .collect(),
         (FieldKind::Singular(kind), Some(now)) => {
             let mut all = others(pool, kind, now);
-            // Left out, a default is the same thing said in other words.
+            // A field with its default value means the same as a field that is
+            // left out.
             let default = match now {
                 Wire::Bool(b) => !b,
                 Wire::String(s) => s.is_empty(),
@@ -1129,7 +1132,8 @@ fn new_values(pool: &Arc<DescriptorPool>, kind: FieldKind, now: Option<&Wire>) -
             }
             all
         }
-        // An empty one: `never_tried` says so if a mark is on it.
+        // An empty list or map has nothing to change. If it has a mark,
+        // `never_tried` reports it.
         (FieldKind::List(_) | FieldKind::Map { .. }, _) => Vec::new(),
     }
 }
@@ -1247,8 +1251,8 @@ fn keyed_fields_move_the_key() {
             // counts as the field that holds it.
             let mut fields: Vec<String> = change.fields.into_iter().filter(marked).collect();
             let mut field = fields.pop().expect("a marked field");
-            // A field is keyed where the one that holds it is: what a failed
-            // run keeps is an artifact like any other, and in no key.
+            // A field is keyed only if the field that holds it is. For
+            // example, what a failed run keeps is an artifact, but in no key.
             if marks.keyed.contains(&field)
                 && let Some(at) = fields.iter().position(|f| marks.not_keyed.contains(f))
             {
@@ -1341,7 +1345,7 @@ fn keyed_fields_move_the_key() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
-/// Enough of a text of [`Keys`] to tell it from another.
+/// A short digest of a text of [`Keys`], long enough to distinguish the texts.
 fn shortened(key: &str) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(key);
@@ -1355,13 +1359,13 @@ const DEF_KEYS: [&str; 22] = [
     "880d3146bcd8673c",
     "eb75251c2d3a27d5",
     "0651bd476a2826e7",
-    "f0039bb6d7b75fd3", // From here on one input each. This one says no more than its address.
+    "f0039bb6d7b75fd3", // From here on, each def has one input. This input has only an address.
     "eca827d0544bc474",
     "53a157b3e02c99e6", // Not hashed, so as the empty def.
     "621bb02bd0550edc", // Of `hash_deps`.
     "621bb02bd0550edc", // Of a `read`, which has the role of `hash_deps`.
     "550d5382a2848c8c",
-    "f0039bb6d7b75fd3", // Staged as a copy, as an input is that does not say how.
+    "f0039bb6d7b75fd3", // Staged as a copy, which is the default for an input.
     "0028f7b130659215",
     "07931c6050222c03",
     "909b47d36c6e983f",
@@ -1370,16 +1374,18 @@ const DEF_KEYS: [&str; 22] = [
     "6501366993eb08d4",
     "53a157b3e02c99e6", // Not hashed.
     "c5a4875828f717b7", // The runner: a role of its own, not that of `hash_deps`.
-    "acc2a35ba72a8091", // The driver's own: a role too, not that of an input that names none.
+    "acc2a35ba72a8091", // The driver's own: a role of its own, not that of an input without a role.
     "818a349e8d529a83",
     "3c0d315a6a7b2326",
 ];
 
-/// The same of [`a_spec_that_crosses_keeps_its_def_hash`]. The def hash is the
-/// `exec` driver's, so a change to that (or to `COREUTILS_VERSION`) moves them.
+/// The keys in [`a_spec_that_crosses_keeps_its_def_hash`]. The def hash is the
+/// `exec` driver's, so a change to that hash or to `COREUTILS_VERSION` moves
+/// them.
 const SPEC_KEYS: [&str; 3] = ["a0452cead237b00a", "3fe2712d6277d76d", "52bd6addbafd2ab3"];
 
-/// The keys of a def as it is and over this protocol, and as they are written down.
+/// The keys of a def that crossed the protocol are the keys of the original
+/// def, and both are the keys recorded in [`DEF_KEYS`].
 #[test]
 fn a_def_that_crosses_keeps_its_keys() {
     let keys = Keys::new();
@@ -1422,16 +1428,16 @@ fn a_def_that_crosses_keeps_its_keys() {
         short.push(shortened(&key));
         distinct.insert(key);
     }
-    // The keys do tell these defs apart: the first 4, and 12 of those with one
-    // input. The others are alike on purpose: an input that is not hashed adds
-    // nothing to the empty def, a `hash_deps` and a `read` are one role, and a
-    // staging that is not said is COPIED. [`DEF_KEYS`] says which is which.
+    // 16 keys are different: the first 4, and 12 of the defs with one input.
+    // The others are equal on purpose. An input that is not hashed adds nothing
+    // to the empty def, `hash_deps` and `read` have one role, and an input
+    // without a staging is COPIED. [`DEF_KEYS`] says which is which.
     assert_eq!(distinct.len(), 16, "{distinct:#?}");
     assert_eq!(short, DEF_KEYS, "{distinct:#?}");
 }
 
-/// The `exec` driver hashes a spec that crossed as it does one that did not,
-/// and so does it a consumer of what the spec passes on.
+/// The `exec` driver gives a spec the same def hash whether it crossed the
+/// protocol or not. The same holds for a consumer of what the spec passes on.
 #[test]
 fn a_spec_that_crosses_keeps_its_def_hash() {
     let keys = Keys::new();
@@ -1472,8 +1478,8 @@ fn a_spec_that_crosses_keeps_its_def_hash() {
     assert_eq!(short, SPEC_KEYS, "{whole_keys:#?}");
 }
 
-/// `convert` has copies of the names of heph's annotations. Each is the one
-/// that heph reads: the converter turns it into a field.
+/// `convert` has its own copies of the names of heph's annotations, and turns
+/// each annotation into a field. Each copy must be the name that heph reads.
 #[test]
 fn the_converter_knows_hephs_annotations_by_their_names() {
     for from in every_input() {

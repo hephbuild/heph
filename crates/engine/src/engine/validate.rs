@@ -1,17 +1,17 @@
 //! Workspace validation helpers.
 //!
 //! `codegen_copy_overlaps` detects when two *different* targets declare
-//! `codegen = copy` outputs that collide in the source tree — they would clobber
-//! each other when materialized, so they must be rejected.
+//! `codegen = copy` outputs that collide in the source tree. Each would overwrite
+//! the other when written to the tree, so they must be rejected.
 //!
 //! Outputs are normalized to root-anchored paths via
 //! [`crate::engine::gitignore::content_to_pattern`]. Two outputs overlap when
 //! they are the *same* path, or when one is a directory that *contains* the other
-//! (e.g. `/gen` vs `/gen/a.go`); overlap tests trim any trailing slash first, so
-//! this holds regardless of how directories are spelled. Glob
-//! patterns are compared as their literal strings, so a glob lying inside a
-//! declared directory is caught, but glob-vs-concrete-file fuzzy matching is not
-//! resolved.
+//! (e.g. `/gen` vs `/gen/a.go`). The comparison trims a trailing slash first, so
+//! `/gen/` and `/gen` are the same directory.
+//!
+//! Globs are compared as literal strings. A glob inside a declared directory is
+//! found, but a glob that matches a declared file is not.
 
 use std::sync::Arc;
 
@@ -50,7 +50,7 @@ fn shown_path(content: &Content) -> String {
 }
 
 /// A single collision between two `codegen = copy` outputs from *different*
-/// targets — either the same path, or a directory containing the other.
+/// targets: either the same path, or a directory containing the other.
 #[derive(Debug, Clone)]
 pub struct CodegenOverlap {
     pub a: CodegenOutput,
@@ -58,17 +58,16 @@ pub struct CodegenOverlap {
 }
 
 /// Split a normalized path into its `/`-separated components, ignoring a trailing
-/// slash. Used as a sort key so a directory and its descendants stay adjacent
-/// (component order, unlike raw byte order, never lets a sibling slip between).
+/// slash. Used as a sort key, so that a directory and its descendants stay
+/// adjacent. In raw byte order a sibling can sort between them.
 fn path_components(p: &str) -> std::str::Split<'_, char> {
     p.trim_end_matches('/').split('/')
 }
 
-/// An overlap between two outputs that is *not* a codegen clobber, so it must not
-/// be flagged. Two fs-provider inputs (e.g. a broad `glob` and a specific `file`,
-/// or two globs) may legitimately cover the same path — the fs provider only
-/// exposes existing source, it never materializes or overwrites — so their
-/// overlap is a normal dependency pattern, allowed by exception.
+/// Whether an overlap between two outputs is allowed. Two inputs from the fs
+/// provider (e.g. a broad `glob` and a specific `file`, or two globs) may cover
+/// the same path: the fs provider only exposes existing source, and never writes
+/// to the tree.
 fn overlap_exempt(a: &Addr, b: &Addr) -> bool {
     pluginfs::is_fs_addr(a) && pluginfs::is_fs_addr(b)
 }
@@ -76,10 +75,10 @@ fn overlap_exempt(a: &Addr, b: &Addr) -> bool {
 impl Engine {
     /// Find `codegen = copy` outputs that collide across targets.
     ///
-    /// `matcher` scopes which targets are inspected — whole-workspace callers
-    /// pass [`Matcher::TreeOutputTo`] with an empty package (the selector the
-    /// gitignore enumeration uses to reach every codegen target); scoped callers
-    /// pass the user's matcher. Each target's def is fetched concurrently via the
+    /// `matcher` scopes which targets are inspected. For the whole workspace,
+    /// pass [`Matcher::TreeOutputTo`] with an empty package, the selector with
+    /// which the gitignore enumeration reaches every codegen target. For less,
+    /// pass the user's matcher. The defs are fetched concurrently through the
     /// per-request memoizer, so this shares parse work with any other walk in the
     /// same request.
     pub async fn codegen_copy_overlaps(
@@ -104,9 +103,10 @@ impl Engine {
             enclose!((self => engine, rs, addr) async move {
                 // A listed candidate that doesn't resolve standalone (e.g. go
                 // per-platform variants resolved only as in-context deps)
-                // produces no tree output. The helper rather than a `query_*`
-                // stream: the fan-out below reports *every* failure, and a stream
-                // stops at the first. A family has no def, so no output either.
+                // produces no tree output. A family has no def, so it has no
+                // output either. This calls `walk_def` instead of a `query_*`
+                // stream, because the fan-out below reports *every* failure, and
+                // a stream stops at the first.
                 let Some(def) = engine.walk_def(rs, &addr).await? else {
                     return Ok((addr, Vec::new()));
                 };
@@ -126,10 +126,9 @@ impl Engine {
         // Flatten to (path, addr) outputs, then sort by path *components* (ties by
         // addr) so every group of overlapping outputs is contiguous: equal paths
         // sit together and a directory's descendants sort immediately after it.
-        // Component order (not raw string order) is what guarantees contiguity —
-        // it keeps `/a` next to `/a/x` instead of letting a sibling like `/a-b`
-        // (where `-` < `/`) slip between them. Dedupe identical (path, addr) — a
-        // target listing the same output twice is not a self-conflict.
+        // In raw string order, a sibling like `/a-b` would sort between `/a` and
+        // `/a/x`, because `-` < `/`. Dedupe identical (path, addr): a target that
+        // lists the same output twice does not conflict with itself.
         let mut outs: Vec<CodegenOutput> = per_target
             .into_iter()
             .flat_map(|(addr, paths)| {
@@ -147,12 +146,11 @@ impl Engine {
         });
         outs.dedup_by(|a, b| a.path == b.path && a.addr == b.addr);
 
-        // Sorted scan: for each output, the only outputs that can overlap it are
-        // the contiguous run that follows (equal paths, then — if it is a
-        // directory — its contained children). The first non-overlapping entry
-        // ends the run, since everything beyond sorts lexicographically clear of
-        // it. Cross-target only: a target owning a dir *and* a file under it is
-        // fine.
+        // The outputs that overlap one output directly follow it in the sorted
+        // list: first the equal paths, then, for a directory, what it contains.
+        // So the first output that does not overlap ends the scan. Only two
+        // different targets can collide: one target may own a directory *and* a
+        // file under it.
         let mut overlaps: Vec<CodegenOverlap> = Vec::new();
         for (i, a) in outs.iter().enumerate() {
             for b in outs.iter().skip(i + 1) {
@@ -207,9 +205,10 @@ mod tests {
             parallelism: None,
             ..Config::for_tests(root.path())
         })?;
-        // exec driver parses specs into defs (with codegen-stamped outputs); the
-        // fs provider/driver resolves any synthesized inputs; the static provider
-        // supplies the specs and the `list_packages` query needs.
+        // The exec driver parses specs into defs, whose outputs carry the codegen
+        // mode. The fs provider and driver resolve any synthesized inputs. The
+        // static provider supplies the specs, and the `list_packages` that the
+        // query needs.
         engine.register_managed_driver(|_| {
             Box::new(hplugin_exec::pluginexec::Driver::new_exec().with_host_path())
         })?;
@@ -409,10 +408,10 @@ mod tests {
         Ok(())
     }
 
-    /// A provider that *lists* an addr but returns `NotFound` from `get` —
-    /// mimicking the go provider's per-platform variants that resolve only as
-    /// in-context deps. `codegen_copy_overlaps` must skip such a target rather
-    /// than surface its `get_def` failure as a validation error.
+    /// A provider that *lists* an addr but returns `NotFound` from `get`, like the
+    /// go provider's per-platform variants, which resolve only as in-context deps.
+    /// `codegen_copy_overlaps` must skip such a target, not report its `get_def`
+    /// failure as a validation error.
     struct GhostProvider;
 
     impl crate::engine::provider::Provider for GhostProvider {
@@ -504,9 +503,9 @@ mod tests {
         let engine = Arc::new(engine);
         let rs = engine.new_state();
 
-        // `PackagePrefix` yields the listed addr straight to the overlap fanout
-        // (no spec resolution), so the per-target `get_def` NotFound is what the
-        // skip must absorb. Result: no error, no overlaps.
+        // `PackagePrefix` passes the listed addr to the overlap fan-out without
+        // resolving its spec, so the `NotFound` comes from the target's own
+        // `get_def`. The skip must turn it into no error and no overlap.
         let overlaps = Arc::clone(&engine)
             .codegen_copy_overlaps(
                 rs,

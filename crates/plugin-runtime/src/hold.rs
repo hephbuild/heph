@@ -8,14 +8,15 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 #[derive(Debug, Default)]
 pub(crate) struct Processes {
     groups: TrackedGroups,
-    /// Locked while a process is reported and while they end, so that each is either there to be
-    /// killed or comes after that.
+    /// Locked while a process is reported, and while all processes are ended. So each process is either
+    /// in `groups` when they are killed, or is reported after that.
     ended: Mutex<bool>,
 }
 
 impl Processes {
-    /// One that comes after the end is killed here: what started it was left behind, such as a
-    /// runner's shutdown that was out of time, and there is no later end.
+    /// Records a process. A process reported after [`Self::end`] is killed here, because nothing else
+    /// would end it. Code that heph stopped waiting for can still start one, such as a runner's shutdown
+    /// that took too long.
     pub(crate) fn track(&self, pid: i32) -> anyhow::Result<()> {
         let ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
         self.groups.track(&tracker(), pid)?;
@@ -29,7 +30,7 @@ impl Processes {
         self.groups.untrack(&tracker(), pid)
     }
 
-    /// Kills what is left of them.
+    /// Kills the processes that are left.
     pub(crate) fn end(&self) {
         let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
         *ended = true;
@@ -37,18 +38,19 @@ impl Processes {
     }
 }
 
-/// Keeps the processes of a plugin alive: whoever loaded it has one, and each hook until it is closed.
-/// The last one to go kills them, also when a call that never returns keeps the plugin itself.
+/// Keeps the processes of a plugin alive. The code that loaded the plugin has one, and each hook has one
+/// until it is closed. Dropping the last one kills the processes, even if a call that never returns
+/// still keeps the plugin itself.
 #[derive(Debug, Clone, Default)]
 pub struct ProcessHold {
     _last: Arc<Last>,
-    /// Of a guest: its host's, which may run it. It comes after the guest's own, so that these end
-    /// first.
+    /// For a guest, the hold of its host, whose processes may run the guest. The field comes after the
+    /// guest's own hold, so that the guest's processes end first.
     _host: Option<Arc<ProcessHold>>,
 }
 
 impl ProcessHold {
-    /// `host` is there from the start, so that every clone keeps the host's processes too.
+    /// `host` is given at the start, so that every clone keeps the host's processes too.
     pub(crate) fn on(processes: Arc<Processes>, host: Option<Self>) -> Self {
         Self {
             _last: Arc::new(Last(processes)),
@@ -56,7 +58,7 @@ impl ProcessHold {
         }
     }
 
-    /// For what lives as long as heph uses the plugin and must not keep its processes.
+    /// For a value that lives as long as heph uses the plugin, and must not keep its processes alive.
     pub(crate) fn downgrade(&self) -> WeakHold {
         WeakHold {
             last: Arc::downgrade(&self._last),
@@ -65,7 +67,7 @@ impl ProcessHold {
     }
 }
 
-/// A [`ProcessHold`] that keeps no processes, neither the plugin's nor its host's.
+/// A [`ProcessHold`] that keeps no processes alive, neither the plugin's nor its host's.
 #[derive(Debug)]
 pub(crate) struct WeakHold {
     last: Weak<Last>,

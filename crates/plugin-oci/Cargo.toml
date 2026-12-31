@@ -26,11 +26,11 @@ tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sy
 tempfile = "3"
 tracing = "0.1"
 # Registry transport: the OCI distribution protocol as a library, so `oci_push`
-# and `oci_pull` no longer shell out to skopeo. Maintained by the ORAS project.
+# and `oci_pull` need no host binary. Maintained by the ORAS project.
 oci-client = "0.18"
-# `oci-client` takes credentials as a value; resolving them from
-# `~/.docker/config.json` and the `docker-credential-*` helpers is the caller's
-# job — which is what skopeo used to do for us, and what ECR/GCR/ACR need.
+# `oci-client` takes credentials as a value. The caller has to resolve them from
+# `~/.docker/config.json` and the `docker-credential-*` helpers, which
+# ECR/GCR/ACR need.
 docker_credential = "1.4"
 bytes = "1.12"
 # A layer is pushed as one request body; mapping the file keeps it out of the
@@ -45,8 +45,8 @@ tar = "0.4"
 miniz_oxide = "=0.9.1"
 crc32fast = "1.5"
 sha2 = "0.11"
-# sha2 0.11 (digest 0.11) returns an `Array` that no longer implements
-# `LowerHex`; `hex::encode` emits the same lowercase digest.
+# sha2 0.11 (digest 0.11) returns an `Array` that does not implement `LowerHex`,
+# so `hex::encode` writes the lowercase digest.
 hex = "0.4"
 # Shell-quotes the address in the unpinned-tag warning's `heph run` command.
 shlex = "2"
@@ -66,6 +66,6 @@ plugin-testkit = { path = "../plugin-testkit" }
 tokio = { version = "1.54.1", features = ["time"] }
 # Decodes what `gzip.rs` writes, with a decoder that is not the encoder.
 flate2 = "1.1.11"
-# For the test that the `blobs` scratch spec this crate emits actually parses as
-# a declaration — the driver that parses it lives there.
+# Has the driver that parses the `blobs` scratch spec, for the test that the spec
+# this crate emits parses as a declaration.
 hbuiltins = { package = "builtins", path = "../builtins" }

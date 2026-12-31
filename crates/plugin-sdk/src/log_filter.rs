@@ -1,4 +1,5 @@
-//! heph's log filter as a plugin applies it: what heph would discard is not formatted and not sent.
+//! heph's log filter, applied in the plugin. An event that heph would discard is not formatted and not
+//! sent.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError, RwLock};
@@ -8,10 +9,10 @@ use tracing::subscriber::Interest;
 use tracing_log::AsLog;
 use tracing_subscriber::filter::Targets;
 
-/// `None` until heph sends one: then every event is forwarded.
+/// `None` until heph sends a filter. Until then every event is forwarded.
 pub(crate) type HostFilter = RwLock<Option<Targets>>;
 
-/// The library's, as its subscriber is.
+/// The filter of the whole library, which also has one subscriber.
 pub(crate) static HOST_FILTER: HostFilter = RwLock::new(None);
 
 pub(crate) fn would_forward(filter: &HostFilter, meta: &Metadata<'_>) -> bool {
@@ -22,13 +23,14 @@ pub(crate) fn would_forward(filter: &HostFilter, meta: &Metadata<'_>) -> bool {
         .is_none_or(|t| t.would_enable(meta.target(), meta.level()))
 }
 
-/// Interest is cached per callsite; [`set_filter`] rebuilds it, so a filter arriving after a callsite
-/// was first hit still applies to it.
+/// `tracing` caches the interest of each callsite. [`set_filter`] rebuilds that cache, so a filter also
+/// applies to a callsite that was hit before the filter arrived.
 pub(crate) fn interest(filter: &HostFilter, meta: &Metadata<'_>) -> Interest {
-    // tracing-log's per-level callsites carry target `log` for every bridged
-    // record; its `LogTracer` asks `enabled` with the record's real target.
-    // tracing-log 0.2 ignores the interest it is given, so this only guards
-    // against a version that caches it: never decide by the placeholder.
+    // tracing-log has one callsite per level, with the placeholder target
+    // `log` for every bridged record. Its `LogTracer` calls `enabled` with the
+    // record's real target, so do not decide by the placeholder here.
+    // tracing-log 0.2 ignores this interest. The check protects against a
+    // version that caches it.
     if meta.target() == "log" {
         return Interest::sometimes();
     }
@@ -48,22 +50,23 @@ pub(crate) fn max_level_hint(filter: &HostFilter) -> Option<LevelFilter> {
 }
 
 pub(crate) fn set_filter(slot: &HostFilter, targets: Targets) {
-    // One at a time: `tracing` asks for a callsite's interest and notes it in two steps, so of two
-    // rebuilds at once the one with the older filter could be the last to note it.
+    // One at a time: `tracing` asks for a callsite's interest and stores it in two steps. With two
+    // rebuilds at once, the one with the older filter could be the last to store its answer.
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let max = max_level(&targets);
     *slot.write().unwrap_or_else(PoisonError::into_inner) = Some(targets);
-    // A dep logging through `log` checks `log::max_level()` before reaching
-    // tracing-log at all; lower it so a disabled `log::trace!` costs one compare.
+    // A dep that logs through `log` checks `log::max_level()` before it calls
+    // tracing-log. With this level set, a disabled `log::trace!` costs one compare.
     tracing_log::log::set_max_level(max.as_log());
-    // Re-ask every registered callsite, so ones cached before the filter arrived
-    // pick it up (and the global max level drops with it).
+    // Asks every registered callsite again, so the filter applies to those cached
+    // before it arrived. This also updates the global max level.
     tracing_core::callsite::rebuild_interest_cache();
 }
 
-/// `Targets` match as both interfaces have it: the longest target prefix wins, else the default. A
-/// prefix sent twice keeps its more verbose level: forward rather than drop.
+/// The filter that heph sent. `Targets` matches as the plugin protocol says: the longest target prefix
+/// wins, and without a match the default applies. A prefix that is sent twice keeps the more verbose
+/// level, because an extra event is better than a lost one.
 pub(crate) fn merged<'a>(
     default: LevelFilter,
     directives: impl IntoIterator<Item = (&'a str, LevelFilter)>,
@@ -98,12 +101,12 @@ pub(crate) mod tests {
     use tracing::Dispatch;
     use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
-    /// A filter of the test's own, so that tests don't share [`HOST_FILTER`].
+    /// A filter for one test, so that tests do not share [`HOST_FILTER`].
     ///
-    /// What `tracing` remembers of each line of code is all tests' own, though. While it knows of one
-    /// subscriber alone, it asks for that of the thread that it is on: a test that sets a filter where it
-    /// has none would tell it that nobody wants the lines of the test beside it. So there are always two
-    /// more, and then it asks all.
+    /// All tests still share `tracing`'s cache of the interest of each callsite. While only one
+    /// subscriber is registered, `tracing` asks the subscriber of the current thread. A test that sets a
+    /// filter on a thread without a subscriber would then turn off the callsites of a test that runs at
+    /// the same time. With the two extra subscribers here, `tracing` asks all of them.
     pub(crate) fn own_slot() -> &'static HostFilter {
         static OTHERS: LazyLock<[Dispatch; 2]> =
             LazyLock::new(|| [(); 2].map(|()| Dispatch::new(tracing_subscriber::registry())));
@@ -111,14 +114,14 @@ pub(crate) mod tests {
         Box::leak(Box::new(RwLock::new(None)))
     }
 
-    /// Counts what a filter lets through.
+    /// Counts the events that a filter lets through.
     struct Counts(&'static HostFilter, Arc<AtomicUsize>);
 
     impl<S: tracing::Subscriber> Layer<S> for Counts {
         fn register_callsite(&self, meta: &'static Metadata<'static>) -> Interest {
             let interest = interest(self.0, meta);
             if meta.target() == "at_once" {
-                // The other thread's turn, between the answer and `tracing`'s note of it.
+                // Lets the other thread run between this answer and the moment `tracing` stores it.
                 std::thread::yield_now();
             }
             interest
@@ -133,7 +136,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Of two that come at the same time one stays, and what `tracing` remembers is what that one says.
+    /// When two filters arrive at the same time, one of them stays, and `tracing`'s cache holds the
+    /// answers of that one.
     #[test]
     fn filters_that_come_at_once_leave_no_line_with_the_other_ones_answer() {
         let slot = own_slot();

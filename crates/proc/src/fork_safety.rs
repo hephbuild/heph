@@ -2,25 +2,25 @@
 //!
 //! macOS's libSystem runs `atfork` child handlers in every forked child, and
 //! libnotify's (`_notify_fork_child`) lazily initializes its process globals
-//! through `os_alloc_once`. When those globals were never initialized in the
-//! parent and another thread is inside that initializer at the moment of the
-//! `fork`, the child inherits a once-gate owned by a thread that does not
-//! exist in it, and libplatform aborts the child
-//! (`_os_once_gate_corruption_abort`, reported as `EXC_BREAKPOINT` / SIGKILL)
-//! before it reaches `exec`. The parent then reads EOF on std's exec-error
-//! pipe and reports a *successful* spawn of a process that has already died
-//! of SIGKILL — a missing program "spawns", a real one is "killed by signal 9".
+//! through `os_alloc_once`. The child fails when the parent never initialized
+//! those globals and another thread is inside that initializer at the moment of
+//! the `fork`. The child then inherits a once-gate owned by a thread that does
+//! not exist in it. libplatform aborts the child before it reaches `exec`
+//! (`_os_once_gate_corruption_abort`, reported as `EXC_BREAKPOINT` / SIGKILL).
+//! The parent reads EOF on std's exec-error pipe and reports a *successful*
+//! spawn of a process that has already died of SIGKILL. So a missing program
+//! "spawns", and a real one is "killed by signal 9".
 //!
 //! [`prime`] initializes those globals once, before the first `fork` this
 //! crate (or `execrunner`) performs, so the gate is in its final state by the
 //! time any child copies it. Every spawn that goes through `Command::pre_exec`
 //! (which forces `fork` rather than `posix_spawn`) calls it first. Linux has
-//! no such handler; there it is a no-op.
+//! no such handler, so `prime` does nothing there.
 
-/// Initialize the libSystem state a forked child's `atfork` handlers lazily
-/// set up, exactly once per process. Cheap after the first call (one atomic
-/// load). Call it before any `fork`: a `Command::spawn` with a `pre_exec`
-/// closure.
+/// Initialize, exactly once per process, the libSystem state that a forked
+/// child's `atfork` handlers would otherwise set up. Cheap after the first call
+/// (one atomic load). Call it before any `fork`, which includes a
+/// `Command::spawn` with a `pre_exec` closure.
 pub fn prime() {
     #[cfg(target_os = "macos")]
     {

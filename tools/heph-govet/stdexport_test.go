@@ -13,9 +13,9 @@ import (
 	"testing"
 )
 
-// D57: the startup check passes under heph-govet's go:debug default, and
-// fails when go/build no longer names a std package's archive (here GODEBUG
-// takes installgoroot back to the default).
+// The startup check passes under heph-govet's go:debug default. It fails when
+// go/build does not name a std package's archive: here GODEBUG takes
+// installgoroot back to Go's default.
 func TestStdExportLookupCheck(t *testing.T) {
 	if err := checkStdExportLookup(); err != nil {
 		t.Fatal(err)
@@ -27,8 +27,8 @@ func TestStdExportLookupCheck(t *testing.T) {
 	}
 }
 
-// D57: serveStdExports answers a std package of the cfg with its archive, and
-// leaves one the cfg lacks unanswered rather than to `go list`.
+// serveStdExports answers a std package of the cfg with its archive. A package
+// the cfg lacks gets no answer, and does not go to `go list` either.
 func TestStdExportLookupReadsTheCfg(t *testing.T) {
 	goroot, err := testGoroot()
 	if err != nil {
@@ -54,13 +54,16 @@ func TestStdExportLookupReadsTheCfg(t *testing.T) {
 	}
 }
 
-// D57: the std code stdexport.go rests on, per function, at the toolchain
-// that builds heph-govet (go.mod's go line): go/build naming a std archive
-// under installgoroot=all through JoinPath, FindPkg reading it instead of
-// running `go list -export`, and the gc importer calling FindPkg. A Go release
-// that changes one fails here until stdexport.go is reviewed against it and
-// the hash updated. Functions, not files: a distribution's patches to other
-// parts of a file (nixpkgs' go/build ToolDir) leave these alone.
+// This pins the std functions that stdexport.go rests on, at the toolchain that
+// builds heph-govet (go.mod's go line):
+//   - go/build names a std archive under installgoroot=all through JoinPath;
+//   - FindPkg reads that archive instead of running `go list -export`;
+//   - the gc importer calls FindPkg.
+//
+// A Go release that changes one fails here until stdexport.go is reviewed
+// against it and the hash is updated. The hashes cover functions, not files,
+// because a distribution patches other parts of a file (nixpkgs' go/build
+// ToolDir).
 func TestStdExportSourceIsPinned(t *testing.T) {
 	goroot, err := testGoroot()
 	if err != nil {

@@ -1,8 +1,8 @@
 package main
 
-// The reflection bridge's contract (spec I3, A6, D22): every linter golangci-lint
-// builds is reachable, a field that moved fails loudly, and the golangci-lint
-// code heph-govet mirrors is pinned.
+// The contract of the reflection bridge: every linter golangci-lint builds is
+// reachable, a field that moved is an error, and the golangci-lint code that
+// heph-govet mirrors is pinned.
 
 import (
 	"crypto/sha256"
@@ -66,9 +66,9 @@ func defaultLintConfig(t *testing.T) *config.Config {
 	return lc.cfg
 }
 
-// T2 (spec I3, A6): every linter extracts with at least one analyzer; the
-// union validates; analyzer names are unique; every context setter runs with
-// the production linter.Context.
+// Every linter extracts with at least one analyzer. The union of the analyzers
+// validates, and the names of root analyzers are unique. Every context setter
+// runs with the production linter.Context.
 func TestEveryLinterIsReachable(t *testing.T) {
 	live, noop := builtLinters(t)
 	if len(live) < 100 {
@@ -149,8 +149,8 @@ func TestEveryLinterIsReachable(t *testing.T) {
 	}
 }
 
-// D22: each silent-fallback linter still has the context setter its fallback
-// lives in. A linter that lost it no longer needs its warnings to be fatal.
+// Each silent-fallback linter still has the context setter that holds its
+// fallback. Without the setter, its warnings need not be fatal.
 func TestSilentFallbackLintersStillFallBack(t *testing.T) {
 	live, _ := builtLinters(t)
 	byName := map[string]*lintLinter{}
@@ -168,8 +168,8 @@ func TestSilentFallbackLintersStillFallBack(t *testing.T) {
 	}
 }
 
-// Its fallback, exercised: gomodguard with no go.mod warns and would run
-// nothing, so setup fails.
+// gomodguard with no go.mod only warns, and would then check nothing. So setup
+// must fail.
 func TestSilentFallbackWarningIsFatal(t *testing.T) {
 	t.Chdir(t.TempDir()) // no go.mod
 	lc, err := loadLintConfig("", unitGoVersion, newRecLog("test"))
@@ -178,7 +178,8 @@ func TestSilentFallbackWarningIsFatal(t *testing.T) {
 	}
 	lc.cfg.Linters.Default = config.GroupNone
 	lc.cfg.Linters.Enable = []string{"gomodguard"}
-	// Staged as far as D15's guard can tell, so setup is what fails.
+	// The options name a staged Go toolchain and go.mod, so the check for a
+	// missing one passes, and setup is what fails.
 	opts := hephOptions{variant: "plain", goroot: t.TempDir(), gomod: "go.mod"}
 	_, err = newPlan(lc, &unitchecker.Config{ImportPath: "example.com/p", GoVersion: unitGoVersion}, opts)
 	if err == nil || !strings.Contains(err.Error(), "gomodguard") {
@@ -186,8 +187,7 @@ func TestSilentFallbackWarningIsFatal(t *testing.T) {
 	}
 }
 
-// T3 (spec I3): a field that is missing, or of another type, is an error
-// naming it.
+// A field that is missing, or of another type, is an error naming it.
 func TestReflectionFailsLoudly(t *testing.T) {
 	type renamed struct {
 		analyzerz []*analysis.Analyzer
@@ -209,7 +209,7 @@ func TestReflectionFailsLoudly(t *testing.T) {
 	_ = renamed{}.analyzerz
 }
 
-// A6: the private fields heph-govet reads or writes, pinned with their types.
+// The private fields heph-govet reads or writes, pinned with their types.
 func TestReflectedFieldsArePinned(t *testing.T) {
 	for _, c := range []struct {
 		typ  reflect.Type
@@ -236,7 +236,7 @@ func TestReflectedFieldsArePinned(t *testing.T) {
 			got = append(got, f.Name+" "+f.Type.String())
 		}
 		if !slices.Equal(got, c.want) {
-			t.Errorf("%s's fields changed (spec A6): the bridge needs review\ngot  %q\nwant %q", c.typ, got, c.want)
+			t.Errorf("%s's fields changed: the bridge needs review\ngot  %q\nwant %q", c.typ, got, c.want)
 		}
 	}
 	if f, ok := reflect.TypeFor[config.Config]().FieldByName("basePath"); !ok || f.Type.Kind() != reflect.String {
@@ -244,7 +244,7 @@ func TestReflectedFieldsArePinned(t *testing.T) {
 	}
 }
 
-// A6: golangci-lint's processors in NewRunner's order. heph-govet keeps a
+// golangci-lint's processors in NewRunner's order. heph-govet keeps a
 // subsequence by name (keptProcessors) and drops the rest; a new processor
 // must be classified.
 func TestKeptProcessorsAreGolangcis(t *testing.T) {
@@ -287,13 +287,14 @@ func TestKeptProcessorsAreGolangcis(t *testing.T) {
 	}
 }
 
-// A6: the golangci-lint sources heph-govet mirrors (preRun, configure,
-// valueToString, buildIssues, extractDiagnostics, the processor order, the
-// flag defaults, the loader's base path), and the ones it links into with
-// go:linkname (the global loggers, parseGoVersion), are pinned by hash. A bump that
+// Two kinds of golangci-lint source are pinned by hash. heph-govet mirrors
+// some: preRun, configure, valueToString, buildIssues, extractDiagnostics, the
+// processor order, the flag defaults and the loader's base path. It links into
+// others with go:linkname: the global loggers and parseGoVersion. A bump that
 // changes one fails here until the mirror is reviewed and the hash updated.
-// So is the x/tools source format.go's go:linkname of the import fixer reaches
-// into (E6): a bump that touches it fails until a human re-reviews the hook.
+//
+// The x/tools import fixer, which format.go hooks with go:linkname, is pinned
+// too: a bump that touches it fails until a person reviews the hook again.
 func TestMirroredSourceIsPinned(t *testing.T) {
 	pinSources(t, "github.com/golangci/golangci-lint/v2", "heph-govet's mirror of it", map[string]string{
 		"pkg/goanalysis/linter.go":     "cf173fa96cf8ca6a74720c829842805b2cc80c6f302f53551b423cb727a53efa", // preRun, configure, valueToString, fields
@@ -305,7 +306,7 @@ func TestMirroredSourceIsPinned(t *testing.T) {
 		"pkg/config/loader.go":         "11a48a13577a19c79974a97e6140a4106c23ba358a403accc93fbac9b2aa52af", // base path, go version
 		"pkg/config/base_loader.go":    "b0374e7c565431d9131fb4988c8967458524d322a0a01db3b4a2af2f9446b205", // config dir
 		"pkg/goformat/runner.go":       "811e8d2c7747c01b7c0569fe8eea7b88f69452fda8ed27e8129f8f1a6ba35d0e", // formatSkip
-		// unorderedReporters (D58): revive's and gosec's issues arrive in map order.
+		// unorderedReporters: revive's and gosec's issues arrive in map order.
 		"pkg/golinters/revive/revive.go": "e244a195348649a491de5e58f714a1a97d3c913bab4e6e2fa874b22e6ab96ca8",
 		"pkg/golinters/gosec/gosec.go":   "a22a2badc317447876fad9111f04b14aabb9c52f42474739725597bd88387004",
 		// The go:linkname targets: the linker checks a linked symbol's name,
@@ -325,9 +326,9 @@ func TestMirroredSourceIsPinned(t *testing.T) {
 		"internal/imports/fix.go":     "d4e1a29a7d0deeafa2ed324997c40a35ea1b940d5b5fc3bc3eb5890a97fb6316", // fixImports, fixImportsDefault
 		"internal/imports/imports.go": "d25e69b068f349790af65ca7438e90d2cefc71206da5416d65363ebb71e3764a", // Process calls fixImports
 	})
-	// D59: gosec_imports.go's go:linkname of gosec's version pattern, and
-	// the name lookup it makes deterministic.
-	pinSources(t, "github.com/securego/gosec/v2", "gosec_imports.go's go:linkname of versioningPackagePattern (D59)", map[string]string{
+	// The version pattern of gosec that gosec_imports.go links to with
+	// go:linkname, and the name lookup that this makes deterministic.
+	pinSources(t, "github.com/securego/gosec/v2", "gosec_imports.go's go:linkname of versioningPackagePattern", map[string]string{
 		"import_tracker.go": "6fb8a058c73a507c44c86bec82a170688095c5d8bf669781432f14223e028b4e", // versioningPackagePattern, importName
 		"helpers.go":        "e9dabdaf662a99b0a1529237948dfcf85f957a47bbca30a3757ee3f37f6d1192", // GetImportPath
 	})

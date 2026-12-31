@@ -1,9 +1,9 @@
-// Foundational leaf crate: zero dependencies on any other heph crate. Holds the
-// primitives every layer reuses (cancellation, memoization, value model, hashing,
-// platform/version metadata, artifact-content tar helpers, deferred cleanup).
+// The primitives that every layer uses: cancellation, memoization, the value
+// model, hashing, platform and version data, tar helpers for artifact content,
+// and deferred cleanup. The only heph crate it depends on is `model`.
 //
-// Restriction lints in `[workspace.lints.clippy]` are production guards; test code
-// legitimately uses panicking helpers. Mirror the monolith's test exemption here.
+// The restriction lints in `[workspace.lints.clippy]` protect production code.
+// Tests may use helpers that panic.
 #![cfg_attr(
     test,
     expect(

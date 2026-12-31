@@ -8,13 +8,15 @@ use plugin_abi::link::{Object, Remote};
 use plugin_abi::protocol::features;
 use std::sync::Arc;
 
-/// A host that starts something which speaks heph's plugin protocol itself, and passes on what the two
-/// sides say, unread. Its guests can have components of every kind.
+/// A host whose guests speak heph's plugin protocol themselves. It starts a guest and passes on the
+/// messages of the two sides, unread. Its guests can have components of every kind.
 ///
-/// Tested only with guests that are native libraries. For one that is reached by frames, such as a program
-/// over a socket, nothing here helps: the author writes the table of references, the cancels and the drops
-/// of calls. When such a guest dies, the host has to fail its calls that run with an `Error`: to close a
-/// native guest's connection does not do that, since a call that runs goes on to its answer.
+/// Tested only with guests that are native libraries. This crate has no help for a guest that is reached
+/// by frames, such as a program over a socket. The author of such a host writes the table of references,
+/// the cancels and the drops of calls.
+///
+/// When such a guest dies, the host must fail the guest's running calls with an `Error`. Closing the
+/// connection of a native guest does not do that: a running call continues until it has its answer.
 ///
 /// Unstable: it can change in any release.
 #[async_trait]
@@ -29,7 +31,7 @@ pub trait Relay: Send + Sync {
         requires: &serde_json::Value,
     ) -> Result<(), RequiresError>;
 
-    /// Starts one guest. If this is dropped before it is done, nothing of the guest may be left.
+    /// Starts one guest. If heph drops this future before it is done, nothing of the guest may be left.
     async fn open(&self, guest: GuestFiles, heph: HephEnd) -> anyhow::Result<GuestEnd>;
 }
 
@@ -46,7 +48,7 @@ impl RelayInfo {
     /// - `name`: the host's name within its plugin.
     /// - `requires_summary`: what the host takes in `requires`, for a message to users.
     /// - `carries`: the names of the protocol's `link` features and raised limits that work between
-    ///   heph and a guest. What is not here is off for the guest.
+    ///   heph and a guest. One that is not in the list is off for the guest.
     pub fn new(
         name: impl Into<String>,
         requires_summary: impl Into<String>,
@@ -59,7 +61,7 @@ impl RelayInfo {
         }
     }
 
-    /// Fails if it cannot be. For heph's own crates.
+    /// Fails if this is not valid. For heph's own crates.
     #[doc(hidden)]
     pub fn checked(self) -> anyhow::Result<Self> {
         let Self { name, carries, .. } = &self;
@@ -82,7 +84,7 @@ impl RelayInfo {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct HephEnd {
-    /// What heph says of itself, for the guest to have as it is.
+    /// What heph says of itself. Pass it to the guest unchanged.
     pub hello: Vec<u8>,
     /// What the guest calls. Drop it when the guest has ended.
     pub root: Arc<Remote>,
@@ -99,10 +101,10 @@ impl HephEnd {
 /// A guest that was started, as heph reaches it.
 #[non_exhaustive]
 pub struct GuestEnd {
-    /// What the guest says of itself, as it said it.
+    /// What the guest says of itself, unchanged.
     pub hello: Vec<u8>,
-    /// What heph calls. The guest ends when this is dropped, on a thread that may wait for nothing.
-    /// `None`: the guest refuses heph, and its hello says why.
+    /// What heph calls. The guest ends when this is dropped. The drop runs on a thread that must not
+    /// block. `None` means that the guest refuses heph, and its hello says why.
     pub root: Option<Arc<dyn Object>>,
 }
 
@@ -130,7 +132,8 @@ mod tests {
         info.checked().err().map(|why| why.to_string())
     }
 
-    /// Else nobody would see why a guest has less than its host carries.
+    /// Without this, a misspelled name would turn a feature off for the guest, and nothing would say
+    /// why.
     #[test]
     fn a_relay_carries_only_what_there_is() {
         let carries = ["plugin.assets", "run.attached"];

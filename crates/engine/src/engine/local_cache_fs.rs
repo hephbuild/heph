@@ -38,8 +38,8 @@ impl LocalCacheFS {
         path
     }
 
-    /// The entry names under a revision directory, writers' temp files left
-    /// out. Lazy, so asking whether there is any reads one.
+    /// The entry names under a revision directory, without the temp files of
+    /// writers. It is lazy, so a check for any entry stops at the first.
     fn entry_names(rev_dir: &Path) -> Result<impl Iterator<Item = Result<String>> + '_> {
         let entries = match fs::read_dir(rev_dir) {
             Ok(e) => Some(e),
@@ -58,15 +58,15 @@ impl LocalCacheFS {
     }
 }
 
-/// What a [`LocalCacheFS`] writer's temp file name starts with, and no entry
-/// name does.
+/// The first character of the name of a [`LocalCacheFS`] writer's temp file. No
+/// entry name starts with it.
 const TEMP_PREFIX: char = '.';
 
-/// Staging writer behind [`LocalCacheFS::writer`]: bytes land in a temp file that
-/// is renamed over the final path on [`EntryWriter::commit`], so the blob appears
-/// atomically. Dropping without commit — a write error, an abandoned attempt —
-/// deletes the temp instead, leaving whatever was already at the destination
-/// untouched rather than replacing it with a truncated blob.
+/// The writer behind [`LocalCacheFS::writer`]. It writes to a temp file and
+/// renames it over the final path on [`EntryWriter::commit`], so the blob appears
+/// atomically. A drop without a commit (a write error, an abandoned attempt)
+/// deletes the temp file. The destination then keeps what it had, and never gets
+/// a truncated blob.
 struct AtomicFileWriter {
     file: Option<fs::File>,
     temp: PathBuf,
@@ -115,7 +115,7 @@ impl EntryWriter for AtomicFileWriter {
         drop(file);
         fs::rename(&self.temp, &self.dest)
             .with_context(|| format!("rename cache file {:?} into place", self.dest))?;
-        // The temp no longer exists; tell Drop there is nothing to discard.
+        // The rename moved the temp file, so `Drop` has nothing to delete.
         self.committed = true;
         Ok(())
     }
@@ -126,8 +126,8 @@ impl Drop for AtomicFileWriter {
         if self.committed {
             return;
         }
-        // Dropped without commit (or commit failed part-way): discard the temp.
-        // The destination keeps whatever complete blob it already had.
+        // Dropped without a commit, or the commit failed: delete the temp file.
+        // The destination keeps the complete blob it had, if any.
         drop(self.file.take());
         drop(fs::remove_file(&self.temp));
     }
@@ -157,20 +157,20 @@ impl LocalCache for LocalCacheFS {
 
     /// Write to a sibling temp file and rename it into place on commit.
     ///
-    /// The rename makes a blob appear atomically: a concurrent reader either sees
-    /// the previous complete file or the new one, never a truncated write in
-    /// progress. That matters because a blob can be (re)written while another
-    /// request holds only a *read* lock on the revision — a lazy remote pull
-    /// materializes into an entry other callers are already reading. Both writers
-    /// store the same content-addressed bytes, so whichever rename lands last is
-    /// equally correct.
+    /// The rename makes a blob appear atomically: a concurrent reader sees either
+    /// the previous complete file or the new one, never a partial write. This
+    /// matters because a blob can be written while another request holds only a
+    /// *read* lock on the revision: a lazy remote pull writes into an entry that
+    /// other callers already read. Both writers store the same content-addressed
+    /// bytes, so either rename can be the last one.
     fn writer(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Box<dyn EntryWriter>> {
         let path = self.get_path(addr, hashin, name);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create parent directories for: {:?}", path))?;
         }
-        // Without the entry's name, which may take a file name's whole 255 bytes.
+        // The temp name does not include the entry's name, which may already use
+        // all 255 bytes of a file name.
         let temp = path.with_file_name(format!(
             "{TEMP_PREFIX}{}.tmp",
             uuid::Uuid::new_v4().as_simple()
@@ -186,18 +186,16 @@ impl LocalCache for LocalCacheFS {
         }))
     }
 
-    /// Rename `src` over the destination — the same `rename(2)`, over the same
-    /// path, that [`AtomicFileWriter::commit`] ends every write with, minus the
-    /// byte copy that filled the temp file first. Same atomicity for a concurrent
-    /// reader, for the same reason.
+    /// Rename `src` over the destination. This is the same `rename(2)` that ends
+    /// every write in [`AtomicFileWriter::commit`], without the byte copy into a
+    /// temp file. So it is atomic for a concurrent reader too.
     ///
-    /// Declines rather than fails when the rename does not go through. The
-    /// ordinary case is `EXDEV` — `src` on another filesystem, which a sandbox
-    /// redirected through a FUSE mount always is — and there the copy the caller
-    /// falls back to is the only way to move the bytes at all. Anything else
-    /// (a vanished `src`, `EACCES`) fails the copy too, with an error that says
-    /// what it was doing; swallowing it here would only make the write succeed
-    /// where it should not.
+    /// Returns `false`, not an error, when the rename fails, and the caller then
+    /// copies the file. The usual failure is `EXDEV`: `src` is on another
+    /// filesystem, as it always is for a sandbox behind a FUSE mount, and only a
+    /// copy can move the bytes. Any other failure (a missing `src`, `EACCES`)
+    /// also fails the copy, which reports it with an error that says what it was
+    /// doing.
     fn adopt_file(&self, addr: &Addr, hashin: &str, name: &str, src: &Path) -> Result<bool> {
         let dest = self.get_path(addr, hashin, name);
         if let Some(parent) = dest.parent() {
@@ -222,17 +220,17 @@ impl LocalCache for LocalCacheFS {
     }
 
     fn existence(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Existence> {
-        // A rename into place is the commit here — there is no queue behind it,
-        // so every answer this backend can give is already committed.
+        // The rename into place is the commit. There is no queue behind it, so
+        // every answer of this backend is already committed.
         Ok(Existence::Committed(self.exists(addr, hashin, name)?))
     }
 
     fn exists_committed(&self, addr: &Addr, hashin: &str, name: &str) -> Result<bool> {
-        // No queue, so every answer this backend can give is committed.
+        // There is no queue, so every answer of this backend is committed.
         self.exists(addr, hashin, name)
     }
 
-    /// A `stat`, rather than the default's open.
+    /// Costs a `stat`. The default implementation opens the entry.
     fn stored_size(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Option<u64>> {
         let path = self.get_path(addr, hashin, name);
         match fs::metadata(&path) {
@@ -248,11 +246,12 @@ impl LocalCache for LocalCacheFS {
             fs::remove_file(&path)
                 .with_context(|| format!("Failed to delete cache file: {:?}", path))?;
         }
-        // Prune now-empty revision then target dir so deleting a revision's last
-        // blob (the common spill-cache case: only large blobs live here) doesn't
-        // leave empty directories accumulating. `remove_dir` only succeeds on an
-        // empty dir, so a still-populated revision is left untouched; errors
-        // (non-empty / already gone) are intentionally ignored.
+        // Remove the revision dir and then the target dir when they are empty.
+        // Otherwise empty directories accumulate, because in a spill cache only
+        // large blobs live here and a delete often removes the last one.
+        // `remove_dir` succeeds only on an empty dir, so a revision that still
+        // has blobs stays. Its errors (not empty, already gone) are ignored on
+        // purpose.
         if let Some(rev_dir) = path.parent()
             && fs::remove_dir(rev_dir).is_ok()
             && let Some(target_dir) = rev_dir.parent()
@@ -268,8 +267,8 @@ impl LocalCache for LocalCacheFS {
         Ok(Box::new(out.into_iter().map(Ok)))
     }
 
-    /// A revision with nothing but a killed writer's temp file is not listed:
-    /// it holds no entry to read or delete.
+    /// A revision that holds only a killed writer's temp file is not listed,
+    /// because it has no entry to read or delete.
     fn list_target_entries(&self, addr: &Addr) -> Result<Vec<String>> {
         let dir = self.target_dir(addr);
         let entries = match fs::read_dir(&dir) {
@@ -316,14 +315,14 @@ impl LocalCache for LocalCacheFS {
         }
     }
 
-    /// Only for a blob that actually lives here. This backend is normally the
-    /// *blob* half of [`LocalCacheSpill`], holding only entries over the spill
-    /// threshold — everything smaller is a sqlite row and has no file at this
-    /// path. Answering `Some` unconditionally would hand every small artifact a
-    /// path to nothing, and `Content::file_path`'s callers open what they are
-    /// given without falling back to the stream, so that is a hard read error
-    /// rather than a missed optimization. One `stat(2)`, on the seam hand-off
-    /// path only.
+    /// `Some` only for a blob that is in this backend. It is normally the *blob*
+    /// half of [`LocalCacheSpill`], which stores only entries over the spill
+    /// threshold here. A smaller entry is a sqlite row and has no file at this
+    /// path. The callers of `Content::file_path` open the path they get and do
+    /// not fall back to the stream, so a path to a missing file is a read error.
+    ///
+    /// Costs one `stat(2)`, only when an artifact goes to a plugin or into a
+    /// FUSE sandbox.
     ///
     /// [`LocalCacheSpill`]: crate::engine::local_cache_spill::LocalCacheSpill
     fn file_path(&self, addr: &Addr, hashin: &str, name: &str) -> Option<PathBuf> {
@@ -332,11 +331,10 @@ impl LocalCache for LocalCacheFS {
             Ok(m) if m.is_file() => Some(path),
             Ok(_) => None,
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            // Not-found is the ordinary answer (every sub-threshold key); anything
-            // else — EACCES on the blobs dir, EIO — means the fast path is off for
-            // *every* artifact while the build merely looks slow. `Path::is_file`
-            // would fold that into the same silent `false`, which is the
-            // invisible-degradation failure this whole path exists to undo.
+            // Not-found is the usual answer, for every key under the threshold.
+            // Any other error (`EACCES` on the blobs dir, `EIO`) can turn the
+            // direct open off for *every* artifact, and the build only looks
+            // slow. So it is logged. `Path::is_file` would hide it as `false`.
             Err(e) => {
                 tracing::debug!(?path, error = %e, "stat cache blob for direct-open path");
                 None
@@ -345,11 +343,11 @@ impl LocalCache for LocalCacheFS {
     }
 }
 
-/// Recursively walk `dir`; for each `__target_*` directory (one per target),
-/// read any one revision's manifest to recover the addr (`manifest.target`
-/// is authoritative — the on-disk path hashes arg'd addrs irreversibly) and push
-/// it once. Does not descend into a target dir. Targets whose manifests are all
-/// missing/corrupt are skipped (best-effort; GC tolerates noise).
+/// Walks `dir` recursively and pushes the addr of each `__target_*` directory
+/// (one per target) once. The addr comes from `manifest.target` of any one
+/// revision, because the on-disk path holds only a hash of an addr with args.
+/// Does not descend into a target dir. A target whose manifests are all missing
+/// or corrupt is skipped, which GC tolerates.
 fn collect_targets(dir: &Path, out: &mut Vec<String>) -> Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
@@ -427,18 +425,14 @@ mod tests {
         let hashin = "abc123hash";
         let name = "output.txt";
 
-        // Test non-existence
         assert!(!cache.exists(&addr, hashin, name)?);
 
-        // Test writer
         let mut writer = cache.writer(&addr, hashin, name)?;
         writer.write_all(b"hello cache")?;
         writer.commit()?;
 
-        // Test existence
         assert!(cache.exists(&addr, hashin, name)?);
 
-        // Test reader
         let sized = cache.reader(&addr, hashin, name)?;
         assert_eq!(sized.size, b"hello cache".len() as u64);
         let mut reader = sized.reader;
@@ -446,18 +440,17 @@ mod tests {
         reader.read_to_string(&mut content)?;
         assert_eq!(content, "hello cache");
 
-        // Test delete
         cache.delete(&addr, hashin, name)?;
         assert!(!cache.exists(&addr, hashin, name)?);
 
         Ok(())
     }
 
-    /// `file_path` describes what is on disk, not what could be. Under
-    /// [`LocalCacheSpill`] this backend is asked about every key, including the
-    /// small ones that live in sqlite and have no file here — and a consumer
-    /// handed a path opens it with no fallback to the byte stream, so a path to
-    /// a missing file is a read error, not a slower read.
+    /// `file_path` returns a path only for a file that is on disk. Under
+    /// [`LocalCacheSpill`] this backend is asked about every key, also the small
+    /// ones that live in sqlite and have no file here. A consumer opens the path
+    /// it gets and does not fall back to the byte stream, so a path to a missing
+    /// file is a read error, not a slower read.
     ///
     /// [`LocalCacheSpill`]: crate::engine::local_cache_spill::LocalCacheSpill
     #[test]
@@ -484,7 +477,7 @@ mod tests {
             .expect("written blob has a path");
         assert_eq!(std::fs::read(&path)?, b"bytes", "path names the blob");
 
-        // Reclaimed by GC: the path goes away with the bytes.
+        // GC deletes the blob, and the path goes with it.
         cache.delete(&addr, "h", "out.tar")?;
         assert!(
             cache.file_path(&addr, "h", "out.tar").is_none(),
@@ -493,10 +486,9 @@ mod tests {
         Ok(())
     }
 
-    /// Adoption is the write, minus the copy: the file *becomes* the blob. It
-    /// reads back as any other entry, it is where `file_path` says it is, and it
-    /// is gone from where it came — a caller that offers a file has handed it
-    /// over, and must not find it still sitting in its sandbox.
+    /// Adoption writes an entry without a copy: the file *becomes* the blob. It
+    /// reads back like any other entry and is at the path `file_path` returns.
+    /// It is gone from the caller's sandbox, because the caller gave it away.
     #[test]
     fn adopt_file_moves_the_source_into_place() -> Result<()> {
         let dir = tempdir()?;
@@ -527,10 +519,10 @@ mod tests {
         Ok(())
     }
 
-    /// A rename that cannot go through is a decline, not an error: the caller
-    /// still has the file and copies it instead. `EXDEV` is the real-world case
-    /// (a sandbox behind a FUSE mount); a vanished source stands in for it here,
-    /// since both arrive as a failed `rename(2)`.
+    /// A failed rename returns `false`, not an error: the caller still has the
+    /// file and copies it instead. The usual cause is `EXDEV` (a sandbox behind
+    /// a FUSE mount). This test uses a missing source, because both are a failed
+    /// `rename(2)`.
     #[test]
     fn adopt_file_declines_when_the_rename_fails() -> Result<()> {
         let dir = tempdir()?;
@@ -549,10 +541,9 @@ mod tests {
         Ok(())
     }
 
-    /// A blob written twice under one key resolves to the last write, adoption
-    /// included — the destination may already hold a complete file, and
-    /// `rename(2)` replacing it is what makes that atomic for a concurrent
-    /// reader.
+    /// When a blob is written twice under one key, the last write wins, also for
+    /// an adoption. The destination may already hold a complete file, and
+    /// `rename(2)` replaces it atomically for a concurrent reader.
     #[test]
     fn adopt_file_replaces_an_existing_blob() -> Result<()> {
         let dir = tempdir()?;
@@ -580,9 +571,9 @@ mod tests {
         Ok(())
     }
 
-    /// An entry name may take all 255 bytes a file name can: the generation
-    /// uses some, so the temp file must not need more. And a revision holding
-    /// nothing but a killed writer's temp file is not one.
+    /// An entry name, which includes the generation, may use all 255 bytes of a
+    /// file name, so the name of the temp file must not be longer. A revision
+    /// that holds only a killed writer's temp file is not listed.
     #[test]
     fn long_names_fit_and_temp_files_are_not_entries() -> Result<()> {
         let dir = tempdir()?;
@@ -614,8 +605,8 @@ mod tests {
             "t".to_string(),
             Default::default(),
         );
-        // One revision per manifest name, each in its own layout: the addr is
-        // recovered from any of them.
+        // One revision per manifest name, each in its own layout. The addr can
+        // be read from any of them.
         let hashins = ["h1", "h2", "h3"];
         for (h, manifest_name) in hashins.into_iter().zip(MANIFESTS) {
             write_manifest(&cache, &addr, h, manifest_name)?;
@@ -631,8 +622,8 @@ mod tests {
         Ok(())
     }
 
-    /// Plant an empty revision of `addr` under `manifest_name`, in that name's
-    /// borsh layout.
+    /// Writes an empty revision of `addr` under `manifest_name`, in the borsh
+    /// layout of that name.
     fn write_manifest(
         cache: &LocalCacheFS,
         addr: &Addr,
@@ -661,9 +652,9 @@ mod tests {
         Ok(())
     }
 
-    /// A target whose only revisions are v3 is listed: GC reaches it. A v3
-    /// manifest does not decode in the v2 layout (it has a trailing list), so
-    /// a reader that tried only that layout would skip the target.
+    /// A target whose only revisions are v3 is listed, so GC reaches it. A v3
+    /// manifest does not decode in the v2 layout, because it has a trailing
+    /// list. A reader that tried only that layout would skip the target.
     #[test]
     fn read_any_target_addr_lists_v3() -> Result<()> {
         use crate::engine::local_cache::MANIFEST_V3;

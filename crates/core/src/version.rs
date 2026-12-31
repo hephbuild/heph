@@ -1,35 +1,23 @@
 /// The version an unpatched artifact reports: a local `cargo build`, a test
-/// binary, or anything CI did not stamp. Also what `hselfupdate` compares
-/// against to recognise a dev build, so it lives here rather than being spelled
-/// twice.
+/// binary, or anything CI did not stamp. `hselfupdate` compares against it to
+/// recognise a dev build.
 pub const DEV_VERSION: &str = "v0.0.0-dev";
 
-/// Width of the build-version slot CI patches into an already-compiled
-/// artifact (`scripts/patch-slot.sh`, run from the CI workflow's "Build"
-/// job), the same mechanism [`FLAVOUR_SLOT_LEN`]
-/// documents for the release flavour.
+/// Width in bytes of the build-version slot. The "Build" job of the CI workflow
+/// writes the version into the compiled artifact (`scripts/patch-slot.sh`).
+/// [`FLAVOUR_SLOT_LEN`] is the same mechanism for the release flavour.
 ///
-/// This used to be `option_env!("HEPH_BUILD_VERSION")`, a compile-time
-/// constant. That made the version an *input to the compile*, and
-/// `version.sh` folds both `git describe` and the CI run number into it — so
-/// the string changed on every single push. `core` is at the bottom of the
-/// dependency graph, so that invalidated `core` and, transitively, every
-/// first-party crate plus the binary, cdylib and bench links above them.
-/// Measured on this workspace: changing only this env var recompiled 20 crates
-/// locally, and in CI it accounted for ~68% of the build job's compile time
-/// while third-party dependencies sat at a 95% cache hit rate. A build cache
-/// cannot help a graph whose root changes every commit.
-///
-/// Patching it post-build instead takes it out of the compile entirely: two
-/// commits that do not touch Rust source now produce byte-identical compile
-/// inputs and hit the cache, and CI stamps the real version into the finished
-/// artifact afterwards.
+/// The version must not be an input of the compile, as with
+/// `option_env!("HEPH_BUILD_VERSION")`. `version.sh` puts `git describe` and the
+/// CI run number into it, so it changes on every push. Almost every workspace
+/// crate depends on `core`, so each push would then compile most of them again:
+/// that was about 68% of the compile time of the CI build job.
 const VERSION_SLOT_LEN: usize = 64;
 
-/// Distinctive marker the slot is initialized with, so the patch script can
-/// find (and verify the uniqueness of) it inside the compiled artifact. An
-/// unpatched slot still starts with this marker, which [`parse_version_slot`]
-/// reads back as [`DEV_VERSION`].
+/// The initial content of the slot. The patch script finds the slot in the
+/// compiled artifact by this marker and checks that there is only one. An
+/// unpatched slot still starts with it, and [`parse_version_slot`] then returns
+/// [`DEV_VERSION`].
 const VERSION_SLOT_MARKER: &[u8] = b"HEPH_VERSION_SLOT_V1";
 
 const _: () = assert!(
@@ -56,10 +44,9 @@ const fn version_slot_init() -> [u8; VERSION_SLOT_LEN] {
 #[used]
 static VERSION_SLOT: [u8; VERSION_SLOT_LEN] = version_slot_init();
 
-/// Read a version slot's content: [`DEV_VERSION`] if it is still the unpatched
-/// marker or is entirely zeroed, otherwise the bytes up to the first nul, as
-/// UTF-8. Split out from [`current`] so tests can exercise arbitrary slot
-/// contents without patching the actual compiled artifact.
+/// Read the content of a version slot: [`DEV_VERSION`] if it still has the
+/// marker or is all zeros, otherwise the bytes up to the first nul, as UTF-8.
+/// Separate from [`current`] so that tests can pass any slot content.
 fn parse_version_slot(slot: &[u8; VERSION_SLOT_LEN]) -> &str {
     if slot.starts_with(VERSION_SLOT_MARKER) {
         return DEV_VERSION;
@@ -73,13 +60,12 @@ fn parse_version_slot(slot: &[u8; VERSION_SLOT_LEN]) -> &str {
 }
 
 /// This artifact's build version, e.g. `v0.1.0-build.5.1464+g36e65abc`, or
-/// [`DEV_VERSION`] when it was never stamped. See [`VERSION_SLOT_LEN`] for why
-/// this is a post-build patch rather than a compile-time constant.
+/// [`DEV_VERSION`] when it was never stamped. [`VERSION_SLOT_LEN`] says why the
+/// version is patched in after the build and is not a compile-time constant.
 ///
-/// Cached in a `OnceLock` so the volatile read happens once and callers still
-/// get a `&'static str` — the slot bytes themselves cannot be borrowed for
-/// `'static` because [`std::ptr::read_volatile`] yields them by value (see
-/// [`flavour`] for why that volatile read is not optional).
+/// The `OnceLock` gives callers a `&'static str`: [`std::ptr::read_volatile`]
+/// returns the slot by value, so its bytes cannot be borrowed for `'static`.
+/// [`flavour`] says why the read must be volatile.
 pub fn current() -> &'static str {
     static CURRENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CURRENT.get_or_init(|| {
@@ -91,23 +77,21 @@ pub fn current() -> &'static str {
     })
 }
 
-/// Width of the release-flavour slot CI patches into an already-compiled
-/// binary (`scripts/patch-slot.sh`, run from the CI workflow's "Build"
-/// job) so `heph version` and self-upgrade
-/// (`hselfupdate`) can tell std and debug flavours apart without a second
-/// compile — both flavours of a release share one compile (see the
-/// strip-after-build note on `[profile.release]` in the root `Cargo.toml`), so
-/// a compile-time constant would be identical for both and couldn't
-/// distinguish them. `strip` doesn't touch
-/// this slot: it's ordinary `.rodata`, not a debug section or a symbol-table
-/// entry.
+/// Width in bytes of the release-flavour slot. The "Build" job of the CI workflow
+/// writes the flavour into the compiled binary (`scripts/patch-slot.sh`).
+/// `heph version` and self-upgrade (`hselfupdate`) read it to tell the std and
+/// debug flavours apart.
+///
+/// Both flavours of a release come from one compile (see the note on
+/// `[profile.release]` in the root `Cargo.toml`), so a compile-time constant
+/// would be the same in both. `strip` keeps this slot, because it is ordinary
+/// `.rodata` and not a debug section or a symbol-table entry.
 const FLAVOUR_SLOT_LEN: usize = 32;
 
-/// Distinctive marker the slot is initialized with, so the patch script can
-/// find (and verify the uniqueness of) it inside the compiled binary. An
-/// unpatched slot — a local `cargo build`, or any test binary — still starts
-/// with this marker, which [`parse_flavour_slot`] reads back as `""` (the
-/// std/no-flavour default).
+/// The initial content of the slot. The patch script finds the slot in the
+/// compiled binary by this marker and checks that there is only one. An unpatched
+/// slot (a local `cargo build`, or any test binary) still starts with it, and
+/// [`parse_flavour_slot`] then returns `""`, the std flavour.
 const FLAVOUR_SLOT_MARKER: &[u8] = b"HEPH_FLAVOUR_SLOT_V1";
 
 const _: () = assert!(
@@ -134,11 +118,10 @@ const fn flavour_slot_init() -> [u8; FLAVOUR_SLOT_LEN] {
 #[used]
 static FLAVOUR_SLOT: [u8; FLAVOUR_SLOT_LEN] = flavour_slot_init();
 
-/// Read a flavour slot's content: empty if it's still the unpatched marker
-/// (nothing was ever stamped, so treat it as std/no-flavour) or is entirely
-/// zeroed (explicitly stamped as std), otherwise the bytes up to the first
-/// nul, as UTF-8. Split out from [`flavour`] so tests can exercise arbitrary
-/// slot contents without patching the actual compiled binary.
+/// Read the content of a flavour slot: empty (std) if it still has the marker or
+/// is all zeros, which is how CI stamps std. Otherwise the bytes up to the first
+/// nul, as UTF-8. Separate from [`flavour`] so that tests can pass any slot
+/// content.
 fn parse_flavour_slot(slot: &[u8; FLAVOUR_SLOT_LEN]) -> &str {
     if slot.starts_with(FLAVOUR_SLOT_MARKER) {
         return "";
@@ -150,17 +133,16 @@ fn parse_flavour_slot(slot: &[u8; FLAVOUR_SLOT_LEN]) -> &str {
 }
 
 /// This binary's release flavour: `""` for the default "std" build, or a name
-/// like `"debug"`. See [`FLAVOUR_SLOT_LEN`] for why this is a post-build patch
-/// rather than a compile-time constant.
+/// like `"debug"`. [`FLAVOUR_SLOT_LEN`] says why the flavour is patched in after
+/// the build and is not a compile-time constant.
 ///
-/// Returns an owned `String`, not `&'static str`: reading [`FLAVOUR_SLOT`]
-/// must go through [`std::ptr::read_volatile`], which yields the bytes by
-/// value rather than a reference into `'static` memory. That volatile read is
-/// not optional — verified empirically under this project's release profile
-/// (thin LTO, `opt-level = 3`): a plain load of an immutable `static` with a
-/// fully known initializer is exactly what LLVM is entitled to (and does)
-/// constant-fold to that initializer, silently ignoring whatever
-/// `scripts/patch-slot.sh` wrote into the compiled file afterward.
+/// The read of [`FLAVOUR_SLOT`] must be volatile. With a plain read, LLVM
+/// replaces the immutable `static` by its known initial value (it does so in
+/// this project's release profile). heph would then silently ignore what
+/// `scripts/patch-slot.sh` wrote into the compiled file.
+///
+/// The volatile read returns the bytes by value, so this returns a `String` and
+/// not a `&'static str`.
 pub fn flavour() -> String {
     // SAFETY: `FLAVOUR_SLOT` is a valid, always-initialized `'static` array;
     // reading it by volatile load is always sound, it just forces an actual
@@ -169,24 +151,20 @@ pub fn flavour() -> String {
     parse_flavour_slot(&slot).to_string()
 }
 
-/// [`current`] with the release flavour folded into semver build metadata
-/// when this binary was stamped with one — what `heph version` and
-/// diagnostic banners should show a human. [`current`] itself stays plain:
-/// other consumers (self-upgrade's version-pin compare, telemetry) need the
-/// bare tag, not a value that varies by flavour.
+/// [`current`] with the release flavour, if any, added to the semver build
+/// metadata. `heph version` and diagnostic banners show this. [`current`] itself
+/// has no flavour, because the version pin of self-upgrade and telemetry need
+/// the plain tag.
 ///
-/// CI's stamped version already carries build metadata (a commit hash, e.g.
-/// `v1.2.3+gcf0045d9`) — semver allows only one `+`, so the flavour joins the
-/// existing metadata with a `.` (`v1.2.3+gcf0045d9.debug`) rather than
-/// appending a second `+` (`v1.2.3+gcf0045d9+debug`, which isn't valid build
-/// metadata syntax).
+/// The version that CI stamps already has build metadata (a commit hash, e.g.
+/// `v1.2.3+gcf0045d9`), and semver allows only one `+`. So the flavour is added
+/// after a `.`: `v1.2.3+gcf0045d9.debug`.
 pub fn reported() -> String {
     fold_flavour_into_version(current(), &flavour())
 }
 
-/// The string-manipulation half of [`reported`], split out so it's testable
-/// against an arbitrary `version` — [`current`] is fixed for any given
-/// artifact, so a test can't make it carry build metadata to exercise the merge.
+/// The text part of [`reported`]. It is separate so that a test can pass any
+/// `version`: [`current`] is fixed for an artifact.
 fn fold_flavour_into_version(version: &str, flavour: &str) -> String {
     if flavour.is_empty() {
         return version.to_string();
@@ -201,7 +179,7 @@ fn fold_flavour_into_version(version: &str, flavour: &str) -> String {
 ///
 /// `major`/`minor`/`patch` are the numeric core. `pre_release` is the dot-joined
 /// pre-release identifiers (the `-` segment), `build` is the build metadata (the
-/// `+` segment) — both `None` when absent.
+/// `+` segment). Both are `None` when absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer<'a> {
     pub major: u64,
@@ -211,15 +189,14 @@ pub struct SemVer<'a> {
     pub build: Option<&'a str>,
 }
 
-/// Parse a semver string into its segments, tolerating an optional leading `v`
-/// (heph stamps versions as e.g. `v0.0.0-dev`). Returns `None` if the numeric
-/// core is malformed, so callers can simply omit the segments rather than report
-/// junk.
+/// Parse a semver string into its segments. A leading `v` is allowed, because
+/// heph stamps versions as e.g. `v0.0.0-dev`. Returns `None` if the numeric core
+/// is malformed, and callers then leave the segments out.
 pub fn parse(version: &str) -> Option<SemVer<'_>> {
     let version = version.strip_prefix('v').unwrap_or(version);
 
-    // Split off build metadata (`+`) first — it can itself contain `-`, so it
-    // must be peeled before the pre-release `-`.
+    // Build metadata (`+`) can itself contain `-`, so split it off before the
+    // pre-release `-`.
     let (rest, build) = match version.split_once('+') {
         Some((rest, build)) => (rest, Some(build)),
         None => (version, None),
@@ -328,10 +305,8 @@ mod tests {
 
     #[test]
     fn fold_flavour_into_version_joins_existing_build_metadata_with_a_dot() {
-        // The real bug this pins: CI's actual HEPH_BUILD_VERSION already
-        // carries a commit-hash build metadata segment. Appending a second
-        // bare `+debug` produced `v1.2.3+gcf0045d9+debug` — not valid build
-        // metadata syntax — instead of joining onto the existing segment.
+        // The version from CI already has a commit hash as build metadata. A
+        // second `+` (`v1.2.3+gcf0045d9+debug`) is not valid semver.
         assert_eq!(
             fold_flavour_into_version("v1.2.3+gcf0045d9", "debug"),
             "v1.2.3+gcf0045d9.debug"
@@ -367,19 +342,17 @@ mod tests {
 
     #[test]
     fn parse_version_slot_all_zero_is_the_dev_sentinel() {
-        // An all-zero slot is not "version = empty string" — an empty version
-        // would parse as junk everywhere downstream and, worse, would not equal
-        // DEV_VERSION, so self-upgrade would treat an unstamped build as a real
-        // release and try to upgrade it.
+        // An all-zero slot is not an empty version. An empty version does not
+        // equal DEV_VERSION, so self-upgrade would treat an unstamped build as
+        // a real release and try to upgrade it.
         assert_eq!(parse_version_slot(&[0u8; VERSION_SLOT_LEN]), DEV_VERSION);
     }
 
     #[test]
     fn the_version_slot_holds_a_realistic_ci_version() {
-        // The slot is fixed-width and `patch-slot.sh` hard-fails if the value
-        // does not fit, which would break the release build rather than
-        // degrade quietly. `version.sh` produces `<tag>-build.<n>.<run>+g<sha>`;
-        // this pins that a plausible one still has room.
+        // The slot has a fixed width, and `patch-slot.sh` fails the release
+        // build if the value does not fit. `version.sh` makes
+        // `<tag>-build.<n>.<run>+g<sha>`, so a long one of those must fit.
         let realistic = "v10.20.30-build.1234.56789+gabcdef01";
         assert!(
             realistic.len() < VERSION_SLOT_LEN,
@@ -403,8 +376,7 @@ mod tests {
 
     #[test]
     fn parse_flavour_slot_all_zero_is_empty() {
-        // What CI's patch script writes for the "std" flavour: an explicit,
-        // rather than merely unpatched, empty slot.
+        // CI's patch script writes all zeros for the "std" flavour.
         assert_eq!(parse_flavour_slot(&[0u8; FLAVOUR_SLOT_LEN]), "");
     }
 }

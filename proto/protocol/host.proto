@@ -71,7 +71,7 @@ message HostDecl {
   // The kinds of component that a guest can have. heph refuses a host that does not say.
   oneof runs {
     // Every kind, also those that are newer than the host. For a relay only: heph refuses an adapter
-    // that says so, which names what it can answer for.
+    // that says so. An adapter names the kinds that it can answer for.
     EveryKind every_kind = 2;
     KindList kinds = 3;
   }

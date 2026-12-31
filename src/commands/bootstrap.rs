@@ -17,14 +17,14 @@ use crate::{
 
 /// Builds the multi-thread runtime used by every command entry point.
 ///
-/// `max_blocking_threads` is sized generously above the engine's `2 × parallelism`
-/// execute permits, since every `block_in_place` site parks a runtime worker and
-/// spawns a replacement from the blocking pool. Default `512` is enough today but
-/// silently degrades to inline execution if saturated; the explicit `8 × N + 64`
-/// gives clear headroom without ever hitting the cliff.
+/// `max_blocking_threads` is well above the number of targets that the engine
+/// runs at once (by default, one per core for targets that declare no `cpu`), because every `block_in_place` site parks a runtime worker and takes
+/// a replacement from the blocking pool. A full pool silently degrades to inline
+/// execution. `8 × N + 64` leaves room at any core count, and tokio's default of
+/// `512` does not grow with it.
 ///
-/// The heavy synchronous work — cache writes, zstd, starlark evaluation, the Go
-/// package walks — runs on this pool too, through `hcore::blocking`, which bounds
+/// The heavy synchronous work (cache writes, zstd, starlark evaluation, the Go
+/// package walks) runs on this pool too, through `hcore::blocking`, which bounds
 /// it. That keeps these `n` workers free to poll the reactor and the timer wheel.
 pub fn build_runtime() -> std::io::Result<Runtime> {
     let n = available_parallelism().map(|p| p.get()).unwrap_or(8);
@@ -32,11 +32,12 @@ pub fn build_runtime() -> std::io::Result<Runtime> {
     builder
         .worker_threads(n)
         .max_blocking_threads(8 * n + 64)
-        // An idle thread keeps what was freed on it: mimalloc has a heap for each. Jobs come often
-        // enough that with tokio's 10 s hardly a thread ends during a build. From scratch, 2,000 Go
-        // packages peak at 1.7 GB with 10 s and 1.0 with this on macOS, 2.0 and 1.2 on Linux (a VM), and
-        // take no longer. 50 ms saves less on macOS and nothing measurable on Linux. The price, on Linux
-        // only: some 6 ms (1%) more for a warm build, a query or a one-file edit.
+        // An idle thread keeps the memory that was freed on it, because mimalloc has a heap for
+        // each thread. Jobs come so often that with tokio's 10 s hardly a thread ends during a
+        // build. A build of 2,000 Go packages from scratch peaks at 1.7 GB with 10 s and at 1.0 GB
+        // with this on macOS, at 2.0 GB and 1.2 GB on Linux (a VM), and takes no longer. 50 ms
+        // saves less on macOS and nothing measurable on Linux. The price, on Linux only, is about
+        // 6 ms (1%) more for a warm build, a query or a one-file edit.
         .thread_keep_alive(std::time::Duration::from_millis(10))
         .enable_all();
     if runtime_load::poll_delay_wanted() {
@@ -45,20 +46,20 @@ pub fn build_runtime() -> std::io::Result<Runtime> {
     builder.build()
 }
 
-/// Every command entry point funnels through here so the blocking-pool sizing
-/// in `build_runtime` applies uniformly (the plain `#[tokio::main]` attribute
-/// can't express `max_blocking_threads`). Builds the tuned runtime, drives
-/// `fut` to completion, waits for the end of every engine the command built
-/// ([`EngineEnds`]), drains their hooks ([`HookDrain`]), and lets the runtime
-/// drop normally at end of scope.
+/// Runs the future of a command. Every command entry point goes through here, so
+/// that each gets the blocking pool of `build_runtime` (the plain
+/// `#[tokio::main]` attribute cannot set `max_blocking_threads`). Builds the
+/// runtime, drives `fut` to completion, waits for the end of every engine the
+/// command built ([`EngineEnds`]), drains their hooks ([`HookDrain`]), and drops
+/// the runtime at the end of the scope.
 ///
 /// The SQLite flush, the sandbox rmdir (both in `Engine::drop`) and the
 /// sandbox-cleanup queue the renderer waits on have already run *inside*
 /// `fut`: the last `Arc<Engine>` lives in the app task, so its drop completes
-/// before `fut` resolves. What may take seconds — a runner's shutdown, the end
-/// of a plugin's processes, the FUSE unmount — is only started there and waited
-/// for here, once the TUI has given the terminal back. The runtime drop only
-/// joins idle worker/blocking threads after that.
+/// before `fut` resolves. That drop only starts what may take seconds: a
+/// runner's shutdown, the end of a plugin's processes, the FUSE unmount. This
+/// function waits for them, once the TUI has given the terminal back. After that
+/// the runtime drop only joins idle worker and blocking threads.
 ///
 /// The first Ctrl-C (or a TERM or HUP that heph caught) ends that wait. The
 /// command is over, so it cancels nothing, and heph exits as it was about to.
@@ -126,16 +127,15 @@ const HOOK_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30
 
 /// Hooks to drain when the command ends.
 ///
-/// A request's end only *signals* its hooks (`on_close`); an out-of-process
-/// hook's final write — the gha plugin's last comment edit — lands after that,
-/// and only [`Hook::drain`](engine::hook::Hook::drain) waits for it. Every
-/// command used to exit without that wait except `heph run`, so the comment of
-/// a `heph query` or `heph inspect` kept whatever it said before its last edit
-/// was cut off.
+/// A request's end only *signals* its hooks (`on_close`). The final write of an
+/// out-of-process hook, such as the gha plugin's last comment edit, lands after
+/// that, and only [`Hook::drain`](engine::hook::Hook::drain) waits for it.
+/// Without the drain, the exit cuts that edit off and the comment keeps its
+/// older text.
 ///
-/// Held here rather than reached through the engine: the engine has dropped by
-/// the time the command's future resolves. Holding a hook past its engine is
-/// safe because a plugin's library is never unloaded.
+/// The hooks are held here because the engine has dropped by the time the
+/// command's future resolves. Holding a hook past its engine is safe because a
+/// plugin's library is never unloaded.
 pub(crate) struct HookDrain(std::sync::Mutex<Vec<Arc<dyn engine::hook::Hook>>>);
 
 impl HookDrain {
@@ -182,10 +182,11 @@ const END_NOTICE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 /// The engines whose end a command waits for once its app has returned.
 ///
 /// An engine is dropped while the TUI is still up, and its end can take 10
-/// seconds when a plugin's runner does not shut down: waited for there, heph
-/// would look frozen, and nothing could say why. While an engine's
+/// seconds when a plugin's runner does not shut down. If the drop waited for
+/// it, heph would look frozen, and nothing could say why. While an engine's
 /// [`EngineEnding`](engine::EngineEnding) is kept here, its drop only starts
-/// the end, and [`block_on`] waits for it after the terminal was given back.
+/// the end, and [`block_on`] waits for it after the TUI has given the terminal
+/// back.
 ///
 /// `None` while no command runs: nobody would wait, so nothing is kept and an
 /// engine ends in its drop.
@@ -263,20 +264,20 @@ impl Drop for OpenEnds<'_> {
 /// listener and the TUI's Ctrl+C key handler call `trigger()` on this; the
 /// state machine in `spawn_shutdown_handler` is the single consumer.
 ///
-/// While `SuppressionHandle::set(true)` is in effect — only while the TUI has
-/// handed the keyboard to a `--shell` session (`tui::PauseFor::Input`) —
-/// `trigger()` silently drops presses, so neither kernel SIGINT nor TUI Ctrl+C
-/// cancels engine work in that window. A pause that merely borrows the terminal
-/// for *output* (a diagnostic, a stdout flush, a target running with the
-/// terminal attached) must not suppress: the key handler is not reading while
-/// paused, so dropping the SIGINT too leaves the run with no Ctrl-C at all.
-// The shutdown signal types moved to `heph-core::shutdown` so the TUI can hold a
-// trigger without depending on this bin module; re-exported for existing callers.
+/// While `SuppressionHandle::set(true)` is in effect, `trigger()` silently drops
+/// presses, so neither kernel SIGINT nor TUI Ctrl+C cancels engine work. That is
+/// only while the TUI has handed the keyboard to a `--shell` session
+/// (`tui::PauseFor::Input`). A pause that only borrows the terminal for *output*
+/// (a diagnostic, a stdout flush, a target running with the terminal attached)
+/// must not suppress. The key handler does not read while paused, so dropping
+/// the SIGINT too would leave the run with no Ctrl-C at all.
+// The types live in `heph-core::shutdown` so that the TUI can hold a trigger
+// without depending on this bin module.
 pub use hcore::shutdown::{ShutdownTrigger, SuppressionHandle};
 
 /// Built-in hook that feeds the build-event stream into the usage-telemetry
 /// counters (the PostHog exit reporter snapshots them). Registered only when
-/// telemetry is enabled — see `new_engine`. The flush, the synchronous
+/// telemetry is enabled (see `new_engine_at`). The flush, the synchronous
 /// `snapshot()` read, and the non-event recorders stay as direct calls.
 struct TelemetryHook;
 
@@ -290,10 +291,10 @@ impl engine::hook::Hook for TelemetryHook {
     fn on_close(&self) {}
 }
 
-/// Read the telemetry opt-out flag straight from `.hephconfig2`, independent of
+/// Read the telemetry opt-out flag straight from the config file, independent of
 /// engine construction, so the top-level CLI reporter can decide whether to send
 /// without holding an `Engine`. Any failure (no repo root, unreadable/invalid
-/// config) defaults to enabled — the env kill switch still applies on top.
+/// config) defaults to enabled. The env kill switch still applies on top.
 pub fn telemetry_enabled_from_config() -> bool {
     let Ok(root) = engine::get_root() else {
         return true;
@@ -305,10 +306,10 @@ pub fn telemetry_enabled_from_config() -> bool {
 
 /// How the exec/bash drivers get the builtin-utility shim directory.
 ///
-/// The heph home is the host's knowledge, and materializing the shims is the
-/// `coreutils` crate's — so the driver is handed a closure and needs neither.
-/// Deferred rather than eager so a command that never runs a target (`query`,
-/// `inspect`) never touches the filesystem for it.
+/// Only the host knows the heph home, and only the `coreutils` crate writes the
+/// shims, so the driver gets a closure and needs neither. The closure runs on
+/// first use, so a command that never runs a target (`query`, `inspect`) never
+/// touches the filesystem for it.
 fn coreutils_shims(home_dir: &std::path::Path) -> pluginexec::CoreutilsShims {
     let home = home_dir.to_path_buf();
     Arc::new(move || {
@@ -318,13 +319,6 @@ fn coreutils_shims(home_dir: &std::path::Path) -> pluginexec::CoreutilsShims {
     })
 }
 
-/// Build the engine for this invocation.
-///
-/// Takes nothing from the CLI. Everything a *run* can switch — `--force`,
-/// `--shell`, `--frozen`, `--no-scratch` — rides on `ResultOptions` rather than
-/// on the engine, so one engine serves an ordinary request and an audit request
-/// without being rebuilt, and each switch has exactly one source of truth. Only
-/// workspace-level policy reaches `Config`.
 /// The always-on builtins the binary adds beside the engine's own (`fs`,
 /// `group`, `scratch`, `auth`, `query`): each one plugin, named after itself.
 /// None takes options. The `go` and `devenv` plugins, and every vendor's, are
@@ -347,7 +341,7 @@ pub fn register_builtin_plugins(
         Ok(PluginParts::default().with_driver(Box::new(plugintemplate::Driver)))
     })?;
     // `http_fetch`: downloads a URL (templated over the target's addr args) into a
-    // cacheable file output — how tool binaries are provisioned off the internet.
+    // cacheable file output. Tool binaries come from the internet this way.
     e.register_plugin(pluginhttp::DRIVER_NAME, |_| {
         Ok(PluginParts::default().with_managed_driver(Box::new(pluginhttp::Driver)))
     })?;
@@ -365,7 +359,7 @@ pub fn register_builtin_plugins(
     Ok(())
 }
 
-/// Opt-in built-in factories — instantiated only when a `plugins: - { builtin:
+/// Opt-in built-in factories, instantiated only when a `plugins: - { builtin:
 /// <name> }` entry selects them.
 ///
 /// Public so a config generated elsewhere (`heph-bench`'s Tier B corpus) can be
@@ -390,10 +384,10 @@ pub fn register_builtin_factories_with(
     e.register_plugin_factory("buildfile", move |init, opts| {
         pluginbuildfile::plugin_parts(init, opts, shadowed.clone())
     })?;
-    // The exec and bash drivers take a closure rather than the path itself, so
-    // `plugin-exec` — which most of the workspace links — does not have to
-    // depend on the forty utility crates to know it has a directory to put on
-    // PATH. Resolved lazily, so a `heph query` never touches the filesystem.
+    // The exec and bash drivers take a closure and not the path itself. Most of
+    // the workspace links `plugin-exec`, and this way it does not depend on the
+    // crates of all the utilities. The closure runs on first use, so a
+    // `heph query` never touches the filesystem.
     let (coreutils_exec, coreutils_bash) = (coreutils_shims(home_dir), coreutils_shims(home_dir));
     e.register_plugin_factory("exec", move |_init, opts| {
         Ok(PluginParts::default().with_managed_driver(Box::new(
@@ -554,6 +548,10 @@ fn listed_facts_kill_switch(v: Option<&std::ffi::OsStr>) -> bool {
 /// opens. Only workspace fields are stored: a command that never reaches
 /// `run_app` opens no session. The engine announces each run's live log to
 /// the same slot, recorded once a session is open.
+///
+/// What a *run* can switch (`--force`, `--shell`, `--frozen`, `--no-scratch`) is
+/// in `ResultOptions`, not in the engine. So one engine serves an ordinary
+/// request and an audit request, and each switch has one source of truth.
 pub fn new_engine(
     global: &super::GlobalOptions,
     session: &Arc<SessionSlot>,
@@ -570,9 +568,8 @@ pub fn new_engine(
 /// [`new_engine`] for a command that must work while a remote cache's
 /// backend plugin is missing: one that uses no cache (`heph auth`, `heph
 /// query`, the graph `inspect`s, `heph log`, the LSP).
-/// Such a cache is left out with a warning instead of refusing to start
-/// (D23). Every other cache is kept, so signing in still fetches tools
-/// through them (D13).
+/// Such a cache is left out with a warning instead of refusing to start.
+/// Every other cache is kept, so signing in still fetches tools through them.
 pub fn new_lenient_engine(
     global: &super::GlobalOptions,
     session: &Arc<SessionSlot>,
@@ -599,9 +596,9 @@ pub fn new_lenient_engine_at(
 }
 
 /// [`new_engine`] without the plugins that this heph refuses, which
-/// `Engine::refused_plugins` then has: for `heph tool plugin add`, which a user
-/// gets out of it with. A cache whose backend may have been in such a plugin is
-/// left out too.
+/// `Engine::refused_plugins` then has. It is for `heph tool plugin add`, the
+/// command that replaces a refused plugin. A cache whose backend may have been
+/// in such a plugin is left out too.
 pub fn new_engine_without_refused(
     global: &super::GlobalOptions,
     session: &Arc<SessionSlot>,
@@ -619,8 +616,8 @@ pub fn new_engine_without_refused(
 }
 
 /// [`new_engine_without_refused`], and without the plugins that do not load for
-/// any other reason, which `Engine::failed_plugins` then has: for `heph tool
-/// plugin list`, which says so of each and runs nothing.
+/// any other reason, which `Engine::failed_plugins` then has. It is for `heph
+/// tool plugin list`, which reports each of them and runs nothing.
 pub fn new_listing_engine(
     global: &super::GlobalOptions,
     session: &Arc<SessionSlot>,
@@ -646,7 +643,7 @@ enum RefusedPlugins {
 }
 
 /// [`new_engine`] for `heph validate`: also returns the record the buildfile
-/// provider keeps of every check target a package's own target shadows (I2),
+/// provider keeps of every check target a package's own target shadows,
 /// filled as the provider lists each package.
 pub fn new_validate_engine(
     global: &super::GlobalOptions,
@@ -716,11 +713,11 @@ pub fn new_helper_engine() -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigg
     )
 }
 
-/// An engine over `root`'s home that only reads what other hephs wrote
-/// there, for `heph session attach`'s log and output readers: the config
-/// resolved from `root` (not the cwd), no plugin loaded, no hook, no SIGINT
-/// handler (attach's own Ctrl-C detaches, and must not cancel or hard-exit
-/// through an engine's), no session. Returns the home it resolved, which
+/// An engine over `root`'s home that only reads what other heph processes wrote
+/// there, for the log and output readers of `heph session attach`. Its config
+/// is resolved from `root`, not from the cwd. It has no plugin, no hook, no
+/// session and no SIGINT handler: attach's own Ctrl-C detaches, and must not
+/// cancel or hard-exit through an engine's. Returns the home it resolved, which
 /// the caller checks against the one the session recorded.
 pub fn new_reader_engine(
     global: &super::GlobalOptions,
@@ -799,9 +796,9 @@ fn engine_config_of(
 
     // The kill switch for listed facts: every candidate a fact would have
     // decided is resolved instead. Read here, never by the engine. It is
-    // outside every cache key on purpose: a query target's dep list is already
-    // in its def hash, so a key moves only when trust changed the dep set —
-    // which only a lying listed fact can do — and a trust marker there would
+    // outside every cache key on purpose. A query target's dep list is already
+    // in its def hash, so a key moves only when trust changed the dep set, and
+    // only a wrong listed fact can do that. A trust marker in the key would
     // only split keys that are equal.
     config.listed_facts_trust = engine::listed::ListedFactsTrust::from_kill_switch(
         listed_facts_kill_switch(std::env::var_os("HEPH_NO_LISTED_FACTS").as_deref()),
@@ -818,11 +815,11 @@ fn engine_config_of(
     Ok(config)
 }
 
-/// Whether building an engine over `file` warns "no plugins configured": an
+/// Whether building an engine over `file` warns "no plugins configured". An
 /// empty (or comment-only) `.hephconfig` loads as no plugins, so no BUILD file
-/// is read and every address is "not found" (D7, CLI-08). Not for a helper
-/// engine (completion, credential helpers, the [`BadEnv::Ignore`] callers): a
-/// line on stderr there lands in the middle of a shell prompt (D-19).
+/// is read and every address is "not found". A helper engine (completion,
+/// credential helpers, the [`BadEnv::Ignore`] callers) does not warn, because
+/// its stderr lands in the middle of a shell prompt.
 fn warns_no_plugins(file: &config_yaml::ConfigYaml, bad_env: BadEnv) -> bool {
     file.plugins.is_empty() && bad_env == BadEnv::Refuse
 }
@@ -847,13 +844,13 @@ fn new_engine_with(
 
 /// [`new_engine`]'s engine without its per-process wiring: no hook added to
 /// the exit drain, its end left to its drop, no SIGINT producer, no shutdown
-/// handler. For a process
-/// that builds an engine again and again and wires itself once, with
-/// [`cancel_on_ctrl_c`]: the BUILD-file LSP, which builds a new engine when a
-/// local plugin changes, and would otherwise leave two never-ending tasks
-/// and the old engine's hooks behind per rebuild. Lenient, as
-/// [`new_lenient_engine`]: an editor's server leaves out a cache whose
-/// backend plugin is missing rather than leaving the editor with no server.
+/// handler.
+///
+/// It is for the BUILD-file LSP, which builds a new engine when a local plugin
+/// changes and wires itself once, with [`cancel_on_ctrl_c`]. With the wiring,
+/// each rebuild would leave two never-ending tasks and the old engine's hooks
+/// behind. Lenient, as [`new_lenient_engine`]: the server leaves out a cache
+/// whose backend plugin is missing, so that the editor still has a server.
 pub fn new_rebuildable_engine(
     global: &super::GlobalOptions,
     session: &Arc<SessionSlot>,
@@ -922,11 +919,10 @@ fn build_unwired_engine_at(
     };
     let config = engine_config_of(&file, root, global, bad_env, std::env::vars_os())?;
 
-    // Point `SIGQUIT` dumps at the resolved home as soon as it is known — before
-    // the engine is built and plugins are downloaded and loaded, which is where
-    // a startup hang is likeliest — so they land beside the stall log and the
-    // in-flight report rather than in the temp-dir fallback. Every command routes
-    // through here, so every command gets it.
+    // Point `SIGQUIT` dumps at the resolved home as soon as it is known, so they
+    // land beside the stall log and the in-flight report and not in the temp-dir
+    // fallback. This comes before the engine is built and plugins are downloaded
+    // and loaded, because a startup hang is likeliest there.
     crate::diag::set_dump_dir(&config.home_dir);
     // The session a later `run_app` opens records which workspace it ran in,
     // and the cwd heph resolved it from (`HEPH_CWD` when set).
@@ -941,16 +937,15 @@ fn build_unwired_engine_at(
 
     let mut e = engine::Engine::new(config)?;
     // Each run's live log becomes a `RunLog` record of the session, so
-    // another terminal can follow it. The slot carries no session id to the
-    // engine (I1).
+    // another terminal can follow it. The slot gives the engine no session id,
+    // because the id must never reach a target's environment.
     if let Some(session) = session {
         e.set_run_log_announcer(Arc::clone(session) as _);
     }
 
-    // Always on, never gated. The diagnostic that needs a flag is the one you did
-    // not pass on the run that hung — the whole reason this exists. Its `on_event`
-    // is relaxed atomics only, so a build that never stalls pays a handful of
-    // instructions per event and nothing else.
+    // Always on, with no flag: nobody passes a flag for a hang before the run that
+    // hangs. Its `on_event` is relaxed atomics only, so a build that never stalls
+    // pays a few instructions per event and nothing else.
     e.register_hook(Arc::new(engine::diag::DiagHook::new(Arc::clone(
         engine::diag::global(),
     ))))?;
@@ -976,9 +971,9 @@ fn build_unwired_engine_at(
         RefusedPlugins::LeaveOutWithFailed => e.leave_out_failed_plugins(),
     }
     e.register_plugins(&file.plugins)?;
-    // Every plugin is registered: a remote cache's backend is now known, or
-    // it is missing, fatal or left out as the command chose. It may have
-    // been in a plugin that was left out.
+    // Every plugin is registered, so a remote cache's backend is either known
+    // or missing. The command chose whether a missing one is fatal or left out.
+    // When a refused plugin was left out, the backend may have been in it.
     let missing = if e.refused_plugins().is_empty() {
         missing
     } else {
@@ -1018,11 +1013,11 @@ fn build_unwired_engine_at(
 /// task never fires and the TUI's key handler drives the trigger instead.
 /// Both producers are gated by the same `SuppressionHandle`.
 ///
-/// The listener is armed here, before the task is spawned: `ctrl_c()` arms
-/// nothing until it is first polled, so a spawned task that had not run yet
-/// left SIGINT's default action in place, and a ctrl-c pressed once the
-/// command was already printing (`heph log -f`'s "waiting for a run to
-/// start") killed heph by the signal instead of cancelling it.
+/// The listener is armed here, before the task is spawned. `ctrl_c()` arms
+/// nothing until it is first polled, so until the spawned task runs, SIGINT
+/// keeps its default action. A Ctrl-C in that window would kill heph instead of
+/// cancelling, even when the command already prints (`heph log -f`'s "waiting
+/// for a run to start").
 fn spawn_sigint_producer(trigger: ShutdownTrigger) {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -1040,21 +1035,21 @@ fn spawn_sigint_producer(trigger: ShutdownTrigger) {
     });
 }
 
-/// Make SIGTERM and SIGHUP a cancel, as Ctrl-C is (error-reporting I6): each
-/// goes through `trigger`, so it cancels the in-flight work, a second one
-/// hard-aborts, and the command exits 130.
+/// Make SIGTERM and SIGHUP a cancel, as Ctrl-C is: each goes through
+/// `trigger`, so it cancels the in-flight work, a second one hard-aborts, and
+/// the command exits 130.
 ///
 /// Only a command that a cancel ends calls this: `heph run` and the commands
-/// built on `progress_app`. A long-lived command (`tool build-lsp`, `log -f`)
-/// keeps dying of TERM and HUP, since a cancel would not end it.
+/// built on `progress_app`. TERM and HUP still kill a long-lived command
+/// (`tool build-lsp`, `log -f`), since a cancel would not end it.
 ///
 /// Armed for the rest of the process: a tokio handler is never uninstalled.
 /// While an entrypoint's tool holds the terminal, the trigger drops what these
 /// send and the relay forwards the signal to the tool instead
 /// ([`SignalRelay`]).
 ///
-/// A HUP heph was started with ignored stays ignored, so `nohup heph run …`
-/// keeps running when its terminal closes. The disposition is the one `main`
+/// When heph was started with HUP ignored, HUP stays ignored, so `nohup heph
+/// run …` keeps running when its terminal closes. The disposition is the one `main`
 /// recorded before anything installed a handler
 /// (`hcore::process::record_inherited`); a handler installed here would
 /// replace the `SIG_IGN` for good. TERM is a cancel either way.
@@ -1102,38 +1097,46 @@ fn inherited_ignored_in(
         .any(|&(s, d)| s == sig && d == hcore::process::Disposition::Ignore)
 }
 
-/// Set by every stop the engine's shutdown trigger accepted while heph was the
-/// run's owner ([`ShutdownTrigger::recording`]: when it is accepted, so a press
-/// before the handover counts even if its consumer reads it after the tool
-/// exited), or by a SIGINT, SIGTERM or SIGHUP heph received while an
-/// entrypoint's tool ran ([`SignalRelay::install`]); never after the tool
-/// exited: the user cancelled.
+/// Whether the user cancelled. Two things set it:
+///
+/// - A stop that the engine's shutdown trigger accepted while heph was the run's
+///   owner. It is set on acceptance ([`ShutdownTrigger::recording`]), so a press
+///   before the handover counts even if its consumer reads it after the tool
+///   exited.
+/// - A SIGINT, SIGTERM or SIGHUP that heph received while an entrypoint's tool
+///   ran ([`SignalRelay::install`]).
+///
+/// Nothing sets it after the tool exited.
 static CANCEL_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the user cancelled this process's command: a Ctrl-C key, or a
 /// SIGINT, SIGTERM or SIGHUP, that got through to the shutdown handler, or
 /// that heph received while an entrypoint's tool ran (the relay forwards it
-/// to the tool, and records it). A stop after the tool exited does not count
-/// (R27), nor does a fail-fast cancellation, which never goes through the
-/// trigger, nor a signal sent to the tool alone, which heph never sees. `main`
-/// reads it for the exit code: a cancelled command exits 130, even when a
-/// failure came first or the same signal killed the tool.
+/// to the tool, and records it).
+///
+/// Three things do not count: a stop after the tool exited, a fail-fast
+/// cancellation, which never goes through the trigger, and a signal sent to the
+/// tool alone, which heph never sees.
+///
+/// `main` reads it for the exit code: a cancelled command exits 130, even when
+/// a failure came first or the same signal killed the tool.
 pub fn cancel_requested() -> bool {
     CANCEL_REQUESTED.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// While an entrypoint's tool runs, record each SIGINT, SIGTERM and SIGHUP
-/// heph receives as a cancel, from the signal handler itself (error-reporting
-/// D7: "a Ctrl-C that heph receives is still a cancel, 130, even when the same
-/// signal killed the tool"). Not only from the relay's listener task: the
-/// terminal signals heph and the tool at once, and `main` could read the flag
-/// before that task ran. Nor only from here: the task records a signal before
-/// forwarding it ([`relay_one`]), because this handler can run after the tool
-/// that forward killed was reaped. Registered once per process, beside tokio's
-/// own handlers (both go through `signal-hook-registry`, which chains them).
+/// heph receives as a cancel, from the signal handler itself. Such a signal is
+/// a cancel, exit 130, even when the same signal killed the tool.
 ///
-/// A HUP heph was started with ignored (`nohup`) is no cancel, as in
-/// [`cancel_on_term_and_hup`].
+/// Both this handler and the relay's listener task record, because either alone
+/// can be too late. The terminal signals heph and the tool at once, and `main`
+/// could read the flag before the task ran. The task records a signal before
+/// forwarding it ([`relay_one`]), because the forward can kill the tool, and
+/// this handler can run after that tool was reaped.
+///
+/// Registered once per process, beside tokio's own handlers (both go through
+/// `signal-hook-registry`, which chains them). When heph was started with HUP
+/// ignored (`nohup`), a HUP is no cancel, as in [`cancel_on_term_and_hup`].
 fn record_relayed_cancels() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -1163,15 +1166,15 @@ fn is_cancel_signal(signo: libc::c_int) -> bool {
     }
 }
 
-/// Whether a signal heph observes now is late (R27): the tool has exited and
-/// no other invocation's tool still runs. Two atomic loads: signal-handler
-/// safe.
+/// Whether a signal heph observes at this moment is late: the tool has exited
+/// and no other invocation's tool still runs. It is only two atomic loads, so a
+/// signal handler may call it.
 fn after_the_tool() -> bool {
     hcore::shutdown::is_after_tool() && !hcore::shutdown::is_transparent()
 }
 
-/// The signal handler's action: a cancel, unless it is late — the same test
-/// as the relay's ([`relay_one`]).
+/// The signal handler's action: a cancel, unless it is late. The relay uses the
+/// same test ([`relay_one`]).
 fn record_cancel_in_handler() {
     if after_the_tool() {
         return;
@@ -1185,19 +1188,22 @@ fn record_cancel_in_handler() {
 /// forwarded to the tool (`forward`), and a cancel signal (`cancels`,
 /// [`is_cancel_signal`]) is first recorded in `cancel`.
 ///
-/// Recorded *before* the forward, here and not only in the signal handler:
-/// the forward can kill the tool, and its reap makes every later observer read
-/// the signal as late. The handler's own record can come after that reap —
-/// tokio's action runs before it in the handler's chain and wakes the relay,
-/// and a thread descheduled between the two resumes once the tool it killed
-/// has been reaped — and the run heph's own TERM ended would then exit 1, not
-/// 130. Recorded here, the record happens before the tool can die of the
-/// signal (the forward synchronizes through the relay's channel with the
-/// driver that reaps the tool), whichever of the two observers runs first.
-/// A signal the kernel also delivered to the tool itself (a group kill, or
-/// the terminal's own, where the tool shares heph's group: `--raw`, whose exit
-/// is the tool's anyway, or a default run that inherits heph's fds) has only
-/// the handler's record before the tool can die of it.
+/// Recorded *before* the forward, here and not only in the signal handler. The
+/// forward can kill the tool, and once the tool is reaped every later observer
+/// reads the signal as late.
+///
+/// The handler's own record can come after that reap. Tokio's action runs before
+/// it in the handler's chain and wakes the relay, and a thread descheduled
+/// between the two can resume after the tool was reaped. A run ended by a TERM
+/// to heph would then exit 1, not 130. The record made here always happens
+/// before the tool can die of the forwarded signal, because the forward
+/// synchronizes through the relay's channel with the driver that reaps the tool.
+///
+/// The kernel can also deliver a signal to the tool itself: a group kill, or the
+/// terminal's own signal where the tool shares heph's group. The tool shares it
+/// under `--raw`, whose exit is the tool's anyway, and in a default run that
+/// inherits heph's fds. Such a signal has only the handler's record before the
+/// tool can die of it.
 fn relay_one(
     late: bool,
     cancels: bool,
@@ -1218,7 +1224,7 @@ fn relay_one(
 /// Single consumer for the shutdown trigger. First press broadcasts
 /// cancellation to every in-flight request, letting drivers kill+reap their
 /// children and the TUI restore the terminal before unwinding naturally.
-/// Second press hard-exits with code 130 — the process supervisor sidecar
+/// Second press hard-exits with code 130, and the process supervisor sidecar
 /// reaps any remaining tracked process groups. A press once the command is
 /// over is neither: it ends the last wait of [`block_on`].
 ///
@@ -1250,18 +1256,18 @@ fn spawn_shutdown_handler_with(
                 over.press();
                 continue;
             }
-            // Gated at trigger time, not here: a press accepted before an
-            // entrypoint was handed the terminal happened before its tool
-            // existed, so it is heph's — a cancel, which the spawn's own
-            // check then honours — even when this task reads it just after
-            // the handover. Dropping it here would lose that Ctrl-C. The
-            // trigger recorded it as a cancel ([`CANCEL_REQUESTED`]) when it
-            // accepted it, so a press this task reads only after the tool
-            // exited still exits 130.
+            // The trigger decides whether a press counts, not this task. A press
+            // accepted before an entrypoint was handed the terminal happened
+            // before its tool existed, so it cancels heph, even when this task
+            // reads it just after the handover. The spawn checks for that cancel.
+            // Dropping the press here would lose that Ctrl-C. The trigger
+            // recorded it as a cancel ([`CANCEL_REQUESTED`]) when it accepted it,
+            // so a press this task reads only after the tool exited still exits
+            // 130.
             //
-            // After an entrypoint's tool exited (R27), a press cancels what heph
-            // is still finishing — uploads, cleanup — and nothing else: no
-            // message, no hard abort, and the exit status stays the tool's.
+            // After an entrypoint's tool exited, a press cancels what heph is
+            // still finishing (uploads, cleanup) and nothing else: no message, no
+            // hard abort, and the exit status stays the tool's.
             if hcore::shutdown::is_after_tool() {
                 if let Some(e) = engine() {
                     e.cancel_all_requests();
@@ -1284,27 +1290,26 @@ fn spawn_shutdown_handler_with(
     });
 }
 
-/// The relay's listener (E17, R9): every signal in
+/// The relay's listener. It forwards every signal in
 /// [`RELAYED_SIGNALS`](hexecrunner::foreground::RELAYED_SIGNALS) that reaches
-/// heph is forwarded, as is and unfiltered, into the receiver
-/// [`signal_relay`] returns, which `Engine::invoke` hands to the driver that
-/// spawns an entrypoint. The driver decides what the terminal already
-/// delivered — only it knows the tool's pid.
+/// heph, as is and unfiltered, into the receiver [`signal_relay`] returns.
+/// `Engine::invoke` hands that receiver to the driver that spawns an
+/// entrypoint. The driver decides what the terminal already delivered, because
+/// only it knows the tool's pid.
 ///
-/// Two halves with two lifetimes. The channel exists from the start of the
-/// invocation, so the request can carry its receiver; the listeners are
-/// installed only by [`SignalRelay::install`], which the run's handover calls
-/// right before the tool is spawned (N4a: the relay runs from the spawn).
-/// Before that heph is an ordinary run: Ctrl-C, TERM and HUP cancel it,
-/// SIGQUIT dumps diagnostics and SIGUSR2 a profile — and nothing is queued
-/// for a tool that does not exist yet, so a QUIT sent to inspect a slow dep
-/// build cannot kill the tool later.
+/// The channel exists from the start of the invocation, so the request can
+/// carry its receiver. The listeners are installed only by
+/// [`SignalRelay::install`], which the run's handover calls right before the
+/// tool is spawned. Before that heph is an ordinary run: Ctrl-C, TERM and HUP
+/// cancel it, SIGQUIT dumps diagnostics and SIGUSR2 a profile. Nothing is
+/// queued for a tool that does not exist yet, so a QUIT sent to inspect a slow
+/// dep build cannot kill the tool later.
 ///
-/// Once installed, heph no longer dies of TERM, HUP, USR1 or USR2 for the
-/// rest of the process (a tokio handler is never uninstalled), so the
-/// listeners stay and change what they do when the tool exits (R27): from
-/// [`hcore::shutdown::tool_exited`] on — once no other invocation's tool still
-/// runs — they forward nothing, and a TERM or HUP calls `after_tool`, which
+/// Once the listeners are installed, TERM, HUP, USR1 and USR2 do not kill heph
+/// for the rest of the process, because a tokio handler is never uninstalled.
+/// So the listeners stay, and change what they do after
+/// [`hcore::shutdown::tool_exited`], once no other invocation's tool still runs.
+/// They then forward nothing, and a TERM or HUP calls `after_tool`, which
 /// cancels what heph is still finishing (uploads, cleanup) so it exits
 /// promptly. Ctrl-C reaches the same cancel through the shutdown trigger.
 ///
@@ -1341,10 +1346,10 @@ impl SignalRelay {
     /// (the handover fires on one).
     ///
     /// tokio arms the OS handler inside `signal()` before the listener it
-    /// returns is subscribed, so a signal landing in that instant — a few
-    /// microseconds per signal, once per invocation — is lost rather than
-    /// relayed. Accepted: arming every handler up front would swallow TERM
-    /// and HUP before the handover, which is worse.
+    /// returns is subscribed. A signal that lands between the two is lost, not
+    /// relayed. That window is a few microseconds per signal, once per
+    /// invocation. Arming every handler up front would be worse, because it
+    /// would swallow TERM and HUP before the handover.
     pub fn install(self) -> anyhow::Result<()> {
         use tokio::signal::unix::{SignalKind, signal};
 
@@ -1391,10 +1396,9 @@ impl SignalRelay {
 
 /// The second-Ctrl-C abort sequence, with the actual exit call taken as a
 /// parameter so tests can observe the ordering without killing the test
-/// process. [`exit_now`] runs no destructors — a raw-mode terminal
-/// left as-is would stay raw (and its cursor hidden) after heph exits — so
-/// the restore must happen here, before `exit`, rather than relying on a
-/// `Drop` impl the exit call would skip.
+/// process. [`exit_now`] runs no destructors, so the restore must happen here,
+/// before `exit`. Otherwise a raw-mode terminal stays raw, with its cursor
+/// hidden, after heph exits.
 ///
 /// `restore_terminal` is a no-op unless a raw-mode session (the TUI)
 /// registered a restore closure, so a non-interactive run's second Ctrl-C
@@ -1567,9 +1571,8 @@ mod tests {
 
     #[test]
     fn a_command_exits_only_after_its_hooks_final_write() {
-        // Every command but `heph run` used to return without draining, so the
-        // process could exit with a hook's last write still in flight: the gha
-        // comment of a `heph query` kept its stale state.
+        // Without the drain, the process can exit with a hook's last write still
+        // in flight, and the gha comment of a `heph query` keeps its stale state.
         let hooks = HookDrain::new();
         let hook = Arc::new(SlowFlush::default());
         hooks.add([Arc::clone(&hook) as Arc<dyn engine::hook::Hook>]);
@@ -1679,10 +1682,10 @@ mod tests {
     /// gives its runners: a wait in the wrong place is over by then.
     const BEFORE_THE_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
 
-    /// The app returns — with it, the TUI has given the terminal back — while
-    /// a runner is still shutting down; the command waits for it after that,
-    /// and its result stays what the app returned. Also when something still
-    /// holds the engine.
+    /// The app returns while a runner is still shutting down, and by then the TUI
+    /// has given the terminal back. The command waits for the runner after that,
+    /// and its result stays what the app returned. The same holds when something
+    /// still holds the engine.
     #[test]
     fn a_command_waits_for_its_engines_after_the_app_returned() {
         use crate::commands::progress_app::run_with_progress;
@@ -1937,8 +1940,8 @@ mod tests {
 
     /// An empty `.hephconfig` warns "no plugins configured" for a command's
     /// engine, never for a helper engine's (completion, credential helpers),
-    /// and a config that lists a plugin warns for neither (D-19). Decided
-    /// here because a helper engine prints no tracing at all, so a test at the
+    /// and a config that lists a plugin warns for neither. This is a unit test
+    /// because a helper engine prints no tracing at all, so a test at the
     /// process boundary would pass whether or not the check holds.
     #[test]
     fn no_plugins_warns_only_for_a_command_engine() {
@@ -2168,10 +2171,9 @@ plugins:
         assert_eq!(claims.len(), HEPH_FILE_NAMES.len() + HEPH_KINDS.len());
     }
 
-    /// The builtin rows of the spec's name map: every provider and driver a
-    /// fully configured binary registers (before any cdylib), by the name a
-    /// BUILD file or `provider_state` uses. A rename that is not in the map
-    /// fails here; the cdylib rows are pinned in `bin-e2e`'s `plugin_dylib`.
+    /// Every provider and driver a fully configured binary registers (before any
+    /// cdylib), by the name a BUILD file or `provider_state` uses. A rename fails
+    /// here. `bin-e2e`'s `plugin_dylib` pins the names of the cdylibs.
     #[test]
     fn shipped_names_match_the_name_map() {
         let yaml = r#"
@@ -2266,8 +2268,8 @@ fs:
     }
 
     /// Build an engine + a shutdown trigger wired to the consumer state
-    /// machine, but skip the SIGINT producer — tests drive the trigger
-    /// directly to keep the path hermetic (no real signals).
+    /// machine, but skip the SIGINT producer. Tests drive the trigger directly,
+    /// so no real signal is sent.
     fn build_engine_with_trigger() -> (tempfile::TempDir, Arc<engine::Engine>, ShutdownTrigger) {
         // Of a command that never returns: nothing sets it.
         static OVER: CommandOver = CommandOver::new();
@@ -2339,16 +2341,12 @@ fs:
     // binary and can't collide with this one).
     static TERMINAL_RESTORE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Regression for the bug this module used to have: the second Ctrl-C
-    /// called `std::process::exit(130)` directly, which runs no destructors —
-    /// a raw-mode terminal stayed raw and its cursor stayed hidden after heph
-    /// exited. `hard_abort` must restore the terminal *before* exiting rather
-    /// than relying on a `Drop` impl the exit call would skip.
+    /// `hard_abort` restores the terminal *before* it exits, because the exit
+    /// runs no destructors. Without this, a raw-mode terminal stays raw and its
+    /// cursor stays hidden after the second Ctrl-C.
     ///
-    /// Pre-fix (`std::process::exit(130)` called directly, no
-    /// `restore_terminal()`), this test goes red: the registered closure
-    /// never fires. Exit is injected so the test can observe the ordering
-    /// without killing the test process.
+    /// The exit is injected so the test can observe the ordering without killing
+    /// the test process.
     #[test]
     fn hard_abort_restores_terminal_before_exiting() {
         let _guard = TERMINAL_RESTORE_TEST_LOCK
@@ -2532,8 +2530,8 @@ fs:
         }
     }
 
-    /// A non-interactive run never registers a restore closure — `hard_abort`
-    /// must still exit cleanly and must not panic reaching for one.
+    /// A non-interactive run never registers a restore closure. `hard_abort`
+    /// must still exit cleanly and must not panic.
     #[test]
     fn hard_abort_is_a_plain_exit_when_nothing_was_registered() {
         let _guard = TERMINAL_RESTORE_TEST_LOCK

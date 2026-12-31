@@ -5,15 +5,16 @@
 
 //! End-to-end coverage for the `oci_*` drivers against a fake `docker`.
 //!
-//! The unit tests in `plugin-oci` drive `run()` directly; these go through the
-//! real engine, so they also cover the parts a driver does not own — that the
-//! declared outputs are collected as real artifacts a downstream target can
-//! consume, that an unchanged context is a cache hit and does not shell out
-//! again, and that a `context` dep from *another* package actually reaches the
-//! build.
+//! The unit tests in `plugin-oci` call `run()` directly. These go through the
+//! real engine, so they also cover what a driver does not own:
 //!
-//! No daemon is needed: the drivers are registered pointed at a shell script
-//! that records its argv and writes the files buildx would have written.
+//! - The declared outputs are collected as artifacts that a downstream target
+//!   can consume.
+//! - An unchanged context is a cache hit and does not run `docker` again.
+//! - A `context` dep from *another* package reaches the build.
+//!
+//! No daemon is needed: the drivers run a shell script that records its argv
+//! and writes the files buildx would write.
 
 use crate::common;
 
@@ -109,8 +110,8 @@ fn workspace_with_fake(fake: &Fake) -> htestkit::Workspace {
             heph::pluginexec::Driver::new_bash().with_host_path(),
         ))
         // `docker_build` without explicit `platforms` depends on
-        // `//@heph/oci:platform`, so the probe's provider and driver have to be
-        // registered for the graph to resolve at all.
+        // `//@heph/oci:platform`, so the graph resolves only when the probe's
+        // provider and driver are registered.
         .with_plugin("oci", move |init| {
             Ok(heph::engine::PluginParts::default()
                 .with_provider(Box::new(pluginoci::platform::Provider::new(&init.name)))
@@ -163,9 +164,8 @@ target(
     Ok(())
 }
 
-/// An unchanged context is a cache hit: the second run must not shell out to
-/// the builder again. This is the whole efficiency claim of the driver, and
-/// only the builder can prove it.
+/// An unchanged context is a cache hit: the second run must not call the
+/// builder again. The test counts the builder's calls to check it.
 #[tokio::test]
 async fn test_docker_build_unchanged_context_does_not_rebuild() -> anyhow::Result<()> {
     let fake = Fake::new();
@@ -196,9 +196,8 @@ target(name = "img", driver = "oci.docker_build", context = [":dockerfile"])
 }
 
 /// The builder-platform probe is a locally-cached target, so it runs once and a
-/// warm run reuses the answer. That is the whole reason it is a cached target
-/// rather than an uncached one — an uncached dep must execute every invocation
-/// to produce the hashout its consumer needs.
+/// warm run reuses the answer. An uncached dep would execute on every
+/// invocation, to produce the hashout that its consumer needs.
 #[tokio::test]
 async fn test_docker_build_probes_the_builder_once_across_runs() -> anyhow::Result<()> {
     let fake = Fake::new();
@@ -230,8 +229,8 @@ target(name = "img", driver = "oci.docker_build", context = [":dockerfile"])
 
 /// A `context` dep from another package is visible to the build. The build
 /// context is the sandbox workspace root, so the dep's workspace-relative path
-/// is reachable — a package-rooted context would leave it outside, and the
-/// Dockerfile's `COPY` would fail with the dep still moving the cache key.
+/// is reachable. A context rooted at the package would leave the dep outside:
+/// the Dockerfile's `COPY` would fail, although the dep moves the cache key.
 #[tokio::test]
 async fn test_docker_build_sees_a_context_dep_from_another_package() -> anyhow::Result<()> {
     let fake = Fake::new();
@@ -267,24 +266,24 @@ target(
         listing.contains("./cmd/server/server"),
         "the cross-package dep must be inside the build context, got: {listing}"
     );
-    // …and nothing heph needed for itself is. The builder-platform probe is a
-    // dep like any other, so without an unpack root it would materialize in the
-    // context and a `COPY . /app` would ship it inside the user's image — and
-    // setting `platforms` explicitly would then change the image's contents with
-    // nothing to point at.
+    // Nothing that heph needs for itself is in the context. The builder-platform
+    // probe is an ordinary dep: without an unpack root it would be written in the
+    // context, and a `COPY . /app` would put it in the user's image. Then setting
+    // `platforms` explicitly would change the contents of the image, with no
+    // visible reason.
     assert!(
         !listing.contains("platform.txt"),
         "heph's own plumbing must stay out of the build context, got: {listing}"
     );
     // The image archive is written outside the context and moved in afterwards,
-    // so the build never sees its own output: a wildcard `COPY` would otherwise
-    // pull the in-progress image into the image being built.
+    // so the build never sees its own output. Otherwise a wildcard `COPY` would
+    // copy the unfinished archive into the image.
     assert!(
         !listing.contains(".tar"),
         "the target's own output archive must not be in its build context, got: {listing}"
     );
 
-    // …and the Dockerfile can find it without hardcoding the layout.
+    // The Dockerfile can find the dep without hardcoding the layout.
     let build = fake
         .calls()
         .into_iter()
@@ -298,9 +297,9 @@ target(
 }
 
 /// A `group` dep reaches the driver as one input artifact per file, all under
-/// the same origin, while the file list is per origin. Reading that list once
-/// per artifact named every file N times — N² entries, which at ~140 files
-/// overran the kernel's 128 KiB single-argument limit and docker failed to
+/// the same origin, but the file list is per origin. Reading that list once per
+/// artifact names each of N files N times. At about 140 files, those N² entries
+/// exceed the kernel's limit of 128 KiB for one argument, and docker fails to
 /// start with `Argument list too long`.
 #[tokio::test]
 async fn test_docker_build_src_arg_names_each_file_of_a_group_once() -> anyhow::Result<()> {
@@ -335,9 +334,9 @@ target(
     Ok(())
 }
 
-/// `dockerfile = ":target"` is the whole point of addressing it: the generated
-/// Dockerfile is a dep, so it is staged and hashed without appearing in
-/// `context` and without the BUILD file spelling where it lands.
+/// With `dockerfile = ":target"` the generated Dockerfile is a dep, so it is
+/// staged and hashed. It does not have to be in `context`, and the BUILD file
+/// does not have to say where it is staged.
 #[tokio::test]
 async fn test_docker_build_takes_a_dockerfile_by_address() -> anyhow::Result<()> {
     let fake = Fake::new();
@@ -375,11 +374,10 @@ target(
     Ok(())
 }
 
-/// Two variants of one binary, one image. This is the case that has no
-/// workaround: both variants produce the same workspace-relative path, so
-/// putting them in `context` is an output collision, and the BuildKit-native
-/// `COPY bin-${TARGETARCH}` idiom needs names heph cannot give them. Each
-/// platform's deps stage under their own prefix instead.
+/// Two variants of one binary go into one image. Both variants produce the same
+/// workspace-relative path, so they collide when both are in `context`. The
+/// usual BuildKit form, `COPY bin-${TARGETARCH}`, needs names that heph cannot
+/// give them. So each platform's deps are staged under their own prefix.
 #[tokio::test]
 async fn test_docker_build_stages_context_per_platform() -> anyhow::Result<()> {
     let fake = Fake::new();
@@ -415,7 +413,7 @@ target(
 
     let result = ws.run("//app:img").await?;
     // The fake writes the context listing into the archive, so it records what
-    // the build could actually see: both variants, side by side, un-collided.
+    // the build could see: both variants, each at its own path.
     let listing = common::artifact_string(&result);
     for platform in ["linux/amd64", "linux/arm64"] {
         let want = format!("./.heph/ctx/{platform}/cmd/server/server");
@@ -425,8 +423,8 @@ target(
         );
     }
 
-    // …and the Dockerfile is handed the pieces to select between them without
-    // knowing heph's layout.
+    // The Dockerfile gets what it needs to select one of them without knowing
+    // heph's layout.
     let build = fake
         .calls()
         .into_iter()
@@ -445,7 +443,7 @@ target(
 
 /// A multi-stage, multi-arch image: the stage and the whole platform list reach
 /// the builder, and two targets that differ only by stage are two cache entries.
-/// Collapsing them would serve one stage's image under the other's name.
+/// With one entry, one stage's image would be served under the other's name.
 #[tokio::test]
 async fn test_docker_build_multi_stage_multi_arch() -> anyhow::Result<()> {
     let fake = Fake::new();
@@ -509,9 +507,9 @@ target(
     Ok(())
 }
 
-/// A failing build fails the target, and the builder's own message survives to
-/// the user. The archive never becomes an artifact, so a broken build cannot
-/// poison the cache.
+/// A failing build fails the target, and the user sees the builder's own
+/// message. The archive never becomes an artifact, so a broken build is never
+/// cached.
 #[tokio::test]
 async fn test_docker_build_build_failure_surfaces_the_builder_error() -> anyhow::Result<()> {
     let dir = tempfile::tempdir().expect("tempdir");

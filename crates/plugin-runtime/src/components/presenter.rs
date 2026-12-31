@@ -27,15 +27,17 @@ pub(crate) fn remote(
         caller,
     } = created;
     let handle = presenter::Handle::new(remote);
-    // Without the ability it is as one that says nothing of it: heph then doesn't ask.
+    // A presenter without the ability is treated as one that does not declare it, so heph never asks
+    // it for that.
     if !handle.has_helper() {
         decl.helper = None.into();
     }
     if !handle.has_listener() {
         decl.listener = None.into();
     }
-    // Not so for the merge: whoever presents config keys asks for one, and is told then who has to
-    // upgrade. With nothing declared they would be refused as keys that the presenter does not declare.
+    // The merge keeps its declaration. A user who presents config keys needs a merge, and its error then
+    // says who has to upgrade. Without the declaration, heph would refuse the keys as keys that the
+    // presenter does not declare.
     let decl = presenter_decl_from_pb(decl);
     let decl = decl.with_context(|| format!("the credential presenter `{name}`"))?;
     Ok(Arc::new(RemotePresenter {
@@ -46,17 +48,18 @@ pub(crate) fn remote(
     }))
 }
 
-/// What the plugin says about credentials beside its components.
+/// What the plugin declares about credentials, apart from its components.
 pub(crate) fn declared(decl: pb::CredentialDecl) -> anyhow::Result<PluginCredentialDecl> {
     credential_decl_from_pb(decl).context("what it says about credentials")
 }
 
-/// For whoever asks for what the declaration leaves out: heph reads that first, and doesn't.
+/// The error for a call to an ability that the declaration leaves out. heph itself reads the
+/// declaration first and makes no such call.
 fn unasked(ability: Absent) -> anyhow::Error {
     anyhow::Error::msg(ability)
 }
 
-/// Nothing asks a presenter to stop but dropping the call.
+/// A presenter in a plugin. Only dropping a call can stop it.
 struct RemotePresenter {
     name: String,
     decl: PresenterDecl,
@@ -66,7 +69,7 @@ struct RemotePresenter {
 }
 
 impl RemotePresenter {
-    /// What became of a call at `stage`, also of one that heph could not make.
+    /// The result of a call at `stage`, including a call that heph could not make.
     fn done<T>(&self, stage: Stage, answer: anyhow::Result<T>) -> anyhow::Result<T> {
         answer.map_err(|why| self.caller.failed_by_itself(why, stage))
     }
@@ -123,7 +126,8 @@ impl CredentialPresenter for RemotePresenter {
 
     async fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         let asked = async {
-            // Without the ability nothing is sent: what is wrong is that, and not the request.
+            // Without the ability nothing is sent. The request is not converted, so that the error is
+            // about the missing ability and not about the request.
             let request = match self.handle.has_helper() {
                 true => convert::respond_request_to_pb(req.clone(), &self.decl)?,
                 false => Default::default(),

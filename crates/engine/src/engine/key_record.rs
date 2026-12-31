@@ -1,12 +1,12 @@
-//! D8: the typed record of what one hashed input contributes to its
-//! consumer's key, the one source for the `HEPH_DEBUG_HASH` trace, the
-//! stale-rebuild report and `heph inspect hashin --inputs`, and
-//! [`KeyReport`], which adds what a key holds of the target itself.
+//! [`KeyRecord`]: the typed record of what one hashed input contributes to its
+//! consumer's key. It is the one source for the `HEPH_DEBUG_HASH` trace, the
+//! stale-rebuild report and `heph inspect hashin --inputs`. [`KeyReport`] adds
+//! what a key holds of the target itself.
 //!
-//! A record is built from [`keyed_entries`], the very selection the key's
-//! bytes are written from, so it cannot say a different thing than the key
-//! did. It is built only when someone reads it (a trace note, `--inputs`):
-//! the key itself never allocates one.
+//! A record is built from [`keyed_entries`], the same selection the key's
+//! bytes are written from, so the record and the key cannot disagree. It is
+//! built only when someone reads it (a trace note, `--inputs`): computing a
+//! key never allocates one.
 
 use crate::engine::Engine;
 use crate::engine::driver::targetdef::{DependentsKey, Input, InputMode};
@@ -22,10 +22,10 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// The key format `hashin` writes today: the tag its bytes begin with,
-/// and what its text begins with, so that no store ever finds a result of
-/// another format. Bumped when what a key means changes; a name that a release
-/// wrote is never used again.
+/// The key format that `hashin` writes. A key's bytes and its text both begin
+/// with this tag, so that no store ever finds a result of another format. Bump
+/// it when what a key means changes. Never use a name again that a release
+/// wrote.
 pub const KEY_FORMAT_NAME: &str = "k4";
 
 /// What `selection` says where no group is selected.
@@ -337,8 +337,8 @@ impl KeyedOn {
     }
 }
 
-/// Where an input came from (D8, D13): `group` is the outermost group, and
-/// `name` the dep name it was taken under there.
+/// Where an input came from: `group` is the outermost group, and `name` the
+/// dep name it was taken under there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
 pub struct KeyVia {
     pub group: Addr,
@@ -355,7 +355,7 @@ pub enum ViaReason {
     /// The consumer's reference to the group selected it.
     Selected,
     /// Merged from the `transitive` of a member of a group with named deps,
-    /// whatever name the consumer selected (accepted exemption E-T).
+    /// whatever name the consumer selected.
     TransitiveAllNames,
 }
 
@@ -385,7 +385,7 @@ pub enum KeyedReason {
     SelectedGroup,
     /// The reference selects no group, so every one.
     AllGroups,
-    /// A support file is keyed whatever the selection (K5).
+    /// A support file is keyed whatever the selection.
     SupportAlwaysKeyed,
 }
 
@@ -524,8 +524,8 @@ impl KeyRecord {
         })
     }
 
-    /// `selection=<selection>`, as a text line has it. A group that is named as
-    /// the word for all of them is said to be one.
+    /// `selection=<selection>`, for a text line. A group whose own name is
+    /// `all` also gets `selected_group=all`, to tell it from all groups.
     pub fn selection_text(&self) -> String {
         match self.selected_group.as_deref() {
             Some(ALL_GROUPS) => format!("selection={ALL_GROUPS} selected_group={ALL_GROUPS}"),
@@ -533,9 +533,9 @@ impl KeyRecord {
         }
     }
 
-    /// `id=<origin_id>`, then ` address_keyed` when the key holds the address,
-    /// then what of the rest is not as in most inputs: how a text line says
-    /// where and how the run reads the input.
+    /// Where and how the run reads the input, for a text line: `id=<origin_id>`,
+    /// then ` address_keyed` when the key holds the address, then each other
+    /// property whose value is not the usual one.
     pub fn place(&self) -> String {
         let mut place = format!("id={}", self.origin_id);
         if self.address_keyed {
@@ -602,7 +602,8 @@ impl KeyVia {
         }
     }
 
-    /// `//p:G|name`, or `//p:G` with no name; with the E-T tag when inherited.
+    /// `//p:G|name`, or `//p:G` with no name. An input inherited from a
+    /// member's `transitive` also gets `, transitive_all_names`.
     pub fn display(&self) -> String {
         let mut s = self.group.format();
         if !self.name.is_empty() {
@@ -617,9 +618,9 @@ impl KeyVia {
 }
 
 /// The `(group, kind)` pairs whose entries differ between `was` and `now`, a
-/// target's keyed entries before and after a re-run, sorted: what the
-/// stale-rebuild report names (D8). Each pair's hashouts are compared as a
-/// multiset, so an order change is no change.
+/// target's keyed entries before and after a re-run, sorted. The stale-rebuild
+/// report names them. Each pair's hashouts are compared as a multiset, so a
+/// different order is not a change.
 pub(crate) fn changed_groups(was: &[ArtifactMeta], now: &[ArtifactMeta]) -> Vec<(String, KeyKind)> {
     type ByGroup<'m> = BTreeMap<(&'m str, KeyKind), Vec<&'m str>>;
     fn by_group(meta: &[ArtifactMeta]) -> ByGroup<'_> {
@@ -650,9 +651,10 @@ pub(crate) fn changed_groups(was: &[ArtifactMeta], now: &[ArtifactMeta]) -> Vec<
 }
 
 impl Engine {
-    /// The key of `addr` and all that it holds, the record of each hashed
-    /// input among it (D8), for `heph inspect hashin --inputs`. Every read is memoized on `rs`,
-    /// so the records describe the very results the key was computed from.
+    /// The key of `addr` and all that it holds, with the record of each hashed
+    /// input, for `heph inspect hashin --inputs`. Every read is memoized on
+    /// `rs`, so the records describe the same results the key was computed
+    /// from.
     pub async fn key_report(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -681,8 +683,8 @@ impl Engine {
         Ok(KeyReport::of(hashin, KeyParts::of(&def), inputs))
     }
 
-    /// E-T: when `input` was merged from the `transitive` of a member of a
-    /// group with named deps, that group and the member's name there.
+    /// When `input` was merged from the `transitive` of a member of a group
+    /// with named deps: that group and the member's name there.
     async fn inherited_via(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -726,12 +728,12 @@ mod tests {
         ArtifactMeta::support(hashout, group)
     }
 
-    /// D8: the stale-rebuild report names the group and kind whose bytes
-    /// moved, not merely that the target's outputs did.
+    /// The stale-rebuild report names the group and kind whose bytes changed,
+    /// not only that the target's outputs did.
     #[test]
     fn stale_rebuild_report_names_group() {
         let was = [out("1", "bin"), out("2", "lib"), sup("3", "lib")];
-        // `lib`'s support file moved; `bin` reordered nothing.
+        // Only `lib`'s support file changed. The new order is not a change.
         let now = [sup("4", "lib"), out("2", "lib"), out("1", "bin")];
         assert_eq!(
             changed_groups(&was, &now),
@@ -755,8 +757,8 @@ mod tests {
         assert!(changed_groups(&was, &was).is_empty());
     }
 
-    /// No group selected, and a group named `all`, which `selection` alone
-    /// shows as one.
+    /// `selection` alone shows the same text when no group is selected and when
+    /// a group named `all` is.
     #[test]
     fn a_group_named_all_is_told_from_all_groups() -> anyhow::Result<()> {
         use crate::engine::driver::TargetAddr;
@@ -827,8 +829,8 @@ mod tests {
         Ok(())
     }
 
-    /// K5: a dep's support files are keyed whatever the selection, those of
-    /// an unselected group included, and the record says why.
+    /// A dep's support files are keyed whatever the selection, also those of
+    /// an unselected group, and the record says why.
     #[test]
     fn support_files_keyed_with_their_reason() -> anyhow::Result<()> {
         use crate::engine::driver::TargetAddr;

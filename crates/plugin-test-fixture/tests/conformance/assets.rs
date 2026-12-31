@@ -1,5 +1,5 @@
-//! The plugin's own files: what heph answers when the plugin asks for one, what
-//! the plugin then reads, and what is left when either side stops.
+//! The plugin's own asset files: what heph answers when the plugin asks for one,
+//! what the plugin then reads, and what is left when either side stops.
 
 use crate::driver::{def, of, parse};
 use crate::ending::{stop, until};
@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
-/// The SHA-256 of nothing, of `a` and of `b`.
+/// The SHA-256 of the empty text, of `a` and of `b`.
 const NOTHING: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const A: &str = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
 const B: &str = "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d";
@@ -35,7 +35,7 @@ const B: &str = "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009
 #[derive(Clone)]
 enum Says {
     Tree(AssetTree),
-    /// The tree, once [`Shelf::hand_over`] is told.
+    /// The tree, once [`Shelf::hand_over`] is notified.
     Held(AssetTree),
     Fails(Json),
     Never,
@@ -45,10 +45,10 @@ enum Says {
 struct Shelf {
     says: BTreeMap<String, Says>,
     record: Option<Record>,
-    /// Told when a question that is not answered at once is asked.
+    /// Notified when the plugin asks a question that is not answered at once.
     asked: Notify,
     hand_over: Arc<Notify>,
-    /// The questions heph is still at work on.
+    /// How many questions heph is still working on.
     open: Arc<AtomicUsize>,
 }
 
@@ -96,12 +96,12 @@ impl Shelf {
         Ok(())
     }
 
-    /// How many questions heph is at work on.
+    /// How many questions heph is still working on.
     fn open(&self) -> usize {
         self.open.load(Ordering::SeqCst)
     }
 
-    /// Waits until heph is at work on none.
+    /// Waits until heph works on no question.
     async fn idle(&self) {
         while self.open() > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -109,7 +109,8 @@ impl Shelf {
     }
 }
 
-/// Hands the scenario's plugin a shelf, which nothing may hold once it is closed.
+/// Gives the scenario's plugin a shelf. Nothing may hold the shelf once the plugin
+/// is closed.
 fn shelf(s: &mut Scenario, says: BTreeMap<String, Says>, quiet: bool) -> Arc<Shelf> {
     let shelf = Arc::new(Shelf {
         says,
@@ -140,8 +141,8 @@ fn tree(root: PathBuf, files: &[(&str, &str, bool)]) -> AssetTree {
     }
 }
 
-/// Every answer heph can give that is a tree, and those that only look like
-/// one: heph's own reader gives none of these, and the plugin finds them out.
+/// Every tree that heph can answer with, and invalid trees too. heph's own reader
+/// never gives an invalid one, and the plugin detects them.
 fn trees(s: &Scenario) -> anyhow::Result<Vec<(&'static str, AssetTree)>> {
     let dir = s.path("assets");
     let file = dir.join("a file");
@@ -165,7 +166,7 @@ fn trees(s: &Scenario) -> anyhow::Result<Vec<(&'static str, AssetTree)>> {
     let stored = dir.join("tree");
     Ok(vec![
         ("file", tree(file.clone(), &[("file", A, true)])),
-        // In no order: the plugin lists by path.
+        // Not sorted on purpose: the plugin sorts by path.
         (
             "tree",
             tree(
@@ -175,8 +176,8 @@ fn trees(s: &Scenario) -> anyhow::Result<Vec<(&'static str, AssetTree)>> {
         ),
         ("empty", tree(dir.join("empty"), &[])),
         ("long", long),
-        // No checksum: a file of the plugin's own directory, which the plugin
-        // sums up, and whose mode it reads itself.
+        // No checksum: this is a file of the plugin's own directory. The plugin
+        // computes its checksum and reads its mode itself.
         (
             "local file",
             tree(file.clone(), &[("local file", "", false)]),
@@ -241,7 +242,7 @@ fn script(calls: &Json, reads: &Json) -> Json {
     })
 }
 
-/// The function `reads`, which is told of no cancellation.
+/// Calls the function `reads`, which gets no cancellation token.
 async fn reads(loaded: &Loaded) -> anyhow::Result<Json> {
     let ctx = FnCallContext {
         pkg: "p",
@@ -265,9 +266,9 @@ async fn run(
     run_as(s, d, &target, (id, token), |_, _| Ok(())).await
 }
 
-/// What the plugin has of each answer, down to the bytes it reads. A failure
-/// arrives as a failure; it does not end the call, and the plugin may hand it
-/// back to heph.
+/// What the plugin gets from each answer, including the bytes that it reads. A
+/// failure arrives as a failure. It does not end the call, and the plugin may
+/// return it to heph.
 pub async fn assets(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("assets")?;
     let trees = trees(&s)?;
@@ -287,7 +288,8 @@ pub async fn assets(link: &dyn Link) -> anyhow::Result<()> {
     let runs = json!({
         "//p:trees": asks(trees.iter().map(|(n, _)| *n), &end),
         "//p:fails": asks(fails.keys().copied().chain(["panics", "missing"]), &json!({"fail_with_last": null})),
-        // heph is asked again: neither side keeps an answer.
+        // The second question reaches heph too, because neither side keeps an
+        // answer.
         "//p:again": asks(["file", "missing", "file", "missing"], &end),
         "//p:local": asks(["local file"], &end),
     });
@@ -312,7 +314,8 @@ pub async fn assets(link: &dyn Link) -> anyhow::Result<()> {
         run(&s, &loaded, addr, "r", &live).await?;
     }
     s.got("reads", reads(&loaded).await);
-    // A local file is held to what the plugin first saw of it.
+    // The plugin compares a local file with what it first saw of it, so a file
+    // that changes since then is noticed.
     write(&s.path("assets/a file"), "b", true)?;
     run(&s, &loaded, "//p:local", "r", &live).await?;
     shelf.idle().await;
@@ -320,10 +323,12 @@ pub async fn assets(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// The same answers to a provider that asks, one call for each: what is odd about
-/// one of them stays in its own place. Without heph's typed failures, which are
-/// in [`assets`], and the answers that heph's own reader never gives but that the
-/// plugin or heph's converter would word on its own.
+/// The same answers to a provider that asks, with one call for each answer, so
+/// that a strange one affects only its own line of the recording.
+///
+/// Two kinds are left out. heph's typed failures are in [`assets`]. Some answers
+/// never come from heph's own reader, and the plugin or heph's converter would
+/// report them in words of its own.
 pub async fn provider_assets(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("provider_assets")?;
     let mut says: BTreeMap<_, _> = trees(&s)?
@@ -354,7 +359,7 @@ pub async fn provider_assets(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// A plugin that ships no files, as one named by a path in the configuration.
+/// A plugin that ships no files, like one that the configuration names by a path.
 pub async fn assets_none(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("assets_none")?;
     let steps = asks(["file"], &json!({"fail_with_last": null}));
@@ -364,8 +369,9 @@ pub async fn assets_none(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// How many turns heph's cancel lets the others have once the plugin may ask;
-/// `None`: until heph is at work on it.
+/// How many times the test yields to the other tasks between the moment the
+/// plugin may ask and heph's cancel. `None`: it cancels once heph works on the
+/// question.
 const TURNS: [Option<u32>; 13] = [
     Some(0),
     Some(1),
@@ -382,9 +388,10 @@ const TURNS: [Option<u32>; 13] = [
     None,
 ];
 
-/// heph cancels the run that asks, before it does, on the way and while heph is
-/// at work: the plugin has a cancellation for an answer, and heph has let go of
-/// the question by the time the run ends. A cancelled run gets no file any more.
+/// heph cancels the run that asks: before the run asks, while the question is on
+/// its way, and while heph works on it. The plugin gets a cancellation as the
+/// answer, and heph has dropped the question by the time the run ends. After a
+/// cancel, the run gets no file.
 pub async fn assets_cancel(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("assets_cancel")?;
     let end = json!({"reply": {}});
@@ -401,7 +408,7 @@ pub async fn assets_cancel(link: &dyn Link) -> anyhow::Result<()> {
             Says::Tree(tree(file, &[("file", A, false)])),
         ),
     ];
-    // Whether heph is asked at all is a race, so it is not recorded.
+    // Whether the question reaches heph depends on timing, so it is not recorded.
     let shelf = shelf(&mut s, says.into(), true);
     let loaded = s.load(link, &script(&json!({"run": runs}), &json!([])), json!({}))?;
 
@@ -448,9 +455,11 @@ pub async fn assets_cancel(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// Calls that ask and are let go: heph stops its work too. A run that is let go
-/// ends (`the_programs_of_a_run_that_ends` in `plugin-runtime`), and is not here.
-/// Of two that ask at once, each has its own.
+/// Calls that ask and are then dropped: heph stops its work on the question too.
+/// When two runs ask at the same time, each gets its own answer.
+///
+/// A dropped run is not here: `the_programs_of_a_run_that_ends` in
+/// `plugin-runtime` shows that it ends.
 pub async fn assets_let_go(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("assets_let_go")?;
     let spec = json!({"addr": "//p:t", "driver": "d"});

@@ -1,6 +1,6 @@
 package main
 
-// Config loading (spec A8/D4/D14/A19). The config is golangci-lint's own
+// Config loading. The config is golangci-lint's own
 // `config.Config`, loaded by golangci-lint's own loader: its defaults, its v1
 // refusal, its validation and its deprecations. heph-govet adds only what the
 // per-package, cached model needs:
@@ -32,8 +32,9 @@ import (
 	"github.com/golangci/golangci-lint/v2/pkg/logutils"
 )
 
-// parseGoVersion is golangci-lint's: go.mod's `go` or `toolchain` value as
-// `run.go` (I2: no copy). A bump that renames it fails the link.
+// parseGoVersion is golangci-lint's own function, linked instead of copied. It
+// turns go.mod's `go` or `toolchain` value into `run.go`. A golangci-lint bump
+// that renames it fails the link.
 //
 //go:linkname parseGoVersion github.com/golangci/golangci-lint/v2/pkg/config.parseGoVersion
 func parseGoVersion(v string) string
@@ -63,7 +64,7 @@ var flagDefaults = map[string]any{
 	"issues.fix":                   false,
 }
 
-// keyClass says what heph-govet does with a `run:`/`issues:` key (spec A19).
+// keyClass says what heph-govet does with a `run:`/`issues:` key.
 type keyClass int
 
 const (
@@ -84,18 +85,18 @@ var runIssuesKeys = map[string]keyClass{
 	"run.modules-download-mode":    keyIgnored,
 	"run.enable-build-vcs":         keyIgnored, // only stamps `go list` output with VCS data
 	"run.issues-exit-code":         keyIgnored,
-	"run.tests":                    keyHonoured, // the gate keeps the test variant's report (A3)
+	"run.tests":                    keyHonoured, // the gate (`go_lint_gate`) keeps the test variant's report
 	"run.allow-parallel-runners":   keyIgnored,
 	"run.allow-serial-runners":     keyIgnored,
-	"issues.max-issues-per-linter": keyHonoured, // the gate's human output (D13)
-	"issues.max-same-issues":       keyHonoured, // the gate's human output (D13)
+	"issues.max-issues-per-linter": keyHonoured, // caps the gate's human output
+	"issues.max-same-issues":       keyHonoured, // caps the gate's human output
 	"issues.uniq-by-line":          keyHonoured,
 	"issues.new-from-rev":          keyRefused,
 	"issues.new-from-merge-base":   keyRefused,
 	"issues.new-from-patch":        keyRefused,
 	"issues.whole-files":           keyIgnored, // only narrows the new-from-* modes, which are refused
 	"issues.new":                   keyRefused,
-	"issues.fix":                   keyRefused, // D25: heph's `lint` target applies the fixes
+	"issues.fix":                   keyRefused, // heph's `lint` target applies the fixes
 }
 
 // refusedKey is one refusal: whether the loaded config sets it, and the way

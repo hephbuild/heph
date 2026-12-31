@@ -1,6 +1,6 @@
 //! `heph tool codegen import`: record the files an older heph stamped with
-//! its `user.heph.codegen` xattr (spec: Upgrade from the xattr). The only way
-//! the import runs. Removed in v1.1.0.
+//! its `user.heph.codegen` xattr. Nothing else runs the import. The command
+//! goes away in v1.1.0, with the xattr.
 
 use crate::tui::session::SessionSlot;
 use std::sync::Arc;
@@ -60,10 +60,11 @@ impl Report for ImportReport {
 /// How long the import waits on another heph's import before saying so.
 const WAIT_NOTICE_AFTER: Duration = Duration::from_secs(2);
 
-/// Import. Takes the import lock on the async side with no fixed timeout
-/// (saying so after 2 s), moves it into the blocking job that scans and,
-/// with no db, creates it complete; with a db, merges one target at a time,
-/// each under its target lock, the import lock held throughout (J9).
+/// Import, holding the import lock throughout. The wait for that lock has no
+/// timeout, and is reported after [`WAIT_NOTICE_AFTER`]. The lock is taken on
+/// the async side and moved into the blocking job that scans the tree. With no
+/// db, that job creates it complete. With a db, the files are merged one target
+/// at a time, each under its target lock.
 pub async fn import(engine: &Arc<Engine>, rs: &Arc<RequestState>) -> anyhow::Result<ImportReport> {
     engine.open_codegen_index(rs).await?;
     let acquire = engine.codegen_locks().import(rs.ctoken());

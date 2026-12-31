@@ -1,17 +1,19 @@
-//! Guards the one table of secrets cut from plugin log lines.
+//! Guards that there is one table of the secrets to remove from plugin log
+//! lines.
 //!
 //! The engine puts every credential's material into a process-global table,
-//! and heph cuts what is in it from each line a plugin forwards. The table and
-//! the code that prints a plugin's line live in `crates/plugin-runtime`, which
-//! every plugin interface uses. An interface that brought its own copy would
-//! read a table the engine never fills: it would print credentials in clear,
-//! and every test of either copy would pass, because each fills its own.
+//! and heph removes what is in it from each line a plugin forwards. The table
+//! and the code that prints a plugin's line live in `crates/plugin-runtime`,
+//! which every plugin interface uses. An interface with its own copy would read
+//! a table that the engine never fills, and would print credentials in clear.
+//! The tests of both copies would still pass, because each fills its own table.
 //!
-//! So the table's parts are defined in one file, and the one way to print a
-//! line under a plugin's own target, a callsite built at runtime, is used in
-//! that file only: a renamed copy still needs it.
+//! So the table's parts are defined in one file. The only way to print a line
+//! under a plugin's own target is a callsite built at runtime, and only that
+//! file may use one. This also finds a renamed copy, which still needs it.
 //!
-//! Cheap on purpose: a directory walk and a small lexer, no build.
+//! The scan is a directory walk and a small lexer, without a build, so that it
+//! stays cheap.
 
 use super::execrunner_gate::{repo_root, rust_files, workspace_members};
 use super::plugin_agnostic_gate::scan;

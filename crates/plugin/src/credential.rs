@@ -1,18 +1,18 @@
-//! The credential presenter seam: what a plugin implements to put acquired
-//! material in front of a tool, and the rules the host holds every presenter
-//! to.
+//! The credential presenter interface: what a plugin implements to give
+//! acquired material to a tool, and the rules the host enforces on every
+//! presenter.
 //!
 //! A presenter is **pure**: [`CredentialPresenter::present`]
 //! returns rendered values (environment variables, file bytes, helper shim
 //! names, config sections) and never writes anything. The host writes the
-//! files at `0600` into the presentation directory, writes the helper shims
-//! into a directory it owns, and checks every name the presenter produced
-//! against the presenter's static [`PresenterDecl`] (D20). Every call into a
+//! files at `0600` into the presentation directory, and the helper shims
+//! into a directory it owns. It checks every name the presenter produced
+//! against the presenter's static [`PresenterDecl`]. Every call into a
 //! presenter runs behind [`guarded_async`] ([`guarded`] for its declaration),
-//! so a panic at any poll fails the presentation and not the process (D25).
+//! so a panic at any poll fails the presentation and not the process.
 //!
-//! Every type that crosses the seam is plain data (`serde` both ways), so the
-//! same calls can later be encoded across a cdylib boundary unchanged.
+//! Every type a presenter gets or returns is plain data (`serde` both ways),
+//! so the same calls work for a presenter in a loaded plugin.
 
 pub mod declare;
 pub mod kit;
@@ -31,10 +31,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long before its stated expiry material stops being handed out.
 ///
-/// A credential whose *whole* life is shorter than this is still usable — see
-/// [`Material::usable_at`] — because refusing to use a 30-second token would
-/// make the feature unusable for exactly the case (a secret store's
-/// short-lived cluster tokens) that most needs a callback presentation.
+/// A credential whose *whole* life is shorter than this is still usable (see
+/// [`Material::usable_at`]). A secret store's cluster tokens can live for 30
+/// seconds, and they are what most needs a callback presentation.
 pub const SKEW_MARGIN: Duration = Duration::from_secs(60);
 
 /// Acquired credential material.
@@ -42,19 +41,18 @@ pub const SKEW_MARGIN: Duration = Duration::from_secs(60);
 /// The one type in heph that holds a secret. It is never hashed, never packed
 /// into an artifact, never put on the event stream, never printed by `inspect`,
 /// and its `Debug` deliberately shows only field *names*. Its serde form is the
-/// credential store's disk format, and what a presenter plugin decodes across
-/// the seam: it must not change.
+/// credential store's disk format, and it is what a presenter plugin decodes:
+/// it must not change.
 ///
 /// A field is added only as `#[serde(default, skip_serializing_if = …)]`, as
-/// `env_digest` and `expiry_note` are: an entry written before it still loads,
-/// and material that leaves it unset serializes byte for byte as it did
-/// before the field existed.
+/// `env_digest` and `expiry_note` are. An entry written without the field then
+/// still loads, and material that leaves it unset serializes to the same bytes
+/// as without it.
 ///
-/// [`ExpiryNote`] and [`NoJwtExp`] are closed on disk: a variant a newer heph
-/// added does not decode in an older one. The cost was accepted, as each
-/// reader fails safe: the store drops an entry it cannot decode, a miss that
-/// acquires again, and a presenter plugin's decode fails loudly with an error
-/// naming the request.
+/// [`ExpiryNote`] and [`NoJwtExp`] are closed on disk: an older heph does not
+/// decode a variant that a newer one added. Each reader fails safely. The store
+/// drops an entry it cannot decode, which is a miss that acquires again. A
+/// presenter plugin's decode fails with an error that names the request.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct Material {
@@ -68,29 +66,30 @@ pub struct Material {
     pub expires_at: Option<u64>,
     /// Set by a source whose material, or the request that fetched it, was
     /// derived from host environment values its declaration names (an `env`
-    /// source's names, a `$VAR` in an http template; D22): a digest of those
-    /// values, or, for a value that must not be hashed, of what tells it from
-    /// every other (a private key's public half). The `HOME` an acquire is
-    /// handed and `~` expansion do not count.
+    /// source's names, a `$VAR` in an http template). It is a digest of those
+    /// values. For a value that must not be hashed, it is a digest of what
+    /// tells it from every other (a private key's public half). The `HOME` an
+    /// acquire is handed and `~` expansion do not count.
     ///
     /// The host never persists such material to the disk tier, whatever its
     /// expiry: on a reused machine the next job's environment is another
-    /// identity. It folds the digest into the key the material was acquired
-    /// under, so a credential acquired through it keys apart when the values
-    /// change, and strips it before the material goes anywhere else.
+    /// identity. The host folds the digest into the key the material was
+    /// acquired under, so a credential acquired through it gets another key
+    /// when the values change. It strips the digest before the material goes
+    /// anywhere else.
     ///
     /// Serde-defaulted and left out when unset: material from a source that
     /// predates it reads as derived from nothing, and the disk format of every
-    /// entry the host may write is unchanged.
+    /// entry the host may write stays the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_digest: Option<String>,
     /// Where `expires_at` came from, when it is not simply what the source
     /// reported, or why a source that reads one found none. `heph auth
-    /// explain` names it (R-D13). It selects nothing and reaches no hash.
+    /// explain` names it. It selects nothing and reaches no hash.
     ///
     /// Serde-defaulted and left out when unset, like `env_digest`: an entry
-    /// written before it reads as "as reported", and every entry without one
-    /// keeps its disk form byte for byte.
+    /// from a heph without this field reads as "as reported", and every entry
+    /// that leaves it unset keeps its disk form byte for byte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expiry_note: Option<ExpiryNote>,
 }
@@ -105,14 +104,14 @@ pub enum ExpiryNote {
     /// A declared `ttl` (the source's or the credential's) filled it in.
     Ttl,
     /// The `exp` claim of the JWT the source's `expires = {"jwt_exp": …}`
-    /// names (R-D11).
+    /// names.
     JwtExp,
     /// The source names a JWT for its expiry and the JWT gave none usable, so
-    /// the material has no expiry (R-D11).
+    /// the material has no expiry.
     NoJwtExp(NoJwtExp),
 }
 
-/// Why a JWT gave no expiry (R-D11). Carries no byte of the token.
+/// Why a JWT gave no expiry. Carries no byte of the token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
@@ -153,9 +152,8 @@ impl std::fmt::Display for NoJwtExp {
     }
 }
 
-/// Names only. A `{material:?}` in a log line, a span field or a panic message
-/// must never be the thing that leaks a token, and the only way to guarantee that
-/// is for the formatting not to have the value in it.
+/// Names only, so that a `{material:?}` in a log line, a span field or a panic
+/// message can never leak a token.
 impl std::fmt::Debug for Material {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Material")
@@ -196,15 +194,14 @@ impl Material {
 
     /// Whether this material may still be handed to a target at `now`.
     ///
-    /// Material with no expiry is always usable — that is what "no expiry" means
-    /// — and separately is never written to disk, so an unbounded credential is
-    /// re-acquired once per process rather than trusted forever.
+    /// Material with no expiry is always usable. It is also never written to
+    /// disk, so each process acquires it again and it is not trusted forever.
     ///
-    /// The margin shrinks for genuinely short-lived material: a token whose total
-    /// life is under a minute would otherwise be born unusable, and those are
-    /// exactly the credentials a callback presentation exists to serve.
+    /// The margin shrinks for short-lived material. Otherwise a token whose
+    /// total life is under a minute would never be usable, and a callback
+    /// presentation exists to serve those tokens.
     ///
-    /// An `expires_at` too far out for a `SystemTime` is no expiry (R-I15).
+    /// An `expires_at` too far out for a `SystemTime` is no expiry.
     pub fn usable_at(&self, now: SystemTime, acquired_at: SystemTime) -> bool {
         let Some(expiry) = self.expiry() else {
             return true;
@@ -219,16 +216,16 @@ impl Material {
     /// The absolute expiry as a wall time, or `None` when there is none.
     ///
     /// `expires_at` comes from a source, so it can be any `u64`: one past what a
-    /// `SystemTime` holds is treated as no expiry rather than a panic (R-I15).
+    /// `SystemTime` holds is treated as no expiry rather than a panic.
     pub fn expiry(&self) -> Option<SystemTime> {
         UNIX_EPOCH.checked_add(Duration::from_secs(self.expires_at?))
     }
 
     /// Every secret string in this material, for the log redactor.
     ///
-    /// Field values only: a file *path* is not a secret and redacting it would
-    /// mangle ordinary output. What is in the file is the file's problem, and
-    /// files are `0600` inside a sandbox that is deleted at run end.
+    /// Field values only: a file *path* is not a secret, and redacting it would
+    /// damage ordinary output. The contents of a file are not redacted: files
+    /// are `0600` inside a sandbox that is deleted when the run ends.
     pub fn secrets(&self) -> impl Iterator<Item = &str> {
         self.fields.values().map(String::as_str)
     }
@@ -307,8 +304,7 @@ impl AcceptedField {
 }
 
 /// What a presenter may produce, declared once and checked by the host on
-/// every render (D20). Anything it renders that is not declared here is
-/// refused.
+/// every render. Anything it renders that is not declared here is refused.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct PresenterDecl {
@@ -353,13 +349,13 @@ pub struct PresenterDecl {
     /// builtin template presenter ([`TEMPLATE_PRESENTER`]) only, whose names
     /// the host checks at render instead.
     pub templated: bool,
-    /// The material kinds it defines (D4): each name once across every
-    /// registered presenter.
+    /// The material kinds it defines: each name once across every registered
+    /// presenter.
     #[serde(default)]
     pub kinds: Vec<source::MaterialKindDecl>,
-    /// Environment names that select content rather than carry material
-    /// (E7): no presenter may declare one, this one included. Compared with
-    /// ASCII case folded.
+    /// Environment names that select content rather than carry material: no
+    /// presenter may declare one, this one included. Compared with ASCII case
+    /// folded.
     #[serde(default)]
     pub content_selectors: Vec<String>,
     /// Environment name prefixes it owns exclusively: no other presenter may
@@ -460,8 +456,8 @@ pub const HELPER_TYPE: &str = "credential.helper";
 
 /// A presentation's `helper` as a signature or schema writes it: the type
 /// the host defines as [`HELPER_TYPE`] from the registered presenters
-/// ([`helper_union`]). Until then — read outside an engine — any helper
-/// naming any presenter ([`any_helper`]).
+/// ([`helper_union`]). Outside an engine that type is not defined, and this is
+/// any helper naming any presenter ([`any_helper`]).
 pub fn helper_ty() -> ParamType {
     ParamType::named(HELPER_TYPE, any_helper())
 }
@@ -498,15 +494,16 @@ pub fn helper_dict_ty(component: &str, fields: &[HelperField]) -> ParamType {
 }
 
 /// The `helper` type of a set of presenters: one of their components (the
-/// shorthand), or the helper dict ([`helper_dict_ty`]) of one of them —
+/// shorthand), or the helper dict ([`helper_dict_ty`]) of one of them. It is
 /// sorted by component, so the type does not depend on registration order.
 ///
-/// A helper naming a component none of them is stays as open as
-/// [`helper_ty`]'s fallback: its plugin may just not be configured, which
-/// the engine refuses naming the plugin to add, so a type error must not
-/// come first. A dict naming one of them is judged by its dict alone — the
-/// `presenter` key is the union's tag ([`ParamType::Union`]) — so a setting
-/// it does not take, or a value of the wrong type, is refused.
+/// A helper that names an unknown component stays as open as [`helper_ty`]'s
+/// fallback. Its plugin may only be missing from the config: the engine
+/// refuses that with an error naming the plugin to add, and a type error must
+/// not come first. A dict naming a known component is checked against that
+/// component's dict alone, because the `presenter` key is the union's tag
+/// ([`ParamType::Union`]). So a setting it does not take, or a value of the
+/// wrong type, is refused.
 pub fn helper_union<'a>(
     presenters: impl IntoIterator<Item = (&'a str, &'a [HelperField])>,
 ) -> ParamType {
@@ -517,10 +514,10 @@ pub fn helper_union<'a>(
     ParamType::union(names.chain(dicts).chain([any_helper()]).collect())
 }
 
-/// Hold `config`, a helper dict without its [`HELPER_PRESENTER_KEY`], to the
-/// settings `presenter` declares: it refuses exactly what [`helper_union`]
-/// does. For the plugin's side of the seam: a target naming the credential
-/// driver itself is not typed by the host, and its config arrives unchecked.
+/// Check `config`, a helper dict without its [`HELPER_PRESENTER_KEY`], against
+/// the settings `presenter` declares: it refuses exactly what [`helper_union`]
+/// does. A plugin calls it, because the host does not type a target that names
+/// the credential driver itself, and its config arrives unchecked.
 ///
 /// No setting is required by its declaration, so a missing one passes both.
 /// The error names the setting and the types, and never quotes a value.
@@ -575,15 +572,17 @@ pub fn check_helper_config(
 ///
 /// The host binds `127.0.0.1` on a port the kernel picks, once per credential
 /// presented through it in one run, and closes it when the run ends. It checks
-/// no peer: any local process may connect while the run lasts. What the host
-/// does check, for every presenter: a request's `Host` is exactly the bound
-/// address (a web page that rebinds its own name to 127.0.0.1 is refused),
-/// and nothing is answered once the run has ended. Every request then goes to
-/// the presenter's [`admit`](CredentialPresenter::admit) before any material
-/// is fetched for it, and only an admitted one to
-/// [`serve`](CredentialPresenter::serve): a presenter that needs a caller to
-/// prove it was handed the presentation compares the
-/// [`ListenerHandle::secret`] it rendered with what a request carries there.
+/// no peer: any local process may connect while the run lasts. For every
+/// presenter, the host does check that a request's `Host` is exactly the bound
+/// address: a web page that rebinds its own name to 127.0.0.1 is refused. It
+/// answers nothing once the run has ended.
+///
+/// Every request then goes to the presenter's
+/// [`admit`](CredentialPresenter::admit) before any material is fetched for
+/// it. Only an admitted one goes to [`serve`](CredentialPresenter::serve). A
+/// presenter that needs a caller to prove it was handed the presentation
+/// compares, in `admit`, the [`ListenerHandle::secret`] it rendered with what
+/// the request carries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ListenerDecl {
@@ -628,20 +627,19 @@ pub const LISTENER_BODY_MAX_BYTES: usize = 64 * 1024;
 
 /// The listener the host opened for one presentation
 /// ([`PresenterDecl::listener`]), as [`present`](CredentialPresenter::present)
-/// is handed it. Both values move on every run and are never part of any
-/// hash. Its `Debug` prints the secret's length, not the secret, as
-/// [`Material`]'s prints names only; so does that of a [`PresentRequest`]
-/// carrying it.
+/// is handed it. Both values change on every run and are never part of any
+/// hash. Its `Debug`, and that of a [`PresentRequest`] carrying it, prints the
+/// secret's length and not the secret.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ListenerHandle {
     /// `127.0.0.1:<port>`.
     pub address: String,
-    /// A random value the host minted for this listener, the same in every
-    /// [`ServeRequest`] it forwards ([`ServeRequest::secret`]): a presenter
-    /// may render it into what the tool is handed and refuse a request that
-    /// does not carry it, which no other local process can then answer. The
-    /// host scrubs it from the run's log.
+    /// A random value the host made for this listener, the same in every
+    /// [`ServeRequest`] it forwards ([`ServeRequest::secret`]). A presenter
+    /// may render it into what the tool is handed, and refuse a request that
+    /// does not carry it: no other local process can then get an answer. The
+    /// host removes it from the run's log.
     pub secret: String,
 }
 
@@ -783,9 +781,8 @@ impl CiDetector {
 /// `heph.auth.oidc("<plugin>.<name>", …)`. There is no default provider: a
 /// source always names one.
 ///
-/// Decoding ignores fields it does not know, so a declaration an older
-/// plugin wrote (with the `available` rules a bare `oidc()` once read) still
-/// loads.
+/// Decoding ignores fields it does not know, so the declaration of an older
+/// plugin, which has an `available` field, still loads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct IdTokenProvider {
@@ -928,15 +925,15 @@ pub struct PresentRequest {
     pub helper: Option<HelperCall>,
     /// The listener the host opened for this presentation, when the presenter
     /// declares one ([`PresenterDecl::listener`]). Never part of any hash: it
-    /// moves on every run. A presenter that declares a listener must refuse
-    /// to present when this is `None`: that is a host which opens none (one
-    /// whose ABI drops the field at decode), and presenting without it would
-    /// hand the tool an address nothing answers.
+    /// changes on every run. A presenter that declares a listener must refuse
+    /// to present when this is `None`. The host then opens no listener (its
+    /// ABI drops the field at decode), and the tool would get an address
+    /// where nothing answers.
     #[serde(default)]
     pub listener: Option<ListenerHandle>,
     /// What heph named the executables of [`PresenterDecl::credential_shims`]
-    /// for this credential, by the declared name. Empty where nobody has said
-    /// it: [`credential_shim`](Self::credential_shim) knows the name either way.
+    /// for this credential, by the declared name. It may be empty:
+    /// [`credential_shim`](Self::credential_shim) knows the name either way.
     #[serde(skip)]
     pub credential_shims: BTreeMap<String, String>,
 }
@@ -1342,12 +1339,13 @@ pub enum Admission {
 /// A presenter: one wire format, rendered from material.
 ///
 /// Every call but [`name`](Self::name) and [`declaration`](Self::declaration)
-/// is a future, which the host may drop at any await: the run it renders for
-/// was cancelled or ended, or the connection it answers closed. A call holds
-/// nothing that needs more than its own drop to be given back. The host sets
-/// no deadline for a run's first presentation: a presenter that never answers
-/// holds it until the run is stopped. The rewrite of a run's files with newer
-/// material has one, and fails past it.
+/// is a future. The host may drop it at any await, when the run it renders for
+/// is cancelled or ends, or when the connection it answers closes. So a call
+/// must hold nothing that its own drop does not release.
+///
+/// The host sets no deadline for a run's first presentation: a presenter that
+/// never answers holds it until the run is stopped. The rewrite of a run's
+/// files with newer material has a deadline, and fails past it.
 #[async_trait::async_trait]
 pub trait CredentialPresenter: Send + Sync {
     /// The local name; the component is `<plugin>.<local>`.
@@ -1356,9 +1354,9 @@ pub trait CredentialPresenter: Send + Sync {
     fn declaration(&self) -> PresenterDecl;
     /// Render one credential's presentation. Pure: writes nothing.
     async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered>;
-    /// The material fields one presentation with `config` reads, for the
-    /// parse-time kind check (I14). The declaration's by default; a templated
-    /// presenter answers from its templates.
+    /// The material fields one presentation with `config` reads. At parse, the
+    /// host checks that the credential's kind yields them. The declaration's
+    /// by default; a templated presenter answers from its templates.
     async fn requires(&self, _config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
         Ok(self.declaration().accepts)
     }
@@ -1387,22 +1385,22 @@ pub trait CredentialPresenter: Send + Sync {
     }
     /// Judge one request to the presentation's HTTP listener
     /// ([`PresenterDecl::listener`]) before any material is fetched for it:
-    /// whether the caller may have it at all (it carries the
-    /// [`secret`](ServeRequest::secret) the presentation rendered, say). The
-    /// request is the one [`serve`](Self::serve) would be handed, the body
+    /// whether the caller may have it at all. For example, the request must
+    /// carry the [`secret`](ServeRequest::secret) the presentation rendered.
+    /// The request is the one [`serve`](Self::serve) would be handed, the body
     /// included when declared, but `material` and `material_error` are always
     /// `None`. Pure: the host writes a refusal back itself.
     ///
-    /// The host fetches the material, which may run the credential's source
-    /// to refresh it, only for a request this admits, so a local process that
-    /// cannot prove it was handed the presentation starts no refresh and
+    /// The host fetches the material only for a request this admits, and the
+    /// fetch may run the credential's source to refresh it. So a local process
+    /// that cannot prove it was handed the presentation starts no refresh, and
     /// holds none of the listener's connection slots while one runs.
     ///
     /// The default refuses every request, with an error the host answers as
-    /// a 500: a presenter that declares a listener says what it admits. One
-    /// whose protocol carries nothing to check returns
-    /// [`Admission::Admit`] itself, and so says in its code that any local
-    /// process may make the run refresh.
+    /// a 500: a presenter that declares a listener must say what it admits. A
+    /// presenter whose protocol carries nothing to check returns
+    /// [`Admission::Admit`] itself. Any local process may then make the run
+    /// refresh.
     async fn admit(&self, _req: &ServeRequest) -> anyhow::Result<Admission> {
         anyhow::bail!(
             "presenter `{}` admits no listener request: it does not implement `admit`",
@@ -1415,8 +1413,8 @@ pub trait CredentialPresenter: Send + Sync {
     ///
     /// An answer must never carry anything that selects content (a project,
     /// a region, an account to work in): those are the consumer's hashed
-    /// inputs, and a presentation reaches no hash (E7). The host cannot check
-    /// what an answer means, so the rule is the presenter's to keep: answer
+    /// inputs, and a presentation reaches no hash. The host cannot check
+    /// what an answer means, so the presenter must keep this rule: answer
     /// what the protocol needs to hand over the material, and refuse
     /// everything else (404).
     async fn serve(&self, _req: &ServeRequest) -> anyhow::Result<ServeResponse> {
@@ -1469,8 +1467,8 @@ impl std::error::Error for UnmatchedRequest {}
 /// declaration.
 pub const TEMPLATE_PRESENTER: &str = "auth.template";
 
-/// What every variable that is heph's begins with. No loaded plugin's presenter
-/// may claim one, also one that no heph uses yet.
+/// The prefix of every variable that belongs to heph. No loaded plugin's
+/// presenter may claim one, not even one that no heph uses yet.
 pub const HEPH_ENV_PREFIX: &str = "HEPH_";
 
 impl PresenterDecl {
@@ -1610,20 +1608,22 @@ impl PresenterDecl {
     }
 }
 
-/// Names in a presentation directory that heph's own presenters claimed when
-/// plugins were first built for good. No loaded plugin's presenter may claim
-/// one. Not to be added to: a plugin that is built already may claim any other
-/// name, and a later one of heph's presenters gives way to it.
+/// Names in a presentation directory that heph's own presenters claim and no
+/// loaded plugin's presenter may. Never add to this list: a plugin that is
+/// already built may claim any other name. If heph's own presenter claims such
+/// a name later, the plugin keeps it.
 pub const HEPH_FILE_NAMES: &[&str] = &["netrc"];
 
-/// The kinds of material that heph's own presenters defined then. The same goes
-/// for them.
+/// The kinds of material that heph's own presenters define and no loaded
+/// plugin's presenter may. Never add to this list, for the reason given at
+/// [`HEPH_FILE_NAMES`].
 pub const HEPH_KINDS: &[&str] = &["basic", "bearer", source::FILES_KIND, "id_token"];
 
 /// Names the host uses in a presentation directory itself: the shim
-/// directory. Not to be added to: a plugin that is built already may claim any
-/// other name. `pin.json`, the helper pin an older heph wrote there, stays
-/// reserved: releasing it would accept presentations an older heph refused.
+/// directory. Never add to this list: a plugin that is already built may claim
+/// any other name. `pin.json`, the helper pin an older heph wrote there, stays
+/// reserved. Without that, heph would accept presentations that an older heph
+/// refuses.
 /// Every other reserved name is a presenter's own
 /// ([`PresenterDecl::owned_names`]).
 pub const HOST_FILE_NAMES: &[&str] = &["pin.json", "bin"];
@@ -1632,17 +1632,17 @@ pub const HOST_FILE_NAMES: &[&str] = &["pin.json", "bin"];
 /// together.
 pub const RENDERED_MAX_BYTES: usize = 1024 * 1024;
 
-/// The most bytes a helper request body may hold. The host's bound, not the
-/// presenter's (D25).
+/// The most bytes a helper request body may hold. The host enforces it, not the
+/// presenter.
 pub const HELPER_STDIN_MAX: usize = 64 * 1024;
 
 /// The longest file name, in bytes, on every supported filesystem.
 const FILE_NAME_MAX: usize = 255;
 
 /// Environment variables no presenter may set: the run's own, and every name
-/// that changes how a shell or the dynamic loader behaves. Not to be added to:
-/// a plugin that is built already may claim any other name. A later variable of
-/// heph's own is named `HEPH_*`.
+/// that changes how a shell or the dynamic loader behaves. Never add to this
+/// list: a plugin that is already built may claim any other name. A new
+/// variable of heph's own must be named `HEPH_*`.
 const RESERVED_ENV: &[&str] = &[
     "PATH",
     "HOME",
@@ -1686,8 +1686,8 @@ pub fn is_reserved_env_name(name: &str) -> bool {
 /// take one that a plugin has already. The plugin's claim then holds: its
 /// presenter is not checked against heph's own claims, heph's own presenter is
 /// refused where it renders the name, and the kind is as the plugin defines it.
-/// Those that heph had from the start no plugin may claim ([`HEPH_FILE_NAMES`],
-/// [`HEPH_KINDS`]), which the host checks before it adds a plugin's.
+/// No plugin may claim a name in [`HEPH_FILE_NAMES`] or a kind in
+/// [`HEPH_KINDS`]. The host checks that before it adds a plugin's claims.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reservations {
     loaded: Claims,
@@ -1843,8 +1843,8 @@ impl Reservations {
             if kind.name.is_empty() {
                 anyhow::bail!("presenter `{component}` declares a material kind with no name");
             }
-            // A kind that requires no field is what files are (`check`,
-            // `infer`): any other such kind would be read as files.
+            // `check` and `infer` read a kind that requires no field as files,
+            // so no other kind may require none.
             if kind.fields.is_empty() && kind.name != source::FILES_KIND {
                 anyhow::bail!(
                     "presenter `{component}` declares the material kind `{}` with no required \
@@ -1990,10 +1990,10 @@ pub fn validate_file_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Refuse a name a host name, a reserved name or another name of the same set
-/// equals with ASCII case folded: APFS folds case, so `CFG` and `cfg` are one
-/// file on macOS, and the rule is the same on Linux (O17). A name `owner`
-/// reserved is its to use; with no `owner`, no reserved name is.
+/// Refuse a name that equals a host name, a reserved name or another name of
+/// the same set with ASCII case folded. APFS folds case, so `CFG` and `cfg` are
+/// one file on macOS, and the rule is the same on Linux. `owner` may use the
+/// names it reserved. With no `owner`, every reserved name is refused.
 fn check_case_collisions<'a>(
     component: &str,
     names: impl IntoIterator<Item = &'a str>,
@@ -2053,8 +2053,8 @@ fn is_header_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-/// Check a presenter's declaration at registration (D20, E7), against every
-/// registered presenter's reservations, its own included.
+/// Check a presenter's declaration at registration, against every registered
+/// presenter's reservations, its own included.
 pub fn check_declaration(
     component: &str,
     decl: &PresenterDecl,
@@ -2162,7 +2162,7 @@ fn check_helper_fields(component: &str, fields: &[HelperField]) -> anyhow::Resul
 }
 
 /// Check what a presenter rendered against its declaration, before anything
-/// is written (D20). A templated presenter's names are checked against the
+/// is written. A templated presenter's names are checked against the
 /// reserved sets instead. No credential is known here, so a
 /// [`credential_shims`](PresenterDecl::credential_shims) shim is refused:
 /// [`check_presented`] checks a render for one credential.
@@ -2287,7 +2287,7 @@ pub fn check_merged(
 }
 
 /// Run one call into a presenter behind a panic guard: a panic fails the
-/// presentation, naming the presenter, and the process goes on (D25).
+/// presentation, naming the presenter, and the process goes on.
 pub fn guarded<T>(component: &str, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(r) => r,
@@ -2437,7 +2437,6 @@ mod tests {
         }
     }
 
-    /// Table T-D.
     #[test]
     fn presentation_names() {
         // One relative component only.
@@ -2697,7 +2696,7 @@ mod tests {
         );
     }
 
-    /// G4/G5: a reservation is one presenter's: a second claimer of a prefix,
+    /// A reservation belongs to one presenter: a second claimer of a prefix,
     /// a name or a kind is refused, whichever registers first.
     #[test]
     fn a_reservation_has_one_owner() {
@@ -2778,12 +2777,12 @@ mod tests {
         Ok(r)
     }
 
-    /// G8: a CI detector is named as every plugin component is,
-    /// `<plugin>.<local>` (`<plugin>` for no local name), so two plugins'
-    /// same local name are two detectors; one plugin naming one twice, a
-    /// local name off the naming rule and a detector on no variable are
-    /// refused. The registered ones are listed by that name. A plugin
-    /// declares them with no presenter.
+    /// A CI detector is named as every plugin component is,
+    /// `<plugin>.<local>` (`<plugin>` for no local name), so the same local
+    /// name in two plugins is two detectors. A plugin that names one twice, a
+    /// local name that breaks the naming rule and a detector on no variable
+    /// are refused. The registered ones are listed by that name. A plugin
+    /// can declare them without a presenter.
     #[test]
     fn a_ci_detector_is_named_plugin_dot_local() {
         let a = detecting(vec![CiDetector::new("zeta", "ZETA").value("true")]);
@@ -2835,7 +2834,7 @@ mod tests {
         }
     }
 
-    /// G8: a detector with a value matches it with ASCII case folded; one
+    /// A detector with a value matches it with ASCII case folded; one
     /// without matches any non-empty value.
     #[test]
     fn a_ci_detector_reads_its_variable() {
@@ -2944,8 +2943,8 @@ mod tests {
         assert!(text.contains("token") && !text.contains("s3cr3t"), "{text}");
     }
 
-    /// A declaration without `merges` is encoded as it was before the field,
-    /// and one from before it reads as not saying so.
+    /// A declaration with `merges` unset is encoded without the field, as an
+    /// older plugin encodes it, and one without the field decodes as unset.
     #[test]
     fn merges_is_encoded_only_when_set() {
         let plain = serde_json::to_value(PresenterDecl::default()).expect("serialize");
@@ -3159,9 +3158,9 @@ mod tests {
         );
     }
 
-    /// FQ12: `expiry_note` keeps the disk format. Unset, material serializes
-    /// to exactly the bytes it did before the field existed; an entry
-    /// written then loads with it unset; set, it round-trips.
+    /// `expiry_note` keeps the disk format. Unset, material serializes to
+    /// exactly the bytes an older heph writes, which has no such field. An
+    /// entry from that heph loads with it unset. Set, it round-trips.
     #[test]
     fn expiry_note_unset_keeps_the_bytes_and_old_entries_load() {
         let encode = |m: &Material| serde_json::to_string(m).expect("encode");
@@ -3201,9 +3200,9 @@ mod tests {
         assert!(serde_json::from_str::<Material>(entry).is_err());
     }
 
-    /// The declaration encodes as `{name, function}`, and one an older
-    /// plugin wrote with the `available` rules a bare `oidc()` once read
-    /// still decodes: the rules are ignored, not refused.
+    /// The declaration encodes as `{name, function}`. The declaration of an
+    /// older plugin, which has `available` rules, still decodes: the rules are
+    /// ignored, not refused.
     #[test]
     fn an_id_token_provider_decodes_with_or_without_availability_rules() {
         let json = r#"{"name":"x_ci","function":"mint"}"#;
@@ -3371,10 +3370,9 @@ mod tests {
         }
     }
 
-    /// A presenter that does not say what its listener admits admits
-    /// nothing: the default fails, so the host fetches no material for the
-    /// request. And the judgement's wire shape, which a cdylib's JSON
-    /// carries.
+    /// A presenter that does not implement `admit` admits nothing: the default
+    /// fails, so the host fetches no material for the request. The test also
+    /// pins the JSON form of an [`Admission`], which a plugin library sends.
     #[test]
     fn admit_refuses_by_default_and_keeps_its_wire_shape() {
         let req = ServeRequest {

@@ -22,8 +22,8 @@ use serde_json::{Value as Json, json};
 use std::io::Read as _;
 use std::sync::Arc;
 
-/// The steps for `key`: a call's steps are a list, or a map of lists by what
-/// the call is about, `*` for the rest.
+/// The steps for `key`. The steps of a call are a list, or a map from what the
+/// call is about to a list. In a map, `*` stands for every other key.
 pub fn keyed<'a>(steps: &'a Json, key: &str) -> &'a Json {
     match steps {
         Json::Object(o) => o.get(key).or_else(|| o.get("*")).unwrap_or(&Json::Null),
@@ -61,7 +61,7 @@ pub fn content_to_plain(c: &dyn Content) -> anyhow::Result<Json> {
     Ok(json!({"entries": entries, "streamed": raw > 0, "byte_size": c.byte_size()}))
 }
 
-/// A build result, without its hashes: those are recorded apart.
+/// A build result, without its hashes, which are recorded separately.
 pub fn eresult_to_plain(r: &EResult) -> anyhow::Result<Json> {
     let EResult {
         artifacts,
@@ -131,9 +131,12 @@ impl Calls {
     }
 }
 
-/// What a list yields: `f` of each item, an `{"error": …}`, `n` items at once
-/// by `{"many": {"prefix": "//p:t", "count": n}}`, or nothing yet for
-/// `{"pause": milliseconds}`.
+/// What a list yields for each item of the reply:
+///
+/// - `{"error": …}`: that error.
+/// - `{"many": {"prefix": "//p:t", "count": n}}`: `n` items.
+/// - `{"pause": milliseconds}`: nothing, after that time.
+/// - Anything else: `f` of the item.
 fn items<T: Send + 'static>(
     core: Arc<Core>,
     reply: &Json,
@@ -143,7 +146,8 @@ fn items<T: Send + 'static>(
     Box::new(
         list.into_iter()
             .flat_map(move |j| -> Box<dyn Iterator<Item = _> + Send> {
-                // A list heph never lets go of keeps the plugin alive.
+                // The list holds the core. When heph never releases a list, the
+                // journal has no last line that says so.
                 let _held = &core;
                 if let Some(e) = j.get("error") {
                     return Box::new(std::iter::once(Err(errors::from_plain(e))));
@@ -173,7 +177,8 @@ fn listed(j: &Json) -> anyhow::Result<ListResponse> {
     ))
 }
 
-/// A target's metadata: checked from its declaration, as a provider does.
+/// A target's metadata, built and checked from its declaration as a real
+/// provider does.
 fn meta(j: &Json) -> anyhow::Result<Option<Arc<TargetMeta>>> {
     if j.is_null() {
         return Ok(None);
@@ -346,7 +351,7 @@ pub fn outcome_to_plain(o: &FnOutcome) -> Json {
     })
 }
 
-/// What [`outcome_to_plain`] says; what is left out is null or empty.
+/// The reverse of [`outcome_to_plain`]. A field that is left out is null or empty.
 pub fn outcome_from_plain(j: &Json) -> anyhow::Result<FnOutcome> {
     let o = object(j, "a function's reply", &["value", "targets", "states"])?;
     Ok(FnOutcome::from_parts(
@@ -384,9 +389,9 @@ impl PluginFn for Function {
     }
 }
 
-/// The callback a function has beside those every call has: `absorb` is
-/// `call_function` whose declarations become the function's own, before those of
-/// its reply.
+/// The callback that a function has beside those that every call has. `absorb` is
+/// a `call_function` whose declarations become the function's own. They come
+/// before the declarations of its reply.
 struct Absorbs<'a>(&'a Core, FnOutcome);
 
 #[async_trait::async_trait]
@@ -417,8 +422,8 @@ pub fn function(core: &Arc<Core>, name: String) -> anyhow::Result<PluginFnDef> {
 pub struct Hooks(pub Arc<Core>, pub String);
 
 impl Hooks {
-    /// Plays the steps the script has for `path`. No call of a hook can
-    /// answer or fail, so an error the script asks for goes to the journal.
+    /// Plays the steps that the script has for `path`. No call of a hook can
+    /// answer or fail, so an error that the script asks for goes to the journal.
     fn play(&self, at: &str, path: &[&str]) {
         let steps = path
             .iter()

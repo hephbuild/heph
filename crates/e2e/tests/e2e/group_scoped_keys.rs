@@ -1,13 +1,13 @@
 //! A consumer's key covers only what it can see of each hashed input: the
 //! output groups it selected (every group when it named none) and the dep's
-//! support files (k2, `group-scoped-dep-keys.md`).
+//! support files.
 //!
-//! Every test edits a source file between two invocations (each a fresh engine
-//! over the same on-disk cache, as `heph` run twice is) and reads two things:
-//! the consumer's `hashin`, and a run counter the consumer appends to from
-//! inside its sandbox. "Cached" is both an unchanged key and an unchanged
-//! count; each such test also makes the edit that must rerun the consumer, in
-//! the same setup, so it cannot pass because no edit was ever seen.
+//! Every test edits a source file between two invocations. Each invocation is a
+//! fresh engine over the same on-disk cache, like two runs of `heph`. A test
+//! reads the consumer's `hashin`, and a run counter that the consumer appends to
+//! from inside its sandbox. "Cached" means that both the key and the count are
+//! unchanged. Each such test also makes the edit that must rerun the consumer,
+//! in the same setup, so it cannot pass because no edit was ever seen.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -347,11 +347,11 @@ target(name = "both", driver = "bash", out = "both.txt", tools = [":t"],
     Ok(())
 }
 
-/// Filters are bound into the key, but the content side stays at artifact
-/// granularity: an edit to a file of the selected group the filter leaves out
-/// still reruns the consumer (over-hashing, a non-goal). `hash_deps`, because
-/// the exec driver leaves it out of the def hash: only the record can move the
-/// key when the filter changes.
+/// The key holds the filters, but it holds content per artifact. An edit to a
+/// file of the selected group that the filter leaves out still reruns the
+/// consumer: this over-hashing is accepted. The test uses `hash_deps` because
+/// the exec driver leaves it out of the def hash, so only the record of the
+/// input can move the key when the filter changes.
 #[tokio::test]
 async fn filters_bound_and_content_over_hashed() -> anyhow::Result<()> {
     let build_file = |filter: &str| {
@@ -493,8 +493,9 @@ target(name = "c", driver = "bash", out = "c.txt", deps = [":G"],
     Ok(())
 }
 
-/// A `runtime_deps` edit does not rerun the consumer (the K1 carve-out); an
-/// edit to its hashed dep in the same setup does.
+/// An edit to a runtime dep does not rerun the consumer, because
+/// `runtime_deps` are in no key. An edit to its hashed dep in the same setup
+/// does.
 #[tokio::test]
 async fn runtime_dep_change_keeps_consumer_cached() -> anyhow::Result<()> {
     let ws = workspace(

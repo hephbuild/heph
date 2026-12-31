@@ -374,9 +374,9 @@ async fn execute_async(
     session: &Arc<SessionSlot>,
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
-    // Lists plugins and uses no cache: it must work while a cache's backend
-    // plugin is missing, which is when it is most wanted (D23). The same goes
-    // for a plugin that is refused, or fails to load, which it lists as that.
+    // This engine uses no cache, so the list works while a cache's backend
+    // plugin is missing. That is when a user needs it most. The list also works
+    // when a plugin is refused or fails to load, and shows that plugin as such.
     let (engine, _shutdown) = bootstrap::new_listing_engine(&global, session)?;
     let rows = rows(&engine);
     if args.out.enabled() {
@@ -453,17 +453,20 @@ pub fn asset_texts<'a>(assets: &'a [AssetRow], manifest: &str) -> [Vec<(&'a Asse
     })
 }
 
-/// One header line per plugin (its name, and its version or that it is a
-/// builtin); for a manifest plugin what it says it is, its manifest, one `code` line per asset
-/// that is the plugin itself, as `entries` name it, and one line per host it
-/// runs on; for a refused one why, and what
-/// to do; for one that failed to load why; for one that agreed on a protocol number with this heph its status
-/// and the number, with one line per feature that is off; then one indented line per
-/// component under the full name it is reachable by, a host it provides
-/// included, with the host that runs it where the plugin runs on several (a
-/// cache backend's line also names the schemes it serves, and is
-/// followed by one line per `https://` host suffix it claims); then the
-/// kinds this heph skipped, and its other assets.
+/// The text of `heph tool plugin list`. Each plugin has these lines, in order:
+///
+/// - A header: its name, and its version or that it is a builtin.
+/// - For a manifest plugin: its description, its manifest, one `code` line per
+///   asset that `entries` name, and one line per host it runs on.
+/// - For a refused plugin: why, and what to do. For a failed one: why.
+/// - For a plugin that agreed on a protocol number with this heph: its status
+///   and the number, then one line per feature that is off.
+/// - One indented line per component, under its full name. A host that the
+///   plugin provides is a component too. The line names the host that runs the
+///   component when the plugin runs on several.
+/// - A cache backend's line also names the schemes it serves. One line per
+///   `https://` host suffix it claims follows.
+/// - The kinds this heph skipped, then the other assets.
 pub fn render_text(rows: &[PluginRow<'_>]) -> Vec<String> {
     let mut lines = Vec::new();
     for p in rows {

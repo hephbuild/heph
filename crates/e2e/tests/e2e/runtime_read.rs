@@ -7,14 +7,15 @@
 //! `${runtime_read://pkg:name}` end to end: a deferred value read when the
 //! consumer runs and never hashed.
 //!
-//! What sets it apart from `${read://…}` (whose tests are in
-//! `tests/deferred.rs`): the producer's content never reaches the
-//! consumer's key (I1), so a consumer hit — local or remote — builds and
-//! reads nothing (I2) and keeps the value it was built with (I5). The
-//! producer still has to *exist* on a hit, because input expansion loads its
-//! definition (I7). The CLI side of I8 (`query`, `inspect def`, `inspect
-//! deps` never build the producer) is in the root crate's
-//! `runtime_read_inspect_cli.rs`, since those are commands.
+//! It differs from `${read://…}` (whose tests are in `tests/deferred.rs`):
+//! the producer's content never reaches the consumer's key. So a hit of the
+//! consumer, local or remote, builds and reads nothing, and keeps the value it
+//! was built with. The producer must still exist on a hit, because input
+//! expansion loads its definition.
+//!
+//! `query`, `inspect def` and `inspect deps` never build the producer either.
+//! Those are commands, so their tests are in the root crate's
+//! `runtime_read_inspect_cli.rs`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -38,9 +39,9 @@ const FAILING_PRODUCER: &str = r#"target(name = "v", driver = "bash", out = "val
 target(name = "other", driver = "bash", out = "o.txt", run = "true > o.txt")
 "#;
 
-/// A cached consumer that writes the value. Re-running it would write the
+/// A cached consumer that writes the value. A new run would write the
 /// producer's current value, so an old value after a producer change proves
-/// it was a hit.
+/// a hit.
 const CONSUMER: &str = r#"target(name = "a", driver = "bash", out = "a.txt", run = 'printf "got:${runtime_read://infra:v}" > $OUT')"#;
 
 /// Run `addr` on `engine`; on failure, the recorded failures' text and log
@@ -88,8 +89,8 @@ async fn hashin(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<String> {
         .hashin)
 }
 
-/// `get_def`'s error: where a reference in a field that does not take one
-/// is refused.
+/// The error of `get_def`, which refuses a reference in a field that does not
+/// take one.
 async fn link_error(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<String> {
     Arc::clone(engine)
         .get_def(engine.new_state(), &parse_addr(addr)?)
@@ -115,8 +116,8 @@ async fn runtime_read_value_is_substituted() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I1/I5: the producer's content is not in the consumer's key, so a changed
-/// producer leaves the consumer hitting, with the value it was built with.
+/// The producer's content is not in the consumer's key. So after the producer
+/// changes, the consumer is still a hit, with the value it was built with.
 #[tokio::test]
 async fn runtime_read_producer_change_is_a_cache_hit() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -138,7 +139,7 @@ async fn runtime_read_producer_change_is_a_cache_hit() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I2: a hit builds nothing — a producer that now fails does not fail it.
+/// A hit builds nothing, so a producer that fails does not fail it.
 #[tokio::test]
 async fn runtime_read_hit_survives_a_failing_producer() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -153,8 +154,8 @@ async fn runtime_read_hit_survives_a_failing_producer() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I2, remote side: with an empty local cache, the consumer is a remote hit,
-/// and the producer — failing now — is never built.
+/// A remote hit builds nothing either. With an empty local cache, the consumer
+/// is a remote hit, and the producer, which would fail, is never built.
 #[tokio::test]
 async fn runtime_read_remote_hit_builds_nothing() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
@@ -177,8 +178,8 @@ async fn runtime_read_remote_hit_builds_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I7: on a miss the producer is built, and its failure fails the consumer,
-/// naming the producer and showing its log.
+/// On a miss the producer is built, and its failure fails the consumer. The
+/// error names the producer and shows its log.
 #[tokio::test]
 async fn runtime_read_producer_failure_fails_a_miss() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -190,9 +191,9 @@ async fn runtime_read_producer_failure_fails_a_miss() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A failed read is not remembered: the engine memoizes a producer's value
-/// per hashin, and a later request on the same engine (the LSP's, a watch
-/// loop's) whose producer now succeeds under the same hashin reads it.
+/// The engine memoizes a producer's value per hashin, but not a failed read.
+/// If the producer later succeeds under the same hashin, the next request on
+/// the same engine (from the LSP or a watch loop) reads the value.
 #[tokio::test]
 async fn runtime_read_producer_failure_is_retried_by_the_next_request() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -218,9 +219,9 @@ async fn runtime_read_producer_failure_is_retried_by_the_next_request() -> anyho
     Ok(())
 }
 
-/// A cancelled read is not remembered either: the request is cancelled while
-/// its consumer waits on the producer, and the next request on the same
-/// engine, under the same producer hashin, reads the value.
+/// The engine does not memoize a cancelled read either. The request is
+/// cancelled while its consumer waits for the producer. The next request on the
+/// same engine, under the same producer hashin, reads the value.
 #[tokio::test]
 async fn runtime_read_cancelled_read_is_retried_by_the_next_request() -> anyhow::Result<()> {
     use anyhow::Context as _;
@@ -267,8 +268,8 @@ async fn runtime_read_cancelled_read_is_retried_by_the_next_request() -> anyhow:
     Ok(())
 }
 
-/// I7: a hit never builds the producer, but input expansion still loads its
-/// definition, so a producer that no longer exists fails a hit too.
+/// A hit never builds the producer, but input expansion still loads its
+/// definition. So a deleted producer fails a hit too.
 #[tokio::test]
 async fn runtime_read_hit_with_a_deleted_producer_fails() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -289,9 +290,9 @@ async fn runtime_read_hit_with_a_deleted_producer_fails() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// A transparent group producer expands to its member, and the edge stays
-/// unhashed through it: the value arrives, and a changed member is still a
-/// hit.
+/// A transparent group producer expands to its member, and the edge through it
+/// is still not hashed. The value arrives, and after the member changes the
+/// consumer is still a hit.
 #[tokio::test]
 async fn runtime_read_through_a_group_producer() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -311,9 +312,9 @@ async fn runtime_read_through_a_group_producer() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I3: the usual refusals hold for a runtime read — `out` and `deps` shape
-/// the graph, `runner` is never deferrable, and a dependency's `transitive`
-/// takes no deferred reference.
+/// A runtime read is refused wherever any deferred reference is: `out` and
+/// `deps` shape the graph, `runner` is never deferrable, and a dependency's
+/// `transitive` takes no deferred reference.
 #[tokio::test]
 async fn runtime_read_refused_in_out_deps_runner_transitive() -> anyhow::Result<()> {
     let ws = Workspace::new();

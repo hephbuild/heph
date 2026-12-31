@@ -1,28 +1,28 @@
 //! A failure slot's files as a reader sees them, and the tail of its log.
 //!
 //! The engine fills a slot (`<home>/failures/<key>/`, see the engine's
-//! `failure_slot`); every reader, the engine's own and the renderers in
-//! `crates/tui`, reads it through here, so the format has one reader.
+//! `failure_slot`). The engine and the renderers in `crates/tui` both read it
+//! through this module, so that only one place knows the format.
 //!
 //! - [`MANIFEST`] is written last: a slot is complete exactly when it exists.
-//!   Its optional `fill_id` names the fill (a uuid minted per fill, P12).
+//!   Its optional `fill_id` is a new UUID each time that the slot is filled.
 //! - [`LOG`] is the run's log, possibly empty.
-//! - [`DIAGNOSTIC`] is the failure's compact record ([`FailureRecord`]),
-//!   without its log reference and what it left behind, under a `version` of
-//!   its own ([`DIAGNOSTIC_VERSION`]) and the `fill_id` of the slot it was
-//!   written for. An unknown version, or another fill's id, reads as no
+//! - [`DIAGNOSTIC`] is the compact record of the failure ([`FailureRecord`]),
+//!   without its log reference and the files it left behind. It has its own
+//!   `version` ([`DIAGNOSTIC_VERSION`]) and the `fill_id` of its slot. A reader
+//!   that finds an unknown version, or the ID of another fill, reads no
 //!   diagnostic.
 //!
-//! **A record names its log; it never holds it** (D7b). [`open_tail`] opens
-//! the log a [`LogRef`] names and then tells whether it is still that
-//! record's, by the fill id (P12, P28): it opens [`LOG`] **first** and reads
-//! the manifest after. A slot is built in a temporary directory and renamed
-//! into place, so the file opened first can only be as old as the manifest
-//! read after it: a match means the open file is this record's log, whatever
-//! replaces the slot later. [`stream_tail`] then writes its tail straight to
-//! a writer, never through a `String`.
+//! A record names its log and does not hold it. [`open_tail`] opens the log
+//! that a [`LogRef`] names, and uses the fill ID to tell whether it is still
+//! the log of that record. It must open [`LOG`] **first** and read the manifest
+//! after. A slot is built in a temporary directory and renamed into place, so
+//! the manifest comes from the same fill as the open log, or from a later one.
+//! When the IDs match, the open file is the log of this record, whatever
+//! replaces the slot later. [`stream_tail`] then writes the tail directly to a
+//! writer, never through a `String`.
 //!
-//! **Diagnostics only**: nothing here reaches a hash, and the fill id never
+//! **Diagnostics only**: nothing here reaches a hash, and the fill ID never
 //! enters a cache manifest.
 
 use crate::failure::{FailureRecord, LogRef};
@@ -40,12 +40,12 @@ pub const DIAGNOSTIC: &str = "diagnostic.json";
 /// The version of [`DIAGNOSTIC`] this heph writes and reads.
 pub const DIAGNOSTIC_VERSION: u32 = 1;
 
-/// The most lines a tail shows, whatever was asked.
+/// The most lines a tail shows, even when the caller asks for more.
 pub const TAIL_LINES_CAP: usize = 1000;
 
-/// The most bytes of a log's end a tail holds, whatever its line count (D6.1b):
-/// a thousand lines of a minified bundle would otherwise be most of the file,
-/// in memory and on every event that carries the tail.
+/// The most bytes a tail holds, whatever its line count. Without this limit, a
+/// thousand lines of a minified bundle could put most of the file in memory and
+/// on every event that carries the tail.
 pub const TAIL_MAX_BYTES: usize = 256 * 1024;
 
 /// What a tail starts with when [`TAIL_MAX_BYTES`] cut it inside a line.
@@ -58,10 +58,9 @@ const TAIL_CHUNK: u64 = 8 * 1024;
 /// count its lines.
 const COUNT_CHUNK: usize = 64 * 1024;
 
-/// A bounded slice of a process log prepared for display: the last lines of the
-/// full log, plus the real 1-based line number its first line had in the full log
-/// so the renderer can show true file positions (e.g. 91–100 for the last 10 of a
-/// 100-line log) instead of renumbering from 1.
+/// The last lines of a process log, for display. It also has the 1-based number
+/// that its first line has in the full log. With it, the renderer can show real
+/// positions (91 to 100 for the last 10 lines of a 100-line log).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogTail {
     pub text: String,
@@ -76,8 +75,7 @@ pub fn last_n_lines(s: &str, n: usize) -> String {
 }
 
 /// Like [`last_n_lines`] but also returns the 1-based line number of the first
-/// returned line within `s`, so callers can render real file positions rather
-/// than renumbering the tail from 1.
+/// returned line within `s`, so that callers can show real file positions.
 pub fn last_n_lines_with_start(s: &str, n: usize) -> (String, usize) {
     let lines: Vec<&str> = s.lines().collect();
     let start = lines.len().saturating_sub(n);
@@ -86,18 +84,18 @@ pub fn last_n_lines_with_start(s: &str, n: usize) -> (String, usize) {
 }
 
 /// The last `n` lines of a log of `len` bytes, read through `read_at` (a
-/// positional read: `read_at(buf, offset)`), with the same text and start
-/// line [`last_n_lines_with_start`] gives for the whole log, lossily decoded.
+/// positional read: `read_at(buf, offset)`). The text, decoded lossily, and the
+/// start line are the ones that [`last_n_lines_with_start`] gives for the whole
+/// log.
 ///
-/// At most [`TAIL_MAX_BYTES`] of the log are kept, whichever limit comes
-/// first. A cut inside a line resumes at a char boundary and starts with
-/// [`TAIL_CUT_MARK`]; `start_line` is then the number of the line it cut.
+/// Keeps at most [`TAIL_MAX_BYTES`] of the log. When that cuts inside a line,
+/// the text starts with [`TAIL_CUT_MARK`] and continues at a char boundary, and
+/// `start_line` is the number of the line that was cut.
 ///
-/// Seek-based: it reads backwards from the end in [`TAIL_CHUNK`] steps until
-/// it holds `n` line breaks, so only the tail is ever held in memory. The
-/// start line still needs the number of lines before the tail, which is
-/// counted in [`COUNT_CHUNK`] reads that are never kept — constant memory,
-/// one pass over the head of the file.
+/// Reads backwards from the end in [`TAIL_CHUNK`] steps until it holds `n`
+/// line breaks, so memory only ever holds the tail. For the start line, it then
+/// reads the part before the tail once, in [`COUNT_CHUNK`] steps that it does
+/// not keep, and counts the lines.
 pub fn read_tail_at(
     len: u64,
     mut read_at: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
@@ -106,8 +104,8 @@ pub fn read_tail_at(
     let (cut, window) = tail_window(len, &mut read_at, n)?;
     let prefix_lines = count_lines_before(&mut read_at, cut)?;
     if n == 0 {
-        // No lines shown; the "next" line is one past the last, which an
-        // unterminated last line counts as.
+        // No lines are shown, so the start line is one past the last line. A
+        // last line without a line break counts as a line.
         let mut last = [0u8; 1];
         let open = len > 0 && {
             read_exact_at(&mut read_at, &mut last, len - 1)?;
@@ -126,8 +124,8 @@ pub fn read_tail_at(
     })
 }
 
-/// The line breaks in the first `cut` bytes, counted in [`COUNT_CHUNK`]
-/// reads that are never kept.
+/// The number of line breaks in the first `cut` bytes, read in
+/// [`COUNT_CHUNK`] steps that are not kept.
 fn count_lines_before(
     read_at: &mut impl FnMut(&mut [u8], u64) -> io::Result<usize>,
     cut: u64,
@@ -145,11 +143,11 @@ fn count_lines_before(
     Ok(lines)
 }
 
-/// The backward half of [`read_tail_at`]: the offset the tail starts at (just
-/// past a line break, or 0) and the bytes from there to `len`, at most
-/// [`TAIL_MAX_BYTES`] of them. A cut inside a line is the exception: the
-/// offset is where the kept part of that line starts, and the bytes start
-/// with [`TAIL_CUT_MARK`].
+/// The part of [`read_tail_at`] that reads backwards. Returns the offset where
+/// the tail starts (just past a line break, or 0) and the bytes from there to
+/// `len`, at most [`TAIL_MAX_BYTES`] of them. When the limit cuts inside a
+/// line, the offset is where the kept part of that line starts, and the bytes
+/// start with [`TAIL_CUT_MARK`].
 pub fn tail_window(
     len: u64,
     read_at: &mut impl FnMut(&mut [u8], u64) -> io::Result<usize>,
@@ -158,8 +156,8 @@ pub fn tail_window(
     tail_window_capped(len, read_at, n, TAIL_MAX_BYTES).map(|(start, window, _)| (start, window))
 }
 
-/// [`tail_window`], keeping at most `max_bytes`, and saying whether the cut
-/// fell inside a line (the window starts with [`TAIL_CUT_MARK`]).
+/// [`tail_window`] with at most `max_bytes`. The `bool` says whether the cut is
+/// inside a line, in which case the window starts with [`TAIL_CUT_MARK`].
 fn tail_window_capped(
     len: u64,
     read_at: &mut impl FnMut(&mut [u8], u64) -> io::Result<usize>,
@@ -172,8 +170,8 @@ fn tail_window_capped(
     let mut window: Vec<u8> = Vec::new();
     let mut start = len;
     loop {
-        // A line break that ends the log closes its last line rather than
-        // starting another, as `str::lines` has it.
+        // A line break at the end of the log ends its last line and does not
+        // start another one, as in `str::lines`.
         let trailing = usize::from(window.last() == Some(&b'\n'));
         let body = window.get(..window.len() - trailing).unwrap_or_default();
         // The n-th break from the end precedes the first line of the tail.
@@ -187,8 +185,9 @@ fn tail_window_capped(
             let tail = window.split_off(i + 1);
             return Ok(cap_window(start + i as u64 + 1, tail, max_bytes));
         }
-        // Past the cap with the byte before the cut in hand, which tells a
-        // cut at a line break from one inside a line.
+        // Stop only when the window is over the cap. It then has the byte
+        // before the cut, which tells whether the cut is at a line break or
+        // inside a line.
         if start == 0 || window.len() > max_bytes {
             return Ok(cap_window(start, window, max_bytes));
         }
@@ -203,8 +202,8 @@ fn tail_window_capped(
 }
 
 /// `window`, which starts at `start` in the log, cut to its last
-/// `max_bytes`. A cut right after a line break keeps whole lines; one inside
-/// a line moves forward to a char boundary and is marked (the `bool`).
+/// `max_bytes`. A cut just after a line break keeps whole lines. A cut inside a
+/// line moves forward to a char boundary and is marked, and the `bool` is true.
 fn cap_window(start: u64, mut window: Vec<u8>, max_bytes: usize) -> (u64, Vec<u8>, bool) {
     let Some(drop) = window.len().checked_sub(max_bytes).filter(|&drop| drop > 0) else {
         return (start, window, false);
@@ -212,7 +211,7 @@ fn cap_window(start: u64, mut window: Vec<u8>, max_bytes: usize) -> (u64, Vec<u8
     let at_break = window.get(drop - 1) == Some(&b'\n');
     let mut cut = drop;
     if !at_break {
-        // A UTF-8 char is at most 4 bytes: at most 3 continuation bytes to skip.
+        // A UTF-8 char has at most 4 bytes, so skip at most 3 continuation bytes.
         while cut < drop + 3 && window.get(cut).is_some_and(|b| b & 0xC0 == 0x80) {
             cut += 1;
         }
@@ -252,8 +251,9 @@ fn read_exact_at(
 }
 
 /// How many lines `file` holds, as `str::lines` counts them: every line
-/// break, plus an unterminated last line. Positional reads in
-/// [`COUNT_CHUNK`] steps, so the cursor is untouched and memory constant.
+/// break, plus a last line without one. Uses positional reads in
+/// [`COUNT_CHUNK`] steps, so the cursor does not move and memory use is
+/// constant.
 pub fn count_lines(file: &File) -> io::Result<u64> {
     use std::os::unix::fs::FileExt as _;
     let len = file.metadata()?.len();
@@ -274,7 +274,7 @@ pub struct TailStats {
     pub start_line: u64,
     /// How many lines were written.
     pub lines: usize,
-    /// The byte cap cut the first line written: it starts with
+    /// The byte cap cut the first line written, which then starts with
     /// [`TAIL_CUT_MARK`].
     pub cut: bool,
 }
@@ -283,16 +283,16 @@ pub struct TailStats {
 /// lines and [`TAIL_MAX_BYTES`] bytes, whatever `n` is, cut as
 /// [`read_tail_at`] cuts them.
 ///
-/// Seeks to the end and scans back, holding at most the capped window; the
-/// tail is never collected into a `String`. The bytes are the log's own (no
-/// decoding, no escaping: the renderer escapes), the lines joined by the
-/// log's `\n` with its final one left off. Reads through positional reads,
-/// so `file`'s cursor is untouched and a shared descriptor works.
+/// Reads backwards from the end and holds at most the capped window. The tail
+/// is never collected into a `String`. The bytes are written as they are in the
+/// log, without the final `\n`. They are not decoded or escaped, so the renderer
+/// must escape them. Uses positional reads, so the cursor of `file` does not
+/// move and a shared descriptor works.
 pub fn stream_tail(file: &File, n: usize, out: &mut dyn Write) -> io::Result<TailStats> {
     stream_tail_capped(file, n, TAIL_MAX_BYTES, out)
 }
 
-/// [`stream_tail`] with a byte cap of its own, itself within
+/// [`stream_tail`] with a byte cap from the caller, which cannot be more than
 /// [`TAIL_MAX_BYTES`].
 pub fn stream_tail_capped(
     file: &File,
@@ -321,10 +321,10 @@ pub fn stream_tail_capped(
     })
 }
 
-/// The `fill_id` in the manifest of the slot at `dir`: `Ok(None)` for a
-/// manifest with none (a slot from an older heph). An error when there is no
-/// manifest (`NotFound`: no slot, or one being replaced) or it does not
-/// decode (`InvalidData`).
+/// The `fill_id` in the manifest of the slot at `dir`. `Ok(None)` for a
+/// manifest without one, from an older heph. The error is `NotFound` when there
+/// is no manifest (no slot, or one being replaced), and `InvalidData` when the
+/// manifest does not decode.
 pub fn peek_fill_id(dir: &Path) -> io::Result<Option<String>> {
     #[derive(Deserialize)]
     struct Peek {
@@ -337,19 +337,19 @@ pub fn peek_fill_id(dir: &Path) -> io::Result<Option<String>> {
     Ok(peek.fill_id)
 }
 
-/// A log [`open_tail`] opened, to stream with [`stream_tail`].
+/// A log that [`open_tail`] opened. Write its tail with [`OpenTail::stream`].
 #[derive(Debug)]
 pub struct OpenTail {
-    /// The log, opened before its slot's manifest was read: this fill's
-    /// bytes whatever replaces the slot afterwards.
+    /// The log. It was opened before the manifest of its slot was read, so its
+    /// bytes stay the same when another run replaces the slot.
     pub file: File,
     /// The lines asked for, within [`TAIL_LINES_CAP`].
     pub lines: usize,
     /// The bytes asked for, within [`TAIL_MAX_BYTES`].
     pub max_bytes: usize,
-    /// The log's length in bytes, from its metadata when it was opened: 0
-    /// is a run that wrote nothing, which a reader shows nothing of
-    /// (RUN-19), never decided from the text it reads.
+    /// The log's length in bytes, from its metadata when it was opened. When it
+    /// is 0, the run wrote nothing, and a reader shows no log. A reader must
+    /// decide this from `len`, not from the text that it reads.
     pub len: u64,
 }
 
@@ -363,37 +363,37 @@ impl OpenTail {
 /// What reading a record's log found.
 #[derive(Debug)]
 pub enum TailRead {
-    /// The record's own log, or for a reader with no expected fill id, the
+    /// The record's own log, or for a reader with no expected fill ID, the
     /// slot's current one.
     Stream(OpenTail),
-    /// The slot was filled again since: by a newer failed run, or by an
-    /// older heph that writes no fill id.
+    /// The slot was filled again, by a newer failed run or by an older heph
+    /// that writes no fill ID.
     Replaced,
-    /// The slot is gone: a later run passed, or it was cleaned.
+    /// The slot is gone, because a later run passed or the slot was cleaned.
     Cleared,
-    /// A reader with no expected fill id met a slot with none (an older
-    /// heph's): the log is shown, with no claim about whose it is.
+    /// Neither the reader nor the slot has a fill ID, because an older heph
+    /// wrote the slot. The log is shown, but nothing says which run wrote it.
     CannotTell(OpenTail),
-    /// The log or its manifest exists and could not be read. Not a record
-    /// with no log on disk at all: see [`open_tail`].
+    /// The log or its manifest exists and could not be read. A record with no
+    /// log on disk is [`Cleared`](Self::Cleared) instead.
     Unreadable(io::Error),
 }
 
-/// Open the log `log` names, to stream its last `lines` lines (at most
-/// `max_bytes`), and tell whether it is still that record's (P12, P28).
+/// Open the log that `log` names, to stream its last `lines` lines (at most
+/// `max_bytes`), and tell whether it is still the log of that record.
 ///
-/// `log.txt` is opened first, then the manifest's fill id is read and
-/// compared with `log.fill_id`:
-/// - the same id: [`TailRead::Stream`];
-/// - another id, or none where the record has one: [`TailRead::Replaced`];
-/// - the record has none: [`TailRead::Stream`] when the manifest has one (the
-///   reader asked for whatever the slot holds), [`TailRead::CannotTell`]
-///   when it has none either;
+/// `log.txt` is opened first. Then the manifest's fill ID is read and compared
+/// with `log.fill_id`:
+/// - the same ID: [`TailRead::Stream`];
+/// - another ID, or none when the record has one: [`TailRead::Replaced`];
+/// - the record has none and the manifest has one: [`TailRead::Stream`],
+///   because the reader asked for whatever the slot holds;
+/// - neither has one: [`TailRead::CannotTell`];
 /// - no `log.txt` or no manifest: [`TailRead::Cleared`].
 ///
 /// A record with no log on disk (`log.path` is `None`) reads as
-/// [`TailRead::Cleared`]; a caller with an in-memory tail
-/// ([`LogRef::memory_tail`]) shows that instead.
+/// [`TailRead::Cleared`]. A caller that has a [`LogRef::memory_tail`] shows that
+/// instead.
 pub fn open_tail(log: &LogRef, lines: usize, max_bytes: usize) -> TailRead {
     let Some(path) = log.path.as_deref().map(Path::new) else {
         return TailRead::Cleared;
@@ -429,15 +429,18 @@ pub fn open_tail(log: &LogRef, lines: usize, max_bytes: usize) -> TailRead {
     }
 }
 
-/// The tail of the log `log` names as text, for a consumer that has to hold
-/// it (a PR comment's code block), within `lines` and `max_bytes`: the
-/// record's in-memory tail when it has one (credential material, E2), else
-/// what [`open_tail`] streams of this record's log. `None` when the log was
-/// replaced, cleared or cannot be read: that consumer shows no tail rather
-/// than another run's. `None` too for a log of 0 bytes ([`OpenTail::len`]):
-/// a run that wrote nothing has no tail to show.
+/// The tail of the log that `log` names, as text, for a consumer that must hold
+/// it, such as the code block of a PR comment.
 ///
-/// Read once per call and dropped by the caller: nothing keeps it.
+/// It is the record's [`LogRef::memory_tail`] when there is one, limited to
+/// `lines` only. Otherwise it is what [`open_tail`] streams, within `lines` and
+/// `max_bytes`.
+///
+/// `None` when the log was replaced, was cleared or cannot be read, so that the
+/// consumer never shows the log of another run. Also `None` for a log of 0
+/// bytes ([`OpenTail::len`]), because the run wrote nothing.
+///
+/// Each call reads the log again. The caller must not keep the text.
 pub fn read_tail(log: &LogRef, lines: usize, max_bytes: usize) -> Option<LogTail> {
     if let Some(tail) = &log.memory_tail {
         let (text, start) = last_n_lines_with_start(tail, lines.min(TAIL_LINES_CAP));
@@ -462,7 +465,7 @@ pub fn read_tail(log: &LogRef, lines: usize, max_bytes: usize) -> Option<LogTail
     })
 }
 
-/// [`DIAGNOSTIC`]'s envelope, as written.
+/// What [`DIAGNOSTIC`] holds, as written.
 #[derive(Serialize)]
 struct DiagnosticOut<'a> {
     version: u32,
@@ -472,7 +475,8 @@ struct DiagnosticOut<'a> {
     record: &'a FailureRecord,
 }
 
-/// [`DIAGNOSTIC`]'s envelope, as read before the record is.
+/// The fields of [`DIAGNOSTIC`] that are read first, to decide whether to read
+/// the record.
 #[derive(Deserialize)]
 struct DiagnosticHead {
     version: u32,
@@ -480,11 +484,12 @@ struct DiagnosticHead {
     fill_id: Option<String>,
 }
 
-/// `record` as [`DIAGNOSTIC`]'s bytes, for the slot filled as `fill_id`:
-/// without its log reference and what it left behind, which are the slot's
-/// own files, except what failed after the exit, which no file says: why
-/// its `failure_out` was not kept and why its write-back wrote nothing
-/// (what `heph inspect failure --json` reports).
+/// `record` as the bytes of [`DIAGNOSTIC`], for the slot filled as `fill_id`.
+///
+/// The log reference and what the run left behind are not written, because the
+/// slot's own files show them. The exception is what failed after the exit,
+/// which no other file says: why `failure_out` was not kept, and why the
+/// write-back wrote nothing. `heph inspect failure --json` reports both.
 pub fn encode_diagnostic(
     record: &FailureRecord,
     fill_id: Option<&str>,
@@ -508,10 +513,9 @@ pub fn encode_diagnostic(
     })
 }
 
-/// The record in the slot at `dir`'s [`DIAGNOSTIC`], when there is one this
-/// heph reads, written for the slot's current fill: an unknown version, a
-/// fill id other than the manifest's, or a file that does not decode reads
-/// as none.
+/// The record in the [`DIAGNOSTIC`] of the slot at `dir`. `None` when there is
+/// no such file, when its version is unknown, when its fill ID is not the
+/// manifest's, or when it does not decode.
 pub fn read_diagnostic(dir: &Path) -> Option<FailureRecord> {
     let bytes = std::fs::read(dir.join(DIAGNOSTIC)).ok()?;
     let head: DiagnosticHead = serde_json::from_slice(&bytes).ok()?;
@@ -544,8 +548,8 @@ mod tests {
         .expect("tail")
     }
 
-    /// `bytes` in a file of its own, and what [`stream_tail`] writes of its
-    /// last `n` lines.
+    /// What [`stream_tail`] writes for the last `n` lines of a file that holds
+    /// `bytes`.
     fn streamed(bytes: &[u8], n: usize) -> (Vec<u8>, TailStats) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(LOG);
@@ -556,8 +560,8 @@ mod tests {
         (out, stats)
     }
 
-    /// `count_lines` agrees with `str::lines` on every shape of log, one
-    /// that spans several count chunks included.
+    /// `count_lines` agrees with `str::lines` on every shape of log, including
+    /// one that is longer than a count chunk.
     #[test]
     fn count_lines_matches_str_lines() {
         let long: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
@@ -575,18 +579,18 @@ mod tests {
         }
     }
 
-    /// 1000 lines of 1 KiB are ~1 MiB: the tail keeps the last 256 KiB. A cut
-    /// inside a line resumes at a char boundary (a 3-byte `€` is never split)
-    /// and is marked, and `start_line` is the number of the line it cut. A cut
-    /// that lands right after a break keeps whole lines and has no mark.
+    /// 1000 lines of 1 KiB are about 1 MiB, and the tail keeps the last 256 KiB.
+    /// A cut inside a line continues at a char boundary (a 3-byte `€` is never
+    /// split) and is marked, and `start_line` is the number of the cut line. A
+    /// cut just after a line break keeps whole lines and has no mark.
     #[test]
     fn tail_byte_cap_256k_with_long_lines() {
         let line = "€".repeat(340); // 1020 bytes, +1 for the break.
         let log: String = (0..1000).map(|_| format!("{line}\n")).collect();
         let tail = tail_of_bytes(log.as_bytes(), 1000);
         assert!(tail.text.starts_with(TAIL_CUT_MARK), "the cut is marked");
-        // The cap falls 253 bytes into line 744, mid-`€`: two continuation
-        // bytes are skipped (and the text drops the log's final break).
+        // The cap is 253 bytes into line 744, inside a `€`, so two continuation
+        // bytes are skipped. The text also drops the log's final line break.
         assert_eq!(
             tail.text.len() - TAIL_CUT_MARK.len(),
             TAIL_MAX_BYTES - 2 - 1
@@ -612,7 +616,7 @@ mod tests {
         assert_eq!(tail.text.len(), TAIL_CUT_MARK.len() + TAIL_MAX_BYTES);
         assert_eq!(tail.start_line, 1);
 
-        // Exactly the cap is kept whole; one byte over is cut and marked.
+        // A log of exactly the cap is kept whole. One byte more is cut and marked.
         let log = "y".repeat(TAIL_MAX_BYTES);
         let tail = tail_of_bytes(log.as_bytes(), 1000);
         assert_eq!((tail.text.as_str(), tail.start_line), (log.as_str(), 1));
@@ -621,8 +625,8 @@ mod tests {
         assert_eq!(tail.text.len(), TAIL_CUT_MARK.len() + TAIL_MAX_BYTES);
         assert!(tail.text.starts_with(TAIL_CUT_MARK));
 
-        // The n-th break found, and the tail after it still over the cap:
-        // cut inside its first line, which is line 2.
+        // The tail of the asked 2 lines is over the cap, so it is cut inside
+        // its first line, which is line 2.
         let log = format!("a\n{}\nc\n", "b".repeat(TAIL_MAX_BYTES + 100));
         let tail = tail_of_bytes(log.as_bytes(), 2);
         assert!(tail.text.starts_with(TAIL_CUT_MARK), "the cut is marked");
@@ -651,16 +655,16 @@ mod tests {
             );
             assert!(text.starts_with("line 1501\n") && text.ends_with("line 2500"));
         }
-        // Fewer asked: those.
+        // A request for fewer lines gets that number.
         let (out, stats) = streamed(log.as_bytes(), 3);
         assert_eq!(out, b"line 2498\nline 2499\nline 2500");
         assert_eq!((stats.start_line, stats.lines), (2498, 3));
     }
 
-    /// A streamed tail is at most 256 KiB: a cut inside a line resumes at a
-    /// char boundary and is marked; one at a break keeps whole lines. The
-    /// same cut [`read_tail_at`] makes, and a cap of the caller's own never
-    /// goes past it.
+    /// A streamed tail is at most 256 KiB, even when the caller gives a higher
+    /// cap, and is cut as [`read_tail_at`] cuts it. A cut inside a line
+    /// continues at a char boundary and is marked. A cut at a line break keeps
+    /// whole lines.
     #[test]
     fn tail_byte_cap_256k() {
         let line = "€".repeat(340);
@@ -695,13 +699,14 @@ mod tests {
         assert_eq!(out, format!("{TAIL_CUT_MARK}{}", "z".repeat(16)).as_bytes());
     }
 
-    /// I8: [`read_tail_at`] holds the tail, never the log. Over a 4 MiB log,
-    /// with the line cap binding (64-byte lines) and with the byte cap
-    /// binding (1 KiB lines): the backward pass reads at most
-    /// [`TAIL_MAX_BYTES`] + one [`TAIL_CHUNK`] from the end, the count pass
-    /// reads the head before the tail once, and no read asks for more than
-    /// [`COUNT_CHUNK`] at a time — so what is in memory at once is bounded
-    /// by the caps, whatever the log's size.
+    /// [`read_tail_at`] holds the tail in memory, never the whole log. The test
+    /// uses 4 MiB logs: one that reaches the line cap (64-byte lines) and one
+    /// that reaches the byte cap (1 KiB lines).
+    ///
+    /// The backward pass reads at most [`TAIL_MAX_BYTES`] plus one
+    /// [`TAIL_CHUNK`] from the end. The count pass reads the part before the
+    /// tail once. No read asks for more than [`COUNT_CHUNK`]. So the caps limit
+    /// the memory, whatever the size of the log.
     #[test]
     fn read_tail_at_holds_the_tail_not_the_log() {
         const LOG_BYTES: usize = 4 * 1024 * 1024;
@@ -723,8 +728,8 @@ mod tests {
                 TAIL_LINES_CAP,
             )
             .expect("tail");
-            // The backward pass stops far short of the start of a 4 MiB log;
-            // the count pass starts at 0 and climbs.
+            // The backward pass stops long before the start of a 4 MiB log. The
+            // count pass starts at 0 and goes up.
             let back = reads.iter().position(|r| r.0 == 0).expect("a count pass");
             let (backward, count) = reads.split_at(back);
             let backward_bytes: usize = backward.iter().map(|r| r.1).sum();
@@ -751,8 +756,8 @@ mod tests {
         }
     }
 
-    /// The streamed tail is the text [`read_tail_at`] gives, for logs at the
-    /// edges: empty, no final break, one line, blank lines.
+    /// The streamed tail is the text that [`read_tail_at`] gives. The logs are
+    /// edge cases: empty, no final line break, one line, blank lines.
     #[test]
     fn stream_tail_matches_read_tail_at() {
         for (log, n) in [
@@ -794,7 +799,8 @@ mod tests {
         }
     }
 
-    /// The fill-id reading rule (P28), every row of it.
+    /// Every case that the docs of [`open_tail`] list, except an unreadable
+    /// file.
     #[test]
     fn open_tail_reads_the_fill_id() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -832,8 +838,8 @@ mod tests {
         ));
     }
 
-    /// `read_tail` gives the record's own log as text, its in-memory tail
-    /// first, and nothing for another fill's log or a cleared slot.
+    /// `read_tail` prefers the record's tail in memory, then reads the record's
+    /// own log. It gives nothing when the slot was filled again or cleared.
     #[test]
     fn read_tail_reads_only_the_records_own_log() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -854,9 +860,9 @@ mod tests {
         assert_eq!(read_tail(&mine, 2, 100), None, "cleared");
     }
 
-    /// `diagnostic.json` round-trips without the slot's own files, keeping
-    /// what failed after the exit, and reads as none under an unknown
-    /// version or for another fill.
+    /// `diagnostic.json` survives a round trip without the slot's own files, but
+    /// with what failed after the exit. With an unknown version, or the ID of
+    /// another fill, it reads as none.
     #[test]
     fn diagnostic_reads_only_its_own_fill_and_version() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -875,8 +881,8 @@ mod tests {
         assert_eq!(back.left_behind, None);
         assert_eq!(back.diagnostic, rec.diagnostic);
 
-        // What failed after the exit is kept, frame by frame; the slot's
-        // own files are not.
+        // What failed after the exit is kept, frame by frame. The paths of the
+        // slot's own files are not.
         let not_kept: Vec<String> = vec!["create output tar".into(), "Not a directory".into()];
         let not_written = crate::events::FixesData::NotWritten {
             reason: "an in_place source changed while the target ran".into(),

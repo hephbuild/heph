@@ -400,8 +400,8 @@ fn dashboard_lists_every_state() {
     assert_eq!(counts.all(), 8);
 }
 
-/// All reads running, waiting, failed, recently finished (newest first),
-/// pending — and a frame is the same as the one before it.
+/// All lists running, waiting, failed, recently finished (newest first),
+/// then pending. With no new event, a frame is the same as the one before it.
 #[test]
 fn all_tab_activity_order() {
     let mut events = every_state();
@@ -446,8 +446,7 @@ fn all_tab_activity_order() {
 }
 
 /// A Pending row says what the wait event carried, in the words of
-/// `admission_wait_text`, and a
-/// lock held by another heph names its session.
+/// `admission_wait_text`. A lock held by another heph names its session.
 #[test]
 fn wait_text_is_the_shared_formatter_pending_row() {
     let yielding = YieldingToData {
@@ -485,8 +484,8 @@ fn wait_text_is_the_shared_formatter_pending_row() {
             "{words:?} vs {expected}"
         );
         assert_eq!(words.waited_ms, 41_000);
-        // The row's LAST LINE is the formatter's words less the elapsed
-        // time, which the TIME column shows: the time once per row.
+        // The row's LAST LINE is the formatter's words without the elapsed
+        // time. The TIME column shows it, so a row has the time once.
         assert_eq!(
             words.row_detail,
             words.detail.replacen(", 41s)", ")", 1),
@@ -566,8 +565,8 @@ fn wait_text_is_the_shared_formatter_pending_row() {
     );
 }
 
-/// A run that timed out is a failed root, ✗, its phase `timed out 10m`;
-/// no state of its own.
+/// A run that timed out is a failed root, ✗, with the phase
+/// `timed out 10m`. It has no state of its own.
 #[test]
 fn timed_out_root_reads_as_failure_failed_tab() {
     let s = fold(&[
@@ -635,10 +634,10 @@ fn op(addr: &str, kind: &str) -> BuildEventKind {
     }
 }
 
-/// A wait for a cache credential blocks its row, in words, is a bar of its
-/// timeline and a wait of the session (never a running target of it), takes
-/// the spotlight once it is long, and runs nothing; its end clears all of it
-/// but the bar.
+/// A wait for a cache credential blocks its row, in words, and runs nothing.
+/// It is a bar of the target's timeline and a wait of the session, never a
+/// running target of it. Once it is long, it takes the spotlight. Its end
+/// clears all of this but the bar.
 #[test]
 fn a_credential_wait_shows_as_a_wait() {
     let wait_start = BuildEventKind::RemoteCacheCredentialWaitStart {
@@ -694,9 +693,9 @@ fn a_credential_wait_shows_as_a_wait() {
     assert_eq!(snap.counts.executed, 0);
 }
 
-/// The snapshot's credential waits: sorted and capped with their full count,
-/// one `waiting` entry for a target in two waits, and a target with an open
-/// op that waits is not counted as running unblocked.
+/// The snapshot's credential waits are sorted, and capped with their full
+/// count. A target in two waits has one `waiting` entry. A target with an
+/// open op that waits is not counted as running unblocked.
 #[test]
 fn snapshot_lists_credential_waits() {
     let wait = |addr: &str| BuildEventKind::RemoteCacheCredentialWaitStart {
@@ -885,11 +884,11 @@ fn file(path: &str, size: u64) -> OutputFile {
     }
 }
 
-/// A drag in the Log tab selects in the whole held log, its pane under the
-/// failure's status rows and from past the line numbers: the doc's area is
-/// the rows the frame drew the log on, its top the row on top of them. A
-/// press on the line numbers, the header or the status rows gets none.
-/// Left scrolled by the drag, the pane stays there, no longer following.
+/// A drag in the Log tab selects in the whole held log. The selectable area
+/// is the rows the frame drew the log on: under the failure's status rows,
+/// and right of the line numbers. Its top is the first log row on screen. A
+/// press on the line numbers, the header or the status rows selects nothing.
+/// A pane the drag scrolled stays where it is and stops following.
 #[test]
 fn a_drag_in_the_log_tab_selects_in_the_whole_log() {
     use ratatui::layout::Position;
@@ -944,9 +943,9 @@ fn a_drag_in_the_log_tab_selects_in_the_whole_log() {
     assert!(f[first].ends_with(" line6"), "{f:#?}");
 }
 
-/// A drag in Outputs (and Overview, the same path) selects in the whole
-/// body, scrolled where the frame drew it; a drag that scrolled it leaves
-/// it there.
+/// A drag in Outputs selects in the whole body, scrolled where the frame
+/// drew it. A drag that scrolled it leaves it there. Overview takes the same
+/// code path.
 #[test]
 fn a_drag_in_outputs_selects_in_the_whole_body() {
     use ratatui::layout::Position;
@@ -990,10 +989,11 @@ fn a_drag_in_outputs_selects_in_the_whole_body() {
     assert_eq!(f[top], row(10));
 }
 
-/// Outputs lists a finished target's groups with each file's path and size
-/// and the group's hash on its first row, folding past three files (Enter expands, Enter again folds); a cache
-/// hit shows the restored list; a running target only its declared group
-/// names; a failed one what its slot kept, or that the run failed.
+/// Outputs lists a finished target's groups with each file's path and size,
+/// and the group's hash on its first row. A group folds past three files
+/// (Enter expands, Enter again folds). A cache hit shows the restored list. A
+/// running target shows only its declared group names. A failed one shows
+/// what its slot kept, or that the run failed.
 #[test]
 fn outputs_tab_by_group() {
     let mut declared = exec("//o:run");
@@ -1268,9 +1268,8 @@ fn overview_resources_only_for_a_run() {
     }
 }
 
-/// I9: a stream whose failure, log, outputs and unavailable texts name
-/// heph's home: no dashboard tab, LAST LINE column or target screen shows
-/// it.
+/// The failure, log, outputs and unavailable texts of this stream name
+/// heph's home. No dashboard tab, LAST LINE column or target screen shows it.
 #[test]
 fn no_home_path_on_any_screen_dashboard_and_target() {
     let home = "/home/u/.heph";
@@ -1379,12 +1378,9 @@ fn no_home_path_on_any_screen_dashboard_and_target() {
     assert!(!all.contains("/home/u"), "{all}");
 }
 
-/// Target screens never read on the frame's thread: the log and the
-/// outputs are read by the screen's own thread, and a frame only takes
-/// what it found.
 /// The Log tab of a run on a driver that does not stream its log says so
-/// while it runs, and shows the log once the run ends: the tab asks again
-/// when the row's state moves on.
+/// while it runs. It shows the log once the run ends, because the tab asks
+/// again when the row's state changes.
 #[test]
 fn log_tab_says_a_driver_does_not_stream_its_log_until_the_run_ends() {
     let running = [at(0, start("//n:a")), at(0, exec("//n:a"))];
@@ -1430,10 +1426,10 @@ fn failed_without_status(addr: &str, error: &str) -> BuildEventKind {
 }
 
 /// The Log tab shows a failure's whole error when no exit status explains
-/// it, wrapped rather than cut to the status line's reason, and says no log
-/// was kept rather than that the target has not run. It was told only by
-/// the end-of-run report. A failure its exit status explains shows its log
-/// alone: the log is the story.
+/// it, wrapped rather than cut to the status line's reason. It says no log
+/// was kept rather than that the target has not run. Without this, only the
+/// end-of-run report shows the whole error. A failure its exit status
+/// explains shows its log alone, because the log says what went wrong.
 #[test]
 fn log_tab_shows_the_whole_error_of_a_failure_no_exit_status_explains() {
     let wide = "#".repeat(300);
@@ -1478,9 +1474,9 @@ fn log_tab_shows_the_whole_error_of_a_failure_no_exit_status_explains() {
     assert!(!f.iter().any(|l| l.contains("execute //e:ran")), "{f:#?}");
 }
 
-/// An error longer than half the Log tab's body is cut there, the last row
-/// saying how much was left out and where the rest is: the log keeps the
-/// other half.
+/// An error longer than half the Log tab's body is cut there, so that the
+/// log keeps the other half. The last row says how much was left out and
+/// where the rest is.
 #[test]
 fn log_tab_cuts_a_long_error_to_half_the_body() {
     let error = (0..100)
@@ -1505,6 +1501,8 @@ fn log_tab_cuts_a_long_error_to_half_the_body() {
     );
 }
 
+/// Target screens never read on the frame's thread. The screen's own thread
+/// reads the log and the outputs, and a frame only takes what it found.
 #[test]
 fn frame_does_no_io_target_screens() {
     let s = fold(&[
@@ -1629,7 +1627,8 @@ fn mouse_view() -> crate::tui::TuiProgressView {
 
 /// Clicks do what the keys do, on the element the last frame drew there:
 /// each dashboard tab, a row (once selects, again opens), the target tabs,
-/// the breadcrumb, a folded output group; after a resize, the new layout.
+/// the breadcrumb, a folded output group. After a resize, a click reads the
+/// new layout.
 /// No click anywhere resolves an approval.
 #[test]
 fn mouse_clicks_hit_the_drawn_element() {
@@ -1717,9 +1716,9 @@ fn mouse_clicks_hit_the_drawn_element() {
 }
 
 /// No click anywhere decides an approval: a pending request survives a
-/// click on every cell of every screen the clicks reach (its ✦ row opens
-/// the approval view, whose breadcrumb goes back), and a row under the ✦
-/// row that leads All is hit where it is drawn.
+/// click on every cell of every screen the clicks reach. Its ✦ row opens the
+/// approval view, whose breadcrumb goes back. The ✦ row is the first of All,
+/// and a row under it is hit where it is drawn.
 #[test]
 fn mouse_clicks_never_decide_an_approval() {
     use crate::tui::app::TUIAppView;
@@ -1760,8 +1759,8 @@ fn mouse_clicks_never_decide_an_approval() {
     drop(ticket);
 }
 
-/// The wheel scrolls the list with the selection kept on screen, and the
-/// Log; up in a following Log stops following, down leaves it following.
+/// The wheel scrolls the Log, and the list with the selection kept on
+/// screen. Up in a following Log stops following, down leaves it following.
 #[test]
 fn wheel_scrolls_and_stops_following() {
     // The list: 40 pending targets in a 14-row frame.

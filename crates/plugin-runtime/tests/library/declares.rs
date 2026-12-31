@@ -1,6 +1,6 @@
-//! What a component says of itself as the plugin is created, where heph can do without it: a panic, or
-//! an answer that no message can hold, is an error in heph's log, and the plugin starts. The components
-//! are those of `fixture/declares.rs`.
+//! What a component says of itself as the plugin is created, where heph can do without the answer. A
+//! panic, or an answer that no message can hold, becomes an error in heph's log, and the plugin starts.
+//! The components are those of `fixture/declares.rs`.
 
 use super::features::told;
 use super::runs::ran_by;
@@ -9,8 +9,8 @@ use super::*;
 use hplugin::credential::source::{Acquired, LoginRequest};
 use hplugin::driver::HostPath;
 
-/// Loads the plugin `name`, which has to leave the one line in heph's log that says of its component
-/// what `during` begins with.
+/// Loads the plugin `name`, and checks that it leaves one error in heph's log: `during`, with the names of
+/// the plugin and its component.
 #[track_caller]
 fn loaded_telling(name: &str, during: &str) -> Loaded {
     listen();
@@ -38,7 +38,7 @@ fn unsent(kind: &str, name: &str, at: &str) -> String {
     )
 }
 
-/// It says the rest, and gives targets.
+/// heph still gets its other answers, and can ask it for targets.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_provider_that_fails_to_describe_itself_starts() {
     for (name, at, schema, args) in [
@@ -63,11 +63,11 @@ async fn a_provider_that_fails_to_describe_itself_starts() {
     }
 }
 
-/// It says the rest, and runs. What it says of a run is what heph takes of a driver that says nothing,
-/// and the run keeps to that: it does not ask again.
+/// heph still gets its other answers, and the driver runs. In place of the failed answer heph takes the
+/// default of a driver that says nothing. The run uses that default and does not ask the driver again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_driver_that_fails_to_describe_itself_starts() {
-    // Its options, `streams_log`, `arms_run_clock` and `forwards_transitive`.
+    // The number of its options, then `streams_log`, `arms_run_clock` and `forwards_transitive`.
     for (name, at, says) in [
         ("driver_panics_in_schema", "schema", (0, false, true, true)),
         ("driver_missays_schema", "schema", (0, false, true, true)),
@@ -105,8 +105,8 @@ async fn a_driver_that_fails_to_describe_itself_starts() {
     }
 }
 
-/// It obtains credentials. heph takes it that it signs in, so whoever asks for that sees the panic, and
-/// not a source without a sign-in.
+/// The source still obtains credentials. heph assumes that it has a sign-in, so a user who asks for one
+/// sees the panic, and not a source without a sign-in.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_source_that_panics_in_its_sign_in_starts() {
     let name = "source_panics_in_sign_in";

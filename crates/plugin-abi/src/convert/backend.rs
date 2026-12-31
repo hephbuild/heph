@@ -255,8 +255,8 @@ fn failure_as(error: &anyhow::Error, message: pb::Error) -> pb::BackendFailure {
     }
 }
 
-/// An error whatever is in the message, so what is wrong with it is said
-/// around what it does say, and never in its place.
+/// The result is an error whatever is in the message. So a fault of the message
+/// is added around the error that it holds, and never replaces it.
 fn failure_from_pb(
     f: pb::BackendFailure,
     read: impl FnOnce(pb::Error) -> anyhow::Error,
@@ -315,9 +315,9 @@ pub fn material_reply_from_pb(
     } = r;
     match required(outcome, "MaterialReply.outcome")? {
         Outcome::Material(material) => Ok(*material),
-        // A frame around the failure: a store's library that is handed this
-        // as a `Box<dyn Error>` loses the type of the outermost link, and the
-        // kind has to come back out of it.
+        // A frame goes around the failure. A store's library that gets this as a
+        // `Box<dyn Error>` loses the type of the outermost link, and the kind
+        // must still be found.
         Outcome::Failure(f) => Err(failure_from_pb(*f, |error| from_message(error, features))
             .context("the host's answer to material")),
     }
@@ -673,8 +673,8 @@ pub fn list_names_reply_to_pb(
     }
 }
 
-/// The names as the store has them, also one that heph gave to no object:
-/// others can write there, and it is no reason to lose the rest.
+/// The names as the store has them, even a name that heph gives to no object.
+/// Others can write to the store, and one such name must not fail the listing.
 pub fn list_names_reply_from_pb(
     r: pb::ListNamesReply,
     from: From<'_>,

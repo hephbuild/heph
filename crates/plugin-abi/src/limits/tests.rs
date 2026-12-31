@@ -1,13 +1,13 @@
-//! The table against `protocol/limits.txt`, the comments of `proto/protocol`, the decoder and heph's own
-//! numbers.
+//! Checks the table against `protocol/limits.txt`, the comments of `proto/protocol`, the decoder and
+//! heph's own numbers.
 
 use super::*;
 use crate::protocol::pb;
 use buffa::Message as _;
 
-/// The table as text, so that no change to a number, or to who holds it, goes unseen. A line changes
-/// only as its `later` allows; a line that goes, or a new one that heph refuses over, is a break.
-/// The failure prints the new text as `left`.
+/// The table as text, so that a reviewer sees every change to a number, or to who holds it. A line
+/// changes only as its `later` allows. To remove a line, or to add one over which heph refuses, breaks
+/// the protocol. The failure prints the new text as `left`.
 #[test]
 fn limits_golden() {
     let text: String = LIMITS
@@ -32,7 +32,8 @@ fn comments(file: &str) -> String {
     words.join(" ")
 }
 
-/// A plugin author reads a limit in the comments: they have its words, and those the table's number.
+/// A plugin author reads a limit in the comments. So the comments must have the words that the table
+/// gives for it, and those words must have the table's number.
 #[test]
 fn comments_have_the_values() {
     for limit in LIMITS {
@@ -65,7 +66,7 @@ fn comments_have_the_values() {
     }
 }
 
-/// `depth` lists in one another, or maps.
+/// `depth` lists, or maps, nested in one another.
 fn nested(depth: usize, list: bool) -> pb::Value {
     let mut value = pb::Value::default();
     for _ in 0..depth {
@@ -116,7 +117,7 @@ fn decode_options_take_a_def_with_many_inputs() {
     assert_eq!(back.inputs.len(), 200_000);
 }
 
-/// heph's own code has these numbers too: they are the same.
+/// heph's own code has these numbers too, and they must be the same.
 #[test]
 fn heph_holds_the_same_numbers() {
     use hcore::{capacity, diagnostic};

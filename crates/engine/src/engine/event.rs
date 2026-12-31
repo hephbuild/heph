@@ -1,51 +1,42 @@
-//! Build-progress event stream emitted by the engine core.
+//! The build-progress events that the engine emits.
 //!
-//! Events are serde-serializable and transport-ready for a future client/server
-//! process split. Most carry the target address as a `String` (`//pkg:name`);
-//! a failure's end (`ResultEnd`'s `addr`, `FileFailed`'s `entry`) carries the
-//! typed `Addr`, which serializes as that same canonical string. The server
-//! (engine) stamps every event with a wall-clock timestamp at emit time
-//! (`at_unix_ms`), so elapsed times stay correct even when the client and
-//! server are split across a channel.
+//! Events serialize with serde, so that a client in another process could read
+//! them. Most carry the target address as a `String` (`//pkg:name`). A failure's
+//! end (`ResultEnd`'s `addr`, `FileFailed`'s `entry`) carries the typed `Addr`,
+//! which serializes as that same canonical string. The engine stamps every event
+//! with a wall-clock timestamp when it emits it (`at_unix_ms`), so elapsed times
+//! stay correct even when the reader is at the other end of a channel.
 
 use crate::engine::request_state::{RequestState, RequestStateData};
 use std::future::Future;
 use std::sync::Arc;
 
-// Event types moved to `heph-core::events` (shared by the TUI + telemetry
-// without an engine dep); re-exported so `engine::event::BuildEventKind` etc.
-// keep resolving. `emit_scope` stays here — it needs `RequestState`.
+// The event types live in `hcore::events`, so that the TUI and telemetry can use
+// them without a dependency on the engine. `emit_scope` is here because it needs
+// `RequestState`.
 pub use hcore::events::{
     BuildEvent, BuildEventKind, EventReceiver, EventSender, FetchScope, now_unix_ms,
 };
 
-/// Internal drop-guard so the `*End` event fires on early-return (`?`) **and** on
-/// cancellation (the awaited future is dropped mid-flight). Once armed, the guard
-/// emits exactly one end event when dropped.
-///
-/// Holds the shared [`RequestStateData`] (not just the event channel) so the end
-/// event fans out to registered hooks too — an out-of-process hook (e.g. the GHA
-/// status plugin) must see `ResultEnd`/`ExecuteEnd`, or every count it tallies
-/// against paired scopes reads zero.
 /// What a failing scope knows about its failure, beyond the flattened message.
 ///
-/// Extracted once at the emit site by downcasting, so consumers never have to
-/// re-derive it from prose. Before this existed the GHA reporter told a root
-/// failure from collateral damage by searching the message for
-/// `"dependency failed (root: …)"` — a string sniff of a `Display` impl, which
-/// breaks the moment that wording changes.
+/// The emit site extracts it once, by downcasting. Without it, a consumer would
+/// have to search the message, for example for `dependency failed (root: …)` to
+/// tell a root failure from its dependents. Such a search breaks when the
+/// wording changes.
 #[derive(Debug, Default, Clone)]
 pub struct ErrorDetail {
-    /// `format!("{e:#}")` — the whole cause chain on one line.
+    /// The cause chain on one line, without the engine's stage frames and the
+    /// empty frames.
     pub message: String,
     /// The root, when this target failed only because a dependency did.
-    /// Never read off the chain ([`from_error`](Self::from_error) leaves it
-    /// `None`): the result scope fills it from the failure classifier, the
-    /// one rule that also decides what the run records as a root.
+    /// [`from_error`](Self::from_error) leaves it `None`, because the chain does
+    /// not decide it. The result scope fills it from the failure classifier,
+    /// which also decides what the run records as a root.
     pub upstream_of: Option<String>,
-    /// The subprocess's exit status, spelled by `Exit`'s `Display` whenever
-    /// the driver reported it structured (in-process or across the seam), so
-    /// both spell it alike; else the driver's own text.
+    /// The subprocess's exit status. When the driver reported a structured
+    /// status, in process or from a loaded plugin, `Exit`'s `Display` writes it,
+    /// so both read alike. Otherwise it is the driver's own text.
     pub exit_status: Option<String>,
     /// The code the subprocess exited with: `None` for a signal, or when the
     /// driver reported no structured status.
@@ -55,50 +46,51 @@ pub struct ErrorDetail {
     /// chain).
     pub timed_out: Option<hcore::events::TimedOutData>,
     /// A [`CancelledError`](hplugin::error::CancelledError) is on the chain.
-    /// Not the whole answer to "was this a stop": a driver may report one as
-    /// a bare `cancelled` of its own, which only the request's token tells
-    /// apart ([`RequestState::end_is_cancelled`]).
+    /// This alone does not say whether the run was stopped: a driver may report
+    /// a stop as a bare `cancelled` of its own, which only the request's token
+    /// tells apart ([`RequestState::end_is_cancelled`]).
     ///
     /// [`RequestState::end_is_cancelled`]: crate::engine::request_state::RequestState::end_is_cancelled
     pub cancelled: bool,
     /// A [`FailureSlot`](crate::engine::failure_slot::FailureSlot) is on the
-    /// chain: `execute` already decided this run *failed* and kept it, so a
-    /// cancel landing after that decision (fail-fast reaping another root)
-    /// does not turn it into a stop.
+    /// chain: `execute` already decided that this run *failed*, and kept it. A
+    /// cancel after that decision, such as fail-fast on another root, does not
+    /// turn the failure into a stop.
     pub kept: bool,
-    /// What the run left in its failure slot (the log's path, the sandbox's
-    /// fate, `out/`, the write-back): `ResultEnd`'s `left_behind`, before it
-    /// learns whether the log can be read. Paths and clones off the slot on
-    /// the chain, no IO.
+    /// What the run left in its failure slot: the log's path, what became of
+    /// the sandbox, `out/` and the write-back. It becomes `ResultEnd`'s
+    /// `left_behind`, which also says whether the log can be read. It is copied
+    /// from the slot on the chain, without IO.
     pub left_behind: Option<hcore::events::LeftBehindData>,
-    /// The run's output streamed to a terminal (the slot's, or the recorded
-    /// failure's, on the chain). `ResultEnd` carries no log tail (P13): a
-    /// reader of the end learns this from its `failure` record's `streamed`.
+    /// The run's output streamed to a terminal, as the slot or the recorded
+    /// failure on the chain says. `ResultEnd` carries no log tail, so a reader
+    /// of the end learns this from `streamed` in its `failure` record.
     pub streamed: bool,
 }
 
 impl ErrorDetail {
     /// Pull the structured detail out of an error chain.
     ///
-    /// Every field is optional because every one of them is genuinely absent for
-    /// some failures: a target can fail before it ever starts a process, and an
-    /// internal engine error is neither upstream damage nor a subprocess.
+    /// Some failures have none of the optional fields: a target can fail before
+    /// it starts a process, and an internal engine error comes from neither a
+    /// dependency nor a subprocess.
     pub fn from_error(e: &anyhow::Error) -> Self {
         use hplugin::error::TargetFailure;
         let slot =
             hcore::hmemoizer::downcast_chain_ref::<crate::engine::failure_slot::FailureSlot>(e);
         let mut d = Self {
-            // The cause as the user reads it: the diagnostic when one rides
-            // the chain, else its frames with the engine's stage frames
-            // (`execute //p:t`) and empty-`Display` frames (a failure's
-            // artifacts) left out. `chain_message` is for `debug!`.
+            // The cause as the user reads it: the diagnostic when the chain
+            // has one, else the chain's frames. The engine's stage frames
+            // (`execute //p:t`) and the frames with an empty `Display` (a
+            // failure's artifacts) are left out. `chain_message` is for
+            // `debug!`.
             message: hplugin::diagnostic::cause_frames(e).join(": "),
             cancelled: hplugin::error::is_cancelled(e),
             kept: slot.is_some(),
             streamed: crate::engine::failure_slot::RunStreamed::on(e),
             left_behind: slot.map(|s| hcore::events::LeftBehindData {
-                // So a reader of an end with no record reads this fill of
-                // the slot, never a newer run's (U26).
+                // With this id, a reader of an end with no record reads the
+                // log of this run, never the log of a newer one.
                 log_fill_id: s.fill_id.clone(),
                 ..hplugin::error::left_behind(
                     s.log.as_ref(),
@@ -110,22 +102,22 @@ impl ErrorDetail {
             }),
             ..Self::default()
         };
-        // Another request's recorded failure, surfaced at its top: its
-        // record says whether its run streamed. The log itself is never
-        // read here: `ResultEnd` carries the record's reference (P13).
+        // A recorded failure of another request says whether its run streamed.
+        // The log itself is never read here: `ResultEnd` carries only the
+        // record's reference to it.
         let surfaced = hcore::hmemoizer::downcast_chain_ref::<TargetFailure>(e);
         if let Some(t) = surfaced {
             d.streamed |= t.streamed;
         }
-        // Through the memoizer's shared wrappers: a run's own failure reaches
-        // `ResultEnd` from the `execute` memoizer, so its `ProcessFailed` and
-        // the slot `execute` filled sit behind a `SharedAnyhow` a plain chain
-        // walk stops at.
-        // A cdylib driver's failure crosses the seam as `RemoteProcessFailed`,
-        // whose status is structured. A structured status is spelled by
-        // `Exit`'s one `Display` on both paths (std would add a signal's name
-        // and `(core dumped)`, which the wire does not carry); only a driver
-        // that reports none keeps its own text.
+        // `exit_of` looks through the memoizer's shared wrappers. A run's own
+        // failure reaches `ResultEnd` from the `execute` memoizer, so its
+        // `ProcessFailed` and its slot are behind a `SharedAnyhow`, where a
+        // plain walk of the chain stops.
+        // The failure of a loaded plugin's driver arrives as
+        // `RemoteProcessFailed`, whose status is structured. `Exit`'s `Display`
+        // writes a structured status on both paths: std would add a signal's
+        // name and `(core dumped)`, which the plugin protocol does not carry.
+        // Only a driver that reports no structured status keeps its own text.
         let (exit, local) = crate::engine::failure_record::exit_of(e);
         d.exit_status = match exit {
             Some(x) => Some(x.to_string()),
@@ -135,15 +127,15 @@ impl ErrorDetail {
             Some(hcore::process::Exit::Code(c)) => Some(c),
             _ => None,
         };
-        // Through the memoizer's shared wrappers too.
+        // `timed_out` looks through the memoizer's shared wrappers too.
         if let Some(t) = crate::engine::run_timeout::timed_out(e) {
             d.timed_out = Some(hcore::events::TimedOutData {
                 timeout_ms: t.timeout.as_millis(),
                 abandoned: t.abandoned_after.is_some(),
             });
         }
-        // A surfaced failure holds no chain (D7b): what the chain did not
-        // say, its record does.
+        // A recorded failure holds no chain, so its record gives what the chain
+        // did not.
         if let Some(record) = surfaced.map(|t| &t.record) {
             if d.exit_status.is_none()
                 && let Some(x) = &record.exit
@@ -158,12 +150,12 @@ impl ErrorDetail {
         d
     }
 
-    /// [`from_error`](Self::from_error) for an event: its message, and how
-    /// its process ended, which can be a driver's own words, scrubbed of
-    /// every secret heph knows and within the message cap
-    /// ([`RequestStateData::scrub_event_text`], I7). Every detail an event
-    /// carries is built here: the event reaches `events.ndjson`, the session
-    /// store and hook plugins.
+    /// [`from_error`](Self::from_error) for an event. The message and the exit
+    /// status, which can be a driver's own words, are scrubbed of every secret
+    /// heph knows and cut to the message cap
+    /// ([`RequestStateData::scrub_event_text`]). An event reaches
+    /// `events.ndjson`, the session store and hook plugins, so every detail
+    /// that an event carries must be built here.
     pub(crate) fn for_event(e: &anyhow::Error, data: &RequestStateData) -> Self {
         let mut d = Self::from_error(e);
         d.message = data.scrub_event_text(&d.message);
@@ -171,10 +163,10 @@ impl ErrorDetail {
         d
     }
 
-    /// Just the flattened message, for the scopes whose end events carry only
-    /// that (`ExecuteEnd`, the cache spans). Structured detail is surfaced on
-    /// `ResultEnd`, which is where a consumer reports a target's outcome; the
-    /// inner spans would only duplicate it.
+    /// Only the flattened message, for the scopes whose end events carry nothing
+    /// more (`ExecuteEnd`, the cache spans). The structured detail is on
+    /// `ResultEnd`, from which a consumer reports a target's outcome. The inner
+    /// spans would only duplicate it.
     pub fn into_message(self) -> String {
         self.message
     }
@@ -183,9 +175,9 @@ impl ErrorDetail {
 /// How the body of a scope went, by the time the scope's end is built.
 #[derive(Debug, Default)]
 pub enum ScopeEnd {
-    /// It never returned: whoever awaited the scope dropped it, because it
-    /// went on without it or was dropped in turn. It neither succeeded nor
-    /// failed.
+    /// The body never returned: the caller that awaited the scope dropped it,
+    /// because the caller went on without it or was itself dropped. The body
+    /// neither succeeded nor failed.
     #[default]
     Dropped,
     Ok,
@@ -193,12 +185,19 @@ pub enum ScopeEnd {
     Failed(Box<ErrorDetail>),
 }
 
-/// The error of a step that was stopped before it was done. It says nothing of
-/// how the target went: its `ResultEnd` does.
+/// The error of a step that was stopped before it was done. It does not say how
+/// the target went. The target's `ResultEnd` does.
 pub(crate) const STOPPED: &str = "stopped before its end";
 
-/// Emits the scope's end event when it drops, if `make_end` builds one: held
-/// in the scope's future, so the closure lives inline rather than boxed.
+/// Emits the scope's end event once, when it drops, if `make_end` builds one. So
+/// the event is also sent on an early return (`?`) and when the scope's future is
+/// dropped before it is done. The guard is held in that future, so the closure
+/// needs no box.
+///
+/// It holds the shared [`RequestStateData`], not only the event channel, so that
+/// the end event also reaches the registered hooks. A hook that counts pairs of
+/// start and end events, such as the GitHub Actions status plugin, would
+/// otherwise count none.
 struct EndGuard<K: Into<Option<BuildEventKind>>, M: FnOnce(ScopeEnd) -> K> {
     data: Option<Arc<RequestStateData>>,
     make_end: Option<M>,
@@ -221,16 +220,15 @@ impl<K: Into<Option<BuildEventKind>>, M: FnOnce(ScopeEnd) -> K> Drop for EndGuar
     }
 }
 
-/// Emit `start`, run `fut`, then emit `make_end(error)` on
-/// completion, early-return (`?`), or cancellation.
+/// Emit `start`, run `fut`, then emit `make_end(error)` when `fut` completes,
+/// fails or is cancelled.
 ///
-/// The end event is produced by an internal drop-guard armed before the await, so
-/// it fires even if `fut` is cancelled mid-await. `at_unix_ms` is stamped on both
-/// the start and end events. Call sites stay a single wrapping expression.
+/// A drop guard, armed before the await, emits the end event, so it is sent even
+/// if `fut` is cancelled during the await. Both events carry `at_unix_ms`.
 ///
-/// A scope that is dropped ends here with [`STOPPED`] as its error, so that
-/// nobody takes a step that was cut short for one that is done. One whose end
-/// says how a target went must not: see [`emit_scope_with`].
+/// A scope that is dropped ends here with [`STOPPED`] as its error, so that no
+/// reader takes a step that was stopped early for one that is done. A scope whose
+/// end says how a target went must use [`emit_scope_with`] instead.
 pub async fn emit_scope<T>(
     rs: &RequestState,
     start: BuildEventKind,
@@ -256,17 +254,22 @@ pub async fn emit_scope<T>(
     .await
 }
 
-/// [`emit_scope`], handing a failure to `on_error` before the end event is
-/// built. `on_error` returns the error the scope returns (the result scope
-/// classifies it there, so its end knows whether it won the culprit's claim)
-/// and, for an end that carries something only an await can learn, a future
-/// that leaves it where `make_end` reads it. The failure's detail is taken
-/// from the error as the body returned it, first, so a scope cancelled
-/// during that await still ends as the failure it was, without what the
-/// await would have added. `make_end` is told a scope that was dropped from
-/// one that succeeded ([`ScopeEnd`]). It may build none, for an end that is not
-/// one yet ([`RequestState::withhold_end`]), and `start` may be none, for the
-/// scope that goes on after it.
+/// [`emit_scope`], but it hands a failure to `on_error` before the end event is
+/// built.
+///
+/// `on_error` returns the error that the scope returns. The result scope
+/// classifies the error there, so its end knows whether it won the culprit's
+/// claim. `on_error` may also return a future, for an end that carries something
+/// only an await can learn. The future stores it where `make_end` reads it.
+///
+/// The failure's detail is taken first, from the error as the body returned it.
+/// So a scope that is cancelled during that await still ends as the failure it
+/// was, without what the await would have added.
+///
+/// [`ScopeEnd`] tells `make_end` whether the scope was dropped or succeeded.
+/// `make_end` may build no event, when the end has to be held back
+/// ([`RequestState::withhold_end`]). `start` may be none, for the scope that
+/// later continues a scope whose end was held back.
 pub async fn emit_scope_with<T, F: Future<Output = ()>, K: Into<Option<BuildEventKind>>>(
     rs: &RequestState,
     start: impl Into<Option<BuildEventKind>>,
@@ -283,8 +286,8 @@ pub async fn emit_scope_with<T, F: Future<Output = ()>, K: Into<Option<BuildEven
         end: ScopeEnd::Dropped,
         fetch: rs.fetch_scope(),
     };
-    // The guard stays armed if this is cancelled mid-await, and drops at
-    // return → emits *End.
+    // The guard emits the end event when it drops: at return, or when this
+    // future is cancelled during the await.
     match fut.await {
         Ok(v) => {
             guard.end = ScopeEnd::Ok;
@@ -348,9 +351,9 @@ mod tests {
     }
 
     /// A scope dropped while `on_error`'s future is pending still pairs its
-    /// Start with one End, and that End is the failure the body returned:
-    /// the detail is taken before the await, so the cancel loses only what
-    /// the await would have added.
+    /// start with one end, and that end is the failure the body returned. The
+    /// detail is taken before the await, so the cancel loses only what the
+    /// await would have added.
     #[tokio::test]
     async fn emit_scope_with_cancelled_during_on_error_still_ends() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -403,8 +406,8 @@ mod tests {
         Ok(())
     }
 
-    /// A step that is dropped before its end has not succeeded: a hook that
-    /// counts the runs that did would count it otherwise.
+    /// A step that is dropped before its end has not succeeded. Without this, a
+    /// hook that counts the successful runs would count it.
     #[tokio::test]
     async fn emit_scope_that_is_dropped_ends_as_stopped() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -437,9 +440,9 @@ mod tests {
         Ok(())
     }
 
-    /// The event's message is the cause as the user reads it: none of the
-    /// engine's stage frames (`execute //p:t`, `run`), and no empty frame
-    /// rendered as `: :`; the context a driver added stays.
+    /// The event's message is the cause as the user reads it. It has none of the
+    /// engine's stage frames (`execute //p:t`, `run`) and no empty frame, which
+    /// would read as `: :`. The context that a driver added stays.
     #[test]
     fn error_detail_message_leaves_out_stage_frames() {
         use hplugin::diagnostic::{Boundary, with_stage};

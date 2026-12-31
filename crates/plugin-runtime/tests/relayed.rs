@@ -1,7 +1,7 @@
-//! A plugin out of a real library, `fixture/plugin.rs`, behind a relay that is linked into this process
-//! and passes everything on.
+//! A plugin from a real library, `fixture/plugin.rs`, runs behind a relay. The relay is linked into this
+//! process and passes everything on.
 //!
-//! A binary of its own: a plugin that is linked in shares heph's statics.
+//! This test is a separate binary, because a plugin that is linked in shares heph's statics.
 
 use anyhow::{Context as _, anyhow};
 use hcore::htvalue::Value;
@@ -29,11 +29,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::runtime::Handle;
 
-/// The connections of [`PassesOn`] with its guests, by their names, for a test to close one.
+/// The connections of [`PassesOn`] with its guests, by the name of the guest. A test uses it to close one.
 static OPEN: Mutex<BTreeMap<String, Weak<Open>>> = Mutex::new(BTreeMap::new());
 type Open = Mutex<Option<Connection>>;
 
-/// Loads the library that a guest consists of. A guest `refuses` says no by itself.
+/// A relay that loads the library of its guest. For the guest `refuses` it answers with a refusal, as if
+/// the guest had refused this heph.
 struct PassesOn;
 
 #[async_trait]
@@ -79,12 +80,13 @@ impl Exported for Hosting {
     const SOFTWARE: &'static str = "hosting 1.2.3";
 }
 
-/// What cargo built of `fixture/plugin.rs`.
+/// The library that cargo built from `fixture/plugin.rs`.
 fn library() -> PathBuf {
     plugin_runtime::built::example("plugin-runtime", "host_fixture").expect("the library")
 }
 
-/// The library as the one asset of a plugin. It goes with heph's root for that plugin, and says so.
+/// The assets of one plugin: the library is the only one. This is dropped together with heph's root for
+/// that plugin, and then sends the plugin's name.
 struct Assets(&'static str, Sender<&'static str>);
 
 impl HostAssets for Assets {
@@ -108,7 +110,7 @@ impl Drop for Assets {
     }
 }
 
-/// heph's function `x.whose`, for one plugin: its name.
+/// heph's function `x.whose`, one for each plugin. It returns the name of the plugin that heph made it for.
 struct Whose(&'static str);
 
 #[async_trait]
@@ -121,7 +123,7 @@ impl PluginFn for Whose {
 struct Heph {
     home: tempfile::TempDir,
     ended: Sender<&'static str>,
-    /// Kept for the plugins, which have it weakly.
+    /// Keeps the registries alive, because the plugins hold only weak references to them.
     functions: Mutex<Vec<Arc<FunctionRegistry>>>,
 }
 
@@ -185,7 +187,7 @@ async fn called(plugin: &Loaded, name: &str, args: Vec<Value>) -> anyhow::Result
     outcome.map(|outcome| outcome.value().clone())
 }
 
-/// Whose functions of heph's the plugin calls.
+/// Asks `plugin` to call `x.whose`. The answer names the plugin whose heph functions it reaches.
 async fn whose(plugin: &Loaded) -> Value {
     let whose = ["x", "whose"].map(|it| Value::String(it.to_owned()));
     let whose = called(plugin, "relays", whose.into()).await;
@@ -196,7 +198,8 @@ fn text(text: &str) -> Value {
     Value::String(text.to_owned())
 }
 
-/// It has every kind and what the relay carries, and calls its own heph.
+/// Every kind of component works through the relay. Of the features, only those that the relay carries are
+/// on. The guest calls the heph functions that were made for it, not those of the host.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_real_plugin_runs_behind_a_relay() {
     let (heph, ends) = Heph::new();

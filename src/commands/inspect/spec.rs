@@ -18,8 +18,8 @@ use crate::tui::LogSink;
 
 /// What `inspect spec` prints: the engine's spec (`spec`, `provider`) and,
 /// beside it, the meta its provider returned (`doc`, `params`, `attach`,
-/// `endpoints`), in the shape `heph query --json` gives those fields. The meta
-/// is never part of `spec`: a driver does not see it (I1).
+/// `endpoints`). The meta has the shape `heph query --json` gives those fields.
+/// It is never part of `spec`, because a driver does not see it.
 #[derive(Serialize)]
 struct SpecView<'a> {
     #[serde(flatten)]
@@ -50,8 +50,8 @@ pub struct Args {
     pub addr: String,
     #[command(flatten)]
     pub dashboard: crate::commands::progress_app::DashboardArgs,
-    // JSON either way, with no field table: the shape follows the engine and
-    // is not stable (D11).
+    // The output is JSON with or without the flag. It has no field table,
+    // because the shape follows the engine and is not stable.
     #[command(flatten)]
     pub out: output::DocArgs,
 }

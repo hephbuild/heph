@@ -7,7 +7,7 @@ edition = "2024"
 workspace = true
 
 [features]
-# See `plugin`'s.
+# Only heph's own crates turn this on. `crates/plugin/Cargo.toml` explains it.
 in-tree = []
 
 [dependencies]

@@ -4,66 +4,55 @@
 //!
 //! A slot is `(module, toolchain, goos/goarch, variant)`. The module is the
 //! package's nearest `go.mod`, workspace-relative; the variant is
-//! `Factors::variant_id` — the whole factor set as one string, so no driver can
-//! key on its own subset of it.
+//! `Factors::variant_id`, the whole factor set as one string.
 //!
-//! That last part is not hypothetical. `go_golist` keyed on `build_tags` and
-//! `go_compile` deliberately did not, so every tagged variant had two caches and
-//! neither warmed the other. Both take the variant whole now.
+//! No driver can key on its own subset of the factors. If `go_golist` keyed on
+//! `build_tags` and `go_compile` did not, every tagged variant would have two
+//! caches, and neither would warm the other.
 //!
 //! # Why this is not sandbox-local
 //!
-//! Each `_golist` target used to get its own empty `GOCACHE` inside its sandbox.
-//! That is the hermetic default, and it is expensive twice over:
+//! An empty `GOCACHE` in each `_golist` sandbox is expensive in two ways:
 //!
-//! 1. `go list -e -test` must rebuild the standard library's *test* dependency
-//!    metadata from cold every time — ~0.35s of mostly-kernel work per package,
-//!    byte-for-byte identical for every package in the repo.
-//! 2. Populating and then tearing down that cache churns ~500 filesystem entries
-//!    per sandbox, and it is that churn — not CPU — that governs cold wall time.
+//! 1. `go list -e -test` rebuilds the metadata of the standard library's *test*
+//!    dependencies from cold every time. That is ~0.35s of mostly kernel work per
+//!    package, and the result is the same bytes for every package in the repo.
+//! 2. Filling and then deleting that cache creates and removes ~500 filesystem
+//!    entries per sandbox. This work, not CPU, sets the cold wall time.
 //!
-//! Measured on a 500-package corpus: 1945 `go list` invocations costing 778s of
-//! CPU (687s of it system time), against 15s for every `go tool compile`
-//! combined. Listing, not compiling, was the entire cold path.
+//! Measured on a 500-package corpus with a cache per sandbox: 1945 `go list`
+//! invocations cost 778s of CPU (687s of it system time). Every `go tool compile`
+//! together cost 15s.
 //!
-//! Point (2) is why pre-seeding a warm cache into each sandbox was not enough: it
-//! cut `go list` CPU by 60% and moved wall time by nothing at all (interleaved
-//! A/B: 217.3s vs 219.5s), because it merely swapped Go's compute for heph's
-//! `mkdir`/`link`/`unlink`. Only *not materializing a cache per sandbox* moves
-//! the number: 2.4x on the same corpus (205s -> 84s wall).
+//! Point (2) is why it does not help to copy a warm cache into each sandbox. That
+//! cut the CPU of `go list` by 60% but did not change wall time (interleaved A/B:
+//! 217.3s vs 219.5s): heph's `mkdir`/`link`/`unlink` took the place of Go's
+//! compute. One shared cache is 2.4x faster on the same corpus (205s -> 84s wall).
 //!
 //! # Why sharing it is sound
 //!
-//! Go's build cache is content-addressed and self-verifying: an entry is keyed by
+//! Go's build cache is content-addressed and self-verifying. An entry is keyed by
 //! an action ID derived from the full input set (tool build ID, source content,
-//! flags), and re-checked on read. A hit is provably the same answer as a miss,
-//! and an entry that does not apply is simply not found. Nothing one run writes
-//! here can change what a *different* run computes — only how fast it computes
-//! it. That is what `access = "shared"` asserts, and why the concurrency Go's own
-//! `go build -p N` already relies on is safe here.
+//! flags), and re-checked on read. A hit is the same answer as a miss, and an
+//! entry that does not apply is not found. What one run writes here can change
+//! only how fast a *different* run computes, never what it computes. That is what
+//! `access = "shared"` asserts. Concurrent use is safe too: Go's own
+//! `go build -p N` relies on it.
 //!
-//! # What replaced the hand-rolled version
+//! # Why the GOROOT path is not in the key
 //!
-//! This used to be `golist_gocache.rs`: a directory under the engine home, keyed
-//! by a hand-written struct, with no lock, no eviction, no remote, no visibility,
-//! and available to exactly one driver. It is now an ordinary `scratch` target,
-//! which supplies all of those.
+//! Go's action IDs incorporate the GOROOT path, but the slot's key does not hold
+//! it. A scratch declaration is resolved before the driver runs, and GOROOT is
+//! known only once the driver runs. The key does not need it:
 //!
-//! One deliberate difference. The old key included the resolved **GOROOT path**,
-//! because Go's action IDs incorporate it. A scratch declaration is resolved
-//! before the driver runs, and GOROOT is not known until it has — so the path is
-//! gone from the key, and that is an improvement rather than a loss:
-//!
-//! * Under `gotool: "host"`, GOROOT is a function of the Go version, which *is*
-//!   in the key. Nothing changes.
+//! * Under `gotool: "host"`, GOROOT is a function of the Go version.
 //! * Under a hermetic toolchain, the SDK stages at a **different absolute path in
-//!   every sandbox**, so the old key gave every sandbox its own slot and every
-//!   one of them fell back to cold. Dropping the path gives them one shared slot.
+//!   every sandbox**. With the path in the key, every sandbox would have its own
+//!   slot and start cold.
 //!
-//! That does not make a hermetic build's action IDs match across sandboxes — they
-//! still embed the staged GOROOT — so the win there is bounded until the SDK is
-//! staged at a stable path. It does mean the cache stops being fragmented for no
-//! reason.
+//! Limitation: the action IDs of a hermetic build still embed the staged GOROOT,
+//! so they do not match across sandboxes. The shared slot helps such a build less
+//! than it would with an SDK staged at a stable path.
 
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
@@ -87,9 +76,9 @@ pub const GOMODCACHE_NAME: &str = "modcache";
 /// The module cache's address.
 ///
 /// Keyed on nothing but the target name. Module cache entries are
-/// `module@version` source trees, verified against `go.sum` — the same bytes on
-/// every platform, under every toolchain and every set of build tags. Keying it
-/// on anything would fragment a cache that has no reason to be fragmented.
+/// `module@version` source trees, verified against `go.sum`. They are the same
+/// bytes on every platform, under every toolchain and every set of build tags, so
+/// any other key would only split the cache.
 pub fn modcache_addr() -> Addr {
     Addr::new(
         PkgBuf::from(GOCACHE_PKG),
@@ -101,20 +90,18 @@ pub fn modcache_addr() -> Addr {
 /// Build the `scratch` spec for the shared module cache.
 ///
 /// **No `path`.** `go mod download` finds the cache through `GOMODCACHE`, so the
-/// directory is never placed in the sandbox tree — which is what makes this
-/// possible at all: the thirdparty download target collects `out = "**/*"` from
-/// its package, and an in-tree mount there would be swept into the artifact. Its
-/// own source comment already recorded working around exactly that by hand.
+/// directory is never placed in the sandbox tree. It must not be: the thirdparty
+/// download target collects `out = "**/*"` from its package, so a cache mounted
+/// there would become part of the artifact.
 pub fn build_modcache_spec(addr: Addr) -> TargetSpec {
     let config: HashMap<String, Value> = HashMap::from([
         ("env".to_string(), Value::String("GOMODCACHE".to_string())),
-        // Go's module cache is content-addressed and `go.sum`-verified, and
-        // concurrent `go mod download` is ordinary — the same trust heph already
-        // extended to the host modcache passthrough this replaces.
+        // Go's module cache is content-addressed and verified against `go.sum`,
+        // and Go supports concurrent `go mod download`.
         ("access".to_string(), Value::String("shared".to_string())),
         // Module *source*, not objects, so nothing here depends on the host or
-        // the target: no `version`, which is what declares a slot portable, and
-        // one cache serves a Linux CI runner and a macOS laptop alike.
+        // the target. No `version`, which is what declares a slot portable: the
+        // entries are the same on a Linux CI runner and a macOS laptop.
         ("remote".to_string(), Value::Bool(false)),
     ]);
 
@@ -129,40 +116,36 @@ pub fn build_modcache_spec(addr: Addr) -> TargetSpec {
 
 /// Where the cache is mounted in a consuming sandbox.
 ///
-/// Kept identical to the path the sandbox-local cache used, so a stale directory
-/// left by an older heph is simply overwritten by the mount rather than sitting
-/// beside it.
+/// The same path as the sandbox-local cache of an older heph, so the mount
+/// replaces a stale directory that the older heph left.
 const GOCACHE_MOUNT: &str = ".heph-gocache";
 
 /// Everything a `GOCACHE` entry can depend on that is known before the driver
 /// runs. Two runs sharing these can share a cache directory.
 ///
-/// GOROOT is deliberately absent — see the module docs.
+/// GOROOT is absent on purpose: see the module docs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GocacheKey {
     /// The Go module this cache belongs to: the `go.mod` directory, relative to
     /// the workspace root, and empty for the root module or for stdlib (which
     /// belongs to no module).
     ///
-    /// One cache per module rather than one per workspace. Sharing is *correct*
-    /// either way — Go's cache is content-addressed and self-verifying — so this
-    /// buys management rather than correctness: a module's cache is bounded,
-    /// evicted, published and inspected on its own, and a monorepo where one
-    /// module churns does not push another module's entries out.
+    /// One cache per module rather than one per workspace. Both are *correct*,
+    /// because Go's cache is content-addressed and self-verifying. With one per
+    /// module, each cache is bounded, evicted, published and inspected on its own,
+    /// and a module that changes often does not push out another module's entries.
     ///
-    /// The cost is honest and worth stating: each module's first `go list` pays
-    /// for the standard library's metadata again, because Go writes whatever it
-    /// computes into whichever `GOCACHE` it was pointed at. That is once per
-    /// module, not once per target, and it is the price of the isolation.
+    /// The cost: each module's first `go list` computes the standard library's
+    /// metadata again, because Go writes what it computes into the `GOCACHE` it
+    /// was given. That is once per module, not once per target.
     pub module: String,
     /// The toolchain selector (`"host"`, a pinned release, or a `//pkg:target`).
-    /// Not part of the variant — it is workspace configuration — but two
-    /// toolchains produce disjoint entry sets, so they get disjoint caches for
-    /// the same reason two modules do.
+    /// It is workspace configuration, so it is not part of the variant. Two
+    /// toolchains share no entries, so each gets its own cache.
     pub go_version: String,
     pub goos: String,
     pub goarch: String,
-    /// The rest of the variant, from [`Factors::variant_id`] — one string rather
+    /// The rest of the variant, from [`Factors::variant_id`]. One string rather
     /// than a field per factor, so no driver can key on its own subset. Empty for
     /// a plain variant.
     pub variant: String,
@@ -172,18 +155,17 @@ impl GocacheKey {
     /// Addr args identifying this key.
     ///
     /// Readable rather than hashed, because they show up in `heph tool scratch
-    /// ls` and in any diagnostic naming the target — "which cache is this?" is a
-    /// question a hash cannot answer. The unbounded lists are joined, not
-    /// hashed, for the same reason; they are short in practice and a synthetic
-    /// addr has no length limit worth respecting over legibility.
+    /// ls` and in any diagnostic that names the target. A hash would not tell the
+    /// user which cache it is. The lists have no length limit, but they are short
+    /// in practice, so they are joined rather than hashed.
     fn args(&self) -> BTreeMap<String, String> {
         let mut args = BTreeMap::from([
             ("go".to_string(), self.go_version.clone()),
             ("goos".to_string(), self.goos.clone()),
             ("goarch".to_string(), self.goarch.clone()),
         ]);
-        // Both omitted when empty, so the common case — the root module on a
-        // plain variant — carries neither an empty `mod=` nor an empty `var=`.
+        // Both are omitted when empty, so the common case (the root module on a
+        // plain variant) carries neither an empty `mod=` nor an empty `var=`.
         if !self.module.is_empty() {
             args.insert("mod".to_string(), self.module.clone());
         }
@@ -195,9 +177,8 @@ impl GocacheKey {
 
     /// The scratch target this key resolves to.
     ///
-    /// One addr per distinct key, and the engine keys a scratch slot on the addr —
-    /// so two runs agreeing on every factor share a directory, and two that
-    /// disagree on any of them do not.
+    /// One addr per distinct key, and the engine keys a scratch slot on the addr.
+    /// So two runs share a directory only when they agree on every factor.
     pub fn addr(&self) -> Addr {
         Addr::new(
             PkgBuf::from(GOCACHE_PKG),
@@ -209,36 +190,33 @@ impl GocacheKey {
 
 /// True when `pkg` is the synthetic gocache package.
 ///
-/// Matched before package decoding in `handle_get`, exactly as the toolchain is:
-/// there is no such directory on disk, and asking the filesystem about it would
-/// only produce a confusing "not found".
+/// Matched before package decoding in `handle_get`, as the toolchain is. There is
+/// no such directory on disk, so a filesystem lookup would only give a confusing
+/// "not found".
 pub fn is_gocache_pkg(pkg: &str) -> bool {
     pkg == GOCACHE_PKG
 }
 
 /// Build the `scratch` target spec for a gocache addr.
 ///
-/// The factors are already in the addr, so `version` stays empty: the slot key
-/// folds the addr in, and duplicating the factors into `version` would only give
-/// two ways to say the same thing.
+/// `version` stays empty: the slot key folds in the addr, which already holds the
+/// factors.
 ///
-/// Note what is deliberately *not* in it: the host OS and arch. A Go build
-/// cache's entries depend on the **target** (`GOOS`/`GOARCH`) and the toolchain,
-/// both already in the addr — not on the machine that ran the compiler. Keying on
-/// the host would give a laptop cross-compiling to `linux/amd64` and a CI runner
-/// building it natively different slots for identical content.
+/// The host OS and arch are *not* in the key, on purpose. A Go build cache's
+/// entries depend on the **target** (`GOOS`/`GOARCH`) and the toolchain, both in
+/// the addr, and not on the machine that ran the compiler. With the host in the
+/// key, a laptop that cross-compiles to `linux/amd64` and a CI runner that builds
+/// it natively would have different slots for the same content.
 pub fn build_spec(addr: Addr) -> TargetSpec {
     let config: HashMap<String, Value> = HashMap::from([
         ("path".to_string(), Value::String(GOCACHE_MOUNT.to_string())),
         ("env".to_string(), Value::String("GOCACHE".to_string())),
-        // Go's build cache is safe under concurrent access by construction — it
-        // is what `go build -p N` does — and serializing it would turn the win
-        // above into a large loss.
+        // Go's build cache is safe under concurrent access: `go build -p N`
+        // relies on it. An exclusive cache would run every Go target one at a
+        // time.
         ("access".to_string(), Value::String("shared".to_string())),
-        // Local-only for now. Publishing a Go build cache is worth doing and is a
-        // separate change with its own before/after: the contents are large, and
-        // whether the transfer beats a cold `go list` is a measurement, not a
-        // guess.
+        // Local only. The contents are large, and nobody has measured whether
+        // the transfer is faster than a cold `go list`.
         ("remote".to_string(), Value::Bool(false)),
     ]);
 
@@ -266,7 +244,7 @@ mod tests {
     }
 
     /// One cache per module, so two modules in one workspace never share a
-    /// `GOCACHE` — the whole point of keying on it.
+    /// `GOCACHE`.
     #[test]
     fn two_modules_get_two_caches() {
         let mut a = key();
@@ -274,8 +252,8 @@ mod tests {
         let mut b = key();
         b.module = "tools".to_string();
         assert_ne!(a.addr(), b.addr());
-        // And the arg is legible rather than hashed, because `heph tool scratch
-        // ls` has to answer "which module is this?".
+        // The arg is readable rather than hashed, because `heph tool scratch ls`
+        // has to show which module this is.
         assert!(
             a.addr().format().contains("mod=svc/api"),
             "{}",
@@ -283,20 +261,19 @@ mod tests {
         );
     }
 
-    /// The root module and stdlib carry no `mod=` at all. A `mod=` that is empty
-    /// would be noise in every addr for the common single-module workspace, and
-    /// it must not read as "a module named empty-string".
+    /// The root module and stdlib carry no `mod=` at all. An empty `mod=` would
+    /// make every addr of a single-module workspace longer, and would read as a
+    /// module whose name is empty.
     #[test]
     fn the_module_less_cache_carries_no_mod_arg() {
         let formatted = key().addr().format();
         assert!(!formatted.contains("mod="), "{formatted}");
     }
 
-    /// The regression that motivated folding the factors into one `variant`:
-    /// `go_golist` keyed on `build_tags` and `go_compile` deliberately passed
-    /// `vec![]`, so a tagged variant got **two** caches and neither warmed the
-    /// other. Both drivers now take the variant whole, so a listing and a compile
-    /// of the same module and variant name one cache.
+    /// A listing and a compile of the same module and variant name one cache,
+    /// because `go_golist` and `go_compile` both take the variant whole. If each
+    /// keyed on its own factors, a tagged variant would get **two** caches, and
+    /// neither would warm the other.
     #[test]
     fn a_listing_and_a_compile_of_one_variant_share_a_cache() {
         let of = |variant: &str| {
@@ -318,17 +295,16 @@ mod tests {
         }
         .variant_id();
 
-        // Whatever the two drivers do, they derive the id from the same factors
-        // through the same function — so agreeing is structural, not a
-        // convention two files have to keep.
+        // Both drivers derive the id from the same factors through the same
+        // function, so they cannot disagree.
         assert_eq!(of(&v), of(&v));
         assert_ne!(of(&v), of(""), "a tagged variant is not the plain one");
     }
 
     /// A variant with more than one factor contains the addr's own arg
-    /// separator. The formatter quotes such a value, so the addr round-trips —
-    /// asserted here because the slot key *is* the formatted addr, and a spelling
-    /// that did not round-trip would be a cache nothing could name twice.
+    /// separator. The formatter quotes such a value, so the addr round-trips. It
+    /// must: the slot key *is* the formatted addr, and nothing could name the same
+    /// cache again from a spelling that does not round-trip.
     #[test]
     fn a_multi_factor_variant_survives_formatting() {
         let k = GocacheKey {
@@ -358,7 +334,7 @@ mod tests {
     }
 
     /// Every factor must move the addr, because the engine keys the slot on the
-    /// addr — a factor that does not move it silently shares a cache between two
+    /// addr. A factor that does not move it silently shares a cache between two
     /// builds that disagree.
     #[test]
     fn every_factor_moves_the_addr() {
@@ -386,9 +362,9 @@ mod tests {
         }
     }
 
-    /// Two keys that agree on everything must land on one addr, whatever order
-    /// the lists were built in — otherwise the sharing this exists for is a
-    /// coin flip.
+    /// Two keys that agree on everything must give one addr, whatever order the
+    /// lists were built in. Otherwise two such builds share a cache only by
+    /// chance.
     #[test]
     fn equal_factors_share_one_addr() {
         assert_eq!(key().addr(), key().addr());
@@ -421,22 +397,16 @@ mod tests {
             spec.config["path"],
             Value::String(GOCACHE_MOUNT.to_string())
         );
-        // The factors live in the addr; duplicating them into `version` would be
-        // two ways to say one thing.
+        // The factors are in the addr, so `version` does not repeat them.
         assert!(!spec.config.contains_key("version"));
     }
 
-    /// **Every** spec this module builds must survive the driver that will parse
-    /// it. A new one goes in the table below — the first version of this test
-    /// covered only `build_spec`, and `build_modcache_spec` then shipped setting
-    /// a `platform` field the declaration had already dropped.
+    /// The driver must parse **every** spec this module builds. A new one goes in
+    /// the table below.
     ///
-    /// Asserting individual config keys, as the test above does, cannot catch a
-    /// key the driver does not accept — and a `scratch` declaration rejects
-    /// unknown fields, so emitting one is not a warning but a hard failure of
-    /// every Go target that references the cache. This plugin shipped exactly
-    /// that: it kept setting `platform` after the field was removed from the
-    /// declaration, and no unit test noticed because none of them parsed.
+    /// A `scratch` declaration rejects unknown fields, so a spec that sets one
+    /// fails every Go target that references the cache. A test that asserts single
+    /// config keys, as the one above does, cannot catch that.
     #[test]
     fn every_spec_parses_as_a_declaration() {
         for (what, spec) in [

@@ -1,9 +1,8 @@
-//! In-memory lock backend, built on tokio's owned-guard synchronization
-//! primitives.
+//! In-memory lock backend, built on tokio's `Mutex` and `RwLock`.
 //!
-//! Guards hold their own `Arc` clone (via tokio's `*_owned` APIs), so they are
-//! `'static + Send` and borrow nothing from `&self` — required for the boxed
-//! futures produced by `#[async_trait]`.
+//! Guards come from tokio's `*_owned` APIs and hold their own `Arc` clone. So
+//! they are `'static + Send` and borrow nothing from `&self`, which the boxed
+//! futures of `#[async_trait]` need.
 
 use crate::hlock::cancel::acquire_cancellable;
 use crate::hlock::traits::{Ctoken, Lock, RWLock};

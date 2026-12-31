@@ -1,6 +1,5 @@
-//! What a refreshed material is scrubbed from before a run holds it (R-I11,
-//! R-I16 steps 1 to 3), and how much of a credential's history each
-//! redaction set keeps (R-E7).
+//! What a refreshed material is scrubbed from before a run holds it, and how
+//! much of a credential's history each redaction set keeps.
 
 use super::*;
 use crate::engine::run_log::RunLogs;
@@ -14,11 +13,10 @@ fn token(value: &str) -> Material {
     }
 }
 
-/// R-I11: a run refreshing its credential 1000 times keeps, in every
-/// redaction set (the run log, the consumer's failure scrub, the plugin log
-/// set), the current token and the 4 before it, the one it was spawned with
-/// leaving in its turn. A run that is closed adds to the plugin log set
-/// only.
+/// A run refreshes its credential 1000 times. Every redaction set (the run
+/// log, the consumer's failure scrub, the plugin log set) keeps the current
+/// token and the 4 before it. The token the run was spawned with is dropped
+/// like any other. A run that is closed adds to the plugin log set only.
 #[test]
 fn needles_are_bounded_across_1000_refreshes() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -86,8 +84,9 @@ fn needles_are_bounded_across_1000_refreshes() {
     assert_eq!(log.needle_count(), KEPT_MATERIALS);
 }
 
-/// A presentation handed a listener scrubs its secret from the run's log
-/// beside the material; one under the floor is not handed to the driver.
+/// A presentation with a listener scrubs the listener's secret from the run's
+/// log beside the material. A secret under the minimum length is not handed to
+/// the driver.
 #[test]
 fn a_mount_redacts_its_listeners_secret() {
     let handle = |secret: &str| hplugin::credential::ListenerHandle {

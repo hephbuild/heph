@@ -1,7 +1,7 @@
-//! A `label()` query resolves each candidate only to look at it. When that
-//! candidate is already being resolved by other work of the same request,
-//! which in turn needs the query, neither can finish on its own: the query
-//! drops the candidate, as it does when it meets the cycle by itself.
+//! A `label()` query resolves each candidate only to look at it. Other work of
+//! the same request can already be resolving that candidate, and can in turn
+//! need the query. Then neither can finish on its own. The query drops the
+//! candidate, as it does when it meets the cycle by itself.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -29,9 +29,9 @@ pub(crate) fn addr(a: &str) -> Addr {
     parse_addr(a).expect("addr")
 }
 
-/// `//gen:a`'s `get` builds `//gen:b`, which needs `//gen:d`, which needs
-/// `//tools:dep`, whose label query lists `//gen:a` without its labels and so
-/// resolves it. `get` of `//gen:d` waits for `d_held`.
+/// The `get` of `//gen:a` builds `//gen:b`, which needs `//gen:d`, which needs
+/// `//tools:dep`. The label query of `//tools:dep` lists `//gen:a` without its
+/// labels, and so resolves it. The `get` of `//gen:d` waits for `d_held`.
 fn workspace(d_held: &Arc<Semaphore>) -> anyhow::Result<(Workspace, Arc<GetLog>)> {
     workspace_with(target("b", &["//gen:d"]), vec![], faults(d_held))
 }
@@ -136,8 +136,9 @@ async fn a_candidate_whose_resolution_needs_the_query_is_dropped() -> anyhow::Re
     both_build(&ws, &gets, &d_held).await
 }
 
-/// The other way round: the query resolves `//gen:a`, which meets the cycle,
-/// and `//gen:a` is then built in its own right. The cycle was the query's.
+/// The query resolves `//gen:a` first and meets the cycle. `//gen:a` is then
+/// requested on its own, and it builds: the cycle was only in the query's
+/// attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_target_first_resolved_by_a_query_it_leads_to_still_builds() -> anyhow::Result<()> {
     let (ws, _gets) = workspace(&Arc::new(Semaphore::new(1)))?;
@@ -165,8 +166,8 @@ async fn a_target_a_query_is_resolving_still_builds() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Build `//gen:a` up to the held `//gen:d`, then `//tools:dep` up to its
-/// query's look, then let go: both must finish.
+/// Builds `//gen:a` up to the held `//gen:d`, then `//tools:dep` until its
+/// query looks at `//gen:a`. Then it releases `//gen:d`, and both must finish.
 async fn both_build(ws: &Workspace, gets: &GetLog, d_held: &Semaphore) -> anyhow::Result<()> {
     let rs = ws.engine.new_state();
     let a = start(ws, &rs, "//gen:a");
@@ -182,8 +183,8 @@ async fn both_build(ws: &Workspace, gets: &GetLog, d_held: &Semaphore) -> anyhow
     Ok(())
 }
 
-/// `//gen:a`'s `get` calls the executor from a task that inherits nothing:
-/// its wait is still `//gen:a`'s.
+/// The `get` of `//gen:a` calls the executor from a task that inherits
+/// nothing. The wait of that call still counts as a wait of `//gen:a`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_provider_that_calls_back_from_its_own_task_is_seen_waiting() -> anyhow::Result<()> {
     let d_held = Arc::new(Semaphore::new(0));
@@ -198,9 +199,9 @@ async fn a_provider_that_calls_back_from_its_own_task_is_seen_waiting() -> anyho
     both_build(&ws, &gets, &d_held).await
 }
 
-/// `//gen:a` and `//gen:a2` share a memo cell of the provider's, which waits
-/// for `//gen:b` through the executor of the first. That wait is the cell's:
-/// it holds up `//gen:a2` as well.
+/// `//gen:a` and `//gen:a2` share a memo cell of the provider. The cell waits
+/// for `//gen:b` through the executor of the first of them. That wait belongs
+/// to the cell, so it holds up `//gen:a2` as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wait_in_a_providers_own_cell_is_seen_by_all_who_share_it() -> anyhow::Result<()> {
     let d_held = Arc::new(Semaphore::new(0));
@@ -233,10 +234,10 @@ async fn a_wait_in_a_providers_own_cell_is_seen_by_all_who_share_it() -> anyhow:
     Ok(())
 }
 
-/// The cycle is only met when `//gen:b` runs: `//gen:c`, which needs
-/// `//gen:d`, is staged for it and not part of its key. The query's failed
-/// attempt at building `//gen:b` is not the answer for `//gen:a`, and the two
-/// attempts ran it once.
+/// The cycle is met only when `//gen:b` runs, because `//gen:c`, which needs
+/// `//gen:d`, is staged for it and is not part of its key. The query's failed
+/// attempt to build `//gen:b` is not the answer for `//gen:a`. The two attempts
+/// run `//gen:b` once in total.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cycle_a_query_meets_when_running_a_target_is_not_kept() -> anyhow::Result<()> {
     let ran = tempfile::NamedTempFile::new()?;
@@ -275,9 +276,9 @@ impl ApprovalHandler for CountsPrompts {
     }
 }
 
-/// As above with a target that needs an approval: the query's look meets the
-/// cycle before it asks, since it could never run the target, and the attempt
-/// that runs it asks once.
+/// As above, with a target that needs an approval. The query meets the cycle
+/// before it asks, because it could never run the target. The attempt that runs
+/// the target asks once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_target_run_again_after_a_querys_cycle_asks_for_approval_once() -> anyhow::Result<()> {
     let (ws, _gets) = workspace_with(
@@ -313,9 +314,10 @@ async fn a_target_run_again_after_a_querys_cycle_asks_for_approval_once() -> any
     Ok(())
 }
 
-/// What the query matches, whichever comes first: `//early:m`, which is being
-/// built when the query looks at it, or first resolved by it. `//gen:a` has
-/// the label too, and is the one candidate that leads back to the query.
+/// The query matches `//early:m` in both orders: when `//early:m` is already
+/// being built as the query looks at it, and when the query resolves it first.
+/// `//gen:a` has the label too, and is the only candidate that leads back to the
+/// query.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_candidate_in_the_cycle_is_missing_from_the_matches() -> anyhow::Result<()> {
     for query_first in [false, true] {
@@ -340,7 +342,7 @@ async fn only_the_candidate_in_the_cycle_is_missing_from_the_matches() -> anyhow
             reached("//early:m").await?;
             let m = start(&ws, &rs, "//early:m");
             m_held.add_permits(1);
-            // The query's look at `//gen:a` got this far.
+            // The query is resolving `//gen:a`, and has reached `//gen:d`.
             reached("//gen:d").await?;
             [dep, m, start(&ws, &rs, "//gen:a")]
         } else {

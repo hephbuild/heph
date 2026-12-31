@@ -1,21 +1,19 @@
 //! Sidecar supervisor process that reaps the entire descendant tree when the
 //! main heph process dies, including hard-kill (SIGKILL/OOM) scenarios.
 //!
-//! See the design notes in this module's git history for the full rationale.
-//! Summary: a small `__supervisor` subcommand of heph is spawned before heph's
-//! first child (see [`init`] and [`ensure_started`] — not at startup, so a
-//! command that spawns nothing never pays for it) and holds one end of an
+//! A small `__supervisor` subcommand of heph is spawned before heph's first
+//! child (see [`init`] and [`ensure_started`]). It does not start with heph, so
+//! a command that spawns nothing never pays for it. It holds one end of an
 //! `AF_UNIX` socketpair. Each driver-spawned child
 //! enters its own session (`setsid` → `pid == pgid`) and is reported to the
-//! supervisor via `TRACK <pgid>`. When the main process exits — for any
-//! reason — the kernel closes the socket, the supervisor sees EOF, and it
+//! supervisor via `TRACK <pgid>`. When the main process exits, for any
+//! reason, the kernel closes the socket, the supervisor sees EOF, and it
 //! `killpg(SIGKILL)`s every tracked pgid before exiting.
 //!
 //! Known race: between `Command::spawn()` returning and
 //! [`ProcessTracker::track`] writing the `TRACK` line, a SIGKILL of the main
-//! process leaves that one child unreaped. The window is microseconds; closing
-//! it would require writing the pid from inside `pre_exec` over the inherited
-//! socket. Deferred.
+//! process leaves that one child running. The window is microseconds. To close
+//! it, `pre_exec` would have to write the pid over the inherited socket.
 //!
 //! A cdylib plugin is loaded into the host process but statically links its own
 //! copy of this crate, so the `TRACKER` static it sees is not the one [`init`]
@@ -24,9 +22,9 @@
 //! through the host's socket. Without that, every plugin-spawned child (all of
 //! plugin-go's compiles) misses the supervisor.
 //!
-//! Set `heph_DISABLE_REAPER=1` to bypass the sidecar — [`init`] becomes a
-//! no-op and [`register_child`] returns `None`. The actual wait path lives
-//! in [`crate::proc_exec`].
+//! Set `heph_DISABLE_REAPER=1` to bypass the sidecar: [`init`] becomes a
+//! no-op and [`register_child`] returns `None`. The code that waits for a
+//! child is in [`crate::proc_exec`].
 
 use anyhow::Context;
 use std::os::fd::{AsRawFd, RawFd};
@@ -44,11 +42,8 @@ pub use server::run_supervisor_main;
 
 static TRACKER: OnceLock<Arc<ProcessTracker>> = OnceLock::new();
 
-/// `heph_DISABLE_REAPER=1` short-circuits every supervisor entry point so
-/// subprocess execution falls through to tokio's built-in waker. Cached in
-/// a `OnceLock` because `std::env::var` takes a global libc mutex; consistent
-/// with the `stall_threshold` / `cycle_detection_enabled` pattern in
-/// `src/hmemoizer/mod.rs`.
+/// `heph_DISABLE_REAPER=1` turns every supervisor entry point into a no-op.
+/// Cached in a `OnceLock` because `std::env::var` takes a global lock.
 fn reaper_disabled() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
     *FLAG.get_or_init(|| matches!(std::env::var("heph_DISABLE_REAPER").as_deref(), Ok("1")))
@@ -68,30 +63,30 @@ pub fn tracker() -> Arc<ProcessTracker> {
 /// Set up the supervisor sidecar and store its client handle in the global
 /// tracker slot. Idempotent: subsequent calls return `Ok(())`.
 ///
-/// This creates the socketpair but does **not** start the supervisor process:
-/// that waits for [`ensure_started`] — called by `proc_exec` before every child
-/// spawn — so a command that spawns nothing (`version`, `query`, a fully cached
-/// `run`) never pays a fork+exec of the 70 MB binary.
+/// This creates the socketpair but does **not** start the supervisor process.
+/// [`ensure_started`] does, and `proc_exec` calls it before every child spawn.
+/// So a command that spawns nothing (`version`, `query`, a fully cached `run`)
+/// never pays for starting the 70 MB binary.
 ///
-/// Must still be called early — before any thread spawns its own children.
-/// On macOS `socketpair` and the `CLOEXEC` that follows are two syscalls, and a
-/// fork landing between them would leak the parent end into a child that could
-/// then hold it open past heph's death, so the supervisor never saw EOF. Both
-/// ends stay `CLOEXEC` from here on; the supervisor's end crosses into it by a
-/// `dup2` inside its own spawn, never by clearing the flag in this process
-/// where a concurrent fork on another thread could inherit it.
+/// Must still be called early, before any thread spawns its own children.
+/// On macOS `socketpair` and the `CLOEXEC` that follows are two syscalls. A
+/// fork between them would leak the parent end into a child. That child could
+/// hold it open after heph dies, and the supervisor would never see EOF. Both
+/// ends stay `CLOEXEC` from here on. The supervisor gets its end by a `dup2`
+/// inside its own spawn. Clearing the flag in this process instead would let a
+/// concurrent fork on another thread inherit the end.
 ///
 /// The binary's *path* is resolved here, but the file is only executed at the
-/// first child. If it was replaced or unlinked in between (an upgrade landing
-/// mid-run), that start runs the new file or fails with `ENOENT`, failing the
-/// spawn that needed it. Accepted, and uniform across OSes — there is no
+/// first child. If an upgrade replaces or unlinks it in between, that start
+/// runs the new file or fails with `ENOENT`, which fails the spawn that needed
+/// it. This is accepted, and the same on every OS: there is no
 /// `/proc/self/exe` re-exec on Linux. See `client::Sidecar`.
 pub fn init() -> anyhow::Result<()> {
     let exe = std::env::current_exe().context("locate current_exe for supervisor")?;
     init_with_exe(exe)
 }
 
-/// [`init`] with the binary that serves `__supervisor` given explicitly — for a
+/// [`init`] with the binary that serves `__supervisor` given explicitly, for a
 /// test harness whose own executable is not heph.
 pub fn init_with_exe(exe: std::path::PathBuf) -> anyhow::Result<()> {
     if reaper_disabled() {
@@ -126,8 +121,8 @@ pub fn init_with_exe(exe: std::path::PathBuf) -> anyhow::Result<()> {
 /// children report only *after* they exist, so the supervisor must already be
 /// up).
 ///
-/// A failure is not sticky: it is returned to every caller for a short backoff
-/// window, then the next call tries again (see `client::Sidecar`).
+/// A failure is returned to every caller for a short backoff window, then the
+/// next call tries again (see `client::Sidecar`).
 ///
 /// A no-op when the reaper is disabled, when [`init`] never ran, and in a cdylib
 /// (whose tracker forwards to the host's, which the host started).
@@ -140,7 +135,7 @@ pub fn ensure_started() -> std::io::Result<()> {
         .map_err(|e| std::io::Error::other(format!("{e:#}")))
 }
 
-/// The supervisor process's pid, if this process has started one — `None`
+/// The supervisor process's pid, if this process has started one. `None`
 /// before the first child spawn (it starts lazily), with the reaper disabled,
 /// and in a cdylib. For diagnostics and tests.
 pub fn sidecar_pid() -> Option<i32> {
@@ -154,18 +149,18 @@ const SIDECAR_IPC_FD: RawFd = 3;
 /// Spawn `exe __supervisor --ipc-fd <N>` with `child_end` as fd `N` and stdio on
 /// `/dev/null`, returning its pid.
 ///
-/// `posix_spawn`, not `fork` + `pre_exec`: this now runs on whichever thread
-/// spawns heph's first child, with the runtime's other threads live, and
+/// `posix_spawn`, not `fork` + `pre_exec`: this runs on the thread that spawns
+/// heph's first child, while the runtime's other threads are running.
 /// `posix_spawn` neither duplicates the parent's address space nor runs any of
-/// its code in the child. The `dup2` file action is what carries the socket
-/// end across — the `dup2`'d copy has `CLOEXEC` clear in the child only.
+/// its code in the child. The `dup2` file action gives the socket end to the
+/// child: the copy has `CLOEXEC` clear in the child only.
 ///
-/// The signal mask is set rather than inherited, because the calling worker's
-/// mask is not the main thread's. It holds exactly the signals the sidecar
-/// ignores: until `run_supervisor_main` has ignored them, a terminal's Ctrl-C
-/// sent during the exec stays pending instead of killing the sidecar. The child
-/// is never waited on: it outlives this process by design,
-/// and is reparented and reaped once heph is gone.
+/// The signal mask is set, not inherited, because the calling worker's mask is
+/// not the main thread's. It holds exactly the signals the sidecar ignores.
+/// Until `run_supervisor_main` has ignored them, a terminal's Ctrl-C sent
+/// during the exec stays pending and does not kill the sidecar. The child is
+/// never waited on: it must outlive this process, and is reparented and reaped
+/// once heph is gone.
 fn spawn_sidecar(exe: &std::path::Path, child_end: &std::os::fd::OwnedFd) -> anyhow::Result<i32> {
     use std::ffi::CString;
     use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
@@ -258,7 +253,8 @@ fn spawn_sidecar(exe: &std::path::Path, child_end: &std::os::fd::OwnedFd) -> any
             "posix_spawn: signal mask",
         )?;
         let flags = libc::POSIX_SPAWN_SETSIGMASK;
-        // Only the descriptors named above: `crate::descriptors`.
+        // The child gets only the descriptors named above. See
+        // `crate::descriptors`.
         #[cfg(target_os = "macos")]
         let flags = flags | libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
         check(
@@ -331,14 +327,14 @@ impl Drop for SpawnAttr {
 /// Adopt a host-provided [`SupervisorSink`] as this copy-of-the-crate's tracker.
 ///
 /// A cdylib plugin is dlopen'd into the host process but statically links its own
-/// `proc`, so the `TRACKER` static it sees is *not* the one [`init`] filled — its
-/// children would silently miss the supervisor and leak on a hard kill of the
-/// host. The host calls this across the plugin ABI right after load, wiring the
-/// plugin's tracker to the host's socket-owning one.
+/// `proc`, so the `TRACKER` static it sees is *not* the one [`init`] filled.
+/// Without this call the supervisor would not know its children, and they would
+/// leak on a hard kill of the host. The host calls this across the plugin ABI
+/// right after load, to connect the plugin's tracker to the host's own.
 ///
 /// Idempotent: a second call (or one made after [`init`] already ran in this
 /// binary, i.e. the host itself) keeps the existing tracker. A no-op when the
-/// reaper is disabled — there is nothing to forward to.
+/// reaper is disabled, because there is nothing to forward to.
 pub fn init_with_sink(sink: Box<dyn SupervisorSink>) {
     if reaper_disabled() {
         return;
@@ -349,12 +345,11 @@ pub fn init_with_sink(sink: Box<dyn SupervisorSink>) {
     drop(TRACKER.set(Arc::new(ProcessTracker::from_sink(sink))));
 }
 
-/// Run `f` synchronously. On macOS, uses `block_in_place` so the calling
-/// worker parks on a kernel condvar rather than yielding through tokio's
-/// broken cross-thread waker (`mio::Waker` → `EVFILT_USER`). On Linux,
-/// calls `f` inline — there's no waker reliability issue and the call
-/// sites are short enough that yielding to the scheduler would add more
-/// overhead than the inline blocking saves.
+/// Run `f` synchronously. On macOS, uses `block_in_place`, so the calling
+/// worker parks on a kernel condvar and does not depend on tokio's cross-thread
+/// waker (`mio::Waker` → `EVFILT_USER`), which can lose a wake. On Linux, calls
+/// `f` inline: no wake is lost there, and the calls are so short that yielding
+/// to the scheduler would cost more than it saves.
 #[cfg(target_os = "macos")]
 pub fn block_or_inline<F, R>(f: F) -> R
 where
@@ -370,7 +365,7 @@ where
     }
 }
 
-/// Linux variant: no waker reliability bug, so inline calls are fine.
+/// Linux variant: tokio loses no wakes there, so inline calls are fine.
 #[cfg(not(target_os = "macos"))]
 pub fn block_or_inline<F, R>(f: F) -> R
 where
@@ -381,12 +376,12 @@ where
 
 /// Send `signal` to a child by id:
 ///   - `killpg` reaches the whole tree if the child is a session leader
-///     (i.e. it called `setsid` in `pre_exec` — e.g. pluginexec shell mode).
+///     (it was started with `setsid`, e.g. pluginexec shell mode).
 ///   - `kill` covers drivers that did not `setsid` (plugingo, pluginnix), where
-///     there is no such group. Where there is, the child has had the signal
-///     with it, and to many programs a second `SIGINT` says to quit without
-///     cleaning up. A second `SIGKILL` does no harm, and gets a child that
-///     made a group and then left it.
+///     there is no such group. If there is one, the child already got the
+///     signal with it. It must not get a second `SIGINT`, which tells many
+///     programs to quit without cleaning up. A second `SIGKILL` does no harm,
+///     and reaches a child that made a group and then left it.
 ///
 /// PIDs are unique system-wide, so `killpg(pid)` is a safe no-op when `pid`
 /// is not a group leader. `ESRCH` from either call is ignored.
@@ -410,24 +405,24 @@ pub fn kill_child(pid: i32) {
     signal_child(pid, libc::SIGKILL);
 }
 
-/// `SIGKILL` the process group `pgid` leads, and nothing else. The cancel
-/// path's last step: what is left of a cancelled child's group once the child
-/// itself has exited — a descendant that ignored the `SIGINT`.
+/// `SIGKILL` the process group `pgid` leads, and nothing else. This is the last
+/// step of a cancel. Once the child itself has exited, it kills what is left of
+/// the child's group: a descendant that ignored the `SIGINT`.
 ///
 /// Unlike [`kill_child`] it never signals the pid itself, so it is meant for
 /// a child that has already been reaped. Two cases for that `pgid`:
-///   - **A member is alive.** The group id stays allocated while any member
-///     lives — neither Linux nor macOS hands out a pid that is still in use
-///     as a process-group id — so the signal reaches exactly the leftovers of
+///   - **A member is alive.** Neither Linux nor macOS gives out a pid that is
+///     still in use as a process-group id. So the group id stays allocated
+///     while any member lives, and the signal reaches exactly what is left of
 ///     the child's group.
-///   - **The group is empty.** Then `pgid` is a free pid. `killpg` gets
-///     `ESRCH`, ignored, unless that pid was reallocated *and* its new owner
-///     leads a group in the moment since the reap. Both kernels allocate pids
-///     cyclically (Linux `idr_alloc_cyclic` to `pid_max`, macOS `nextpid` to
-///     99999), so a freed pid comes back only after every other one has been
-///     handed out. The callers signal right after the reap (Linux) or within
-///     a poll of hearing of it (macOS's watcher reaps): milliseconds, against
-///     the tens of thousands of forks a wrap would take.
+///   - **The group is empty.** Then `pgid` is a free pid, and `killpg` gets
+///     `ESRCH`, which is ignored. The exception is a pid that was given out
+///     again since the reap *and* whose new owner leads a group. Both kernels
+///     allocate pids cyclically (Linux `idr_alloc_cyclic` to `pid_max`, macOS
+///     `nextpid` to 99999), so a freed pid comes back only after every other
+///     one has been given out. That takes tens of thousands of forks. The
+///     callers signal within milliseconds: right after the reap on Linux, and
+///     within one poll of hearing about it on macOS, where the watcher reaps.
 ///
 /// A `pgid` of 0 or 1 is refused: `killpg(0)` is the caller's own group, and
 /// 1 is init's. Neither can be a group a spawned child leads.
@@ -442,13 +437,13 @@ pub(crate) fn kill_group(pgid: i32) {
     }
 }
 
-/// `SIGKILL` a child that has not been reaped — what a `Handle` dropped
-/// before its wait finished does, on both backends. An unreaped pid is still
+/// `SIGKILL` a child that has not been reaped. Both backends do this when a
+/// `Handle` is dropped before its wait finished. An unreaped pid is still
 /// held, so neither it nor a group it leads can name anyone else.
 ///
-/// The group too only for a child spawned into its own (`own_group`, i.e.
-/// with `setsid`): that group holds only the child's descendants. A child
-/// sharing heph's group gets the pid alone.
+/// The group is killed too only when the child was spawned into its own
+/// (`own_group`, i.e. with `setsid`): that group holds only the child's
+/// descendants. For a child in heph's group, only the pid is signalled.
 pub(crate) fn kill_unreaped(pid: i32, own_group: bool) {
     if own_group {
         kill_child(pid);
@@ -460,19 +455,18 @@ pub(crate) fn kill_unreaped(pid: i32, own_group: bool) {
     }
 }
 
-/// Politely ask a child (and its process group) to stop with `SIGINT` —
-/// the same signal a terminal Ctrl-C delivers. Used by the cancellation
-/// path so well-behaved children can clean up before we escalate to
-/// `kill_child` (`SIGKILL`) if they ignore it.
+/// Ask a child (and its process group) to stop with `SIGINT`, the signal that
+/// a Ctrl-C in a terminal sends. A cancel sends it first, so that the child can
+/// clean up, and uses `kill_child` (`SIGKILL`) if the child ignores it.
 pub fn interrupt_child(pid: i32) {
     signal_child(pid, libc::SIGINT);
 }
 
 /// Register a freshly-spawned child's pgid with the supervisor, returning a
 /// guard that untracks on drop. If the supervisor is unavailable (e.g. in
-/// unit tests where [`init`] never ran), logs a warning and returns `None`
-/// rather than failing the build — the caller still benefits from `kill_on_drop`
-/// as a fallback.
+/// unit tests where [`init`] never ran), logs a warning and returns `None`. The
+/// build does not fail, because the caller still has `kill_on_drop` as a
+/// fallback.
 pub fn register_child(pgid: i32) -> Option<TrackGuard> {
     if reaper_disabled() {
         return None;
@@ -535,15 +529,15 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    /// A stand-in for `heph __supervisor`: it reports the fd it was handed, then
-    /// echoes everything it reads on that fd back down it, and exits on EOF —
-    /// when the test drops its end. So a test can see the socket crossed into
-    /// the supervisor on the fd its argv names.
+    /// A fake `heph __supervisor`. It reports the fd it was given, then echoes
+    /// everything it reads on that fd back to it. It exits on EOF, when the test
+    /// drops its end. So a test can see that the supervisor got the socket on
+    /// the fd its argv names.
     const FAKE_SIDECAR: &str = "#!/bin/sh\neval \"echo FD=$3 >&$3; exec cat <&$3 >&$3\"\n";
 
-    /// The child is this test again. It counts with a kqueue, which macOS has
-    /// and Linux doesn't: a handler sees two signals that arrive together as
-    /// one, or, rarely, as two.
+    /// The child is this test again. It counts signals with a kqueue, because a
+    /// signal handler usually sees two signals that arrive together as one. The
+    /// test is for macOS only, because Linux has no kqueue.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_child_is_interrupted_once() {
@@ -635,11 +629,11 @@ mod tests {
         (parent, OwnedFd::from(child))
     }
 
-    /// A failed start fails the caller and is latched for the backoff window —
-    /// a call inside it makes no new attempt even once the binary exists — and
-    /// the first call after the window starts the supervisor. A second failure
-    /// doubles the window. The socket end survives the failures: the supervisor
-    /// that finally starts is reachable on it.
+    /// A failed start fails the caller, and its error is kept for the backoff
+    /// window. A call inside the window makes no new attempt, even once the
+    /// binary exists. The first call after it starts the supervisor. A second
+    /// failure doubles the window. The socket end survives the failures: the
+    /// supervisor that finally starts is reachable on it.
     #[test]
     fn a_failed_start_is_retried_after_a_backoff_not_latched_forever() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -665,7 +659,7 @@ mod tests {
             .expect_err("still missing: the retry must fail");
 
         // Now the binary exists, but the doubled window has not passed: the
-        // latched error comes back without an attempt.
+        // kept error comes back without an attempt.
         write_fake_sidecar(&exe);
         let latched = sidecar
             .ensure_started_at(t1 + client::RETRY_INITIAL + Duration::from_millis(50))
@@ -682,7 +676,7 @@ mod tests {
         assert!(sidecar.pid().is_some_and(|p| p > 0));
         assert_sidecar_echoes(&parent, SIDECAR_IPC_FD);
 
-        // Started is final: no further spawn, whatever the clock says.
+        // Once started, there is no further spawn, whatever the clock says.
         let pid = sidecar.pid();
         sidecar.ensure_started_at(t0).expect("already started");
         assert_eq!(sidecar.pid(), pid);
@@ -702,8 +696,8 @@ mod tests {
                 .expect_err("no binary: every attempt fails");
             now += client::RETRY_MAX;
         }
-        // One cap past the last attempt is always enough for a real attempt —
-        // which succeeds now that the binary exists.
+        // One cap past the last attempt is always enough for a real attempt,
+        // which succeeds because the binary exists.
         write_fake_sidecar(&exe);
         sidecar
             .ensure_started_at(now)
@@ -714,11 +708,11 @@ mod tests {
     /// [`spawn_sidecar_child_end_on_fd_3_child`]; unset under a normal run.
     const FD3_CHILD_ENV: &str = "HEPH_TEST_SIDECAR_FD3_CHILD";
 
-    /// The child half of the test below: put the supervisor's socket end on fd 3
-    /// itself — the fd the supervisor is told to read — and spawn. A `dup2` of
-    /// fd 3 onto fd 3 would leave `CLOEXEC` set and the end would vanish at
-    /// exec, so `spawn_sidecar` must move it to fd 4. Runs alone in its own
-    /// process: claiming fd 3 would clobber whatever another test held there.
+    /// The child half of the test below. It puts the supervisor's socket end on
+    /// fd 3, the fd the supervisor is normally told to read, and spawns. A
+    /// `dup2` of fd 3 onto fd 3 would leave `CLOEXEC` set, and exec would close
+    /// the end, so `spawn_sidecar` must move it to fd 4. Runs alone in its own
+    /// process, because taking fd 3 would close what another test has there.
     #[test]
     fn spawn_sidecar_child_end_on_fd_3_child() {
         let Some(exe) = std::env::var_os(FD3_CHILD_ENV) else {
@@ -752,13 +746,13 @@ mod tests {
 
     /// A signal from the terminal or a group `kill` that reaches the sidecar
     /// before `run_supervisor_main` has ignored it must not end it. The fake
-    /// sidecar's one-second sleep stands in for a slow exec and load. The
-    /// signals are sent as soon as `posix_spawn` returns, each of which ends a
+    /// sidecar's one-second sleep represents a slow exec and load. The signals
+    /// are sent as soon as `posix_spawn` returns, and each of them ends a
     /// process by default. The sidecar must still exit by itself, with 0.
     ///
     /// The fake is perl, not `/bin/sh`: dash, Ubuntu's `/bin/sh`, clears the
-    /// signal mask when it starts, which heph's own startup never does, so a
-    /// shell fake dies of the pending SIGHUP with or without the fix.
+    /// signal mask when it starts, which heph's own startup never does. A shell
+    /// fake would die of the pending SIGHUP even with a correct mask.
     /// `/usr/bin/perl` keeps the mask it inherited, on Linux and macOS alike.
     #[test]
     fn a_signal_during_the_sidecars_startup_does_not_kill_it() {

@@ -1,17 +1,16 @@
-//! Declared host paths over the real engine and BUILD files (spec "nix store
-//! liveness", PR 1).
+//! Declared host paths over the real engine and BUILD files.
 //!
 //! A driver names the host paths its output depends on (`host_paths` on its
-//! run response); the engine stores them with the cache entry and `stat`s each
+//! run response). The engine stores them with the cache entry and `stat`s each
 //! one on every local hit. A path that is gone makes the entry stale: a miss
 //! with its reason, never a failure, and never a hash change. The write check,
-//! the adversarial path table and the stat error are unit-tested in
-//! `crates/engine/src/engine/result.rs`; this file is the end-to-end layer.
+//! the table of difficult paths and the stat error have unit tests in
+//! `crates/engine/src/engine/result.rs`. This file has the end-to-end tests.
 //!
-//! [`HostPaths`] wraps the bash driver and declares whatever the test puts in
-//! its [`Knobs`], creating each path first the way a nix rebuild brings a
-//! collected store path back. Deleting a path from the test's `TempDir` stands
-//! in for a wiped store, so nothing here needs nix.
+//! [`HostPaths`] wraps the bash driver and declares what the test puts in its
+//! [`Knobs`]. It creates each path first, as a nix rebuild restores a store path
+//! that was collected. The tests delete a path from their `TempDir` instead of
+//! wiping a store, so nothing here needs nix.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -277,10 +276,9 @@ impl Ran {
             .expect("the request fails")
     }
 
-    /// Every `CacheOutcome` for `addr`, with its reason. Each one's typed
-    /// `stale_host_path` is checked against its reason here, so every
-    /// assertion on a stale miss's reason also pins the machine signal: the
-    /// path is set exactly when the reason names it.
+    /// Every `CacheOutcome` for `addr`, with its reason. This also checks the
+    /// typed `stale_host_path` of each one: the path is set exactly when the
+    /// reason names it.
     pub(crate) fn outcomes(&self, addr: &str) -> Vec<(CacheOutcomeKind, Option<String>)> {
         self.events
             .iter()
@@ -419,8 +417,8 @@ async fn host_path_gone_reruns() -> anyhow::Result<()> {
         first.outcomes("//pkg:hp"),
         vec![(CacheOutcomeKind::Miss, None)]
     );
-    // A held result rides a read lock on its entry, which the stale re-run
-    // must replace under the write lock: holding it here would deadlock.
+    // A result holds a read lock on its entry, which the stale re-run must
+    // replace under the write lock. Keeping the result here would deadlock.
     drop(first);
 
     std::fs::remove_file(&path)?;
@@ -433,7 +431,7 @@ async fn host_path_gone_reruns() -> anyhow::Result<()> {
         "{:?}",
         second.events
     );
-    // The typed field is the machine signal: the path as the entry stored it.
+    // The typed field, for programs, holds the path as the entry stored it.
     let gone = path.to_str().expect("utf-8 tempdir");
     assert_eq!(
         second.count(|e| matches!(
@@ -489,8 +487,8 @@ async fn host_path_present_hits() -> anyhow::Result<()> {
 }
 
 /// The driver's output differs on each run. A dependent built in the run that
-/// rebuilds the stale entry folds the new `hashout` (I3): it re-runs, and it
-/// copies the new bytes, never the stale entry's.
+/// rebuilds the stale entry has the new `hashout` in its key. It re-runs, and
+/// it copies the new bytes, never the stale entry's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_path_gone_dependent_hashout() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
@@ -500,7 +498,7 @@ async fn host_path_gone_dependent_hashout() -> anyhow::Result<()> {
     let knobs = Knobs::new(vec![path.clone()]);
     let engine = engine(root.path(), &knobs, None)?;
 
-    // Results are dropped at once: each rides a read lock on its entry, which
+    // Results are dropped at once: each holds a read lock on its entry, which
     // the stale re-run must replace under the write lock.
     let dep_before = artifact_string(run(&engine, "//pkg:dep").await.ok());
     let hp_hashout_before = hashout(run(&engine, "//pkg:hp").await.ok());
@@ -538,9 +536,9 @@ async fn host_path_gone_dependent_hashout() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Spec case 5 (an ephemeral /nix): the path goes, the deterministic driver
-/// re-runs with the same output, the `hashout` is unchanged, and the
-/// dependent stays a local hit.
+/// The path disappears, as when `/nix` does not outlive the machine but the
+/// heph home does. The deterministic driver re-runs with the same output, the
+/// `hashout` is unchanged, and the dependent stays a local hit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_path_gone_dependent_stays_hit() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
@@ -599,9 +597,9 @@ async fn host_path_gone_hash_only() -> anyhow::Result<()> {
     run(&engine, "//pkg:hp").await.ok();
     std::fs::remove_file(&path)?;
 
-    // A hash-only request is a nested one: its parent is the addr whose
-    // resolution reads `hp` (here `dep`), never `hp` itself — that would read
-    // as a cycle `hp → hp`.
+    // A hash-only request is a nested one. Its parent is the addr whose
+    // resolution reads `hp` (here `dep`). With `hp` itself as the parent, the
+    // engine would see a cycle `hp → hp`.
     let err = Arc::clone(&engine)
         .result_addr(
             engine.new_hash_only_state(dep.clone(), Default::default()),
@@ -795,8 +793,8 @@ async fn host_path_gone_rerun_fails() -> anyhow::Result<()> {
     let fixed = run(&engine, "//pkg:dep").await;
     assert_eq!(artifact_string(fixed.ok()), "fixed\n");
     assert_eq!(knobs.runs("hp"), 4, "the next run retried and rebuilt it");
-    // The first failed re-run removed the stale manifest before it ran (I5), so
-    // later runs find no entry: a plain miss, not a stale one.
+    // The first failed re-run removed the stale manifest before it ran, so later
+    // runs find no entry: a plain miss, not a stale one.
     assert_eq!(
         fixed.outcomes("//pkg:hp"),
         vec![(CacheOutcomeKind::Miss, None)]
@@ -839,9 +837,10 @@ async fn host_path_gone_hashout_changed_logs() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I6: a target whose `cache.remote` is on and whose driver declares host
-/// paths fails, naming the address and the paths; nothing is cached locally
-/// or remotely. The same with and without a configured remote (Decision 14).
+/// A target whose `cache.remote` is on and whose driver declares host paths
+/// fails. The error names the address and the paths, and nothing is cached
+/// locally or remotely. The result is the same with and without a configured
+/// remote.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_paths_with_remote_upload_fails() -> anyhow::Result<()> {
     for configured in [true, false] {
@@ -874,7 +873,7 @@ async fn host_paths_with_remote_upload_fails() -> anyhow::Result<()> {
             "configured={configured}: the remote received nothing"
         );
 
-        // Nothing was cached: the same target, now declaring nothing, runs.
+        // Nothing was cached: the same target runs when it declares nothing.
         knobs.set_paths(vec![]);
         let engine = self::engine(root.path(), &knobs, remote_dir)?;
         let next = run(&engine, "//pkg:hp").await;
@@ -893,13 +892,13 @@ async fn host_paths_with_remote_upload_fails() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I6: with the remote on and a list-free entry for the same key on the
-/// remote, a stale local entry re-runs the driver instead of pulling.
+/// The remote is on and holds an entry for the same key that declares no host
+/// paths. A stale local entry still re-runs the driver instead of pulling.
 ///
-/// A target that declares paths cannot have `cache.remote` on (I6), so the
-/// key is set up in three invocations of one `hashin`: the driver flips the
-/// parsed `cache.remote` without touching the def hash.
-///   1. remote on, no paths: the run uploads a list-free entry.
+/// A target that declares paths cannot have `cache.remote` on. So the key is
+/// set up in three invocations of one `hashin`: the driver changes the parsed
+/// `cache.remote`, which is not in the def hash.
+///   1. remote on, no paths: the run uploads an entry without host paths.
 ///   2. local cache wiped, remote off, one path: a local entry with the path.
 ///   3. the path deleted, remote on, no paths: the local entry is stale.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -964,7 +963,7 @@ async fn stale_entry_skips_remote_pull() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I1: the def hash, `hashin` and `hashout` are the same across runs that
+/// The def hash, `hashin` and `hashout` are the same across runs that
 /// declare different lists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_paths_do_not_move_hashes() -> anyhow::Result<()> {

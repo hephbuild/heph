@@ -1,16 +1,17 @@
-//! What plugin-go attaches to a package's test files: a `doc` and the files
-//! on the cached `test` / `xtest`, and four uncached entrypoint families per
-//! test binary, one per use case, that an editor offers on a test function, a
-//! test file or a benchmark (D23).
+//! What plugin-go attaches to a package's test files.
+//!
+//! - The cached `test` / `xtest` get a `doc` and the files.
+//! - Each test binary gets four uncached entrypoint families, one per use case.
+//!   An editor offers them on a test function, a test file or a benchmark.
 //!
 //! The families take their driver, deps and env from the same
-//! [`TestRunBase`] as the cached runner of their binary, so a lens cannot
-//! drift from what CI runs except in the ways E3 names: an entrypoint runs in
-//! the caller's environment, uncached, and its doc says so.
+//! [`TestRunBase`] as the cached runner of their binary. So what an editor runs
+//! differs from what CI runs in two ways only: an entrypoint runs in the
+//! caller's environment, and it is uncached. Its doc says so.
 //!
 //! The provider opens no source file here. The test name arrives in the
-//! address (`@test=…`), the files come from `go list`, and the pattern that
-//! finds test functions travels in the meta for heph to run.
+//! address (`@test=…`) and the files come from `go list`. The meta holds the
+//! pattern that finds test functions, and heph runs it.
 
 use crate::plugingo::delve::{self, DebugHost};
 use crate::plugingo::listed;
@@ -23,17 +24,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// The Go test functions `-test.run` can select: `Test*` and `Fuzz*` taking a
-/// `*testing.T` / `*testing.F`, the name captured. Benchmarks are left out,
-/// since `-test.run` does not run them: they get [`GO_BENCH_PATTERN`] and
-/// their own family (D23). `TestMain(m *testing.M)`
-/// does not match. An approximation of `gen_testmain`'s scanner; where they
-/// differ, the generated testmain fails the run rather than passing it (D16).
+/// `*testing.T` / `*testing.F`, the name captured. `TestMain(m *testing.M)`
+/// does not match. Benchmarks do not match either, because `-test.run` does not
+/// run them: they have [`GO_BENCH_PATTERN`] and their own family.
+///
+/// This approximates `gen_testmain`'s scanner. If the pattern finds a name that
+/// the scanner does not, the generated testmain fails the run: a filter that
+/// matches no test must not pass.
 pub(crate) const GO_TEST_PATTERN: &str =
     r"^func ((?:Test|Fuzz)(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.[TF]\)";
 
 /// The Go benchmarks `-test.bench` selects: `Benchmark*` taking a
-/// `*testing.B`, the name captured. The bench families' pattern (D23); where
-/// it and the scanner differ, the testmain fails the run too (D16).
+/// `*testing.B`, the name captured. The bench families use this pattern. If it
+/// finds a name that the scanner does not, the testmain fails the run too.
 pub(crate) const GO_BENCH_PATTERN: &str =
     r"^func (Benchmark(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.B\)";
 
@@ -63,12 +66,12 @@ pub(crate) const FAMILY_NAMES: &[&str] = &[
 /// The endpoint the debug families declare, where delve listens.
 const DEBUG_ENDPOINT: &str = "debug";
 
-/// The port a CLI user gets: delve's own default. An editor picks a free one
-/// and passes `--endpoint debug=P`.
+/// The port a CLI user gets. An editor picks a free one and passes
+/// `--endpoint debug=P`.
 const DEFAULT_DEBUG_PORT: i64 = 2345;
 
-/// The debug endpoint's protocol: the editor attaches with its own mapping
-/// for it. heph carries it unread (EP3).
+/// The debug endpoint's protocol. The editor decides how to attach to it. heph
+/// passes the name on and gives it no meaning.
 const DEBUG_PROTOCOL: &str = "delve";
 
 /// Which of a package's two test binaries.
@@ -110,7 +113,7 @@ pub(crate) enum UseCase {
     /// endpoint.
     Debug,
     /// One benchmark: `{symbol}` of the benchmark pattern. `-test.run`
-    /// does not run benchmarks, so this is its own family (D23).
+    /// does not run benchmarks, so this is its own family.
     Bench,
 }
 
@@ -176,7 +179,7 @@ pub(crate) fn family_name(binary: TestBinary, use_case: UseCase) -> &'static str
 /// names, anchored, so the `{symbols}` alternation `a|b` works unchanged.
 const TEST_FILTER: &str = "^(?:${param:test})$";
 
-/// Under bash, the environment variable the filter travels in
+/// Under bash, the environment variable that holds the filter
 /// ([`Word::Param`]).
 pub(crate) const TEST_FILTER_VAR: &str = "HEPH_GO_TEST_RUN";
 
@@ -184,35 +187,40 @@ pub(crate) const TEST_FILTER_VAR: &str = "HEPH_GO_TEST_RUN";
 /// `${param:bench}` names, anchored.
 const BENCH_FILTER: &str = "^(?:${param:bench})$";
 
-/// Under bash, the environment variable [`BENCH_FILTER`] travels in.
+/// Under bash, the environment variable that holds [`BENCH_FILTER`].
 pub(crate) const BENCH_FILTER_VAR: &str = "HEPH_GO_TEST_BENCH";
 
 /// delve's listen flag: the `debug` endpoint, loopback on the client's port.
 const DLV_LISTEN: &str = "--listen=${endpoint:debug}";
 
-/// Under bash, the environment variable [`DLV_LISTEN`] travels in.
+/// Under bash, the environment variable that holds [`DLV_LISTEN`].
 pub(crate) const DLV_LISTEN_VAR: &str = "HEPH_GO_DLV_LISTEN";
 
-/// The entrypoint over `base`'s binary that runs the tests `${param:test}`
-/// names, under delve for [`UseCase::Debug`], or for [`UseCase::Bench`] the
-/// benchmark `${param:bench}` names and no test. `run` and `env` are
-/// deferrable, so the engine substitutes the params. The provider never
-/// quotes a value for a shell: under exec each param word is one argv
-/// element, under bash it is read from the environment ([`Word::Param`]).
+/// The entrypoint over `base`'s binary. It runs the tests that `${param:test}`
+/// names, under delve for [`UseCase::Debug`]. For [`UseCase::Bench`] it runs the
+/// benchmark that `${param:bench}` names and no test.
+///
+/// `run` and `env` are deferrable, so the engine substitutes the params. The
+/// provider never quotes a value for a shell. Under exec each param word is one
+/// argv element, and under bash it is read from the environment
+/// ([`Word::Param`]).
 ///
 /// The debug run is `dlv exec --headless … --listen=${endpoint:debug}
-/// ./test_binary -- -test.run <filter>`, the caller's args after the filter,
-/// so they reach the test binary. delve is `dlv`, the target the go plugin's
-/// `dlv` option names, run as a `${src:…}` path: the edge is declared inline,
-/// so delve is built when a debug family runs, never by `:test`, a listing or
-/// a query (`docs/DEFERRED_VALUES.md`). With the option unset the family
-/// still resolves, with the same driver and labels, but its run only prints
-/// [`delve::UNSET_MESSAGE`] and exits 1, and it has no deps, so nothing is
-/// built first (see [`delve`]). On macOS delve debugs through Xcode's
-/// `debugserver`, a host tool heph does not pin (D18), so on a
-/// [`DebugHost::MacOs`] delve starts under its [`DebugHost::launcher`], which
-/// finds it when the entrypoint runs. Nothing of it reaches a hash: the
-/// entrypoint is uncached.
+/// ./test_binary -- -test.run <filter>`. The caller's args come after the
+/// filter, so they reach the test binary.
+///
+/// `dlv` is the target that the go plugin's `dlv` option names, run as a
+/// `${src:…}` path. That reference declares the edge inline. So delve is built
+/// when a debug family runs, never by `:test`, a listing or a query
+/// (`docs/DEFERRED_VALUES.md`). With the option unset the family still resolves,
+/// with the same driver and labels. Its run then only prints
+/// [`delve::UNSET_MESSAGE`] and exits 1, and it has no deps, so nothing is built
+/// first (see [`delve`]).
+///
+/// On macOS delve debugs through Xcode's `debugserver`, a host tool that heph
+/// does not pin. So on a [`DebugHost::MacOs`] delve starts under its
+/// [`DebugHost::launcher`], which finds `debugserver` when the entrypoint runs.
+/// Nothing of it reaches a hash, because the entrypoint is uncached.
 pub(crate) fn entrypoint_spec(
     addr: Addr,
     base: &TestRunBase<'_>,
@@ -233,10 +241,11 @@ pub(crate) fn entrypoint_spec(
         UseCase::Run | UseCase::File => {
             vec![Word::Fixed(TEST_BINARY), Word::Fixed("-test.run"), filter]
         }
-        // `-test.run ^$` runs no test, so only the benchmark runs. It is also
-        // what puts D16's no-match guard in bench mode: it checks
-        // `-test.bench` against the benchmarks instead of `-test.run` against
-        // the tests, so a benchmark that is gone fails the run.
+        // `-test.run ^$` runs no test, so only the benchmark runs. The
+        // generated testmain fails a run whose filter matches nothing. With
+        // `^$` it checks `-test.bench` against the benchmarks instead of
+        // `-test.run` against the tests, so a benchmark that does not exist
+        // fails the run.
         UseCase::Bench => vec![
             Word::Fixed(TEST_BINARY),
             Word::Fixed("-test.run"),
@@ -288,11 +297,11 @@ pub(crate) fn entrypoint_spec(
     }
 }
 
-/// The debug family with the `dlv` option unset: listed and resolvable like
-/// any other, with the driver and labels `list` reported, but its run prints
-/// [`delve::UNSET_MESSAGE`] to stderr and exits 1. It has no deps, so running
-/// it builds nothing before failing, and the message travels in the
-/// environment, so neither driver quotes it.
+/// The debug family with the `dlv` option unset. It is listed and resolves like
+/// any other, with the driver and labels that `list` reports, but its run prints
+/// [`delve::UNSET_MESSAGE`] to stderr and exits 1. It has no deps, so the run
+/// builds nothing before it fails. The message is in the environment, so
+/// neither driver needs to quote it.
 fn dlv_unset_spec(addr: Addr, base: &TestRunBase<'_>) -> TargetSpec {
     let driver = base.driver();
     let run = if driver == listed::DRIVER_EXEC {
@@ -362,9 +371,9 @@ pub(crate) fn runner_meta(
 /// for a bench family), and the pattern entry over `files` that binds it.
 ///
 /// A debug family declares the `debug` endpoint only when `dlv_set` (the go
-/// plugin's `dlv` option names a delve). Unset, nothing serves a debugger, so
-/// declaring one would send a client to a port nobody listens on (ED9): the
-/// row stays, as a plain run that fails saying how to set the option.
+/// plugin's `dlv` option names a delve). Without delve nothing listens, so an
+/// endpoint would send a client to a dead port. The family is still offered, as
+/// a plain run that fails and says how to set the option.
 pub(crate) fn entrypoint_meta(
     binary: TestBinary,
     use_case: UseCase,
@@ -440,11 +449,12 @@ pub(crate) fn entrypoint_meta(
     )
 }
 
-/// One entry over the `files` an attach entry accepts as a single file name,
-/// with the use case's pattern binding its param to the template when
-/// given. `None` when no file is left: an entry needs one. A name the check
-/// would refuse (a `:` wax reserves) or read as a glob (`[`) is left out
-/// rather than failing the target.
+/// One entry over the `files` that an attach entry accepts as a single file
+/// name. With `bind`, the use case's pattern binds its param to the template.
+///
+/// The check refuses some names (`:` is reserved by the `wax` glob crate) and
+/// reads others as a glob (`[`). Those are left out, so they do not fail the
+/// target. `None` when no file is left, because an entry needs one.
 fn attach_entry(files: &[String], bind: Option<(UseCase, &str)>) -> Option<AttachDecl> {
     let files: Vec<String> = files
         .iter()
@@ -473,7 +483,8 @@ fn listed_args() -> Vec<String> {
     LISTED_ARGS.iter().map(|a| (*a).to_string()).collect()
 }
 
-/// `decl` through the one check every provider's meta goes through (I11).
+/// Runs `decl` through [`TargetMeta::check`], the one check for the meta of
+/// every provider.
 fn checked(decl: MetaDecl, pkg: &str, name: &str) -> anyhow::Result<Option<Arc<TargetMeta>>> {
     let checked = TargetMeta::check(&decl)
         .with_context(|| format!("go provider: the meta of //{pkg}:{name}"))?;
@@ -531,8 +542,9 @@ mod tests {
     }
 
     /// The entrypoint runs the same binary with the same data deps as `:test`,
-    /// in the caller's environment: `env` with `runtime_env` laid over it, and
-    /// nothing exec refuses on an entrypoint.
+    /// in the caller's environment. Its env is `env`, overridden by
+    /// `runtime_env`. The spec holds no field that exec refuses on an
+    /// entrypoint.
     #[test]
     fn entrypoint_matches_test_but_its_environment() {
         let query = addr("_data", &[]);
@@ -647,10 +659,10 @@ mod tests {
         }
     }
 
-    /// Under a `pre_run`, the entrypoint is bash like `:test`: the package's
+    /// With a `pre_run`, the entrypoint is bash like `:test`: the package's
     /// lines, then the binary with the filter read from the environment and
-    /// the caller's args. The filter is the reference itself, laid over a
-    /// package env of the same name.
+    /// the caller's args. The filter variable holds the reference itself, and
+    /// overrides a package env of the same name.
     #[test]
     fn entrypoint_with_pre_run_is_bash() {
         let query = addr("_data", &[]);
@@ -685,9 +697,9 @@ mod tests {
     }
 
     /// A bench family runs the same binary with the same deps and env as
-    /// `:test`, but `-test.run ^$` (no test) and the one benchmark
-    /// `${param:bench}` names, anchored, with `-test.benchmem` (D23). Under a
-    /// `pre_run` the filter travels in the environment like the test one.
+    /// `:test`. It passes `-test.run ^$` (no test), the one benchmark that
+    /// `${param:bench}` names, anchored, and `-test.benchmem`. With a `pre_run`
+    /// the filter is in the environment, like the test filter.
     #[test]
     fn bench_entrypoint_runs_one_benchmark_and_no_test() {
         let query = addr("_data", &[]);
@@ -758,10 +770,10 @@ mod tests {
         );
     }
 
-    /// Values a `ParamValue` accepts that a shell would read: under bash, the
-    /// test binary still gets each as exactly the filter it names, and the
-    /// shell runs nothing of it. The engine's substitution is a plain
-    /// replacement of the reference, done here the same way.
+    /// A `ParamValue` can hold text that a shell would interpret. Under bash, the
+    /// test binary must get each value as exactly the filter it names, and the
+    /// shell must run nothing of it. The engine's substitution is a plain
+    /// replacement of the reference, and this test does the same.
     #[test]
     fn bash_entrypoint_never_lets_a_shell_read_the_value() {
         let query = addr("_data", &[]);
@@ -837,8 +849,9 @@ mod tests {
             .collect()
     }
 
-    /// Each family is a family over `test`, attached by the test pattern to
-    /// the binary's files, with the doc that names what CI runs instead.
+    /// Each family has one required param, `test` or `bench`. Its pattern
+    /// attaches it to the binary's files. Its doc names what CI runs instead,
+    /// except for a bench family.
     #[test]
     fn entrypoint_meta_per_use_case() {
         for (binary, use_case, bind, title, ci) in [
@@ -909,7 +922,7 @@ mod tests {
             let mut want = use_case.params().to_vec();
             want.sort_unstable();
             assert_eq!(params, want);
-            // The one param without a default: what makes a family.
+            // A param without a default makes the target a family.
             let param = if use_case == UseCase::Bench {
                 "bench"
             } else {
@@ -945,8 +958,8 @@ mod tests {
             );
             assert_eq!(entry_bind(&meta), [(param.to_string(), bind.to_string())]);
             assert_eq!(meta.attach_hint(), files());
-            // What `list` says of the name covers what `get` attaches, so
-            // `heph validate` stays quiet.
+            // What `list` reports for the name must cover what `get` attaches.
+            // Otherwise `heph validate` reports the target.
             let name = family_name(binary, use_case);
             let listed = listed::facts(
                 name,
@@ -965,7 +978,7 @@ mod tests {
         }
     }
 
-    /// The docs are written so the check never has to cut or strip them.
+    /// The check must not have to cut or strip the docs.
     #[test]
     fn docs_need_no_normalizing() {
         let pkg = "go/a/rather/deep/package/path/under/the/workspace/root";
@@ -993,8 +1006,8 @@ mod tests {
         );
     }
 
-    /// `:test` and `:xtest` carry a doc and their files as one plain entry,
-    /// and stay ordinary targets.
+    /// `:test` and `:xtest` have a doc and their files as one plain entry. They
+    /// have no param, so they are ordinary targets and not families.
     #[test]
     fn runner_meta_attaches_the_files() {
         for (binary, scope) in [
@@ -1019,9 +1032,9 @@ mod tests {
         }
     }
 
-    /// A file name the attach check refuses, or would read as a glob, is left
-    /// out; with none left there is no entry, which the check would refuse
-    /// for having no files.
+    /// A file name that the attach check refuses, or reads as a glob, is left
+    /// out. With no name left there is no entry, because the check refuses an
+    /// entry without files.
     #[test]
     fn attach_keeps_only_literal_file_names() {
         let mixed = vec![
@@ -1073,9 +1086,10 @@ mod tests {
     }
 
     /// The debug family runs the same binary with the same deps and env as
-    /// `:test`, under the delve the `dlv` option names, as a `${src:…}` path:
-    /// headless, at `${endpoint:debug}`, the filter after `--` so it reaches
-    /// the test binary, and the caller's args after it.
+    /// `:test`, under the delve that the `dlv` option names, as a `${src:…}`
+    /// path. delve is headless and listens at `${endpoint:debug}`. The filter
+    /// and then the caller's args come after `--`, so they reach the test
+    /// binary.
     #[test]
     fn debug_entrypoint_runs_the_binary_under_the_configured_delve() {
         let query = addr("_data", &[]);
@@ -1103,7 +1117,7 @@ mod tests {
         assert_eq!(
             run_lines(&spec),
             [
-                // A literal: `${src:` takes the whole address, its `//` too.
+                // `${src:` takes the whole address, with its `//`.
                 "${src://tools:dlv}",
                 "exec",
                 "--headless",
@@ -1118,8 +1132,8 @@ mod tests {
         );
     }
 
-    /// Under a `pre_run` the debug family is bash, and both params travel in
-    /// the environment, never in the shell line.
+    /// With a `pre_run` the debug family is bash. The filter and the listen flag
+    /// are in the environment, never in the shell line.
     #[test]
     fn debug_entrypoint_with_pre_run_reads_params_from_the_environment() {
         let query = addr("_data", &[]);
@@ -1152,8 +1166,8 @@ mod tests {
     const DLV: &str = "//tools:dlv";
 
     /// With the `dlv` option unset the debug family still resolves, with the
-    /// driver and labels `list` reports for it, but its run prints the
-    /// message naming the option and exits 1, with no deps to build first.
+    /// driver and labels that `list` reports for it. Its run prints the message
+    /// that names the option and exits 1. It has no deps to build first.
     #[test]
     fn debug_entrypoint_without_dlv_fails_saying_how_to_set_it() {
         let query = addr("_data", &[]);
@@ -1191,8 +1205,8 @@ mod tests {
                 env.get(delve::UNSET_MESSAGE_VAR).map(String::as_str),
                 Some(delve::UNSET_MESSAGE)
             );
-            // No endpoint is declared unset (see `entrypoint_meta`), so the
-            // run references none.
+            // With the option unset no endpoint is declared (see
+            // `entrypoint_meta`), so the run must not refer to one.
             assert!(!env.contains_key(DLV_LISTEN_VAR), "{env:?}");
         }
     }
@@ -1208,10 +1222,10 @@ mod tests {
     }
 
     /// On macOS delve starts under the launcher that finds Apple's
-    /// `debugserver` when the run starts (D18), and nothing else differs from
-    /// Linux: same driver, deps, env (no `DEVELOPER_DIR`, no
-    /// `DELVE_DEBUGSERVER_PATH` decided at parse time), the same delve argv
-    /// after the launcher. Linux gets no launcher.
+    /// `debugserver` when the run starts. Linux gets no launcher. Nothing else
+    /// differs: the driver, the deps, the env and the delve argv after the
+    /// launcher are the same. The env has no `DEVELOPER_DIR` and no
+    /// `DELVE_DEBUGSERVER_PATH`, because neither is decided at parse time.
     #[test]
     fn macos_debug_entrypoint_starts_delve_under_the_debugserver_launcher() {
         let query = addr("_data", &[]);
@@ -1249,8 +1263,8 @@ mod tests {
         assert_eq!(mac_argv[4..], linux_argv[..]);
     }
 
-    /// Under a `pre_run`, the macOS launcher leads the delve line as one
-    /// quoted word, and the params still travel in the environment.
+    /// With a `pre_run`, the delve line starts with the macOS launcher, quoted.
+    /// The filter and the listen flag are still in the environment.
     #[test]
     fn macos_debug_entrypoint_with_pre_run_quotes_the_launcher() {
         let query = addr("_data", &[]);
@@ -1304,11 +1318,11 @@ mod tests {
         }
     }
 
-    /// `plugin_go_debug_declares_delve_endpoint`: the debug families declare
-    /// one endpoint, `debug` = delve on 2345, and no `port` param (`test`
-    /// stays the one, required); delve listens at `${endpoint:debug}`. The
-    /// macOS launcher is pinned by
-    /// `macos_debug_entrypoint_starts_delve_under_the_debugserver_launcher`.
+    /// The debug families declare one endpoint, `debug`: delve on port 2345,
+    /// which listens at `${endpoint:debug}`. They have no `port` param: `test`
+    /// is the only param, and it is required.
+    /// `macos_debug_entrypoint_starts_delve_under_the_debugserver_launcher`
+    /// tests the macOS launcher.
     #[test]
     fn plugin_go_debug_declares_delve_endpoint() {
         for binary in [TestBinary::Internal, TestBinary::External] {
@@ -1339,7 +1353,8 @@ mod tests {
                 doc.body()
             );
             // With the `dlv` option unset nothing serves a debugger, so no
-            // endpoint is declared (ED9); the row and its param stay.
+            // endpoint is declared. The family keeps its attach entry and its
+            // param.
             let unset = entrypoint_meta(binary, UseCase::Debug, "go/payments", &files(), false)
                 .expect("checks")
                 .expect("declares");

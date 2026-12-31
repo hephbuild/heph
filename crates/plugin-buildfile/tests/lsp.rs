@@ -3,14 +3,14 @@
 //! Each test starts the real server over an in-memory connection, sends
 //! `initialize` and `didOpen` exactly as an editor would, then a request at a
 //! position, and asserts on the JSON the editor receives. Fixtures mark the
-//! cursor with `│`, so no column is ever counted by hand; every receive is a
+//! cursor with `│`, so no column is ever counted by hand. Every receive is a
 //! bounded `recv_timeout`, so a hang fails the test instead of stalling CI.
 //!
 //! The registry is a [`FakeEngine`]: two drivers with distinct fields, one
-//! provider with a state schema, and one plugin function. Resolutions (the
-//! site, the reason an answer is empty, what a present answer could not do)
-//! are read through the test-support `heph/explain` request, the same
-//! classification `heph tool build-lsp --explain` prints.
+//! provider with a state schema, and one plugin function. A resolution holds
+//! the site, the reason an answer is empty, and what a present answer could
+//! not do. The tests read it through the test-support `heph/explain` request.
+//! `heph tool build-lsp --explain` prints the same classification.
 #![expect(
     clippy::string_slice,
     clippy::indexing_slicing,
@@ -1492,7 +1492,7 @@ fn completion_in_driver_value_lists_drivers_in_both_quote_styles() {
     let doc = lsp.open("single/BUILD", "target(name = 'x', driver = '│')\n");
     assert_eq!(labels(&lsp.completion(&doc)), vec!["exec", "go_binary"]);
 
-    // Replace policy: no stock items beside them.
+    // These items replace the stock ones.
     let doc = lsp.open("prefix/BUILD", "target(name = \"x\", driver = \"ex│\")\n");
     assert_eq!(labels(&lsp.completion(&doc)), vec!["exec"]);
 
@@ -1754,7 +1754,7 @@ fn completion_after_heph_dot_lists_plugins_and_core() {
     }
 }
 
-/// T10: `heph.core.matrix` completes under `heph.core.`, with its typed
+/// `heph.core.matrix` completes under `heph.core.`, with its typed
 /// signature as the detail.
 #[test]
 fn completion_under_heph_core_offers_matrix() {
@@ -2038,10 +2038,10 @@ fn completion_and_definition_on_colon_and_slash_addresses() {
     );
 }
 
-/// A target a helper declares has no `name = "…"` of its own to land on:
-/// definition goes to the call in the package that declared it, found by
-/// evaluating the package — a local helper with a positional name, a loaded
-/// one, and a name the helper computes.
+/// A target a helper declares has no `name = "…"` of its own to land on.
+/// Definition evaluates the package and goes to the call that declared the
+/// target. The helpers here are a local one with a positional name, a loaded
+/// one, and one that computes the name.
 #[test]
 fn definition_on_an_address_lands_on_the_declaring_call() {
     let mut lsp = Lsp::workspace();
@@ -2431,8 +2431,8 @@ fn a_star_file_gets_no_listed_container() {
 }
 
 /// A buffer that does not evaluate places nothing, so its container holds
-/// every listed target: the outline keeps working from disk while the buffer
-/// is broken.
+/// every listed target. The outline still comes from disk while the buffer is
+/// broken.
 #[test]
 fn a_broken_buffer_lists_every_target_in_the_container() {
     let mut lsp = Lsp::start();
@@ -2445,8 +2445,8 @@ fn a_broken_buffer_lists_every_target_in_the_container() {
     );
 }
 
-/// A listing read after the buffer changed on disk: a document's outline
-/// follows a save.
+/// A save drops the package's cached listing, so the outline shows what is on
+/// disk after it.
 #[test]
 fn listed_container_follows_a_save() {
     let mut lsp = Lsp::new_cached();
@@ -3092,7 +3092,8 @@ fn lexer_error_is_a_token_and_lexing_continues() {
 }
 
 // ---------------------------------------------------------------------------
-// Broken documents (invariant 7): the typing states, one by one.
+// Broken documents: the server answers in every state that typing goes
+// through, whether or not the document parses.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -3204,8 +3205,8 @@ fn broken_prefixed_unterminated_string() {
     }
 }
 
-/// The fixture is `driver = "don't│` rather than the spec's `name = …`: a
-/// `name` value is not a site, so its prefix would not be observable.
+/// The fixture is a `driver` value because a `name` value is not a site, so a
+/// test could not observe its prefix.
 #[test]
 fn broken_apostrophe_inside_unterminated_string() {
     let mut lsp = Lsp::start();
@@ -3266,8 +3267,8 @@ fn broken_invalid_escape_costs_the_rest_of_its_line() {
             .any(|d| d["range"]["start"]["character"] == json!(reopened_col)),
         "{diags:?}"
     );
-    // The swallowed `)` leaves the extent to the extent rule; the call and its
-    // earlier argument survive and count as present.
+    // The broken string swallows the `)`, so the server guesses where the call
+    // ends. The call and its earlier argument still count as present.
     let below = lsp.change(&doc, &src.replace("│", "").replace("    lab", "    lab│"));
     let explained = lsp.explain(&below);
     assert_eq!(kind(&explained), "target_key", "{explained}");
@@ -3544,11 +3545,11 @@ fn signature(help: &Value) -> (String, Option<String>, Value) {
     (label, param, sig.clone())
 }
 
-/// Signature help inside `heph.<plugin>.<fn>(…)`: a Starlark plugin's
-/// function (its parameters' docs from the docstring's `Args:`) and a native
-/// one, with the active parameter moving with commas and keywords, the
-/// inner call winning, and an unclosed call still answering. Nothing outside
-/// a call, nor for a callee the registry does not know.
+/// Signature help inside `heph.<plugin>.<fn>(…)` answers for a Starlark
+/// plugin's function (its parameters' docs come from the docstring's `Args:`)
+/// and for a native one. The active parameter follows commas and keywords, the
+/// inner call wins, and an unclosed call still answers. There is no answer
+/// outside a call, nor for a callee the registry does not know.
 #[test]
 fn signature_help_for_plugin_functions() {
     let mut lsp = lsp_with_documented_node();
@@ -3838,10 +3839,10 @@ impl Lsp {
     }
 }
 
-/// Each way a plugin's code can be broken is shown in the plugin's own file,
-/// at its place, with no request asking for it, and cleared once it is
-/// mended: in the entry, in a second module, at load and in a top level that
-/// fails.
+/// Each error in a plugin's code is shown in the plugin's own file, at its
+/// place, with no request asking for it, and is cleared once it is fixed. The
+/// error can be in the entry, in a second module, at load or in a top level
+/// that fails.
 #[test]
 fn a_plugins_error_is_shown_in_its_file() {
     let (mut lsp, _builds) = Lsp::with_rebuilt_node_plugin();
@@ -3919,9 +3920,9 @@ fn a_plugins_error_is_shown_in_its_file() {
     }
 }
 
-/// An error that moves to another file leaves the first one, and one in an
-/// open document takes the place of what the parse says there, goes with an
-/// edit and stays when the document is closed.
+/// An error that moves to another file is cleared from the first one. An error
+/// in an open document replaces what the parse says there. An edit clears it,
+/// and closing the document does not.
 #[test]
 fn a_plugins_error_follows_the_code() {
     let (mut lsp, _builds) = Lsp::with_rebuilt_node_plugin();
@@ -3946,8 +3947,9 @@ fn a_plugins_error_follows_the_code() {
 }
 
 /// A plugin that fails with no place in a file is shown at its entry of the
-/// config file, which is found again when it moved; a server that starts so
-/// serves on, and is whole once the plugin is mended.
+/// config file, and the server finds that entry again when it moved. A server
+/// that starts with such a plugin still serves, and has the plugin's functions
+/// once the plugin is fixed.
 #[test]
 fn a_plugin_without_a_place_is_shown_at_its_entry() {
     let config = "plugins:\n  - builtin: buildfile\n  - path: ./plugins/node/plugin.json # ours\n";
@@ -4007,10 +4009,11 @@ fn a_plugin_broken_at_start_is_shown() {
     assert!(lsp.messages.is_empty(), "{:?}", lsp.messages);
 }
 
-/// A call that fails inside a plugin is marked in the BUILD file, on the
-/// call, naming the plugin, its file and its line; so are one through a macro
-/// of the file, one whose plugin does not evaluate, and one that never ends.
-/// An error of the BUILD file's own stays unsaid while typing.
+/// A call that fails inside a plugin is marked in the BUILD file, on the call.
+/// The mark names the plugin, its file and its line. The same holds for a call
+/// through a macro of the file, for one whose plugin does not evaluate, and
+/// for one that never ends. An error of the BUILD file's own is not reported
+/// while typing.
 #[test]
 fn a_call_that_fails_inside_a_plugin_is_marked() {
     let entry = "def app(name):\n    _fail(name)\n\ndef _fail(name):\n    fail(\"no app \" + name)\n\ndef again(n):\n    return again(n + 1)\n\ndef other():\n    heph.other.g()\n";
@@ -4107,8 +4110,8 @@ fn completion_in_a_literal_field_value_offers_its_literals() {
     );
 }
 
-/// Where heph has no literal to offer, a field's string answers as `none`
-/// did: a field with no literals, an unknown driver, a prefix no literal starts with.
+/// Where heph has no literal to offer, a field's string gets the stock answer:
+/// a field with no literals, an unknown driver, a prefix no literal starts with.
 /// Before a string the position is not a site at all (a variable may stand
 /// there), a value inside a nested bracket is not the field's, and an address
 /// keeps its own site.
@@ -4600,8 +4603,8 @@ fn position_encoding_negotiates_utf8_utf16_utf32() {
 }
 
 // ---------------------------------------------------------------------------
-// Vendored parity: what the stock server did, the vendored modules keep doing,
-// except where the vendored crate's NOTICE lists a fix.
+// Vendored parity: the vendored modules answer as the stock server does, except
+// where the vendored crate's NOTICE lists a fix.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -4698,7 +4701,7 @@ fn require_annotations_diagnostic() {
                 json!({"start": {"line": 4, "character": 16}, "end": {"line": 4, "character": 24}}),
             ),
         ],
-        "each missing annotation, at its parameter, and never the type error (E3)"
+        "each missing annotation, at its parameter, and never the type error"
     );
     assert!(
         annotation_diagnostics(false, text).is_empty(),
@@ -5966,14 +5969,13 @@ fn files_changed(lsp: &Lsp, changes: &[(&str, u8)]) {
 
 /// For the same unsaved buffer, each lens carries exactly the row
 /// `heph/fileTargets` returns (the JSON `heph inspect file --json` prints),
-/// at that row's line and titled with its title; and the buffer, not the
-/// disk, reaches the resolver, edits included (I8).
+/// at that row's line and titled with its title. The buffer, not the disk,
+/// reaches the resolver, edits included.
 ///
-/// Deviation from the spec's row: plugin-buildfile cannot link the engine,
-/// so the lenses are compared with `heph/fileTargets` over the fake
-/// resolver, which renders rows through the same `row_json` as the engine's
-/// `heph inspect file`. The comparison with the real engine belongs in a
-/// `crates/e2e` test.
+/// plugin-buildfile cannot link the engine, so the test compares the lenses
+/// with `heph/fileTargets` over the fake resolver. The fake renders rows
+/// through the same `row_json` as the engine's `heph inspect file`. The
+/// comparison with the real engine belongs in a `crates/e2e` test.
 #[test]
 fn lsp_codelens_matches_inspect() {
     // This test is about what a lens carries, not when: wait for the rows.
@@ -6009,7 +6011,7 @@ fn lsp_codelens_matches_inspect() {
         rows[1]["at"],
         json!({"kind": "symbol", "line": 3, "end_line": 3, "symbol": "TestCharge"})
     );
-    // `lsp_rows_carry_endpoints`: sorted by name, no `debug` (I8).
+    // A row carries its endpoints, sorted by name, and has no `debug` key.
     assert_eq!(
         rows[1]["endpoints"],
         json!([
@@ -6103,10 +6105,10 @@ fn lsp_codelens_opt_in() {
     );
 }
 
-/// A cold resolution never holds the loop: the codeLens answers what is
-/// cached (nothing yet) once the wait is over, other requests are answered
-/// while the resolver is still blocked, and when the rows land the client
-/// is sent `workspace/codeLens/refresh` and the next codeLens has them.
+/// A cold resolution never holds the loop. The codeLens answers what is cached
+/// (nothing yet) once the wait is over, and other requests are answered while
+/// the resolver is still blocked. When the rows are there the server sends
+/// `workspace/codeLens/refresh`, and the next codeLens has them.
 #[test]
 fn lens_cold_does_not_block_loop() {
     let mut lsp = Lsp::with_lens_wait(Duration::from_millis(50));
@@ -6277,9 +6279,9 @@ fn lsp_unchanged_buffer_is_never_copied() {
     }
 }
 
-/// A change resolves again only the open files under the directory it was
-/// in, whose owners are the packages it can change: a file created in
-/// another directory, a sibling sharing a name prefix, or a subdirectory
+/// A change resolves again only the open files under the directory it was in,
+/// because only their owners are packages it can change. A file created in
+/// another directory, in a sibling sharing a name prefix, or in a subdirectory
 /// reaches the engine but leaves the open file's lens as it was. A change in
 /// a parent directory, whose package also owns the file, resolves it again.
 #[test]
@@ -6493,10 +6495,10 @@ fn symbol_details(result: &Value) -> Vec<(String, Option<String>)> {
     out
 }
 
-/// A document symbol's `detail` is its target's doc title, for a call
-/// declaring one target, for each target of a call declaring several, and
-/// for a listed target the buffer does not declare; a target with no doc
-/// keeps what it had.
+/// A document symbol's `detail` is its target's doc title. This holds for a
+/// call declaring one target, for each target of a call declaring several, and
+/// for a listed target the buffer does not declare. A target with no doc keeps
+/// its default `detail`.
 #[test]
 fn lsp_symbol_detail() {
     let mut lsp = Lsp::start();

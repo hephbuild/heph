@@ -31,9 +31,9 @@ pub fn files(
 }
 
 /// Writes all generated code of the checkout at `root` and stamps it. Returns the files that were
-/// not as they had to be, by their paths below `root`; no other is touched. Nothing is written
-/// before both schemas are read and checked, and the stamp comes last: it has the hash of each
-/// file, so whatever an interrupted run leaves doesn't fit it.
+/// not as they had to be, by their paths below `root`. No other file is touched. Nothing is written
+/// before both schemas are read and checked. The stamp comes last: it has the hash of each file, so
+/// it does not fit what an interrupted run leaves.
 pub fn checkout(root: &Path) -> anyhow::Result<Vec<String>> {
     let schema = load_unrecorded(root)?;
     let protocol = files(&schema.set, crate::PACKAGE, &schema.protocol)?;

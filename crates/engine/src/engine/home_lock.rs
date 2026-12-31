@@ -5,20 +5,20 @@
 //! hashout into a key, lets go of the revision, and stages the bytes later. So
 //! such blobs may only be deleted while nothing in any process is resolving:
 //!
-//! - a resolution holds this lock shared, from before it reads a manifest until
-//!   it returns ([`HomeLock::resolving`]). Never for the life of a request: a
-//!   `heph run` of a server resolved long ago, and the read on the revisions it
-//!   uses is what keeps those;
-//! - whoever deletes superseded blobs holds it exclusively
+//! - A resolution holds this lock shared, from before it reads a manifest until
+//!   it returns ([`HomeLock::resolving`]). It never holds it for the life of a
+//!   request: a `heph run` of a server resolved long ago, and its read locks on
+//!   the revisions it uses keep those.
+//! - Whoever deletes superseded blobs holds it exclusively
 //!   ([`HomeLock::try_reclaim`]), only ever by try, and for one bounded chunk.
 //!   The one exception is `heph gc`, which deletes blobs superseded over a day
 //!   ago even while the home is busy: see
 //!   [`superseded`](crate::engine::superseded).
 //!
-//! No deadlock: the exclusive side never waits for a lock while it holds this
-//! one, and the shared side is refused only by it. A resolution nested in
-//! another takes the lock again, which cannot wait: the outer hold already
-//! excludes every reclaim.
+//! This cannot deadlock. The exclusive side never waits for a lock while it
+//! holds this one, and only the exclusive side makes the shared side wait. A
+//! resolution nested in another takes the lock again, which cannot wait: the
+//! outer hold already excludes every reclaim.
 //!
 //! On the filesystem backend it is `<home>/lock/resolve.lock`, with one file
 //! descriptor however many resolutions share it.

@@ -1,124 +1,103 @@
 name: Perf
 
-# Reusable workflow, not runnable on its own — `heph.yml`'s `perfbench` job
-# calls it (`uses: ./.github/workflows/perf.yml`) only when needed
-# (`pull_request`, or `push` to `master`), after `build` has already
-# published this run's `heph`/`heph-bench`/go-plugin artifacts. Split out of
-# `heph.yml` because this check's cost (real runners, a generated corpus,
-# real timing) and its own release-fetching/issue-filing logic are large
-# enough to read on their own, separate from the compile/lint/test jobs that
-# make up the rest of CI.
+# A reusable workflow, which cannot run on its own. The `perfbench` job of
+# `heph.yml` calls it (`uses: ./.github/workflows/perf.yml`) on a `pull_request`
+# with the label `ci/perf-test` and on a `push` to `master`. `build` has then
+# uploaded the `heph`, `heph-bench` and go plugin artifacts of the run. It is a
+# file of its own, because its code for the corpus, the timing, the releases and
+# the issues is long.
 on:
   workflow_call:
 
 jobs:
-  # Perf-regression check: generates one synthetic corpus, times a fixed
-  # scenario set against N and N-1, and reports a regression verdict. Two
-  # triggers, two roles:
-  #   - `pull_request`: N is this PR's head, N-1 its merge-base with the
-  #     target branch. This is the GATE — a real regression fails the check
-  #     for real (see "Enforced for real" below).
-  #   - `push` to `master`: N is the commit that just landed, N-1 is the
-  #     commit immediately before it (`github.event.before`). Nothing is
-  #     blocked at this point (the merge already happened) — this is
-  #     continuous monitoring, so a regression instead files a GitHub issue
-  #     (see "File regression issue").
+  # The perf-regression check. It generates one synthetic corpus, times a fixed
+  # set of scenarios with N and with N-1, and reports whether N is slower. It has
+  # two triggers:
+  #   - `pull_request`: N is the head of the PR, and N-1 is its merge-base with
+  #     the target branch. A regression fails the check.
+  #   - `push` to `master`: N is the commit that landed, and N-1 is the commit
+  #     before it (`github.event.before`). The merge is already done, so nothing
+  #     is blocked. A regression files a GitHub issue (see "File regression
+  #     issue").
   #
-  # Nothing in this job is built. `heph`, the go plugin cdylib, and
-  # `heph-bench` itself are all release assets (the `build` job publishes
-  # `heph-bench` alongside `heph` — see its TARGETS comment), so both N and
-  # N-1 are pure downloads: N from this run's own `build` job (its artifacts
-  # are visible here too — reusable-workflow jobs share the same run), N-1
-  # from a past release. That is the whole point of publishing `heph-bench`:
-  # without it, comparing engine-in-process cost (Tier A) would need a
-  # harness compiled from EACH side's own source, which is exactly the
-  # slow-N-1-build this job exists to avoid.
+  # This job builds nothing. `heph`, the library of the go plugin and
+  # `heph-bench` are all release assets, so N and N-1 are both downloads. N comes
+  # from the `build` job of the same run, because the jobs of a reusable workflow
+  # share the artifacts of the run. N-1 comes from a past release. `heph-bench` is
+  # published for this reason: Tier A needs a harness compiled from the source of
+  # EACH side, and a build of N-1 here would be slow.
   #
-  # Two tiers per platform, matching `crates/e2e` vs `crates/bin-e2e`'s split
-  # (see `.claude/testing.md`):
-  #   - inprocess (Tier A): the engine linked directly into `heph-bench`, no
-  #     plugin cdylib. Isolates engine-internals cost (cache, hashing, DAG
-  #     resolution) from dlopen noise, which Tier B measures instead. It DOES
-  #     spawn a process per rep now (on both sides, symmetrically — see
-  #     `run inprocess`'s doc comment in `crates/bench/src/main.rs`), traded
-  #     deliberately for never needing baseline's binary to understand new
-  #     orchestration flags again.
-  #   - dist (Tier B): the real prebuilt `heph` binary + real `go` plugin
-  #     cdylib, dlopened for real — the only way to measure ABI-crossing and
-  #     plugin-load cost. Head's `heph-bench` drives both sides here (the
-  #     orchestrator doesn't need to match the binary under test).
+  # Each platform has two tiers, like the split of `crates/e2e` and
+  # `crates/bin-e2e` (see `.claude/testing.md`):
+  #   - inprocess (Tier A): the engine linked into `heph-bench`, without a plugin
+  #     cdylib. It measures only the cost of the engine (cache, hashing, DAG
+  #     resolution), without the noise of dlopen. It spawns one process per rep on
+  #     both sides, so that the baseline binary does not have to know new
+  #     orchestration flags. The doc comment of `run inprocess` in
+  #     `crates/bench/src/main.rs` explains that.
+  #   - dist (Tier B): the prebuilt `heph` binary and the real `go` plugin cdylib,
+  #     loaded with dlopen. Only this tier measures the cost of loading a plugin
+  #     and of calls to it. The `heph-bench` of N drives both sides, because the
+  #     driver does not have to match the binary under test.
   #
-  # N-1 is fetched, never built: every push to `master` already publishes a
-  # prerelease to hephbuild/heph-artifacts-v1 (the `upload_artifacts` job).
-  # The release tag isn't the commit SHA — it's `git describe` plus the CI
-  # run_number that built it — so "resolve baseline release" re-derives that
-  # exact tag by finding the `master`-push CI run for the baseline SHA via
-  # the GitHub API and feeding its run_number through the same `version.sh`
-  # logic that originally produced it. If no such run is found (history
-  # pruned, baseline predates this job, API hiccup, or — on `push` — this is
-  # the first commit on the ref), the job is skipped for that leg with a
-  # note — there is deliberately no "build it instead" fallback, since a slow
-  # silent fallback is exactly what turns into "why is this job suddenly
-  # slow" months from now.
+  # N-1 is fetched and never built. Every push to `master` publishes a pre-release
+  # to hephbuild/heph-artifacts-v1. Its tag is not the commit SHA: it is
+  # `git describe` and the run_number of the CI run that built it. So "Resolve
+  # baseline release" asks the GitHub API for the CI run of the baseline's push to
+  # `master`, and gives its run_number to `version.sh`, which made the tag. When
+  # it finds no run (pruned history, an API failure, or the first commit on the
+  # ref), the leg fails with a note. It does not build N-1 instead, because the
+  # job would then become slow without a visible reason.
   #
-  # Enforced for real: the "Compare and report" step exits non-zero when any
-  # scenario regresses past its threshold, on both triggers. On a PR that
-  # fails the check; on `push` there is nothing left to block, but a red
-  # check on the commit is still useful signal, and it drives "File
-  # regression issue" below. The override this needs ("overridable by me")
-  # is a repo admin bypassing a required check on merge — no extra plumbing.
-  # Thresholds live in `.github/perfbench-thresholds.json`; they started
-  # deliberately loose (20%) and should tighten as real PR data comes in.
+  # "Compare and report" exits non-zero when a scenario is slower than its
+  # threshold allows, on both triggers. On a PR that fails the check, and a repo
+  # admin can bypass it on merge. On `push` it blocks nothing, but the commit
+  # shows a red check, and "File regression issue" runs. The thresholds are in
+  # `.github/perfbench-thresholds.json`. Most are loose on purpose (20%) and
+  # should become tighter as more data from real PRs is available.
   perfbench:
     name: Perf ${{ matrix.os }}/${{ matrix.arch }}
     runs-on: ${{ matrix.runs-on }}
-    # Measured with both tiers working (#551): Tier A 7.5–10 min, Tier B ~10 min
-    # on linux/arm64 and over 11 on darwin/arm64 (dist `cold` alone is ~38 s
-    # per rep, 16 reps). 20 only ever fit while Tier A was failing in seconds.
+    # Tier A takes 7.5 to 10 minutes. Tier B takes ~10 on linux/arm64 and over 11
+    # on darwin/arm64, where `cold` alone is ~38 s per rep, with 16 reps. So 20
+    # minutes is not enough: https://github.com/hephbuild/heph/pull/551.
     timeout-minutes: 45
-    # Own group per leg (matrix.os/arch), separate from the top-level `ci-*`
-    # group in `heph.yml`: this job's cost (real runners, real corpus, real
-    # timing) is high enough to warrant its own policy rather than inheriting
-    # the top-level one, and the two diverge on `push`. PR: same as
-    # top-level — a new push cancels the previous run's perf legs, since a
-    # superseded PR head's numbers are worthless once cancelled anyway.
-    # `push` (master): the group key drops the sha (fixed `master` suffix)
-    # so consecutive master commits queue on the same runner-flavour lane
-    # instead of racing each other for timing noise — cancel-in-progress
-    # stays false there so a queued commit's regression check still runs
-    # rather than getting starved forever by the next push.
+    # Each leg (matrix.os/arch) has its own group, separate from the top-level
+    # `ci-*` group in `heph.yml`, because the two differ on `push`:
+    #   - On a PR, a new push cancels the perf legs of the older run, as at the
+    #     top level. Nobody needs the numbers of an older head.
+    #   - On `push` to master, the key ends in `master` and has no sha. So the
+    #     legs of consecutive commits wait for each other and do not run at the
+    #     same time. cancel-in-progress is false there, so the next push does not
+    #     stop a check that is running.
     concurrency:
       group: perfbench-${{ matrix.os }}-${{ matrix.arch }}-${{ github.event_name == 'pull_request' && github.ref || 'master' }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    # Specifying `permissions:` at all makes it exhaustive — everything not
-    # listed drops to `none`. `contents: read` for the checkout, `actions:
-    # read` for the "Resolve baseline release" run-lookup, `issues: write`
-    # for "File regression issue" (list/create/label, all against this
-    # repo). The cross-repo `gh release download` against
-    # hephbuild/heph-artifacts-v1 uses HEPH_ARTIFACTS_PAT, not this token, so
-    # it is unaffected either way.
+    # With a `permissions:` block, everything it does not list is `none`.
+    # `contents: read` is for the checkout, `actions: read` for the run lookup of
+    # "Resolve baseline release", and `issues: write` for "File regression issue"
+    # (list, create and label, all in this repo). `gh release download` from
+    # hephbuild/heph-artifacts-v1 uses HEPH_ARTIFACTS_PAT and not this token.
     permissions:
       contents: read
       actions: read
       issues: write
     env:
-      # Tunable without touching the steps below. Sized for a few minutes'
-      # wall time per leg; raise toward the thousands-of-targets scale heph
-      # actually runs at once this job's real-world timing is known from a
-      # few live runs.
+      # The size of the corpus. It is chosen so that a leg takes minutes, and it
+      # can be raised towards the size of real heph workspaces.
       PERFBENCH_TARGETS: "4000"
       PERFBENCH_PACKAGES: "200"
       PERFBENCH_LAYERS: "10"
       PERFBENCH_FAN_OUT: "4"
       PERFBENCH_GO_PACKAGES: "60"
-      # 3 was too few to tell signal from CI-runner noise (the first live
-      # runs showed exactly that). Interleaving (see the run steps below)
-      # fixes systematic drift between candidate/baseline; more reps is what
-      # narrows the noise floor itself. Bumped for now — a real number should
-      # come from watching `noise_band_pct` in actual runs, not a guess.
+      # 3 reps are too few to tell a regression from the noise of a CI runner.
+      # Interleaving (see the run steps below) removes a steady drift between
+      # candidate and baseline, and only more reps make the noise itself smaller.
+      # 7 is an estimate: use `noise_band_pct` from real runs to choose a better
+      # number.
       PERFBENCH_REPS: "7"
-      # The codegen bars are on the median of at least 5 interleaved runs
-      # (spec, Bench), whatever PERFBENCH_REPS is tuned to.
+      # The thresholds of the codegen scenarios apply to the median of at least 5
+      # interleaved runs, whatever PERFBENCH_REPS is.
       PERFBENCH_CODEGEN_REPS: "7"
     strategy:
       fail-fast: false
@@ -134,34 +113,31 @@ jobs:
             arch: arm64
             runs-on: macos-latest
     steps:
-      # The `ci/perf-test` label opt-in for `pull_request` runs is enforced by
-      # the caller (`heph.yml`'s `perfbench` job `if:`) — an unlabeled PR
-      # never invokes this workflow at all, so there is no in-job gate step
-      # here to fail past.
+      # The caller checks the label `ci/perf-test` (the `if:` of the `perfbench`
+      # job in `heph.yml`). A PR without it never calls this workflow, so no step
+      # here checks the label.
       #
-      # This job needs real git history to resolve the merge-base, the same
-      # requirement the `abi` job already has — mirroring its proven
-      # `fetch-depth: 0` checkout instead of assuming the uploaded artifact's
-      # `.git` is equally usable. No devenv/Rust toolchain needed at all —
-      # every binary this job runs is downloaded, not compiled.
+      # The job needs the full git history to find the merge-base, so it checks
+      # out with `fetch-depth: 0` and does not use the `repo` artifact. It needs
+      # no devenv and no Rust toolchain, because it downloads every binary that it
+      # runs.
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      # Corpus generation's go/ subtree (`tools/gorepogen` + `go mod tidy`)
-      # needs a host Go toolchain — separate from the hermetic one the `go`
-      # plugin downloads at target-build time.
+      # The go/ part of the corpus (`tools/gorepogen` and `go mod tidy`) needs a Go
+      # toolchain on the host. The `go` plugin downloads a separate, hermetic one
+      # when it builds targets.
       - uses: actions/setup-go@v7
         with:
           go-version-file: tools/gorepogen/go.mod
           cache: false
 
-      # PR: the merge-base with the target branch. Push (to master): the
-      # commit immediately before this one — `github.event.before`, the
-      # correct source for "previous commit on this ref" (robust to force-
-      # pushes in a way `HEAD~1` is not). `before` is all-zeros on the very
-      # first push to a ref; treated the same as "no baseline found" below.
+      # On a PR, the baseline is the merge-base with the target branch. On a push
+      # to master, it is `github.event.before`, the previous commit on the ref.
+      # `HEAD~1` would be wrong after a force-push. `before` is all zeros on the
+      # first push to a ref, which counts as "no baseline found" below.
       - name: Resolve baseline SHA
         id: base
         run: |
@@ -178,29 +154,25 @@ jobs:
             fi
           fi
 
-      # Re-derives the exact version tag `master`'s own CI run published the
-      # baseline commit's release under — see the job comment. Only needs
-      # `gh api` (against this repo, default token) and `git describe`
-      # against a commit already present from the full-history checkout
-      # above; no build, no checkout of that commit.
+      # Finds the version tag of the baseline commit's release (see the job
+      # comment). It needs only `gh api` (this repo, default token) and
+      # `git describe` on a commit that the full checkout above already has. It
+      # does not build or check out that commit.
       #
-      # Deliberately does NOT filter by the run's overall conclusion: whether
-      # a release was actually published is what "Fetch baseline" below
-      # checks (best-effort `gh release download`), not whether every other
-      # job in that run happened to pass. A run's Perf legs or an unrelated
-      # job (Binary E2E, say) can fail while `upload_artifacts` still
-      # published fine — gating on run-level success here made a single
-      # flake unrecoverable: the next commit's baseline lookup would find no
-      # "successful" run, fail its own Perf job for missing baseline, and the
-      # failure would propagate to every commit after it forever.
+      # It must NOT filter by the conclusion of the run. The next step finds out
+      # whether a release was published, when it downloads the assets. The run can
+      # fail in a Perf leg or in another job (such as Binary E2E) although its
+      # release is complete. With such a filter, one flake would never recover:
+      # the next commit finds no successful run, so its own Perf job fails for a
+      # missing baseline, and so does the job of every later commit.
       - name: Resolve baseline release
         if: steps.base.outputs.sha != ''
         id: baseline_release
         env:
           GH_TOKEN: ${{ github.token }}
-        # `event=push` in the query, not only in the filter: the answer is one
-        # page of 30, and `Stack status` alone puts more runs than that on a
-        # master commit.
+        # `event=push` must be in the query and not only in the filter. The answer
+        # is one page of 30 runs, and `Stack status` alone puts more runs than
+        # that on a master commit.
         run: |
           RUN_NUMBER=$(gh api "repos/${{ github.repository }}/actions/runs?head_sha=${{ steps.base.outputs.sha }}&event=push" \
             --jq '[.workflow_runs[] | select(.name=="CI" and .event=="push")] | first | .run_number // empty')
@@ -214,9 +186,9 @@ jobs:
           echo "found=true" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      # `heph-bench` may 404 (bootstrap note above) — fetched best-effort,
-      # separately from `heph` + the go plugin, so an old baseline still
-      # gets a Tier B comparison even without one.
+      # An old release can have no `heph-bench`. So it is fetched separately from
+      # `heph` and the go plugin, and a failure is allowed: an old baseline still
+      # gets a Tier B comparison.
       - name: Fetch baseline (N-1) release artifacts
         if: steps.baseline_release.outputs.found == 'true'
         id: baseline_fetch
@@ -229,8 +201,8 @@ jobs:
             gh release download "${{ steps.baseline_release.outputs.version }}" \
               --repo hephbuild/heph-artifacts-v1 --dir baseline-dist-raw --pattern "$1"
           }
-          # The go plugin's library as `heph tool plugin pack` publishes it, or
-          # the plain one of an older release, under the name it had there.
+          # The library of the go plugin, as `heph tool plugin pack` publishes it.
+          # An older release has a plain library under another name.
           fetch_go_plugin() {
             packed="plugin-go-lib_${{ matrix.os }}_${{ matrix.arch }}.zst"
             plain="heph-go-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext"
@@ -273,8 +245,9 @@ jobs:
           cp "candidate-dist-raw/plugin-go_${{ matrix.os }}_${{ matrix.arch }}.$ext" "candidate-dist/plugin-go.$ext"
           chmod +x candidate-dist/heph candidate-dist/heph-bench
 
-      # `--gorepogen-dir`: the binary was built on another runner, whose
-      # checkout path (the default it has baked in) need not exist here.
+      # `--gorepogen-dir` is necessary because the binary was built on another
+      # runner. Its default is the checkout path of that runner, which may not
+      # exist here.
       - name: Generate corpus
         run: |
           ./candidate-dist/heph-bench corpus \
@@ -284,10 +257,10 @@ jobs:
             --go-packages "$PERFBENCH_GO_PACKAGES" \
             --out bench-corpus
 
-      # The codegen scenarios' own corpus: 1,000 packages, 5,000 files that
+      # The corpus of the codegen scenarios: 1,000 packages, and 5,000 files that
       # `copy` targets write back into the tree, under a managed `.gitignore`
-      # section. Separate from `bench-corpus` so the existing scenarios'
-      # numbers stay comparable with earlier runs.
+      # section. It is separate from `bench-corpus`, so that the numbers of the
+      # other scenarios stay comparable with earlier runs.
       - name: Generate codegen corpus
         run: |
           ./candidate-dist/heph-bench corpus \
@@ -298,19 +271,17 @@ jobs:
             --codegen-files 5000 \
             --out bench-corpus-codegen
 
-      # `heph-bench run inprocess`/`run dist` are themselves the orchestrator
-      # now — one call per scenario measures BOTH candidate and baseline,
-      # interleaved rep-by-rep internally (see RunInprocessArgs'/RunDistArgs'
-      # doc comments in main.rs for the full rationale: a systematic drift on
-      # the runner, thermal state or a noisy neighbor, must land on both
-      # sides symmetrically, not on whichever side happens to run its whole
-      # batch second). Nothing here needs to know whether baseline's binary
-      # supports anything beyond the minimal `measure-inprocess` primitive —
-      # if it doesn't (baseline predates this PR), the call fails and
-      # `continue-on-error` + "Compare and report"'s missing-file handling
-      # absorb it as "no results" for that leg, same as any other run
-      # failure. That's a one-time gap that resolves itself once this PR
-      # merges; no fallback branching to maintain for it.
+      # One call of `heph-bench run inprocess` or `run dist` measures BOTH the
+      # candidate and the baseline for a scenario, and interleaves their reps. The
+      # runner can become slower over time, through heat or another load. That
+      # must affect both sides equally, and not only the side that runs second.
+      # The doc comments of `RunInprocessArgs` and `RunDistArgs` in main.rs explain
+      # more.
+      #
+      # The baseline binary needs only `measure-inprocess`. If it does not have
+      # that, the call fails. `continue-on-error` accepts the failure, and
+      # "Compare and report" then shows "no results" for the tier, as for any
+      # other failed run.
       - name: Time Tier A (inprocess) scenarios
         if: steps.baseline_fetch.outputs.bench_ok == 'true'
         continue-on-error: true
@@ -333,12 +304,12 @@ jobs:
               --out-candidate "candidate_dist_${scenario}.json" --out-baseline "baseline_dist_${scenario}.json"
           done
 
-      # The codegen index's timed scenarios, Tier B on the codegen corpus.
-      # Each bar is on the median of PERFBENCH_CODEGEN_REPS interleaved runs
-      # (spec: "the median of 5"; `stat` in the thresholds file). Every bar
-      # compares a scenario with the same scenario of N-1: a bar against
-      # another scenario holds a fixed cost to a bar the baseline moves, and
-      # filed issues on commits that changed neither (#559–#570).
+      # The timed scenarios of the codegen index: Tier B on the codegen corpus.
+      # Each threshold applies to the median of PERFBENCH_CODEGEN_REPS interleaved
+      # runs (`stat` in the thresholds file). It always compares a scenario with
+      # the same scenario of N-1. A comparison with another scenario fails when
+      # that other one changes, and files issues for commits that changed neither:
+      # https://github.com/hephbuild/heph/issues/559.
       - name: Time codegen (dist) scenarios
         if: steps.baseline_fetch.outputs.ok == 'true'
         continue-on-error: true
@@ -350,23 +321,20 @@ jobs:
               --out-candidate "candidate_dist_${scenario}.json" --out-baseline "baseline_dist_${scenario}.json"
           done
 
-      # Every scenario/tier combination is always attempted and reported —
-      # `--allow-regression` keeps an individual `compare` call from ever
-      # exiting non-zero, so one regression doesn't cut the table short. The
-      # step's OWN exit code is what actually enforces: it greps the
-      # rendered table for "REGRESSION" (the verdict `compare --allow-
-      # regression` still prints even though it won't fail on it) and fails
-      # for real if anything regressed, on both `pull_request` and `push`.
+      # The step reports every tier and scenario. With `--allow-regression`,
+      # `compare` does not exit non-zero on a regression, so the report is always
+      # complete. The step itself then fails: it searches the report for
+      # "REGRESSION", which `compare` prints in any case, on both `pull_request`
+      # and `push`.
       #
-      # One `compare` call per TIER, not per scenario: each `run` invocation
-      # writes a single-scenario RunResults, so the 3 scenario files per side
-      # are merged into one multi-scenario RunResults first (`jq -s`) — a
-      # `compare` call per scenario would render its own header each time,
-      # repeating the table 3x instead of one table with 3 rows.
+      # There is one `compare` call per TIER. Each `run` call writes a RunResults
+      # with one scenario, so `jq -s` first merges the files of each side into one
+      # RunResults. With one `compare` call per scenario, the report would have
+      # one table with its own header for each scenario.
       #
-      # The assembled report is captured to `perf-report.md` as well as the
-      # step summary — "File regression issue" reads that file back so the
-      # issue carries the actual numbers, not just links to go find them.
+      # The report goes to the step summary and to `perf-report.md`. "File
+      # regression issue" reads that file, so that the issue contains the numbers
+      # and not only links.
       - name: Compare and report
         id: compare
         run: |
@@ -413,13 +381,10 @@ jobs:
           printf '%s\n' "$report" >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$report" > perf-report.md
 
-          # No baseline is a FAILURE, not a silent pass — every run so far
-          # (bootstrap gap, release-lookup misses) has been "no baseline
-          # found" reporting green, which means this gate has never actually
-          # compared anything. A red check here is a data-availability
-          # problem, not a perf regression, so it deliberately does not set
-          # `regressed` — "File regression issue" is specifically about
-          # detected regressions and would mislabel this.
+          # A missing baseline is a FAILURE. If it passed, the check could be green
+          # in every run and never compare anything. It is not a perf regression,
+          # so `regressed` stays false, and "File regression issue" does not
+          # report it as one.
           if [ "${{ steps.baseline_fetch.outputs.ok }}" != "true" ]; then
             echo "regressed=false" >> "$GITHUB_OUTPUT"
             echo "no baseline artifacts found for ${{ steps.base.outputs.sha }} — failing rather than reporting a silent pass" >&2
@@ -435,23 +400,23 @@ jobs:
             exit 1
           fi
 
-      # The codegen index's exact bars, on the candidate's own engine: a warm
-      # build commits nothing and takes no lock, a publish copies only its
-      # own rows, `status` on a miss stays flat as the section grows. No
-      # baseline and no noise, so no `continue-on-error`: a failure here is a
-      # broken invariant, not a slow runner. `!cancelled()` so it runs (and
-      # can fail the job) whatever the comparison above decided.
+      # Exact checks of the codegen index, on the engine of the candidate:
+      #   - a warm build commits nothing and takes no lock;
+      #   - a publish copies only its own rows;
+      #   - `status` on a miss costs the same when the section grows.
+      # They need no baseline and have no noise. A failure is always a bug and
+      # never a slow runner, so there is no `continue-on-error`. With
+      # `!cancelled()`, the step runs, and can fail the job, whatever the result
+      # of the comparison above is.
       - name: Check codegen bars
         if: ${{ !cancelled() }}
         run: ./candidate-dist/heph-bench check-codegen --corpus bench-corpus-codegen
 
-      # `always()`: "Compare and report" now genuinely exits non-zero on a real
-      # regression, and the numbers are worth having in PostHog regardless of
-      # whether this run passed or failed the gate. `event_type` (pull_request
-      # vs push) rides along as a property rather than gating which runs get
-      # sent — a trend chart can filter to `push` for the "master over time"
-      # view; nothing here decides that policy for it. Best-effort: PostHog
-      # being briefly unreachable must never fail this job over telemetry.
+      # With `always()`, this step runs after "Compare and report" failed too,
+      # because the numbers of a regression are also useful in PostHog. Every run
+      # is sent, with `event_type` (pull_request or push) as a property, so a chart
+      # can filter on `push` to show master over time. The job must not fail when
+      # PostHog cannot be reached.
       - name: Push metrics to PostHog
         if: always() && steps.baseline_fetch.outputs.ok == 'true'
         env:
@@ -460,8 +425,8 @@ jobs:
           events="[]"
           for f in verdicts/*.json; do
             [ -f "$f" ] || continue
-            # One file per tier (inproc/dist), each an array of per-scenario
-            # verdicts — `scenario` already lives inside each entry.
+            # There is one file per tier (inproc, dist). It is an array with one
+            # verdict per scenario, and each entry has its `scenario`.
             tier=$(basename "$f" .json)
             batch=$(jq --arg tier "$tier" \
               --arg os "${{ matrix.os }}" --arg arch "${{ matrix.arch }}" \
@@ -492,22 +457,24 @@ jobs:
             -H "Content-Type: application/json" \
             -d "$payload" || echo "PostHog push failed — not failing the job over telemetry"
 
-      # Push-only: a PR failing this check already blocks the merge, so
-      # there's nothing further to escalate there. On `master` the merge
-      # already happened — a red check on the commit is easy to miss, so a
-      # regression instead becomes a durable, visible artifact. `always()`
-      # because the step above now genuinely exits non-zero on a real
-      # regression (outputs set before `exit 1` are still recorded).
+      # Only on `push`. On a PR, the failed check is already visible before the
+      # merge. On `master` the merge is done, and a red check on a commit is easy
+      # to miss, so a regression files an issue. The step needs `always()`,
+      # because "Compare and report" exits non-zero on a regression. The outputs
+      # that it set before `exit 1` are still recorded.
       #
-      # Deduplicated on the regressed ROWS (`<tier>/<scenario>`), not on the
-      # platform or the commit: one regression shows up on every platform
-      # leg, and a row stuck over its bar shows up on every later commit —
-      # keyed on platform and SHA, that filed five issues for one row
-      # (#559–#570). Each issue carries its rows in a hidden marker; a run
-      # whose rows overlap an open issue's comments there instead, and a
-      # re-run of a leg that already reported (its own run marker) does
-      # nothing. Two legs finishing within seconds of each other can still
-      # both file; closing one as a duplicate is the remedy.
+      # The key of an issue is the regressed ROWS (`<tier>/<scenario>`), not the
+      # platform or the commit. One regression appears on every platform, and a
+      # row that stays over its threshold appears on every later commit. With the
+      # platform and the SHA as the key, one row files many issues:
+      # https://github.com/hephbuild/heph/issues/559 and
+      # https://github.com/hephbuild/heph/issues/570.
+      #
+      # Each issue has its rows in a hidden marker. A run whose rows overlap those
+      # of an open issue comments there. A re-run of a leg that already reported
+      # (it finds its own run marker) does nothing. Two legs that end within
+      # seconds of each other can still file one issue each; close one of them as
+      # a duplicate.
       - name: File regression issue
         if: always() && steps.compare.outputs.regressed == 'true' && github.event_name == 'push'
         env:

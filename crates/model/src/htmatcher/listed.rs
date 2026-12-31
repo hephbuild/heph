@@ -1,28 +1,27 @@
 use std::sync::{Arc, LazyLock};
 
-/// The longest driver name a listing may carry. A longer one is stored as
-/// unknown: no real driver name is anywhere near it, and a value that large in
-/// every entry of every package is not "cheap or absent".
+/// The longest driver name that a listing may carry. A longer one is stored as
+/// unknown. No real driver name is close to this limit, and a value that large in
+/// every entry of every package would be expensive.
 pub const MAX_LISTED_DRIVER_LEN: usize = 256;
 
 /// What `get` (labels, driver) and the def's `parse` (`has_codegen`) give an
 /// addr, **if it resolves**, under the `states` the `list` call received.
 ///
-/// Every field is `None` (unknown) or `Some` (exact). There are no bounds: a
-/// provider that cannot name a field exactly leaves it unknown, and that entry
-/// takes the resolve-the-spec path.
+/// Every field is `None` (unknown) or `Some` (exact). No field holds an
+/// approximate value. A provider that does not know a field exactly leaves it
+/// unknown, and the engine then resolves the spec of that entry.
 ///
-/// A listing is a candidate set, so the facts are conditional on existence: a
-/// provider may put facts on an entry `get` later declines. The engine trusts a
-/// listed **No** (it drops the candidate without `get`) and treats a listed
-/// **Yes** as a candidate whose existence is confirmed exactly as for any other.
-/// One reader does not confirm it: listed labels also feed `heph inspect
-/// labels` (unless `--exact`), which prints them without checking that the
-/// target exists.
+/// A listing is a set of candidates, so a provider may put facts on an entry that
+/// `get` later declines. The engine trusts a listed **No**: it drops the candidate
+/// without `get`. After a listed **Yes**, it confirms that the target exists, as
+/// for any other candidate. One reader does not confirm it: `heph inspect labels`
+/// (unless `--exact`) prints listed labels without checking that the target
+/// exists.
 ///
-/// Normalized at construction — labels sorted and deduplicated, an empty or
-/// oversized driver stored as unknown — so equality is set equality and no
-/// illegal value exists.
+/// The `with_*` methods normalize the values. Labels are sorted and deduplicated, so
+/// equality is set equality. An empty or oversized driver is stored as unknown,
+/// so no illegal value exists.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ListedFacts {
@@ -73,13 +72,12 @@ impl ListedFacts {
         self
     }
 
-    /// A glob set covering every file the target's `attach` entries can match
-    /// (D22): a file no hint glob matches is never attached to this target,
-    /// and that "no" is trusted. An empty set is "no attach entries", never
-    /// unknown.
+    /// A set of globs that covers every file the target's `attach` entries can
+    /// match. The engine trusts it: a file that no glob matches is never attached
+    /// to this target. An empty set is "no attach entries", never unknown.
     ///
-    /// The empty set, which most targets in a listing carry, is one shared
-    /// `Arc`: no allocation per entry.
+    /// Most targets in a listing have the empty set, so it is one shared `Arc`
+    /// and allocates nothing per entry.
     pub fn with_attach_hint(mut self, hint: impl IntoIterator<Item = impl Into<String>>) -> Self {
         static NO_ATTACH_HINT: LazyLock<Arc<[String]>> = LazyLock::new(|| Arc::from([]));
         let mut hint: Vec<String> = hint.into_iter().map(Into::into).collect();
@@ -93,8 +91,8 @@ impl ListedFacts {
         self
     }
 
-    /// Whether the target declares a required param, so it is a family that
-    /// no multi-target selection runs (D8, I2).
+    /// Whether the target declares a required param. Such a target is a family,
+    /// and a selection of several targets never runs it.
     pub fn with_family(mut self, family: bool) -> Self {
         self.family = Some(family);
         self
@@ -131,9 +129,10 @@ impl ListedFacts {
             && self.family.is_none()
     }
 
-    /// Two listings of one target reconciled: per field, the value when both
-    /// know it and agree, unknown otherwise. Commutative and associative, so a
-    /// fold over any number of listings is independent of their order.
+    /// Merge another listing of the same target into this one. A field keeps its
+    /// value when both listings know it and agree, and is unknown otherwise. The
+    /// merge is commutative and associative, so the order of the listings does
+    /// not matter.
     pub fn agree(&mut self, other: &Self) {
         if self.labels != other.labels {
             self.labels = None;
@@ -185,7 +184,7 @@ mod tests {
         );
     }
 
-    /// C19: `has_codegen` merges like the other fields.
+    /// `has_codegen` merges like the other fields.
     #[test]
     fn has_codegen_merge() {
         let f = |c: Option<bool>| match c {
@@ -219,8 +218,8 @@ mod tests {
         assert!(!ListedFacts::default().with_family(false).is_unknown());
     }
 
-    /// The empty hint, most targets' in a listing, is one shared `Arc`, so
-    /// carrying it allocates nothing per entry.
+    /// Most targets in a listing have the empty hint, so it must not allocate for
+    /// each entry.
     #[test]
     fn empty_attach_hint_is_shared() {
         let hint = |f: &ListedFacts| f.attach_hint.clone().expect("known");

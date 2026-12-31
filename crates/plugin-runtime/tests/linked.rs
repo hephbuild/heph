@@ -1,6 +1,7 @@
-//! [`linked`]: a plugin that is linked into this process, over the interface that a library's crosses.
+//! [`linked`] loads a plugin that is linked into this process. The plugin and heph talk over the same
+//! interface as for a plugin in a library.
 //!
-//! A binary of its own, since heph's log subscriber and process tracker are the process's.
+//! This test is a separate binary, because a process has only one log subscriber and one process tracker.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -50,7 +51,7 @@ struct Says(String);
 impl PluginFn for Says {
     async fn call(&self, _: &FnCallContext<'_>, _: FnArgs) -> anyhow::Result<FnOutcome> {
         tracing::warn!("a line of the plugin's");
-        // This test starts no supervisor, so heph's own tracker has none to tell.
+        // This test starts no supervisor, so heph's own tracker returns an error.
         let told = tracker().track(4_000_000);
         anyhow::ensure!(told.is_err(), "the tracker is not heph's own");
         Ok(FnOutcome::from(Value::String(self.0.clone())))
@@ -73,14 +74,15 @@ fn load(home: &Path) -> Load {
     }
 }
 
-/// Were the plugin's log subscriber or process tracker put in the place of heph's, as in a library,
-/// what they send to heph would come back to them, and the call would never end.
+/// A plugin in a library installs its own log subscriber and process tracker. A linked plugin must not,
+/// because they would take the place of heph's. What they send to heph would then come back to them, and
+/// the call would never end.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_linked_plugin_says_does_not_come_back_to_it() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let loaded = linked::<Library<Toy>>(&load(home.path()), Handle::current())?;
 
-    // heph's place for a subscriber is free, although a plugin runs.
+    // heph can still set the global subscriber, although a plugin already runs.
     let mut log = tempfile::tempfile()?;
     let to = Mutex::new(log.try_clone()?);
     let heph = tracing_subscriber::fmt().with_writer(to).with_ansi(false);

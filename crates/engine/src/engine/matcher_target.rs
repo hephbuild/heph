@@ -1,10 +1,9 @@
 //! Evaluate a [`Matcher`] against a fully-parsed [`TargetDef`].
 //!
-//! This lives in the engine (not `htmatcher`) because it is the one place the
-//! pure matcher predicate meets the target data model: `TreeOutputTo` needs the
-//! target's output paths and their `codegen_tree` modes, which only exist after
-//! `Driver::parse`. Keeping it here lets `htmatcher` stay a leaf with no
-//! dependency on the driver/target-def types.
+//! This is in the engine, not in `htmatcher`, so that `htmatcher` does not
+//! depend on the driver and target-def types. `TreeOutputTo` needs the target's
+//! output paths and their `codegen_tree` modes, which only exist after
+//! `Driver::parse`.
 
 use crate::engine::driver::targetdef::TargetDef;
 use crate::engine::driver::targetdef::path::{glob_literal_escape_at, unescape_glob_literal};
@@ -13,9 +12,9 @@ use hmodel::htmatcher::{MatchResult, Matcher};
 use hmodel::htpkg::PkgBuf;
 use std::borrow::Cow;
 
-/// Normalise a relative filesystem path to a package path. Mirrors
-/// `tref.ToPackage` — strips leading `./`, treats `.` as the empty package.
-/// Engine output paths are already `/`-separated, so no separator translation.
+/// Normalise a relative filesystem path to a package path: strip leading `./`,
+/// and treat `.` as the empty package. Engine output paths are already
+/// `/`-separated, so separators are not translated.
 fn path_to_pkg(s: &str) -> String {
     if s == "." || s.is_empty() {
         return String::new();
@@ -39,10 +38,10 @@ fn parent_dir(p: &str) -> &str {
 /// wildcard or a real class.
 ///
 /// A one-character class of a metacharacter (`[[]`, `[]]`, `[*]`, `[?]`) is
-/// a literal: it is how an output in package `app/[slug]` spells its
-/// directory (`escape_glob_literal`), and reading it as a pattern would make
-/// the base `app` and the output look like it lands in every package under
-/// `app`. The base borrows from `g` unless it holds such an escape.
+/// a literal: it is how an output in package `app/[slug]` writes its
+/// directory (`escape_glob_literal`). Read as a pattern, it would make the
+/// base `app`, and the output would seem to be in every package under `app`.
+/// The base borrows from `g` unless it holds such an escape.
 pub(crate) fn glob_split(g: &str) -> (Cow<'_, str>, &str) {
     // `/`, `[`, `*` and `?` are ASCII, so every index tested or cut at below
     // is a char boundary.
@@ -71,9 +70,9 @@ pub(crate) fn glob_split(g: &str) -> (Cow<'_, str>, &str) {
     (unescape_glob_literal(g), "")
 }
 
-/// Resolve a matcher against a parsed target definition, and the spec it was
-/// parsed from — `TargetDef` carries no driver, so `Driver` reads the spec.
-/// Every caller resolved the spec on the way to the def.
+/// Resolve a matcher against a parsed target definition and the spec it was
+/// parsed from. `TargetDef` carries no driver, so `Driver` reads the spec.
+/// Every caller has already resolved the spec to get the def.
 pub fn match_target(m: &Matcher, spec: &TargetSpec, def: &TargetDef) -> MatchResult {
     match m {
         Matcher::Driver(driver) => {
@@ -96,10 +95,9 @@ pub fn match_target(m: &Matcher, spec: &TargetSpec, def: &TargetDef) -> MatchRes
         Matcher::TreeOutputTo(matcher_pkg) => {
             use crate::engine::driver::targetdef::path::{CodegenMode, Content};
 
-            // Cheap reject (same shape as matches_addr): a codegen output
-            // of a target at `def_pkg` lands at `def_pkg/<rel>`. If
-            // neither package is a prefix of the other, no output can
-            // possibly land under (or contain) the matcher package.
+            // A cheap rejection first. A codegen output of a target in package
+            // `P` is at `P/<rel>`. If neither package is a prefix of the
+            // other, no output can be under the matcher package or contain it.
             if !def.addr.package.has_prefix(matcher_pkg)
                 && !matcher_pkg.has_prefix(&def.addr.package)
             {
@@ -107,10 +105,9 @@ pub fn match_target(m: &Matcher, spec: &TargetSpec, def: &TargetDef) -> MatchRes
             }
 
             // Output paths produced by `Driver::parse` (e.g. pluginexec
-            // via `spec_path_to_target_path`) are already package-rooted
-            // — the target's package prefix has been prepended. So we
-            // read the output package straight from the path, no join
-            // with `def.addr.package` needed.
+            // via `spec_path_to_target_path`) already start with the
+            // target's package. So the output package is read from the path
+            // alone, without a join with `def.addr.package`.
             for output in &def.outputs {
                 for path in &output.paths {
                     if matches!(path.codegen_tree, CodegenMode::None) {

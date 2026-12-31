@@ -1,13 +1,11 @@
 //! `heph tool codegen gitignore`, `status` and `why`, and `heph validate`'s
-//! codegen checks, driven in-process against a real engine (spec: codegen
-//! file index — Commands, JSON, Lifecycle rows 5–7 and 10, Decisions 17, 20
-//! and 21).
+//! codegen checks, driven in-process against a real engine.
 //!
-//! Each command's logic is the `pub async fn` the CLI runs inside its TUI app;
-//! these tests call it directly and read its report (text, `--json`, exit
+//! Each command's logic is a `pub async fn` that the CLI runs inside its TUI
+//! app. These tests call it directly and read its report (text, `--json`, exit
 //! code) and the index. A new engine over the same root (`Workspace::reopen`)
-//! is the next `heph` invocation: it re-reads the BUILD files.
-//! `keep`/`discard`/`import` are another file's.
+//! stands for the next `heph` invocation: it re-reads the BUILD files.
+//! `codegen_keep_import.rs` tests `keep`, `discard` and `import`.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -66,7 +64,7 @@ target(
 /// A BUILD file that fails to evaluate.
 const BROKEN_BUILD: &str = "target(name = \n";
 
-/// The section text an older heph wrote its BEGIN line as.
+/// The BEGIN line of the section as an older heph wrote it.
 const OLD_BEGIN: &str =
     "# BEGIN heph-generated (managed by `heph tool gen-gitignore` — do not edit)";
 
@@ -272,8 +270,8 @@ async fn gitignore_prints_line_diff_only() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `--check`: clean exits 0, stale exits 1 and writes nothing, an error
-/// (a BUILD file that fails to evaluate) is an error, not a report.
+/// With `--check`, a clean section exits 0, and a stale one exits 1 and writes
+/// nothing. A BUILD file that fails to evaluate is an error, not a report.
 #[tokio::test]
 async fn gitignore_check_result_kinds() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -338,7 +336,7 @@ async fn gitignore_matcher_releases_only_its_lines() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An old BEGIN line is rewritten to today's text, lines unchanged.
+/// An old BEGIN line is rewritten to the current text. The other lines stay.
 #[tokio::test]
 async fn gitignore_rewrites_old_marker_text() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -358,7 +356,7 @@ async fn gitignore_rewrites_old_marker_text() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `--check` on an old BEGIN line: stale with its own message and its own
+/// `--check` reports an old BEGIN line as stale, with its own message and its own
 /// `--json` reason.
 #[tokio::test]
 async fn gitignore_check_stale_on_old_marker() -> anyhow::Result<()> {
@@ -482,8 +480,8 @@ async fn gitignore_lists_released_files() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lifecycle row 7: a removed target's file stays excluded, and `status`
-/// names the missing target, until `gitignore` releases it.
+/// A removed target's file stays excluded, and `status` names the missing
+/// target, until `gitignore` releases it.
 #[tokio::test]
 async fn removed_target_released_after_gitignore() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -506,8 +504,9 @@ async fn removed_target_released_after_gitignore() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lifecycle rows 5 and 10: a removed output's file, rebuilt without it,
-/// stays excluded (its row dropped) until `gitignore` drops its line.
+/// A target loses an output and is rebuilt without it. The index row of that
+/// file is dropped, but the file stays excluded until `gitignore` drops its
+/// line.
 #[tokio::test]
 async fn removed_output_excluded_until_gitignore() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -534,8 +533,9 @@ async fn removed_output_excluded_until_gitignore() -> anyhow::Result<()> {
 // `status`
 // ---------------------------------------------------------------------------
 
-/// Rows 5, 6 and 10: `status` lists a released (and a dropped) file as no
-/// longer generated, with the keep / discard commands.
+/// `status` lists a file that its target does not declare as an output as no
+/// longer generated, both before the target is rebuilt and after `gitignore`
+/// released the file. It gives the keep and discard commands.
 #[tokio::test]
 async fn codegen_status_lists_released_files() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -545,7 +545,7 @@ async fn codegen_status_lists_released_files() -> anyhow::Result<()> {
 
     ws.write_build_file("p", &copy_target("gen", "a.txt", "a"));
     let e2 = ws.reopen()?;
-    // Row 6: not rebuilt; the def no longer declares it.
+    // The target is not rebuilt yet, but its def does not declare the file.
     let unbuilt = status(&e2).await?;
     assert!(
         kinds(&unbuilt).contains(&(Some("p/b.txt"), ItemKind::NoLongerGenerated)),
@@ -636,8 +636,8 @@ async fn status_lists_each_kind() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `--check` exits 1 when anything is listed, 0 when nothing is, and an
-/// error is 2.
+/// `--check` exits 1 when anything is listed and 0 when nothing is. A failure to
+/// read the tree is an error, not a report.
 #[tokio::test]
 async fn status_check_result_kinds() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -738,8 +738,8 @@ async fn status_json_schema() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lifecycle row 11: a package whose BUILD file fails is listed once as
-/// `unresolved`, and its rows still appear under their other kinds.
+/// A package whose BUILD file fails is listed once as `unresolved`, and its rows
+/// still appear under their other kinds.
 #[tokio::test]
 async fn status_reports_unresolved_package_instead_of_failing() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -760,7 +760,8 @@ async fn status_reports_unresolved_package_instead_of_failing() -> anyhow::Resul
         "{report:#?}"
     );
     assert_eq!(report.items[0].package.as_deref(), Some("//p"));
-    // An incomplete set of lines cannot tell a stale section.
+    // With an unresolved package the expected lines are not all known, so heph
+    // cannot tell whether the section is stale.
     assert!(
         !kinds(&report)
             .iter()
@@ -797,9 +798,9 @@ async fn foreign_line_listed_by_status_not_warned_by_build() -> anyhow::Result<(
     Ok(())
 }
 
-/// A `status` that settles a pending row, while a build of the same target
-/// writes back: both finish (a lock is taken only after every def resolved,
-/// and one at a time).
+/// A `status` settles a pending row while a build of the same target writes
+/// back. Both finish, because `status` takes a lock only after every def is
+/// resolved, and one lock at a time.
 #[tokio::test]
 async fn status_during_write_back_does_not_deadlock() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -992,9 +993,9 @@ async fn why_json_shape() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A non-UTF-8 line outside the section fails no command: `gitignore`
-/// rewrites the section and keeps those bytes verbatim, `--check` and
-/// `status` then read it as current.
+/// A non-UTF-8 line outside the section fails no command. `gitignore` rewrites
+/// the section and keeps those bytes verbatim. `--check` and `status` then read
+/// the section as current.
 #[tokio::test]
 async fn non_utf8_gitignore_line_outside_the_section_is_kept() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1011,8 +1012,9 @@ async fn non_utf8_gitignore_line_outside_the_section_is_kept() -> anyhow::Result
     Ok(())
 }
 
-/// Path arguments: cwd-relative, root-relative, absolute and `..` all name
-/// the same file; outside the root is refused; a missing path is unknown.
+/// A path argument may be relative to the cwd or to the root, absolute, or use
+/// `..`: all name the same file. A path outside the root is refused, and a
+/// missing one is unknown.
 #[tokio::test]
 async fn command_path_argument_forms() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1112,7 +1114,8 @@ async fn validate_warns_local_findings() -> anyhow::Result<()> {
     gitignore(&ws.engine).await?;
     ws.write_file("p/gen.txt", "edited");
     add_section_line(&ws, "*.pb.go")?;
-    // The foreign line makes the section stale too; that fails, not warns.
+    // The foreign line makes the section stale too, which is a failure, not a
+    // warning.
 
     let e2 = ws.reopen()?;
     let findings = validate(&e2).await;
@@ -1136,9 +1139,9 @@ async fn validate_warns_local_findings() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lifecycle row 22: on a fresh checkout (no index, a section whose line
-/// matches a file) `codegen status` walks the tree for the `codegen import`
-/// hint; `validate`'s listing does not, so CI walks nothing.
+/// A fresh checkout has no index, but a section whose line matches a file. There
+/// `codegen status` walks the tree for the `codegen import` hint. The listing of
+/// `validate` does not, so CI walks nothing.
 #[tokio::test]
 async fn validate_skips_the_import_hint_walk() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1164,7 +1167,7 @@ async fn validate_skips_the_import_hint_walk() -> anyhow::Result<()> {
 }
 
 /// The stale-section failure names `heph tool codegen gitignore`, never the
-/// removed command.
+/// hidden `heph tool gen-gitignore`, which always fails.
 #[tokio::test]
 async fn validate_message_names_codegen_gitignore() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1193,8 +1196,8 @@ async fn validate_old_marker_message() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lifecycle row 7: a line whose target is gone fails `validate`; the file
-/// it covers is a local warning naming the missing target.
+/// A line whose target is gone fails `validate`. The file it covers is a local
+/// warning that names the missing target.
 #[tokio::test]
 async fn validate_fails_on_line_of_missing_target() -> anyhow::Result<()> {
     let ws = Workspace::new();

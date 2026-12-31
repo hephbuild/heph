@@ -61,8 +61,8 @@ fn message<T>(result: anyhow::Result<T>) -> String {
     }
 }
 
-/// A `local` file is held to what was read of it first, by whoever has the guest. A stored one is held
-/// to the store's.
+/// Every read of a `local` file must match the first read of it through the guest or a clone. A read of
+/// a stored file must match the digest in the store.
 #[test]
 fn an_edit_after_a_read_fails_the_next() {
     for from in [From::Local, From::Stored] {
@@ -92,18 +92,18 @@ fn an_edit_after_a_read_fails_the_next() {
     }
 }
 
-/// A long-lived process, such as an editor's, starts an edited guest again. The files of the one that
-/// it had are pinned for that one alone.
+/// A long-lived process, such as an editor's, can start an edited guest again. The digests that the
+/// earlier guest pinned hold for that guest only.
 #[test]
 fn an_edited_guest_can_be_started_again() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // It writes the files, so both are made before the edit.
+    // `guest` writes the files, so both guests are made before the edit.
     let [first, second] = [(); 2].map(|()| guest(dir.path(), From::Local));
     first.read("src/a.txt").expect("unchanged");
     std::fs::write(dir.path().join("src/a.txt"), "edited").expect("edit");
 
     assert_eq!(second.read("src/a.txt").expect("the edit"), b"edited");
-    // A clone is the first one still.
+    // A clone shares the pins of the first guest.
     let why = message(first.clone().read("src/a.txt"));
     assert!(
         why.contains("content does not match its recorded digest"),
@@ -111,7 +111,7 @@ fn an_edited_guest_can_be_started_again() {
     );
 }
 
-/// By the path that the manifest has, and any bytes.
+/// The path is the one that the manifest uses, and the content can be any bytes.
 #[test]
 fn a_file_is_read_by_its_path_in_the_plugin() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -138,7 +138,7 @@ fn a_file_is_read_by_its_path_in_the_plugin() {
         ("main.txt/a.txt", "\"main.txt\" is a file"),
         ("src", "\"src\" of plugin greet is a directory, not a file"),
         ("src/c.txt", "asset src has no file \"c.txt\""),
-        // Whatever the file system takes for the same.
+        // Refused even on a file system that ignores case.
         ("src/A.txt", "asset src has no file \"A.txt\""),
         ("src/d", "asset src has no file \"d\""),
         ("src/../main", "plugin greet has no file \"src/../main\": "),
@@ -152,7 +152,7 @@ fn a_file_is_read_by_its_path_in_the_plugin() {
     }
 }
 
-/// Options may be secret.
+/// The value of an option may be a secret.
 #[test]
 fn debug_output_has_no_values_of_options() {
     struct Nobody;

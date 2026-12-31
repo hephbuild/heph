@@ -1,14 +1,13 @@
-//! Golden resolution keys (D8, D21).
+//! Golden resolution keys.
 //!
-//! Every builtin source kind and every `heph.auth.*` preset, written the way a
-//! BUILD file writes it, through the functions a BUILD file calls, and keyed
-//! the way the store keys it. The expected keys were recorded when the store's
-//! `KEY_FORMAT` became 2 and must never change: a moved key is a forced
-//! re-acquire (and maybe a re-login) for every user on upgrade. If one moves on
-//! purpose, it moves once, and the release note says which credentials
-//! re-acquire.
+//! They cover every builtin source kind and every `heph.auth.*` preset. Each is
+//! written through the functions that a BUILD file calls, and keyed the way the
+//! store keys it. The expected keys belong to the store's `KEY_FORMAT` 2 and
+//! must never change. When a key moves, every user must acquire that credential
+//! again on upgrade, and maybe log in again. If one moves on purpose, it moves
+//! once, and the release note says which credentials are acquired again.
 //!
-//! The plumbing below may follow the code; the table may not.
+//! The helper code below may follow the code it tests. The table may not.
 
 use super::*;
 use hcore::htvalue::Value;
@@ -86,8 +85,8 @@ fn key_of(source: &Value) -> String {
     crate::engine::credential_store::resolution_key("//auth:cred", &config, &[])
 }
 
-/// A source carrying a per-source presentation: what a preset reaches the key
-/// through.
+/// A source that carries its own presentation. A preset reaches the key through
+/// it.
 fn with_present(mut source: Value, present: Value) -> Value {
     if let Value::Map(m) = &mut source {
         m.insert("present".to_string(), present);
@@ -127,7 +126,7 @@ fn exec_source() -> Value {
     )
 }
 
-/// D8: every builtin source kind keeps its key bytes.
+/// Every builtin source kind keeps its key bytes.
 #[test]
 fn auth_source_resolution_keys_are_unchanged() {
     let cases: Vec<(&str, Value)> = vec![
@@ -203,11 +202,11 @@ fn auth_source_resolution_keys_are_unchanged() {
     check(cases, GOLDEN_SOURCES);
 }
 
-/// §1: a component source (a dotted kind) keys on its whole declaration,
-/// its config's maps sorted by an explicit walk: written in any order, the
-/// key is this one. The generation a signing-in source adds beside the
-/// parents is `generic_component_key_folds_the_generation` in
-/// `crates/e2e/tests/e2e/credential_sign_in.rs`.
+/// A component source (a dotted kind) keys on its whole declaration. An
+/// explicit walk sorts its config's maps, so the order in which they are
+/// written does not change the key. A source with a sign-in also adds a
+/// generation beside the parents. `generic_component_key_folds_the_generation`
+/// in `crates/e2e/tests/e2e/credential_sign_in.rs` tests that.
 #[test]
 fn generic_component_resolution_key() {
     let unsorted = map(&[
@@ -275,11 +274,11 @@ fn golden_key_for_a_producer_source() {
 
 const GOLDEN_PRODUCER: &str = "6f33d8bdbd55f7c9";
 
-/// A producer whose dependency closure uses credentials folds each one's key
-/// after the chain's, as `producer-credential:<addr>:<key>:<digest>` by
-/// address, the digest over its presentation and the targets that use it. A
-/// producer whose closure uses none has the chain's keys alone, as
-/// [`GOLDEN_PRODUCER`].
+/// The dependency closure of a producer can use credentials. Then each one's key
+/// comes after the chain's, as `producer-credential:<addr>:<key>:<digest>`, in
+/// order of address. The digest covers its presentation and the targets that
+/// use it. A producer whose closure uses no credential has only the chain's
+/// keys, as in [`GOLDEN_PRODUCER`].
 #[test]
 fn golden_key_for_a_producer_whose_closure_uses_credentials() {
     let config = producer_config_key(config_of(&s("//auth:minted")), "bash", &[0xde, 0xad]);
@@ -333,8 +332,8 @@ const GOLDEN_PRODUCER_CREDENTIAL_PARENT: &str =
     "producer-credential://auth:g:0123456789abcdef:d8dd9640e6a20648";
 const GOLDEN_PRODUCER_WITH_CREDENTIAL: &str = "66f5141d4249c75b";
 
-/// What a closure credential's part of the key tells apart, and what it does
-/// not: the order the walk met its uses in.
+/// A closure credential's part of the key changes with each of its uses, but not
+/// with the order in which the walk met them.
 #[test]
 fn a_closure_credentials_part_binds_each_use_and_no_order() {
     let cred = hmodel::htaddr::parse_addr("//auth:g").expect("addr");
@@ -372,16 +371,13 @@ fn a_closure_credentials_part_binds_each_use_and_no_order() {
     assert_eq!(distinct.len(), parts.len(), "each keys apart: {parts:#?}");
 }
 
-/// A producer with hashed inputs folds `producer-inputs:<digest>` of what
-/// they hold last, after its closure's credentials. It moved once, on
-/// purpose, from [`GOLDEN_PRODUCER_WITH_CREDENTIAL`]'s shape, when the
-/// inputs joined the key; a producer with no hashed input keeps that shape.
-/// It moved again, on purpose, when each input started being keyed by where
-/// it is read as well as by what it holds, and once more with
-/// [`GOLDEN_PRODUCER_WITH_CREDENTIAL`]: one whose closure uses no credential
-/// did not move then.
-/// The parts are fixed values here; what resolves them is tested end to end
-/// (`crates/e2e/tests/credential.rs`, `editing_a_producers_source_file_…`,
+/// A producer with hashed inputs adds `producer-inputs:<digest>` last, after its
+/// closure's credentials. The digest covers where each input is read and what
+/// it holds. A producer with no hashed input has no such part and keeps the
+/// shape of [`GOLDEN_PRODUCER_WITH_CREDENTIAL`].
+///
+/// The parts are fixed values here. The code that resolves them is tested end to
+/// end (`crates/e2e/tests/credential.rs`, `editing_a_producers_source_file_…`,
 /// and `crates/e2e/tests/e2e/credential_producer_key.rs`).
 #[test]
 fn golden_key_for_a_producer_with_hashed_inputs() {
@@ -445,9 +441,9 @@ fn golden_key_for_a_producer_with_hashed_inputs() {
 const GOLDEN_PRODUCER_INPUTS_PART: &str = "producer-inputs:c5a937d42ad13669";
 const GOLDEN_PRODUCER_WITH_INPUTS: &str = "7ccbc5b00e608a34";
 
-/// D21: every `heph.auth.*` presentation preset, on a source, keeps its key
-/// bytes, and so does every kind of literal presentation. The vendor
-/// plugins' presets are pinned beside them, in
+/// Every `heph.auth.*` presentation preset, on a source, keeps its key bytes,
+/// and so does every kind of literal presentation. The keys of the vendor
+/// plugins' presets are pinned in
 /// `crates/e2e/tests/e2e/credential_vendor_keys.rs`.
 #[test]
 fn golden_keys_for_every_preset_and_kind() {
@@ -476,9 +472,9 @@ fn golden_keys_for_every_preset_and_kind() {
     check(cases, GOLDEN_PRESETS);
 }
 
-/// D4, D8: a declared `kind` and a source `ttl` are part of the key, each
-/// pinned here, and each moves the key from the same source without it
-/// (whose own bytes [`auth_source_resolution_keys_are_unchanged`] pins).
+/// A declared `kind` and a source `ttl` are part of the key. Each is pinned
+/// here, and each gives another key than the same source without it, which
+/// [`auth_source_resolution_keys_are_unchanged`] pins.
 #[test]
 fn golden_keys_for_declared_kinds_and_source_ttls() {
     let forge = || list(&["forge", "auth", "token"]);
@@ -539,9 +535,10 @@ fn config_of(source: &Value) -> String {
     source_config_key(&decl, Path::new("/ws")).expect("source config key")
 }
 
-/// D21: a literal serializes tagged, a field path as the bare string it
-/// always was, so `username = heph.auth.literal("USER")` and `username =
-/// "USER"` (a path into the source's JSON) are two credentials.
+/// A literal serializes with a tag, and a field path as a bare string, which
+/// keeps the keys already in stores valid. So `username =
+/// heph.auth.literal("USER")` and `username = "USER"` (a path into the source's
+/// JSON) are two credentials.
 #[test]
 fn a_literal_and_a_path_key_differently() {
     let lit = exec_with(map(&[("username", literal("USER"))]));
@@ -559,13 +556,13 @@ fn a_literal_and_a_path_key_differently() {
     );
 }
 
-/// T-L: literals in the resolution key. Two rows wait for a plugin source
-/// kind, which no plugin ships yet: "one kind name under two plugins
-/// (acme.token, other.token)" and "kinds keypair and keypair2" — both are a
-/// `(plugin, kind)` pair in the key, and only a non-builtin source adds one.
-/// The last row, every builtin kind and preset keeping its bytes, is
-/// [`auth_source_resolution_keys_are_unchanged`] and
-/// [`golden_keys_for_every_preset_and_kind`].
+/// Declarations that look alike and must not share a resolution key, and
+/// spellings of one declaration that must.
+///
+/// Two cases are not covered here: one kind name under two plugins (`acme.token`
+/// and `other.token`), and one kind name that starts with another (`keypair` and
+/// `keypair2`). Both need the `(plugin, kind)` pair that only a plugin's source
+/// adds to the key.
 #[test]
 fn resolution_key_adversarial() {
     // The literal "token" against the field path `token`.
@@ -584,7 +581,8 @@ fn resolution_key_adversarial() {
         "a path spelled as the tag"
     );
 
-    // Quote, control byte, non-ASCII: escaped, stable, each distinct.
+    // A quote, a control byte and a non-ASCII character are escaped. Each key is
+    // stable and distinct.
     let odd = ["a\"b", "a\u{1}b", "a\u{e9}b", "a\\b", "ab"];
     let keys: Vec<String> = odd
         .iter()
@@ -616,7 +614,7 @@ fn resolution_key_adversarial() {
         "an empty literal"
     );
 
-    // One field map in two insertion orders: one key.
+    // One field map in two insertion orders gives one key.
     let fields: Vec<(String, Value)> = (0..16)
         .map(|i| {
             let v = if i % 2 == 0 {
@@ -635,7 +633,8 @@ fn resolution_key_adversarial() {
         "fields serialize sorted"
     );
 
-    // The request kinds: the same rules, and what the key leaves out.
+    // The request kinds follow the same rules. Below is also what their key
+    // leaves out.
     const URL: &str = "https://h/t?aud=$AUD";
     let http = |named: &[(&str, Value)]| call("http", vec![s(URL)], named);
     assert_ne!(
@@ -643,7 +642,7 @@ fn resolution_key_adversarial() {
         key_of(&http(&[("fields", map(&[("token", s("token"))]))])),
         "http: a literal and a path with the same text"
     );
-    // A header map in two orders: one key, for http and socket alike.
+    // A header map in two orders gives one key, for both http and socket.
     let headers: Vec<(String, Value)> = (0..16)
         .map(|i| (format!("X-H{i}"), s(&format!("v{i} $V{i}"))))
         .collect();
@@ -668,8 +667,8 @@ fn resolution_key_adversarial() {
         key_of(&socket(&[("request", request(backward))])),
         "socket headers serialize sorted"
     );
-    // `probe` and `timeout` decide when and how long, not which material:
-    // neither moves the key.
+    // `probe` and `timeout` decide when and how long, not which material, so
+    // neither changes the key.
     let plain = key_of(&http(&[]));
     assert_eq!(plain, key_of(&http(&[("probe", s("connect"))])), "probe");
     assert_eq!(plain, key_of(&http(&[("timeout", s("5s"))])), "timeout");

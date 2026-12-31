@@ -3,7 +3,7 @@ name = "plugin-test-fixture"
 version = "0.1.0"
 edition = "2024"
 # Test fixture, never shipped: a plugin driven by data, and the scenarios that
-# record what crosses the plugin interface. `docs` are in `src/lib.rs`.
+# record what crosses the plugin interface. The docs are in `src/lib.rs`.
 publish = false
 
 [lints]
@@ -29,17 +29,17 @@ tracing = "0.1"
 tokio = { version = "1.54", features = ["rt", "sync", "io-util"] }
 
 [dev-dependencies]
-# Built beside the test binary and `dlopen`ed by it, in the test's own profile:
-# never linked, never named in the code.
+# Cargo builds it beside the test binary, in the profile of the test. The test
+# opens it with `dlopen`. The code never links it and never names it.
 plugin-test-fixture-cdylib = { path = "../plugin-test-fixture-cdylib" }
 hengine = { package = "engine", path = "../engine", features = ["test-support"] }
-# heph's assets and log filter, which every interface has from there.
+# heph's end of the plugin protocol: loading, assets and the log filter.
 plugin-runtime = { path = "../plugin-runtime" }
 plugin-abi = { path = "../plugin-abi", features = ["test-support"] }
 # Tells the library to hold its answers back (`late.rs`).
 libloading = "0.9"
 serde_yaml = "0.9"
-# The lines by which a protocol number's recording differs.
+# Finds the lines that differ between the recordings of two protocol numbers.
 similar = "3"
 tracing-subscriber = "0.3"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process"] }

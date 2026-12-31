@@ -1,7 +1,8 @@
-//! Where the plugin's code runs: threads of its own, and never the one that heph calls from.
+//! The threads that the plugin's code runs on. They belong to the plugin. The code never runs on the
+//! thread that heph calls from.
 //!
-//! The tokio in a plugin's library is not heph's, so on a thread of heph's nothing of it works. That
-//! thread also belongs to heph, which has other work for it.
+//! A plugin's library has its own copy of tokio, which does not work on a thread of heph. heph also
+//! needs that thread for other work.
 
 use super::connection::{self, Connection};
 use crate::backend_runtime::{backend_runtime, backend_runtime_if_built};
@@ -15,15 +16,15 @@ use std::task::{Context, Poll};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::task::{JoinError, JoinHandle};
 
-/// The library's one runtime, whatever the number of its connections.
+/// The runtime of the library. All its connections share it.
 static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
 
 /// The threads that a component runs on.
 #[derive(Clone, Copy)]
 struct Threads {
-    /// They are there from the first call on.
+    /// Returns the runtime, and starts it at the first call.
     on: fn() -> anyhow::Result<&'static Handle>,
-    /// Those that are there already.
+    /// Returns the runtime if it has started, and does not start it.
     there: fn() -> Option<&'static Handle>,
 }
 
@@ -41,7 +42,8 @@ fn runtime() -> anyhow::Result<&'static Handle> {
     let runtime = RUNTIME.get_or_init(|| {
         let cpus = std::thread::available_parallelism().map_or(8, usize::from);
         tracing::debug!(workers = cpus, "the plugin's runtime starts");
-        // As large as heph's own: a plugin may park a worker for each process it waits for.
+        // The same size as heph's own runtime, because a plugin may block one worker for each process
+        // that it waits for.
         Builder::new_multi_thread()
             .worker_threads(cpus)
             .max_blocking_threads(8 * cpus + 64)
@@ -55,7 +57,7 @@ fn runtime() -> anyhow::Result<&'static Handle> {
     }
 }
 
-/// Work on the runtime. It ends with this: whoever drops it has no more use for it.
+/// Work on the runtime. Dropping this aborts the work.
 struct Task<T>(JoinHandle<T>);
 
 impl<T> Future for Task<T> {
@@ -72,7 +74,7 @@ impl<T> Drop for Task<T> {
     }
 }
 
-/// A component of the plugin's, as every call to it needs it.
+/// What every call to one component of the plugin needs to know about it.
 #[derive(Clone)]
 pub(super) struct Component {
     pub(super) plugin: Arc<str>,
@@ -82,14 +84,14 @@ pub(super) struct Component {
 }
 
 impl Component {
-    /// `kind` as in a panic's message: "provider".
+    /// `kind` is the word that the message of a panic uses, such as "provider".
     pub(super) fn new(
         plugin: &str,
         kind: &'static str,
         name: &str,
         connection: &Arc<Connection>,
     ) -> Self {
-        // A component that has the plugin's own name is reached as the plugin.
+        // A component that has the plugin's own name is reached by the name of the plugin alone.
         let local = if name == plugin { "" } else { name };
         Self {
             plugin: plugin.into(),
@@ -99,20 +101,21 @@ impl Component {
         }
     }
 
-    /// Runs on the cache backends' own threads.
+    /// Makes the component run on the threads that only cache backends use.
     pub(super) fn of_backends(mut self) -> Self {
         self.threads = BACKENDS;
         self
     }
 
-    /// What the component says of itself, without which heph can't use it. A panic of it is an error that
+    /// Gets a declaration of the component that heph cannot do without. A panic becomes an error that
     /// names the component, and the plugin does not start.
     pub(super) fn declares<T>(&self, declaration: impl FnOnce() -> T) -> anyhow::Result<T> {
         let failed = |panic: String| self.label.panicked("declaration", "", &panic);
         seam_panic::catch(declaration).map_err(|panic| anyhow::Error::msg(failed(panic)))
     }
 
-    /// What the component's `method` answers for `key`. A panic of it is an error that names all three.
+    /// Calls the component's `method` for `key`. A panic becomes an error that names the component, the
+    /// method and the key.
     pub(super) fn calls<T>(
         &self,
         method: &str,
@@ -123,15 +126,16 @@ impl Component {
         seam_panic::catch(call).map_err(|panic| anyhow::Error::msg(failed(panic)))?
     }
 
-    /// What the component's `method` says, where heph can do without it. A panic of it is an error in
-    /// heph's log that names both, and `None`.
+    /// Gets an answer of the component's `method` that heph can do without. After a panic the result is
+    /// `None`, and heph's log gets an error that names the component and the method.
     pub(super) fn says<T>(&self, method: &str, answer: impl FnOnce() -> T) -> Option<T> {
         let answer = seam_panic::catch(answer);
         let answer = answer.map_err(|panic| self.label.panicked(method, "", &panic));
         self.or_logged(answer)
     }
 
-    /// The same for an answer of `method` as heph gets it, which may be that no message can hold it.
+    /// Like [`says`](Self::says), for an `answer` of `method` that is already converted to a message.
+    /// It is an error if no message can hold the answer.
     pub(super) fn sends<T>(&self, method: &str, answer: anyhow::Result<T>) -> Option<T> {
         self.or_logged(answer.map_err(|why| self.label.unsent(method, &why)))
     }
@@ -143,9 +147,9 @@ impl Component {
             .ok()
     }
 
-    /// Drops `held`, which is the author's, on this thread, which nothing of heph's may wait for. A panic
-    /// of it is a line in heph's log, and `op` is what the drop is called there. Its runtime is around it
-    /// if the component has had a call, and is not started for this.
+    /// Drops `held`, a value of the author's code, on this thread. Nothing in heph may wait for this
+    /// thread. A panic becomes a line in heph's log, which calls the drop `op`. The drop runs inside
+    /// the component's runtime if that has started. The drop does not start it.
     pub(super) fn let_go<T>(&self, op: &'static str, held: T) {
         connection::run_for(self.connection.clone(), || {
             let _threads = (self.threads.there)().map(Handle::enter);
@@ -159,11 +163,11 @@ impl Component {
     }
 }
 
-/// Starts `body` at once, for one call of heph's: `op` on `key`, at the component `of`. A panic of it
-/// is an error that names all three. What it logs, and the processes it starts, go to the heph that
-/// called.
+/// Starts `body` at once. It does the work of one call from heph: `op` on `key`, at the component `of`.
+/// A panic becomes an error that names all three. The log lines and the processes of `body` go to the
+/// connection that heph called over.
 ///
-/// Dropping what it returns ends the body at its next await.
+/// Dropping the returned future ends `body` at its next await.
 pub(super) fn spawn<T: Send + 'static>(
     of: &Component,
     op: &'static str,
@@ -174,7 +178,7 @@ pub(super) fn spawn<T: Send + 'static>(
     spawn_on((of.threads.on)(), of.label.clone(), op, key, body)
 }
 
-/// [`spawn`] on the threads that `on` found, or not.
+/// Like [`spawn`], on the runtime `on`. If `on` is an error, the call fails with it.
 fn spawn_on<T: Send + 'static>(
     on: anyhow::Result<&Handle>,
     label: Arc<SeamLabel>,
@@ -196,15 +200,16 @@ fn spawn_on<T: Send + 'static>(
     }
 }
 
-/// Runs what may wait, for `connection`, on a thread of its own: a plugin that has nothing but cache
-/// backends never starts [`runtime`]'s. It runs to its end, also if this is dropped.
+/// Runs `f`, which may wait, for `connection` on a new thread. It does not use [`runtime`], so a plugin
+/// that has only cache backends never starts that runtime. `f` runs to its end, even if the returned
+/// future is dropped.
 pub(super) fn blocking<T: Send + 'static>(
     connection: Arc<Connection>,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = anyhow::Result<T>> + Send {
     let (done, waits) = tokio::sync::oneshot::channel();
     let f = move || {
-        // Nobody may be left who wants it.
+        // `send` fails if the returned future was dropped. The result is then not needed.
         drop(done.send(connection::run_for(connection, f)));
     };
     let named = std::thread::Builder::new().name("heph-plugin-waits".to_owned());
@@ -215,7 +220,7 @@ pub(super) fn blocking<T: Send + 'static>(
     }
 }
 
-/// [`blocking`] for one call of heph's: `op` on `key`, at the component `of`, which may wait.
+/// Like [`blocking`], for one call from heph: `op` on `key`, at the component `of`.
 pub(super) fn waits<T: Send + 'static>(
     of: &Component,
     op: &'static str,
@@ -232,8 +237,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// A machine that has no more threads to give costs the call, and not heph: a panic here would be one
-    /// at the seam. heph's side says whose call it was.
+    /// If the machine cannot start more threads, only the call fails. A panic here would reach the
+    /// boundary between the plugin and heph. heph's side adds to the error whose call it was.
     #[test]
     fn threads_that_cannot_be_started_are_the_calls_error() {
         let ran = Arc::new(AtomicBool::new(false));

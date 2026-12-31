@@ -3,9 +3,9 @@
 //!
 //! The link to a plugin may lack something: a file system in common, a process.
 //! heph knows what its own link has. A plugin may also run on a host that is a
-//! plugin itself. That one tells heph what it carries, and changes no hello: the
-//! two ends would agree on different things. What is lacking ([`Over`]) heph
-//! acts on alone:
+//! plugin itself. That host tells heph what it carries. It changes no hello,
+//! because the two ends would then agree on different things. heph alone acts on
+//! what is missing ([`Over`]):
 //!
 //! - A feature of heph's that is not carried is missing from the hello heph
 //!   sends to that plugin, so both ends see it off.
@@ -89,8 +89,8 @@ impl<'a> Over<'a> {
 impl Host<'_> {
     fn lacks(&self, feature: &Feature) -> Option<OffReason> {
         match feature.class {
-            // Two ends that follow different conventions would not notice, and which
-            // kinds a guest can have the host says elsewhere.
+            // Two ends that follow different conventions would not notice. The host
+            // says elsewhere which kinds a guest can have.
             Class::Always | Class::Marker | Class::Kind => return None,
             Class::Link | Class::RaisedLimit => {}
         }
@@ -197,10 +197,10 @@ impl Offer<'_> {
     /// number.
     ///
     /// The link or the host is asked first: where it does not carry something,
-    /// neither an upgrade nor an unset variable would bring it. After that it is the
-    /// variables, where the feature is on without them. What is left is told
-    /// as if none were set, so that a variable is never mistaken for an old
-    /// heph.
+    /// neither an upgrade nor an unset variable would bring it. The variables come
+    /// next: one of them is the reason if the feature is on without them. Any
+    /// other reason is worked out as if no variable were set, so that a variable
+    /// is never mistaken for an old heph.
     fn why(&self, (side, name): (Side, &str), plugin: &Hello) -> OffReason {
         let known = self.feature(side, name);
         if let Some(lacks) = known.and_then(|f| self.over.lacks(f)) {

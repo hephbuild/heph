@@ -1,64 +1,64 @@
-//! The sandbox of one entrypoint invocation (N10, R11, E20).
+//! The sandbox of one entrypoint invocation.
 //!
 //! A build's sandbox is per address (`<home>/sandbox/<pkg>/__target_<name>`)
 //! and serialized by the execute lock. An invocation takes no lock, so it gets
-//! its own directory instead, and any number of invocations of one target run
-//! at once — in one heph process or in many sharing a home:
+//! its own directory. Any number of invocations of one target can then run at
+//! once, in one heph process or in many that share a home:
 //!
 //! ```text
 //! <home>/sandbox/<pkg>/__invoke/<name>/<random>/
 //!                                        .owner   flock'd for the invocation's life
 //! ```
 //!
-//! * **Created exclusively.** The leaf `create_dir` is exclusive and retried,
-//!   a bounded number of times, on `AlreadyExists` only — a pre-created name is
+//! * **Created exclusively.** The leaf `create_dir` is exclusive. It is retried
+//!   a bounded number of times, on `AlreadyExists` only: a pre-created name is
 //!   skipped, never reused. Any other error (EACCES, ENOSPC, ENAMETOOLONG)
 //!   fails at once. The name is random, not `<pid>_<n>`: two containers sharing
 //!   a home can both be pid 1.
-//! * **Owned through `.owner`.** The lock file is created under a name the
-//!   sweep never looks at (`.owner-pending`), locked, and only then renamed to
-//!   `.owner`, so a sweeper can never find an `.owner` that is not yet held.
-//!   The kernel drops the lock if heph is SIGKILLed, which is what makes the
-//!   leftover sweepable.
+//! * **Owned through `.owner`.** The lock file is created as `.owner-pending`,
+//!   locked, and only then renamed to `.owner`, so a sweeper can never find an
+//!   `.owner` that is not yet held. The kernel drops the lock if heph is
+//!   SIGKILLed, so a sweep can then take the leftover.
 //! * **Torn down synchronously** on every exit, success or failure, before the
-//!   invocation returns: an invocation has no log tail to keep for a
+//!   invocation returns. An invocation has no log tail to keep for a
 //!   diagnostic, and a unique path would leak one tree per failed run. The
 //!   `.owner` fd is held until `remove_dir_all` has finished, so a sweeper
-//!   cannot race the teardown into the same tree.
-//! * **Swept** when a crash left one: only a directory containing `.owner`
-//!   (or, a crash between the lock and the rename, only `.owner-pending`)
-//!   whose lock is free is eligible, nothing is followed through a symlink,
-//!   and a directory with neither — anything else that happens to live there —
-//!   is left alone. A creator whose fresh `.owner-pending` a sweeper locked
-//!   first takes another name. The lock file is removed last, so a teardown
-//!   that fails partway stays sweepable. A live invocation's tree is never
-//!   walked into. `invoke`
-//!   sweeps its own target's siblings (on the cleaner's reclaim lane);
-//!   `heph gc` sweeps every one under `<home>/sandbox`.
+//!   cannot enter the tree during the teardown.
+//! * **Swept** when a crash left one. A directory is eligible only if it has an
+//!   `.owner` whose lock is free, or only an `.owner-pending` whose lock is
+//!   free (a crash between the lock and the rename). A directory with neither
+//!   is left alone, and no symlink is followed. A creator whose fresh
+//!   `.owner-pending` a sweeper locked first takes another name. The lock file
+//!   is removed last, so a sweep can still take what a failed teardown leaves.
+//!   A sweep never walks into a live invocation's tree. `invoke` sweeps its own
+//!   target's siblings (on the cleaner's reclaim lane); `heph gc` sweeps every
+//!   one under `<home>/sandbox`.
 //!
-//! **Client-named sandboxes** (`heph run --invocation <ID>`, EP6) live at
-//! `<parent>/id-<ID>/`, guarded by a per-ID lock file `<parent>/.id-<ID>.lock`
-//! that only owners hold. It is held from before the create until the tree is
-//! gone, a teardown queued by a dropped run included, so a second owner of a
-//! live ID is refused ([`IdLockError::Held`]). A sweep only ever takes a free
-//! one whose `id-<ID>` is gone (what a SIGKILLed holder leaves), to unlink it
-//! while holding it. `id-<ID>` is only ever made by an exclusive rename of an
-//! already-claimed random-named sandbox, and renamed back to a random name
-//! (by its owner's teardown, a reclaim, or a sweep, each holding its
-//! `.owner`) before its removal, so `id-<ID>` never exists without its lock
-//! file, and a failed removal leaves an ordinary leftover, never a jammed ID
-//! (barring a failed rename-out followed by a failed in-place removal, the
-//! one path left that can leave a lockless `id-<ID>`).
-//! Because that path is reused, a sweep checks, once it holds a lock, that the
-//! lock file is still the one at the path it opened.
+//! **Client-named sandboxes** (`heph run --invocation <ID>`) live at
+//! `<parent>/id-<ID>/`, guarded by a per-ID lock file `<parent>/.id-<ID>.lock`:
+//!
+//! * An owner holds the lock from before the create until the tree is gone,
+//!   also when a dropped run queues the teardown. A second owner of a live ID
+//!   is refused ([`IdLockError::Held`]).
+//! * A sweep takes only a free lock whose `id-<ID>` is gone (what a SIGKILLed
+//!   holder leaves), and unlinks it while holding it.
+//! * `id-<ID>` is made only by an exclusive rename of a random-named sandbox
+//!   that is already claimed. Its owner's teardown, a reclaim or a sweep, each
+//!   holding its `.owner`, renames it back to a random name before removing
+//!   it. So `id-<ID>` never exists without its lock file, and a failed removal
+//!   leaves an ordinary leftover, not a blocked ID. One exception remains: if
+//!   that rename fails and the removal in place then fails too, an `id-<ID>`
+//!   without a lock file can stay.
+//! * Because the path is reused, a sweep checks, once it holds a lock, that the
+//!   lock file is still the one at the path it opened.
 //!
 //! An invocation never goes through FUSE, on any platform: every path here is
 //! the plain one under `<home>/sandbox`.
 //!
-//! No `sandbox_cleaner::generation` claim is taken: that registry orders the
+//! No `sandbox_cleaner::generation` claim is taken. That registry orders the
 //! jobs of *one reused path* and is never pruned, so claiming a unique path per
-//! invocation would grow it by one entry per call (Open 9). Exclusive creation
-//! already makes the path this invocation's alone.
+//! invocation would grow it by one entry per call. Exclusive creation already
+//! makes the path this invocation's alone.
 
 use anyhow::Context as _;
 use hmodel::htaddr::Addr;
@@ -82,12 +82,11 @@ const OWNER_PENDING: &str = ".owner-pending";
 /// needs a 128-bit random name to be taken already.
 const CREATE_ATTEMPTS: usize = 8;
 /// How many fresh sandboxes a create may lose to a concurrent sweep before
-/// giving up. Kept apart from [`CREATE_ATTEMPTS`]: losing is an ordinary race
-/// (a sweep that reaches `.owner-pending` between its create and its lock),
-/// not a name collision, and a creator descheduled in that window under load
-/// loses several in a row — 8 shared with collisions was exhausted on a busy
-/// CI runner. The bound only stops a create spinning against a sweep that
-/// never ends.
+/// giving up. Separate from [`CREATE_ATTEMPTS`]: losing is an ordinary race
+/// (a sweep reaches `.owner-pending` between its create and its lock), not a
+/// name collision. A creator descheduled in that window loses several in a
+/// row: a busy CI runner can use up 8 attempts. The bound only stops a create
+/// that retries against a sweep that never ends.
 const SWEPT_ATTEMPTS: usize = 64;
 
 /// `<home>/sandbox/<pkg>/__invoke/<name>`: the parent of every invocation
@@ -109,20 +108,20 @@ pub(crate) fn invoke_parent(home: &Path, addr: &Addr) -> PathBuf {
 /// One live invocation's sandbox: the directory, and the held `.owner` lock
 /// that says so.
 ///
-/// [`teardown`](Self::teardown) removes it synchronously. Dropped without one
-/// — the invoking future was abandoned — it queues the same removal on the
-/// cleaner's reclaim lane, the `.owner` fd (and a client-named one's per-ID
-/// lock) moving into the job, when it was created with a pending counter;
-/// without one (tests) it only releases the locks, leaving the tree for the
-/// next sweep exactly as a SIGKILL would.
+/// [`teardown`](Self::teardown) removes it synchronously. If the invoking
+/// future is abandoned, it is dropped without a teardown. The drop then queues
+/// the same removal on the cleaner's reclaim lane, and the `.owner` fd (and a
+/// client-named one's per-ID lock) moves into the job. Created without a
+/// pending counter (tests), the drop only releases the locks and leaves the
+/// tree for the next sweep, as a SIGKILL would.
 #[derive(Debug)]
 pub(crate) struct InvokeSandbox {
     dir: PathBuf,
     /// The `flock`ed `.owner`, held, never read; `None` once torn down.
     owner: Option<File>,
     pending: Option<crate::engine::sandbox_cleaner::PendingCounter>,
-    /// A client-named sandbox's per-ID lock (EP6), released only once the
-    /// tree is gone.
+    /// A client-named sandbox's per-ID lock, released only once the tree is
+    /// gone.
     id_lock: Option<IdLock>,
     /// What the teardown waits for before it removes anything, with every
     /// lock still held: a test's gate
@@ -175,9 +174,9 @@ impl InvokeSandbox {
             let owner = match claim(&dir) {
                 Ok(owner) => owner,
                 // A sweeper took the fresh `.owner-pending` for a crash's
-                // leftover in the instant before we locked it: it is removing
-                // the directory (`WouldBlock`), or already has, under the open
-                // or the rename (`NotFound`). Take another name.
+                // leftover just before we locked it. It is removing the
+                // directory (`WouldBlock`), or removed it before our open or
+                // rename (`NotFound`). Take another name.
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -209,15 +208,17 @@ impl InvokeSandbox {
         )
     }
 
-    /// Create a fresh sandbox under `parent` named `id-<ID>` (EP6), with the
-    /// ID's lock already held. Under that lock: a leftover `id-<ID>` heph
-    /// made (it holds `.owner` or `.owner-pending`) is moved out of the ID
-    /// and removed, without following symlinks; anything else there is
-    /// refused ([`ForeignEntry`]), never entered. The sandbox is then created
-    /// and claimed under a random name exactly as [`create`](Self::create)
-    /// does, and only then renamed to `id-<ID>` with an exclusive rename, so
-    /// `id-<ID>` never exists without its `.owner`. A reclaim waiting on a
-    /// sweeper that holds the leftover's lock stops once `cancelled` says so.
+    /// Create a fresh sandbox under `parent` named `id-<ID>`, with the ID's
+    /// lock already held.
+    ///
+    /// A leftover `id-<ID>` that heph made (it contains `.owner` or
+    /// `.owner-pending`) is moved out of the ID and removed, without following
+    /// symlinks. Anything else there is refused ([`ForeignEntry`]), never
+    /// entered. The sandbox is then created and claimed under a random name as
+    /// [`create`](Self::create) does, and only then renamed to `id-<ID>` with
+    /// an exclusive rename, so `id-<ID>` never exists without its `.owner`. A
+    /// reclaim waiting on a sweeper that holds the leftover's lock stops once
+    /// `cancelled` says so.
     pub(crate) fn create_named(
         parent: &Path,
         id: &InvocationId,
@@ -318,10 +319,12 @@ impl Drop for InvokeSandbox {
 
 /// What a teardown releases, in order: a client-named sandbox is first
 /// renamed out of its ID, then the tree is removed, then `.owner` and the ID
-/// lock go. A removal that fails partway leaves today's random-named
-/// leftover, sweepable, and the ID free; a rename that fails leaves the
-/// removal in place, which keeps the lock file until the rest is gone, so
-/// what is left of `id-<ID>` is the ID's next owner's to reclaim.
+/// lock are released.
+///
+/// A removal that fails partway leaves a random-named leftover for a sweep,
+/// and the ID is free. If the rename fails, the tree is removed in place. That
+/// removal keeps the lock file until the rest is gone, so the ID's next owner
+/// can reclaim what is left of `id-<ID>`.
 struct Released {
     dir: PathBuf,
     owner: Option<File>,
@@ -365,14 +368,15 @@ impl Released {
     }
 }
 
-/// Remove an owned invocation sandbox, with an already-gone tree a success.
+/// Remove an owned invocation sandbox. A tree that is already gone is a
+/// success.
 ///
-/// The lock file goes last: a removal that fails partway (EACCES on something
-/// the tool left, EBUSY) leaves the tree with its `.owner` — or its
-/// `.owner-pending` — still there, so the next sweep finds it eligible once
-/// the lock is free, instead of an owner-less tree no sweep may touch. A
-/// directory the tool made read-only is made writable and the removal retried
-/// once, as `hcore::fsutil::remove_dir_all` does.
+/// The lock file goes last. A removal that fails partway (EACCES on something
+/// the tool left, EBUSY) then leaves the tree with its `.owner` or its
+/// `.owner-pending`, and the next sweep can take it once the lock is free. No
+/// sweep may touch a tree without a lock file. A directory the tool made
+/// read-only is made writable and the removal retried once, as
+/// `hcore::fsutil::remove_dir_all` does.
 fn remove(dir: &Path) -> io::Result<()> {
     remove_with(dir, remove_owner_last)
 }
@@ -387,10 +391,10 @@ fn remove_with(dir: &Path, remover: fn(&Path) -> io::Result<()>) -> io::Result<(
     }
 }
 
-/// An invocation ID (ED13): `[a-z0-9_-]{1,64}`, checked at construction.
-/// Lowercase so it names one directory on a case-insensitive volume too, and
-/// with no `.` or `/`, so `id-<ID>` is always one path component under the
-/// invocation parent.
+/// An invocation ID: `[a-z0-9_-]{1,64}`, checked at construction. It is
+/// lowercase so that two IDs never name one directory on a case-insensitive
+/// volume. It has no `.` or `/`, so `id-<ID>` is always one path component
+/// under the invocation parent.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InvocationId(String);
 
@@ -441,8 +445,9 @@ impl InvocationId {
         format!("{ID_DIR_PREFIX}{}", self.0)
     }
 
-    /// `.id-<ID>.lock`: the per-ID lock beside the sandboxes, a dot name and
-    /// a file, which a sweep only ever unlinks while holding it free.
+    /// `.id-<ID>.lock`: the name of the per-ID lock file beside the sandboxes.
+    /// A sweep unlinks it only when no owner holds it, and while holding it
+    /// itself.
     fn lock_name(&self) -> String {
         format!("{ID_LOCK_PREFIX}{}{ID_LOCK_SUFFIX}", self.0)
     }
@@ -489,11 +494,11 @@ const ID_LOCK_ATTEMPTS: usize = 64;
 const SWEEP_HOLD_POLLS: usize = 10;
 const SWEEP_HOLD_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// The held per-ID lock `<parent>/.id-<ID>.lock` (EP6). Held only by an
-/// owner; a sweep takes a free one only to unlink it ([`sweep_id_locks`]).
-/// Released by unlinking the file while still holding it, so the file never
-/// outlives a clean release; an acquirer that opened the old file finds, once
-/// it locks it, that the path no longer names it, and retries.
+/// The held per-ID lock `<parent>/.id-<ID>.lock`. Only an owner holds it; a
+/// sweep takes a free one only to unlink it ([`sweep_id_locks`]). A release
+/// unlinks the file while still holding it, so the file never outlives a clean
+/// release. An acquirer that opened the old file finds, once it locks it, that
+/// the path does not name that file, and retries.
 #[derive(Debug)]
 pub(crate) struct IdLock {
     path: PathBuf,
@@ -552,10 +557,10 @@ impl IdLock {
             if !opened_meta.is_file() {
                 return Err(foreign("the ID's lock file is not a plain file"));
             }
-            // A sweep takes a free lock file for the few syscalls it needs
-            // to unlink it (what a SIGKILLed holder left): wait that out, and
-            // retry if it went, rather than call the sweep a live holder. A
-            // live holder keeps it for its whole run.
+            // A sweep takes a free lock file (what a SIGKILLed holder left)
+            // for the few syscalls it needs to unlink it. Wait for that, so
+            // that the sweep is not reported as a live holder. A live holder
+            // keeps the lock for its whole run.
             let mut locked = false;
             for _ in 0..SWEEP_HOLD_POLLS {
                 if try_lock_exclusive(&file).map_err(IdLockError::Io)? {
@@ -582,7 +587,7 @@ impl IdLock {
             match std::fs::symlink_metadata(&path) {
                 Ok(m) if m.dev() == held.dev() && m.ino() == held.ino() => {}
                 // Released (unlinked) or replaced between the open and the
-                // lock: what we hold is no longer the ID's lock.
+                // lock: what we hold is not the ID's lock.
                 Ok(_) => continue,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(IdLockError::Io(e)),
@@ -634,20 +639,20 @@ pub struct ForeignEntry {
     pub what: &'static str,
 }
 
-/// How long a reclaim waits for a sweeper that holds a leftover's lock: the
-/// sweeper removes the tree, and a tree takes as long as it takes.
+/// How long a reclaim waits for a sweeper that holds a leftover's lock. It is
+/// long because the sweeper is removing the tree, which can be large.
 const RECLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Under the ID's lock: remove a leftover `named` heph made, or refuse
 /// anything else there. Nothing is followed through a symlink: the leftover
 /// is opened `O_NOFOLLOW | O_DIRECTORY` and its lock file `openat` it.
 ///
-/// An `id-<ID>` with no lock file in it is foreign at once: whatever removes
-/// one heph made (a teardown, a reclaim, a sweep) first renames it out of the
-/// ID while holding its `.owner`, so no remover in this build ever leaves
-/// `id-<ID>` without its lock file in passing. An older heph sharing the home
-/// still sweeps in place; in its unlink-then-rmdir window a reclaim reports a
-/// spurious `ForeignEntry` once, and the ID is not jammed.
+/// An `id-<ID>` with no lock file in it is foreign at once, without a wait.
+/// Whatever removes one that heph made (a teardown, a reclaim, a sweep) first
+/// renames it out of the ID while holding its `.owner`, so it is never seen
+/// half removed at `id-<ID>`. An older heph sharing the home sweeps in place:
+/// between its unlink and its rmdir, a reclaim reports a false `ForeignEntry`
+/// once, and the ID is usable again after that.
 fn reclaim_leftover(
     parent: &Path,
     named: &Path,
@@ -732,8 +737,9 @@ fn reclaim_leftover(
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        // Still the tree we opened, its lock file still the one we hold:
-        // else a sweeper removed it while we waited, so look again.
+        // Check that this is still the tree we opened, and its lock file the
+        // one we hold. If not, a sweeper removed it while we waited: look
+        // again.
         let held = lock
             .metadata()
             .with_context(|| format!("stat the held {}", lock_path().display()))?;
@@ -744,7 +750,7 @@ fn reclaim_leftover(
             continue;
         }
         // Out of the ID first: a removal that fails partway then leaves a
-        // random-named leftover the sweeps own, not a jammed ID.
+        // random-named leftover for a sweep, not a blocked ID.
         let moved = rename_out(named, parent)
             .with_context(|| format!("move the leftover {} out of its ID", named.display()))?;
         if let Err(e) = remove(&moved) {
@@ -816,14 +822,13 @@ fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(rustix::io::Errno::EXIST) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
         Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP) => {
-            // Check-then-rename: weaker than the flag, since an empty
-            // directory created at `to` between the check and the rename is
-            // replaced. Acceptable here: every renamer *into* an `id-<ID>`
-            // holds that ID's lock, so none races another, and a rename out
-            // goes to a fresh random name nobody else picks. What it cannot
-            // stop, a foreign empty directory planted in that window, is
-            // replaced rather than entered: nothing of it is followed or
-            // kept.
+            // Check-then-rename is weaker than the flag: it replaces an empty
+            // directory created at `to` between the check and the rename.
+            // That is acceptable here. Every renamer *into* an `id-<ID>`
+            // holds that ID's lock, so two never race, and a rename out goes
+            // to a fresh random name nobody else picks. A foreign empty
+            // directory planted in that window is replaced, never entered or
+            // followed.
             match std::fs::symlink_metadata(to) {
                 Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::rename(from, to),
@@ -834,8 +839,8 @@ fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Rename `dir` to a fresh random name under `parent`, exclusively; the new
-/// path.
+/// Rename `dir` to a fresh random name under `parent`, exclusively, and return
+/// the new path.
 fn rename_out(dir: &Path, parent: &Path) -> io::Result<PathBuf> {
     let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
     for _ in 0..CREATE_ATTEMPTS {
@@ -981,12 +986,13 @@ fn id_of_lock_name(name: &std::ffi::OsStr) -> Option<&[u8]> {
 }
 
 /// Unlink `parent/name`, a `.id-<ID>.lock` nobody holds whose `id-<ID>` is
-/// gone: what a SIGKILLed owner leaves once its tree is swept. Taken, checked
-/// still to be the file at the path, and unlinked while held, exactly as an
-/// owner releases it: an acquirer that opened it meanwhile finds, once it
-/// locks it, that the path no longer names it, and retries
-/// ([`IdLock::acquire`]). `Ok(false)` when it is held, replaced, or its
-/// sandbox exists.
+/// gone: what a SIGKILLed owner leaves once its tree is swept.
+///
+/// The sweep locks the file, checks that it is still the one at the path, and
+/// unlinks it while holding it, as an owner releases it. An acquirer that
+/// opened it meanwhile finds, once it locks it, that the path does not name
+/// it, and retries ([`IdLock::acquire`]). `Ok(false)` when the file is held or
+/// replaced, or its sandbox exists.
 fn sweep_id_lock(parent: &Path, name: &std::ffi::OsStr) -> io::Result<bool> {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
@@ -1049,11 +1055,11 @@ fn has_lock_file(dir: &Path) -> bool {
         .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_file()))
 }
 
-/// Remove `dir` if it has an `.owner` nobody holds — or, failing that, an
-/// `.owner-pending` nobody holds: a crash between the lock and the rename.
-/// A creator that has made `.owner-pending` but not locked it yet loses the
-/// race to the lock and takes another name. `Ok(false)` when it is not
-/// eligible or is live.
+/// Remove `dir` if nobody holds its `.owner`. Without an `.owner`, its
+/// `.owner-pending` counts instead: a crash between the lock and the rename
+/// leaves that. A creator that has made `.owner-pending` but not locked it yet
+/// loses the race to the lock and takes another name. `Ok(false)` when `dir`
+/// is not eligible or is live.
 fn sweep_one(dir: &Path) -> io::Result<bool> {
     let Some((name, lock)) = open_sweep_lock(dir)? else {
         return Ok(false);
@@ -1073,12 +1079,14 @@ fn open_sweep_lock(dir: &Path) -> io::Result<Option<(&'static str, File)>> {
 }
 
 /// Lock `lock` (opened as `dir/name`) and, if it is free and `dir/name` is
-/// still that file, remove `dir`. The check matters once a path is reused:
-/// an owner can reclaim a client-named leftover (removing it under its lock)
-/// and rename its own live sandbox in at the same path between this sweep's
-/// open and its lock, and the lock this sweep then takes is the removed
-/// leftover's, not the live one's. While held, the path cannot change: only
-/// a holder of this very lock moves or removes the tree.
+/// still that file, remove `dir`.
+///
+/// The check matters because a client-named path is reused. Between this
+/// sweep's open and its lock, an owner can reclaim the leftover (removing it
+/// under its lock) and rename its own live sandbox in at the same path. The
+/// lock this sweep then takes is the removed leftover's, not the live one's.
+/// While the lock is held the path cannot change: only a holder of this lock
+/// moves or removes the tree.
 fn sweep_locked(dir: &Path, name: &str, lock: &File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt as _;
     if !try_lock_exclusive(lock)? {
@@ -1091,9 +1099,9 @@ fn sweep_locked(dir: &Path, name: &str, lock: &File) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound || is_not_a_dir(&e) => return Ok(false),
         Err(e) => return Err(e),
     }
-    // A client-named leftover goes out of its ID first, as a teardown's and
-    // a reclaim's do: `id-<ID>` never stands without its lock file, and a
-    // removal that fails partway leaves a random-named leftover, not a jammed
+    // Rename a client-named leftover out of its ID first, as a teardown and a
+    // reclaim do. Then `id-<ID>` never exists without its lock file, and a
+    // removal that fails partway leaves a random-named leftover, not a blocked
     // ID.
     let is_named = dir
         .file_name()
@@ -1115,9 +1123,8 @@ fn sweep_locked(dir: &Path, name: &str, lock: &File) -> io::Result<bool> {
 }
 
 /// `heph gc`'s sweep: every invocation sandbox under `sandbox_root` whose lock
-/// is free. Walks package directories only — never into a build's
-/// `__target_*` sandbox, never into an invocation's own tree, never through a
-/// symlink.
+/// is free. Walks package directories only: never into a build's `__target_*`
+/// sandbox, never into an invocation's own tree, never through a symlink.
 pub(crate) fn sweep_all(sandbox_root: &Path) -> usize {
     let mut removed = 0;
     let mut stack = vec![sandbox_root.to_path_buf()];
@@ -1169,7 +1176,7 @@ mod tests {
     use super::*;
 
     /// A pre-created name is skipped, not reused; any other create error fails
-    /// at once rather than retrying (R11).
+    /// at once, without a retry.
     #[test]
     fn invoke_sandbox_name_collision_retries() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -1223,11 +1230,11 @@ mod tests {
         InvokeSandbox::create_named(parent, x, lock, None, &|| false)
     }
 
-    /// A sweep that opened a leftover `id-x`'s `.owner` and locks it only
-    /// after the ID's next owner reclaimed that leftover and renamed its own
-    /// live sandbox in at the same path holds the dead leftover's lock: it
-    /// must not remove the live tree now at the path (EP6). Red without the
-    /// inode check in `sweep_locked`.
+    /// A sweep opens the `.owner` of a leftover `id-x`. Before the sweep locks
+    /// it, the ID's next owner reclaims the leftover and renames its own live
+    /// sandbox in at the same path. The sweep then holds the dead leftover's
+    /// lock. Without the inode check in `sweep_locked`, it removes the live
+    /// tree.
     #[test]
     fn sweep_never_removes_a_sandbox_renamed_into_a_reused_path() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -1342,10 +1349,10 @@ mod tests {
         Ok(())
     }
 
-    /// A lockless `id-x` is foreign at once (no wait for a sweeper's rmdir:
-    /// every remover renames the tree out first), and a reclaim waiting on a
-    /// leftover's lock stops when cancelled. Runs in its own process
-    /// ([`rerun_alone`]): it takes a lock the line before released.
+    /// An `id-x` without a lock file is foreign at once. There is no wait for
+    /// a sweeper's rmdir, because every remover renames the tree out first. A
+    /// reclaim waiting on a leftover's lock stops when cancelled. Runs in its
+    /// own process ([`rerun_alone`]): it takes a lock the line before released.
     #[test]
     fn reclaim_refuses_lockless_at_once_and_stops_when_cancelled() -> anyhow::Result<()> {
         if rerun_alone(RECLAIM_TEST)? {
@@ -1399,10 +1406,11 @@ mod tests {
     }
 
     /// A sweeper running while invocations create their sandboxes never fails
-    /// a create: whether it took the fresh `.owner-pending` before the creator
-    /// locked it (`WouldBlock`) or had already removed the directory
-    /// (`NotFound` from the open or the rename), the creator takes another
-    /// name. 16 concurrent invocations hit the second case about 1 in 120.
+    /// a create. The sweeper may take the fresh `.owner-pending` before the
+    /// creator locks it (`WouldBlock`), or may have removed the directory
+    /// (`NotFound` from the open or the rename). In both cases the creator
+    /// takes another name. 16 concurrent invocations hit the second case about
+    /// 1 time in 120.
     #[test]
     fn create_survives_a_concurrent_sweep() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -1478,10 +1486,9 @@ mod tests {
         Ok(true)
     }
 
-    /// A crash leftover is swept; a live one — held in this process or in
-    /// another — is not; nothing without `.owner` or behind a symlink is
-    /// touched (R11's adversarial rows). Runs in its own process
-    /// ([`rerun_alone`]).
+    /// A crash leftover is swept. A live one, held in this process or in
+    /// another, is not. Nothing without a lock file or behind a symlink is
+    /// touched. Runs in its own process ([`rerun_alone`]).
     #[test]
     fn stale_invoke_sandbox_swept() -> anyhow::Result<()> {
         // The cross-process holder: lock `.owner`, say so, wait for EOF.
@@ -1597,9 +1604,9 @@ mod tests {
         Ok(())
     }
 
-    /// `heph gc`'s walk finds leftovers in any package, steps over a build's
-    /// sandbox and over a package component named `__invoke`'s own targets.
-    /// Runs in its own process ([`rerun_alone`]).
+    /// `heph gc`'s walk finds leftovers in any package. It steps over a build's
+    /// sandbox, also in a package whose name has a component `__invoke`. Runs
+    /// in its own process ([`rerun_alone`]).
     #[test]
     fn sweep_all_finds_every_package() -> anyhow::Result<()> {
         if rerun_alone(SWEEP_ALL_TEST)? {

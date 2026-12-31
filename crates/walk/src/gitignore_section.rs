@@ -15,20 +15,20 @@ pub const BEGIN_MARKER: &str =
     "# BEGIN heph-generated (managed by `heph tool codegen gitignore` — do not edit)";
 pub const END_MARKER: &str = "# END heph-generated";
 
-/// Stable prefix of [`BEGIN_MARKER`]. Detection matches on this rather than the
-/// full marker so that changing the parenthetical (e.g. the command name) never
-/// orphans an already-committed section — the old block is still found and
-/// rewritten with the current [`BEGIN_MARKER`] text.
+/// Stable prefix of [`BEGIN_MARKER`]. Detection matches on this, not on the full
+/// marker, because the text in parentheses (e.g. the command name) can change.
+/// A section committed with an older text is still found, and rewritten with the
+/// current [`BEGIN_MARKER`].
 pub const BEGIN_MARKER_PREFIX: &str = "# BEGIN heph-generated";
 
 /// Prefix marking an attribution comment line: `# //pkg:target`, rendered on its
 /// own line *above* the pattern it annotates.
 ///
 /// git only treats a `#` as a comment when it is the **first** character of the
-/// line — a trailing `pattern # //pkg:target` is not a comment, it is the literal
-/// pattern `pattern # //pkg:target` (space and hash included), which matches a
-/// file of that exact name rather than `pattern`. So attribution must live on a
-/// preceding full-line comment; it round-trips through [`parse_section`].
+/// line. It reads `pattern # //pkg:target` as one literal pattern, space and hash
+/// included, which matches a file of that exact name and not `pattern`. So the
+/// attribution must be a full-line comment above the pattern. It round-trips
+/// through [`parse_section`].
 pub const COMMENT_PREFIX: &str = "# ";
 
 /// One managed `.gitignore` line: a root-anchored pattern plus the target that
@@ -39,8 +39,9 @@ pub const COMMENT_PREFIX: &str = "# ";
 pub struct GitignoreEntry {
     pub pattern: String,
     /// The target whose `codegen = copy` output produces `pattern`. `None` only
-    /// for lines parsed from an existing section that lack the comment (legacy
-    /// or hand-edited) — kept verbatim so a scoped rebuild never drops them.
+    /// for lines parsed from an existing section that lack the comment, because
+    /// an older heph or a person wrote them. They are kept verbatim so a scoped
+    /// rebuild never drops them.
     pub addr: Option<Addr>,
 }
 
@@ -89,10 +90,11 @@ impl SectionLine {
         self.entry.pattern.starts_with('#')
     }
 
-    /// A line heph did not write: no attribution comment, or a shape
-    /// `content_to_pattern` never emits (it always emits a root-anchored `/…`,
-    /// so `*.pb.go` and `!x` are foreign). Still territory; listed by
-    /// `codegen status` and named by `why`, never an error.
+    /// A line heph did not write: it has no attribution comment, or a shape
+    /// `content_to_pattern` never emits. That function always emits a
+    /// root-anchored `/…`, so `*.pb.go` and `!x` are foreign. A foreign line
+    /// still marks generated territory. `codegen status` lists it and `why`
+    /// names it, but it is never an error.
     pub fn is_foreign(&self) -> bool {
         self.entry.addr.is_none() || !self.entry.pattern.starts_with('/')
     }
@@ -106,9 +108,9 @@ pub struct ParsedSection {
     pub present: bool,
     /// The section's lines, in file order (BEGIN line excluded).
     pub lines: Vec<SectionLine>,
-    /// The section is present and its BEGIN line is not today's
-    /// [`BEGIN_MARKER`] text (an older heph's, found by
-    /// [`BEGIN_MARKER_PREFIX`]): stale until `codegen gitignore` rewrites it.
+    /// The section is present, but its BEGIN line is not the current
+    /// [`BEGIN_MARKER`]: an older heph wrote it, and [`BEGIN_MARKER_PREFIX`]
+    /// found it. It is stale until `codegen gitignore` rewrites it.
     pub old_marker: bool,
     /// What the parse noticed and recovered from: a malformed section (read as
     /// none), a second BEGIN, a non-UTF-8 line (skipped). The caller decides
@@ -127,12 +129,14 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// Parse the managed section out of a whole `.gitignore`.
 ///
 /// The extent is the first [`BEGIN_MARKER_PREFIX`] to the first [`END_MARKER`].
-/// END missing, BEGIN missing while END is present, or END before BEGIN is a
-/// malformed section: no section, with a warning. Lines are trimmed (so CRLF and
-/// surrounding blanks do not matter) and blank ones skipped. A `# //pkg:target`
-/// line attributes the next pattern line; any other `#` line, and an attribution
-/// left dangling, is kept verbatim as an unattributed comment entry so a scoped
-/// rebuild never drops it.
+/// The section is malformed when END is missing, when BEGIN is missing while END
+/// is present, or when END comes before BEGIN. A malformed section reads as no
+/// section, with a warning.
+///
+/// Lines are trimmed (so CRLF and surrounding blanks do not matter) and blank
+/// ones skipped. A `# //pkg:target` line attributes the next pattern line. Any
+/// other `#` line, and an attribution with no pattern after it, is kept verbatim
+/// as an unattributed comment entry, so a scoped rebuild never drops it.
 pub fn parse_section_bytes(existing: &[u8]) -> ParsedSection {
     let begin = find_bytes(existing, BEGIN_MARKER_PREFIX.as_bytes());
     let end = find_bytes(existing, END_MARKER.as_bytes());

@@ -1,17 +1,19 @@
-//! `heph.k8s.*`: the k8s plugin's BUILD functions (D3).
+//! `heph.k8s.*`: the k8s plugin's BUILD functions.
 //!
-//! `exec_credential` is presentation-side: it does not acquire anything. It
+//! `exec_credential` only presents a credential; it does not acquire one. It
 //! names the `kubernetes` helper and the kubeconfig user, and heph writes a
-//! users-only kubeconfig whose user's `exec` calls back into heph, so any
+//! users-only kubeconfig whose user's `exec` calls back into heph. So any
 //! credential yielding a token (an OIDC source, a Rancher token,
 //! `heph.gcp.access_token`) reaches `kubectl`. Several such credentials on one
-//! target are one kubeconfig with one user each (the presenter's merge). The
-//! cluster (server, CA, context) is not a credential: it stays an artifact
-//! the consumer lists after this file (`KUBECONFIG=$KUBECONFIG:cluster.yaml`),
-//! and kubectl merges the two (O10). GKE and EKS need none of this: their
-//! vendors' kubeconfigs already name their own exec plugins.
+//! target are one kubeconfig with one user each (the presenter's merge).
 //!
-//! Pure: it reads only its arguments.
+//! The cluster (server, CA, context) is not a credential. It stays an artifact
+//! that the consumer lists after this file
+//! (`KUBECONFIG=$KUBECONFIG:cluster.yaml`), and kubectl merges the two. GKE and
+//! EKS need none of this: their vendors' kubeconfigs already name their own exec
+//! plugins.
+//!
+//! The function is pure: it reads only its arguments.
 
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};

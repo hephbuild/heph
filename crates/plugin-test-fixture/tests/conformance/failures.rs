@@ -1,5 +1,5 @@
-//! Every call of the interface failing in every way: what of an error, or of a
-//! panic, is left on the other side.
+//! Every call of the interface fails in every way. This shows how much of an
+//! error, or of a panic, reaches the other side.
 
 use crate::backend::{self, CALLS, backends_of};
 use crate::driver;
@@ -20,10 +20,10 @@ use serde_json::{Map, Value as Json, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// By name, the step that fails so.
+/// Ways to fail: the name of each, and the script step that fails in that way.
 type Ways = Vec<(String, Json)>;
 
-/// Every kind of error, and a panic.
+/// Every kind of error that any call can have, and a panic.
 fn ways() -> anyhow::Result<Ways> {
     let failures = runner::failures();
     let failures = failures.as_object().context("the failures")?;
@@ -33,7 +33,8 @@ fn ways() -> anyhow::Result<Ways> {
     Ok(all)
 }
 
-/// The kinds only a credential source's calls and questions have.
+/// The kinds of error that only the calls and questions of a credential source
+/// have.
 fn refusals() -> Ways {
     let unavailable = |hint: Json| {
         json!({"ChoiceUnavailable": {
@@ -53,7 +54,7 @@ fn refusals() -> Ways {
     all.map(|(name, r)| (name.to_owned(), error(r))).into()
 }
 
-/// The kinds only a cache backend's calls and questions have.
+/// The kinds of error that only the calls and questions of a cache backend have.
 fn of_backends() -> Ways {
     let all = [
         ("auth", json!({"auth": {"frames": ["in", "ner"]}})),
@@ -63,7 +64,7 @@ fn of_backends() -> Ways {
     all.map(|(name, t)| (name.to_owned(), error(t))).into()
 }
 
-/// `{<prefix><name>: …}`, made of each way's step.
+/// `{<prefix><name>: …}`: for each way, what `make` returns for its step.
 fn each(ways: &Ways, prefix: &str, make: impl Fn(&Json) -> Json) -> Json {
     let all = ways
         .iter()
@@ -77,7 +78,7 @@ fn fails(calls: &[&str], step: &Json) -> Json {
     Json::Object(all.collect::<Map<_, _>>())
 }
 
-/// What each call of the plugin's leaves with heph.
+/// What heph gets when a call to the plugin fails, for each call and each way.
 pub async fn failures(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::without_requests("failures")?;
     let ways = ways()?;
@@ -98,7 +99,8 @@ pub async fn failures(link: &dyn Link) -> anyhow::Result<()> {
         "login",
         "sign_in_status",
     ];
-    // One that does not open has no other call to fail.
+    // A backend that does not open gets no other call, so `open` has backends of
+    // its own.
     let opens = each(&backends, "open_", |step| fails(&["open"], step));
     let calls = each(&backends, "", |step| fails(&CALLS, step));
     let presents = json!({"declaration": presenter::able()});
@@ -122,7 +124,7 @@ pub async fn failures(link: &dyn Link) -> anyhow::Result<()> {
     let ctx = Ctx::new(&s, Json::Null);
     for (name, _) in &sources {
         let source = source(&loaded, name)?;
-        // These two have no refusal to answer with.
+        // `yields` and `sign_in` cannot answer with a refusal.
         if ways.iter().any(|(way, _)| way == name) {
             let yields = source.yields(&Json::Null, &[]).await;
             s.got(&format!("source.yields {name}"), yields.map(|_| Json::Null));
@@ -150,7 +152,8 @@ pub async fn failures(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// The calls that fail in no way but those every call has.
+/// Makes the calls that have no kinds of error of their own, so that each fails
+/// in the way `name`.
 async fn fail_in(s: &Scenario, loaded: &Loaded, name: &str) -> anyhow::Result<()> {
     let got = |call: &str, r: anyhow::Result<Json>| s.got(&format!("{call} {name}"), r);
     let never = StdCancellationToken::new();
@@ -177,7 +180,8 @@ async fn fail_in(s: &Scenario, loaded: &Loaded, name: &str) -> anyhow::Result<()
         states: vec![],
         executor: Arc::new(NoopExecutor),
     };
-    // Whether the list or its first item fails is the interface's.
+    // The interface decides whether the list itself fails or its first item, so
+    // both count as the same failure.
     let r = p.list(req, &never).await;
     let r = r.and_then(|items| items.collect::<anyhow::Result<Vec<_>>>());
     got("provider.list", r.map(|items| json!(items.len())));
@@ -208,7 +212,7 @@ async fn fail_in(s: &Scenario, loaded: &Loaded, name: &str) -> anyhow::Result<()
 /// What a provider asks of heph.
 const OF_PROVIDERS: [&str; 5] = ["note_dep", "result", "query", "states_under", "states_at"];
 
-/// What a credential source asks of heph, the last two while it signs in.
+/// What a credential source asks of heph. It asks the last two while it signs in.
 const OF_SOURCES: [&str; 8] = [
     "resolves",
     "run_command",
@@ -220,7 +224,8 @@ const OF_SOURCES: [&str; 8] = [
     "choose",
 ];
 
-/// The step that asks heph `question`, about `name` where it is about something.
+/// The step that asks heph `question`. If the question takes a subject, that is
+/// `name`.
 fn asks(question: &str, name: &str) -> Json {
     let body = match question {
         "note_dep" | "result" => json!(format!("//p:{name}")),
@@ -235,7 +240,7 @@ fn asks(question: &str, name: &str) -> Json {
     json!({question: body})
 }
 
-/// heph as a provider reaches it, failing `question` with `step`.
+/// heph's side of a provider's questions, which fails `question` with `step`.
 fn answers(s: &mut Scenario, question: &str, step: &Json) -> Arc<Answers> {
     let says = match question {
         "note_dep" | "result" => json!({"*": step}),
@@ -258,8 +263,9 @@ fn asked_in(question: &str) -> Op {
     }
 }
 
-/// What each error of heph's leaves with a plugin that asked, and with heph once
-/// the plugin fails with that very error.
+/// heph fails each question of a plugin with each error. This shows what the
+/// plugin gets, and what heph gets back when the plugin then fails with that
+/// same error.
 pub async fn failures_of_heph(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::without_requests("failures_of_heph")?;
     let mut errors = ways()?;
@@ -274,7 +280,8 @@ pub async fn failures_of_heph(link: &dyn Link) -> anyhow::Result<()> {
         }
     }
     let ends = errors.iter().map(|way| (way, &last));
-    // heph ends the call where it refuses.
+    // heph ends the call when it refuses, so the plugin waits at a gate until
+    // heph drops the call.
     let gate = json!({"gate": REFUSED});
     for ((name, _), then) in ends.chain(refusals.iter().map(|way| (way, &gate))) {
         for question in OF_SOURCES {
@@ -327,8 +334,8 @@ fn each_question(says: &Json) -> Json {
     Json::Object(all.into_iter().collect())
 }
 
-/// heph's own side panicking as a plugin asks it something, and what is then
-/// left of the call, or of heph: see [`Scenario::apart`].
+/// heph's own side panics when a plugin asks it something. This shows how the
+/// call ends, or how heph itself ends: see [`Scenario::apart`].
 pub async fn panics_of_heph(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::without_requests("panics_of_heph")?;
     let last = json!({"fail_with_last": null});

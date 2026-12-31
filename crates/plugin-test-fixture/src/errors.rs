@@ -28,7 +28,7 @@ fn exit_to_plain(e: Exit) -> Json {
 }
 
 /// `err` as recorded: its frames, outermost first, and its typed facts. A
-/// [`RunExit`] on the outside has no words, and what it says is `exit`.
+/// [`RunExit`] as the outermost frame has no text. What it says is in `exit`.
 pub fn to_plain(err: &anyhow::Error) -> Json {
     let mut o = serde_json::Map::new();
     let marks = usize::from(err.downcast_ref::<RunExit>().is_some());
@@ -40,7 +40,8 @@ pub fn to_plain(err: &anyhow::Error) -> Json {
     if let Some(exit) = hplugin::error::process_exit(err) {
         o.insert("exit".into(), exit_to_plain(exit));
     }
-    // Also one that is the context of another error, which no cause shows.
+    // A diagnostic can also be the context of another error. The loop over the
+    // causes below would miss that one.
     if let Some(d) = find_diagnostic(err) {
         o.insert("diagnostic".into(), diagnostic(d));
     }
@@ -78,8 +79,8 @@ pub fn to_plain(err: &anyhow::Error) -> Json {
     Json::Object(o)
 }
 
-/// The names of the typed facts `err` carries, as [`to_plain`] has them, with
-/// the arm of those that have arms.
+/// The names of the typed facts that `err` carries, as [`to_plain`] writes
+/// them. A fact that is an enum has the name of its arm too.
 pub fn facts(err: &anyhow::Error) -> Vec<String> {
     let plain = to_plain(err);
     let facts = plain.as_object().into_iter().flatten();
@@ -93,7 +94,8 @@ pub fn facts(err: &anyhow::Error) -> Vec<String> {
     named.collect()
 }
 
-/// What [`to_plain`] writes: every fact is left out where the error has none.
+/// The shape of what [`to_plain`] writes. A fact that the error does not have is
+/// left out.
 pub fn shape() -> Shape {
     let diagnostic = || {
         fields! {
@@ -159,8 +161,8 @@ fn diagnostic(d: &Diagnostic) -> Json {
 }
 
 /// The error a script describes: `"text"`, or `{"frames": [outermost, …],
-/// "typed": {…}, …}` with the typed error innermost, and around them what a
-/// failed run leaves behind.
+/// "typed": {…}, …}`. The typed error is the innermost. What a failed run
+/// leaves behind is wrapped around the frames.
 pub fn from_plain(j: &Json) -> anyhow::Error {
     build(j).unwrap_or_else(|e| e.context(format!("the script's error {j} cannot be built")))
 }

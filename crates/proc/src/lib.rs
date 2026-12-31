@@ -13,9 +13,10 @@ pub mod pty;
 
 /// Whether a process with this pid exists, whoever owns it.
 ///
-/// A pid answers for a *process*, not for one particular run: once the process
-/// ends its pid can be reused. Good enough to tell litter from a live owner's
-/// files, which is what the dead-pid sweeps use it for; not a lock.
+/// The system can reuse a pid once its process ends, so this cannot tell one
+/// process from a later one with the same pid. Do not use it as a lock. It is
+/// good enough for the dead-pid sweeps, which use it to tell leftover files from
+/// the files of a live owner.
 ///
 /// A pid of 0 or below is dead: `kill` reads it as a process group (or every
 /// process), not as one process.

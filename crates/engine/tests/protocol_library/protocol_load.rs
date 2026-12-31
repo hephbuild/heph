@@ -1,8 +1,8 @@
 //! An engine with a real plugin library.
 //!
 //! The libraries are examples of this crate, in `fixture/`. Cargo builds them when all of the crate's
-//! tests are run, but not for `--test protocol_library` alone: `cargo build -p engine --examples`
-//! first, and after a change to them.
+//! tests are run, but not for `--test protocol_library` alone. In that case, run
+//! `cargo build -p engine --examples` first, and again after each change to them.
 
 #[path = "../support/mod.rs"]
 pub(super) mod support;
@@ -53,7 +53,7 @@ pub(super) fn engine(root: &Path) -> Engine {
     Engine::new(Config::for_tests(root)).expect("an engine")
 }
 
-/// Loads the library as the plugin `every`, whose runs are noted in the file `ran` of `root`.
+/// Loads the library as the plugin `every`, which notes its runs in the file `ran` of `root`.
 fn loaded(root: &Path) -> Engine {
     let mut engine = engine(root);
     let ran = root.join("ran").display().to_string();
@@ -91,12 +91,12 @@ async fn built(engine: Arc<Engine>, addr: &str) -> anyhow::Result<Arc<EResult>> 
         .await
 }
 
-/// The text of what `addr` makes.
+/// The text that `addr` outputs.
 pub(super) async fn made(engine: Arc<Engine>, addr: &str) -> String {
     made_or_not(engine, addr).await.expect("a build")
 }
 
-/// The same, or why there is none.
+/// The text that `addr` outputs, or why its build failed.
 pub(super) async fn made_or_not(engine: Arc<Engine>, addr: &str) -> anyhow::Result<String> {
     let result = built(engine, addr).await?;
     let mut text = String::new();
@@ -110,7 +110,7 @@ pub(super) async fn made_or_not(engine: Arc<Engine>, addr: &str) -> anyhow::Resu
     Ok(text)
 }
 
-/// What ran since this was asked last.
+/// What ran since the last call of this function.
 pub(super) fn ran(root: &Path) -> String {
     let file = root.join("ran");
     let ran = std::fs::read_to_string(&file).unwrap_or_default();
@@ -118,7 +118,7 @@ pub(super) fn ran(root: &Path) -> String {
     ran
 }
 
-/// A library with neither entry is refused as that.
+/// The error for a library with no plugin entry point says that it is not a plugin.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_library_that_is_no_plugin_is_refused() {
     let _alone = ONE_AT_A_TIME.lock().await;
@@ -129,7 +129,8 @@ async fn protocol_a_library_that_is_no_plugin_is_refused() {
     assert!(refused.contains(why), "{refused}");
 }
 
-/// Of three, each says for itself what to do. A refusal stays typed, and nothing is said around it.
+/// Three plugins fail to load, and each has its own error that says what to do. A refusal stays typed,
+/// and no other text is added around it.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_every_plugin_that_does_not_load_says_why() {
     let _alone = ONE_AT_A_TIME.lock().await;
@@ -185,12 +186,12 @@ async fn protocol_every_plugin_that_does_not_load_says_why() {
     assert_eq!(said.collect::<Vec<_>>(), says);
 }
 
-/// An author sets a variable to try the plugin against an older heph. In a process of its own, since
-/// the environment is the whole process's.
+/// An author sets a variable to try the plugin against an older heph. Each case runs in its own
+/// process, because the environment belongs to the whole process.
 #[test]
 fn protocol_a_heph_that_holds_something_back_loads_as_an_older_one() {
     let child = "protocol_load::protocol_in_a_heph_that_holds_assets_back";
-    // A wrong value is said right after `refused: `, so of no plugin.
+    // The error for a wrong value directly follows `refused: `, so it names no plugin.
     for (var, value, says) in [
         (
             "HEPH_PROTOCOL_WITHOUT",
@@ -237,7 +238,7 @@ async fn protocol_in_a_heph_that_holds_assets_back() {
     println!("refused: {:#}", refused.expect_err("it reads an asset"));
 }
 
-/// Every component has the name that it has linked in, and a driver declares the same.
+/// Every component has the same name as when it is linked in, and a driver declares the same schema.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_every_kind_is_registered() {
     let _alone = ONE_AT_A_TIME.lock().await;
@@ -246,7 +247,7 @@ async fn protocol_every_kind_is_registered() {
     let plugins = engine.plugins();
     let every = plugins.iter().find(|plugin| plugin.name == "every");
     let mut every = serde_json::to_value(every.expect("the plugin")).expect("JSON");
-    // It names the directory of the library.
+    // `source` names the directory of the library, which differs in each run.
     every.as_object_mut().expect("an object").remove("source");
     assert_eq!(
         every,
@@ -272,7 +273,7 @@ async fn protocol_every_kind_is_registered() {
     }
 }
 
-/// What a plugin says about credentials arrives too: heph refuses a plugin that has only that.
+/// A plugin's credential declaration reaches heph too: heph refuses a plugin that returns only that.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_declaration_without_a_component_is_refused() {
     let _alone = ONE_AT_A_TIME.lock().await;
@@ -284,8 +285,9 @@ async fn protocol_a_declaration_without_a_component_is_refused() {
     assert!(refused.contains(why), "{refused}");
 }
 
-/// Whatever the one kind is that a plugin has, it loads, is listed without a provider, and is not in
-/// the way of what asks all providers. Another plugin without one makes a target of a BUILD file.
+/// A plugin with components of only one kind loads, whatever that kind is. It is listed without a
+/// provider, and does not break a query that asks all providers. A second plugin without a provider
+/// builds a target of a BUILD file.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_plugin_needs_no_provider() {
     let _alone = ONE_AT_A_TIME.lock().await;
@@ -293,7 +295,7 @@ async fn protocol_a_plugin_needs_no_provider() {
         let of = format!("a plugin with {kind}");
         let root = hcore::fsutil::tempdir().expect("tempdir");
         let mut engine = engine(root.path());
-        // The name of its target comes from the plugin's function, if it has that.
+        // The target's name comes from the plugin's function, if the plugin has one.
         let name = match kind {
             "functions" => "heph.every.says(\"\")",
             _ => "\"it\"",
@@ -352,7 +354,7 @@ async fn protocol_a_plugin_needs_no_provider() {
     }
 }
 
-/// Whatever the two are called. Nothing of the plugin is left in the engine.
+/// The names of the two providers do not matter. Nothing of the plugin stays in the engine.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_plugin_with_two_providers_is_refused() {
     let _alone = ONE_AT_A_TIME.lock().await;
@@ -396,7 +398,7 @@ async fn protocol_one_library_can_be_two_plugins() {
     }
 }
 
-/// The next heph loads the plugin anew, and finds in the cache what this one built.
+/// The next heph loads the plugin again, and finds in the cache what the first one built.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_second_engine_runs_nothing_again() {
     let _alone = ONE_AT_A_TIME.lock().await;
@@ -409,7 +411,7 @@ async fn protocol_a_second_engine_runs_nothing_again() {
     }
 }
 
-/// The plugin `every` as heph's own are: its drivers are linked in.
+/// The plugin `every` with its drivers linked in, like heph's own plugins.
 fn linked_in(root: &Path) -> Engine {
     let mut engine = engine(root);
     let it = Arc::new(It {
@@ -427,8 +429,8 @@ fn linked_in(root: &Path) -> Engine {
     engine
 }
 
-/// The def hash and the `hashin` of `addr`, and the targets that its key has by what they are made
-/// from.
+/// The def hash and the `hashin` of `addr`, and the deps that its key holds by their inputs, not by
+/// their output.
 async fn key(engine: &Arc<Engine>, addr: &str) -> (String, String, Vec<String>) {
     let parsed = parse_addr(addr).expect("an address");
     let def = engine.clone().get_def(engine.new_state(), &parsed).await;
@@ -440,14 +442,15 @@ async fn key(engine: &Arc<Engine>, addr: &str) -> (String, String, Vec<String>) 
     (def, meta.hashin, realize)
 }
 
-/// Over the interface, a run is told the hash of an input's content exactly when a driver that is
-/// linked in is: when the key of its target holds it. All inputs of a target have one id here, so each
-/// is told by itself and not by its id. The keys are the same whatever a run is told.
+/// A run is told the hash of an input's content only when the key of its target holds that hash. This
+/// is the same for a loaded driver and a linked-in one. All inputs of a target have the same id here, so
+/// this also tests that each input is told separately, not by its id. The keys do not depend on what a
+/// run is told.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_run_is_told_the_hashes_that_a_linked_in_one_is() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let (plain, ins, both) = ("//p:plain", "//p:ins", "//p:plain //p:ins");
-    // The inputs that are hashed, those that aren't, and of which a run is told the hash.
+    // Each row: the hashed inputs, the unhashed inputs, and the inputs whose hash a run is told.
     let rows: [(&str, &str, &[&str]); 9] = [
         (plain, "", &[plain]),
         (ins, "", &[]),
@@ -513,14 +516,14 @@ async fn protocol_a_run_is_told_the_hashes_that_a_linked_in_one_is() {
     let [linked_in, loaded] = keys.as_slice() else {
         panic!("two ways");
     };
-    // A key that has `ins` by what it is made from says so.
+    // Only the target that needs `ins` has a key that holds it by its inputs.
     assert_eq!(linked_in[2].2, [""; 0]);
     assert_eq!(linked_in[3].2, [ins]);
     assert_eq!(loaded, linked_in);
 }
 
-/// What a ctrl-c does: the plugin hears of it, and the build ends as a cancel, for which heph exits
-/// with 130, and not as a failure of the target.
+/// A Ctrl-C reaches the plugin's run. The build ends as a cancellation, for which heph exits with 130,
+/// and not as a failure of the target.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_plugins_run_is_stopped_with_the_build() {
     let _alone = ONE_AT_A_TIME.lock().await;
@@ -544,7 +547,8 @@ async fn protocol_a_plugins_run_is_stopped_with_the_build() {
     assert_eq!(ran(root.path()), "waits stopped ");
 }
 
-/// Each engine has its own connection to the plugin, and what the plugin starts ends with that one.
+/// Each engine has its own connection to the plugin, and a process that the plugin starts ends with
+/// the connection it was started for.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_plugins_processes_live_as_long_as_its_engine() {
     let _alone = ONE_AT_A_TIME.lock().await;
@@ -576,7 +580,8 @@ async fn protocol_a_plugins_processes_live_as_long_as_its_engine() {
     drop(second);
     seconds.assert_ended();
 
-    // Nobody had the library any more, as between two engines of an editor's heph.
+    // At this point no engine has the library, as can happen between two engines of the language
+    // server.
     let (third, mut thirds, _root) = load();
     assert!(thirds.answers(), "its engine lives");
     third.close().await;

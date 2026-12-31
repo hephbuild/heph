@@ -1,11 +1,11 @@
 //! `heph session show`: one frame of a session, printed once, plus what it is
-//! stuck on and what to do next (A16).
+//! stuck on and what to do next.
 //!
 //! The body comes from folding `events.ndjson` into the same view the TUI
-//! draws, up to what was recorded when the command ran (A18); an ended session
-//! is drawn at the time of its `End`, so its elapsed times stay what they were.
-//! It is the line, then the dashboard's All list capped at 15 rows, then what
-//! the run is stuck on and what to do next.
+//! draws, up to what was recorded when the command ran. An ended session is
+//! drawn at the time of its `End`, so its elapsed times stay what they were.
+//! The body is the line, then the dashboard's All list capped at 15 rows, then
+//! what the run is stuck on and what to do next.
 
 use std::collections::HashSet;
 
@@ -46,7 +46,7 @@ pub(crate) fn new_view(meta: &SessionMeta) -> tui::TuiProgressView {
         HeaderKind::Build | HeaderKind::Unknown => tui::TuiProgressView::new(meta.label.clone()),
     };
     // The paths in what the run drew are under the run's home, which may
-    // not be the one this terminal resolves: redact the one it recorded (I9).
+    // not be the one this terminal resolves: redact the one it recorded.
     match meta.home_dir.as_deref() {
         Some(home) => view.with_redact(tui::text::Redact::heph_home(std::path::Path::new(home))),
         None => view,
@@ -405,10 +405,10 @@ pub(crate) async fn show(
 }
 
 /// The snapshot `show` reasons from and `show --json` prints: the fold of the
-/// event log, which has every list in full where `status.json` keeps only
-/// their first entries (U3). Past the event log's cap the fold is short of the
-/// run, so `status.json`, capped but current, is used instead; its `totals`
-/// say what was cut.
+/// event log. It has every list in full, where `status.json` keeps only their
+/// first entries. Past the event log's cap the fold is short of the run, so
+/// `status.json` is used instead. Its lists are cut but current, and its
+/// `totals` say what was cut.
 fn current_snapshot(folded: &Folded, status: Option<&SessionSnapshot>) -> SessionSnapshot {
     if folded.truncated
         && let Some(s) = status
@@ -604,9 +604,9 @@ fn follow_chain<'a>(
 }
 
 /// What to do next, for every state. `culprit` is the first target that
-/// failed on its own: a failed session points at its record, never at a
-/// target a dependency took down, which has none (`inspect failure` prints
-/// `null` for it).
+/// failed on its own, and a failed session points at its record. A target that
+/// failed because of a dependency has no record: `inspect failure` prints
+/// `null` for it.
 fn next_action(
     entry: &SessionEntry,
     meta: &SessionMeta,

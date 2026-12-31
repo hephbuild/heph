@@ -1,6 +1,6 @@
-//! `checks::load_edges`: one test per row of the spec's "Adversarial inputs,
-//! load walk" table. Each failing row also holds the walk to evaluation's
-//! message ([`assert_matches_eval`]).
+//! Unusual and invalid `load()` strings, one test for each case. Where a load
+//! fails, the walk must fail with the message of evaluation
+//! ([`assert_matches_eval`]).
 
 use super::loads::LoadEdge;
 use super::test_ws::{assert_matches_eval, walk, ws};

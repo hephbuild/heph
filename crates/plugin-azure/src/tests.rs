@@ -161,8 +161,8 @@ fn local_azure(endpoint: &str) -> OpenRequest {
 
 // ------------------------------------------------- declaration and kinds
 
-/// I14, a row per scheme this plugin serves: each is declared, and a cache on
-/// it accepts bearer material and nothing else.
+/// Each scheme this plugin serves is declared, and a cache on it accepts
+/// bearer material and nothing else.
 #[test]
 fn a_cache_kind_must_fit_its_scheme() {
     let decl = declaration();
@@ -321,9 +321,9 @@ fn its_https_hosts_rewrite_onto_az() {
 
 // ------------------------------------------------- HEPH_AZURE_ namespace
 
-/// One `HEPH_AZURE_*` variable takes the environment, it does not merge into
-/// it: merging per key is what leaks an ambient key into a cache that named
-/// its own.
+/// One `HEPH_AZURE_*` variable replaces the ambient environment and does not
+/// merge into it. A merge per key would leak an ambient key into a cache that
+/// named its own.
 #[test]
 fn one_scoped_var_replaces_the_whole_ambient_environment() {
     let split = SchemeEnv::split::<AzureConfigKey>(
@@ -453,8 +453,8 @@ fn each_cache_reads_its_own_namespace() {
     }
 }
 
-/// Naming this cache beats naming its kind, which beats the ambient
-/// environment, and the loser contributes nothing.
+/// The cache's own namespace takes precedence over its kind's, and that one
+/// over the ambient environment. Only the first one present is read.
 #[test]
 fn the_most_specific_namespace_takes_the_store_alone() {
     let debug = store_debug(&open(&OpenRequest {
@@ -602,11 +602,11 @@ async fn a_credentialed_cache_signs_with_the_hosts_token() {
 
 // ------------------------------------- caches naming no credential
 
-/// Every setting that would have signed an Azure cache before it took only
-/// its credential: an account key, a SAS, a bearer token, a service
-/// principal, a federated token file and the Azure CLI. The location
-/// settings beside them are ambient too, so nothing heph-scoped drops the
-/// ambient environment: the signing settings are ignored one by one.
+/// The ambient settings with which object_store would sign on its own: an
+/// account key, a SAS, a bearer token, a service principal, a federated token
+/// file and the Azure CLI. The location settings beside them are ambient too.
+/// So no heph-scoped variable drops the ambient environment, and each signing
+/// setting must be ignored by itself.
 fn ambient_azure(endpoint: &str) -> OpenRequest {
     request(
         "az://container/repo",
@@ -722,7 +722,7 @@ async fn a_refused_material_is_an_auth_failure() {
 }
 
 /// The host's material failure keeps its kind through the store: a refusal
-/// stays an auth failure, a skip stays a skip (D33), and anything else becomes
+/// stays an auth failure, a skip stays a skip, and anything else becomes
 /// neither.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_hosts_material_failure_keeps_its_kind() {
@@ -951,8 +951,8 @@ fn no_error_of_an_open_holds_the_uris_user_password_or_query() {
     }
 }
 
-/// The same once the cache is open: the store holds none of it to tell but
-/// the container.
+/// The same holds once the cache is open: the store keeps none of them, except
+/// a user part that is the container.
 #[tokio::test]
 async fn no_error_of_a_request_holds_the_uris_user_password_or_query() {
     let (endpoint, _, _) = canned_http_server("403 Forbidden", AZURE_AUTH_FAILED).await;
@@ -1018,10 +1018,9 @@ async fn requests_of(backend: &ObjStoreBackend, heads: &Mutex<Vec<String>>) -> V
     heads.lock().unwrap().iter().map(told).collect()
 }
 
-/// An endpoint's query reaches the store as it always has, so a SAS in one
-/// keeps signing what it signed: a read, a write and a probe. A listing has a
-/// query of its own, which replaces it. A user part and a fragment reach
-/// nobody.
+/// An endpoint's query is sent to the store as written, so a SAS in it signs a
+/// read, a write and a probe. A listing has a query of its own, which replaces
+/// it. A user part and a fragment are never sent.
 #[tokio::test]
 async fn an_endpoints_query_is_sent_as_written() {
     let (at, _, heads) = canned_http_server("403 Forbidden", AZURE_AUTH_FAILED).await;
@@ -1039,9 +1038,10 @@ async fn an_endpoints_query_is_sent_as_written() {
     );
 }
 
-/// The query is sent, and object_store quotes each request's URL, so it is
-/// hidden in the errors of a store that refuses, fails or is not there, and
-/// in the store's debug output. What it stood in stays, and so does the kind.
+/// The query is sent, and object_store quotes each request's URL. So the query
+/// is hidden in the errors of a store that refuses, fails or is not there, and
+/// in the store's debug output. The rest of the message stays, and so does the
+/// kind of the error.
 #[tokio::test]
 async fn no_error_holds_the_query_of_an_endpoint() {
     let quoted = "<Error><Message>Signature did not match: SECRETsig+1=</Message></Error>";

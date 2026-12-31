@@ -211,8 +211,8 @@ fn an_aws_config_value_cannot_end_its_line() {
     }
 }
 
-/// The host holds the presenter to its declaration (D20): the declaration
-/// itself, and what a render writes.
+/// The host refuses a presenter that does not keep to its declaration. It
+/// checks the declaration itself, and what a render writes.
 #[test]
 fn the_declaration_and_a_render_pass_the_host_check() {
     let cfg = serde_json::json!({"profile": "ecr", "default": true});
@@ -252,8 +252,8 @@ fn the_aws_kind_is_declared_here() {
     );
 }
 
-/// E7: the region variables select content. With the aws presenter
-/// registered, no presenter may declare one, in any case.
+/// The region variables select content. With the aws presenter registered, no
+/// presenter may declare one, in upper or lower case.
 #[test]
 fn the_region_variables_are_content_selectors() {
     let aws = Aws.declaration();
@@ -429,10 +429,10 @@ fn a_session_name_is_checked_against_what_sts_accepts() {
     }
 }
 
-/// What the auth plugin's helper used to check for aws: an unknown key, a
-/// deferred value outside `role`, and a typo'd template kind in `role`, which
-/// is caught where an `env` template's would be. A deferred `role` is a
-/// template like any other and passes.
+/// The check refuses an unknown key, a deferred value outside `role`, and a
+/// misspelled template kind in `role`. The last is caught at the same point as
+/// one in an `env` template. A deferred `role` is a template like any other
+/// and passes.
 #[test]
 fn the_check_refuses_an_unknown_key_a_stray_deferred_value_and_a_bad_role() {
     let token = [(AWS_WEB_IDENTITY_TOKEN_FILE, "${id_token}")];

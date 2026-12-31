@@ -3,7 +3,7 @@ use crate::engine::config_yaml;
 #[derive(clap::Args)]
 pub struct Args {
     // JSON either way, with no field table: the document is a JSON Schema
-    // whose shape follows `ConfigYaml` (D11).
+    // whose shape follows `ConfigYaml`.
     #[command(flatten)]
     pub out: output::DocArgs,
 }
@@ -14,8 +14,7 @@ pub struct Args {
 /// Reads no config and starts no engine: the schema is this binary's, so a
 /// workspace that pins a version gets the pinned binary's (the self-upgrade
 /// has already re-executed into it by the time this runs). A reader that
-/// stopped early (`heph tool config-schema | head -1`) is not a failure: it
-/// had what it wanted.
+/// stops early (`heph tool config-schema | head -1`) is not a failure.
 pub fn execute(args: &Args) -> anyhow::Result<()> {
     args.out
         .print(&config_yaml::config_json_schema(), &output::never_cancelled)

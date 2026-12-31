@@ -53,9 +53,9 @@ pub fn serve_stdio(
     engines: EngineFactory,
     sessions: Option<Arc<dyn LspSessions>>,
 ) -> anyhow::Result<()> {
-    // `_io_threads` is intentionally never joined — see the `process::exit` note
-    // below. Kept bound (not dropped) so the stdout writer thread stays alive to
-    // flush responses until the process exits.
+    // `_io_threads` is never joined: see the `process::exit` note below. It is
+    // kept bound (not dropped) so the stdout writer thread stays alive to flush
+    // responses until the process exits.
     let (stdio, _io_threads) = Connection::stdio();
 
     // Returns once the client sends `exit` (or stdin closes).
@@ -68,21 +68,20 @@ pub fn serve_stdio(
         },
     )?;
 
-    // Per the LSP spec, `exit` means terminate the process immediately. We must
-    // NOT fall through to `io_threads.join()`: its stdin-reader thread blocks
-    // until the client closes stdin, which editors (e.g. VS Code) only do
-    // *after* the server has exited — so joining here would deadlock, the
-    // client would SIGKILL us, and "restart server" would fail. The shutdown
-    // response was already written and flushed (the client sequences `shutdown`
-    // before `exit`), so there is nothing left to drain.
+    // Per the LSP spec, `exit` means terminate the process immediately. Do NOT
+    // call `io_threads.join()` here. Its stdin-reader thread blocks until the
+    // client closes stdin, and editors (e.g. VS Code) do that only *after* the
+    // server has exited. Joining would deadlock, the client would SIGKILL the
+    // server, and "restart server" would fail. The shutdown response is already
+    // written and flushed (the client sends `shutdown` before `exit`), so there
+    // is nothing left to drain.
     std::process::exit(0);
 }
 
 /// What the resolver makes of `<file>:<line>:<col>` (1-based line and column,
 /// the column counted in characters): the site, why a heph answer would be
-/// empty, and what a present one could not do in full. The same
-/// classification every editor request goes through, for "why did it do
-/// that?".
+/// empty, and what a present one could not do in full. Every editor request
+/// goes through the same classification, so this explains an editor's answer.
 pub fn explain(target: &str) -> anyhow::Result<Explanation> {
     use anyhow::Context as _;
     let mut parts = target.rsplitn(3, ':');

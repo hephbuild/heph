@@ -1,12 +1,12 @@
-//! The in-process view of the index (spec: Mechanism, Snapshot; Decision 22).
-//! Base, overlay, publish, reload, fold and region are defined in the
-//! vocabulary in [`super`].
+//! The in-process view of the index. Base, overlay, publish, reload, fold and
+//! region are defined in the vocabulary in [`super`].
 //!
-//! A [`Snapshot`] is two `Arc`s, an immutable [`Base`] (the rows as of one
-//! reload, with a fold multimap and an addr map) and a small [`Overlay`] of
-//! rows this process published since, each tagged with its commit's `gen` and
-//! a process-local publish sequence, deletions as tombstones. A lookup takes
-//! the higher `gen` of the two, the overlay winning a tie.
+//! A [`Snapshot`] holds an immutable [`Base`] and a small [`Overlay`], each in
+//! an `Arc`. The base is the rows as of one reload, with a fold multimap and
+//! an addr map. The overlay is the rows this process published since, with
+//! deletions as tombstones. Each overlay entry is tagged with its commit's
+//! `gen` and a process-local publish sequence. A lookup takes the higher `gen`
+//! of the two, the overlay winning a tie.
 //!
 //! [`State`] is the current pair plus `loaded_through` and the generations
 //! this process published above it. The index keeps it behind an `RwLock`
@@ -20,8 +20,8 @@
 //!   `gen` is above the reload's generation, then advances contiguously;
 //! - **fold install** replaces the base with base + the overlay as copied at
 //!   sequence `S`, and keeps every overlay entry published after the copy
-//!   (sequence ≥ `S`), by sequence, not by `gen`, because publishes can
-//!   arrive out of `gen` order.
+//!   (sequence ≥ `S`). It compares sequences, not `gen`s, because publishes
+//!   can arrive out of `gen` order.
 
 use super::fs::IndexFs;
 use super::section::Section;
@@ -39,9 +39,10 @@ pub struct Base {
     /// tombstone without pruning it): readers resolve each path through
     /// [`Snapshot::row`].
     fold: FxHashMap<u64, Vec<Vec<u8>>>,
-    /// `addr → [path]` of `rows`, built on the first call that asks: only
-    /// the commands (`keep`, `discard`, `why`) do, never a glob, which paid
-    /// for it on every reload. A fold starts it empty again.
+    /// `addr → [path]` of `rows`, built on the first call that asks. A
+    /// write-back's check asks ([`Snapshot::rows_for_addr`]) and a glob never
+    /// does, so a reload for a glob does not pay for it. A fold starts it
+    /// empty again.
     by_addr: OnceLock<FxHashMap<String, Vec<Vec<u8>>>>,
     /// Paths a fold deleted since the reload, with the deleting `gen`: a
     /// late publish below it must not bring the row back (see
@@ -141,10 +142,10 @@ type PMap<K, V> = rpds::HashTrieMapSync<K, V, rustc_hash::FxBuildHasher>;
 /// The rows this process published since its base.
 ///
 /// Both maps are persistent, so a publish costs the entries it writes and
-/// never the overlay it extends: a snapshot reading the previous overlay
+/// never the overlay it extends. A snapshot reading the previous overlay
 /// keeps its own root, and the new one shares every untouched node with it.
-/// A `FxHashMap` here was deep-cloned on every publish, which made a run of
-/// write-backs quadratic until the fold.
+/// With a `FxHashMap` here, every publish would deep-clone the overlay, and
+/// the cost of a run of write-backs would be quadratic until the fold.
 #[derive(Default, Clone)]
 pub struct Overlay {
     entries: PMap<Vec<u8>, OverlayEntry>,
@@ -177,7 +178,8 @@ impl Overlay {
     }
 
     /// Add one change, unless the overlay already holds a later `gen` for
-    /// the path (publishes can arrive out of `gen` order). Whether it did.
+    /// the path (publishes can arrive out of `gen` order). Returns whether it
+    /// added the change.
     fn put(&mut self, path: &[u8], row: Option<&Row>, generation: u64, seq: u64) -> bool {
         let old = self.entries.get(path);
         if old.is_some_and(|e| e.generation > generation) {
@@ -223,20 +225,22 @@ impl Overlay {
 /// **Directories loaded on their own** (`regions`). A glob reads one
 /// directory's rows ([`super::store::Store::load_under`]) instead of the
 /// whole index. Each region is a [`Base`] of those rows at the generation
-/// `R` it was read at, and a snapshot of it pairs it with the shared
-/// overlay, whose entries at or below `R` it ignores: the region was read at
-/// `R`, so it holds those commits or something newer. Sound because:
+/// `R` it was read at. A snapshot of a region pairs it with the shared
+/// overlay and ignores the overlay's entries at or below `R`: the region was
+/// read at `R`, so it holds those commits or something newer. This is sound
+/// because:
 ///
-/// - a region is installed only when no foreign commit lies between `R` and
-///   `loaded_through` (above `R`, only this process's publishes, all in the
-///   overlay, since the loader holds the single-flight a fold needs); one
-///   read above `loaded_through` instead resets the state as a reload does
-///   ([`Self::install_region`]);
-/// - a reload or a fold drops every region: a reload keeps only the overlay
+/// - A region is installed beside the others only when no foreign commit lies
+///   between `R` and `loaded_through`. Above `R` there are then only this
+///   process's publishes. All of them are in the overlay, because the loader
+///   holds the single-flight that a fold needs.
+/// - A region read above `loaded_through` resets the state, as a reload does
+///   ([`Self::install_region`]).
+/// - A reload or a fold drops every region: a reload keeps only the overlay
 ///   above its own generation, a fold drops what it folded into the base.
 ///
-/// With no full reload since, `base` holds only what was published (and
-/// folded) since, and `full` is false.
+/// When the last reset was not a full reload, `full` is false, and `base`
+/// holds only what this process published and folded since that reset.
 #[derive(Debug, Default)]
 pub struct State {
     pub(super) base: Arc<Base>,
@@ -267,26 +271,25 @@ impl State {
     }
 
     /// Publish one commit's rows and deletions. Copies only the entries it
-    /// writes, never the rest of the overlay nor the base (the overlay's
-    /// maps share every other node with the one snapshots still hold);
-    /// returns how many entries it wrote.
+    /// writes, never the rest of the overlay nor the base: the overlay's
+    /// maps share every other node with the one snapshots still hold.
+    /// Returns how many entries it wrote.
     ///
-    /// **Why a deletion's `gen` can be dropped.** A fold applies a tombstone
-    /// by removing the base row, and a reload never sees the row at all; the
+    /// **Why a deletion's overlay entry can go.** A fold applies a tombstone
+    /// by removing the base row, and a reload never sees the row at all. The
     /// overlay entry that carried the deletion's `gen` is gone either way. A
-    /// publish that lands later with a lower `gen` for the same path would
-    /// then find nothing to lose to and bring the row back. What keeps that
-    /// from happening:
+    /// later publish with a lower `gen` for the same path could then bring
+    /// the row back. Three rules prevent that:
     ///
-    /// - every delete names its addr (`DELETE … WHERE path AND addr`) and is
-    ///   committed and published under that addr's codegen lock, so no
-    ///   publish of *that* addr's rows can still be in flight behind it;
-    /// - another addr's row at the path can be: B commits `p` at `g`, A
-    ///   takes `p` over at `g' > g` and deletes it at `G`, and B publishes
-    ///   `g` only now. For that, a fold keeps each deletion as a `gen` in
-    ///   [`Base`]'s tombs, which a lower overlay `gen` loses to;
-    /// - and a publish at or below the base's reload generation is skipped
-    ///   here: the rows were read at that generation, so they already hold
+    /// - Every delete names its addr (`DELETE … WHERE path AND addr`) and is
+    ///   committed and published under that addr's codegen lock. So no
+    ///   publish of *that* addr's rows can still be in flight behind it.
+    /// - Another addr's publish can still be in flight: B commits `p` at `g`,
+    ///   A takes `p` over at `g' > g` and deletes it at `G`, and B publishes
+    ///   `g` after that. For this case a fold keeps each deletion's `gen` in
+    ///   [`Base`]'s tombs, and an overlay entry with a lower `gen` loses to it.
+    /// - A publish at or below the base's reload generation is skipped
+    ///   here. The rows were read at that generation, so they already hold
     ///   that commit or something newer (a deletion included).
     pub fn publish(&mut self, generation: u64, rows: &[Row], tombstones: &[Vec<u8>]) -> usize {
         if generation <= self.base.generation {
@@ -338,12 +341,12 @@ impl State {
     /// `region.generation`. The caller holds the single-flight, so no fold
     /// or reload ran since it last saw `loaded_through`.
     ///
-    /// Read above `loaded_through`, the region holds a commit this process
-    /// did not publish (or one it has not published yet): everything else
-    /// loaded is stale, so the state resets to an empty base at that
-    /// generation, which only this process's publishes fill from here.
-    /// Read at or below it, every generation between is a publish of this
-    /// process, in the overlay.
+    /// A region read above `loaded_through` holds a commit this process did
+    /// not publish, or has not published yet. Everything else loaded is then
+    /// stale, so the state resets to an empty base at that generation. From
+    /// there only this process's publishes fill it. For a region read at or
+    /// below `loaded_through`, every generation between the two is a publish
+    /// of this process, in the overlay.
     pub fn install_region(&mut self, dir: Vec<u8>, region: Base) {
         let r = region.generation;
         if r > self.loaded_through {
@@ -456,7 +459,7 @@ impl State {
 }
 
 /// The rows and section one glob, `file()` lookup, guard pass or command
-/// reads (J10). Holds `Arc`s, never a lock.
+/// reads. Holds `Arc`s, never a lock.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     /// The full base, or a region's ([`State`]).
@@ -497,7 +500,7 @@ impl Snapshot {
     }
 
     /// The row at `path`: the higher `gen` of base and overlay, the overlay
-    /// winning a tie; a winning tombstone is no row, and neither is an
+    /// winning a tie. A winning tombstone is no row, and neither is an
     /// overlay row below a folded deletion.
     pub fn row(&self, path: &[u8]) -> Option<&Row> {
         self.debug_assert_in_scope(path);
@@ -511,10 +514,10 @@ impl Snapshot {
         }
     }
 
-    /// Whether an overlay entry is newer than what the base was read at. A
-    /// full base's overlay holds nothing else (a reload keeps only what is
-    /// above it, a publish at or below it is skipped); a region, read later
-    /// than the overlay's oldest entries, already holds those.
+    /// Whether an overlay entry is newer than what the base was read at. For a
+    /// full base every entry is: a reload keeps only what is above it, and a
+    /// publish at or below it is skipped. A region can be read later than the
+    /// overlay's oldest entries, and it already holds those.
     fn applies(&self, o: &OverlayEntry) -> bool {
         o.generation > self.base.generation
     }
@@ -551,7 +554,8 @@ impl Snapshot {
     }
 
     /// The rows whose path folds to `fold`: other casings or normalisations
-    /// of a path. A caller still checks `(dev, ino)` (spec: Lookup step 0).
+    /// of a path. A caller must still check that the row's recorded path and
+    /// the file it looks up have the same `(dev, ino)`.
     pub fn fold_candidates(&self, fold: u64) -> Vec<&Row> {
         let paths = self
             .base
@@ -760,9 +764,9 @@ mod tests {
         assert_eq!(paths(snap(&st).rows_for_addr("//x:b")), ["p", "r"]);
     }
 
-    /// B commits `p` at 1 and is slow to publish; A takes `p` over at 2 and
-    /// deletes it at 3 (both under A's lock, both published); the overlay
-    /// folds. B's publish of 1 then lands: the row stays deleted.
+    /// B commits `p` at 1 and is slow to publish. A takes `p` over at 2 and
+    /// deletes it at 3, both under A's lock and both published, and the
+    /// overlay folds. B's publish of 1 then lands: the row stays deleted.
     #[test]
     fn late_publish_below_a_folded_tombstone_stays_deleted() {
         let mut st = State::default();

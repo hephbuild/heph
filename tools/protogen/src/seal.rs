@@ -1,5 +1,6 @@
 //! Rewrites what is derived from the schema for a number that is not merged yet: its line in
-//! `protocol/ledger.txt` and the golden with its lines. One command does both, so they cannot part.
+//! `protocol/ledger.txt` and the golden with its lines. One command does both, so that they always
+//! agree.
 
 use crate::ledger::Ledger;
 use crate::vectors::{self, REVS};
@@ -55,9 +56,11 @@ pub fn published(root: &Path) -> anyhow::Result<u32> {
 
 /// Rewrites the digest and the golden of every number above `published`. Does not go through
 /// [`load`](crate::load): that refuses the stale line this repairs. Titles are kept, and a new
-/// number's line is written by hand first, with any digest. Gives what [`load`](crate::load) still
-/// refuses afterwards: a new converter is sealed once without its vectors, for the code to be
-/// generated that records them, and once with them.
+/// number's line is written by hand first, with any digest.
+///
+/// Gives what [`load`](crate::load) still refuses afterwards. A new converter is sealed twice. The
+/// first time it has no vectors, because only the code generated after that seal can record them.
+/// The second time it has them.
 pub fn seal(root: &Path, published: u32) -> anyhow::Result<Problems> {
     let protocol = read_schema(root)?.protocol;
     let path = root.join(LEDGER);

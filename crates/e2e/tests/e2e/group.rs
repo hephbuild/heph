@@ -7,7 +7,7 @@ use crate::common;
 
 use common::Workspace;
 
-// Group's deps' artifacts all appear in consumer's $SRC_<GROUP>
+// The artifacts of all the group's deps appear in the consumer's $SRC_<GROUP>.
 #[tokio::test]
 async fn test_group_artifacts_merged_into_consumer() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -60,7 +60,7 @@ target(name = "g", driver = "group", deps = ["//grpres:a", "//grpres:b"])
     Ok(())
 }
 
-// Nested groups: group of groups — consumer sees all leaf artifacts
+// The consumer of a group of groups sees the artifacts of every leaf.
 #[tokio::test]
 async fn test_nested_groups_fully_expanded() -> anyhow::Result<()> {
     let ws = Workspace::new();

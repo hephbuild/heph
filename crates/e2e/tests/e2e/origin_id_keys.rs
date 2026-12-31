@@ -2,9 +2,11 @@
 //! and never the address of what produced it (`docs/CACHE_KEYS.md`).
 //!
 //! Two halves, for own deps, group members, tools and merged `transitive`
-//! inputs alike: inputs that trade places move the key and the output, and a
-//! rename or a reorder that hands the run the same files in the same places
-//! moves neither, because `$SRC` lists the files of a name by path.
+//! inputs alike:
+//!
+//! - Inputs that trade places move the key and the output.
+//! - A rename or a reorder that gives the run the same files in the same places
+//!   moves neither, because `$SRC` lists the files of a name by path.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -301,9 +303,9 @@ async fn reordering_a_dep_list_keeps_src_and_the_key() -> anyhow::Result<()> {
 }
 
 /// Two own deps and two merged from a `transitive`, all under one name: `$SRC`
-/// and `$LIST_SRC` list each file once. The target's own inputs are told apart
-/// from the merged ones: two that trade contents move the key, although the
-/// run is shown the same files.
+/// and `$LIST_SRC` list each file once. The key separates the target's own
+/// inputs from the merged ones. An own and a merged input that trade contents
+/// move the key, although the run is shown the same files.
 #[tokio::test]
 async fn own_and_transitive_deps_of_one_name_are_told_apart() -> anyhow::Result<()> {
     let text = |own: &str, merged: &str| {
@@ -472,9 +474,9 @@ async fn reordering_a_transitive_groups_tools_keeps_the_winner_and_the_key() -> 
     assert_stays(&text("\":y\", \":x\""), &text("\":x\", \":y\""), "x").await
 }
 
-/// `text` of a dep `//x:g` gives `x`; of `//x/y:g` it gives `y` under another
-/// key, and of `//x:renamed` it is the same build. The three re-export the
-/// same `files` of `x/f` and `x/y/f`, so a consumer can tell them apart only
+/// `text` of a dep `//x:g` gives `x`. Of `//x/y:g` it gives `y` under another
+/// key. Of `//x:renamed` it is the same build as of `//x:g`. The three re-export
+/// the same `files` of `x/f` and `x/y/f`, so a consumer can tell them apart only
 /// by the package of the target it named.
 async fn assert_package_is_keyed(files: &str, text: impl Fn(&str) -> String) -> anyhow::Result<()> {
     let kept = |name: &str| {
@@ -560,10 +562,10 @@ async fn swapping_two_relocates_of_one_content_moves_the_key() {
     }
 }
 
-/// Two `cfg` files of different content on one path: which of them a consumer
-/// read would depend on the order of a list, which no key holds. Refused in
-/// either order, by the `relocate` whose dep is a group of the two, and by the
-/// sandbox of a consumer of two `relocate`s.
+/// Two `cfg` files of different content on one path are refused in either order.
+/// Otherwise the order of a list, which no key holds, would decide which file a
+/// consumer reads. The `relocate` whose dep is a group of the two refuses them,
+/// and so does the sandbox of a consumer of two `relocate`s.
 #[tokio::test]
 async fn files_relocated_onto_one_path_are_refused_in_any_order() {
     let cfg = |text: &str| {
@@ -622,8 +624,8 @@ async fn files_relocated_onto_one_path_are_refused_in_any_order() {
 }
 
 /// One request reads two `relocate`s of one content, each giving another file
-/// of it, and gets the value of each: a read is memoized under its producer's
-/// key, which the `relocate`'s address and options are in.
+/// of it, and gets the value of each. A read is memoized under its producer's
+/// key, and that key holds the `relocate`'s address and options.
 #[tokio::test]
 async fn relocates_of_one_content_are_read_apart() {
     for [one, two] in [

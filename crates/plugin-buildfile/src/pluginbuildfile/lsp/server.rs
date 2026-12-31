@@ -44,11 +44,11 @@ use std::time::{Duration, Instant};
 use vendored_starlark_lsp::server::{Backend, LspServerSettings, LspUri};
 use vendored_starlark_lsp::uri::{file_path_to_uri, uri_to_file_path};
 
-/// The completion trigger characters heph declares (D7): `.` for namespace
+/// The completion trigger characters heph declares: `.` for namespace
 /// members, quotes for string values, `/` and `:` for addresses.
 const TRIGGER_CHARACTERS: [&str; 5] = [".", "\"", "'", "/", ":"];
 
-/// Knobs for [`run_with`]; [`Default`] is what `heph tool build-lsp` uses.
+/// Options for [`run_with`]; [`Default`] is what `heph tool build-lsp` uses.
 #[derive(Clone, Debug)]
 pub struct RunOptions {
     /// How long `initialize` waits for the driver/provider registry snapshot
@@ -67,8 +67,8 @@ pub struct RunOptions {
     /// The session poll interval while a session of this workspace is live
     /// and the window is focused.
     pub session_live_interval: Duration,
-    /// The session poll interval otherwise. Unfocused with no session shown:
-    /// no polls.
+    /// The session poll interval otherwise. An unfocused window that shows no
+    /// session is not polled for.
     pub session_idle_interval: Duration,
     /// How long a `textDocument/codeLens` waits for its rows before
     /// answering with the cached ones and refreshing later.
@@ -427,7 +427,7 @@ pub fn run_with(
     let Some((id, params)) = await_initialize(&connection) else {
         return Ok(());
     };
-    // One workspace for now: the first folder the editor sends (or its
+    // Only one workspace is served: the first folder the editor sends (or its
     // `rootUri`), which must lie in the repo the engine was bound to.
     let folders: Vec<std::path::PathBuf> = match params.get("workspaceFolders") {
         Some(Value::Array(folders)) => folders
@@ -744,8 +744,9 @@ fn hover_text(hover: &Hover) -> String {
 
 /// Whether a stock hover is nothing but headings. The stock renderer gives an
 /// undocumented global (`heph`) a level-one heading of its name and nothing
-/// else, and answers anywhere on a dotted chain with its root's hover, so the
-/// whole of `heph.fs.base(f).removesuffix(…)` showed a big `heph`.
+/// else. It also answers anywhere on a dotted chain with its root's hover.
+/// Without this check, all of `heph.fs.base(f).removesuffix(…)` shows a big
+/// `heph`.
 fn is_heading_only(md: &str) -> bool {
     md.lines()
         .map(str::trim)
@@ -1224,8 +1225,8 @@ impl Server<'_> {
         self.publish_plugin_errors(files);
     }
 
-    /// `errors` are the plugins' from here on. The files whose diagnostics
-    /// change with it: those with an error, and those that had one.
+    /// Replace the plugins' known errors with `errors`. Returns the files whose
+    /// diagnostics change: those with an error, and those that had one.
     fn replace_plugin_errors(&mut self, errors: Vec<FileError>) -> Vec<std::path::PathBuf> {
         let mut files: Vec<std::path::PathBuf> =
             self.plugin_errors.drain().map(|(f, _)| f).collect();
@@ -1356,7 +1357,7 @@ impl Server<'_> {
     }
 
     /// `textDocument/codeLens`: one lens per row the resolver gives the open
-    /// buffer's text (I8). `[]` for a client that did not opt in, a document
+    /// buffer's text. `[]` for a client that did not opt in, a document
     /// that is not open, or one outside the root.
     fn code_lens(&self, params: lsp_types::CodeLensParams) -> Value {
         let started = Instant::now();
@@ -1594,7 +1595,8 @@ impl Server<'_> {
         let errors = r.plugin_errors.clone();
         self.registry = RegistryState::Ready(Arc::new(r));
         self.rediagnose_open_documents();
-        // Why a build failed is newer than what the engine before it has.
+        // After a failed build, the errors shown are the build's. They are
+        // newer than this snapshot, which is of the engine before it.
         if !self.build_failed {
             let files = self.replace_plugin_errors(errors);
             self.publish_plugin_errors(files);
@@ -1739,9 +1741,9 @@ impl Server<'_> {
             }
             Merge::ByField => {
                 let stock = self.stock_completion(params, &located);
-                // A field's literals come from the registry; until it lands
-                // the site resolves to `none` (see `locate`), so this branch
-                // without one only passes the stock answer on.
+                // A field's literals come from the registry. Until it lands,
+                // the site resolves to `none` (see `locate`), so without a
+                // registry this branch only passes the stock answer on.
                 match self.registry() {
                     Some(registry) => self
                         .with_ctx(&located.key, &registry, |ctx| {

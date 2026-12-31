@@ -1,11 +1,9 @@
 //! Live self-diagnosis: what is this process doing *right now*, and is it stuck?
 //!
-//! heph already knew why it was hanging. Resolving a 27,569-target build, it held
-//! "98 targets open in remote-cache-read, oldest 512s, zero completions in 480s"
-//! in memory for forty minutes and never said so, because the only thing that
-//! rendered it was the TUI — which degrades under exactly the load that raises the
-//! question. Diagnosing that took a day of `/proc` forensics and three wrong
-//! hypotheses. This module exists so the next one takes one paragraph.
+//! A process that hangs has the reason in memory, for example "98 targets open in
+//! remote-cache-read, oldest 512s, zero completions in 480s". The TUI alone cannot
+//! be trusted to show it, because the TUI degrades under the load that causes such
+//! a hang. This module reports it in one paragraph.
 //!
 //! # One table, several renderers
 //!
@@ -13,31 +11,28 @@
 //! open span of each, bytes moved in a rolling window, limiter saturation, and the
 //! timestamp of the last state transition of any kind. The stall watchdog, the
 //! published status file, and the end-of-run summary are all views over it.
-//! Deriving it at a *consumer* instead would make the view only as fresh as that
-//! consumer's drain loop, and a wedged process's table would go stale precisely
-//! when it matters.
+//! A table derived at a *consumer* would be only as fresh as that consumer's drain
+//! loop. In a stuck process it would go stale when it is needed most.
 //!
 //! # Why the hook body is atomics only
 //!
 //! [`DiagHook::on_event`] runs synchronously on the emitting thread, from every
 //! worker, roughly eight times per target. At 27k targets that is ~220k calls
 //! through one shared structure. A `Mutex`, a `HashMap`, an allocation or a
-//! `format!` here would make this another `hmemoizer::set_phase` — which takes a
-//! global lock per await point and is therefore permanently gated off behind an
-//! env var. A diagnostic that has to be switched on cannot help with the hang you
-//! did not anticipate, so this one is always on, and everything it does is a
-//! relaxed atomic. All string work happens on the watchdog thread, after a stall
-//! has already been detected.
+//! `format!` here would cost too much to leave on. `hmemoizer::set_phase` has that
+//! problem: it takes a global lock per await point, so an env var gates it off.
+//! A diagnostic that has to be switched on cannot help with a hang that nobody
+//! expected. So this one is always on, and everything it does is a relaxed atomic.
+//! All string work happens on the watchdog thread, after it detects a stall.
 //!
 //! # Why the trigger is "no transition", not "no completion"
 //!
 //! `heph r //some:link_step` on a single thirty-minute target emits one
 //! `ResultStart` and then nothing until it finishes. "No target completed in 60s"
-//! would print a stall paragraph on a perfectly healthy build — and a diagnostic
-//! that cries wolf is worse than no diagnostic, because people learn to skip it.
-//! A build that is progressing *opens* spans even when it closes none, so
-//! [`DiagState::last_transition`] advances on starts, ends, cache hits and misses,
-//! and on bytes moving.
+//! would print a stall paragraph on a healthy build, and people learn to skip a
+//! diagnostic that raises false alarms. A build that is progressing *opens* spans
+//! even when it closes none, so `DiagState::last_transition_ms` advances on starts,
+//! ends, cache hits and misses, and on bytes moving.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -45,8 +40,8 @@ use std::time::{Duration, Instant};
 use crate::engine::runtime_load::{POLL_DELAY_VAR, RuntimeLoad};
 use hcore::events::{BuildEvent, BuildEventKind};
 
-/// Op kinds tracked separately. Deliberately coarse: the paragraph needs to name
-/// *which subsystem* is stuck, not reproduce the whole event taxonomy.
+/// Op kinds tracked separately. Coarse on purpose: the paragraph has to name
+/// *which subsystem* is stuck, not every kind of event.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Op {
     Result,
@@ -54,15 +49,13 @@ pub enum Op {
     RemoteCacheRead,
     RemoteCacheWrite,
     LocalCacheWrite,
-    /// Preparing a scratch directory — seeding a lineage from a fallback scope
+    /// Preparing a scratch directory: seeding a lineage from a fallback scope,
     /// or pulling a snapshot from the remote store.
     ///
-    /// Tracked here for the same reason the cache-write spans are: it happens
-    /// *before* `ExecuteStart`, so without it a build spending four minutes
-    /// pulling a multi-GB cache touches nothing on the quiet clock and
-    /// [`no_work_in_flight`](StallReport::no_work_in_flight) reports that the
-    /// process has nothing to do — a stall paragraph for a build that is working
-    /// exactly as designed.
+    /// It happens *before* `ExecuteStart`. Without this op, a build that spends
+    /// four minutes pulling a multi-GB cache touches nothing on the quiet clock,
+    /// and [`no_work_in_flight`](StallReport::no_work_in_flight) reports that a
+    /// healthy process has nothing to do.
     ScratchPrepare,
     /// A lookup waiting for a remote cache's credential. Work, not an idle
     /// process: without it, a build whose every miss waits on a sign-in would
@@ -115,12 +108,13 @@ impl Op {
     /// Whether an "oldest open" age can be reported for this op.
     ///
     /// Every op except [`Op::Result`], [`Op::CacheCredentialWait`] (any
-    /// number of misses may wait at once) and [`Op::PluginDownload`] is bounded by a semaphore (workers, the
-    /// remote-cache request budget, the blocking pool), so a fixed slot array
-    /// tracks all of them exactly. `Result` spans are *not* bounded — every
-    /// ancestor holds one open while awaiting its children, so thousands are live
-    /// at once on a deep graph. Rather than report an age from a slot array that
-    /// silently evicted the span we care about, report count only and say so.
+    /// number of misses may wait at once) and [`Op::PluginDownload`] is bounded
+    /// by a semaphore (workers, the remote-cache request budget, the blocking
+    /// pool), so a fixed slot array tracks all of them exactly. `Result` spans
+    /// are *not* bounded: every ancestor holds one open while awaiting its
+    /// children, so thousands are live at once on a deep graph. A slot array
+    /// could lose the oldest of them, so the report gives only their count and
+    /// says so.
     pub const fn tracks_oldest(self) -> bool {
         !matches!(
             self,
@@ -131,12 +125,10 @@ impl Op {
     /// Whether [`DiagState::add_bytes`] is ever called for this op.
     ///
     /// Only the remote-cache read path moves bytes through a counter. For every
-    /// other op the window is structurally zero, which makes "0 B in the last
-    /// 60s" both meaningless as a line and *actively misleading* as evidence:
-    /// [`StallReport::dominant_is_starved`] would read that hard zero as proof
-    /// of starvation and print a confident hypothesis derived from a counter
-    /// that cannot move. A wrong automated hypothesis costs more credibility
-    /// than a missing one, so ops that do not report bytes say nothing.
+    /// other op the window is always zero, so "0 B in the last 60s" means
+    /// nothing. [`StallReport::dominant_is_starved`] would read that zero as
+    /// proof of starvation and print a wrong hypothesis. A wrong hypothesis is
+    /// worse than a missing one, so ops that do not report bytes say nothing.
     pub const fn reports_bytes(self) -> bool {
         matches!(self, Op::RemoteCacheRead)
     }
@@ -145,20 +137,18 @@ impl Op {
 /// Per-op slots for oldest-open tracking.
 ///
 /// Sized to the *concurrency bound* of the ops that use it, not to the target
-/// count. A ring buffer indexed by a sequence number would be wrong in the one
-/// case that matters: it evicts by insertion order, so the span that opened at
-/// t=0 and is still open gets overwritten by later spans, and the watchdog reports
-/// "oldest 2s" in the middle of a 512s stall.
+/// count. A ring buffer indexed by a sequence number would be wrong during a
+/// stall. It evicts by insertion order, so later spans overwrite the one that
+/// opened at t=0 and is still open. The watchdog would then report "oldest 2s" in
+/// the middle of a 512s stall.
 const SLOTS: usize = 512;
 
 /// Sentinel for a free slot: no span can legitimately hash to it.
 const FREE: u64 = 0;
 
-/// How much longer a build whose only open work is subprocesses is given
-/// before it is reported. Silence there is "subprocesses are working", not a
-/// stall — heph cannot see inside one — so the ordinary threshold does not
-/// apply; a genuinely stuck one is still reported once this many thresholds
-/// have passed.
+/// A build whose only open work is subprocesses is reported after this many
+/// thresholds, not after one. heph cannot see inside a subprocess, so silence
+/// there usually means that it is working.
 const QUIET_EXEC_FACTOR: u64 = 10;
 
 /// Rolling window over which bytes-moved is reported.
@@ -167,11 +157,10 @@ pub const BYTES_WINDOW: Duration = Duration::from_secs(60);
 struct OpState {
     /// Open spans.
     ///
-    /// Signed, and clamped at read. `progress.rs` documents a real same-addr
-    /// double-fire that it defends against with set semantics; a counter has no
-    /// set to dedup against, so a duplicated `*End` decrements twice. Unsigned,
-    /// that prints `18446744073709551615 open` — the diagnostic lying during the
-    /// incident it exists to explain.
+    /// Signed, and clamped at read. An event can fire twice for one address:
+    /// `progress.rs` handles that with a set, but a counter cannot, so a
+    /// duplicated `*End` decrements twice. An unsigned counter would then print
+    /// `18446744073709551615 open`.
     open: AtomicI64,
     /// `(span key, start millis)` pairs. Key `FREE` means the slot is free.
     slot_key: [AtomicU64; SLOTS],
@@ -210,24 +199,22 @@ impl OpState {
 /// A limiter worth naming in the stall paragraph.
 ///
 /// Reports saturation, not queue depth. Depth needs a wrapper around every
-/// acquire — affordable at these sites, but it measures the wrong thing at the
-/// one that matters: `meta_op` takes `shared_slots` with `try_acquire` and only
-/// ever *awaits* on `meta_reserve`, so metadata never queues on `shared_slots` by
-/// construction and a depth gauge there reads zero during a metadata starvation.
-/// "Saturated for 47s" is both cheaper and more actionable than "depth 213".
+/// acquire, and it is wrong for `shared_slots`: `meta_op` takes that one with
+/// `try_acquire` and only ever *awaits* on `meta_reserve`. Metadata never queues
+/// on `shared_slots`, so a depth gauge there reads zero while metadata starves.
+/// "Saturated for 47s" is also cheaper and more useful than "depth 213".
 pub struct Limiter {
     pub name: &'static str,
     /// Millis at which this limiter last went from "has permits" to "none", or 0.
     saturated_since_ms: AtomicU64,
     /// Reads the limiter's *current* free permits, when one has been attached.
     ///
-    /// Without it a limiter is only ever sampled from its own acquire path, so
-    /// the reading freezes the moment nothing acquires any more — which is
-    /// exactly when the stall watchdog fires. A wedged build then reported
-    /// "workers saturated for 90s" from a stamp left by the last acquire
-    /// attempt, indistinguishable from a pool that is still fully held.
-    /// Telling those two apart is the whole question at a stall: permits held
-    /// means deadlocked on the pool, permits free means wedged elsewhere.
+    /// Without it a limiter is sampled only from its own acquire path, so the
+    /// reading freezes when nothing acquires, which is when the stall watchdog
+    /// fires. A stuck build then reports "workers saturated for 90s" from the
+    /// last acquire attempt, whether or not the pool is still fully held. The
+    /// two need different fixes: permits held means a deadlock on the pool,
+    /// permits free means that the build is stuck elsewhere.
     gauge: std::sync::OnceLock<Box<dyn Fn() -> usize + Send + Sync>>,
 }
 
@@ -257,8 +244,8 @@ impl Limiter {
         }
     }
 
-    /// Record the limiter's current availability. One relaxed load plus, on a
-    /// transition, one store — cheap enough for an acquire path.
+    /// Record the limiter's current availability. It costs one or two relaxed
+    /// atomic operations, which is cheap enough for an acquire path.
     pub fn observe(&self, available: usize, now_ms: u64) {
         if available == 0 {
             // Only stamp the *transition*, so the age keeps growing.
@@ -282,19 +269,19 @@ impl Limiter {
 /// The live table. One per process.
 pub struct DiagState {
     /// Monotonic base. Everything else is millis since this, so timestamps are
-    /// lock-free `u64`s and immune to the wall clock stepping — `at_unix_ms` on
-    /// the events is `SystemTime`, and an NTP correction there makes an elapsed
-    /// go negative.
+    /// lock-free `u64`s, and a step of the wall clock does not move them. The
+    /// events carry `at_unix_ms`, which is `SystemTime`: an NTP correction there
+    /// can make an elapsed time negative.
     base: Instant,
     /// Millis of the last state transition of *any* kind. The stall trigger.
     last_transition_ms: AtomicU64,
     /// How many interactive holds are open on the terminal. See
     /// [`DiagState::suppress_stall`].
     interactive_holds: AtomicU64,
-    /// One slot per [`Op`], indexed by [`Op::idx`]. Sized off [`Op::ALL`]:
-    /// `op_state` degrades an out-of-range index to "not tracked" rather than
-    /// panicking inside a diagnostic, so a hardcoded length would silently
-    /// un-track a newly added op instead of failing loudly.
+    /// One slot per [`Op`], indexed by [`Op::idx`]. The length comes from
+    /// [`Op::ALL`]: [`DiagState::op`] treats an out-of-range index as "not
+    /// tracked", so with a hardcoded length a new op would silently go
+    /// untracked.
     ops: [OpState; Op::ALL.len()],
     limiters: Vec<Limiter>,
     /// Completed / failed targets, for the progress line.
@@ -302,47 +289,42 @@ pub struct DiagState {
     failed: AtomicU64,
     /// Blocked acquisitions of the per-addr result lock.
     ///
-    /// Not an [`Op`]: `Op` is the vocabulary of the TUI's per-target operation
-    /// timeline, and a lock wait is not an operation the target is performing —
-    /// it is the target being prevented from performing one. Tracked separately
-    /// so the stall paragraph can name it without perturbing what `Op` means.
+    /// Not an [`Op`]: `Op` names the operations in the TUI's per-target
+    /// timeline, and a target that waits for a lock performs no operation.
     ///
-    /// The wait is what makes cross-*process* contention diagnosable at all: the
-    /// filesystem lock backend is the default, so the holder can be another heph
-    /// on the same machine, and no amount of introspection into this process
-    /// would ever find it.
+    /// Only this wait shows contention between *processes*. The filesystem lock
+    /// backend is the default, so the holder can be another heph on the same
+    /// machine, which nothing else in this process can reveal.
     lock_wait: OpState,
     /// Blocked scratch-slot acquisitions, tracked apart from `lock_wait`.
     ///
-    /// Deliberately not folded in: a blocked result lock means another process
-    /// is building this exact target — wait, or kill it — while a blocked
-    /// scratch slot means the build is serialized on a cache the author
-    /// declared `exclusive`, which is a BUILD-file fix. Reporting them under one
-    /// label sends an operator hunting a rogue process for a configuration
-    /// problem.
+    /// The two waits need different fixes. A blocked result lock means that
+    /// another process is building this same target: wait, or kill it. A blocked
+    /// scratch slot means that the build is serialized on a cache the author
+    /// declared `exclusive`, which is fixed in the BUILD file. One label for
+    /// both would send the user to look for a process when the problem is the
+    /// configuration.
     scratch_wait: OpState,
     /// Pid believed to hold the lock at the most recent blocked acquisition;
-    /// `0` for none/unknown. Last-writer-wins — a diagnostic hint, not a census.
+    /// `0` for none/unknown. The last writer wins, so this is only a hint.
     lock_holder_pid: AtomicU64,
     scratch_holder_pid: AtomicU64,
-    /// The cache most recently reported as contended — the subject of the stall
-    /// paragraph's scratch line. A `Mutex` rather than an atomic because it is a
-    /// name, and it is only ever written past the notice threshold, which is
-    /// rare by construction.
+    /// The cache most recently reported as contended, which the scratch line of
+    /// the stall paragraph names. A name does not fit an atomic. The `Mutex` is
+    /// cheap here, because it is written only past the notice threshold, which
+    /// is rare.
     scratch_wait_cache: parking_lot::Mutex<Option<String>>,
-    /// Worker permits currently held by a target that is actually running —
-    /// incremented once `acquire()` has *returned*, decremented when the permit
+    /// Worker permits currently held by a target that is actually running.
+    /// Incremented once `acquire()` has *returned*, decremented when the permit
     /// drops.
     ///
-    /// The point is the arithmetic against the pool's own free count. A tokio
-    /// `Semaphore` hands a released permit to the first queued waiter and wakes
-    /// it, so a permit can be *granted* to an `Acquire` future that is never
-    /// polled again — spent, but held by nobody. That permit is invisible from
-    /// both ends: the pool reports it as taken, and no target reports running.
+    /// It is compared with the pool's own free count. A tokio `Semaphore` hands
+    /// a released permit to the first queued waiter and wakes it, so a permit
+    /// can be *granted* to an `Acquire` future that is never polled again. The
+    /// pool reports that permit as taken, but no target reports running.
     ///
-    /// `capacity - free - running` names exactly that population, which is the
-    /// difference between "the pool is busy" and "the pool has been leaked away"
-    /// — and those two want opposite investigations.
+    /// `capacity - free - running` counts those permits. It tells a busy pool
+    /// from a pool whose permits have leaked.
     workers_running: AtomicI64,
     /// The pool's permit count, or 0 before the engine has registered it.
     workers_capacity: AtomicU64,
@@ -359,9 +341,9 @@ type PoolReader =
 
 /// Marks a worker permit as held by a *running* target for as long as it lives.
 ///
-/// Tied to the permit's own scope, so cancellation releases it on the same path
-/// the permit itself is released on — a count that could drift would be worse
-/// than no count, since the whole value here is the arithmetic.
+/// Tied to the permit's own scope, so cancellation releases both on the same
+/// path. A count that drifts from the permits would make
+/// [`WorkerPermits::unaccounted`] wrong.
 pub struct RunningPermit(std::sync::Arc<DiagState>);
 
 impl RunningPermit {
@@ -370,8 +352,8 @@ impl RunningPermit {
         Self::on(std::sync::Arc::clone(global()))
     }
 
-    /// Count against a specific table rather than the process-wide one. Lets the
-    /// accounting be asserted without every test sharing one counter.
+    /// Count against a specific table rather than the process-wide one, so that
+    /// tests do not share one counter.
     pub fn on(state: std::sync::Arc<DiagState>) -> Self {
         state.worker_permit_acquired();
         Self(state)
@@ -394,11 +376,12 @@ pub struct WorkerPermits {
 }
 
 impl WorkerPermits {
-    /// Permits the pool considers taken that no running target holds. In
-    /// transit, not leaked: a released permit is assigned to the queue head
-    /// before its `RunningPermit` exists, and abort-cascade teardown widens
-    /// the window — transient nonzero is routine. *Persistently* nonzero is
-    /// the anomaly worth chasing.
+    /// Permits the pool considers taken that no running target holds.
+    ///
+    /// A nonzero value for a short time is normal: the pool gives a released
+    /// permit to the head of its queue before the `RunningPermit` exists, and
+    /// this takes longer while many targets abort. A value that *stays* nonzero
+    /// means a leak.
     pub fn unaccounted(&self) -> u64 {
         self.capacity
             .saturating_sub(self.free)
@@ -491,8 +474,8 @@ impl DiagState {
         self.span_start(&self.lock_wait, addr, now_ms);
     }
 
-    /// Record the end of a blocked result-lock acquisition (acquired or
-    /// cancelled — `ResultLockWaitEnd` fires for both).
+    /// Record the end of a blocked result-lock acquisition. `ResultLockWaitEnd`
+    /// fires whether it was acquired or cancelled.
     pub fn lock_wait_end(&self, addr: &str, now_ms: u64) {
         self.span_end(&self.lock_wait, addr, now_ms);
     }
@@ -513,8 +496,8 @@ impl DiagState {
         self.span_start(&self.scratch_wait, addr, now_ms);
     }
 
-    /// Record the end of a blocked scratch-slot acquisition (acquired or
-    /// cancelled — `ScratchLockWaitEnd` fires for both).
+    /// Record the end of a blocked scratch-slot acquisition. `ScratchLockWaitEnd`
+    /// fires whether it was acquired or cancelled.
     pub fn scratch_wait_end(&self, addr: &str, now_ms: u64) {
         self.span_end(&self.scratch_wait, addr, now_ms);
     }
@@ -536,14 +519,13 @@ impl DiagState {
 
     /// Whether any scratch slot is blocked, without building a summary.
     ///
-    /// The predicates that only need the yes/no answer use this rather than
-    /// `scratch_waits(..).is_none()`, which would take the mutex and clone a
-    /// cache name purely to throw it away.
+    /// `scratch_waits(..).is_none()` gives the same answer, but it takes the
+    /// mutex and clones a cache name.
     fn any_scratch_wait(&self) -> bool {
         self.scratch_wait.open.load(Ordering::Relaxed) > 0
     }
 
-    /// `(open waits, oldest age, holder pid)` — `None` when nothing is blocked.
+    /// `(open waits, oldest age, holder pid)`, or `None` when nothing is blocked.
     pub fn lock_waits(&self, now_ms: u64) -> Option<(u64, Option<Duration>, Option<u32>)> {
         let open = u64::try_from(self.lock_wait.open.load(Ordering::Relaxed).max(0)).unwrap_or(0);
         if open == 0 {
@@ -557,9 +539,9 @@ impl DiagState {
         ))
     }
 
-    /// Infallible by construction (`ops` is sized to `Op::ALL`), but resolved
-    /// through `get` so a future op kind added without extending the array
-    /// degrades to "not tracked" rather than panicking inside a diagnostic.
+    /// Always `Some` for an op in [`Op::ALL`], which gives `ops` its length. An
+    /// op missing from there is not tracked, because a diagnostic must not
+    /// panic.
     fn op(&self, op: Op) -> Option<&OpState> {
         self.ops.get(op.idx())
     }
@@ -577,9 +559,9 @@ impl DiagState {
         self.last_transition_ms.store(now_ms, Ordering::Relaxed);
     }
 
-    /// Hash an addr into a non-[`FREE`] slot key. A collision costs at worst
-    /// freeing the wrong one of two same-hash spans, which perturbs a reported
-    /// age — acceptable for a diagnostic, and never a correctness issue.
+    /// Hash an addr into a non-[`FREE`] slot key. A collision can free the wrong
+    /// one of two spans with the same hash. That only makes a reported age
+    /// wrong, which is acceptable for a diagnostic.
     fn key_of(addr: &str) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rustc_hash::FxHasher::default();
@@ -625,8 +607,7 @@ impl DiagState {
         if op.tracks_oldest() {
             self.span_start(st, addr, now_ms);
         } else {
-            // Unbounded op: count only. A slot array would silently evict the
-            // span whose age we care about.
+            // Unbounded op: count only. See `Op::tracks_oldest`.
             st.open.fetch_add(1, Ordering::Relaxed);
             self.touch(now_ms);
         }
@@ -642,17 +623,17 @@ impl DiagState {
         }
     }
 
-    /// Record bytes moved. Callers accumulate locally and flush periodically —
-    /// incrementing per 8 KiB chunk would put ~100k atomic RMWs on one cache line
-    /// during a cold multi-GB pull, contended across every transfer.
+    /// Record bytes moved. Callers accumulate locally and flush periodically. One
+    /// call per 8 KiB chunk would put ~100k atomic RMWs on one cache line during a
+    /// cold multi-GB pull, contended across every transfer.
     pub fn add_bytes(&self, op: Op, bytes: u64) {
         if bytes == 0 {
             return;
         }
         let Some(st) = self.op(op) else { return };
         st.bytes_total.fetch_add(bytes, Ordering::Relaxed);
-        // Bytes moving *is* progress, even with no span transition — this is what
-        // stops a long, healthy transfer from reading as a stall.
+        // Bytes moving *is* progress, even with no span transition. Without this, a
+        // long, healthy transfer reads as a stall.
         self.touch(self.now_ms());
     }
 
@@ -677,8 +658,8 @@ impl DiagState {
         let opened = st.window_opened_ms.load(Ordering::Relaxed);
         let window_ms = u64::try_from(BYTES_WINDOW.as_millis()).unwrap_or(60_000);
         if now_ms.saturating_sub(opened) > window_ms {
-            // Roll the window forward. Racy under concurrent readers, and that is
-            // fine: the worst outcome is one window reported short.
+            // Roll the window forward. Concurrent readers can race here. At worst,
+            // one window is reported short.
             st.window_opened_ms.store(now_ms, Ordering::Relaxed);
             st.bytes_window_base.store(total, Ordering::Relaxed);
             return (0, total);
@@ -695,9 +676,8 @@ impl DiagState {
         self.failed.load(Ordering::Relaxed)
     }
 
-    /// Look a limiter up by name, falling back to an inert one so a caller that
-    /// names a limiter this build does not track degrades to "not reported"
-    /// rather than panicking inside a diagnostic.
+    /// Look a limiter up by name. An unknown name gives an inert limiter that is
+    /// never reported, because a diagnostic must not panic.
     pub fn limiter(&self, name: &'static str) -> &Limiter {
         static INERT: Limiter = Limiter::new("inert");
         self.limiters
@@ -716,9 +696,8 @@ impl DiagState {
             .limiters
             .iter()
             .filter_map(|l| {
-                // Sample now, not at the last acquire. A stall report is rendered
-                // precisely when nothing is acquiring, so an acquire-only reading
-                // is frozen at whatever it was when work stopped.
+                // Nothing acquires during a stall, so the reading of the last
+                // acquire is out of date.
                 l.refresh(now_ms);
                 l.saturated_for(now_ms).map(|d| (l.name, d))
             })
@@ -730,19 +709,16 @@ impl DiagState {
     /// Silence the watchdog while a target owns the terminal, and restart the
     /// quiet clock when it gives it back.
     ///
-    /// `heph run --shell` parks a person at a prompt. No span opens or closes
-    /// and no bytes move for as long as they are thinking, which is precisely
-    /// the shape this module reads as wedged — so the watchdog would print a
-    /// stall paragraph *over the shell they are typing into*, then keep doing it
-    /// every threshold. This module's own rule applies: a diagnostic that cries
-    /// wolf is worse than none, because people learn to skip it.
+    /// `heph run --shell` puts a person at a prompt. While they think, no span
+    /// opens or closes and no bytes move, which looks like a stall. The watchdog
+    /// would print a stall paragraph *over the shell they are typing into*, and
+    /// again at every threshold.
     ///
-    /// Held for the interactive window rather than the whole run, so a stall
-    /// before or after the shell is still reported normally.
+    /// Held only while the shell is open, so a stall before or after it is still
+    /// reported.
     ///
-    /// Releasing it restarts the clock. The quiet timer ran the entire time the
-    /// user was typing, so without that the first tick after the shell closes
-    /// reports a stall whose whole duration was a person reading their prompt.
+    /// The quiet clock runs while the user types. Without the restart, the first
+    /// tick after the shell closes would report that time as a stall.
     pub fn suppress_stall(self: &std::sync::Arc<Self>) -> StallSuppression {
         self.interactive_holds.fetch_add(1, Ordering::Relaxed);
         StallSuppression {
@@ -752,12 +728,11 @@ impl DiagState {
 
     /// Decide whether this looks stalled, as of `now_ms`.
     ///
-    /// Pure: it holds no clock and does no I/O, so every scenario is testable by
-    /// passing a time rather than sleeping. The watchdog thread is then a two-line
-    /// loop with one wiring test instead of a suite of flaky sleepy ones.
+    /// Pure: it holds no clock and does no I/O, so a test passes a time instead of
+    /// sleeping.
     pub fn evaluate(&self, now_ms: u64, threshold: Duration) -> Option<StallReport> {
-        // A target owns the terminal: quiet is the expected state, not a
-        // symptom. See `suppress_stall`.
+        // A target owns the terminal, so silence is expected. See
+        // `suppress_stall`.
         if self.interactive_holds.load(Ordering::Relaxed) > 0 {
             return None;
         }
@@ -774,28 +749,25 @@ impl DiagState {
             .collect();
         open.sort_by_key(|(_, n, _)| std::cmp::Reverse(*n));
 
-        // Open `Execute` spans and nothing else is a normal build running normal
-        // subprocesses. heph cannot see inside one: a compiler thinking quietly
-        // for ten minutes emits exactly what a wedged one emits, which is
-        // nothing — and the count does not change that, eight parallel link
-        // steps are as opaque as one. Reporting that at the ordinary threshold
-        // would fire on every invocation with a slow target, and a notice that
-        // cries wolf is worse than none, because people stop reading it.
+        // When the only open work is `Execute` spans, the build is usually
+        // healthy. heph cannot see inside a subprocess: a compiler that works
+        // for ten minutes and one that is stuck both emit nothing, whether there
+        // is one or eight in parallel. A report at the ordinary threshold would
+        // appear on every run with a slow target, and people would stop reading
+        // it.
         //
-        // So hold silent subprocesses to a much longer clock. A genuinely stuck
-        // one is still reported, just late, and `dominant` refuses to volunteer a
-        // theory about it (see `StallReport::dominant`).
+        // So silent subprocesses get a much longer clock. A stuck one is still
+        // reported, only later, and `StallReport::dominant` gives no hypothesis
+        // about it.
         //
-        // `Result` spans are neutral here, exactly as in
-        // [`StallReport::no_work_in_flight`]: every ancestor holds one open
-        // while awaiting its children, so an execute is *always* wrapped in
-        // open result spans. Requiring "`Execute` and nothing else" literally
-        // made this exception unreachable in a real run.
+        // `Result` spans do not count, as in [`StallReport::no_work_in_flight`]:
+        // every ancestor holds one open while awaiting its children, so an
+        // execute *always* has open result spans around it.
         //
-        // A blocked result lock disqualifies it, also as in `no_work_in_flight`:
-        // unlike a subprocess, heph sees a lock wait completely — it names
-        // another process (the holder pid) that nothing else could surface —
-        // so its report must not wait on the subprocess clock.
+        // A blocked lock or scratch slot ends the exception, also as in
+        // `no_work_in_flight`. heph sees such a wait completely and can name the
+        // process that holds the lock, so its report must not wait on the
+        // subprocess clock.
         let only_subprocesses = self.lock_waits(now_ms).is_none()
             && !self.any_scratch_wait()
             && open.iter().any(|(op, _, _)| matches!(op, Op::Execute))
@@ -806,10 +778,9 @@ impl DiagState {
             return None;
         }
 
-        // Nothing open and nothing moving: either the run is over (the watchdog is
-        // stopped then) or we are wedged *before* any span opened — matching, or
-        // walking packages on a 27k-target repo. That phase is real and must not
-        // be silently uninstrumented, so report it rather than staying quiet.
+        // `open` can be empty here. The watchdog stops when the run is over, so
+        // the process is then stuck *before* any span opened: matching, or walking
+        // the packages of a large repo. That is reported too.
         Some(StallReport {
             quiet_for: Duration::from_millis(self.quiet_for_ms(now_ms)),
             open,
@@ -831,12 +802,6 @@ impl DiagState {
     }
 }
 
-/// The process-wide table.
-///
-/// A `static` rather than a field threaded through the engine: there is exactly
-/// one per process, the hook needs it before the engine is wrapped in an `Arc`,
-/// and both the watchdog thread and any future reader live outside the engine's
-/// ownership graph. Same shape as the other diagnostic modules.
 /// An open interactive hold. See [`DiagState::suppress_stall`].
 pub struct StallSuppression {
     state: std::sync::Arc<DiagState>,
@@ -844,13 +809,18 @@ pub struct StallSuppression {
 
 impl Drop for StallSuppression {
     fn drop(&mut self) {
-        // Order matters: restart the clock *before* the watchdog can look
-        // again, or it wakes to a quiet span it was told to ignore.
+        // Restart the clock *before* the watchdog can look again. In the other
+        // order it could report the time the shell was open as a stall.
         self.state.touch(self.state.now_ms());
         self.state.interactive_holds.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
+/// The process-wide table.
+///
+/// A `static` rather than a field of the engine: there is exactly one per
+/// process, the hook needs it before the engine is wrapped in an `Arc`, and the
+/// watchdog thread does not hold the engine.
 pub fn global() -> &'static std::sync::Arc<DiagState> {
     static STATE: std::sync::OnceLock<std::sync::Arc<DiagState>> = std::sync::OnceLock::new();
     STATE.get_or_init(|| {
@@ -885,31 +855,30 @@ pub struct StallReport {
     pub pools: Option<crate::engine::resource_pool::ResourceSnapshot>,
     /// The host runtime's load. Filled in by [`Watchdog`], like `stuck`.
     pub runtime: Option<RuntimeLoad>,
-    /// Incomplete memoizer cells. Filled in by [`Watchdog`] after `evaluate`,
-    /// which stays pure — see its docs.
+    /// Incomplete memoizer cells. Filled in by [`Watchdog`] after
+    /// [`DiagState::evaluate`], which stays pure.
     pub stuck: Vec<hcore::hmemoizer::StuckCell>,
 }
 
 impl StallReport {
     /// The dominant op, when one clearly dominates.
     ///
-    /// Gated at 80% because a wrong automated hypothesis costs more credibility
-    /// than a missing one. Below that the caller prints the table and offers no
-    /// theory.
+    /// Dominant means 80% of the open spans. Below that the caller prints the
+    /// table and no hypothesis, because a wrong hypothesis is worse than none.
     pub fn dominant(&self) -> Option<(Op, u64)> {
         let total: u64 = self.open.iter().map(|(_, n, _)| *n).sum();
         let (op, n, _) = self.open.first()?;
-        // Never volunteer a theory about a subprocess: heph has no view inside
-        // one, so "stuck execute" would be a guess dressed as a finding.
+        // heph cannot see inside a subprocess, so "stuck execute" would be a
+        // guess.
         if matches!(op, Op::Execute) {
             return None;
         }
         (total > 0 && n * 100 >= total * 80).then_some((*op, *n))
     }
 
-    /// Whether the dominant op has moved no bytes in the window — the signal that
-    /// separates "stalled" from "slow". Counts and ages alone cannot: a slow link
-    /// and a wedged socket look identical by both.
+    /// Whether the dominant op has moved no bytes in the window. This separates
+    /// "stalled" from "slow". Counts and ages cannot: they are the same for a slow
+    /// link and for a stuck socket.
     pub fn dominant_is_starved(&self) -> bool {
         let Some((op, _)) = self.dominant() else {
             return false;
@@ -928,11 +897,10 @@ impl StallReport {
     /// Nothing is actually *doing* anything: no subprocess, no cache transfer,
     /// no cache write, no blocked lock.
     ///
-    /// [`Op::Result`] is excluded deliberately — a result span is bookkeeping for
-    /// "this addr is being resolved", and every ancestor holds one open while
-    /// awaiting its children. Thousands of them open says nothing about whether
-    /// work is happening. Every *other* op is a real operation in flight, so
-    /// "only result spans are open" means the process has nothing to do.
+    /// [`Op::Result`] does not count. A result span only says "this addr is being
+    /// resolved", and every ancestor holds one open while awaiting its children.
+    /// Every *other* op is a real operation in flight, so "only result spans are
+    /// open" means the process has nothing to do.
     pub fn no_work_in_flight(&self) -> bool {
         self.lock_waits.is_none()
             && self.scratch_waits.is_none()
@@ -945,10 +913,9 @@ impl StallReport {
 
 /// How the run changed between two consecutive fires of the watchdog.
 ///
-/// Two stall paragraphs that are byte-identical are the strongest signal the
-/// log can carry — "wedged", not "slow" — and until this existed the only way
-/// to see it was to diff them by eye. Filled in by [`Watchdog`], which is the
-/// only thing that knows what the previous fire looked like.
+/// No change between two reports is the strongest sign that the build is stuck
+/// and not slow. Filled in by [`Watchdog`], because only it knows the previous
+/// report.
 #[derive(Debug, Clone, Copy)]
 pub struct StallDelta {
     pub since: Duration,
@@ -963,8 +930,8 @@ impl StallDelta {
     }
 }
 
-/// Folds the engine's event stream into [`DiagState`]. Atomics only — see the
-/// module docs for why.
+/// Folds the engine's event stream into [`DiagState`]. Atomics only: the module
+/// docs say why.
 pub struct DiagHook {
     state: std::sync::Arc<DiagState>,
 }
@@ -1013,10 +980,9 @@ impl hplugin::hook::Hook for DiagHook {
             BuildEventKind::RemoteCacheCredentialWaitEnd { addr, .. } => {
                 s.op_end(Op::CacheCredentialWait, addr, now);
             }
-            // The cache-write spans. Unwired until now, which cut both ways: a
-            // build wedged in a cache write reported "0 open" for it, and — worse
-            // — a build *progressing* through the write-heavy tail of a cached
-            // run never touched the quiet clock and so read as stalled.
+            // Without the cache-write spans, a build stuck in a cache write
+            // reports "0 open" for it. A healthy build that ends with many cache
+            // writes never touches the quiet clock, and reads as stalled.
             BuildEventKind::LocalCacheWriteStart { addr } => {
                 s.op_start(Op::LocalCacheWrite, addr, now);
             }
@@ -1035,11 +1001,10 @@ impl hplugin::hook::Hook for DiagHook {
                 s.lock_wait_start(addr, *holder_pid, now);
             }
             BuildEventKind::ResultLockWaitEnd { addr } => s.lock_wait_end(addr, now),
-            // A blocked scratch slot is a blocked build, exactly like a blocked
-            // result lock, and disqualifies the "only subprocesses" exemption
-            // for the same reason: heph can see this wait completely and often
-            // name the process holding it, so the report must not sit on the
-            // slower subprocess clock waiting to say so.
+            // A blocked scratch slot ends the "only subprocesses" exception, as
+            // a blocked result lock does. heph sees this wait completely and can
+            // often name the process that holds the slot, so the report must not
+            // wait on the slower subprocess clock.
             BuildEventKind::ScratchLockWaitStart {
                 addr,
                 scratch,
@@ -1060,8 +1025,8 @@ impl hplugin::hook::Hook for DiagHook {
             BuildEventKind::PluginAssetDownloadEnd { .. } => {
                 s.op_end(Op::PluginDownload, "", now);
             }
-            // These carry no span but are unambiguous progress. A download's
-            // are what keeps a long one from reading as a stall.
+            // These carry no span, but they are progress. Without the download
+            // events, a long download reads as a stall.
             BuildEventKind::PluginAssetDownloadProgress { .. }
             | BuildEventKind::PluginAssetDownloadRetry { .. }
             | BuildEventKind::LocalCacheHit { .. }
@@ -1081,19 +1046,18 @@ impl hplugin::hook::Hook for DiagHook {
 
 /// Blocked scratch slots as the stall paragraph reports them.
 ///
-/// Named rather than a 4-tuple because the render site reads every field and a
-/// positional destructuring there is one reordering away from labelling the
-/// waiter count as a pid.
+/// A struct rather than a 4-tuple, so that the renderer cannot mix up the waiter
+/// count and the pid.
 #[derive(Debug, Clone)]
 pub struct ScratchWaitSummary {
     /// Consumers currently blocked.
     pub waiters: u64,
     /// How long the oldest of them has waited.
     pub oldest: Option<Duration>,
-    /// A process holding the slot, when one could be named. `None` means the
-    /// contention is this build against itself — see `ScratchLock::holder_pid`.
+    /// A process holding the slot, when one could be named. `None` means that
+    /// this build waits for itself. See `ScratchLock::holder_pid`.
     pub holder_pid: Option<u32>,
-    /// The cache being waited on — the subject of the line.
+    /// The cache being waited on.
     pub cache: Option<String>,
 }
 
@@ -1112,21 +1076,11 @@ fn signed(n: i64) -> String {
     format!("{n:+}")
 }
 
-/// Render a stall report as the paragraph appended to the [`StallLog`].
-///
-/// The wording deliberately avoids the vocabulary of a *failure* — no "error",
-/// no "failed". The file is read (and often catted into a CI log) on every slow
-/// build, and a log processor grepping for failure signatures must not match a
-/// progress notice. It says "no progress", never "hung": the run may well be
-/// fine.
-///
-/// The text is a diagnostic, not an interface. Nothing should parse it — that is
-/// what the machine-readable surface is for.
 /// The admission pools' lines of the report: each pool's held/capacity and
 /// the queue length, then what the head (the oldest waiter) waits for, for
 /// how long, and how far it has been overtaken. Once it has been overtaken
-/// as far as it may be, capacity it needs is kept free for it, so its unmet
-/// need is the line that explains idle CPUs in a slow build.
+/// as far as it may be, capacity it needs is kept free for it. Its unmet need
+/// then explains idle CPUs in a slow build.
 fn render_pools(p: &crate::engine::resource_pool::ResourceSnapshot, now: Instant) -> String {
     use hcore::events::display_amount;
     let mut out = String::new();
@@ -1184,10 +1138,10 @@ fn render_pools(p: &crate::engine::resource_pool::ResourceSnapshot, now: Instant
         } else {
             unmet.join(", ")
         };
-        // Runs that fit what was free started ahead of the head, up to a
-        // limit; at the limit nothing more takes what it needs, and its pools
-        // drain until it fits. Without this, idle capacity beside a waiting
-        // head reads as a stuck queue.
+        // Runs that fit what is free start ahead of the head, up to a limit. At
+        // the limit nothing more takes what the head needs, and its pools drain
+        // until it fits. Without this text, idle capacity beside a waiting head
+        // reads as a stuck queue.
         let overtaken: Vec<String> = head
             .overtaken
             .iter()
@@ -1237,12 +1191,19 @@ fn render_runtime(rt: &RuntimeLoad) -> String {
     out
 }
 
+/// Render a stall report as the paragraph appended to the [`StallLog`].
+///
+/// The text avoids the words of a *failure*, such as "error" and "failed". The
+/// file is often printed into the CI log of a slow build, and a log scanner that
+/// searches for failures must not match a progress notice. It says "no progress",
+/// never "hung", because the run may be fine.
+///
+/// The text is a diagnostic, not an interface. Nothing should parse it.
 pub fn render_stall(r: &StallReport) -> String {
     let mut out = String::new();
-    // The build, on the first line, always. Every one of these reports is read
-    // after the fact, against a tree that has moved on — and "which binary was
-    // this?" has to be answered before a single number below can be trusted. It
-    // cost a round trip on exactly the incident this paragraph exists for.
+    // The version comes first. A report is often read later, when the tree has
+    // changed, and its numbers mean nothing until the reader knows which binary
+    // wrote them.
     out.push_str(&format!(
         "\nheph {}: no progress for {}\n",
         hcore::version::current(),
@@ -1250,9 +1211,8 @@ pub fn render_stall(r: &StallReport) -> String {
     ));
 
     if r.open.is_empty() {
-        // Wedged before any span opened — matching, or walking packages. A real
-        // phase on a large repo, and one that would otherwise be uninstrumented
-        // and silent.
+        // Stuck before any span opened: matching, or walking packages. That can
+        // take long on a large repo, and nothing else reports it.
         out.push_str("  open ops     none — still resolving targets\n");
     } else {
         let parts: Vec<String> = r
@@ -1268,9 +1228,8 @@ pub fn render_stall(r: &StallReport) -> String {
     }
 
     for (op, b) in &r.bytes {
-        // Only ops that actually move bytes through a counter. Printing a hard
-        // zero for the rest reads as evidence of starvation when it is evidence
-        // of nothing — see [`Op::reports_bytes`].
+        // Only ops that move bytes through a counter. For the others the value
+        // is always zero, which reads as starvation. See [`Op::reports_bytes`].
         if op.reports_bytes() && r.open.iter().any(|(o, _, _)| o == op) {
             out.push_str(&format!(
                 "  bytes        {} in the last {}s on {}\n",
@@ -1281,10 +1240,8 @@ pub fn render_stall(r: &StallReport) -> String {
         }
     }
 
-    // Cross-process contention: the holder may be another heph on this machine,
-    // which nothing else in this report could ever surface.
-    // The arithmetic, not just the age: "saturated" says the pool is full, and
-    // this says whether anything is actually using it.
+    // "Saturated" says that the pool is full. This line says whether anything is
+    // using it.
     if let Some(w) = r.workers {
         out.push_str(&format!(
             "  workers      {} max, {} free, {} running",
@@ -1304,6 +1261,8 @@ pub fn render_stall(r: &StallReport) -> String {
         out.push_str(&render_runtime(rt));
     }
 
+    // The holder may be another heph on this machine, which no other line of this
+    // report can show.
     if let Some((n, oldest, pid)) = r.lock_waits {
         let age = match oldest {
             Some(a) => format!(", oldest {}", secs(a)),
@@ -1324,9 +1283,9 @@ pub fn render_stall(r: &StallReport) -> String {
             .oldest
             .map(|d| format!(" for {}", secs(d)))
             .unwrap_or_default();
-        // A pid means another process holds the cache; without one the cause is
-        // this build's own `access = "exclusive"`. Different fixes, so the line
-        // must not read the same.
+        // A pid means another process holds the cache. Without one the cause is
+        // this build's own `access = "exclusive"`. The two need different fixes,
+        // so the line must not read the same.
         let holder = match pid {
             Some(p) => format!(", holder pid {p}"),
             None => String::new(),
@@ -1346,18 +1305,16 @@ pub fn render_stall(r: &StallReport) -> String {
         out.push_str(&format!("  limits       {}\n", parts.join(", ")));
     }
 
-    // "unsuccessful", not "failed": this line lands in the stderr of every slow
-    // CI build, and a log scanner grepping for failure words must not match a
-    // progress notice that is merely reporting a zero.
+    // "unsuccessful", not "failed": a log scanner that searches for failure words
+    // must not match a notice that reports a zero.
     out.push_str(&format!(
         "  progress     {} done, {} unsuccessful\n",
         r.done, r.failed
     ));
 
-    // The escalation *is* the diagnostic: identical consecutive paragraphs mean
-    // wedged where either alone means only slow. Stating the delta saves the
-    // reader diffing two tables by eye — and is the difference between a build
-    // that is crawling and one that has stopped.
+    // Two identical paragraphs in a row mean that the build is stuck, where one
+    // alone means only that it is slow. The delta saves the reader from comparing
+    // two tables.
     if let Some(d) = r.delta {
         out.push_str(&format!(
             "  since last   {} done, {} open, over {}\n",
@@ -1367,28 +1324,25 @@ pub fn render_stall(r: &StallReport) -> String {
         ));
     }
 
-    // What a thread dump structurally cannot show: the parked futures. On a
-    // wedged build every thread is idle and this is the only place the stuck
-    // work is visible at all.
+    // The parked futures, which a thread dump cannot show. In a stuck build every
+    // thread is idle, and only this list shows the stuck work.
     out.push_str(&hcore::hmemoizer::render_inventory(
         &r.stuck,
         INVENTORY_LINES,
     ));
 
-    // Only volunteer a cause when one op clearly dominates *and* something
-    // corroborates it. A wrong automated hypothesis costs more credibility than
-    // no hypothesis — better to show the table and let the reader conclude.
+    // Name a cause only when there is enough evidence for it. A wrong hypothesis
+    // is worse than none, and the reader still has the table.
     let stranded = r.stuck.iter().filter(|c| c.is_stranded()).count();
     if r.delta.is_some_and(|d| d.is_flat()) && !r.stuck.is_empty() && r.no_work_in_flight() {
-        // Three independent observations: nothing changed between two fires, no
+        // Three independent observations: nothing changed between two reports, no
         // operation of any kind is in flight, and cells are still incomplete. A
         // build with work to do would have *something* open.
         //
-        // Keyed on "no work in flight" rather than on the driver bit, because a
-        // parked driver still occupies the driver slot: a cell whose awaiter was
-        // woken and never re-polled reads `driver=true` forever. Keying on that
-        // alone reported nothing on a build wedged with 578 result cells and all
-        // drivers populated.
+        // The driver bit of a cell is not enough. A parked driver still occupies
+        // the driver slot, so a cell whose awaiter was woken and never polled
+        // again reads `driver=true` forever. A build can be stuck with a driver
+        // on every cell.
         out.push_str(&format!(
             "\n  Nothing is executing, transferring, or waiting on a lock, {} cell(s) are\n  \
              still incomplete, and nothing moved since the last report. The process is\n  \
@@ -1397,14 +1351,13 @@ pub fn render_stall(r: &StallReport) -> String {
             r.stuck.len()
         ));
         if stranded > 0 {
-            // Sharper still when present: these have waiters and no driver at
-            // all, so not even a re-poll is pending.
+            // Stronger evidence: these have waiters and no driver at all, so not
+            // even a poll is pending.
             out.push_str(&format!(
                 "  {stranded} of them have waiters with no driver elected.\n"
             ));
         }
-        // The full path, not a bare filename: this is read later, often by
-        // someone who did not start the build and has no idea what its cwd was.
+        // The full path, because the reader may not know the cwd of the build.
         let inflight = INFLIGHT_PATH.get().map_or_else(
             || format!("inflight-{}.log beside this file", std::process::id()),
             |p| p.display().to_string(),
@@ -1427,16 +1380,14 @@ pub fn render_stall(r: &StallReport) -> String {
         ));
     }
 
-    // Ctrl-C is what a human reaches for on a frozen build, and on a wedged run
-    // it is exactly what cannot help — the TUI clears ISIG, so the terminal
-    // never raises SIGINT. Name the escalation that does work, here, where it is
-    // read, rather than leaving it to be rediscovered per incident.
-    // Names the inventory and *not* the backtraces: `--diag-backtrace` is off by
-    // default because capturing a stack from a signal handler calls the unwinder
-    // and the allocator, and a thread interrupted inside `malloc` deadlocks the
-    // whole process (`src/diag.rs`). This line is read by someone whose build is
-    // already in trouble — pointing them at the half that can wedge it is the one
-    // thing it must not do.
+    // Ctrl-C does not help on a stuck run: the TUI clears ISIG, so the terminal
+    // never raises SIGINT. So the report names the signal that works.
+    //
+    // It names the inventory and *not* the backtraces. `--diag-backtrace` is off
+    // by default because capturing a stack from a signal handler calls the
+    // unwinder and the allocator, and a thread interrupted inside `malloc`
+    // deadlocks the whole process (`src/diag.rs`). The report must not send the
+    // reader to something that can hang the build.
     out.push_str(&format!(
         "\n  Still stuck? `kill -QUIT {}` writes the full in-flight inventory next\n  \
          to this file; it does not kill the process.\n",
@@ -1447,64 +1398,39 @@ pub fn render_stall(r: &StallReport) -> String {
     out
 }
 
-/// Where stall paragraphs are appended.
-///
-/// A file rather than the terminal, because the two readers want opposite
-/// things. The paragraph is six lines of table that repeats as the stall
-/// escalates; inlined into a TUI frame or a CI log it buries the build output it
-/// is meant to annotate, and in CI it lands in the middle of whatever the
-/// compiler was printing. A file keeps the full history, keeps it in one place
-/// across every fire of the run, and leaves the terminal with a single line
-/// naming the path.
-///
-/// It sits next to the `SIGQUIT` thread dumps (`<home>/diag/`) — the two are read
-/// together when diagnosing the same hang, and `heph tool gc` already sweeps that
-/// directory. Per-pid, so concurrent heph processes in one workspace do not
-/// interleave their reports into one unreadable file.
 /// `<home>/diag/<name>`, made absolute.
 ///
-/// Absolute because these paths are *reported* — the stall paragraph names the
-/// in-flight file, a `warn!` names the stall log, and both are read later, often
-/// by someone who was not the one who started the build and has no idea what its
-/// cwd was. `home` is normally absolute already; this makes it so when a caller
-/// passes a relative root (tests, `--home` with a relative path) rather than
-/// emitting a path that resolves differently depending on where you stand.
+/// Absolute because these paths are *reported*: the stall paragraph names the
+/// in-flight file, and a `warn!` names the stall log. The reader may not know the
+/// cwd of the build. `home` is normally absolute already, but a caller can pass a
+/// relative root (tests, `--home` with a relative path).
 ///
 /// `std::path::absolute` rather than `canonicalize`: the directory does not exist
-/// until the first write, and `canonicalize` fails on a path that is not already
-/// there.
+/// until the first write, and `canonicalize` fails on a missing path.
 fn diag_path(home: &std::path::Path, name: &str) -> std::path::PathBuf {
     let path = home.join("diag").join(name);
     std::path::absolute(&path).unwrap_or(path)
 }
 
-/// The full in-flight state, rewritten on every stall fire.
+/// The full in-flight state, rewritten on every stall report.
 ///
-/// Separate from [`StallLog`] because the two want opposite things. The stall
-/// log is a short, readable paragraph that *appends*, so the escalation history
-/// survives; this is the complete uncapped dump — every incomplete cell, the
-/// wait-for graph, every invocation's next-await label — which is thousands of
-/// lines on a large graph and would bury that history if appended fourteen
-/// times.
+/// Separate from [`StallLog`], which holds short paragraphs and *appends* them,
+/// so that the history of the stall survives. This is the complete dump: every
+/// incomplete cell, the wait-for graph, and every invocation's next-await label.
+/// It has thousands of lines on a large graph and would bury that history.
 ///
-/// Truncated on each write, so it always holds the *current* state rather than a
-/// stack of stale ones. The stall log's own history says how the run got here.
+/// Truncated on each write, so it always holds the *current* state.
 ///
-/// Written by the watchdog, without anyone having to catch the process alive:
-/// the first incident this machinery was built for ended with the process dying
-/// before a `SIGQUIT` could be sent, and every byte of in-flight state went with
-/// it. `SIGQUIT` still produces the same report on demand — this one just does
-/// not require someone to be watching.
+/// The watchdog writes it, so the state survives when the process dies before
+/// anyone sends a `SIGQUIT`. `SIGQUIT` gives the same report on demand.
 pub struct InflightLog {
     path: std::path::PathBuf,
 }
 
 /// Where the in-flight report is being written, for the stall paragraph to name.
 ///
-/// A static rather than a field threaded through `StallReport`: `render_stall`
-/// is called from the watchdog thread, which builds the report from
-/// [`DiagState`] alone and has no handle on the log. Same shape as
-/// [`global`].
+/// A static rather than a field of [`StallReport`]: the watchdog thread builds
+/// the report from [`DiagState`] alone and has no handle on the log.
 static INFLIGHT_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 impl InflightLog {
@@ -1520,11 +1446,8 @@ impl InflightLog {
 
     /// The text this log carries, from an already-sampled picture.
     ///
-    /// Named, rather than left as an expression at the watchdog's call site, so
-    /// that "the companion file and the `SIGQUIT` dump are the same renderer" is
-    /// a statement about two functions a test can hold side by side. While the
-    /// choice of renderer lived inline in `heph run`, nothing linked the two and
-    /// they could drift with every test still green.
+    /// A function of its own, so that a test can check that this file and the
+    /// `SIGQUIT` dump come from the same renderer.
     pub fn render(snapshot: &hcore::hmemoizer::ReportSnapshot) -> String {
         hcore::hmemoizer::render_report(snapshot)
     }
@@ -1538,6 +1461,16 @@ impl InflightLog {
     }
 }
 
+/// Where stall paragraphs are appended.
+///
+/// A file rather than the terminal. The paragraph is a table that repeats while
+/// the stall lasts. In a TUI frame or a CI log it would bury the build output, or
+/// land in the middle of what the compiler prints. The file keeps the full
+/// history of the run, and the terminal gets one line that names the path.
+///
+/// It sits next to the `SIGQUIT` thread dumps (`<home>/diag/`), which are read
+/// together with it, and `heph tool gc` sweeps that directory. The name has the
+/// pid, so concurrent heph processes in one workspace do not mix their reports.
 pub struct StallLog {
     path: std::path::PathBuf,
 }
@@ -1555,9 +1488,9 @@ impl StallLog {
 
     /// Append one rendered report, creating the directory on first write.
     ///
-    /// Appends rather than truncates: the escalation sequence *is* the
-    /// diagnostic — "98 open, oldest 60s" followed by "98 open, oldest 512s" says
-    /// wedged, where either line alone says only slow.
+    /// Appends rather than truncates, because the sequence is the evidence: "98
+    /// open, oldest 60s" followed by "98 open, oldest 512s" says that the build is
+    /// stuck, where either line alone says only that it is slow.
     pub fn append(&self, text: &str) -> std::io::Result<()> {
         use std::io::Write as _;
         if let Some(dir) = self.path.parent() {
@@ -1573,17 +1506,16 @@ impl StallLog {
 
 /// Poll [`DiagState::evaluate`] and emit a report when it detects a stall.
 ///
-/// Runs on a plain OS thread, never a tokio timer: the whole point is to keep
-/// working when the runtime is saturated or the reactor is not turning, which
-/// is the condition being diagnosed. It must also never share a thread with
-/// anything correctness-bearing, because it ends in blocking I/O: in CI stderr
-/// is a pipe, and a stalled consumer would fill the 64 KiB buffer and park
-/// this thread forever. On a thread of its own that only silences the
-/// watchdog, not the process it exists to diagnose.
+/// Runs on a plain OS thread, never a tokio timer: it has to work when the
+/// runtime is saturated or the reactor does not turn, which is what it diagnoses.
 ///
-/// `emit` takes the report, not the rendered text: the caller decides what goes
-/// to the file and what goes to the terminal, and rendering inside the watchdog
-/// would fix that policy here.
+/// Nothing that the build needs may share the thread, because it ends in blocking
+/// I/O. In CI stderr is a pipe, and a consumer that stops reading fills the
+/// 64 KiB buffer and blocks this thread forever. On a thread of its own that
+/// silences only the watchdog.
+///
+/// `emit` takes the report, not the rendered text, so that the caller decides
+/// what goes to the file and what goes to the terminal.
 pub struct Watchdog {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1591,16 +1523,11 @@ pub struct Watchdog {
 /// Sample the in-flight state exactly once for a firing `report`, via
 /// `capture`, and stamp `report.stuck` from that same sample.
 ///
-/// The capped paragraph (`report.stuck`, rendered by [`render_stall`]) and the
-/// uncapped companion file (the returned snapshot, rendered by
-/// [`InflightLog::render`]) used to each call the live global registry on
-/// their own — one via `hcore::hmemoizer::inventory()` here, the other via
-/// `hcore::hmemoizer::capture_report()` at the call site in `heph run`. Two
-/// reads of state that moves while a build runs can disagree, so a reader
-/// diffing the two files for a hang could see the paragraph name a cell the
-/// companion file's listing does not contain. Splitting the sample from the
-/// two renders — same shape as `capture_report`/`render_report` — makes
-/// "one sample feeds both" a property `emit`'s caller cannot opt out of.
+/// Two renders use it: the capped paragraph (`report.stuck`, rendered by
+/// [`render_stall`]) and the full companion file (the returned snapshot, rendered
+/// by [`InflightLog::render`]). The state moves while a build runs, so with a
+/// sample for each, the paragraph could name a cell that the companion file does
+/// not list.
 fn sample_once(
     mut report: StallReport,
     capture: impl FnOnce() -> hcore::hmemoizer::ReportSnapshot,
@@ -1620,9 +1547,8 @@ impl Watchdog {
     ) -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_thread = std::sync::Arc::clone(&stop);
-        // A 30-60s threshold wants a 1s tick, not the 250ms other tickers use;
-        // copying that cadence out of symmetry would be 4x the wakeups for no
-        // extra resolution.
+        // For a threshold of 30-60s a 1s tick is enough. The 250ms of other
+        // tickers would be 4x the wakeups for no gain.
         let tick = Duration::from_secs(1);
         std::thread::Builder::new()
             .name("heph-stall-watchdog".to_string())
@@ -1637,8 +1563,8 @@ impl Watchdog {
                         last_seen = None;
                         continue;
                     };
-                    // Escalate rather than repeat every tick: a stall that lasts
-                    // an hour must not produce 3600 paragraphs.
+                    // Do not repeat on every tick: a stall that lasts an hour
+                    // must not produce 3600 paragraphs.
                     let due = last_fired.is_none_or(|f| {
                         now.saturating_sub(f)
                             >= u64::try_from(threshold.as_millis()).unwrap_or(60_000) * 2
@@ -1659,10 +1585,9 @@ impl Watchdog {
                             });
                         }
                         report.runtime = Some(RuntimeLoad::sample(&runtime));
-                        // Collected here rather than in `evaluate` so that stays
-                        // pure and testable by passing a time: this walks live
-                        // maps and formats keys, which is affordable once a stall
-                        // is already confirmed and not on every tick.
+                        // Collected here rather than in `evaluate`, which stays
+                        // pure. This walks live maps and formats keys, which is
+                        // too expensive for every tick.
                         let (report, snapshot) =
                             sample_once(report, hcore::hmemoizer::capture_report);
                         emit(&report, &snapshot);
@@ -1671,8 +1596,8 @@ impl Watchdog {
                     }
                 }
             })
-            // Same stance as the other diagnostic threads: a process that cannot
-            // spawn this has nothing to fall back to.
+            // As for the other diagnostic threads, there is nothing to fall back
+            // to when the spawn fails.
             .expect("spawn heph stall-watchdog thread");
         Self { stop }
     }
@@ -1696,7 +1621,7 @@ mod tests {
 
     const T: Duration = Duration::from_secs(60);
 
-    /// D8: the report prints each pool's held/capacity and the queue length,
+    /// The report prints each pool's held/capacity and the queue length,
     /// then the head's unmet need and how long it has waited.
     #[test]
     fn report_lists_pools_and_the_head_wait() {
@@ -1860,7 +1785,7 @@ mod tests {
             .now_or_never()
             .expect("granted at once")
             .expect("granted");
-        // The run ended; its slot rides into the removal still owed.
+        // The run ended, and the removal still owed keeps its slot.
         let pending_removal = held
             .split_off(PoolName::SANDBOX)
             .expect("the slot")
@@ -1892,9 +1817,9 @@ mod tests {
 
     /// A `--shell` target owning the terminal must not read as a stall.
     ///
-    /// A person at a prompt opens no spans, closes none and moves no bytes —
-    /// indistinguishable, to this module, from a wedged build. The watchdog
-    /// would print its paragraph *into the shell they are typing into*.
+    /// A person at a prompt opens no spans, closes none and moves no bytes, which
+    /// looks the same as a stuck build. Without the hold, the watchdog prints its
+    /// paragraph *into the shell they are typing into*.
     #[test]
     fn an_interactive_hold_silences_the_watchdog() {
         let s = std::sync::Arc::new(DiagState::new(vec![]));
@@ -1914,10 +1839,8 @@ mod tests {
 
     /// Releasing the hold restarts the quiet clock.
     ///
-    /// The timer ran the whole time the user was typing, so a naive
-    /// implementation reports a stall on the first tick after the shell closes
-    /// — one whose entire duration was a person reading their prompt. That is
-    /// the same false positive, moved later.
+    /// The clock runs while the user types. Without the restart, the first tick
+    /// after the shell closes reports that time as a stall.
     #[test]
     fn releasing_an_interactive_hold_restarts_the_clock() {
         let s = std::sync::Arc::new(DiagState::new(vec![]));
@@ -1929,8 +1852,8 @@ mod tests {
         );
     }
 
-    /// Nested holds are counted, not flagged: an outer release must not
-    /// un-silence a shell that is still open.
+    /// Nested holds are counted: the release of one must not end the silence
+    /// while another shell is still open.
     #[test]
     fn interactive_holds_nest() {
         let s = std::sync::Arc::new(DiagState::new(vec![]));
@@ -1961,20 +1884,14 @@ mod tests {
         }
     }
 
-    /// `sample_once` must call `capture` exactly once per fire and stamp
-    /// `report.stuck` from that same call's cells — not from a second,
-    /// independent read.
+    /// `sample_once` must call `capture` exactly once per report and stamp
+    /// `report.stuck` from the cells of that call. With a second read, the
+    /// paragraph and the companion file can disagree, because the state moves
+    /// while a build runs.
     ///
-    /// Before the fix, the watchdog filled `report.stuck` from a live
-    /// `hcore::hmemoizer::inventory()` call, and the `heph run` call site
-    /// separately called `hcore::hmemoizer::capture_report()` for the
-    /// companion file. Two live reads of state that moves while a build runs
-    /// can disagree, but a test that just calls the real global registry
-    /// twice would not reliably catch that (a quiet test process usually
-    /// returns the same thing both times). So this fakes the capture with a
-    /// closure that returns a *different* sample per call — mirroring what a
-    /// live registry does under concurrent mutation — and asserts both the
-    /// call count and that the paragraph and the snapshot agree.
+    /// The real registry usually returns the same cells twice in a quiet test
+    /// process, which would hide a second read. So the fake capture returns a
+    /// *different* sample per call.
     #[test]
     fn sample_once_captures_the_live_state_exactly_once() {
         let s = state();
@@ -2019,11 +1936,10 @@ mod tests {
 
     /// A lone quiet subprocess is not a stall at the ordinary threshold.
     ///
-    /// `heph r //some:slow_target` emits one `ExecuteStart` and then nothing for
-    /// as long as the compiler thinks. heph cannot see inside it — a healthy
-    /// subprocess and a wedged one emit identically, which is to say nothing — so
-    /// firing here would put a stall notice on every narrow invocation, and a
-    /// notice that cries wolf stops being read.
+    /// `heph r //some:slow_target` emits one `ExecuteStart` and then nothing while
+    /// the compiler works. heph cannot see inside it: a healthy subprocess and a
+    /// stuck one both emit nothing. A report here would appear on every run of
+    /// one slow target, and people would stop reading it.
     #[test]
     fn does_not_fire_on_one_quiet_slow_target() {
         let s = state();
@@ -2037,12 +1953,11 @@ mod tests {
         }
     }
 
-    /// The shape a real run actually has: the engine holds a `Result` span open
-    /// for the target and every ancestor while the driver runs the subprocess,
-    /// so an `Execute` span is never open on its own. Requiring "`Execute` and
-    /// nothing else" made the quiet-subprocess exception unreachable outside
-    /// tests, and every long driver `run` got a stall paragraph at the ordinary
-    /// threshold.
+    /// In a real run the engine holds a `Result` span open for the target and
+    /// every ancestor while the driver runs the subprocess, so an `Execute` span
+    /// is never open on its own. If `Result` spans ended the quiet-subprocess
+    /// exception, every long driver `run` would get a stall paragraph at the
+    /// ordinary threshold.
     #[test]
     fn a_quiet_subprocess_wrapped_in_result_spans_is_not_a_stall() {
         let s = state();
@@ -2120,10 +2035,9 @@ mod tests {
         );
     }
 
-    /// A blocked result lock disqualifies the quiet-subprocess clock: unlike a
-    /// subprocess, heph sees a lock wait completely — it names another process
-    /// (the holder pid) that nothing else could ever surface — so deferring it
-    /// to the longer clock would delay the one line that points at the culprit.
+    /// A blocked result lock ends the quiet-subprocess exception. heph sees a lock
+    /// wait completely and can name the process that holds the lock, so the
+    /// longer clock would only delay the line that names the cause.
     #[test]
     fn a_blocked_lock_alongside_a_quiet_exec_still_fires() {
         let s = state();
@@ -2136,12 +2050,11 @@ mod tests {
         assert!(r.lock_waits.is_some());
     }
 
-    /// A blocked scratch slot fires at the ordinary threshold, exactly as a
-    /// blocked result lock does — heph sees the whole wait and can often name
-    /// the holder, so there is nothing to defer to the subprocess clock for.
+    /// A blocked scratch slot is reported at the ordinary threshold, as a blocked
+    /// result lock is: heph sees the whole wait and can often name the holder.
     ///
-    /// Driven through `DiagHook::on_event` rather than by poking the state, so
-    /// the event→state mapping this module owns is what is under test.
+    /// Driven through `DiagHook::on_event`, so that the test covers the mapping
+    /// from events to state.
     #[test]
     fn a_blocked_scratch_slot_alongside_a_quiet_exec_still_fires() {
         use hplugin::hook::Hook as _;
@@ -2179,11 +2092,10 @@ mod tests {
 
     /// The rendered paragraph names the cache and never says "result lock".
     ///
-    /// The two waits have different fixes — "another process is building this
-    /// target" versus "you declared this cache `exclusive`" — so a shared label
-    /// sends an operator hunting a rogue process for a BUILD-file problem. That
-    /// is the misattribution the split exists to prevent, and only a
-    /// render-level assertion catches it.
+    /// The two waits need different fixes: "another process is building this
+    /// target" and "you declared this cache `exclusive`". A shared label sends
+    /// the user to look for a process when the problem is in the BUILD file. Only
+    /// a check of the rendered text catches that.
     #[test]
     fn a_scratch_wait_is_not_reported_as_a_result_lock_wait() {
         use hplugin::hook::Hook as _;
@@ -2231,12 +2143,10 @@ mod tests {
 
     /// A scratch prepare in flight is work, not silence.
     ///
-    /// The failing case this locks down: a cold CI runner pulling a multi-GB Go
-    /// build cache spends minutes inside `acquire_scratch`, which runs *before*
-    /// `ExecuteStart`. With no span open for it, the only thing the watchdog
-    /// sees is a `Result` span — which it correctly treats as bookkeeping — and
-    /// so it reports that the process has nothing to do, for a build that is
-    /// doing exactly what it was asked to.
+    /// A cold CI runner that pulls a multi-GB Go build cache spends minutes inside
+    /// `acquire_scratch`, which runs *before* `ExecuteStart`. Without a span for
+    /// it, the watchdog sees only a `Result` span, which does not count as work,
+    /// and reports that a healthy process has nothing to do.
     #[test]
     fn an_open_scratch_prepare_is_not_an_idle_process() {
         let s = state();
@@ -2251,8 +2161,8 @@ mod tests {
         );
     }
 
-    /// And once it closes the process really is idle — otherwise the arm above
-    /// would just be pinning the report open forever.
+    /// Once the scratch prepare closes, the process is idle. Otherwise one prepare
+    /// would hide an idle process for the rest of the run.
     #[test]
     fn a_closed_scratch_prepare_leaves_the_process_idle() {
         let s = state();
@@ -2265,9 +2175,8 @@ mod tests {
 
     /// The prepare *events* map to the op in both directions.
     ///
-    /// The state-level tests above prove an open prepare counts as work; this
-    /// proves the events reach it, which a missing or mistyped arm would break
-    /// while leaving those green.
+    /// The tests that set the state directly still pass when an arm of
+    /// `on_event` is missing or wrong. This one does not.
     #[test]
     fn the_prepare_events_open_and_close_the_scratch_op() {
         use hplugin::hook::Hook as _;
@@ -2374,10 +2283,9 @@ mod tests {
         assert!(r.no_work_in_flight(), "the download ended");
     }
 
-    /// Every [`Op`] has a distinct tracking slot. `op_state` degrades an
-    /// out-of-range index to "not tracked", so a variant added without
-    /// extending `ALL` would silently stop being counted — exactly the failure
-    /// the array's sizing is meant to prevent.
+    /// Every [`Op`] has a distinct tracking slot. [`DiagState::op`] treats an
+    /// out-of-range index as "not tracked", so a variant missing from `ALL` would
+    /// silently not be counted.
     #[test]
     fn every_op_has_its_own_slot() {
         let idxs: std::collections::HashSet<usize> = Op::ALL.iter().map(|o| o.idx()).collect();
@@ -2388,9 +2296,9 @@ mod tests {
         );
     }
 
-    /// A wedged cache write alongside a quiet exec fires at the ordinary
-    /// threshold: the write ops are real, visible operations — not
-    /// bookkeeping — and must never drift into the neutral set.
+    /// A stuck cache write alongside a quiet exec is reported at the ordinary
+    /// threshold. heph sees a cache write, so it must count as work, unlike a
+    /// `Result` span.
     #[test]
     fn an_open_cache_write_alongside_a_quiet_exec_still_fires() {
         let s = state();
@@ -2403,10 +2311,9 @@ mod tests {
         );
     }
 
-    /// Result-only spans never get the subprocess clock: a process idle with
-    /// work outstanding — a lost wake-up — shows exactly this shape, and
-    /// delaying that report tenfold would hide the class of hang this module
-    /// exists for.
+    /// Result spans alone never get the subprocess clock. A process that is idle
+    /// with work left, after a lost wake-up, has only result spans open, and the
+    /// longer clock would delay that report tenfold.
     #[test]
     fn result_only_spans_are_not_given_the_subprocess_clock() {
         let s = state();
@@ -2419,8 +2326,8 @@ mod tests {
         );
     }
 
-    /// It is held to a longer clock, not exempted: a genuinely stuck subprocess
-    /// is still reported, just late.
+    /// A quiet subprocess gets a longer clock, not an exemption: a stuck one is
+    /// still reported, only later.
     #[test]
     fn a_quiet_subprocess_is_reported_eventually() {
         let s = state();
@@ -2439,11 +2346,8 @@ mod tests {
         );
     }
 
-    /// The cache-write spans reach the table at all.
-    ///
-    /// They are emitted by the engine and consumed by the TUI, but the diag hook
-    /// dropped them on the floor, so a build wedged in a cache write reported
-    /// "0 open" for the subsystem it was stuck in.
+    /// The cache-write spans reach the table. Without them, a build stuck in a
+    /// cache write reports "0 open" for the subsystem it is stuck in.
     #[test]
     fn cache_write_spans_are_counted() {
         let s = state();
@@ -2464,10 +2368,9 @@ mod tests {
         assert_eq!(s.open_count(Op::LocalCacheWrite), 0);
     }
 
-    /// The sharper half of the same bug: because the write spans never touched
-    /// the quiet clock, a run *progressing* through the write-heavy tail of a
-    /// mostly-cached build looked silent and got reported as stalled. A stall
-    /// notice that fires on a healthy build stops being read.
+    /// The write spans touch the quiet clock. Without that, a mostly cached build
+    /// that ends with many cache writes looks silent, and is reported as stalled
+    /// while it is healthy.
     #[test]
     fn a_build_progressing_through_cache_writes_is_not_a_stall() {
         let s = state();
@@ -2491,9 +2394,9 @@ mod tests {
         }
     }
 
-    /// A blocked result lock is named, with the holder — which for the default
-    /// filesystem backend can be a different heph process entirely, something no
-    /// amount of introspection into this one would ever find.
+    /// A blocked result lock is named, with its holder. For the default filesystem
+    /// backend that can be a different heph process, which nothing else in this
+    /// one can reveal.
     #[test]
     fn a_blocked_result_lock_is_reported_with_its_holder() {
         let s = state();
@@ -2526,8 +2429,8 @@ mod tests {
     }
 
     /// `add_bytes` is only ever called for remote-cache reads, so for every other
-    /// op the window is a structural zero. Printing it reads as evidence of
-    /// starvation when it is evidence of nothing.
+    /// op the window is always zero. Printed, that zero would read as evidence of
+    /// starvation.
     #[test]
     fn no_byte_line_or_starvation_claim_for_ops_that_never_report_bytes() {
         let s = state();
@@ -2556,9 +2459,9 @@ mod tests {
         );
     }
 
-    /// The escalation is the diagnostic: two identical paragraphs mean wedged,
-    /// where either alone means only slow. Say it rather than making the reader
-    /// diff two tables by eye.
+    /// Two identical paragraphs mean that the build is stuck, where one alone
+    /// means only that it is slow. The report says so, and the reader does not
+    /// have to compare two tables.
     #[test]
     fn the_delta_since_the_last_report_is_stated() {
         let s = state();
@@ -2577,9 +2480,8 @@ mod tests {
         assert!(r.delta.expect("delta").is_flat());
     }
 
-    /// Waiters parked on a cell with nobody elected to poll it, plus a flat
-    /// delta, is a lost wake-up — and unlike the byte-starvation claim it is
-    /// backed by two independent observations rather than one structural zero.
+    /// Waiters parked on a cell that nobody is elected to poll, plus a flat delta,
+    /// are a lost wake-up. Two independent observations support that claim.
     #[test]
     fn a_stranded_cell_with_a_flat_delta_is_called_a_lost_wakeup() {
         let s = state();
@@ -2608,13 +2510,9 @@ mod tests {
         assert!(text.contains("[result] //a:b waiters=4"), "{text}");
     }
 
-    /// The shape the driver-keyed check missed.
-    ///
-    /// A real wedge had 578 result cells, 455 meta, 123 locked_result — and
-    /// `driver=true` on every one of them, because an awaiter that is woken and
-    /// never re-polled keeps occupying the driver slot forever. Keying the
-    /// headline on "no driver" reported nothing at all on 25 minutes of a
-    /// completely idle process.
+    /// A build can be stuck with `driver=true` on every cell, because an awaiter
+    /// that is woken and never polled again keeps the driver slot forever. A check
+    /// for "no driver" would report nothing on that idle process.
     #[test]
     fn a_wedge_is_reported_even_when_every_cell_still_has_a_driver() {
         let s = state();
@@ -2657,8 +2555,8 @@ mod tests {
         );
     }
 
-    /// The claim is "nothing is happening", so any real operation in flight
-    /// must retract it — otherwise it fires on a build that is merely slow.
+    /// The claim is "nothing is happening", so any real operation in flight must
+    /// remove it. Otherwise it appears on a build that is only slow.
     #[test]
     fn work_in_flight_retracts_the_idle_claim() {
         let s = state();
@@ -2685,9 +2583,9 @@ mod tests {
         assert!(!text.contains("idle with work outstanding"), "{text}");
     }
 
-    /// A blocked lock is work in flight too — the process is waiting on
-    /// something real, quite possibly another process, and calling that "idle"
-    /// would point the reader at the wrong subsystem entirely.
+    /// A blocked lock is work in flight too. The process waits on something real,
+    /// possibly another process, and "idle" would point the reader at the wrong
+    /// subsystem.
     #[test]
     fn a_blocked_lock_retracts_the_idle_claim() {
         let s = state();
@@ -2719,11 +2617,9 @@ mod tests {
 
     /// Both diagnostic paths are absolute, whatever root they were given.
     ///
-    /// These paths get *reported* — the paragraph names the in-flight file, a
-    /// `warn!` names the stall log — and are read later, often by someone who did
-    /// not start the build. A path relative to the process's cwd resolves
-    /// differently depending on where the reader stands, which is worth nothing
-    /// when the process it described is already gone.
+    /// These paths are *reported*: the paragraph names the in-flight file, and a
+    /// `warn!` names the stall log. A path relative to the cwd of the process is
+    /// useless to a reader who does not know that cwd.
     #[test]
     fn diagnostic_paths_are_absolute_even_from_a_relative_home() {
         let stall = StallLog::new(std::path::Path::new("rel/home"));
@@ -2746,8 +2642,8 @@ mod tests {
         );
     }
 
-    /// The paragraph points at the companion file by name, so the reader does
-    /// not have to already know it exists.
+    /// The paragraph names the companion file, because the reader may not know
+    /// that it exists.
     #[test]
     fn the_paragraph_names_the_inflight_companion_file() {
         let s = state();
@@ -2773,12 +2669,9 @@ mod tests {
         );
     }
 
-    /// The companion file holds the *current* state, not a pile of stale ones.
-    ///
-    /// It is the uncapped dump — thousands of lines on a large graph — so
-    /// appending it on all fourteen fires of a 25-minute wedge would bury the
-    /// stall log's own escalation history, which is the thing that says "wedged"
-    /// rather than "slow". The stall log appends; this one replaces.
+    /// The companion file holds only the *current* state. It is the uncapped dump,
+    /// with thousands of lines on a large graph, so each write replaces it. The
+    /// stall log appends, and keeps the history.
     #[test]
     fn the_inflight_log_is_replaced_not_appended() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -2796,10 +2689,9 @@ mod tests {
         );
     }
 
-    /// It carries all three sections, and the gated ones announce themselves
-    /// rather than being silently absent — "no wait-for graph" and "wait-for
-    /// graph not recorded" are very different messages to someone reading this
-    /// during an incident.
+    /// The report has all three sections. A section that an env var gates says so
+    /// when it is off, because "no wait-for graph" and "wait-for graph not
+    /// recorded" mean different things to the reader.
     #[test]
     fn the_inflight_report_carries_every_section() {
         let text = InflightLog::render(&hcore::hmemoizer::capture_report());
@@ -2810,16 +2702,14 @@ mod tests {
         assert!(text.contains("HEPH_PHASE_TRACE"), "{text}");
     }
 
-    /// The measurement this exists for: permits the pool considers taken that no
-    /// running target holds.
+    /// The report names the permits that the pool considers taken and no running
+    /// target holds.
     ///
-    /// A wedged build showed every worker permit gone, 107 targets queued on the
-    /// semaphore, and *nothing executing* — no open execute span, no subprocess
-    /// on any thread. Those two readings are only reconcilable one way: tokio
-    /// hands a released permit to the first queued waiter and wakes it, so a
-    /// permit granted to a future that is never polled again is spent and held
-    /// by nobody. "Busy" and "leaked away" look identical without this line, and
-    /// they want opposite investigations.
+    /// A stuck build can have every worker permit taken, targets queued on the
+    /// semaphore, and *nothing executing*. tokio hands a released permit to the
+    /// first queued waiter and wakes it, so a future that is never polled again
+    /// keeps its permit. Without this line, a busy pool and a leaked one look the
+    /// same.
     #[test]
     fn unaccounted_permits_are_named() {
         let free = std::sync::Arc::new(AtomicU64::new(0));
@@ -2847,8 +2737,8 @@ mod tests {
         );
     }
 
-    /// A healthy busy pool must not be described as leaking: every taken permit
-    /// is accounted for by a running target, so the line stays quiet about it.
+    /// A healthy busy pool must not be described as leaking: a running target
+    /// holds every taken permit, so the line names no unaccounted ones.
     #[test]
     fn a_fully_busy_pool_reports_no_unaccounted_permits() {
         let s = state();
@@ -2866,7 +2756,7 @@ mod tests {
     }
 
     /// The guard is tied to the permit's scope, so a released permit stops being
-    /// counted — a counter that drifted would make the arithmetic worthless.
+    /// counted. A counter that drifts would make the unaccounted permits wrong.
     #[test]
     fn a_released_permit_stops_being_counted() {
         let s = state();
@@ -2893,12 +2783,10 @@ mod tests {
         );
     }
 
-    /// The `workers` limiter is declared by `global()` and, until now, fed by
-    /// nothing — so `saturated_for` was permanently `None` and an exhausted
-    /// worker pool could not appear in the paragraph at any threshold. The
-    /// permit is taken after dep resolution but before `ExecuteStart`, so a
-    /// target queued there shows up as neither an open `execute` span nor a
-    /// limits line: completely invisible.
+    /// An exhausted worker pool appears in the paragraph. The permit is taken
+    /// after dep resolution but before `ExecuteStart`, so a target queued there
+    /// has no open `execute` span. Without the `workers` limiter nothing shows
+    /// it.
     #[test]
     fn a_saturated_worker_pool_reaches_the_paragraph() {
         let s = state();
@@ -2918,11 +2806,9 @@ mod tests {
 
     /// Every report names the build that produced it.
     ///
-    /// These are read after the fact, against a tree that has moved on, and
-    /// often by someone who did not start the build. Which binary it was decides
-    /// whether a given fix is already in — so it has to be answerable from the
-    /// file rather than by asking, which is a round trip that has already cost a
-    /// diagnosis cycle.
+    /// A report is often read later, when the tree has changed, by someone who did
+    /// not start the build. The version tells them whether that binary already had
+    /// a given fix.
     #[test]
     fn the_paragraph_names_the_build() {
         let s = state();
@@ -2935,16 +2821,13 @@ mod tests {
         assert!(text.contains("no progress for"), "{text}");
     }
 
-    /// A frozen TUI swallows Ctrl-C (raw mode clears ISIG), so the paragraph must
-    /// name the escalation that does work instead of leaving it to be
-    /// rediscovered per incident.
+    /// Ctrl-C does nothing in a frozen TUI (raw mode clears ISIG), so the paragraph
+    /// must name the signal that works.
     ///
-    /// And it must name the *safe* escalation. `SIGQUIT` used to dump every
-    /// thread's stack unconditionally, which calls the unwinder and the allocator
-    /// from a signal handler and deadlocks a process interrupted inside `malloc`
-    /// (`src/diag.rs`). This paragraph is read by someone whose build is already
-    /// in trouble; advertising the half that can wedge it is the one thing it
-    /// must not do, and the claim went stale silently when the default changed.
+    /// It must not promise backtraces. A dump of every thread's stack calls the
+    /// unwinder and the allocator from a signal handler, and deadlocks a process
+    /// interrupted inside `malloc` (`src/diag.rs`). So it is off by default, and
+    /// the paragraph must not send the reader to it.
     #[test]
     fn the_paragraph_names_the_next_step() {
         let s = state();
@@ -2967,9 +2850,8 @@ mod tests {
         );
     }
 
-    /// The suppression is scoped to subprocesses. Many open remote-cache reads
-    /// with nothing moving is the case this whole feature exists for and must
-    /// fire at the ordinary threshold.
+    /// Only subprocesses get the longer clock. Many open remote-cache reads with
+    /// nothing moving must be reported at the ordinary threshold.
     #[test]
     fn suppression_does_not_hide_a_stalled_subsystem() {
         let s = state();
@@ -2979,10 +2861,9 @@ mod tests {
         assert!(s.evaluate(61_000, T).is_some());
     }
 
-    /// A wide fan-out of quiet subprocesses is as opaque as one: eight parallel
-    /// link steps emit exactly what eight wedged ones emit, which is nothing.
-    /// The count does not change what heph can see, so the whole fan-out is held
-    /// to the same longer clock — reported late, never silently exempted.
+    /// heph sees no more of many quiet subprocesses than of one: eight healthy
+    /// link steps and eight stuck ones all emit nothing. So many get the same
+    /// longer clock as one. They are reported late, but they are reported.
     #[test]
     fn a_wide_exec_fanout_is_held_to_the_longer_clock() {
         let s = state();
@@ -3018,8 +2899,8 @@ mod tests {
         }
     }
 
-    /// Bytes moving is progress even when no span opens or closes — a single
-    /// large transfer must not read as a stall.
+    /// Bytes moving is progress even when no span opens or closes. A single large
+    /// transfer must not read as a stall.
     #[test]
     fn does_not_fire_while_bytes_are_moving() {
         let s = state();
@@ -3055,8 +2936,8 @@ mod tests {
         );
     }
 
-    /// The oldest-open slot array must survive far more spans than it has slots
-    /// without losing the long-lived one. A ring buffer would have evicted it.
+    /// The slot array must take far more spans than it has slots without losing
+    /// the oldest open one. A ring buffer would evict it.
     #[test]
     fn oldest_open_survives_slot_pressure() {
         let s = state();
@@ -3074,9 +2955,9 @@ mod tests {
         );
     }
 
-    /// A duplicated `*End` must not wrap the counter. `progress.rs` documents a
-    /// real same-addr double-fire; unsigned arithmetic would print
-    /// `18446744073709551615 open` in the middle of the incident.
+    /// A duplicated `*End` must not wrap the counter. An event can fire twice for
+    /// one address (see `progress.rs`), and unsigned arithmetic would then print
+    /// `18446744073709551615 open`.
     #[test]
     fn open_count_never_wraps_on_unpaired_ends() {
         let s = state();
@@ -3089,8 +2970,8 @@ mod tests {
         assert_eq!(s.open_count(Op::Execute), 0);
     }
 
-    /// `Result` spans are unbounded — thousands are open at once on a deep graph —
-    /// so an age from a fixed slot array would be a guess. Report count only.
+    /// `Result` spans are unbounded: thousands are open at once on a deep graph. An
+    /// age from a fixed slot array would be a guess, so only the count is reported.
     #[test]
     fn result_spans_report_count_but_not_age() {
         let s = state();
@@ -3130,16 +3011,11 @@ mod tests {
         assert!(s.saturated(60_000).is_empty());
     }
 
-    /// A limiter sampled only from its own acquire path freezes exactly when it
-    /// matters.
-    ///
-    /// A stall report is rendered *because* nothing is acquiring any more, so
-    /// the last acquire-time reading is by definition stale. A real wedge
-    /// reported "workers saturated for 90s" from a stamp left behind when work
-    /// stopped, while zero `execute` spans were open — the pool was in fact
-    /// free, and the paragraph could not say so. Permits held means deadlocked
-    /// on the pool; permits free means wedged elsewhere. That is the whole
-    /// question at a stall, and the two must not look identical.
+    /// Nothing acquires during a stall, so the reading of the last acquire is out
+    /// of date. Without the live gauge, the paragraph says "workers saturated for
+    /// 90s" when the pool is in fact free. Permits held means a deadlock on the
+    /// pool, and permits free means that the build is stuck elsewhere, so the two
+    /// must not look the same.
     #[test]
     fn a_live_gauge_reports_the_present_not_the_last_acquire() {
         let s = state();
@@ -3158,8 +3034,8 @@ mod tests {
             vec![("workers", Duration::from_millis(47_000))]
         );
 
-        // Permits come back with no acquire to notice — the frozen reading would
-        // still claim saturation here.
+        // Permits come back and nothing acquires. The reading of the last acquire
+        // would still say "saturated" here.
         free.store(4, Ordering::Relaxed);
         assert!(
             s.saturated(60_000).is_empty(),
@@ -3178,8 +3054,8 @@ mod tests {
         );
     }
 
-    /// Without a gauge the old acquire-only behaviour is untouched, so a limiter
-    /// nobody has wired up cannot start reporting phantom saturation.
+    /// A limiter without a gauge reports only what its acquire path observed, so
+    /// one that nothing feeds never reports saturation.
     #[test]
     fn a_limiter_without_a_gauge_keeps_its_acquire_only_reading() {
         let s = state();
@@ -3209,10 +3085,9 @@ mod tests {
         );
     }
 
-    /// The paragraph must name the subsystem, the count and the age, and must not
-    /// use failure vocabulary — it lands in the CI log of every slow build, and a
-    /// processor grepping stderr for "error"/"failed" must not match a progress
-    /// notice.
+    /// The paragraph must name the subsystem, the count and the age. It must not use
+    /// the words of a failure: it can end up in the CI log of a slow build, and a
+    /// scanner that searches for "error" or "failed" must not match it.
     #[test]
     fn stall_paragraph_names_the_subsystem_without_failure_vocabulary() {
         let s = state();
@@ -3235,7 +3110,7 @@ mod tests {
         }
     }
 
-    /// With no dominant op, the paragraph offers the table and no theory.
+    /// With no dominant op, the paragraph has the table and no hypothesis.
     #[test]
     fn stall_paragraph_offers_no_theory_without_a_dominant_op() {
         let s = state();
@@ -3247,8 +3122,8 @@ mod tests {
         assert!(!text.contains("looks like"), "{text}");
     }
 
-    /// Wedged before any span opens — matching, or walking packages on a large
-    /// repo. Real phase, and silent if left uninstrumented.
+    /// A build can be stuck before any span opens: matching, or walking packages on
+    /// a large repo. The paragraph covers that too.
     #[test]
     fn stall_paragraph_covers_the_no_open_spans_phase() {
         let s = state();
@@ -3256,9 +3131,9 @@ mod tests {
         assert!(text.contains("still resolving targets"), "{text}");
     }
 
-    /// The log lands under the home dir's `diag/` — beside the `SIGQUIT` thread
-    /// dumps, which is where a reader chasing a hang already looks — and creates
-    /// that directory itself, since nothing else does before the first stall.
+    /// The log goes under the home dir's `diag/`, beside the `SIGQUIT` thread dumps.
+    /// It creates that directory itself, because nothing else does before the
+    /// first stall.
     #[test]
     fn stall_log_writes_under_the_home_diag_dir() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -3275,9 +3150,9 @@ mod tests {
         );
     }
 
-    /// Successive fires accumulate. The escalation sequence is the diagnostic —
-    /// "oldest 60s" then "oldest 512s" says wedged, where either alone says only
-    /// slow — so a truncating write would destroy the signal.
+    /// Successive reports accumulate. "oldest 60s" and then "oldest 512s" says that
+    /// the build is stuck, where either alone says only that it is slow. A write
+    /// that truncates would lose that.
     #[test]
     fn stall_log_appends_rather_than_truncating() {
         let home = tempfile::tempdir().expect("tempdir");

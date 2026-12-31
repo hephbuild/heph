@@ -1,8 +1,8 @@
 //! The codegen file index: which files a `copy` write-back put in the tree,
-//! with their content hash (spec: "Codegen file index").
+//! with their content hash.
 //!
-//! The split: **the managed `.gitignore` section says which paths are
-//! generated territory; the index says which bytes heph wrote there.**
+//! **The managed `.gitignore` section says which paths are generated
+//! territory. The index says which bytes heph wrote there.**
 //!
 //! # Vocabulary
 //!
@@ -55,7 +55,7 @@
 //!   the next load reads the whole index: a run globbing that many packages
 //!   probably globs most of them.
 //!
-//! This module is engine-independent. What is here so far:
+//! This module does not depend on the engine. Its parts:
 //!
 //! - [`section`]: the managed section compiled into a git-semantics matcher,
 //!   with point lookups and a walk-carry API, reporting which line matched.
@@ -71,17 +71,18 @@
 //!   snapshot state behind a swap-only lock, the reload single-flight, and
 //!   the compiled section keyed by the root `.gitignore`.
 //! - [`lookup`]: `Snapshot::status`, what one path is (`Generated`,
-//!   `Released`, `Modified`, `Source`), read-only (J6).
-//! - [`write`]: a `copy` write-back's protocol around the engine's
-//!   byte-mover: step 1 without a lock, steps 2 and 4 under the target's
-//!   codegen lock, and a command's settling of pending rows.
+//!   `Released`, `Modified`, `Source`). It never writes.
+//! - [`write`]: a `copy` write-back's protocol around the engine code that
+//!   writes the files. The check for work takes no lock. Marking rows pending
+//!   and settling them happen under the target's codegen lock. A command
+//!   settles the pending rows of a crashed write-back here too.
 //! - [`import`]: `heph tool codegen import`'s scan of the older heph's xattrs,
 //!   and its create-or-merge into the db.
 //!
 //! Locking: walk does not depend on `hlock` (it pulls in `plugin` and
 //! `core`). The engine takes the flocks at [`CodegenLockPaths`] with `hlock`'s
-//! async, cancellable acquire and hands the guard over type-erased in a
-//! [`TargetLockGuard`] / [`ImportLockGuard`]; an index call that needs a lock
+//! async, cancellable acquire. It hands the guard over type-erased in a
+//! [`TargetLockGuard`] / [`ImportLockGuard`]. An index call that needs a lock
 //! takes one of those, so the guard lives exactly as long as the job holding it.
 
 pub mod commands;
@@ -118,7 +119,7 @@ use std::any::Any;
 /// Proof, by construction, that the caller holds one target's codegen lock
 /// (`CodegenLockPaths::target(addr)`): it wraps the `hlock` guard, which is
 /// released when this is dropped. Moved into the blocking job that runs a
-/// write-back's steps 2–4.
+/// write-back, from marking its rows pending to settling them.
 pub struct TargetLockGuard {
     addr: String,
     _guard: Box<dyn Any + Send>,

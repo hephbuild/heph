@@ -1,12 +1,12 @@
 //! The JSON form of a target's [`TargetMeta`] (`doc`, `params`, `attach`,
-//! `endpoints`), shared by `query --json`'s opt-in fields and `inspect file`'s
-//! rows, so the two print one shape (docs/ATTACH.md).
+//! `endpoints`). The opt-in fields of `query --json` and the rows of
+//! `inspect file` share it, so the two print one shape. See `docs/ATTACH.md`.
 
 use hattach::{Doc, TargetMeta};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-/// A target's doc: its title and the body under it (D11).
+/// A target's doc: its title and the body under it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
 pub struct DocView {
     /// The first line: what a lens or a completion shows.

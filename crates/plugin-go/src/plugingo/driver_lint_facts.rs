@@ -1,19 +1,18 @@
-//! `go.lint_facts` — the facts of a package nobody lints (D12, A15).
+//! `go.lint_facts`: the facts of a package that is not linted.
 //!
 //! A linted package's `_lint-analyze` target writes its facts for its
-//! importers. Everything else an analyzed package imports — third-party
-//! modules, first-party packages in a module with no golangci config — gets a
-//! `_lint-facts` target of this driver instead: the same heph-govet, in
-//! facts-only mode (`-heph-facts-only=1`), running the fixed fact-producer
-//! set under golangci-lint's default config. It writes `lint.facts` and
-//! nothing else: no report, no labels, and no config input. The standard
-//! library's facts come from one `go.lint_std_facts` target per variant
-//! instead (`driver_lint_std_facts`).
+//! importers. An analyzed package also imports packages that are not linted:
+//! third-party modules, and first-party packages in a module with no golangci
+//! config. Each of those gets a `_lint-facts` target of this driver. It runs
+//! the same heph-govet in facts-only mode (`-heph-facts-only=1`), with the
+//! fixed fact-producer set under golangci-lint's default config. It writes
+//! `lint.facts` and nothing else: no report, no labels, and no config input.
+//! The standard library's facts come from one `go.lint_std_facts` target per
+//! variant instead (`driver_lint_std_facts`).
 //!
-//! The config is not an input **by construction**: the spec has no `config`
-//! field and no `report` output, so a `.golangci.yml` edit cannot move a
-//! `_lint-facts` key (A15). That is why this is its own driver rather than a
-//! mode of `go.lint`.
+//! The spec has no `config` field and no `report` output, so an edit of
+//! `.golangci.yml` cannot move a `_lint-facts` key. That is why this is its
+//! own driver and not a mode of `go.lint`.
 //!
 //! Sources: the `.go` files staged as the default dep group, as `go.lint`
 //! does.
@@ -143,8 +142,8 @@ struct GoLintFactsDef {
 /// Bump to invalidate every cached `go.lint_facts` result when the cfg shape
 /// or the run changes in a way the inputs do not capture.
 ///
-/// 2: std mode left for `go.lint_std_facts`; std imports' facts are read from
-/// its directory (`std_facts_imports`).
+/// 2: the driver has no std mode. The facts of std imports are read from the
+/// directory that `go.lint_std_facts` writes (`std_facts_imports`).
 const GO_LINT_FACTS_FORMAT_VERSION: u32 = 2;
 
 impl Hash for GoLintFactsDef {
@@ -163,7 +162,7 @@ impl Hash for GoLintFactsDef {
         self.run_go.hash(state);
         hash_sorted(&self.std_facts_imports, state);
         // Sources, archives, dep facts and the govet binary arrive as hashed
-        // inputs. No golangci config, anywhere (A15).
+        // inputs. No golangci config reaches the key.
     }
 }
 
@@ -567,8 +566,8 @@ mod tests {
         );
     }
 
-    /// The std mode is gone: a toolchain or std file names are refused, and
-    /// no toolchain is staged.
+    /// `go.lint_std_facts` handles the standard library, so this driver refuses
+    /// a toolchain version or std file names, and stages no toolchain.
     #[tokio::test]
     async fn no_std_mode() {
         for (k, v) in [
@@ -586,7 +585,7 @@ mod tests {
     }
 
     /// The spec has no config field and no report: an unknown `config` key is
-    /// a parse error, so a `.golangci.yml` cannot reach the key (A15).
+    /// a parse error, so a `.golangci.yml` cannot reach the key.
     #[tokio::test]
     async fn spec_refuses_a_config() {
         let mut s = spec(&[]);
@@ -710,9 +709,9 @@ mod tests {
         }
     }
 
-    /// A dependency's failed facts run names the import it was computing
-    /// facts for and its own address, the one to pass to `heph inspect
-    /// failure`; it used to say only "heph-govet failed".
+    /// A dependency's failed facts run names the import it computes facts for
+    /// and its own address, which the user passes to `heph inspect failure`.
+    /// "heph-govet failed" alone does not say which target to look at.
     #[tokio::test]
     async fn a_failed_facts_run_names_the_import_and_its_target() {
         use crate::plugingo::deps::{dep_origin, ordered_dep_origin};

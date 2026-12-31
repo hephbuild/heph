@@ -1,72 +1,75 @@
-//! Build-progress event stream types emitted by the engine core and consumed by
-//! the TUI + telemetry. Shared here (the lowest crate) so neither consumer needs
-//! to depend on the engine.
+//! The build events that the engine emits and that the TUI and telemetry read.
+//! They live in the lowest crate so that no consumer depends on the engine.
 //!
-//! Events are serde-serializable. Most carry the target address as a `String`
-//! (`//pkg:name`). A failure's end ([`BuildEventKind::ResultEnd`]'s `addr`,
+//! Most events carry the target address as a `String` (`//pkg:name`). The end
+//! of a failure ([`BuildEventKind::ResultEnd`]'s `addr`,
 //! [`BuildEventKind::FileFailed`]'s `entry`) carries the typed [`Addr`]
-//! instead, so a consumer keying failures by target (the line backend's
-//! printed set, `run --json`) never parses the address back: it is the same
-//! canonical string on the wire, written and read by `Addr`'s own serde, so
-//! the JSON is unchanged and a frame from any host decodes. The server (engine)
-//! stamps every event with a wall-clock timestamp at emit time (`at_unix_ms`).
-//! The `emit_scope` helper that pairs Start/End events lives in the engine (it
-//! needs the engine's `RequestState`).
+//! instead. A consumer that keys failures by target (the line backend's
+//! printed set, `run --json`) then never parses the address back. On the wire
+//! both are the same canonical string.
+//!
+//! The engine stamps every event with a wall-clock time when it emits the event
+//! (`at_unix_ms`). The `emit_scope` helper that pairs Start and End events is in
+//! the engine, because it needs the engine's `RequestState`.
 //!
 //! # This is an on-disk format
 //!
 //! Every heph process records its session to `~/.heph/sessions/<id>/events.ndjson`
-//! (`crates/tui/src/tui/session/`), and a viewer from a **different heph version**
-//! reads it back: `heph session show|attach` of a run started by an older or newer
-//! binary. Each line is a record envelope `{at_unix_ms, kind?, session?}` whose
-//! `kind` is a [`BuildEventKind`] as serde has it. Session-only
-//! records (log lines, the final exit, truncation) live under the envelope's
-//! `session` key, never as `BuildEventKind` variants: they are not build events,
-//! and a plugin hook must never receive one. The reader skips a line it cannot
-//! decode and carries on, counting it.
+//! (`crates/tui/src/tui/session/`). A viewer from a **different heph version**
+//! can read it: `heph session show|attach` works on a run that an older or newer
+//! binary started. Each line is a record envelope `{at_unix_ms, kind?, session?}`
+//! whose `kind` is a [`BuildEventKind`] as serde writes it.
 //!
-//! A loaded plugin's hook gets each event as a message of the plugin protocol
-//! instead (`crates/plugin-abi/src/convert/event.rs`), which has rules of its own.
+//! Session-only records (log lines, the final exit, truncation) are under the
+//! envelope's `session` key. They are never `BuildEventKind` variants, because
+//! they are not build events and a plugin hook must never receive one. The
+//! reader skips a line that it cannot decode, counts it, and reads on.
 //!
-//! So, when changing anything here:
+//! The hook of a loaded plugin gets each event as a message of the plugin
+//! protocol instead (`crates/plugin-abi/src/convert/event.rs`), which has its
+//! own rules.
 //!
-//! - **Never change an existing field's type or remove one.** Add new fields
-//!   alongside, each `#[serde(default)]` — a bare `Option<T>` is *not*
-//!   absent-tolerant under `serde_derive`; a missing key is an error without it.
-//!   Unknown fields are already ignored on the way in (no
+//! So, when you change anything here:
+//!
+//! - **Never change the type of an existing field, and never remove one.** Add
+//!   a new field beside it, with `#[serde(default)]`. Without that attribute a
+//!   missing key can be an error. Unknown fields are ignored (there is no
 //!   `deny_unknown_fields`), so an older heph reads a newer one's session.
 //! - **New variants are safe** only because of [`BuildEventKind::Unknown`]'s
 //!   `#[serde(other)]`. Do not remove it.
-//! - **Renaming a variant is a break**, not a refactor: the name *is* the `type`
-//!   tag in the file. An old reader decodes the renamed variant as `Unknown`
-//!   and silently loses that event. `RequestConfig` was renamed
-//!   from `MaxWorkers` deliberately, pre-1.0, with that cost accepted.
+//! - **Renaming a variant breaks the format**: the name *is* the `type` tag in
+//!   the file. An old reader decodes the renamed variant as `Unknown` and
+//!   silently loses that event.
 //!
 //! # Counting cache hits
 //!
-//! The four tier events — [`LocalCacheHit`](BuildEventKind::LocalCacheHit),
+//! Four events say what each cache *tier* answered:
+//! [`LocalCacheHit`](BuildEventKind::LocalCacheHit),
 //! [`LocalCacheMiss`](BuildEventKind::LocalCacheMiss),
-//! [`RemoteCacheHit`](BuildEventKind::RemoteCacheHit),
-//! [`RemoteCacheMiss`](BuildEventKind::RemoteCacheMiss) — say what each cache
-//! *tier* answered, and one target produces several of them: a remote hit is a
-//! `LocalCacheMiss` then a `RemoteCacheHit`, a full miss is a `LocalCacheMiss`
-//! then a `RemoteCacheMiss`. They are for timelines and tier statistics.
-//! **Never fold them into a hit count or a hit rate**: doing so counts every
+//! [`RemoteCacheHit`](BuildEventKind::RemoteCacheHit) and
+//! [`RemoteCacheMiss`](BuildEventKind::RemoteCacheMiss). One target produces
+//! several of them. A remote hit is a `LocalCacheMiss` then a `RemoteCacheHit`.
+//! A full miss is a `LocalCacheMiss` then a `RemoteCacheMiss`. They are for
+//! timelines and tier statistics.
+//! **Never compute a hit count or a hit rate from them**: that counts every
 //! remote hit as a miss and every full miss twice.
+//!
 //! [`RemoteCacheSkipped`](BuildEventKind::RemoteCacheSkipped) (a tier that was
 //! not asked) and the
 //! [`RemoteCacheCredentialWaitStart`](BuildEventKind::RemoteCacheCredentialWaitStart)
-//! / `End` pair do not count as hits or misses either: the target's own
-//! outcome is still its `CacheOutcome`.
+//! / `End` pair do not count as hits or misses either. The outcome of the
+//! target is still its `CacheOutcome`.
 //!
-//! Per-target numbers come from [`CacheOutcome`](BuildEventKind::CacheOutcome)
-//! (at most one per cacheable addr per request; none when the resolution fails
-//! before it settles — cancellation, a lock or local mirror error) and
-//! [`CacheHitRebuilt`](BuildEventKind::CacheHitRebuilt) (a hit taken back), and
-//! nothing else. [`CacheCounts`] is that fold; every surface heph ships (the
-//! TUI, the CI report, telemetry) uses it, and a hook should too.
-//! Local hits + remote hits + misses is the number of cacheable targets the
-//! request resolved.
+//! Per-target numbers come from two events only:
+//!
+//! - [`CacheOutcome`](BuildEventKind::CacheOutcome): at most one per cacheable
+//!   addr per request. There is none when the resolution fails before it
+//!   settles (cancellation, a lock error or a local mirror error).
+//! - [`CacheHitRebuilt`](BuildEventKind::CacheHitRebuilt): a hit taken back.
+//!
+//! [`CacheCounts`] computes the numbers from them. The TUI, the CI report and
+//! telemetry use it, and a hook should too. Local hits + remote hits + misses
+//! is the number of cacheable targets that the request resolved.
 //!
 //! A hook sees every request on its engine, so a process that runs two
 //! requests sees an outcome for the same addr in each.
@@ -74,11 +77,11 @@
 //! ## Stale misses
 //!
 //! A local entry whose declared host path is gone (a collected
-//! `/nix/store` path) is a [`Miss`](CacheOutcomeKind::Miss), counted like any
-//! other, and the target re-runs. Its `CacheOutcome` carries
-//! `stale_host_path`, the path found gone: **that field is the stable machine
-//! signal** for a stale miss. `reason` says the same for a human, and its
-//! wording may change; match on the field, not the text.
+//! `/nix/store` path) is a [`Miss`](CacheOutcomeKind::Miss). It is counted like
+//! any other miss, and the target runs again. Its `CacheOutcome` carries the
+//! missing path in `stale_host_path`: **that field is the stable machine
+//! signal** for a stale miss. `reason` says the same for a person, and its
+//! wording may change. Match on the field, not on the text.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -86,7 +89,7 @@ use std::collections::BTreeMap;
 use crate::capacity::Unit;
 pub use hmodel::htaddr::Addr;
 
-/// The compact failure record that rides failing events (see
+/// The compact failure record that failing events carry (see
 /// [`crate::failure`]).
 pub use crate::failure::{
     CAUSE_CAP, CAUSES_CAP, ExitData, FailedIn, FailureRecord, LogRef, RECORD_CAP, TookDownData,
@@ -103,8 +106,9 @@ pub fn display_amount(unit: Unit, amount: u64) -> String {
     }
 }
 
-/// The unit of `pool` as a `RequestConfig`'s `units` names it; a pool it
-/// does not name (a host that predates `units`) has its default unit: a builtin's own, else `count`.
+/// The unit of `pool` as a `RequestConfig`'s `units` names it. A pool that it
+/// does not name (a host that predates `units`) has its default unit: a
+/// builtin pool's own, else `count`.
 pub fn unit_of(units: &BTreeMap<String, String>, pool: &str) -> Unit {
     units
         .get(pool)
@@ -141,16 +145,17 @@ pub fn clamp_text(
 
 /// The text of an admission-wait row, after its `⧗`:
 /// `//a:b waits for cpu 4 (2 free, 41s)`. `waited` is the elapsed time as the
-/// renderer spells it; `unit` is `pool`'s. A waiter that fits what is free and
-/// is held back for the oldest one (`yielding_to`, with the unit of *its*
-/// pool, which need not be `pool`) says so:
-/// `//a:b waits for cpu 1 (3 free, yielding to a cpu 8 run, 41s)`.
+/// renderer spells it, and `unit` is `pool`'s.
 ///
-/// The event's `ahead` is not shown: admission is not FIFO, so a count of
-/// older waiters frozen when the notice fired is no queue position, and it
-/// is never updated.
-/// With removals pending (`removals_pending` above 0, only ever set on a
-/// `sandbox` wait), the cause is named:
+/// A waiter can fit what is free and still be held back for the oldest one.
+/// Then `yielding_to` is set, with the unit of *its* pool, which need not be
+/// `pool`: `//a:b waits for cpu 1 (3 free, yielding to a cpu 8 run, 41s)`.
+///
+/// The event's `ahead` is not shown. Admission is not FIFO, so the number of
+/// older waiters is not a position in a queue, and it is never updated.
+///
+/// `removals_pending` is set only on a `sandbox` wait. Above 0, the text names
+/// the cause:
 /// `… — cleanup is behind: 3 removals pending`.
 #[expect(
     clippy::too_many_arguments,
@@ -182,9 +187,8 @@ pub fn admission_wait_text(
     )
 }
 
-/// The pieces [`admission_wait_text`] joins, for a renderer that lays them
-/// out apart (the TUI's PHASE and LAST LINE columns) instead of reparsing
-/// the joined text.
+/// The pieces that [`admission_wait_text`] joins, for a renderer that shows
+/// them apart (the TUI's PHASE and LAST LINE columns).
 #[derive(Debug, Clone, Copy)]
 pub struct AdmissionWaitWords<'a> {
     pub pool: &'a str,
@@ -239,11 +243,11 @@ pub struct BuildEvent {
     /// Server-stamped at emit time (`SystemTime::now()` since epoch, milliseconds).
     pub at_unix_ms: u64,
     pub kind: BuildEventKind,
-    /// Set on every event emitted under a remote cache credential's first
-    /// fetch (the build of its tools, D30): the work belongs to the fetch,
+    /// Set on every event emitted under the first fetch of a remote cache's
+    /// credential (the build of its tools). That work belongs to the fetch,
     /// not to the targets the user asked for. A target that fails there and
     /// fails the run is announced again without it, as the run's own failure.
-    /// `None` for everything else, and from a host that predates it; left off
+    /// `None` for everything else, and from a host that predates it. Left off
     /// the wire when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch: Option<FetchScope>,
@@ -262,12 +266,8 @@ pub enum BuildEventKind {
     /// Declares how this request is configured. Emitted once at the start of a
     /// `result` batch.
     ///
-    /// This is the one-shot "here is how the build is set up" announcement, and
-    /// the home for anything a consumer would otherwise have to *discover* about
-    /// the run. It was `MaxWorkers { count }` until it grew a second field and
-    /// the name started lying; further request-level configuration (which caches
-    /// are wired up, whether they are read-only) belongs here rather than in new
-    /// variants.
+    /// Put further configuration of the request here (which caches are set up,
+    /// whether they are read-only), not in a new variant.
     RequestConfig {
         /// The cpu capacity, in CPUs (rounded up): how many CPUs the running
         /// targets may reserve at once. Lets a client render a fixed
@@ -275,39 +275,32 @@ pub enum BuildEventKind {
         max_workers: usize,
         /// Whether this request stops at the first target failure.
         ///
-        /// On the stream because a consumer must not have to guess it. The GHA
-        /// hook previously scanned `std::env::args()` for `--fail-fast`, which is
-        /// wrong twice over: a plugin is handed what it needs rather than reading
-        /// the ambient environment — it may not even share the host's process —
-        /// and a naive argv scan false-positives on a flag *value* that happens
-        /// to look like the flag (`--define X=--ff`).
+        /// A consumer cannot work this out from `std::env::args()`. A plugin
+        /// may not share the host's process, and a scan of the arguments also
+        /// matches a flag *value* that looks like the flag (`--define X=--ff`).
         ///
-        /// It matters to a report because a one-failure summary under fail-fast
-        /// reads as "one thing is broken" when the truth is "we stopped looking".
+        /// A report needs it: under fail-fast, one failure means that heph
+        /// stopped there, not that only one thing is broken.
         fail_fast: bool,
         /// Whether this run was asked to ignore carried-over scratch state
         /// (`--no-scratch`). Scratch caches are still resolved, locked, created
-        /// and announced through their environment variables — only the stored
+        /// and announced through their environment variables. Only the stored
         /// contents are withheld, so every target that uses one runs cold.
         ///
-        /// On the stream because it explains *two* anomalies a consumer would
-        /// otherwise have to guess at: a build that is inexplicably slow, and a
-        /// report showing no cache reuse. A summary saying "0 cached" with no
-        /// cause reads like a cache outage rather than a deliberate audit.
+        /// It lets a consumer explain a slow build and a report with no cache
+        /// reuse, which otherwise look like a cache outage.
         ///
-        /// Phrased negatively on purpose. `#[serde(default)]` fills a missing
-        /// key with `false`, and for a frame from a host older than this field
-        /// the true answer *is* "not disabled" — scratch was on. The positive
-        /// spelling (`scratch_enabled`) would default those same frames to
-        /// "scratch was off", which is both wrong and alarming.
+        /// The name is negative because `#[serde(default)]` fills a missing key
+        /// with `false`. That is the true answer for a host older than this
+        /// field: scratch was on. A `scratch_enabled` field would say of those
+        /// hosts that scratch was off.
         #[serde(default)]
         scratch_disabled: bool,
         /// Every admission pool and its capacity, in the base of the pool's
         /// unit (micro-CPUs for `cpu`, bytes, a count). `None` (`null` on the
-        /// wire) is an **unbounded** pool: a custom pool declared with no
-        /// value, or `memory` when the host's could not be read — every
-        /// request is granted at once. Empty from a host that predates
-        /// resources.
+        /// wire) is an **unbounded** pool, which grants every request at once:
+        /// a custom pool declared with no value, or `memory` when the host's
+        /// could not be read. Empty from a host that predates resources.
         #[serde(default)]
         resources: BTreeMap<String, Option<u64>>,
         /// Every pool in `resources` and its unit's name (`count`, `cpu`,
@@ -317,10 +310,10 @@ pub enum BuildEventKind {
         #[serde(default)]
         units: BTreeMap<String, String>,
     },
-    /// Incremental notice of matched top-level targets. `addrs` are newly
-    /// matched addresses to add to the set; `complete` is false while the
-    /// matcher is still resolving (client renders a provisional `X / ~N`) and
-    /// true on the final event once the full set is known (drops the `~`).
+    /// Incremental notice of matched top-level targets. `addrs` are the newly
+    /// matched addresses to add to the set. `complete` is false while the
+    /// matcher still resolves (a client renders a provisional `X / ~N`), and
+    /// true on the final event, when the full set is known (no `~`).
     Matched {
         addrs: Vec<String>,
         complete: bool,
@@ -329,8 +322,8 @@ pub enum BuildEventKind {
     /// without it, so the matched set may be missing targets. Emitted once, at
     /// the end of a command whose walk skipped something.
     ///
-    /// Every field defaults, so a frame from a host that trims this down still
-    /// decodes; a consumer older than the variant decodes it as `Unknown`.
+    /// Every field defaults, so a frame from a host that leaves some out still
+    /// decodes. A consumer older than the variant decodes it as `Unknown`.
     SelectionIncomplete {
         /// Exact number of distinct things skipped: targets, packages and
         /// provider listings, across every group.
@@ -340,9 +333,9 @@ pub enum BuildEventKind {
         groups: Vec<SelectionGap>,
     },
     /// The selection matched families (targets with a required param and
-    /// no value for it) and skipped them, unbuilt: the summary's `N families
-    /// skipped`. Emitted once, after the matched set is final, only when
-    /// some were. An older consumer decodes it as `Unknown`.
+    /// no value for it) and did not build them: the summary's `N families
+    /// skipped`. Emitted once, after the matched set is final, and only when
+    /// there were some. An older consumer decodes it as `Unknown`.
     FamiliesSkipped {
         #[serde(default)]
         count: usize,
@@ -350,18 +343,19 @@ pub enum BuildEventKind {
     ResultStart {
         addr: String,
     },
-    /// What a finished target produced, by output group: sent right before
-    /// the successful `ResultEnd` of a target that ran. Every output group
-    /// the run produced, not only the ones this request asked for; log and
-    /// support files are not outputs and are left out. Not sent for a cache
-    /// hit (a warm build pays nothing for it; a consumer reads a hit's
-    /// groups from `Engine::output_listing`), for a failure, nor to a request
-    /// nobody listens to.
+    /// What a finished target produced, by output group. Sent right before
+    /// the successful `ResultEnd` of a target that ran. It holds every output
+    /// group that the run produced, not only the ones this request asked for.
+    /// Log and support files are not outputs and are left out.
     ///
-    /// Per-file rows are not here: an artifact is a group's packed tree, and
-    /// listing it reads the cache entry, which a consumer asks for off its
-    /// render path (`Engine::output_listing`). An older consumer reads it as
-    /// [`BuildEventKind::Unknown`].
+    /// Not sent for a cache hit, so that a warm build pays nothing for it: a
+    /// consumer reads a hit's groups from `Engine::output_listing`. Not sent
+    /// for a failure either, nor to a request that nobody listens to.
+    ///
+    /// It has no row per file. An artifact is a group's packed tree, and
+    /// listing it reads the cache entry. A consumer asks for that outside its
+    /// render path (`Engine::output_listing`). An older consumer reads the
+    /// event as [`BuildEventKind::Unknown`].
     ResultOutputs {
         addr: String,
         #[serde(default)]
@@ -369,18 +363,16 @@ pub enum BuildEventKind {
     },
     ResultEnd {
         /// The target, typed: the canonical `//pkg:name@args` string on the
-        /// wire, as every host has written it, decoded by `Addr`'s own
-        /// `Deserialize` (see the module docs).
+        /// wire (see the module docs).
         addr: Addr,
-        /// The failure, flattened by `format!("{e:#}")` — the whole cause chain
-        /// on one line. Unchanged in type and meaning; the fields below add
-        /// structure alongside it rather than replacing it, because retyping
-        /// this field would break a version-skewed plugin (see the module docs).
+        /// The failure, flattened by `format!("{e:#}")`: the whole cause chain
+        /// on one line. The fields below give the same failure as structure.
+        /// They stand beside this field because another heph version could not
+        /// read it with another type (see the module docs).
         error: Option<String>,
-        /// Set when this target failed *only* because a dependency did, naming
-        /// the root. Lets a consumer separate the one thing a human has to fix
-        /// from the collateral cone — which at 20k targets can be thousands of
-        /// targets reporting the same underlying failure.
+        /// Set when this target failed *only* because a dependency did: it
+        /// names the root. A consumer can then separate the one failure to fix
+        /// from the targets that report it too, which can be thousands.
         ///
         /// On a `cancelled` end, the target it waited for when the stop came.
         #[serde(default)]
@@ -388,20 +380,20 @@ pub enum BuildEventKind {
         /// The workspace-relative source file a provider reported as not
         /// evaluating (e.g. `d/BUILD`), when it is why this target failed. A
         /// path never goes in an address field. Two shapes carry it:
-        /// - beside `upstream_of`, which stays the address that led into the
-        ///   file: a target the file took down;
-        /// - on a `duplicate` end with no `upstream_of`: a target in that
-        ///   file, whose `FileFailed` was announced through another address
-        ///   (or through this one). The target was skipped because of its
-        ///   own file; it is neither a root nor a second box.
+        /// - beside `upstream_of`, for a target that failed because of the
+        ///   file. `upstream_of` is then the address that led into the file;
+        /// - on a `duplicate` end with no `upstream_of`, for a target in that
+        ///   file. The file's `FileFailed` was announced through this address
+        ///   or another one. The target was skipped because of its own file:
+        ///   it is not a root and gets no box of its own.
         ///
         /// `None` from a host that predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         upstream_file: Option<String>,
         /// On a culprit's own failure: the shortest path from a requested
-        /// target to it, inclusive (`[addr]` when it was itself requested),
-        /// ties broken by address byte order. A skipped end never carries
-        /// one (it names its root in `upstream_of`): a path per skipped
+        /// target to it, inclusive (`[addr]` when it was itself requested).
+        /// Address byte order breaks a tie. A skipped end never carries one
+        /// and names its root in `upstream_of` instead: a path per skipped
         /// target would grow the stream by skipped × depth. Empty from a host
         /// that predates it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -409,23 +401,21 @@ pub enum BuildEventKind {
         /// The process's exit status as the OS reported it (e.g. `exit status:
         /// 1`), when the failure was a subprocess.
         ///
-        /// A string, not an `i32`, because a string is what the engine actually
-        /// has: `ProcessFailed::status` is already formatted. Parsing an integer
-        /// back out of it in a consumer would be the same guesswork this field
-        /// exists to remove.
+        /// A string, because the engine has only the formatted text
+        /// (`ProcessFailed::status`). Do not parse a number out of it: read
+        /// `exit_code`.
         #[serde(default)]
         exit_status: Option<String>,
-        /// The code the process exited with, when the driver reported its
-        /// status structured: what `heph run --json` reports as `exit_code`,
-        /// read here rather than parsed out of `exit_status`. `None` for a
+        /// The code the process exited with, when the driver reported it as a
+        /// number. `heph run --json` reports it as `exit_code`. `None` for a
         /// signal, for a status only known as text, and from a host that
         /// predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
         /// The last lines of the target's process log, from a host that
         /// predates [`failure`](Self::ResultEnd::failure). This host always
-        /// sends `None`: the log is referenced from `failure.log`
-        /// ([`LogRef`]), and its tail is read from the file it names.
+        /// sends `None`: `failure.log` ([`LogRef`]) names the log file, and a
+        /// consumer reads the tail from there.
         #[serde(default)]
         log_tail: Option<LogTailData>,
         /// Set when the target failed because its run outlasted its `timeout`,
@@ -434,42 +424,41 @@ pub enum BuildEventKind {
         #[serde(default)]
         timed_out: Option<TimedOutData>,
         /// Set when `error` is a stop, not a failure: the request was
-        /// cancelled (Ctrl-C) while this target ran, or it failed only
-        /// because a cancelled one did. A consumer counts it in neither the
-        /// failed nor the roots. Absent (false) from a host that predates it,
-        /// which reported a stop as a root failure.
+        /// cancelled (Ctrl-C) while this target ran, or the target failed only
+        /// because a cancelled one did. A consumer counts it neither as failed
+        /// nor as a root. Absent (false) from a host that predates it, which
+        /// reported a stop as a root failure.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancelled: bool,
         /// Set on a culprit's own failed end when another end (or a
         /// [`BuildEventKind::FileFailed`]) already announced the same
-        /// culprit: this scope lost the claim. It still closes the target's
-        /// row, but a consumer neither boxes it nor counts it as a failure
-        /// (one box per culprit). Absent (false) from a host that predates
-        /// it, and on every skipped, cancelled or successful end.
+        /// culprit. It still closes the target's row, but a consumer draws no
+        /// box for it and does not count it as a failure: there is one box per
+        /// culprit. Absent (false) from a host that predates it, and on every
+        /// skipped, cancelled or successful end, except as below.
         ///
         /// Set together with `cancelled` on the end of a target that was
-        /// started and never built: only for a query to look at what needs
-        /// it, or for something that was dropped before it was done, and
-        /// nobody built it after that. It closes the row, and a consumer
-        /// counts it as nothing, not even as stopped.
+        /// started and never built. Either a query only looked at what needs
+        /// it, or the work that started it was dropped, and nobody built it
+        /// after that. It closes the row, and a consumer counts it as nothing,
+        /// not even as stopped.
         ///
-        /// Not skew-safe in the other direction: a consumer that predates
-        /// it reads a duplicate end as one more failure and double-counts
-        /// the culprit. The CI-report plugin therefore ships with the host it reads
-        /// (`docs/GHA_REPORTING.md`, §7.1).
+        /// A consumer that predates the field reads a duplicate end as one
+        /// more failure and counts the culprit twice. The CI-report plugin
+        /// therefore ships with the host it reads.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         duplicate: bool,
-        /// What the failed run left behind and where to read it: the rows the
-        /// failure box ends with, so a consumer printing the failure as it
-        /// happens prints them too. Only on a failure; `None` from a host that
-        /// predates it.
+        /// What the failed run left behind and where to read it: the last rows
+        /// of the failure box. A consumer that prints the failure as it happens
+        /// prints them too. Only on a failure. `None` from a host that predates
+        /// it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         left_behind: Option<Box<LeftBehindData>>,
-        /// The culprit's compacted record (D5): what every renderer draws
-        /// its box from, scrubbed and within its caps, the log by reference
-        /// ([`LogRef`]). Only on a culprit's own announcing end; a skipped,
-        /// duplicate, cancelled or successful end carries none. The fields
-        /// above stay filled beside it, for a consumer that predates it.
+        /// The culprit's compact record, from which every renderer draws its
+        /// box. It is scrubbed and within its caps, and it names the log
+        /// ([`LogRef`]) without holding it. Only on the end that announces the
+        /// culprit: a skipped, duplicate, cancelled or successful end carries
+        /// none. The fields above stay filled for a consumer that predates it.
         /// `None` from a host that predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure: Option<Box<FailureRecord>>,
@@ -489,11 +478,10 @@ pub enum BuildEventKind {
         /// resources: such a target counts as one CPU.
         #[serde(default)]
         reserved: Option<BTreeMap<String, u64>>,
-        /// How long the target waited for admission, in milliseconds — set
-        /// for every admitted run, so a wait under the `AdmissionWait*`
-        /// notice threshold is still answerable from the stream. `None`
-        /// from a host that predates it, and for a run that reserved nothing
-        /// (an entrypoint).
+        /// How long the target waited for admission, in milliseconds. Set for
+        /// every admitted run, because a wait under the notice threshold sends
+        /// no `AdmissionWait*` event. `None` from a host that predates it, and
+        /// for a run that reserved nothing (an entrypoint).
         #[serde(default)]
         queued_ms: Option<u64>,
         /// How the run was admitted: on arrival, as the oldest waiter, or
@@ -503,21 +491,21 @@ pub enum BuildEventKind {
         /// Treat [`AdmittedKind::Unknown`] like `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admitted: Option<AdmittedKind>,
-        /// The output group names the target declares, in declaration order:
-        /// what it will write, before it has. Empty from a host that predates
-        /// it, and for a target that declares no output.
+        /// The names of the output groups that the target declares, in
+        /// declaration order. Empty from a host that predates it, and for a
+        /// target that declares no output.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         output_groups: Vec<String>,
         /// The driver does not stream its log (`Driver::streams_log`): it
         /// returns its log when the run ends, and may write nothing to the
         /// run's writers before. A reader says "this target's driver does
         /// not stream its log" while no byte has arrived.
-        /// Diagnostics only; false from a host that predates it.
+        /// Diagnostics only. False from a host that predates it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         log_not_streamed: bool,
     },
     /// `None` in `error` means that it succeeded, here and in the `*End` of
-    /// every cache step: a run that was stopped has one.
+    /// every cache step. A run that was stopped has an `error`.
     ExecuteEnd {
         addr: String,
         error: Option<String>,
@@ -528,42 +516,44 @@ pub enum BuildEventKind {
         addr: String,
     },
     /// The local tier did not have the revision. A **tier event, not a target
-    /// outcome**: the target may still hit the remote tier right after, so a
-    /// hit rate folded from this counts every remote hit as a miss. Count
+    /// outcome**: the target may still hit the remote tier right after. A hit
+    /// rate computed from this event counts every remote hit as a miss. Count
     /// targets with [`CacheOutcome`](Self::CacheOutcome).
     LocalCacheMiss {
         addr: String,
     },
-    /// The final cache outcome of one cacheable target: at most one per
+    /// The final cache outcome of one cacheable target. There is at most one per
     /// cacheable addr per request, whatever output variants of it the request
-    /// resolved — none when the resolution fails before it settles
-    /// (cancellation, a lock or local mirror error). Not emitted
-    /// for a target that could not hit — caching off, `--force`,
-    /// `--no-scratch`, a shell — nor for the engine's hash-only nested
-    /// recomputes. See the module docs ("Counting cache hits").
+    /// resolved. There is none when the resolution fails before it settles
+    /// (cancellation, a lock error or a local mirror error).
+    ///
+    /// Not emitted for a target that could not hit (caching off, `--force`,
+    /// `--no-scratch`, a shell), nor when the engine recomputes a target only
+    /// for its hash. See the module docs ("Counting cache hits").
     CacheOutcome {
         addr: String,
         outcome: CacheOutcomeKind,
-        /// Why the outcome is what it is, when that is not the obvious
-        /// "nothing was cached". Today a [`Miss`](CacheOutcomeKind::Miss) on
-        /// a local entry that was stale carries one: its declared host path
-        /// is gone ("stale: host path … is gone"), or it is older than its
-        /// target's `max_age_local` ("expired: max_age_local … exceeded").
-        /// A reason, not a kind: a reader that predates it still counts the
-        /// miss. Prose for a human: match on
+        /// Why the outcome is what it is, when the reason is not just that
+        /// nothing was cached. A [`Miss`](CacheOutcomeKind::Miss) on a stale
+        /// local entry has one: its declared host path is gone ("stale: host
+        /// path … is gone"), or it is older than its target's `max_age_local`
+        /// ("expired: max_age_local … exceeded").
+        ///
+        /// Text for a person. Match on
         /// [`stale_host_path`](Self::CacheOutcome::stale_host_path), not on
-        /// this text; an expiry has no typed field yet.
+        /// this text. An expiry has no typed field. A reader that predates the
+        /// field still counts the miss.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
-        /// On a [`Miss`](CacheOutcomeKind::Miss) because the local entry was
-        /// stale, the declared host path found gone, exactly as the entry
-        /// stored it. The stable machine signal for a stale miss: `None` on
-        /// every other outcome, and on a frame from a host that predates it.
+        /// The declared host path that is gone, exactly as the entry stored it,
+        /// on a [`Miss`](CacheOutcomeKind::Miss) that this caused. It is the
+        /// stable machine signal for a stale miss. `None` on every other
+        /// outcome, and on a frame from a host that predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stale_host_path: Option<String>,
     },
-    /// A target whose [`CacheOutcome`](Self::CacheOutcome) was a hit is being
-    /// rebuilt after all: the revision's manifest outlived its blobs. At most
+    /// A target whose [`CacheOutcome`](Self::CacheOutcome) was a hit is
+    /// rebuilt: the revision has a manifest, but its blobs are gone. At most
     /// once per addr per request, and only after a hit outcome. Move one count
     /// from `was` to misses.
     CacheHitRebuilt {
@@ -579,9 +569,9 @@ pub enum BuildEventKind {
         addr: String,
     },
     /// Start of writing a target's artifacts to the local cache. Paired with
-    /// `LocalCacheWriteEnd` via `emit_scope` (fires on completion, `?`, or
-    /// cancellation). The client groups this span under the target alongside
-    /// `Execute*` as one entry in the per-target operation timeline.
+    /// `LocalCacheWriteEnd` through `emit_scope`, which emits it on completion,
+    /// on an error and on cancellation. A client shows this span in the
+    /// target's timeline, beside `Execute*`.
     LocalCacheWriteStart {
         addr: String,
     },
@@ -589,32 +579,32 @@ pub enum BuildEventKind {
         addr: String,
         error: Option<String>,
     },
-    /// Acquiring the per-addr result lock has been blocked past the notice
+    /// Acquiring the result lock of an addr has been blocked past the notice
     /// threshold. `holder_pid` is a process that stamped the lock and still held
-    /// it when it was probed — a snapshot, and `None` whenever the holder cannot
-    /// be named. Paired one-to-one with
-    /// `ResultLockWaitEnd` (which fires on acquire **or** cancellation), so a
-    /// consumer can show the notice for exactly the duration of the wait.
+    /// it when heph probed it. It is `None` when the holder cannot be named.
+    /// Paired one-to-one with `ResultLockWaitEnd`, which is emitted on acquire
+    /// **or** cancellation, so a consumer can show the notice for exactly the
+    /// duration of the wait.
     ResultLockWaitStart {
         addr: String,
         holder_pid: Option<u32>,
         /// With no `holder_pid`: the wait is on *readers* of the cached revision
-        /// being rebuilt or deleted — another command still using that output,
-        /// which releases it once done with it. Readers are not stamped, so they can
-        /// be detected but not named. `false` from a host that predates it.
+        /// that is rebuilt or deleted. Another command still uses that output
+        /// and releases it when done. Readers do not stamp the lock, so heph can
+        /// detect them but not name them. `false` from a host that predates it.
         #[serde(default)]
         in_use_by_readers: bool,
     },
-    /// The execute-lock wait ended (lock acquired or the wait was cancelled).
+    /// The result-lock wait ended (lock acquired or the wait was cancelled).
     ResultLockWaitEnd {
         addr: String,
     },
-    /// A target's admission has waited past the notice threshold for what it
-    /// reserves to fit. Names the first pool it does not fit in (or, when it
-    /// fits everywhere but waits behind others, the first it needs), as of the
-    /// moment the notice fired. Paired one-to-one with `AdmissionWaitEnd`
-    /// (granted or cancelled). Nothing is emitted for a wait shorter than the
-    /// threshold.
+    /// A target has waited for admission past the notice threshold. The event
+    /// names the first pool that the target does not fit in, at the moment of
+    /// the notice. When it fits everywhere but waits behind others, it names
+    /// the first pool the target needs. Paired one-to-one with
+    /// `AdmissionWaitEnd` (granted or cancelled). A wait shorter than the
+    /// threshold emits nothing.
     AdmissionWaitStart {
         addr: String,
         /// The pool waited on (`cpu`, `memory`, or a custom pool).
@@ -625,16 +615,16 @@ pub enum BuildEventKind {
         free: u64,
         /// How many requests were queued ahead of it.
         ahead: u64,
-        /// Set only when `pool` is `sandbox`: how many finished runs' sandboxes
-        /// were still waiting to be removed (each holding its slot until then)
-        /// when the notice fired. Above 0, the wait is on cleanup, not on runs.
-        /// `None` from a host that predates it.
+        /// Set only when `pool` is `sandbox`: how many sandboxes of finished
+        /// runs still waited for their removal when the notice fired. Each
+        /// holds its slot until then. Above 0, the wait is on cleanup, not on
+        /// runs. `None` from a host that predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         removals_pending: Option<u64>,
-        /// Set when the target fits what is free and still waits: the oldest
-        /// waiter has been overtaken as far as it may be, and starting this
-        /// one would take what that one needs. `None` otherwise, and from a
-        /// host that predates it.
+        /// Set when the target fits what is free and still waits. The oldest
+        /// waiter has been overtaken as much as is allowed, and this target
+        /// would take what that one needs. `None` otherwise, and from a host
+        /// that predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         yielding_to: Option<YieldingToData>,
     },
@@ -642,16 +632,16 @@ pub enum BuildEventKind {
     AdmissionWaitEnd {
         addr: String,
     },
-    /// One bounded pool's use, as the pool itself counts it: what a gauge
-    /// draws. Sent by a per-request sampler on a 250 ms tick only when the
-    /// pool changed since its last send, and once more before the request
-    /// ends if it changed since; never from inside the pool. A request that
-    /// admits nothing (an all-hit build) sends none. A consumer keeps the
-    /// latest per `pool`.
+    /// The use of one bounded pool, as the pool itself counts it. A sampler of
+    /// the request sends it on a 250 ms tick, only when the pool changed since
+    /// the last send. It sends once more before the request ends if the pool
+    /// changed since. The pool itself never sends. A request that admits
+    /// nothing (an all-hit build) sends none. A consumer keeps the latest per
+    /// `pool`.
     ///
-    /// `held` counts every grant still outstanding, so a `sandbox` slot shows
-    /// held from its run's admission until its sandbox has been removed, not
-    /// until the run ends; summing `ExecuteStart.reserved` cannot see that.
+    /// `held` counts every grant not yet returned. A `sandbox` slot is held
+    /// from the admission of its run until its sandbox is removed, not until
+    /// the run ends. The sum of `ExecuteStart.reserved` does not show that.
     /// Amounts are in the base of the pool's unit (`RequestConfig.units`).
     /// An older consumer reads it as [`BuildEventKind::Unknown`].
     PoolUsage {
@@ -671,35 +661,33 @@ pub enum BuildEventKind {
     },
     /// Acquiring a scratch slot has been blocked past the notice threshold.
     ///
-    /// Deliberately *not* folded into `ResultLockWait*`, because the two name
-    /// different problems with different fixes. A blocked result lock means
-    /// another process is building this exact target — wait for it, or kill it.
-    /// A blocked scratch slot means targets are serialized on a shared cache,
-    /// which is a declaration-level choice (`access`) the user can change.
+    /// Separate from `ResultLockWait*`, because the user fixes the two
+    /// differently. A blocked result lock means that another process builds this
+    /// exact target: wait for it, or kill it. A blocked scratch slot means that
+    /// targets take turns on a shared cache, and the user can change that in the
+    /// declaration (`access`).
     ///
-    /// Emitted per *consumer*, so nothing is lost for a machine reader. A
-    /// renderer must collapse them by `scratch` before display: one `exclusive`
-    /// cache with hundreds of consumers produces that many simultaneous
-    /// waiters, and that many identical rows is not a diagnostic.
+    /// Emitted per *consumer*. A renderer must group them by `scratch`: one
+    /// `exclusive` cache can have hundreds of consumers that wait at once, and
+    /// each would get an identical row.
     ///
-    /// Paired one-to-one with `ScratchLockWaitEnd` (which fires on acquire
-    /// **or** cancellation).
+    /// Paired one-to-one with `ScratchLockWaitEnd`, which is emitted on acquire
+    /// **or** cancellation.
     ScratchLockWaitStart {
         /// The consumer waiting for the slot.
         addr: String,
-        /// The scratch *declaration* being waited on (`//build:gocache`). The
-        /// subject of the diagnostic — the slot hash stays off the wire, being
-        /// internal and already resolvable via `heph tool scratch path`.
+        /// The scratch *declaration* it waits for (`//build:gocache`). The slot
+        /// hash is internal and not sent. `heph tool scratch path` resolves it.
         scratch: String,
-        /// `"exclusive"` or `"shared"`, echoing the word used in the BUILD file
-        /// rather than a bool the user would have to translate back.
+        /// `"exclusive"` or `"shared"`, the word used in the BUILD file.
         access: String,
-        /// A process holding the slot when it was probed, when one can be named.
+        /// A process that held the slot when heph probed it, when one can be
+        /// named.
         ///
-        /// Only an *exclusive* holder in **another** process stamps a nameable
-        /// pid, so this is `None` whenever the wait is on shared readers
-        /// draining, or on this build serializing against itself — the same
-        /// limitation, for the same reason, as `ResultLockWaitStart::holder_pid`.
+        /// Only an *exclusive* holder in **another** process stamps a pid. So
+        /// this is `None` when the wait is on shared readers, or on another
+        /// target of this same build. `ResultLockWaitStart::holder_pid` has the
+        /// same limit.
         holder_pid: Option<u32>,
     },
     /// The scratch-slot wait ended (slot acquired or the wait was cancelled).
@@ -708,16 +696,15 @@ pub enum BuildEventKind {
         scratch: String,
     },
     /// Start of preparing a scratch directory for a consumer: everything done
-    /// under the slot guard — resolving the lineage, seeding a new scope from a
-    /// fallback, creating the directory, and pulling from the remote when the
+    /// under the slot guard. heph resolves the lineage, seeds a new scope from a
+    /// fallback, creates the directory, and pulls from the remote when the
     /// lineage is cold.
     ///
-    /// One span rather than one per step: they share a guard, run in fixed
-    /// order, and a user cannot act on them separately. What they *can* act on
-    /// is the outcome, which is why the detail rides on the `End`.
+    /// This is one span, not one per step, because a user cannot act on the
+    /// steps separately. A user can act on the outcome, which the `End` carries.
     ///
-    /// Only ever emitted on an execute (i.e. after a cache miss), so a fully
-    /// cached run emits none of these.
+    /// Only emitted on an execute (after a cache miss), so a fully cached run
+    /// emits none.
     ScratchPrepareStart {
         addr: String,
         scratch: String,
@@ -725,26 +712,22 @@ pub enum BuildEventKind {
     ScratchPrepareEnd {
         addr: String,
         scratch: String,
-        /// What preparing the directory actually did — `"warm"`, `"seeded"`,
+        /// What preparing the directory did: `"warm"`, `"seeded"`,
         /// `"pulled"`, `"cold"`, `"audit"`, or `"interrupted"`.
         ///
-        /// A string, not an enum, and for a wire reason: an enum variant a
-        /// skewed plugin has never heard of fails to deserialize, and the SDK
-        /// treats a decode failure as end-of-stream. An unrecognised string just
-        /// prints. Same call, for the same reason, as `ResultEnd::exit_status`.
+        /// A string, not an enum, so that a value from a newer host decodes and
+        /// prints as it is.
         #[serde(default)]
         outcome: String,
         /// Bytes pulled from the remote, when the outcome was `"pulled"`.
         #[serde(default)]
         bytes: u64,
-        /// The snapshot was restored at a different path than it was produced
-        /// at.
+        /// The snapshot was restored at another path than the one it was
+        /// produced at.
         ///
-        /// Worth its own field rather than a log line: a cache whose entries
-        /// embed absolute paths restores perfectly and is then *inert* — the
-        /// pull reports success, the bytes are spent, and every future build
-        /// still runs cold. It looks exactly like a hit, so nothing else in the
-        /// stream can distinguish it.
+        /// A cache whose entries hold absolute paths is useless there: the pull
+        /// succeeds, but every later build still runs cold. Nothing else in the
+        /// stream shows this, because the pull looks like a hit.
         #[serde(default)]
         path_mismatch: bool,
         error: Option<String>,
@@ -766,10 +749,10 @@ pub enum BuildEventKind {
     RemoteCacheMiss {
         addr: String,
     },
-    /// Start of pulling a target's revision from the remote cache(s) into the
-    /// local cache (one span per target, covering all of its blobs from the one
-    /// cache that had the manifest). Surfaced as one `↓` op in the per-target
-    /// timeline, marked slow if it runs long. Paired with `RemoteCacheReadEnd`.
+    /// Start of pulling a target's revision from a remote cache into the local
+    /// cache. There is one span per target, for all of its blobs, from the one
+    /// cache that had the manifest. The target's timeline shows it as one `↓`
+    /// row, marked slow if it runs long. Paired with `RemoteCacheReadEnd`.
     RemoteCacheReadStart {
         addr: String,
     },
@@ -777,10 +760,10 @@ pub enum BuildEventKind {
         addr: String,
         error: Option<String>,
     },
-    /// Start of pushing a target's artifacts to the remote cache(s). Runs on a
-    /// background task after the build's critical path, so it appears in the
-    /// per-target op timeline (and is surfaced as "slow" if it runs long).
-    /// Paired with `RemoteCacheWriteEnd`.
+    /// Start of pushing a target's artifacts to the remote caches. This runs on
+    /// a background task, so it does not hold up the build. The target's
+    /// timeline shows it, marked slow if it runs long. Paired with
+    /// `RemoteCacheWriteEnd`.
     RemoteCacheWriteStart {
         addr: String,
     },
@@ -790,9 +773,9 @@ pub enum BuildEventKind {
     },
     /// One target finished a cache sweep: how many cache revisions it dropped
     /// and how many bytes those revisions freed (summed from manifest artifact
-    /// sizes). Emitted once per target visited by `heph tool gc` or by
-    /// `heph tool clean` — including targets that dropped nothing — so a consumer can
-    /// show both the count of targets explored and the total data reclaimed.
+    /// sizes). Emitted once per target that `heph tool gc` or `heph tool clean`
+    /// visits, also when it dropped nothing, so a consumer can count the targets
+    /// visited.
     GcTargetSwept {
         revisions_removed: usize,
         bytes_removed: u64,
@@ -808,9 +791,10 @@ pub enum BuildEventKind {
     },
     /// `heph tool gc` went over the blobs that rebuilds replaced in revisions
     /// that stay: how many it deleted, the bytes they held, and in how many
-    /// revisions it left some, which are in use, or were replaced under a day
-    /// ago while another heph runs. Emitted once per sweep that found any. An older
-    /// consumer reads it as [`BuildEventKind::Unknown`].
+    /// revisions it left some. It leaves blobs that are in use, and blobs
+    /// replaced less than a day ago while another heph runs. Emitted once per
+    /// sweep that found any. An older consumer reads it as
+    /// [`BuildEventKind::Unknown`].
     GcReplacedBlobsSwept {
         #[serde(default)]
         removed: usize,
@@ -844,8 +828,9 @@ pub enum BuildEventKind {
         /// Bytes the file (and its WAL) shrank by.
         #[serde(default)]
         freed_bytes: u64,
-        /// `skipped` for want of space: the free bytes the conversion needs on
-        /// the filesystem that is shortest, and what it has.
+        /// When there was too little space (`skipped`): the free bytes that the
+        /// conversion needs on the filesystem that lacks the most. The next
+        /// field is what that filesystem has.
         #[serde(default)]
         needed_bytes: u64,
         #[serde(default)]
@@ -854,10 +839,10 @@ pub enum BuildEventKind {
         #[serde(default)]
         detail: Option<String>,
     },
-    /// A path the codegen index excluded from a lookup (an fs `file` target,
-    /// a glob) and that the user may have expected to see: `status` is the
-    /// index's verdict (`generated`, `modified`), `reason` why (`recorded`,
-    /// `pending`, `section`, `edited`, …), `addr` the target its row names,
+    /// A path that the codegen index excluded from a lookup (an fs `file`
+    /// target, a glob) and that the user may expect to see. `status` is what the
+    /// index says of it (`generated`, `modified`). `reason` is why (`recorded`,
+    /// `pending`, `section`, `edited`, …). `addr` is the target its row names,
     /// if any. An older consumer reads it as [`BuildEventKind::Unknown`].
     CodegenExcluded {
         path: String,
@@ -867,23 +852,23 @@ pub enum BuildEventKind {
         #[serde(default)]
         addr: Option<String>,
     },
-    /// A source file a provider reported as not evaluating (e.g. the
-    /// buildfile provider's `d/BUILD`), announced once per
-    /// file however many targets reached it: the file's own failure box. A
-    /// file has no target scope, so it rides this kind rather than a
-    /// `ResultEnd` (a path never goes in an address field, where
-    /// `package_of` would misread it). Targets it took down end with
-    /// `upstream_of` = `entry` and `upstream_file` = `file`; a target in the
-    /// file itself ends `duplicate` with `upstream_file` = `file` and no
-    /// `upstream_of`. An older
-    /// consumer reads it as [`BuildEventKind::Unknown`].
+    /// A source file that a provider reported as not evaluating (e.g. the
+    /// buildfile provider's `d/BUILD`). It is the file's own failure box,
+    /// announced once per file, however many targets reached it. It is not a
+    /// `ResultEnd`, because a path never goes in an address field: `package_of`
+    /// would misread it.
+    ///
+    /// A target that failed because of the file ends with `upstream_of` =
+    /// `entry` and `upstream_file` = `file`. A target in the file itself ends
+    /// `duplicate`, with `upstream_file` = `file` and no `upstream_of`. An older
+    /// consumer reads the event as [`BuildEventKind::Unknown`].
     FileFailed {
         /// The workspace-relative file.
         #[serde(default)]
         file: String,
         /// The address that led into the file: a requested target in it, or
-        /// the innermost input that lives in it. Typed as `ResultEnd::addr`
-        /// is: the line backend keys its printed set by it.
+        /// the innermost input that is in it. Typed as `ResultEnd::addr` is,
+        /// because the line backend keys its printed set by it.
         #[serde(default)]
         entry: Addr,
         /// The failure, flattened like `ResultEnd::error`.
@@ -892,7 +877,7 @@ pub enum BuildEventKind {
         /// The shortest path from a requested target to `entry`, inclusive.
         #[serde(default)]
         path: Vec<String>,
-        /// The file's compacted record, as on [`BuildEventKind::ResultEnd`].
+        /// The file's compact record, as on [`BuildEventKind::ResultEnd`].
         /// `None` from a host that predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure: Option<Box<FailureRecord>>,
@@ -907,9 +892,9 @@ pub enum BuildEventKind {
     },
     /// An entrypoint's run is about to start its tool: what it bound for the
     /// client. Emitted once per invocation, after its closure is built and
-    /// its sandbox created, right before the driver runs. For people and for
-    /// the session's record, never a parsing contract (EP8). Nothing here
-    /// reaches a hash or the target (EP1). An older consumer reads it as
+    /// its sandbox created, right before the driver runs. It is for people and
+    /// for the session's record: a program must not depend on it. Nothing here
+    /// reaches a hash or the target. An older consumer reads it as
     /// [`BuildEventKind::Unknown`].
     InvocationStart {
         #[serde(default)]
@@ -923,19 +908,19 @@ pub enum BuildEventKind {
         invocation: Option<String>,
         /// The invocation's sandbox directory, a plain `<home>/sandbox/…`
         /// path: an invocation never goes through FUSE. Set for every
-        /// invocation; only with `invocation` is it known to a client before
-        /// the run.
+        /// invocation. A client knows it before the run only with
+        /// `invocation`.
         #[serde(default)]
         sandbox: Option<String>,
     },
     /// A remote cache that names a credential (`caches.<name>.credential`)
-    /// was turned off: its credential could not be acquired or refreshed,
-    /// its material does not fit the cache's scheme, or the credential's
-    /// closure needs the credential itself. Emitted once per turn-off, on
-    /// the request that made it (a refresh that failed inside the cache
-    /// client is reported at the end of the next batch). Builds go on
-    /// without the cache. An older consumer reads it as
-    /// [`BuildEventKind::Unknown`].
+    /// was turned off, and builds go on without it. Its credential could not be
+    /// acquired or refreshed, its material does not fit the cache's scheme, or
+    /// the credential's closure needs the credential itself.
+    ///
+    /// Emitted once per turn-off, on the request that made it. A refresh that
+    /// failed inside the cache client is reported at the end of the next batch.
+    /// An older consumer reads the event as [`BuildEventKind::Unknown`].
     RemoteCacheDisabled {
         /// The cache's configured name (`caches:` in `.hephconfig`).
         #[serde(default)]
@@ -953,13 +938,13 @@ pub enum BuildEventKind {
         #[serde(default)]
         remedy: Vec<String>,
     },
-    /// The lookups and operations a remote cache that names a credential
-    /// sat out, by reason, over the engine's life: sent at the end of each
-    /// batch, for each such cache that skipped any, so the latest one per
-    /// cache is the total. Keys are the skip reasons (`closure`,
-    /// `closure_pending`, `closure_failed`, `lapsed_under_lock`,
-    /// `credential_busy`, `disabled`); a reason with no skip is left out.
-    /// An older consumer reads it as [`BuildEventKind::Unknown`].
+    /// The lookups and operations that skipped a remote cache that names a
+    /// credential, by reason, since the engine started. Sent at the end of each
+    /// batch, for each such cache with a skip, so the latest one per cache is
+    /// the total. Keys are the skip reasons (`closure`, `closure_pending`,
+    /// `closure_failed`, `lapsed_under_lock`, `credential_busy`, `disabled`). A
+    /// reason with no skip is left out. An older consumer reads the event as
+    /// [`BuildEventKind::Unknown`].
     RemoteCacheSkips {
         #[serde(default)]
         cache: String,
@@ -968,12 +953,12 @@ pub enum BuildEventKind {
         #[serde(default)]
         skips: BTreeMap<String, u64>,
     },
-    /// A target that missed locally started waiting for the credential of a
-    /// remote cache before its lookup: for heph to work out which targets the
-    /// credential needs, then for the credential's fetch. Emitted as the wait
-    /// starts, with no threshold, and only for a real wait: a lookup that
-    /// goes on, or skips the cache, at once emits none. At most one per
-    /// lookup and credential, paired one-to-one with
+    /// A target that missed locally started to wait for the credential of a
+    /// remote cache before its lookup. heph first works out which targets the
+    /// credential needs, then fetches the credential. Emitted when the wait
+    /// starts, with no threshold. A lookup that goes on at once, or skips the
+    /// cache at once, emits none. At most one per lookup and credential, paired
+    /// one-to-one with
     /// [`RemoteCacheCredentialWaitEnd`](Self::RemoteCacheCredentialWaitEnd).
     /// An older consumer reads it as [`BuildEventKind::Unknown`].
     RemoteCacheCredentialWaitStart {
@@ -999,12 +984,12 @@ pub enum BuildEventKind {
     /// sent for an asset already in the plugin store, nor for one that loading
     /// the plugin fetches (that is before any request).
     ///
-    /// `id` names the download in every event about it. It is unique in the
-    /// process: a download that several targets or requests wait for has one,
-    /// and the same asset fetched again after a failure has another. A hook,
-    /// which sees every request, reads one `Start` and one `End` per request.
-    /// Read a `Start` as "this is how it stands now": a request that joins a
-    /// download under way gets one then, followed by where the download is.
+    /// `id` names the download in every event about it, and is unique in the
+    /// process. A download that several targets or requests wait for has one id.
+    /// The same asset fetched again after a failure has another. A hook sees
+    /// every request, so it reads one `Start` and one `End` per request. A
+    /// request that joins a running download gets a `Start` when it joins, then
+    /// how far the download is.
     ///
     /// No event about a download holds a url. An older consumer reads each of
     /// the six as [`BuildEventKind::Unknown`].
@@ -1017,10 +1002,10 @@ pub enum BuildEventKind {
         #[serde(default)]
         asset: String,
     },
-    /// How far a download is: at most one every
+    /// How far a download is. There is at most one every
     /// [`PLUGIN_ASSET_PROGRESS_EVERY_MS`] while its bytes arrive, so a short
-    /// one sends none, and one (`bytes` 0) as each retry begins, which is what
-    /// ends the wait of a
+    /// download sends none. There is also one (`bytes` 0) when each retry
+    /// begins, which ends the wait of a
     /// [`PluginAssetDownloadRetry`](Self::PluginAssetDownloadRetry).
     PluginAssetDownloadProgress {
         #[serde(default)]
@@ -1062,9 +1047,9 @@ pub enum BuildEventKind {
         error: Option<String>,
     },
     /// The target `addr` waits for download `id`, whose `Start` came before.
-    /// One target can wait for several downloads at once. A download with no
-    /// such event is one a plugin asked for itself: heph is not told for which
-    /// target. Paired one-to-one with
+    /// One target can wait for several downloads at once. When a plugin itself
+    /// asks for a download, there is no such event, because heph does not know
+    /// for which target it is. Paired one-to-one with
     /// [`PluginAssetWaitEnd`](Self::PluginAssetWaitEnd).
     PluginAssetWaitStart {
         #[serde(default)]
@@ -1080,12 +1065,13 @@ pub enum BuildEventKind {
         #[serde(default)]
         id: u64,
     },
-    /// A target's lookup sat out one remote cache that names a credential,
-    /// for a reason of this target's own: once per target and cache in a
-    /// resolution, however the target then ends. Never for a skip a
-    /// cancellation caused, and never for a cache that is off for the whole
-    /// run: [`RemoteCacheDisabled`](Self::RemoteCacheDisabled) says that
-    /// once, and [`RemoteCacheSkips`](Self::RemoteCacheSkips) has the total.
+    /// A target's lookup skipped one remote cache that names a credential, for a
+    /// reason of this target's own. Emitted once per target and cache in a
+    /// resolution, however the target then ends. Never emitted for a skip that a
+    /// cancellation caused, nor for a cache that is off for the whole run:
+    /// [`RemoteCacheDisabled`](Self::RemoteCacheDisabled) says that once.
+    /// [`RemoteCacheSkips`](Self::RemoteCacheSkips) has the total.
+    ///
     /// It does not count as a hit or a miss: count targets with
     /// [`CacheOutcome`](Self::CacheOutcome). An older consumer reads it as
     /// [`BuildEventKind::Unknown`].
@@ -1113,29 +1099,19 @@ pub enum BuildEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         needed_by: Option<String>,
     },
-    /// What a run's refresh-ahead timer did with one credential it holds
-    /// (R-D12): armed, refreshed a presented file before the material in it
-    /// expired, failed, stopped. Carries no material. Repeated identical
-    /// outcomes of one (run, credential) collapse into the first; `stopped`
+    /// What a run's refresh-ahead timer did with one credential it holds:
+    /// armed, refreshed a presented file before the material in it expired,
+    /// failed, stopped. Carries no material. For one run and credential, only
+    /// the first of several identical outcomes in a row is sent, and `stopped`
     /// carries the counts. An older consumer reads it as
     /// [`BuildEventKind::Unknown`].
     CredentialRefresh(Box<CredentialRefreshData>),
-    /// An event kind this build of the consumer does not know.
+    /// An event kind that this heph does not know.
     ///
-    /// **Load-bearing for cross-version safety, not a placeholder.** Events ride
-    /// to out-of-process hooks as serde-JSON, and a plugin cdylib ships as its
-    /// own release artifact pinned independently of the `heph` binary — so a
-    /// consumer meeting an event kind newer than itself is a reachable state.
-    ///
-    /// Without this catch-all, that event fails to deserialize, and the plugin
-    /// SDK's pull loop treats a decode failure as end-of-stream
-    /// (`crates/plugin-sdk/src/serve.rs`: `decode_event_frame(..)` → `None` →
-    /// `break`) and then calls `on_close()`. One unknown event would silently
-    /// truncate that hook's **entire** stream while the hook believed the build
-    /// had ended normally — no error surfaced anywhere.
-    ///
-    /// `#[serde(other)]` makes the unknown kind decode to this variant instead,
-    /// so consumers skip it and keep receiving everything after it.
+    /// **Do not remove it.** A viewer can read the session of a newer heph,
+    /// which holds kinds that the viewer does not know. `#[serde(other)]`
+    /// decodes them to this variant, and a consumer ignores it. Without it, such
+    /// a record fails to decode, and the reader counts it as a damaged line.
     #[serde(other)]
     Unknown,
 }
@@ -1182,10 +1158,8 @@ pub struct SelectionGapExample {
 
 /// A bounded slice of a target's process log, carried on the event stream.
 ///
-/// A mirror of `hplugin::error::LogTail` rather than that type itself: it has no
-/// serde derives, and `crates/plugin` depends on this crate, not the reverse.
-/// `hcore` is deliberately the lowest crate so the TUI and telemetry need no
-/// engine or plugin dependency to read events.
+/// It mirrors `hplugin::error::LogTail`. That type has no serde derives, and
+/// this crate cannot name it: `crates/plugin` depends on this crate.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LogTailData {
     pub text: String,
@@ -1193,9 +1167,9 @@ pub struct LogTailData {
     /// renderer can show true file positions rather than renumbering from 1.
     pub start_line: usize,
     /// The target's output reached a terminal while it ran, so the user saw
-    /// it there: a renderer leaves `text` out of the box and points at the
-    /// log. The tail is carried all the same. Absent on the wire when false,
-    /// so an older reader and an older stream both mean "not streamed".
+    /// it there. A renderer then leaves `text` out of the box and points at the
+    /// log. Absent on the wire when false, so an older stream reads as "not
+    /// streamed".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub streamed: bool,
 }
@@ -1238,9 +1212,9 @@ pub struct LeftBehindData {
     #[serde(default)]
     pub outputs: Option<String>,
     /// Why the run's `failure_out` matches were not kept, when keeping them
-    /// failed (I7): what a streamed run's line of its own says (U43). The
-    /// keep's error chain, a frame per error, outermost first; a renderer
-    /// joins them only to print ([`JoinedFrames`]). Empty is no such fact.
+    /// failed. A streamed run says it in a line of its own. It is the error
+    /// chain, a frame per error, outermost first. A renderer joins the frames
+    /// only to print them ([`JoinedFrames`]). Empty when keeping did not fail.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs_not_kept: Vec<String>,
     /// What a failed `in_place` run's write-back did.
@@ -1260,9 +1234,9 @@ pub struct LeftBehindData {
     /// How many groups past `kept` were left out (`+N more`).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub kept_more: u32,
-    /// The fill id of the slot `log_path` is in, as this failure filled it:
-    /// what a reader of an end with no record checks the slot against, so a
-    /// newer run's log is never read as this one's (U26). `None` from an
+    /// The fill id of the slot that `log_path` is in, as this failure filled
+    /// it. A reader of an end with no record compares the slot with it, so
+    /// that a newer run's log is never read as this one's. `None` from an
     /// older host, and in a record, whose `log` carries its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_fill_id: Option<String>,
@@ -1274,7 +1248,7 @@ fn is_zero_u32(n: &u32) -> bool {
 
 /// An error chain's frames as one line, the way `{e:#}` prints a chain:
 /// each frame's text, outermost first, joined by `": "`. For printing
-/// only: the frames are the fact, and nothing reads the joined text back.
+/// only: never read the joined text back, read the frames.
 #[derive(Debug, Clone, Copy)]
 pub struct JoinedFrames<'a>(pub &'a [String]);
 
@@ -1320,7 +1294,7 @@ pub enum FixesData {
         root: String,
         /// Every path written, sorted; empty when the fixes matched the tree.
         /// In a failure record, with `list` kept, the first
-        /// [`FIXES_PATHS_CAP`] only: `list` names them all (I8).
+        /// [`FIXES_PATHS_CAP`] only: `list` names them all.
         paths: Vec<String>,
         /// The slot's `fixes.txt` listing `paths`, when kept.
         #[serde(default)]
@@ -1332,17 +1306,16 @@ pub enum FixesData {
     /// Nothing was written, and why, in words.
     NotWritten {
         reason: String,
-        /// The line the refusal or the failed write joined to the run's
-        /// error (I5, I7), when it joined one: the box shows it as part of
-        /// the message, a streamed run's line of its own under the reason
-        /// (U43). Its error chain, a frame per error, outermost first,
-        /// joined only to print ([`JoinedFrames`]); empty when it joined
-        /// none.
+        /// The error that the refusal or the failed write added to the run's
+        /// error. The box shows it as part of the message. A streamed run
+        /// shows it in a line of its own, under the reason. It is the error
+        /// chain, a frame per error, outermost first, joined only to print
+        /// ([`JoinedFrames`]). Empty when nothing was added.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         detail: Vec<String>,
-        /// Why, typed: what a renderer matches on, never `reason`'s words
-        /// (U44). Absent in a record from before it, which every renderer
-        /// tells by its `reason` alone.
+        /// Why, typed. A renderer matches on this, never on the words of
+        /// `reason`. Absent in a record from an older heph, for which a
+        /// renderer has only `reason`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<NotWrittenCause>,
     },
@@ -1358,15 +1331,15 @@ pub enum NotWrittenCause {
     Signal,
     /// The run exited 128 or above, read as a signal.
     HighExit,
-    /// An `in_place` source moved while the run read it (I5).
+    /// An `in_place` source changed while the run read it.
     MovedSource,
     /// `--frozen`: the run never writes the tree.
     Frozen,
-    /// The write-back itself failed (I7): `detail` is its error.
+    /// The write-back itself failed: `detail` is its error.
     WriteFailed,
-    /// A cause this build does not know, from a newer host: told by
-    /// `reason` alone, like an absent one. Without it, one such value would
-    /// fail the whole frame (see the module docs).
+    /// A cause this build does not know, from a newer host. A renderer shows
+    /// only `reason`, as for an absent cause. Without this variant, one such
+    /// value would fail the whole frame (see the module docs).
     #[serde(other)]
     Unknown,
 }
@@ -1385,11 +1358,11 @@ impl NotWrittenCause {
     }
 }
 
-/// [`FixesData::NotWritten`]'s reason when the write-back itself failed, as
-/// the box says it: the box's message says why. A streamed run's line of
-/// its own says `the write failed: <the error>` instead, the error being
-/// the `detail` (U43), when its `cause` is
-/// [`WriteFailed`](NotWrittenCause::WriteFailed).
+/// [`FixesData::NotWritten`]'s reason when the write-back itself failed, for
+/// the box, whose message says why. A streamed run has a line of its own
+/// instead: when the `cause` is
+/// [`WriteFailed`](NotWrittenCause::WriteFailed), that line says `the write
+/// failed: <the error>`, with the error from `detail`.
 pub const WRITE_FAILED_REASON: &str = "the write failed: the error says why";
 
 /// A run stopped at its target's `timeout`, carried on `ResultEnd`.
@@ -1418,8 +1391,8 @@ pub enum AdmittedKind {
     /// Ahead of an older waiter, in capacity that was free.
     Pass,
     /// A way this build does not know, from a newer host. A consumer treats
-    /// it like an absent `admitted`. Without it, one such value would fail
-    /// the whole frame and end a hook's stream (see the module docs).
+    /// it like an absent `admitted`. Without this variant, one such value
+    /// would fail the whole frame (see the module docs).
     #[serde(other)]
     Unknown,
 }
@@ -1441,10 +1414,9 @@ impl AdmittedKind {
 /// [`BuildEventKind::AdmissionWaitStart`]: the oldest waiter's need of the
 /// first pool where both cannot fit.
 ///
-/// `pool` and `need` are permanent: no later host drops or renames them. A
-/// field added here later must be `#[serde(default)]`, because a frame that
-/// fails to decode ends a hook's stream. An inner field this build does not
-/// know is ignored.
+/// `pool` and `need` are permanent: never remove or rename them. A field that
+/// you add here must be `#[serde(default)]`, because a reader loses a whole
+/// frame that fails to decode. A field this build does not know is ignored.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct YieldingToData {
     /// The pool the oldest waiter needs. Not always the pool the event
@@ -1455,7 +1427,7 @@ pub struct YieldingToData {
 }
 
 /// One [`BuildEventKind::CredentialRefresh`]: what a run's refresh-ahead
-/// timer did with one credential (R-D12). Times are Unix seconds. Never
+/// timer did with one credential. Times are Unix seconds. It never holds
 /// material.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CredentialRefreshData {
@@ -1525,7 +1497,7 @@ pub enum RefreshFrom {
     Unknown,
 }
 
-/// What one refresh-ahead step came to (R-D12).
+/// The result of one step of the refresh-ahead timer.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RefreshOutcome {
@@ -1545,11 +1517,10 @@ pub enum RefreshOutcome {
     /// The source gave material expiring no later than what is held: the
     /// files are not rewritten.
     StillCurrent,
-    /// The refresh failed: the old files stay until they expire, and the
-    /// target is not failed for it (R-I8). `remedy` is the command that
-    /// signs in again, as argv, when signing in would help (the source
-    /// needs a sign-in, or its command failed and the source declares a
-    /// `login`); empty otherwise.
+    /// The refresh failed. The old files stay until they expire, and this
+    /// does not fail the target. `remedy` is the command that signs in again,
+    /// as argv, when signing in would help: the source needs a sign-in, or its
+    /// command failed and the source declares a `login`. Empty otherwise.
     Failed {
         #[serde(default)]
         reason: RefreshFailReason,
@@ -1563,11 +1534,11 @@ pub enum RefreshOutcome {
         #[serde(default)]
         reason: CannotRefreshReason,
     },
-    /// The material lives under four floors: refreshes are paced by the
-    /// floor (R-D8).
+    /// The material lives for less than four times the floor, the least time
+    /// between two attempts. The floor then sets when refreshes happen.
     ShortLifetime,
     /// Material that cannot be refreshed in place: a pinned file, or an
-    /// environment variable expiring within the run (R-I9).
+    /// environment variable that expires within the run.
     SnapshotOnly {
         #[serde(default)]
         reason: SnapshotOnlyReason,
@@ -1587,7 +1558,7 @@ pub enum RefreshOutcome {
     Unknown,
 }
 
-/// Why a refresh failed (R-D12's typed reasons).
+/// Why a refresh failed.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RefreshFailReason {
@@ -1601,7 +1572,7 @@ pub enum RefreshFailReason {
     StoreStampUnchanged,
     /// The refresh was stopped.
     Cancelled,
-    /// The source needs a sign-in: `command` is it.
+    /// The source needs a sign-in, which `command` does.
     LoginRequired {
         #[serde(default)]
         command: String,
@@ -1617,10 +1588,10 @@ pub enum RefreshFailReason {
     FilePinned,
     /// The declaration no longer declares the source the run read.
     ///
-    /// No longer produced since review round 5 (a refresh re-runs the kept
-    /// resolution and reads no declaration); kept so older session
-    /// recordings and `--json` consumers (`credential_refresh[]`'s
-    /// `reason.kind`) still read.
+    /// This heph never produces it, because a refresh re-runs the kept
+    /// resolution and reads no declaration. It stays for older session
+    /// recordings and for `--json` consumers (`credential_refresh[]`'s
+    /// `reason.kind`).
     DeclarationChanged,
     /// A failure with no kind of its own (the declaration failing to
     /// resolve, the material failing its kind check, the store refusing the
@@ -1645,9 +1616,9 @@ pub enum CannotRefreshReason {
     /// Nothing held records how the material was acquired: no kept
     /// resolution to re-run.
     NotHeld,
-    /// The hold is a sign-in's own command's (`heph auth login`): it is
-    /// served only what was acquired before the sign-in took its state's
-    /// lock, and never waits on a refresh under it.
+    /// The command of a sign-in (`heph auth login`) holds the material. It
+    /// gets only what was acquired before the sign-in took the lock of its
+    /// state, and never waits for a refresh under that lock.
     DuringSignIn,
     /// A reason this build does not know, from a newer host.
     #[default]
@@ -1665,10 +1636,9 @@ pub enum SnapshotOnlyReason {
     /// An environment variable holds the material, which expires within
     /// the run's window (15 minutes, or the target's timeout if longer).
     Env,
-    /// The files were rewritten, but the target runs through an exec runner
-    /// that keeps the files it started with (a copy, or one file
-    /// bind-mounted), or one that did not say it does not: the target keeps
-    /// the old ones.
+    /// The files were rewritten, but the target keeps the old ones. Its exec
+    /// runner keeps the files it started with (a copy, or one file
+    /// bind-mounted), or did not say that it follows a rewrite.
     RunnerPinned,
     /// A reason this build does not know, from a newer host.
     #[default]
@@ -1781,13 +1751,13 @@ pub enum CacheHitKind {
     Local,
     Remote,
     /// A tier this build does not know, from a newer host. Ignored by
-    /// [`CacheCounts`]. Without it, one such value would fail the whole frame
-    /// and end a hook's stream (see the module docs).
+    /// [`CacheCounts`]. Without this variant, one such value would fail the
+    /// whole frame (see the module docs).
     #[serde(other)]
     Unknown,
 }
 
-/// A cacheable target's final cache outcome — see
+/// A cacheable target's final cache outcome: see
 /// [`BuildEventKind::CacheOutcome`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -1812,13 +1782,13 @@ pub struct CacheDelta {
     pub rebuilt: i64,
 }
 
-/// Per-target cache accounting, folded from
+/// Per-target cache counts, computed from
 /// [`CacheOutcome`](BuildEventKind::CacheOutcome) and
 /// [`CacheHitRebuilt`](BuildEventKind::CacheHitRebuilt) only. The tier events
 /// are ignored on purpose (module docs, "Counting cache hits").
 ///
-/// Four integers and no per-addr state: the engine already guarantees one
-/// outcome per addr per request, so the fold needs no set to dedupe.
+/// It keeps no state per addr, because the engine guarantees one outcome per
+/// addr per request.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheCounts {
     local_hits: u64,
@@ -1866,8 +1836,8 @@ impl CacheCounts {
         Some(d)
     }
 
-    /// Fold one event. Saturating, so a stream joined mid-way (a rebuild whose
-    /// hit was never seen) cannot underflow.
+    /// Count one event. Saturating, so a stream joined in the middle (a rebuild
+    /// whose hit was never seen) cannot underflow.
     pub fn apply(&mut self, kind: &BuildEventKind) {
         if let Some(d) = Self::delta(kind) {
             self.local_hits = self.local_hits.saturating_add_signed(d.local_hits);
@@ -1905,8 +1875,8 @@ impl CacheCounts {
     }
 
     /// The part of [`misses`](Self::misses) that was announced as a hit and
-    /// then rebuilt because its blobs were gone — cache health, not input
-    /// changes.
+    /// then rebuilt because its blobs were gone. It shows a damaged cache, not
+    /// changed inputs.
     pub fn rebuilt(&self) -> u64 {
         self.rebuilt
     }
@@ -1916,8 +1886,8 @@ impl CacheCounts {
         self.hits().saturating_add(self.misses)
     }
 
-    /// Hits over consulted targets, or `None` when nothing was consulted —
-    /// `0%` there would be a lie.
+    /// Hits over consulted targets, or `None` when nothing was consulted,
+    /// where `0%` would be wrong.
     pub fn hit_rate(&self) -> Option<f64> {
         let consulted = self.consulted();
         (consulted > 0).then(|| self.hits() as f64 / consulted as f64)
@@ -2012,7 +1982,7 @@ pub mod test_support {
             ),
             ev(2, outcome("//p:local", CacheOutcomeKind::LocalHit)),
             ev(3, end("//p:local")),
-            // Remote hit: a local tier miss first — the CI bug.
+            // Remote hit: a local tier miss first, which is not a miss.
             ev(4, start("//q:remote")),
             ev(
                 5,
@@ -2139,13 +2109,9 @@ mod tests {
         hmodel::htaddr::parse_addr(s).expect("test addr")
     }
 
-    /// A frame from a host *older* than this build: the sibling fields are absent
-    /// from the JSON entirely.
-    ///
-    /// This must decode. Without `#[serde(default)]` on each new field, a missing
-    /// key is a hard error — a bare `Option<T>` is not absent-tolerant under
-    /// `serde_derive` — and the plugin SDK treats a decode error as end-of-stream,
-    /// silently truncating everything after it.
+    /// A frame from a host *older* than this build has none of the newer fields,
+    /// and must decode. Without `#[serde(default)]` on each new field, a viewer
+    /// could lose the whole event.
     #[test]
     fn old_host_frame_decodes_against_new_fields() {
         let old = r#"{"at_unix_ms":1,"kind":{"type":"ResultEnd","addr":"//a:x","error":"boom"}}"#;
@@ -2184,11 +2150,10 @@ mod tests {
         }
     }
 
-    /// `ResultEnd::addr` and `FileFailed::entry` are typed, and spelled on
-    /// the wire as the string fields they replaced were: the canonical
-    /// address, args included. A frame those fields wrote decodes to the
-    /// typed address, and encoding it writes the same bytes back, so an old
-    /// `events.ndjson` and a version-skewed plugin read and write as before.
+    /// `ResultEnd::addr` and `FileFailed::entry` are typed, but on the wire each
+    /// is a string: the canonical address, args included. Older hephs hold them
+    /// as plain strings. Decoding such a frame and encoding it again gives the
+    /// same bytes, so either version reads the other's `events.ndjson`.
     #[test]
     fn a_typed_addr_keeps_the_string_wire() {
         let frames = [
@@ -2226,9 +2191,8 @@ mod tests {
     }
 
     /// The end of a workspace file whose name holds a quote or a backslash
-    /// decodes to the same address. Such a frame was undecodable, and a
-    /// frame that fails to decode ends a plugin hook's whole stream (see the
-    /// module docs).
+    /// decodes to the same address. Otherwise a session viewer loses the whole
+    /// event.
     #[test]
     fn an_end_naming_a_file_with_a_quote_decodes() {
         for path in [r#"dir/a"b.txt"#, r#"a "quoted" name"#, r"back\slash \ end\"] {
@@ -2371,10 +2335,10 @@ mod tests {
     }
 
     /// `ExecuteStart.admitted` and `AdmissionWaitStart.yielding_to` are
-    /// additive in both directions: a frame from a host that predates them
-    /// reads as absent, a value from a newer host reads as `unknown`, a
-    /// consumer that predates them still reads a frame that carries them,
-    /// and a frame without them is spelled as it was before.
+    /// additive in both directions. In a frame from a host that predates them
+    /// they read as absent, and a value from a newer host reads as `unknown`. A
+    /// consumer that predates them still reads a frame that carries them, and a
+    /// frame without them does not write their keys.
     #[test]
     fn an_old_frame_without_the_new_fields_still_parses() {
         let old_start = r#"{"at_unix_ms":1,"kind":{"type":"ExecuteStart","addr":"//a:x",
@@ -2468,8 +2432,8 @@ mod tests {
             );
         }
 
-        // An older consumer: these events as they were before the fields
-        // existed, with the same serde attributes as `BuildEventKind`.
+        // An older consumer: these events without the fields, with the same
+        // serde attributes as `BuildEventKind`.
         #[derive(Debug, Deserialize)]
         struct OldEvent {
             kind: OldKind,
@@ -2520,8 +2484,7 @@ mod tests {
     }
 
     /// A newer host may add a field inside `yielding_to`. This build ignores
-    /// it and keeps the two it knows, so the frame decodes and a hook's
-    /// stream goes on.
+    /// it and keeps the two it knows, so the frame decodes.
     #[test]
     fn an_unknown_field_inside_yielding_to_is_ignored() {
         let newer = r#"{"at_unix_ms":1,"kind":{"type":"AdmissionWaitStart","addr":"//a:x",
@@ -2543,7 +2506,7 @@ mod tests {
     }
 
     /// `ResultLockWaitStart` from a host predating `in_use_by_readers` decodes,
-    /// and reads as "not known to be readers" — the only thing it could say.
+    /// and reads as "not known to be readers".
     #[test]
     fn an_old_lock_wait_defaults_to_not_readers() {
         let old = r#"{"at_unix_ms":1,"kind":{"type":"ResultLockWaitStart","addr":"//a:x",
@@ -2563,8 +2526,8 @@ mod tests {
     }
 
     /// `CacheOutcome` from a host predating `reason` and `stale_host_path`
-    /// decodes with neither, and an outcome without them encodes as it always
-    /// did, so an older reader sees the same frame.
+    /// decodes with neither. An outcome without them encodes without their keys,
+    /// so an older reader sees the frame it knows.
     #[test]
     fn an_old_cache_outcome_has_no_reason() {
         let old = r#"{"at_unix_ms":1,"kind":{"type":"CacheOutcome","addr":"//a:x",
@@ -2615,10 +2578,9 @@ mod tests {
 
     /// `RequestConfig` from a host predating `scratch_disabled`.
     ///
-    /// The default must read as "scratch was on", which is the truth for every
-    /// frame emitted before the field existed. The positive spelling would
-    /// default these to "scratch was off" and have consumers report a
-    /// deliberate-looking audit on runs that never asked for one.
+    /// The default must read as "scratch was on", which is true for every host
+    /// that has no such field. Otherwise a report would say that the user
+    /// turned scratch off.
     #[test]
     fn an_old_request_config_defaults_to_scratch_enabled() {
         let old = r#"{"at_unix_ms":1,"kind":{"type":"RequestConfig","max_workers":8,
@@ -2654,8 +2616,8 @@ mod tests {
         }
     }
 
-    /// `ExecuteStart` from a host predating resources declared and reserved
-    /// nothing — `None`, which a consumer counts as one CPU — and a new frame
+    /// `ExecuteStart` from a host predating resources reads `None` for what it
+    /// declared and reserved, which a consumer counts as one CPU. A new frame
     /// round-trips both maps.
     #[test]
     fn an_old_execute_start_reserved_nothing() {
@@ -2739,8 +2701,8 @@ mod tests {
         );
     }
 
-    /// The scratch spans decode with their detail fields absent — the shape an
-    /// older host, or one that emits only the `Start` half, produces.
+    /// The end of a scratch span decodes with its detail fields absent, as an
+    /// older host writes it.
     #[test]
     fn scratch_prepare_end_decodes_without_its_detail_fields() {
         let frame = r#"{"at_unix_ms":1,"kind":{"type":"ScratchPrepareEnd",
@@ -2849,9 +2811,9 @@ mod tests {
         ));
     }
 
-    /// A frame from a host *newer* than this build: it carries fields this build
-    /// has never heard of. Serde ignores unknown fields by default, and nothing
-    /// here sets `deny_unknown_fields` — adding it would break this.
+    /// A frame from a host *newer* than this build can carry fields that this
+    /// build does not know. Serde ignores them by default. Adding
+    /// `deny_unknown_fields` would break this.
     #[test]
     fn newer_host_frame_with_unknown_fields_decodes() {
         let newer = r#"{"at_unix_ms":1,"kind":{"type":"ResultEnd","addr":"//a:x",
@@ -2861,9 +2823,8 @@ mod tests {
         assert!(matches!(ev.kind, BuildEventKind::ResultEnd { .. }));
     }
 
-    /// An event *kind* from a newer host. Without `Unknown`'s `#[serde(other)]`
-    /// this fails to deserialize, and one such event silently ends the whole
-    /// stream for an out-of-process hook while it believes the build finished.
+    /// An event *kind* from a newer host decodes as `Unknown`. Without
+    /// `Unknown`'s `#[serde(other)]` it fails to decode.
     #[test]
     fn unknown_event_kind_decodes_instead_of_ending_the_stream() {
         let future = r#"{"at_unix_ms":1,"kind":{"type":"SomethingInventedLater","x":1}}"#;
@@ -2871,8 +2832,7 @@ mod tests {
         assert!(matches!(ev.kind, BuildEventKind::Unknown));
     }
 
-    /// A whole stream survives an unknown kind in the middle — the property that
-    /// actually matters, since the failure mode is truncation, not one lost event.
+    /// The events after an unknown kind still decode.
     #[test]
     fn a_stream_continues_past_an_unknown_kind() {
         let frames = [
@@ -3409,10 +3369,9 @@ mod tests {
         );
     }
 
-    /// A file culprit's `FileFailed` survives the wire, and a consumer built
-    /// before it existed decodes it as `Unknown` and keeps reading; a
-    /// non-announcing `ResultEnd` reads, to that consumer, as the failed end
-    /// it was before the flag existed.
+    /// A file culprit's `FileFailed` survives the wire. A consumer that predates
+    /// it decodes it as `Unknown` and reads on. That consumer reads a
+    /// `duplicate` `ResultEnd` as an ordinary failed end.
     #[test]
     fn older_consumer_decodes_file_culprit_as_unknown() {
         let ev = BuildEvent {
@@ -3494,8 +3453,8 @@ mod tests {
         );
     }
 
-    /// The culprit's record rides `ResultEnd` and `FileFailed` (D5, PR 4)
-    /// and round-trips; an end without one leaves the key off the wire. A
+    /// `ResultEnd` and `FileFailed` carry the culprit's record, and it
+    /// round-trips. An end without one leaves the key off the wire. A
     /// consumer that predates it, or ignores it, decodes the same frames and
     /// still reads every older field, which the host keeps filled.
     #[test]
@@ -3624,8 +3583,8 @@ mod tests {
         );
     }
 
-    /// `SelectionIncomplete` survives the wire, and a consumer built before it
-    /// existed skips it as `Unknown` instead of ending its stream.
+    /// `SelectionIncomplete` survives the wire, and a consumer that predates it
+    /// skips it as `Unknown`.
     #[test]
     fn selection_incomplete_round_trips_and_old_decoders_see_unknown() {
         let groups = vec![SelectionGap {
@@ -3658,8 +3617,8 @@ mod tests {
             other => panic!("wrong variant: {other:?}"),
         }
 
-        // The shape of this enum before the variant existed: tagged the same
-        // way, with the same catch-all.
+        // This enum without the variant: tagged the same way, with the same
+        // catch-all.
         #[derive(Debug, Deserialize)]
         #[serde(tag = "type")]
         enum OlderKind {
@@ -3792,9 +3751,9 @@ mod tests {
         assert_eq!(c, CacheCounts::default());
     }
 
-    /// Both new variants round-trip, a consumer that predates them skips them
-    /// as `Unknown`, and an outcome value from a newer host decodes rather
-    /// than ending the stream.
+    /// `CacheOutcome` and `CacheHitRebuilt` round-trip, and a consumer that
+    /// predates them skips them as `Unknown`. An outcome value from a newer
+    /// host decodes.
     #[test]
     fn new_cache_events_decode_as_unknown_in_old_shape() {
         for kind in [
@@ -3884,11 +3843,11 @@ mod tests {
         assert!(!json.contains("cache"), "{json}");
     }
 
-    /// U43's three fields are additive both ways: a frame from before them
-    /// decodes with all `None`; a `None` is left out of what this build
-    /// writes, so an older reader sees the frame it always did; and a frame
-    /// that sets them decodes into the older shape, which lacks them. A
-    /// cause from a newer host decodes as `Unknown`, not as a failed frame.
+    /// The three fields for what failed after the exit (`outputs_not_kept`,
+    /// `detail`, `cause`) are additive both ways. An older frame decodes with
+    /// all of them absent. An absent one is left off the wire, and a frame that
+    /// sets them decodes into the older shape, which lacks them. A cause from a
+    /// newer host decodes as `Unknown`, not as a failed frame.
     #[test]
     fn after_exit_fields_are_additive() {
         let old =
@@ -3921,8 +3880,8 @@ mod tests {
             "{left:?}"
         );
 
-        /// [`LeftBehindData`] and [`FixesData`] as a reader before U43
-        /// declares them.
+        /// [`LeftBehindData`] and [`FixesData`] as a reader that predates the
+        /// three fields declares them.
         #[derive(Debug, Deserialize, PartialEq)]
         struct OldLeft {
             #[serde(default)]
@@ -3988,9 +3947,8 @@ mod tests {
         }
     }
 
-    /// COMPAT NIT (U43): fixes that matched the tree, which a streamed run's
-    /// line tells in full, still write `paths` as an empty list, never leave
-    /// it out: `paths` has no serde default, so a reader requires it.
+    /// Fixes that matched the tree still write `paths`, as an empty list.
+    /// `paths` has no serde default, so a reader requires it.
     #[test]
     fn fixes_written_with_no_paths_writes_an_empty_list() {
         let matched = FixesData::Written {
@@ -4109,7 +4067,7 @@ mod tests {
 
     /// A newer host's outcome, reason, `via` or `from` decodes as
     /// `unknown`, and an outcome missing its `reason` (or any field) decodes
-    /// with the default rather than ending a hook's stream.
+    /// with the default.
     #[test]
     fn credential_refresh_unknown_values_and_missing_fields_decode() {
         let decode = |kind: &str| -> CredentialRefreshData {

@@ -5,8 +5,8 @@
 //! [`Cx`](super::Cx). Dropping a `Pending` is something else: the handler's future is dropped, too,
 //! and no cancel arrives.
 //!
-//! Nothing answers a cancel, so nothing about one is an error. Whatever cannot be read as a
-//! [`Reason`] is [`Reason::Request`].
+//! Nothing answers a cancel, so there is no way to report an error in one. Bytes that cannot be read
+//! as a [`Reason`] count as [`Reason::Request`].
 
 use crate::limits::decode_options;
 use crate::link;
@@ -15,13 +15,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-/// Why an op has to stop. It changes nothing about what is asked: stop soon, then answer.
+/// Why an op has to stop. For every reason the op must do the same: stop soon, then answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Reason {
-    /// Whoever wanted the result no longer does.
+    /// Nobody wants the result any more.
     #[default]
     Request,
-    /// It took longer than its caller allows. To the caller that is a failure, not a cancel.
+    /// The op took longer than its caller allows. The caller treats that as a failure, not a cancel.
     Timeout,
     /// The caller is about to close the connection.
     Shutdown,
@@ -31,7 +31,7 @@ pub enum Reason {
 pub trait StopMessage: buffa::Message {
     fn new(reason: Reason) -> Self;
 
-    /// `None`: it has none, or one that is not known here.
+    /// `None` if the message has no reason, or one that this side does not know.
     fn reason(&self) -> Option<Reason>;
 }
 

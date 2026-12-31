@@ -610,8 +610,8 @@ fn origin_from_pb(o: pb::ChoiceOrigin) -> anyhow::Result<ChoiceFrom> {
 const SESSION_EXPIRES: &str = "SessionLife.session_expires_at_unix_s";
 const TOKEN_EXPIRES: &str = "SessionLife.token_expires_at_unix_s";
 
-/// A time that the message can't hold is one that isn't known. heph only shows
-/// it, and the user has signed in: no reason to fail that.
+/// A time that the message can't hold is left out, as if it were not known.
+/// heph only shows it, so it must not fail a sign-in that has succeeded.
 fn life_to_pb(l: Life) -> pb::SessionLife {
     let Life {
         session_expires,
@@ -785,8 +785,8 @@ pub fn env_request_from_pb(r: pb::EnvRequest) -> anyhow::Result<String> {
     required(name, "EnvRequest.name")
 }
 
-/// The value may be a secret, and heph's trait has a bare text for it: whoever
-/// calls this must not show it.
+/// The value may be a secret, but heph's trait has a plain string for it. The
+/// caller must not show it.
 pub fn env_reply_to_pb(value: Option<String>) -> pb::EnvReply {
     pb::EnvReply {
         value,
@@ -876,15 +876,15 @@ pub fn run_command_request_from_pb(r: pb::RunCommandRequest) -> anyhow::Result<C
     }))
 }
 
-/// What a process gets for a name that is there twice is the last value, and
-/// so is what is sent.
+/// For a name that is there twice, a process gets the last value, so the last
+/// value is the one that is sent.
 fn env_to_pb(env: Vec<(String, String)>) -> BTreeMap<String, String> {
     env.into_iter().collect()
 }
 
-/// Rounded up: a command never gets less time than was asked for, and 0 is
-/// said for no other time. One past the largest number is that number, which
-/// is 584 million years.
+/// Rounded up, so a command never gets less time than was asked for, and only
+/// a zero timeout becomes 0. A timeout that is too large for a `u64` becomes
+/// `u64::MAX`, which is 584 million years.
 fn millis(timeout: Duration) -> u64 {
     let ms = timeout.as_nanos().div_ceil(1_000_000);
     u64::try_from(ms).unwrap_or(u64::MAX)
@@ -951,7 +951,7 @@ pub fn run_interactive_reply_to_pb(e: CommandExit) -> pb::RunInteractiveReply {
         end: Some(match e {
             CommandExit::Code(code) => End::from(exit_to_pb(Exit::Code(code))),
             CommandExit::Signal(signal) => End::from(exit_to_pb(Exit::Signal(signal))),
-            // Who asked knows the time: it is the one that was asked for.
+            // The time is not sent: the source knows the timeout it asked for.
             CommandExit::TimedOut(_) => End::from(TimedOut {
                 __buffa_unknown_fields: Default::default(),
             }),
@@ -1100,8 +1100,8 @@ pub fn state_read_request_from_pb(r: pb::StateReadRequest) -> anyhow::Result<Str
     required(path, "StateReadRequest.path")
 }
 
-/// The content is a secret, and heph's trait has bare bytes for it: whoever
-/// calls this must not show it.
+/// The content is a secret, but heph's trait has plain bytes for it. The
+/// caller must not show it.
 pub fn state_read_reply_to_pb(content: Option<Vec<u8>>) -> pb::StateReadReply {
     pb::StateReadReply {
         content,

@@ -1,4 +1,4 @@
-//! What a provider asks heph about other targets and packages, besides their outputs.
+//! Tests what a provider asks heph about other targets and packages, besides their outputs.
 
 use super::*;
 use hmodel::htpkg::PkgBuf;
@@ -6,13 +6,13 @@ use hplugin::provider::State;
 use plugin_abi::limits::MESSAGE_MAX_BYTES;
 use std::collections::HashMap;
 
-/// heph, that notes down each question. It fails if it has no answer.
+/// A stand-in for heph that records each question. It fails if it has no answer.
 #[derive(Default)]
 struct Knows {
     asked: Mutex<Vec<String>>,
     found: Option<Vec<Addr>>,
     states: Option<Vec<State>>,
-    /// Where it has no answer, that is because heph was stopped.
+    /// If this is set, a question without an answer fails with heph's cancel.
     stopped: bool,
 }
 
@@ -68,7 +68,7 @@ fn asks(addr: Addr, heph: &Arc<Knows>) -> GetRequest {
     }
 }
 
-/// `//a:<question>`, about `of`, which can be a text that no address has.
+/// `//a:<question>`, about `of`, which can be a text that is not valid in an address.
 fn about(question: &str, of: &str) -> Addr {
     let args = [("of".to_owned(), of.to_owned())].into();
     Addr::new("a".into(), question.to_owned(), args)
@@ -126,8 +126,8 @@ async fn a_plugin_queries_and_reads_states() {
     }
 }
 
-/// Such a text can come from a user. Nothing is declared there, which is no error, and heph need not
-/// be asked.
+/// A text that is not a valid package can come from a user. No state is declared there, which is not an
+/// error, and heph is not asked.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_state_is_declared_where_no_package_can_be() {
     let provider = provider();
@@ -143,7 +143,7 @@ async fn no_state_is_declared_where_no_package_can_be() {
     }
 }
 
-/// heph's own cancel comes back as one, though nobody has asked this very call to stop.
+/// heph's own cancel comes back as a cancel, although nobody has cancelled this call itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_that_heph_answers_with_a_cancel_stops_the_call() {
     let provider = provider();
@@ -156,14 +156,15 @@ async fn a_question_that_heph_answers_with_a_cancel_stops_the_call() {
             let why = failure(&provider, asks(about(question, "b"), &heph)).await;
             assert_eq!(is_cancelled(&why), stopped, "{question}: {why:#}");
         }
-        // It has asked nothing here.
+        // This target gives up without asking heph, so its failure is not a cancel.
         let why = failure(&provider, request("//a:gives_up")).await;
         assert!(!is_cancelled(&why), "{why:#}");
     }
 }
 
-/// What a plugin fails with in its own words, after heph has answered it with the failure of another
-/// target: the first one that heph told it of in this very call, unless the call was stopped.
+/// heph answers a plugin with the failure of another target, and then the plugin fails with an error of
+/// its own. That error counts as the failure of the other target. If heph reported several in this call,
+/// the first one counts. A cancelled call stays a cancel.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failure_after_another_targets_is_that_targets() {
     use hcore::hmemoizer::find;
@@ -199,20 +200,21 @@ async fn a_failure_after_another_targets_is_that_targets() {
     assert!(is_cancelled(&why), "{why:#}");
     assert_eq!(root(&why), None, "{why:#}");
 
-    // The next call to the same provider knows nothing of those.
+    // The failures of earlier calls do not affect the next call to the same provider.
     let why = fails("//a:fails_after", vec![plain(), plain()]).await;
     assert_eq!(root(&why), None, "{why:#}");
     assert!(format!("{why:#}").contains("no such file"), "{why:#}");
 }
 
-/// heph, that works on each question for ever. It says when it begins to, and when it has stopped.
+/// A stand-in for heph that never finishes a question. It sends a message when it begins one, and when
+/// the question is dropped.
 pub(super) struct Never(pub(super) Sender<&'static str>);
 
 struct Ends(Sender<&'static str>);
 
 impl Drop for Ends {
     fn drop(&mut self) {
-        // Whoever has stopped listening does not mind.
+        // The send fails if the test has stopped listening, which is fine.
         let _unheard = self.0.send("ended");
     }
 }
@@ -250,8 +252,8 @@ impl ProviderExecutor for Never {
     }
 }
 
-/// Lets the plugin drop its question when heph is at work on it, and the plugin's own call end only when
-/// heph has stopped.
+/// Lets the plugin drop its question once heph works on it. Lets the plugin's own call end only once heph
+/// has stopped that work.
 pub(super) async fn is_given_up<T>(
     dir: &Path,
     heard: &Receiver<&'static str>,
@@ -272,7 +274,7 @@ pub(super) async fn is_given_up<T>(
     futures::future::join(call, at_each).await.0
 }
 
-/// A build that nobody waits for any more would go on otherwise, for as long as the plugin's call does or
+/// Without this, a build that nobody waits for any more would go on for as long as the plugin's call, or
 /// longer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_that_a_provider_drops_ends_in_heph() {
@@ -313,7 +315,8 @@ async fn a_question_that_fails_is_named() {
     }
 }
 
-/// heph, that has no answer because another plugin fails with this text.
+/// A stand-in for heph that answers each question with the failure of another plugin. That failure has
+/// the text `says`.
 struct Relays {
     other: Held<RemoteProvider>,
     says: String,
@@ -354,12 +357,14 @@ impl ProviderExecutor for Relays {
     }
 }
 
-/// Two plugins: one fails with a secret that heph knows in its text, the other asks heph and says what
-/// it hears. The rest of the text, an address and a path, is there.
+/// One plugin fails with a text that holds a secret that heph knows. The other plugin asks heph and
+/// returns the error that it gets. The secret is scrubbed from that error, and the rest of the text, an
+/// address and a path, is still there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_does_not_hear_a_secret_in_anothers_error() {
     const SECRET: &str = "asks-secret-01234567890";
-    // As a header has it behind `me:`, up to its last whole group of characters.
+    // The secret in base64 as a `Basic` header holds it after `me:`, without the last characters, which
+    // also hold bits of what follows.
     const ENCODED: &str = "YXNrcy1zZWNyZXQtMDEyMzQ1Njc4OT";
     logs::add_log_redaction("asks", [SECRET]);
     let (asks, token) = (provider(), StdCancellationToken::new());
@@ -382,8 +387,8 @@ async fn a_plugin_does_not_hear_a_secret_in_anothers_error() {
     }
 }
 
-/// Unlike the states of one, a query with a package that cannot be is an error, which shows it. heph is
-/// not asked.
+/// A query with a text that is not a valid package is an error that shows the text. Asking for the states
+/// of such a package is not an error. heph is not asked.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_query_names_the_package_that_cannot_be() {
     let provider = provider();
@@ -405,8 +410,8 @@ async fn a_query_names_the_package_that_cannot_be() {
     }
 }
 
-/// These answers have no pages. One that is too long for a message is an error, and never the part of
-/// it that fits.
+/// These answers are not split into pages. One that is too long for a message is an error. The plugin
+/// never gets only the part that fits.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_that_is_too_long_is_an_error() {
     let provider = provider();

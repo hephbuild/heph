@@ -1,5 +1,5 @@
 //! A target's `doc`: dedented like Python's `inspect.cleandoc`, split into a
-//! title and a body, and normalized rather than refused (D21).
+//! title and a body. A doc is normalized, never refused.
 
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ pub struct Doc {
     body: Arc<str>,
 }
 
-/// What normalizing a doc changed. heph reports it and keeps the doc (D21).
+/// What normalizing a doc changed. heph reports it and keeps the doc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum DocWarning {
@@ -103,8 +103,8 @@ impl Doc {
     }
 
     /// A raw doc that [`Doc::normalize`] turns back into this one, never
-    /// longer than the doc it was normalized from: how a checked doc crosses
-    /// a seam that checks again (the plugin ABI, I11).
+    /// longer than the doc it was normalized from. A checked doc crosses the
+    /// plugin protocol in this form, because heph checks a plugin's doc again.
     ///
     /// The title goes on the first line and the body on the next, which
     /// normalizes the same as a blank line between them. A title that
@@ -195,9 +195,6 @@ mod tests {
         (Doc::normalize(raw, &mut w), w)
     }
 
-    /// `doc_normalized`: cleandoc; the title is the first line; a heading
-    /// marker is stripped and a long title cut, each with a warning; the
-    /// 16 KiB cut; an empty doc means none.
     #[test]
     fn doc_normalized() {
         // cleandoc: the first line's indent, the common indent of the rest.
@@ -263,9 +260,9 @@ mod tests {
         }
     }
 
-    /// A normalized doc's `source` normalizes back to it, and is never
-    /// longer than the raw doc it came from: what lets the ABI re-check a
-    /// plugin's doc (I11) without changing it.
+    /// A normalized doc's `source` normalizes back to it, and is never longer
+    /// than the raw doc it came from. So heph can check a plugin's doc again
+    /// without changing it.
     #[test]
     fn source_round_trips() {
         let big = format!("T\n\n{}", "é".repeat(MAX_DOC_BYTES));

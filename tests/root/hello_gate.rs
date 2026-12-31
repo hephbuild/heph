@@ -1,10 +1,11 @@
 //! Guards that nothing reads a plugin's hello through the protobuf library.
 //!
 //! The hello is the one message of the plugin protocol whose reading rules
-//! are frozen (`proto/protocol/hello.proto`): what heph makes of any bytes may
-//! never change, and a library's answer to bytes that nobody writes does, with
-//! its version. So `plugin_abi::agree` reads it by hand. A generated type would
-//! work on every hello a test sends, and differ on the ones that matter.
+//! are frozen (`proto/protocol/hello.proto`): how heph reads any bytes may never
+//! change. How a protobuf library reads bytes that no sender writes can change
+//! with its version, so `plugin_abi::agree` reads the hello by hand. A generated
+//! type would work on every hello that a test sends, and could differ on those
+//! bytes.
 //!
 //! The rule: no Rust file of the checkout, generated ones included, has the
 //! hello's package in it, as a path or as a type's full name, which every

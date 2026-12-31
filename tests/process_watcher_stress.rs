@@ -1,8 +1,7 @@
-//! Stress test for `proc_exec` — spawns many concurrent short-lived
-//! children and verifies every one resolves with the real exit status.
-//! This is the load profile that triggered the macOS
-//! `tokio::process::Child::wait` starvation documented in
-//! the macOS waker hazard documented in `hproc::proc_exec`.
+//! Stress test for `proc_exec`: it spawns many concurrent short-lived children
+//! and verifies that every one resolves with the real exit status.
+//! Under this load, `tokio::process::Child::wait` can starve on macOS. The module
+//! docs of `hproc::proc_exec` describe that waker hazard.
 
 #![cfg(unix)]
 

@@ -1,9 +1,8 @@
-//! Target addressing + selection model: the `//package:name` address
-//! (`htaddr`), package paths (`htpkg`), labels (`htlabel`), and the composable
-//! matcher predicate (`htmatcher`). Self-contained — depends on no other heph crate. The
-//! matcher-against-target-def evaluation lives in the engine
-//! (`engine::matcher_target`), keeping this crate free of the driver/target-def
-//! types.
+//! Target addressing and selection: the `//package:name` address (`htaddr`),
+//! package paths (`htpkg`), labels (`htlabel`), and the composable matcher
+//! predicate (`htmatcher`). It depends on no other heph crate. The engine
+//! evaluates a matcher against a target def (`engine::matcher_target`), so this
+//! crate needs no driver or target-def types.
 #![cfg_attr(
     test,
     expect(

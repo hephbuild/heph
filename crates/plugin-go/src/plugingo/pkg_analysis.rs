@@ -21,9 +21,9 @@ pub struct GoPackage {
     pub go_files: Vec<String>,
     #[serde(rename = "SFiles", default)]
     pub s_files: Vec<String>,
-    /// .h files. Required as inputs whenever asm `.s` files `#include` them
-    /// (e.g. `purego/fakecgo` ships its own `abi_arm64.h`). Without staging
-    /// the asm step fails to resolve the include.
+    /// `.h` files. They are inputs because asm `.s` files `#include` them (e.g.
+    /// `purego/fakecgo` ships its own `abi_arm64.h`). If they are not staged,
+    /// the asm step cannot resolve the include.
     #[serde(rename = "HFiles", default)]
     pub h_files: Vec<String>,
     #[serde(rename = "TestGoFiles", default)]
@@ -63,11 +63,11 @@ pub struct GoPackage {
 /// Per-file Addr strings derived from a `GoPackage` by the golist driver.
 /// Each entry mirrors the same-name field in `GoPackage`, preserving order.
 ///
-/// Serialized to `package_addrs.bin` via borsh, which is NOT self-describing:
-/// adding/removing/reordering a field breaks decode of artifacts cached under
-/// the old layout ("Unexpected length of input"). Any change here MUST bump
-/// `GO_GOLIST_FORMAT_VERSION` (driver_golist.rs) to invalidate stale `_golist`
-/// caches. `test_package_addrs_borsh_layout_is_frozen` guards this.
+/// Serialized to `package_addrs.bin` via borsh, which is not self-describing.
+/// If a field is added, removed or reordered, artifacts cached under the old
+/// layout fail to decode ("Unexpected length of input"). Any change here MUST
+/// bump `GO_GOLIST_FORMAT_VERSION` (driver_golist.rs) to invalidate the old
+/// `_golist` caches. `test_package_addrs_borsh_layout_is_frozen` checks this.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub struct PackageAddrs {
     #[serde(rename = "GoFiles", default)]
@@ -79,9 +79,10 @@ pub struct PackageAddrs {
     #[serde(rename = "HFiles", default)]
     pub h_files: Vec<String>,
     /// Addrs for header files this package's asm `#include`s from sibling
-    /// packages in the same module (e.g. circl `dh/x448` → `math/fp448`). Not
-    /// in `HFiles` (they belong to other packages), discovered by scanning the
-    /// asm sources and staged via the module-root `download` target.
+    /// packages in the same module (e.g. circl `dh/x448` → `math/fp448`). They
+    /// belong to other packages, so `HFiles` does not list them. The golist
+    /// driver finds them by scanning the asm sources, and the module-root
+    /// `download` target stages them.
     #[serde(rename = "ExtraHFiles", default)]
     pub extra_h_files: Vec<String>,
     #[serde(rename = "TestGoFiles", default)]
@@ -98,20 +99,21 @@ pub struct PackageAddrs {
 
 /// Resolve each Go source file in `pkg` to a target-address string.
 ///
-/// First-party: codegen-produced files (those present in `source_map`, keyed by
-/// `pkg/file`) become `TargetAddr` strings with a filter pinning the specific
-/// file. As an optimization, when the source addr is itself an `@heph/fs`
-/// glob, the output collapses to a plain `pluginfs::file_addr(rel)` — same
-/// artifact without the glob walk + filter; when it is already an `@heph/fs`
-/// file the filter is dropped (single-file target). The rest fall back to
-/// `pluginfs::file_addr` references.
+/// First-party: a file that codegen produces is in `source_map`, keyed by
+/// `pkg/file`. It becomes a `TargetAddr` string with a filter that selects that
+/// one file. Two sources need no filter:
+/// - an `@heph/fs` glob becomes a plain `pluginfs::file_addr(rel)`, which is the
+///   same artifact without the glob walk;
+/// - an `@heph/fs` file is used as it is, because it has a single file.
+///
+/// Every other file becomes a `pluginfs::file_addr` reference.
 ///
 /// Thirdparty: when `download_addr` is `Some`, every file becomes a `TargetAddr`
-/// against the module-root `download` target filtered to the `pkg_str/file`
-/// path. The download target's artifact entries are keyed by ws-relative paths
-/// (the bash driver prefixes outputs with the target's package), so the filter
-/// string `pkg_str/file` matches verbatim. `source_map` is ignored for
-/// thirdparty — codegen never lands inside a vendored module.
+/// against the module-root `download` target, filtered to the `pkg_str/file`
+/// path. The bash driver prefixes outputs with the target's package, so the
+/// artifact entries have workspace-relative paths and `pkg_str/file` matches
+/// verbatim. `source_map` is ignored for thirdparty, because codegen never
+/// writes inside a vendored module.
 pub fn resolve_package_addrs(
     pkg: &GoPackage,
     pkg_str: &str,
@@ -137,10 +139,10 @@ pub fn resolve_package_addrs(
                 } else if let Some(src_target) = source_map.get(&rel) {
                     let src_ref = parse_addr_with_base(src_target, &PkgBuf::from(""))
                         .unwrap_or_else(|_| Addr::default());
-                    // fs glob filtered to a single file is equivalent to a fs
-                    // file target for `rel`; skip the glob walk + downstream
-                    // filter. fs file already produces exactly one artifact,
-                    // so the filter is a no-op.
+                    // An fs glob filtered to one file equals the fs file target
+                    // for `rel`, without the glob walk and the filter. An fs
+                    // file produces exactly one artifact, so a filter on it
+                    // does nothing.
                     if pluginfs::is_glob_addr(&src_ref) {
                         pluginfs::file_addr(&rel).format()
                     } else if pluginfs::is_file_addr(&src_ref) {
@@ -163,8 +165,8 @@ pub fn resolve_package_addrs(
         go_files: resolve(&pkg.go_files),
         s_files: resolve(&pkg.s_files),
         h_files: resolve(&pkg.h_files),
-        // Cross-package asm headers need filesystem scanning; the golist driver
-        // fills this in after resolve (it can't be derived from `go list` JSON).
+        // `go list` JSON does not name cross-package asm headers. The golist
+        // driver scans the filesystem for them and fills this in after resolve.
         extra_h_files: Vec::new(),
         test_go_files: resolve(&pkg.test_go_files),
         xtest_go_files: resolve(&pkg.xtest_go_files),
@@ -176,8 +178,8 @@ pub fn resolve_package_addrs(
 
 /// Parse `#include "path"` directives out of Go assembly (or header) source.
 ///
-/// Go's assembler only honours double-quoted includes; angle-bracket form is
-/// not used. Returns the quoted paths verbatim, in source order.
+/// Go's assembler accepts only double-quoted includes, not the angle-bracket
+/// form. Returns the quoted paths verbatim, in source order.
 pub fn parse_asm_includes(content: &str) -> impl Iterator<Item = &str> {
     content.lines().filter_map(|line| {
         let rest = line.trim_start().strip_prefix("#include")?.trim_start();
@@ -215,21 +217,23 @@ fn lexical_normalize(p: &Path) -> PathBuf {
 }
 
 /// Discover header files that asm sources `#include` from *sibling packages* in
-/// the same module — files the package's own `HFiles` never lists, so nothing
+/// the same module. The package's own `HFiles` never lists them, so nothing
 /// else stages them.
 ///
 /// Example: cloudflare/circl's `dh/x448/curve_amd64.s` does
-/// `#include "../../math/fp448/fp_amd64.h"`. That header lives in the `math/
-/// fp448` package, not `dh/x448`, so the asm step fails with "no such file"
-/// unless it's staged at its module-relative path.
+/// `#include "../../math/fp448/fp_amd64.h"`. That header is in the `math/fp448`
+/// package, not in `dh/x448`. The asm step fails with "no such file" unless the
+/// header is staged at its module-relative path.
 ///
-/// `pkg_dir` is the package's source directory (host GOMODCACHE path); `subpath`
+/// `pkg_dir` is the package's source directory (host GOMODCACHE path). `subpath`
 /// is its module-relative location (e.g. `dh/x448`), used to derive the module
-/// root. Returns module-root-relative, forward-slashed paths — deduped and
-/// sorted for deterministic output. Headers inside `pkg_dir` itself are skipped
-/// (already covered by `HFiles`); includes that don't resolve to a real file
-/// (std headers like `textflag.h` via `-I $GOROOT/pkg/include`, or generated
-/// `go_asm.h`) are skipped.
+/// root. Returns module-root-relative paths with forward slashes, without
+/// duplicates and sorted, so the output is deterministic.
+///
+/// Two kinds of header are skipped:
+/// - headers inside `pkg_dir` itself, which `HFiles` lists;
+/// - includes that do not resolve to a real file: std headers like `textflag.h`
+///   (found via `-I $GOROOT/pkg/include`) and the generated `go_asm.h`.
 pub fn collect_cross_pkg_asm_headers(
     pkg_dir: &str,
     subpath: &str,
@@ -279,7 +283,7 @@ pub fn collect_cross_pkg_asm_headers(
             Ok(c) => c,
             Err(_) => continue,
         };
-        // Record only siblings — headers in the origin package ship via HFiles.
+        // Record only siblings: `HFiles` lists the headers of the origin package.
         if !hdr.starts_with(pkg_dir)
             && let Ok(rel) = hdr.strip_prefix(module_root)
         {
@@ -295,7 +299,7 @@ pub fn collect_cross_pkg_asm_headers(
 
 /// Borsh-encoded inside `GoPackage` in `package.bin`: a field change MUST bump
 /// `GO_GOLIST_FORMAT_VERSION` (driver_golist.rs).
-/// `test_go_package_borsh_layout_is_frozen` guards this.
+/// `test_go_package_borsh_layout_is_frozen` checks this.
 #[derive(Debug, Clone, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub struct GoModule {
     #[serde(rename = "Path")]
@@ -305,8 +309,8 @@ pub struct GoModule {
     #[serde(rename = "Dir")]
     pub dir: Option<String>,
     /// The module's `go` line (`1.21`, `1.21.3`), as `go list` reports it.
-    /// Absent when `go.mod` has none. What `-lang` and the vet cfg's
-    /// `GoVersion` derive from (`driver_compile::lang_flag`).
+    /// Absent when `go.mod` has none. `-lang` and the vet cfg's `GoVersion`
+    /// derive from it (`driver_compile::lang_flag`).
     #[serde(rename = "GoVersion", default)]
     pub go_version: Option<String>,
 }
@@ -379,8 +383,8 @@ pub fn parse_go_mod_go_version(content: &str) -> Option<String> {
 }
 
 /// Parse the `toolchain` directive's name from go.mod content, as written
-/// (`go1.22.5`): golangci-lint's `run.go` when there is one, ahead of the `go`
-/// directive (heph-govet's `-heph-run-go`).
+/// (`go1.22.5`). When there is one, golangci-lint's `run.go` takes it in
+/// preference to the `go` directive (heph-govet's `-heph-run-go`).
 pub fn parse_go_mod_toolchain(content: &str) -> Option<String> {
     content.lines().find_map(|line| {
         let mut words = line.split("//").next()?.split_whitespace();
@@ -453,20 +457,20 @@ pub fn parse_go_mod_requires(content: &str) -> Vec<(String, String)> {
 
 /// Parse the *selected* module versions out of a `go.sum` file.
 ///
-/// `go.sum` carries two line kinds per module version:
-///   `<module> <version> h1:<hash>`          — the module's source tree hash
-///   `<module> <version>/go.mod h1:<hash>`    — only the module's go.mod hash
+/// `go.sum` has two kinds of line per module version:
+///   `<module> <version> h1:<hash>`: the hash of the module's source tree
+///   `<module> <version>/go.mod h1:<hash>`: the hash of its go.mod only
 ///
 /// The plain (non-`/go.mod`) line is present exactly for the version whose
-/// *source* participates in the build — i.e. the MVS-selected version. The
-/// `/go.mod`-only lines are graph entries for versions whose source is never
-/// compiled, so they're skipped.
+/// *source* is part of the build, which is the version that Go's minimal
+/// version selection picks. The `/go.mod`-only lines are graph entries for
+/// versions whose source is never compiled, so they are skipped.
 ///
-/// This fills the gap left by `parse_go_mod_requires`: an untidied `go.mod`
-/// (pre-1.17, or never `go mod tidy`'d) lists only direct requires, so indirect
-/// modules pulled in transitively by a dependency (e.g. `golang.org/x/net`
-/// behind `golang.org/x/oauth2`) appear *only* in `go.sum`. Without them their
-/// import paths fail to resolve to a thirdparty addr and get silently dropped.
+/// `parse_go_mod_requires` alone is not enough. An untidied `go.mod` (pre-1.17,
+/// or one that `go mod tidy` never ran on) lists only direct requires. An
+/// indirect module (e.g. `golang.org/x/net` behind `golang.org/x/oauth2`) is
+/// then *only* in `go.sum`. Without `go.sum`, its import paths do not resolve
+/// to a thirdparty addr and are silently dropped.
 ///
 /// A module with several source-hash lines is listed once, at its first line:
 /// [`find_module_for_import`] would pick that one among the duplicates anyway.
@@ -526,12 +530,14 @@ pub(crate) async fn run_go_list(
 /// [`run_go_list`] for a stdlib package, cached on disk across test processes.
 ///
 /// nextest runs every test in its own process, and a provider test that
-/// resolves a package's closure lists ~130 stdlib packages, one `go list`
-/// each: 20–80s a test on a 3-core CI runner, nearly all of it these calls. A
-/// stdlib package's listing depends on the toolchain, the platform and the
-/// build tags, never on the module it is listed from, so it is cached under
-/// `target/` keyed on exactly those. Best-effort: when the cache cannot be read
-/// or written, `go list` runs as before.
+/// resolves a package's closure lists ~130 stdlib packages, one `go list` each.
+/// Without the cache such a test takes 20–80s on a 3-core CI runner, nearly all
+/// of it in these calls.
+///
+/// The listing of a stdlib package depends on the toolchain, the platform and
+/// the build tags, never on the module it is listed from. The cache is under
+/// `target/`, keyed on exactly those. When it cannot be read or written, this
+/// runs `go list`.
 #[cfg(test)]
 pub(crate) async fn run_go_list_stdlib_cached(
     import_path: &str,
@@ -558,12 +564,12 @@ pub(crate) mod stdlib_cache {
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
-    /// Bump when what is stored changes shape.
+    /// Bump this when the format of the stored listing changes.
     const SCHEMA: &str = "1";
 
     /// The toolchain's identity, from `go env`: `GOVERSION`, `GOROOT` and
-    /// `GOEXPERIMENT`. `None` when `go` cannot be asked, which turns the cache
-    /// off rather than keying entries on a toolchain nobody identified.
+    /// `GOEXPERIMENT`. `None` when `go env` fails. The cache is then off, because
+    /// an entry must not be keyed on an unknown toolchain.
     fn toolchain() -> Option<&'static str> {
         static TOOLCHAIN: OnceLock<Option<String>> = OnceLock::new();
         TOOLCHAIN
@@ -581,9 +587,9 @@ pub(crate) mod stdlib_cache {
             .as_deref()
     }
 
-    /// `plugin-go-golist-stdlib` beside the directory holding the test binary,
-    /// so inside `target/`: shared by every process of that binary (nextest
-    /// runs one per test), never by another checkout, removed by `cargo clean`.
+    /// `plugin-go-golist-stdlib` beside the directory of the test binary, so
+    /// inside `target/`. Every process of that binary shares it (nextest runs
+    /// one per test), another checkout never does, and `cargo clean` removes it.
     fn dir() -> Option<&'static Path> {
         static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
         DIR.get_or_init(|| {
@@ -749,9 +755,9 @@ mod tests {
 
     #[test]
     fn test_parse_go_sum_modules_keeps_source_lines_skips_go_mod() {
-        // Two version lines for x/net: only the source-hash (non-/go.mod) line
-        // names the selected version whose source is compiled. The /go.mod-only
-        // graph entry (an older version) must be skipped.
+        // x/net has two versions here. Only the source-hash (non-/go.mod) line
+        // names the selected version, whose source is compiled. The
+        // /go.mod-only graph entry (an older version) must be skipped.
         let go_sum = "\
 golang.org/x/net v0.0.0-20180724234803-3673e40ba225/go.mod h1:mL1N/T3taQHkDXs73rZJwtUhF3w3ftmwwsq0BUmARs4=
 golang.org/x/net v0.0.0-20190108225652-1e06a53dbb7e h1:bRhVy7zSSasaqNksaRZiA5EEI+Ei4I1nO5Jh72wfHlg=
@@ -778,9 +784,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d/go.mod h1:gOpvHmFTYa4Iltr
 
     #[test]
     fn test_parse_go_sum_modules_lists_a_module_once_at_its_first_line() {
-        // Several source-hash lines for one module (an untidied go.sum keeps
-        // old versions): the module is listed once, with its first version,
-        // the one `find_module_for_import` picked among the duplicates.
+        // An untidied go.sum keeps old versions, so one module can have several
+        // source-hash lines. The module is listed once, with its first version:
+        // the one `find_module_for_import` picks among duplicates.
         let go_sum = "\
 example.com/a v1.0.0 h1:aaa=
 example.com/a v1.0.0/go.mod h1:aaa=
@@ -804,9 +810,10 @@ example.com/a v1.3.0 h1:ddd=
 
     #[test]
     fn test_go_sum_module_resolves_when_absent_from_go_mod() {
-        // The regression: an indirect module reachable only through go.sum must
-        // still resolve. gogithub's untidied go.mod requires oauth2 but not
-        // x/net, yet oauth2/internal imports golang.org/x/net/context/ctxhttp.
+        // An indirect module that only go.sum lists must resolve. Otherwise its
+        // imports are silently dropped. The untidied go.mod here requires oauth2
+        // but not x/net, yet oauth2/internal imports
+        // golang.org/x/net/context/ctxhttp.
         let go_sum = "golang.org/x/net v0.0.0-20190108225652-1e06a53dbb7e h1:bRhVy7zSSasaqNksaRZiA5EEI+Ei4I1nO5Jh72wfHlg=\n";
         let mut requires = parse_go_mod_requires(
             "module example.com/m\n\nrequire golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d\n",
@@ -827,8 +834,8 @@ example.com/a v1.3.0 h1:ddd=
 
     #[test]
     fn test_resolve_package_addrs_source_map_fs_glob_collapses_to_file() {
-        // Source addr is an fs glob — output should drop glob+filter for a
-        // direct fs file addr at `pkg/file`.
+        // The source addr is an fs glob, so the output is the fs file addr at
+        // `pkg/file`, without the glob and the filter.
         let pkg = pkg_with_one_go_file("foo.go");
         let mut sm = HashMap::new();
         sm.insert(
@@ -848,7 +855,7 @@ example.com/a v1.3.0 h1:ddd=
 
     #[test]
     fn test_resolve_package_addrs_source_map_fs_file_drops_filter() {
-        // Source addr is already an fs file — filter is a no-op, drop it.
+        // The source addr is an fs file, so a filter does nothing: drop it.
         let pkg = pkg_with_one_go_file("foo.go");
         let src = hbuiltins::pluginfs::file_addr("mypkg/foo.go").format();
         let mut sm = HashMap::new();
@@ -859,7 +866,7 @@ example.com/a v1.3.0 h1:ddd=
 
     #[test]
     fn test_resolve_package_addrs_source_map_non_fs_keeps_filter() {
-        // Non-fs codegen source: must still wrap in TargetAddr with filter.
+        // A codegen source that is not an fs addr needs a TargetAddr with a filter.
         let pkg = pkg_with_one_go_file("gen.go");
         let mut sm = HashMap::new();
         sm.insert("mypkg/gen.go".to_string(), "//mypkg:gen".to_string());
@@ -902,10 +909,10 @@ example.com/a v1.3.0 h1:ddd=
 
     #[test]
     fn test_is_stdlib_import_path_dotless_module_name() {
-        // A module named without a dot (e.g. "mod-embed") has no dot in its
-        // first path component, but it is NOT stdlib — the heuristic returns true
-        // here, which is why resolve_import must guard with workspace_module_path
-        // before calling this function.
+        // A module can have no dot in its first path component (e.g.
+        // "mod-embed") and not be stdlib. The heuristic returns true for it, so
+        // resolve_import must check workspace_module_path before it calls this
+        // function.
         assert!(is_stdlib_import_path("mod-embed/testutil"));
     }
 
@@ -1097,8 +1104,8 @@ example.com/a v1.3.0 h1:ddd=
 
     #[test]
     fn test_collect_cross_pkg_asm_headers_circl_shape() {
-        // Lay out a circl-shaped module: dh/x448 asm `#include`s a sibling
-        // header in math/fp448, which itself pulls in a same-dir helper.
+        // A module with the layout of circl: dh/x448 asm `#include`s a sibling
+        // header in math/fp448, which includes a helper from its own directory.
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         let x448 = root.join("dh/x448");
@@ -1115,9 +1122,9 @@ example.com/a v1.3.0 h1:ddd=
             ),
         )
         .unwrap();
-        // Same-package header — must NOT be reported (covered by HFiles).
+        // A header of the same package must not be reported: HFiles lists it.
         std::fs::write(x448.join("curve_amd64.h"), "// macros\n").unwrap();
-        // Sibling header pulls a same-dir helper — both must be reported.
+        // The sibling header and the helper it includes must both be reported.
         std::fs::write(fp448.join("fp_amd64.h"), "#include \"fp_amd64_helper.h\"\n").unwrap();
         std::fs::write(fp448.join("fp_amd64_helper.h"), "// more macros\n").unwrap();
 
@@ -1160,11 +1167,11 @@ example.com/a v1.3.0 h1:ddd=
         );
     }
 
-    /// Borsh is not self-describing: adding/removing/reordering a `PackageAddrs`
-    /// field silently breaks decode of artifacts cached under the old layout
-    /// ("Unexpected length of input"). This golden locks the on-disk layout — if
-    /// it fails, the struct changed and `GO_GOLIST_FORMAT_VERSION`
-    /// (driver_golist.rs) MUST be bumped to invalidate stale `_golist` caches.
+    /// Borsh is not self-describing. If a `PackageAddrs` field is added, removed
+    /// or reordered, artifacts cached under the old layout fail to decode
+    /// ("Unexpected length of input"). This golden pins the on-disk layout. If it
+    /// fails, the struct changed and `GO_GOLIST_FORMAT_VERSION`
+    /// (driver_golist.rs) MUST be bumped to invalidate the old `_golist` caches.
     #[test]
     fn test_package_addrs_borsh_layout_is_frozen() {
         // One marker entry per Vec field; each field encodes to
@@ -1189,10 +1196,10 @@ example.com/a v1.3.0 h1:ddd=
         );
     }
 
-    /// `package.bin` is a borsh `GoPackage`, `GoModule` nested in it: as with
-    /// `PackageAddrs`, a field change breaks decode of cached `_golist`
+    /// `package.bin` is a borsh `GoPackage` with a `GoModule` nested in it. As
+    /// with `PackageAddrs`, a field change breaks decode of cached `_golist`
     /// artifacts. If this fails, bump `GO_GOLIST_FORMAT_VERSION`
-    /// (driver_golist.rs) and re-pin.
+    /// (driver_golist.rs) and record the bytes again.
     #[test]
     fn test_go_package_borsh_layout_is_frozen() {
         let x = || "x".to_string();

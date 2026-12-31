@@ -15,8 +15,8 @@ use crate::htpkg::PkgBuf;
 ///
 /// Spins up a short-lived engine, asks it for the packages / targets matching
 /// what the user has typed so far, and turns them into completion candidates.
-/// Any failure — not inside a heph workspace, a cancelled walk, an IO error —
-/// yields no candidates rather than surfacing an error to the shell.
+/// Any failure (not inside a heph workspace, a cancelled walk, an IO error)
+/// yields no candidates, and the shell sees no error.
 pub fn complete_target_addr(current: &OsStr) -> Vec<CompletionCandidate> {
     let Some(partial) = current.to_str() else {
         return Vec::new();
@@ -31,10 +31,10 @@ pub fn complete_target_addr(current: &OsStr) -> Vec<CompletionCandidate> {
 
 /// Build the engine and drive the async listing. Kept separate from
 /// [`complete_target_addr`] so the error path is a single `?`-chain.
-/// Shell completion runs outside any command, so there are no parsed globals to
-/// pass — clap's completion hook has a fixed signature. Defaults are right here:
-/// completion only lists targets, and never executes one, so nothing it does can
-/// touch a scratch cache.
+///
+/// clap's completion hook has a fixed signature and runs outside any command, so
+/// there are no parsed globals to pass. The defaults are right here, because
+/// completion only lists targets and never executes one.
 fn candidates(partial: &str) -> anyhow::Result<Vec<String>> {
     let base = get_cwp()?;
     bootstrap::block_on(async move {
@@ -71,17 +71,17 @@ async fn addr_candidates(
                 format!("//{pkg}:{n}")
             }));
         }
-        // "//pkg" prefix — keep packages whose path starts with what's typed.
-        // A plain string prefix (not `PackagePrefix`, which narrows
-        // component-wise) is what the user expects mid-word: typing `go` must
-        // also surface a sibling `group`, not just the `go` subtree. clap does
-        // not post-filter `ArgValueCompleter` candidates, so we filter here.
-        // The trailing colon cues the shell into completing target names next.
+        // "//pkg" prefix: keep packages whose path starts with what is typed.
+        // This is a plain string prefix, because the user can be in the middle
+        // of a word: `g` must offer both `go` and `group`. `PackagePrefix`
+        // compares whole path components. clap does not filter the candidates of
+        // an `ArgValueCompleter`, so this does. With the trailing colon, the next
+        // completion is of target names.
         let pkgs = all_packages(engine, &rs).await?;
         return Ok(filter_map_dedup(pkgs, body, |p| format!("//{p}:")));
     }
 
-    // Relative ":name" — a target in the current package.
+    // Relative ":name": a target in the current package.
     if let Some(name_prefix) = partial.strip_prefix(':') {
         let names = targets_in(engine, &rs, base).await?;
         return Ok(filter_map_dedup(names, name_prefix, |n| format!(":{n}")));
@@ -90,7 +90,7 @@ async fn addr_candidates(
     // Relative "./sub" / "../sib" path forms.
     if partial.starts_with("./") || partial.starts_with("../") {
         if let Some((prefix, name_prefix)) = partial.split_once(':') {
-            // Package fully typed — complete the target name. Resolve the
+            // The package is fully typed: complete the target name. Resolve the
             // relative package through the real parser, then re-emit with the
             // exact prefix the user typed.
             let Ok(probe) = parse_addr_with_base(&format!("{prefix}:__heph_probe__"), base) else {
@@ -102,8 +102,8 @@ async fn addr_candidates(
                 format!("{prefix}:{n}")
             }));
         }
-        // Still typing the package path — render each package relative to
-        // `base` and keep the ones that round-trip back to the same package.
+        // The package path is not complete: render each package relative to
+        // `base` and keep the ones that parse back to the same package.
         let pkgs = all_packages(engine, &rs).await?;
         let mut out = Vec::new();
         for p in pkgs {
@@ -118,7 +118,7 @@ async fn addr_candidates(
         return Ok(dedup(out));
     }
 
-    // Bare "name" — a target in the current package. A path separator with
+    // Bare "name": a target in the current package. A path separator with
     // none of the markers above is not a valid relative form, so skip it.
     if !partial.contains('/') {
         let names = targets_in(engine, &rs, base).await?;
@@ -136,7 +136,7 @@ async fn all_packages(engine: &Arc<Engine>, rs: &Arc<RequestState>) -> anyhow::R
 
 /// Render absolute package `p` as the relative path string that resolves back
 /// to it from `base` (e.g. `./sub`, `../sib`, `../`). Returns `None` for the
-/// current package itself — that is the `:name` form, not a path.
+/// current package itself, which has the `:name` form and no path.
 fn render_relative_pkg(base: &PkgBuf, p: &PkgBuf) -> Option<String> {
     let b: Vec<&str> = base.as_str().split('/').filter(|s| !s.is_empty()).collect();
     let t: Vec<&str> = p.as_str().split('/').filter(|s| !s.is_empty()).collect();
@@ -181,9 +181,9 @@ fn filter_map_dedup(
 /// List the target names defined in a single package: what `heph query
 /// //<pkg>:` prints, not what `--candidates` prints. A provider's listing is
 /// a candidate set (go lists `test` in every package; only `go list` knows
-/// whether there are tests), so each candidate is resolved and one that does
-/// not exist is dropped rather than offered. That costs a `get` per target
-/// in the package; a name the shell offers must be one `heph run` accepts.
+/// whether there are tests). A name the shell offers must be one `heph run`
+/// accepts, so each candidate is resolved and one that does not exist is
+/// dropped. That costs a `get` per target in the package.
 async fn targets_in(
     engine: &Arc<Engine>,
     rs: &Arc<RequestState>,

@@ -1,11 +1,11 @@
-//! `failure_out`: what a failed run leaves behind for the human fixing it.
+//! `failure_out`: what a failed run keeps for the person who fixes it.
 //!
-//! When a managed run fails with a process exit, the managed layer packs each
-//! of the target's [`FailureOutput`] matches, while the sandbox (and a FUSE
-//! slot) is still live, into one tar under
-//! `<sandbox>/heph-collect-artifacts/` (named under
-//! [`FAILURE_OUT_TAR_PREFIX`]), its members workspace-relative paths, and
-//! attaches it to the error as a
+//! When a managed run fails with a process exit, the managed layer packs the
+//! matches of the target's [`FailureOutput`]s into one tar. It does so while
+//! the sandbox (and a FUSE slot) is still live. The tar is under
+//! `<sandbox>/heph-collect-artifacts/`, its name starts with
+//! [`FAILURE_OUT_TAR_PREFIX`], and its members are workspace-relative paths.
+//! The layer attaches it to the error as a
 //! [`FailureArtifacts`](hplugin::error::FailureArtifacts) entry
 //! ([`hplugin::error::failure_out_artifact`]). The engine unpacks it into the
 //! target's failure slot as `out/`.
@@ -15,28 +15,28 @@
 //! `Reading::Diagnostics`, and the shared tar packer).
 //!
 //! - **Only after a process exit** ([`kept_failure_exit`]) **or the run's own
-//!   `timeout`** ([`Cancellable::timed_out`]): never on a request's cancellation,
-//!   never under `--shell`, never for a failure no process exit is behind
-//!   (sandbox prep, credentials, a runner).
+//!   `timeout`** ([`Cancellable::timed_out`]). Never when the request is
+//!   cancelled, never under `--shell`, and never for a failure without a
+//!   process exit (sandbox preparation, credentials, a runner).
 //! - **Never in the write-back.** A path a `failure_out` entry matches is
 //!   left out of an `in_place` write-back ([`FailureOutMatch`]), so a
 //!   diagnostic inside an `in_place` directory never reaches the tree.
 //! - **Inside the workspace.** A path with anything but plain components
-//!   (absolute, `..`, `.`) is skipped with a `warn!`; exec never produces one,
+//!   (absolute, `..`, `.`) is skipped with a `warn!`. exec never produces one,
 //!   and the ABI refuses one at decode.
 //! - **Stoppable, and never recreating the sandbox.** The walk and the pack
-//!   poll a stop, and the tar's directory is created with `create_dir`: a job
-//!   left running after its run was dropped stops, or fails on the removed
-//!   sandbox, rather than writing into it again.
-//! - **Packed, never linked.** A tar member is bytes; the slot's file is a new
-//!   inode, so an edit in the slot can never change a staged input.
+//!   poll a stop, and the tar's directory is created with `create_dir`. A job
+//!   that still runs after its run was dropped therefore stops, or fails
+//!   because the sandbox is gone. It never writes into the sandbox again.
+//! - **Packed, never linked.** A tar member is bytes and the slot's file is a
+//!   new inode, so an edit in the slot can never change a staged input.
 //! - **Lenient.** A path that matches nothing is skipped, and so is a file
 //!   that cannot be read. A symlink is kept as its content only when it
 //!   resolves inside the sandbox's workspace or the shared stage (a staged
-//!   read-only input is a link into it); a dangling one, a loop, or one leaving
-//!   both is skipped. Inside a packed directory, a link to a directory is never
-//!   followed, so no walk can loop.
-//! - **UTF-8 names.** A tar member names a UTF-8 path; a file whose name is not
+//!   read-only input is a link into it). A dangling link, a loop, or a link
+//!   that leaves both is skipped. Inside a packed directory, a link to a
+//!   directory is never followed, so no walk can loop.
+//! - **UTF-8 names.** A tar member names a UTF-8 path. A file whose name is not
 //!   UTF-8 is skipped.
 //! - **Never hides the failure.** A collect error is a `warn!` and a context
 //!   line on the target's own error.
@@ -53,15 +53,15 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 /// The name prefix of a `failure_out` tar (`failureout-<hashin>-out-….tar`)
-/// under the sandbox's `heph-collect-artifacts/`. An `out` tar's name starts
-/// with its hex `hashin` or `unkeyed`, and a write-back's with `writeback-`, so
-/// none meet.
+/// under the sandbox's `heph-collect-artifacts/`. The name of an `out` tar
+/// starts with its hex `hashin` or `unkeyed`, and that of a write-back with
+/// `writeback-`, so the names never collide.
 pub const FAILURE_OUT_TAR_PREFIX: &str = "failureout-";
 
-/// Whether a failed run keeps its `failure_out`: [`kept_failure_exit`], or a
-/// run stopped by its own `timeout` ([`Cancellable::timed_out`]: the engine
-/// cancelled its token as timed out), which the engine reports as a failure
-/// and whose process was killed like a signalled one. Never under `--shell`.
+/// Whether a failed run keeps its `failure_out`: when [`kept_failure_exit`]
+/// holds, or when its own `timeout` stopped it ([`Cancellable::timed_out`]: the
+/// engine cancelled its token as timed out). The engine reports a timeout as a
+/// failure, and its process was killed as by a signal. Never under `--shell`.
 pub fn keeps_failure_out(
     err: &anyhow::Error,
     shell: bool,
@@ -71,20 +71,20 @@ pub fn keeps_failure_out(
 }
 
 /// Whether every component of `p` is a plain name: no root, no `..`, no `.`.
-/// A `failure_out` path is workspace-relative; anything else could reach out
-/// of the sandbox, or out of the failure slot it is unpacked into.
+/// A `failure_out` path is workspace-relative. Any other path could leave the
+/// sandbox, or the failure slot it is unpacked into.
 pub fn is_plain_relative(p: &Path) -> bool {
     p.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
 /// What a target's `failure_out` matches, as a predicate on workspace-relative
-/// paths: what the `in_place` write-back leaves out (I1), so a diagnostic
+/// paths. The `in_place` write-back leaves these paths out, so a diagnostic
 /// written inside an `in_place` directory never reaches the tree.
 ///
-/// The same reading as the collect: a file or directory path matches itself
-/// and everything under it; a glob matches a path, or any directory above it
-/// (a matched directory is kept whole). A glob that does not compile matches
-/// nothing, as it collects nothing.
+/// It reads the entries as the collect does. A file or directory path matches
+/// itself and everything under it. A glob matches a path, or any directory
+/// above it, because a matched directory is kept whole. A glob that does not
+/// compile matches nothing, as it collects nothing.
 #[derive(Debug, Default)]
 pub struct FailureOutMatch {
     paths: Vec<PathBuf>,
@@ -132,17 +132,17 @@ impl FailureOutMatch {
     }
 }
 
-/// The process exit a failed run keeps what it left behind for, or `None`
-/// when it keeps nothing.
+/// The process exit that lets a failed run keep its files, or `None` when the
+/// run keeps nothing.
 ///
-/// The one "may we keep anything" predicate, checked before any path is
-/// touched: not `--shell`, not cancelled, and a process exit behind the error
-/// (an exit code from 1 to 255, or a terminating signal). A heph-side failure
-/// before or around the run carries no process exit.
+/// This is checked before any path is touched. The run must not be a `--shell`
+/// or cancelled, and its error must hold a process exit: an exit code from 1 to
+/// 255, or a terminating signal. A failure of heph itself, before or around the
+/// run, holds no process exit.
 ///
-/// The `in_place` write-back on failure narrows it further (not `--frozen`, not
-/// hash-only, an exit code from 1 to 127, `InPlace { write_on_failure: true }`)
-/// on top of this, never beside it.
+/// The `in_place` write-back on failure requires this and more: not `--frozen`,
+/// not hash-only, an exit code from 1 to 127, and
+/// `InPlace { write_on_failure: true }`.
 pub fn kept_failure_exit(
     err: &anyhow::Error,
     shell: bool,
@@ -175,19 +175,20 @@ pub fn target_writes_back_on_failure(target: &TargetDef) -> bool {
         .any(|p| writes_back_on_failure(&p.codegen_tree))
 }
 
-/// D8: the exits a write-back on failure follows — a code from 1 to 127.
-/// A signal, or a code of 128 and above (bash's report of a killed child: 137
-/// for an OOM kill, 143 for a timeout), may have cut a fixer off mid-write.
+/// Whether a write-back may follow `exit`: only a code from 1 to 127. A signal
+/// may have stopped a fixer in the middle of a write. So may a code of 128 and
+/// above, which is how bash reports a killed child: 137 for an OOM kill, 143
+/// for a timeout.
 pub fn write_back_exit(exit: Exit) -> bool {
     matches!(exit, Exit::Code(1..=127))
 }
 
-/// The managed layer's half of the D16 write-back predicate:
-/// [`kept_failure_exit`] narrowed to [`write_back_exit`].
+/// The part of the write-back condition that the managed layer can check:
+/// [`kept_failure_exit`], limited to [`write_back_exit`].
 ///
-/// `--frozen` is not a property of the run request, so the managed layer
-/// cannot see it, nor a hash-only request (which never runs a driver at all):
-/// the engine re-checks the whole predicate before writing anything.
+/// The managed layer cannot see `--frozen`, which is not in the run request. It
+/// cannot see a hash-only request either, which never runs a driver. So the
+/// engine checks the whole condition again before it writes anything.
 pub fn write_back_on_failure_exit(
     err: &anyhow::Error,
     shell: bool,
@@ -196,23 +197,25 @@ pub fn write_back_on_failure_exit(
     kept_failure_exit(err, shell, ctoken).filter(|e| write_back_exit(*e))
 }
 
-/// Collect the fixes a failed `in_place` run left behind and attach them to
-/// `err` as a [`FailureWriteBack`](hplugin::error::FailureWriteBack), for the
-/// engine to write over the tree.
+/// Collect the fixes of a failed `in_place` run and attach them to `err` as a
+/// [`FailureWriteBack`](hplugin::error::FailureWriteBack), for the engine to
+/// write over the tree.
 ///
-/// Only when [`write_back_on_failure_exit`] holds and the target has a
-/// [`writes_back_on_failure`] path; a target without one pays nothing. The
-/// tars are packed under `tar_parent` (a directory that outlives the run's
-/// slot guards), leniently (D18), leaving out every path the target's
-/// `failure_out` matches ([`FailureOutMatch`]). Never another error in `err`'s
-/// place: a collect error is a `warn!` and one context line (I7); a pack
-/// stopped by a cancellation adds nothing.
+/// This happens only when [`write_back_on_failure_exit`] holds and the target
+/// has a [`writes_back_on_failure`] path. A target without one costs nothing.
+/// The tars are packed under `tar_parent`, a directory that outlives the run's
+/// slot guards. A declared path that the run never wrote is skipped, and so is
+/// every path the target's `failure_out` matches ([`FailureOutMatch`]).
 ///
-/// Never on a timeout: its token is cancelled, which
-/// [`write_back_on_failure_exit`] refuses, so the pack stops with the run.
+/// `err` is never replaced by another error. A collect error is a `warn!` and
+/// one context line. A pack stopped by a cancellation adds nothing.
 ///
-/// `stage_dir` is read as [`crate::driver_managed::collect_outputs`] reads
-/// it: the fixes are walked as a passing run's outputs would be.
+/// Nothing is collected on a timeout: its token is cancelled, which
+/// [`write_back_on_failure_exit`] refuses.
+///
+/// `stage_dir` has the same meaning as in
+/// [`crate::driver_managed::collect_outputs`]: the fixes are walked like the
+/// outputs of a run that passed.
 #[expect(
     clippy::too_many_arguments,
     reason = "the managed layer's run state, passed through as collect_outputs takes it"
@@ -257,9 +260,9 @@ pub async fn keep_failure_write_back(
         }
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "collecting in_place fixes of a failed run");
-            // Typed, so the engine reports the fixes as not written and a
-            // streamed run tells this line after its own (U43). The
-            // collect's chain, frame by frame.
+            // The context is typed, so that the engine reports the fixes as not
+            // written, and a streamed run prints it on a line of its own. It
+            // holds the collect's error chain, frame by frame.
             err.context(hplugin::error::FixesNotWrittenWhy::WriteFailed(
                 hplugin::error::error_frames(&e),
             ))
@@ -270,15 +273,15 @@ pub async fn keep_failure_write_back(
 /// Keep `outputs`' matches for a failed run: pack them out of `ws_dir` into a
 /// tar under `<sandbox_dir>/heph-collect-artifacts/` and attach it to `err`.
 ///
-/// `follow_roots` are the directories, besides `ws_dir`, a symlink may resolve
-/// into and still be followed (the shared stage). Returns `err` unchanged when
-/// the run keeps nothing ([`keeps_failure_out`]), nothing matched, or the
-/// pack was stopped; with a `warn!` and one context line when collecting
-/// failed — never another error in its place.
+/// `follow_roots` are the directories, besides `ws_dir`, that a symlink may
+/// resolve into and still be followed (the shared stage). Returns `err`
+/// unchanged when the run keeps nothing ([`keeps_failure_out`]), when nothing
+/// matched, or when the pack was stopped. When collecting failed, it logs a
+/// `warn!` and adds one context line to `err`. It never replaces `err`.
 ///
-/// The pack stops when the request is cancelled, or this future dropped. A
-/// timed-out run's token is already cancelled, so its pack stops only on the
-/// drop: the engine waits out its grace for it.
+/// The pack stops when the request is cancelled or this future is dropped. The
+/// token of a timed-out run is already cancelled, so its pack stops only when
+/// the future is dropped. The engine waits for it during the grace period.
 #[expect(
     clippy::too_many_arguments,
     reason = "the managed layer's run state, passed through as its sibling keep_failure_write_back takes it"
@@ -303,7 +306,8 @@ pub async fn keep_failure_outputs(
     roots.push(ws_dir.to_path_buf());
     roots.extend_from_slice(follow_roots);
     let (ws_dir, sandbox_dir) = (ws_dir.to_path_buf(), sandbox_dir.to_path_buf());
-    // Off the worker: a Playwright report is thousands of files.
+    // Off the worker, because a match can be thousands of files (e.g. a
+    // Playwright report).
     let job = move |stop: &(dyn Fn() -> bool + Sync)| {
         collect_failure_outputs(&outputs, &ws_dir, &sandbox_dir, &hashin, &roots, stop)
     };
@@ -349,14 +353,14 @@ fn plain_content(content: &Content) -> Option<&Content> {
 /// path, and return it as the [`hplugin::error::failure_out_artifact`]. With
 /// nothing matched, `None` and no tar.
 ///
-/// `roots` (the workspace and the shared stage) are what a symlink may resolve
-/// inside and still be kept. A member two entries name (a file inside a
-/// declared directory and also matched by a glob) is packed once.
+/// `roots` are the workspace and the shared stage: a symlink is kept only when
+/// it resolves inside one of them. A member that two entries name (a file in a
+/// declared directory that a glob also matches) is packed once.
 ///
-/// `stop` is polled before each file and while packing; once it reads true
+/// `stop` is polled before each file and while packing. Once it reads true,
 /// the collect returns [`crate::stop::cancelled`]. The tar's directory is
-/// created with `create_dir`, so a sandbox removed under a job its run
-/// abandoned fails the collect instead of being created again.
+/// created with `create_dir`. If the run was abandoned and its sandbox removed,
+/// the collect therefore fails and does not create the sandbox again.
 pub fn collect_failure_outputs(
     outputs: &[FailureOutput],
     ws_dir: &Path,
@@ -476,8 +480,8 @@ mod tests {
         .expect("collect")
     }
 
-    /// Files and directories land at their workspace-relative path; a glob
-    /// matches across directories; a file two entries match is packed once.
+    /// Files and directories are packed at their workspace-relative path. A
+    /// glob matches across directories. A file two entries match is packed once.
     #[test]
     fn copies_files_dirs_and_globs() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -581,8 +585,8 @@ mod tests {
     }
 
     /// The members a `failure_out` glob packs under `ws`, and how many
-    /// entries its walk read: the walk polls `stop` once on entry and once
-    /// per entry it reads, and a matched file polls it no more.
+    /// entries its walk read. The walk polls `stop` once at the start and once
+    /// per entry it reads. A matched file adds no further poll.
     fn glob_walked(ws: &Path, pattern: &str) -> (Vec<String>, usize) {
         let roots = [fs::canonicalize(ws).expect("canonical ws")];
         let polls = std::cell::Cell::new(0_usize);
@@ -644,8 +648,8 @@ mod tests {
         ))
     }
 
-    /// D16 and D8: only a clean exit code from 1 to 127, never under
-    /// `--shell`, never cancelled, never without a process exit.
+    /// Fixes are written back only after an exit code from 1 to 127, never
+    /// under `--shell`, never when cancelled, never without a process exit.
     #[test]
     fn write_back_predicate() {
         let live = hcore::hasync::StdCancellationToken::new();
@@ -749,9 +753,9 @@ mod tests {
         write_on_failure: true,
     };
 
-    /// D18: a declared path the failed run never wrote is skipped, and the
-    /// rest of the group is still packed; only `write_on_failure` paths are
-    /// packed, under the `writeback-` namespace; a group with nothing present
+    /// A declared path the failed run never wrote is skipped, and the rest of
+    /// the group is still packed. Only `write_on_failure` paths are packed, in
+    /// a tar whose name starts with `writeback-`. A group with nothing present
     /// packs no tar.
     #[test]
     fn write_back_collection_is_lenient() {
@@ -815,8 +819,9 @@ mod tests {
         assert_eq!(names, ["app/a.go", "app/gen/x.go"]);
     }
 
-    /// A follow root lets a link into the shared stage be kept — as a file
-    /// member holding its bytes, not as the link; without the root it is not.
+    /// With the shared stage as a follow root, a link into it is kept as a file
+    /// member that holds its bytes, not as a link. Without the root it is
+    /// skipped.
     #[test]
     fn link_into_a_follow_root_is_copied() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -845,9 +850,9 @@ mod tests {
         assert!(collect(&outputs, &ws, &sandbox).is_none(), "no follow root");
     }
 
-    /// I1: a `failure_out` path inside an `in_place` directory, or matched by
-    /// a `failure_out` glob or directory, is never packed into the
-    /// write-back; the fixes around it still are.
+    /// A `failure_out` path inside an `in_place` directory, or matched by a
+    /// `failure_out` glob or directory, is never packed into the write-back.
+    /// The fixes around it still are.
     #[test]
     fn write_back_leaves_out_failure_out_matches() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1017,8 +1022,8 @@ mod tests {
         );
     }
 
-    /// A stopped collect packs nothing and reads as a cancellation; a collect
-    /// whose sandbox is gone fails rather than creating it again.
+    /// A stopped collect packs nothing and reads as a cancellation. A collect
+    /// whose sandbox is gone fails and does not create it again.
     #[test]
     fn stopped_or_orphaned_copy_writes_nothing() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1042,8 +1047,8 @@ mod tests {
         assert!(!gone.exists(), "the removed sandbox was created again");
     }
 
-    /// A token cancelled as timed out keeps `failure_out` whatever the error;
-    /// a request's cancellation, `--shell`, and no process exit keep nothing.
+    /// A token cancelled as timed out keeps `failure_out` whatever the error.
+    /// A cancelled request, `--shell`, and no process exit keep nothing.
     #[test]
     fn keeps_failure_out_predicate() {
         let live = hcore::hasync::StdCancellationToken::new();
@@ -1068,10 +1073,10 @@ mod tests {
         ));
     }
 
-    /// The whole keep, on the token's reason alone: a run cancelled as timed
-    /// out has its matches packed and attached, though its pack outlives the
-    /// cancelled token; one cancelled by its request keeps nothing, with the
-    /// same error and the same files.
+    /// Only the token's reason decides. A run cancelled as timed out has its
+    /// matches packed and attached, although its token is already cancelled. A
+    /// run cancelled by its request keeps nothing, with the same error and the
+    /// same files.
     #[tokio::test]
     async fn a_timed_out_token_keeps_failure_out_and_a_cancelled_one_does_not() {
         let tmp = tempfile::tempdir().expect("tempdir");

@@ -1,9 +1,8 @@
 //! `heph.azure.*`: the azure plugin's BUILD functions.
 //!
-//! `workload` is Azure's federated credential, moved here from
-//! `heph.auth.azure_workload` (G7) unchanged but for its name: a template
-//! presentation the `auth` plugin renders, holding only the file and the
-//! variables the Azure SDKs and CLI read a federated token from. Pure: it
+//! `workload` is Azure's federated credential. It is a template presentation
+//! that the `auth` plugin renders. It holds only the file and the variables
+//! from which the Azure SDKs and CLI read a federated token. It is pure: it
 //! reads only its arguments.
 
 use hcore::htvalue::Value;

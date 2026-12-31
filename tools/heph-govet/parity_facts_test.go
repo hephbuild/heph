@@ -1,11 +1,13 @@
 package main
 
-// T1's facts-only runs (spec D12, A15): every imported package heph does not
-// lint (the standard library, unlinted modules) gets a `-heph-facts-only` run,
-// as the go_lint driver's `_lint-facts` target does, and its facts reach its
-// importers. golangci-lint builds a fact action for every import, so without
-// these a finding that needs a dependency's facts (SA1019 on a deprecated std
-// function, a printf wrapper in a third-party module) is golangci's alone.
+// The facts-only runs of the parity test. Every imported package that heph does
+// not lint (the standard library, unlinted modules) gets a `-heph-facts-only`
+// run, as the go_lint driver's `_lint-facts` target does. Its facts reach its
+// importers.
+//
+// golangci-lint builds a fact action for every import. Without these runs, only
+// golangci-lint reports a finding that needs a dependency's facts (`SA1019` on a
+// deprecated std function, a printf wrapper in a third-party module).
 
 import (
 	"bytes"
@@ -190,11 +192,10 @@ func runFactsOnlyUnit(self string, p *listedPackage, exports, vetx map[string]st
 	return ucfg.VetxOutput, nil
 }
 
-// TestFactsFromUnlintedDependencies is D12's negative control: each finding of
-// unlintedFactsModule needs one unlinted package's facts, and swapping that
-// package's facts for the empty stub (heph before D12) loses it. T1's
-// "facts from unlinted dependencies" case shows golangci-lint agrees with the
-// findings; this shows they come from the facts-only runs.
+// Each finding of unlintedFactsModule needs one unlinted package's facts, and
+// is lost when that package's facts are the empty stub. The parity case "facts
+// from unlinted dependencies" shows that golangci-lint agrees with the
+// findings; this test shows that they come from the facts-only runs.
 func TestFactsFromUnlintedDependencies(t *testing.T) {
 	skipUnderRace(t)
 	needs := []struct {

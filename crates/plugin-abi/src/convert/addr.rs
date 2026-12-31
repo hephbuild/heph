@@ -5,9 +5,9 @@
 //! declares to [`check_addr`].
 //!
 //! The conversions themselves refuse only what no address can be. A user may
-//! type `//a:b/c`, which no target can be called: a provider answers "not
-//! found". And a plugin that refused what heph's grammar takes one day could
-//! never be asked about it.
+//! type `//a:b/c`, which no target can be called, and a provider answers "not
+//! found". A later heph may also accept addresses that this one does not. A
+//! built plugin that refused them could never be asked about them.
 
 use super::{check_inside, check_relative, each, from_msg, required};
 use crate::protocol::pb;
@@ -317,7 +317,8 @@ pub(super) mod tests {
         );
     }
 
-    /// What users type parses, and has to reach a provider as it is, whose answer is "not found".
+    /// An address that a user types and heph parses reaches the provider unchanged, even one that
+    /// no target can have. The provider then answers "not found".
     #[test]
     fn every_address_that_parses_crosses_both_ways() {
         for typed in [
@@ -338,7 +339,7 @@ pub(super) mod tests {
         }
     }
 
-    /// What heph takes from no provider or driver, though it crosses.
+    /// These addresses cross, but heph accepts them from no provider or driver.
     #[test]
     fn what_heph_refuses_an_address_for() {
         for a in [rich_addr(), addr("", "t", &[])] {

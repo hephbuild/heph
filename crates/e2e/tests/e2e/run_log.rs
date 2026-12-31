@@ -1,7 +1,8 @@
-//! A run's live log (`<home>/runs/<engine-id>/<n>.log`) as the engine keeps
-//! it: what a log a driver returns as an artifact at the end of the run does
-//! to it, and that it reaches no hash. The writer, scrubber and file life are unit-tested in
-//! `crates/engine/src/engine/run_log.rs`.
+//! A run's live log (`<home>/runs/<engine-id>/<n>.log`), as the engine keeps
+//! it. A driver may also return a log as an artifact at the end of the run:
+//! these tests cover what that does to the live log, and that no log reaches
+//! a hash. The writer, the scrubber and the life of the file have unit tests
+//! in `crates/engine/src/engine/run_log.rs`.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -19,8 +20,8 @@ use hplugin::driver::outputartifact::{self, OutputArtifact};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// The credential every `returns_log` target is handed: what a leaky driver
-/// writes into the log it returns.
+/// The credential that every `returns_log` target gets. The driver leaks it
+/// into the log it returns.
 const SECRET: &str = "returned-log-s3cr3t-value";
 
 const RETURNED: &str = "returned log with ";
@@ -83,16 +84,16 @@ impl Returns {
     }
 }
 
-/// A driver that returns its log as an artifact at the end of the run: the
-/// bash driver, which streams to the writers it is handed, and then returns a
-/// log of its own as well.
+/// A driver that returns its log as an artifact at the end of the run. It
+/// wraps the bash driver, which streams to the writers it gets, and then also
+/// returns a log of its own.
 struct ReturnsLog {
     bash: pluginexec::Driver,
     /// Where the `outside` variant's file lives.
     outside: PathBuf,
-    /// `returns_log`; `silent` for the one that declares it does not stream
-    /// its log, as the host's proxy over a plugin that does not read
-    /// `log_capture` does.
+    /// `returns_log` or `silent`. The `silent` driver declares that it does
+    /// not stream its log. The host's proxy declares the same for a plugin
+    /// that does not read `log_capture`.
     name: &'static str,
 }
 
@@ -238,12 +239,11 @@ fn returns_log_workspace(outside: &Path) -> anyhow::Result<htestkit::Workspace> 
         .build()
 }
 
-/// spec `returned_log_imported`, its live clause: a run on a driver that
-/// does not stream its log, and writes nothing to its writers, starts with
-/// `log_not_streamed`; while it runs, a reader in another engine finds it
-/// through the session and is told "this target's driver does not stream
-/// its log" (`LogNotStreamed`), not "no log"; once it ends, the log it
-/// returned is imported and read from the cache.
+/// A run starts with `log_not_streamed` when its driver does not stream its
+/// log and writes nothing to its writers. While it runs, a reader in another
+/// engine finds it through the session. That reader gets "this target's
+/// driver does not stream its log" (`LogNotStreamed`), not "no log". Once the
+/// run ends, the log it returned is imported and read from the cache.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silent_driver_reads_not_streamed_until_its_log_is_imported() -> anyhow::Result<()> {
     use heph::engine::{LogNotStreamed, LogOptions, LogSource};
@@ -327,8 +327,8 @@ async fn a_silent_driver_reads_not_streamed_until_its_log_is_imported() -> anyho
         .downcast_ref::<LogNotStreamed>()
         .expect("LogNotStreamed");
     assert_eq!(e.session, Some(opened.id.encode()));
-    // The engine running it says so too, in-process and with no session:
-    // "does not stream" outranks "no output yet" for its own run.
+    // The engine that runs it answers the same, in-process and with no
+    // session. For its own run, "does not stream" comes before "no output yet".
     let own = ws
         .engine
         .open_log(&addr, &LogOptions::default())
@@ -341,8 +341,9 @@ async fn a_silent_driver_reads_not_streamed_until_its_log_is_imported() -> anyho
         Some(None),
         "{own:#}"
     );
-    // A follow (`heph log -f`) waits for the run instead, saying why, and
-    // reads the imported log once it is stored — waiting for a start or not.
+    // A follow (`heph log -f`) waits for the run instead, and says why. It
+    // reads the imported log once it is stored, whether or not the follow was
+    // asked to wait for a start.
     let mut follower = reader
         .follow_log(&addr, &located, false)
         .await?
@@ -356,7 +357,8 @@ async fn a_silent_driver_reads_not_streamed_until_its_log_is_imported() -> anyho
         matches!(follower.poll()?, heph::engine::FollowStep::Idle),
         "nothing to read while the run goes on"
     );
-    // Asked for a hashin, the start (which names none) says nothing.
+    // The record of the start names no hashin, so it does not answer a
+    // request for a given hashin.
     let hashed = LogOptions {
         hashin: Some("h-other".into()),
         ..located.clone()
@@ -398,9 +400,9 @@ async fn a_silent_driver_reads_not_streamed_until_its_log_is_imported() -> anyho
     Ok(())
 }
 
-/// A follow (`heph log -f`) waiting on a run that does not stream its log
-/// ends when that run is cancelled, storing nothing, as a streamed run's
-/// follow does; it does not wait on forever for a log that never comes.
+/// A follow (`heph log -f`) of a run that does not stream its log ends when
+/// that run is cancelled and stores nothing, as the follow of a streamed run
+/// does. Without this, it waits forever for a log that never comes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follow_of_a_cancelled_silent_run_ends() -> anyhow::Result<()> {
     use heph::engine::{FollowStep, LogOptions};
@@ -494,10 +496,9 @@ async fn a_follow_of_a_cancelled_silent_run_ends() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A follower of a run that streams and then returns a longer log of its own,
-/// which is imported, reads what it streamed. The follower sees one log
-/// whole, the streamed one or the imported one, never the streamed bytes
-/// continued by the imported log's rest.
+/// A run streams a log, then returns a longer one, which is imported. A
+/// follower sees one whole log, the streamed one or the imported one. It never
+/// sees the streamed bytes followed by the rest of the imported log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_of_a_returned_log_import_never_sees_a_splice() -> anyhow::Result<()> {
     use heph::engine::{FollowStep, LogOptions};
@@ -547,8 +548,8 @@ async fn a_follower_of_a_returned_log_import_never_sees_a_splice() -> anyhow::Re
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }
-        // The streamed bytes are read: let the run end, and its log be
-        // imported under the follower.
+        // The streamed bytes are read. Let the run end, so that its log is
+        // imported while the follower still reads.
         if !gated && got == b"s\n" {
             std::fs::write(&gate, "")?;
             gated = true;
@@ -578,13 +579,12 @@ fn slot_log(engine: &Engine, addr: &str) -> Option<String> {
     std::fs::read_to_string(slots.slot_dir(&addr).join("log.txt")).ok()
 }
 
-/// A driver that streams *and* returns its own log as an artifact at the end
-/// of the run. A returned regular file
-/// inside the sandbox, or an inline log, is imported, scrubbed, and replaces
-/// what it streamed, in the cache entry on success and the failure slot on
-/// failure. A returned path outside the sandbox, a symlink, or an unreadable
-/// file is "log unavailable": the streamed bytes are kept and nothing of the
-/// returned log is.
+/// A driver streams a log and also returns one as an artifact at the end of
+/// the run. A regular file inside the sandbox, or an inline log, is imported
+/// and scrubbed. It replaces the streamed log, in the cache entry on success
+/// and in the failure slot on failure. A path outside the sandbox, a symlink
+/// or an unreadable file is "log unavailable": the streamed bytes are kept,
+/// and nothing of the returned log is.
 #[tokio::test]
 async fn returned_log_imported() -> anyhow::Result<()> {
     let outside = tempfile::tempdir()?;
@@ -747,10 +747,10 @@ fn live_files(engine: &Engine) -> Vec<PathBuf> {
     out
 }
 
-/// I6: a log is diagnostics only. Two forced runs whose logs differ give the
-/// same output hash, and a dependent stays a cache hit; nothing the target
-/// sees (env, argv, its tree) names `runs/`. A warm, all-hit build creates no
-/// live file.
+/// A log is only for diagnosis and reaches no hash. Two forced runs whose
+/// logs differ give the same output hash, and a dependent stays a cache hit.
+/// Nothing the target sees (env, argv, its tree) names `runs/`. A warm build
+/// where every target is a hit creates no live file.
 #[tokio::test]
 async fn log_never_reaches_hashin() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -855,8 +855,9 @@ fn announcing_engine(root: &Path, to: &Arc<Announced>) -> anyhow::Result<Arc<Eng
 }
 
 /// A cold run announces its live log once (addr, hashin, the file relative
-/// to the home); a warm, all-hit build writes no live file, announces no
-/// `RunLog` record and sends no `PoolUsage` and no `ResultOutputs`.
+/// to the home). A warm build where every target is a hit writes no live
+/// file, announces no `RunLog` record, and sends no `PoolUsage` and no
+/// `ResultOutputs`.
 #[tokio::test]
 async fn warm_build_pays_nothing_for_logs() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -868,8 +869,8 @@ async fn warm_build_pays_nothing_for_logs() -> anyhow::Result<()> {
     let cold_seen = Arc::new(Announced::default());
     let cold = announcing_engine(ws.path(), &cold_seen)?;
     let cold_events = result_with_events(&cold, "//p:t").await?;
-    // The run was admitted, so the pool's use was reported: the warm
-    // build's silence below is not a stream that never carries it.
+    // The run was admitted, so the stream reports the pool's use. This shows
+    // that the stream can carry the event that the warm build must not send.
     assert!(
         !pool_usage(&cold_events).is_empty(),
         "a cold build reported no PoolUsage"
@@ -890,10 +891,10 @@ async fn warm_build_pays_nothing_for_logs() -> anyhow::Result<()> {
 
     let warm_seen = Arc::new(Announced::default());
     let warm = announcing_engine(ws.path(), &warm_seen)?;
-    // The warm engine's start sweep runs on the blocking pool, unawaited; it
-    // removes the cold engine's directory if that outlived the drop (a task
-    // of the cold build still holding the engine). Let it finish first, so
-    // the listing below compares the build, not the sweep.
+    // The warm engine's start sweep runs on the blocking pool, and nothing
+    // awaits it. It removes the cold engine's directory if that outlived the
+    // drop, because a task of the cold build still held the engine. Let the
+    // sweep finish first, so the listing below shows only what the build does.
     warm.run_logs_start_sweep().await;
     let before = runs_entries(&warm);
     let warm_events = result_with_events(&warm, "//p:t").await?;
@@ -902,8 +903,8 @@ async fn warm_build_pays_nothing_for_logs() -> anyhow::Result<()> {
         "a hit announced a RunLog record"
     );
     assert!(live_files(&warm).is_empty(), "{:?}", live_files(&warm));
-    // Nothing appeared. An entry may still go: a cold-build task that held the
-    // engine past `drop(cold)` removes its directory when it ends.
+    // No entry appeared. One may still disappear: a task of the cold build that
+    // held the engine past `drop(cold)` removes its directory when it ends.
     let after = runs_entries(&warm);
     assert!(
         after.is_subset(&before),
@@ -915,8 +916,8 @@ async fn warm_build_pays_nothing_for_logs() -> anyhow::Result<()> {
         "{:?}",
         pool_usage(&warm_events)
     );
-    // Nor what a hit holds: a viewer reads that on demand. The cold run sent
-    // one, so the silence is not a stream that never carries it.
+    // It does not report the outputs of a hit either: a viewer reads those on
+    // demand. The cold run sent one such event, so the stream can carry it.
     let result_outputs = |events: &[BuildEventKind]| {
         events
             .iter()
@@ -938,17 +939,18 @@ fn runs_entries(engine: &Engine) -> std::collections::BTreeSet<std::ffi::OsStrin
         .collect()
 }
 
-/// A failing captured run's `ResultEnd` says how its process exited and
-/// carries the last lines of its log: what the line backend prints live as
-/// the target fails. The run streams into the engine's live log, so the tail
-/// comes from the failure slot's copy, not from anything the driver returned.
-/// stdout and stderr are two pipes read independently, so the target pauses
-/// before its stderr line: without it the stderr read can overtake the
-/// unread stdout lines and land anywhere in the tail.
+/// The `ResultEnd` of a failing captured run says how its process exited and
+/// carries the last lines of its log. The line backend prints those as the
+/// target fails. The run streams into the engine's live log, so the tail comes
+/// from the failure slot's copy, not from anything the driver returned.
 ///
-/// The tail is the default 1000 lines (U5): of a 1500-line log, lines 501 to
-/// 1500, numbered from 501. Nothing about the run went to a terminal, so it
-/// is not marked streamed.
+/// The tail is 1000 lines by default: of a 1500-line log, lines 501 to 1500,
+/// numbered from 501. Nothing about the run went to a terminal, so it is not
+/// marked streamed.
+///
+/// stdout and stderr are two pipes that are read independently, so the target
+/// pauses before its stderr line. Without the pause, the stderr line can be
+/// read before the last stdout lines and land anywhere in the tail.
 #[tokio::test]
 async fn tail_is_last_1000_of_1500_lines() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1037,10 +1039,10 @@ async fn a_quiet_run_creates_no_live_file() -> anyhow::Result<()> {
 /// Older than a sweep's ten-minute grace for `.new-` and tomb directories.
 const STALE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
-/// What a dead heph leaves in `runs/`, every one of which a sweep removes: a
-/// directory whose lock nobody holds, one with no lock file at all (a removal
-/// cut short), and a stale `.new-` and tomb. Plus a fresh `.new-`, which is
-/// another engine setting up its directory right now and is kept.
+/// Writes what a dead heph leaves in `runs/`. A sweep removes all of it: a
+/// directory whose lock nobody holds, one with no lock file (an interrupted
+/// removal), a stale `.new-` and a stale tomb. Also writes a fresh `.new-`,
+/// which stands for an engine that is creating its directory. A sweep keeps it.
 fn seed_dead(runs: &Path) -> anyhow::Result<()> {
     for (name, lock) in [("released", true), ("lockless", false)] {
         let d = runs.join(name);
@@ -1066,17 +1068,17 @@ fn names<'a>(
     it.into_iter().map(std::ffi::OsString::from).collect()
 }
 
-/// gc, clean and an engine's start sweep remove a `runs/<id>/` whose own
-/// lock is free (a killed heph's, its `cache = false` live files with it) and
-/// keep it while the lock is held, a live engine's own directory included.
-/// The owning engine's drop removes its own directory.
+/// gc, clean and an engine's start sweep remove a `runs/<id>/` whose own lock
+/// is free, as a killed heph leaves it, with the `cache = false` live files in
+/// it. They keep it while the lock is held, and that includes a live engine's
+/// own directory. An engine removes its own directory when it drops.
 ///
-/// This is also the `HEPH_NO_SESSION=1` case, with no `set_var`: the lock
-/// is the engine's (`RunLogs`, made with `runs/<id>/` by the first byte),
-/// not the session's, and these engines announce their live files to no
-/// session, as a heph under `HEPH_NO_SESSION` does (its slot records
-/// nothing). Such a heph still holds its directory's lock, so no sweep
-/// removes its live files.
+/// This also covers `HEPH_NO_SESSION=1`, without `set_var`. These engines
+/// announce their live files to no session, and neither does a heph under
+/// `HEPH_NO_SESSION` (its slot records nothing). The lock belongs to the
+/// engine, not to the session: `RunLogs` makes it with `runs/<id>/` at the
+/// first byte. So such a heph still holds the lock of its directory, and no
+/// sweep removes its live files.
 #[tokio::test]
 async fn runs_dir_gc_respects_its_lock() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1150,7 +1152,7 @@ async fn runs_dir_gc_respects_its_lock() -> anyhow::Result<()> {
     assert_eq!(third.run_logs_start_sweep().await, 4);
     alive("a third engine's start sweep");
 
-    // Released, the other heph's directory goes at the next sweep.
+    // Once its lock is free, the next sweep removes the other heph's directory.
     drop(held_lock);
     let gc = Arc::clone(&third).gc_all(third.new_state()).await?;
     assert_eq!(gc.run_log_dirs_removed, 1, "{gc:?}");

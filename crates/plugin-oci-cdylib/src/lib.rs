@@ -1,17 +1,15 @@
 //! The OCI plugin as a loadable library: its drivers, its runner, its
 //! credential presenter and its BUILD function.
 //!
-//! Images themselves are declared by whatever provider the workspace already
-//! uses (`BUILD` files). The one thing this plugin's own provider contributes is
-//! `//@heph/oci:platform` — the builder-platform probe a `docker_build` without
-//! explicit `platforms` depends on, so that platform reaches the cache key as an
-//! input hash rather than as a parse-time side effect.
+//! The workspace's own provider declares the images (`BUILD` files). This
+//! plugin's provider adds only `//@heph/oci:platform`, which finds the platform
+//! of the builder. A `docker_build` without explicit `platforms` depends on it,
+//! so that the platform reaches the cache key as an input hash.
 //!
-//! One thing is read from what heph hands over: the plugin's name (its
-//! manifest's), under which the platform probe target names its driver.
-//! Otherwise `docker_build` and the platform probe take the `docker` binary from
-//! `PATH`, the same host capability the in-process build used, and `oci.push` /
-//! `oci.pull` need no host binary at all.
+//! The plugin reads one thing from what heph gives it: the plugin's name (its
+//! manifest's), under which the platform target names its driver.
+//! `docker_build` and the platform target take the `docker` binary from `PATH`.
+//! `oci.push` and `oci.pull` need no host binary.
 
 use hplugin_oci::pluginoci::{self, credential, exec_runner::OciRunner, platform};
 use plugin_sdk::{CreateCx, Plugin, PluginDef};
@@ -22,10 +20,10 @@ plugin_sdk::export!(PluginDef::new(build));
 fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
     let mut plugin = Plugin::new()
         .provider(Arc::new(platform::Provider::new(&cx.name)))
-        // The runner this plugin *implements*, as opposed to the `oci.runner`
-        // driver, which only writes the `runner.json` naming it. A container's
-        // lifecycle is one no builtin expresses: a target's cwd is per-exec, and a
-        // session launch argv is fixed when the runner target is built.
+        // The exec runner itself. The `oci.runner` driver only writes the
+        // `runner.json` that names it. No builtin runner fits a container: a
+        // target's cwd differs per exec, and the launch argv of a `session` is
+        // fixed when the runner target is built.
         .runner(Arc::new(OciRunner::new()));
     for driver in pluginoci::managed_drivers() {
         plugin = plugin.driver(driver.into());

@@ -15,14 +15,14 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use xxhash_rust::xxh3::Xxh3Default;
 
-/// Cycle detection (the per-task IN_FLIGHT frame stack, key hashing, and the
-/// `tokio::task_local::scope` wrap around every `once` call) costs real CPU on
-/// every memoizer call. It is only needed to surface dependency cycles as a
-/// typed [`MemoizerCycleError`] rather than letting a self-await deadlock the
-/// runtime — useful when iterating on the engine, dead weight in steady state.
+/// Whether the debug cycle detector is on: `HEPH_DEBUG_MEMOIZER_CYCLE=1`. Any
+/// other value (unset, `0`, empty) leaves it off. The variable is read once, on
+/// first use.
 ///
-/// Opt in by setting `HEPH_DEBUG_MEMOIZER_CYCLE=1`. Anything else (unset, `0`,
-/// empty) leaves cycle detection off. Checked once on first use and cached.
+/// The detector is the IN_FLIGHT frame stack of each task, the key hashing, and
+/// the `tokio::task_local::scope` around every `once` call. It costs CPU on
+/// every memoizer call. It is only needed to report a dependency cycle as a
+/// typed [`MemoizerCycleError`], which helps when you work on the engine.
 fn cycle_detection_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -33,22 +33,23 @@ fn cycle_detection_enabled() -> bool {
     })
 }
 
-/// Returned when `Memoizer::once` detects a memoizer cycle — either same-task
-/// self-recursion (the in-flight future would await itself) or a cross-task
-/// wait-for cycle (Task A waits for cell X owned by Task B, which waits for
-/// cell Y owned by Task A). Callers should catch this via [`downcast_chain_ref`]
-/// and treat it as a dependency cycle (e.g. `EngineProviderExecutor::query`
-/// skips the offending addr).
+/// Returned when `Memoizer::once` detects a memoizer cycle. There are two kinds:
+///
+/// - Self-recursion in one task: the in-flight future would await itself.
+/// - A wait-for cycle across tasks: task A waits for cell X owned by task B,
+///   which waits for cell Y owned by task A.
+///
+/// Callers find this error with [`downcast_chain_ref`] or [`find`], and treat it
+/// as a dependency cycle.
 #[derive(Debug, Clone)]
 pub struct MemoizerCycleError {
     pub tag: &'static str,
     pub key: String,
-    /// Variant of cycle detected.
     pub kind: CycleKind,
-    /// Frames in the cycle, formatted as `[tag] key`. For self-recursion, the
-    /// chain is the current task's IN_FLIGHT stack from root to the re-entry.
-    /// For cross-task, the chain alternates owner → wait → owner → wait → ...
-    /// ending where the cycle closes.
+    /// Frames in the cycle, formatted as `[tag] key`. For self-recursion, they
+    /// are the IN_FLIGHT stack of the current task, from the root to the frame
+    /// that is entered again. For a cycle across tasks, they are the cells on
+    /// the path of waits, up to the one that closes the cycle.
     pub stack: Vec<String>,
 }
 
@@ -84,33 +85,31 @@ impl fmt::Display for MemoizerCycleError {
 
 impl std::error::Error for MemoizerCycleError {}
 
-/// One frame in the per-call-chain stack of (tag, key_hash) currently being computed.
-/// Stored as an Arc cons-list so child scopes share parent state without cloning a
-/// HashSet on every `once` call — pushing a frame is just one Arc allocation, and
-/// inheriting the parent chain is a refcount bump.
+/// One (tag, key_hash) that the current call chain is computing. The frames form
+/// a linked list of `Arc`s, so a child scope shares the chain of its parent and
+/// no `once` call clones a set. Pushing a frame costs one `Arc` allocation.
+/// Inheriting the chain costs one reference count.
 struct Frame {
     parent: Option<Arc<Frame>>,
     tag: &'static str,
     key_hash: u64,
-    /// `format!("{:?}", key)` of the cell key. Only built when cycle detection
-    /// is enabled (one allocation per `once` call) — used for the stack trace in
-    /// `MemoizerCycleError`.
+    /// `format!("{:?}", key)` of the cell key, for the stack in
+    /// `MemoizerCycleError`. It costs one allocation per `once` call, so it is
+    /// built only when cycle detection is on.
     debug_key: Arc<str>,
-    /// Fresh per-`once()` call identity. Used as the wait-for graph key
-    /// instead of `tokio::task::Id` because the engine drives massive
-    /// fan-out via `try_join_all` / `tokio::join!` on a single task —
-    /// task-id-keyed waits collapse all concurrent siblings into one
-    /// identity, hiding same-task cycles. Per-call ids distinguish each
-    /// `once()` invocation.
+    /// Identity of one `once()` call, and the key of the wait-for graph.
+    /// `tokio::task::Id` cannot be that key. The engine runs many concurrent
+    /// siblings on one task (`try_join_all`, `tokio::join!`). They would all
+    /// share one identity, which would hide a cycle within the task.
     invocation_id: u64,
 }
 
 tokio::task_local! {
-    /// Top of the per-call-chain frame stack. Scoped via
-    /// `tokio::task_local::scope` so sibling futures in `try_join_all` don't see
-    /// each other's frames — only the *recursive* descendants of a given `once`
-    /// inherit the parent's chain. Re-entry on a (tag, key_hash) already in the
-    /// chain = cycle.
+    /// Top of the frame stack of the current call chain. It is set with
+    /// `tokio::task_local::scope`, so sibling futures in `try_join_all` do not
+    /// see each other's frames. Only the calls made *inside* a `once` inherit
+    /// its chain. Entering a (tag, key_hash) that is already in the chain is a
+    /// cycle.
     static IN_FLIGHT: Option<Arc<Frame>>;
 }
 
@@ -171,24 +170,22 @@ fn format_frame_stack(top: &Arc<Frame>) -> Vec<String> {
     items
 }
 
-// ---- Per-invocation phase registry ----
+// ---- Phase of each invocation ----
 //
-// Records the next-await label for each `once()` invocation, updated by
-// instrumented call sites in `engine::execute`, `pluginexec::run_inner`,
-// etc. Dumped alongside the wait-for graph on stall panic so we can see
-// where each stuck invocation is parked when the hang is on a non-memoizer
-// await (semaphore acquire, fs op, subprocess wait, cache_locally, …).
+// Records what each `once()` invocation is about to await. Call sites such as
+// `pluginexec::run_inner` set it. The stall panic and the in-flight report
+// print it beside the wait-for graph. It shows where an invocation is stuck
+// when it hangs on something other than the memoizer: a semaphore, a file
+// operation, a subprocess.
 //
-// Opt in via `HEPH_PHASE_TRACE=1`. Disabled by default — `set_phase` and
-// `clear_phase` are O(1) early-returns when the flag is off.
+// It is off by default, and `HEPH_PHASE_TRACE=1` turns it on. When it is off,
+// `set_phase` and `clear_phase` return at once.
 
-/// Spelled like every other knob (`HEPH_DEBUG_MEMOIZER_CYCLE`,
-/// `HEPH_MEMOIZER_STALL_SECS`).
 const PHASE_TRACE_VAR: &str = "HEPH_PHASE_TRACE";
 
-/// The decision, separated from the process environment so it is testable — the
-/// real one caches in a `OnceLock`, so a test that set the var would be at the
-/// mercy of whichever test ran first.
+/// Whether the variable, as `get` reads it, turns the phase trace on. A test
+/// cannot set the real variable: [`phase_trace_enabled`] keeps its first answer
+/// for the whole process, so the result would depend on which test ran first.
 fn phase_trace_from(get: impl Fn(&str) -> Option<String>) -> bool {
     get(PHASE_TRACE_VAR).as_deref() == Some("1")
 }
@@ -204,70 +201,74 @@ fn phases() -> &'static Mutex<HashMap<u64, &'static str>> {
     PHASES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// A token cancelled once nobody awaits the memoized computation the caller is
-/// running in: its last joiner left, so the cell was evicted and its task
-/// aborted. `None` outside a memoized body.
+/// A token for the memoized computation that the caller runs in. It is cancelled
+/// once nobody awaits that computation: the last joiner left, so the cell is
+/// evicted and its task is aborted. `None` outside a memoized body.
 ///
-/// The abort stops the body at its next yield. A body that holds its thread
-/// instead (a `block_in_place` wait) never reaches one while it waits, so
-/// work it started and waits on must be stopped through this token, heard
-/// from a task of its own. Only the body's own task sees it: a task the body
-/// spawns does not inherit it.
+/// The abort stops the body at its next yield. A body that holds its thread (a
+/// `block_in_place` wait) does not yield while it waits. The work that it
+/// started and waits on must then be stopped through this token, by another task
+/// that listens to it. Only the body's own task can get the token: a task that
+/// the body spawns does not inherit it.
 ///
-/// It reaches a body only once that body has suspended: during the inline
-/// first poll the caller driving it holds an interest of its own (others
-/// may join meanwhile), and that interest keeps the count above zero until
-/// the poll returns, so the cell cannot be abandoned until the body yields. So
-/// this first moves the rest of the body off its caller's stack (see
-/// `leave_caller_stack`): a body that then holds its thread waiting on the
-/// token does so on a task the abandonment can reach, never inside the
-/// caller that would have to abandon it.
+/// The cell cannot be abandoned before the body first suspends. During the
+/// inline first poll, the caller that polls the body holds an interest of its
+/// own. That interest keeps the count above zero until the poll returns, even if
+/// others join and leave. So this function first moves the rest of the body off
+/// its caller's stack (see `leave_caller_stack`). A body that then holds its
+/// thread and waits on the token does so on a task that the abandonment can
+/// reach. It never does so inside the caller that would have to abandon it.
 pub async fn abandoned_token() -> Option<crate::hasync::StdCancellationToken> {
     leave_caller_stack().await;
     task_cell::current_abandoned_token()
 }
 
-/// Whether the memoized computation the caller is running in was abandoned
-/// (see [`abandoned_token`]); `false` outside a memoized body. Creates no
-/// token.
+/// Whether the memoized computation that the caller runs in was abandoned (see
+/// [`abandoned_token`]). `false` outside a memoized body. This does not create
+/// the token.
 pub fn is_abandoned() -> bool {
     task_cell::current_is_abandoned()
 }
 
-/// Move the rest of the memoized body the caller is running in off its
-/// caller's stack and onto the cell's own task. A no-op outside a memoized
-/// body and on a body already on its own task (bar one harmless yield just
-/// after its spawn, before the inline flag is cleared).
+/// Move the rest of the memoized body that the caller runs in off its caller's
+/// stack and onto the cell's own task. This does nothing outside a memoized
+/// body, or on a body that is already on its own task. There is one exception:
+/// just after the spawn, before the inline flag is cleared, the body yields once
+/// more, which is harmless.
 ///
-/// A cold cell's body is first polled inline, on the stack of the caller
-/// that asked for it, and only gets a task of its own once it suspends. A
-/// body whose every await before some thread-holding wait happens to be
-/// ready (a `spawn_blocking` job that finished before its handle was polled)
-/// reaches that wait on the caller's stack. The caller is then stuck inside
-/// it: it cannot see a sibling fail, so it never drops its interest, so the
-/// cell is never abandoned and [`abandoned_token`] is never cancelled. The
-/// wait waits on itself. Called first, the body suspends once (one task
-/// spawn), the caller's poll returns, and the wait runs on a task the
+/// The body of a cold cell is first polled inline, on the stack of the caller
+/// that asked for it. It gets a task of its own only once it suspends. A body can
+/// reach a wait that holds the thread before it ever suspends. Every await before
+/// that wait only has to be ready, such as a `spawn_blocking` job that finished
+/// before its handle was polled.
+///
+/// The caller is then stuck inside that wait. It cannot see a sibling fail, so it
+/// never drops its interest. So the cell is never abandoned, and
+/// [`abandoned_token`] is never cancelled. The wait waits on itself.
+///
+/// If this function runs first, the body suspends once, which costs one task
+/// spawn. The caller's poll returns, and the wait runs on a task that the
 /// abandonment can reach.
 ///
-/// Only [`abandoned_token`] calls it, so whoever can wait on the token has
-/// left the caller's stack before it can.
+/// Only [`abandoned_token`] calls this. So whoever can wait on the token has
+/// already left the caller's stack.
 ///
-/// Precondition, not checked at runtime: the yield's `Pending` must reach
-/// the memoizer's inline poll unchanged. Anything between the two that
-/// re-polls a future as soon as it wakes undoes the leave, and the body
-/// goes on on the same stack: a `FuturesUnordered`, a `try_join_all` over
-/// more than 30 futures (which is one), or a nested `block_on`, which
-/// re-polls it at once on a thread that is not a worker. Awaited straight
-/// down from the body, as an execute's awaits are, it holds.
+/// Precondition, not checked at runtime: the `Pending` of the yield must reach
+/// the memoizer's inline poll unchanged. Something between the two can poll the
+/// future again as soon as it wakes. The body then continues on the same stack.
+/// These do so: a `FuturesUnordered`, a `try_join_all` over more than 30 futures
+/// (which uses one), and a nested `block_on` on a thread that is not a worker.
+/// The precondition holds when the body awaits this directly, through plain
+/// awaits, as an execute does.
 async fn leave_caller_stack() {
     if task_cell::current_polled_inline() {
         tokio::task::yield_now().await;
     }
 }
 
-/// Tag the calling invocation with its next-await `phase`. No-op when
-/// `HEPH_PHASE_TRACE` is unset or when invoked outside any `once()` scope.
+/// Record `phase`, what the calling invocation is about to await. This does
+/// nothing when the phase trace is off, or outside a `once()` scope. Such a
+/// scope exists only when `HEPH_DEBUG_MEMOIZER_CYCLE=1` is set too.
 pub fn set_phase(phase: &'static str) {
     if !phase_trace_enabled() {
         return;
@@ -281,8 +282,8 @@ pub fn set_phase(phase: &'static str) {
         .insert(inv, phase);
 }
 
-/// Drop the calling invocation's phase entry. Pair with `set_phase` at the
-/// end of an instrumented region so the dump only shows live invocations.
+/// Drop the phase of the calling invocation. Call it at the end of a region that
+/// called `set_phase`, so that the dump shows only live invocations.
 pub fn clear_phase() {
     if !phase_trace_enabled() {
         return;
@@ -300,32 +301,25 @@ pub fn dump_phases() -> String {
     format_phases()
 }
 
-/// The lock-and-format half of [`dump_phases`], split out so a poisoned-lock
-/// recovery can be exercised directly — `phase_trace_enabled` caches its
-/// answer for the process, so a test cannot reliably force this past the gate
-/// above once any other test in the binary has read the flag first.
+/// [`dump_phases`] without the check that the phase trace is on. A test cannot
+/// turn the trace on, because `phase_trace_enabled` keeps its first answer for
+/// the whole process.
 fn format_phases() -> String {
     format_phases_from(phases())
 }
 
-/// Takes the mutex as a parameter (rather than reading the `phases()` static
-/// directly) so a test can poison a private `Mutex` of its own to exercise
-/// the recovery below, instead of poisoning the process-wide static — which
-/// every other test in the binary also locks, permanently, for the rest of
-/// the process.
+/// Takes the mutex as a parameter, so that a test can poison a `Mutex` of its
+/// own. Poisoning the static would last for the rest of the process, and every
+/// other test in the binary locks it too.
 fn format_phases_from(m: &Mutex<HashMap<u64, &'static str>>) -> String {
-    // `try_lock`, for the same reason `TaskSource::collect` uses it: never block
-    // a diagnostic dump on the process being dumped. With `HEPH_PHASE_TRACE=1`
-    // this mutex is touched by every invocation on every phase transition, and
-    // std's `Mutex` is not fair — a blocking `lock()` here can be starved by a
-    // busy engine for as long as the engine stays busy, which turns "dump the
-    // state" into "hang the dumper" on exactly the run someone is trying to
-    // diagnose.
+    // `try_lock`, as in `TaskSource::collect`: a diagnostic dump must never block
+    // on the process that it dumps. With `HEPH_PHASE_TRACE=1`, every invocation
+    // takes this mutex at every change of phase, and std's `Mutex` is not fair.
+    // So a blocking `lock()` could wait for as long as the engine stays busy, and
+    // the dump of a stuck run would hang too.
     //
-    // A panic while some other caller held this lock (mid `set_phase` or
-    // `clear_phase`) must not turn this diagnostic dump into a second panic —
-    // recover the guard rather than propagating the poison, same as
-    // `ApprovalCenter::lock`.
+    // Ignore poisoning. If another caller panicked in `set_phase` or
+    // `clear_phase`, this dump must not panic as well.
     let map = match m.try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -357,11 +351,8 @@ fn fresh_invocation_id() -> u64 {
     NEXT_INVOCATION_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// No-op kept for backward compatibility with CLI entry points that wrap
-/// their outer future in this helper. The wait-for graph used to depend on
-/// `tokio::task::Id` and needed a synthetic id scoped at the `block_on`
-/// root; per-invocation ids replaced that, so the wrapper is now redundant.
-/// Left as a thin pass-through so callers don't need to be touched.
+/// Awaits `fut` and does nothing else. The wait-for graph needs no setup at the
+/// root of a run, because each `once()` call makes its own id.
 pub async fn with_cycle_ctx<F: Future>(fut: F) -> F::Output {
     fut.await
 }
@@ -369,23 +360,21 @@ pub async fn with_cycle_ctx<F: Future>(fut: F) -> F::Output {
 type CellId = (&'static str, u64); // (tag, key_hash)
 
 struct CellRecord {
-    /// Invocation id of the `once()` call that became the cell's first
-    /// awaiter (and therefore drives the shared compute closure).
+    /// Invocation id of the `once()` call that asked for the cell first. The
+    /// computation of the cell runs under that id.
     owner: u64,
     debug_key: Arc<str>,
 }
 
 struct WaitGraph {
-    /// Live cells (currently being computed or awaited).
+    /// Live cells: being computed or awaited.
     cells: HashMap<CellId, CellRecord>,
-    /// invocation_id → set of cells that invocation is currently blocked on.
+    /// invocation_id → the cells that this invocation is blocked on.
     ///
-    /// One invocation can have multiple outgoing edges because nested
-    /// `once()` calls register `wait[parent_invocation] = child_cell`, and a
-    /// parent driving `try_join_all` over N children sees one such edge per
-    /// child. Storing a set (rather than a single cell) keeps all
-    /// concurrent edges live so the cycle detector can find a cycle through
-    /// any of them.
+    /// It is a set, because an invocation can wait on many cells at once. Each
+    /// nested `once()` call adds its cell to the set of its parent, and a parent
+    /// can run `try_join_all` over N children. The detector must find a cycle
+    /// through any of them.
     waiting: HashMap<u64, std::collections::HashSet<CellId>>,
 }
 
@@ -410,11 +399,11 @@ impl WaitGraph {
         }
     }
 
-    /// DFS from `start` over the wait-for graph. Edges:
+    /// Depth-first search from `start` over the wait-for graph. Edges:
     ///   invocation `I` -- waiting[I] --> cells C
     ///   cell C -- cells[C].owner --> invocation J
-    /// Cycle = revisiting an invocation already on the visit set.
-    /// Returns the path of cell ids visited along the cycle, root first.
+    /// A cycle is an invocation that is already on the current path.
+    /// Returns the ids of the cells on that path, root first.
     fn find_cycle(&self, start: u64) -> Option<Vec<CellId>> {
         let mut visited = std::collections::HashSet::new();
         let mut path: Vec<CellId> = Vec::new();
@@ -470,32 +459,31 @@ fn wait_graph() -> &'static Mutex<WaitGraph> {
     WAIT_GRAPH.get_or_init(|| Mutex::new(WaitGraph::new()))
 }
 
-/// Transparent wrapper that lets multiple memoizer waiters share an anyhow::Error
-/// without losing access to typed downcasting. Display delegates to the inner
-/// error; `source()` exposes the inner anyhow::Error so `anyhow::Error::chain()`
-/// walks into it, and concrete types can be retrieved with [`downcast_chain_ref`].
+/// Lets several waiters share one `anyhow::Error`. Its `Display` writes the whole
+/// chain of the inner error. It has no `source()`, so `anyhow::Error::chain()`
+/// stops here. Only [`downcast_chain_ref`] and the error walker ([`walk`]) reach
+/// the typed errors inside.
 #[derive(Debug)]
 struct SharedAnyhow(Arc<anyhow::Error>);
 
 impl fmt::Display for SharedAnyhow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Always render the inner anyhow::Error with its full chain. anyhow's
-        // chain formatter walks `Error::source()` and writes each link via `{}`
-        // (non-alternate), which would otherwise stop at the top of the inner
-        // error and drop nested causes. We have no source(), so this is the
-        // only place the inner chain gets rendered.
+        // Always write the full inner chain, also for a plain `{}`. anyhow's own
+        // chain formatter follows `source()` and writes each link with `{}`.
+        // There is no `source()` here, so a cause that is not written here is
+        // lost.
         write_chain(f, &self.0)
     }
 }
 
-/// Write `e`'s cause chain as anyhow's alternate `{:#}` does — each frame's
-/// `Display`, joined with `": "` — but without the empty frames.
+/// Write the cause chain of `e` as anyhow's alternate `{:#}` does: the `Display`
+/// of each frame, joined with `": "`. Empty frames are left out.
 ///
-/// A frame with an empty `Display` is data riding the chain (a context carrying
-/// a failure's artifacts), not a cause; `{:#}` would render it as a stray `: :`.
-/// Every other frame is written whole: a frame whose `Display` already embeds
-/// its source's text (most of object_store's errors) repeats it, as `{:#}`
-/// does. See [`chain_frames`].
+/// A frame with an empty `Display` is not a cause. It is a context that carries
+/// data, such as the artifacts of a failure. `{:#}` would write it as `: :`.
+/// Every other frame is written whole. If its `Display` already holds the text of
+/// its source (as most of object_store's errors do), the text is repeated, as in
+/// `{:#}`. See [`chain_frames`].
 pub fn write_chain(f: &mut dyn fmt::Write, e: &anyhow::Error) -> fmt::Result {
     for (i, frame) in chain_frames(e).iter().enumerate() {
         if i > 0 {
@@ -506,9 +494,9 @@ pub fn write_chain(f: &mut dyn fmt::Write, e: &anyhow::Error) -> fmt::Result {
     Ok(())
 }
 
-/// `e`'s cause chain as [`write_chain`] writes it, one entry per cause, each
-/// frame whole: only the empty frames are dropped. For a renderer that filters
-/// causes before joining them.
+/// The cause chain of `e` as [`write_chain`] writes it, one entry per cause. Only
+/// the empty frames are left out. It is for a renderer that filters causes
+/// before it joins them.
 pub fn chain_frames(e: &anyhow::Error) -> Vec<String> {
     e.chain()
         .map(|c| c.to_string())
@@ -528,29 +516,27 @@ pub fn chain_message(e: &anyhow::Error) -> String {
 }
 
 impl std::error::Error for SharedAnyhow {
-    // Intentionally no source(): exposing the inner anyhow::Error as a source
-    // would make standard chain formatters (including anyhow::Error's alternate
-    // formatter) print every cause twice. Use [`downcast_chain_ref`] to retrieve
-    // concrete error types from a memoizer-returned error.
+    // No `source()`, on purpose. With the inner error as a source, chain
+    // formatters (also anyhow's alternate one) would print every cause twice.
+    // `downcast_chain_ref` finds the typed errors inside.
 }
 
-/// Unwrap `Arc<anyhow::Error>` back to `anyhow::Error`.
+/// Turn an `Arc<anyhow::Error>` back into an `anyhow::Error`.
 ///
-/// If the Arc is uniquely owned, the original error (with full type info for
-/// top-level downcasting) is recovered. Otherwise, the error is wrapped in a
-/// transparent [`SharedAnyhow`] adapter that exposes the inner error via
-/// `Error::source()`. Top-level `downcast_ref` won't find concrete types in the
-/// shared case — use [`downcast_chain_ref`] to inspect the chain.
+/// If nobody else holds the `Arc`, this returns the original error, and a plain
+/// `downcast_ref` works on it. Otherwise it wraps the shared error in
+/// [`SharedAnyhow`], which a plain `downcast_ref` cannot see through. Use
+/// [`downcast_chain_ref`], which works in both cases.
 pub fn unwrap_arc_err(arc: Arc<anyhow::Error>) -> anyhow::Error {
     Arc::try_unwrap(arc).unwrap_or_else(|arc| anyhow::Error::new(SharedAnyhow(arc)))
 }
 
-/// Recover a typed error reference from an `anyhow::Error` even if the error
-/// has been routed through a memoizer (and therefore through [`unwrap_arc_err`]).
+/// Find a typed error in `e`, also if `e` went through a memoizer and so through
+/// [`unwrap_arc_err`].
 ///
-/// Use this instead of `e.downcast_ref::<T>()` when the error may have come
-/// from a [`Memoizer::once`] result; otherwise the top-level type is the
-/// internal `SharedAnyhow` wrapper and a direct downcast would fail.
+/// Use this and not `e.downcast_ref::<T>()` when the error may come from a
+/// [`Memoizer::once`] result. The type of such an error can be the internal
+/// `SharedAnyhow` wrapper, and a direct downcast then fails.
 pub fn downcast_chain_ref<T: std::error::Error + Send + Sync + 'static>(
     e: &anyhow::Error,
 ) -> Option<&T> {
@@ -565,14 +551,14 @@ pub fn downcast_chain_ref<T: std::error::Error + Send + Sync + 'static>(
 
 // ---- The error walker ----
 //
-// One walk over an error, which every classifier and renderer uses, so none of
-// them sees a memoizer-shared error as one flattened frame: the anyhow chain,
-// then into a `SharedAnyhow`'s inner error (it has no `source()`, see above),
-// then a `MultiError`'s members in input order.
+// Every classifier and renderer uses this one walk over an error. So none of
+// them sees an error shared by a memoizer as one flat frame. The walk visits the
+// anyhow chain, then the inner error of a `SharedAnyhow` (which has no
+// `source()`), then the members of a `MultiError` in input order.
 
-/// Errors from a concurrent fanout, kept apart when `RequestState::fail_fast`
-/// is disabled. Each inner error is rendered with anyhow's alternate `{:#}` so
-/// the full context chain shows up. The walker visits the members, in order.
+/// The errors of concurrent work, kept apart when `RequestState::fail_fast` is
+/// off. Each one is written with anyhow's alternate `{:#}`, so its full context
+/// chain shows. The walker visits the members, in order.
 #[derive(Debug)]
 pub struct MultiError(pub Vec<anyhow::Error>);
 
@@ -588,20 +574,21 @@ impl fmt::Display for MultiError {
 
 impl std::error::Error for MultiError {}
 
-/// `e` one level down, behind the same transparent adapter a shared memoizer
-/// error rides. A typed context added over the result is then the only context
-/// of its type on its level, which is what lets [`ErrorFrame::downcast_ref`] tell
-/// two of them apart (anyhow's own downcast finds only the outermost one of a
-/// type on a level). `Display` and `{:#}` read as before; typed lookups go
-/// through [`downcast_chain_ref`] or the walker, which both descend into it.
+/// Puts `e` one level down, in the same wrapper as an error that a memoizer
+/// shares. A typed context added over the result is then the only context of its
+/// type on its level. So [`ErrorFrame::downcast_ref`] can tell two of them apart.
+/// (anyhow's own downcast finds only the outermost one of a type on a level.)
+///
+/// `Display` and `{:#}` write the same text as for `e`. To find a typed error,
+/// use [`downcast_chain_ref`] or the walker, which both look inside.
 pub fn nest(e: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(SharedAnyhow(Arc::new(e)))
 }
 
-/// Another handle on `e` when `e` is exactly a shared error (a [`nest`]ed
-/// one, or a memoizer's), with no context added over it: the same inner
-/// error, owned, for a caller that must hand a member of an aggregate it
-/// only borrows to something that takes ownership. `None` otherwise.
+/// Another handle on `e`, if `e` is a shared error (from [`nest`] or from a
+/// memoizer) with no context added over it. `None` otherwise. The handle owns
+/// the same inner error. It is for a caller that only borrows a member of an
+/// aggregate and must give it to something that takes ownership.
 pub fn share(e: &anyhow::Error) -> Option<anyhow::Error> {
     if e.chain().nth(1).is_some() {
         return None;
@@ -610,7 +597,7 @@ pub fn share(e: &anyhow::Error) -> Option<anyhow::Error> {
     Some(anyhow::Error::new(SharedAnyhow(Arc::clone(&shared.0))))
 }
 
-/// Whether [`share`] would return a handle on `e`, without making one.
+/// Whether [`share`] would return a handle on `e`. This does not make one.
 pub fn is_shared(e: &anyhow::Error) -> bool {
     e.chain().nth(1).is_none() && e.downcast_ref::<SharedAnyhow>().is_some()
 }
@@ -630,9 +617,9 @@ impl<'a> ErrorFrame<'a> {
         self.item
     }
 
-    /// The error whose own chain holds the frame: the walked error, one
-    /// member of an aggregate on it, or what a shared wrapper holds. A
-    /// failure taken alone out of an aggregate, without its siblings.
+    /// The error whose own chain holds the frame: the walked error, one member of
+    /// an aggregate on it, or what a shared wrapper holds. For a member of an
+    /// aggregate, this is that failure alone, without its siblings.
     pub fn level(&self) -> &'a anyhow::Error {
         self.level
     }
@@ -641,11 +628,13 @@ impl<'a> ErrorFrame<'a> {
     /// sources, or a context added with `.context(T)`.
     ///
     /// A context frame is a private anyhow type that std's downcast cannot see
-    /// through; anyhow's downcast on the frame's level can, but answers for
-    /// the outermost `T` on the level. So the answer counts only when it lies
-    /// inside this frame's own object, which is where anyhow stores a context.
-    /// A level holds at most one `T` the walker must tell apart when the code
-    /// that adds it goes through [`nest`] first (the engine's stage frames do).
+    /// through. anyhow's downcast on the frame's level can, but it returns the
+    /// outermost `T` on that level. So its answer counts only if it lies inside
+    /// this frame's own object, which is where anyhow stores a context.
+    ///
+    /// A second `T` on the same level is therefore not found. Code that adds a
+    /// `T` calls [`nest`] first, so that each `T` has a level of its own. The
+    /// engine's stage frames do this.
     pub fn downcast_ref<T: std::error::Error + Send + Sync + 'static>(&self) -> Option<&'a T> {
         if let Some(t) = self.item.downcast_ref::<T>() {
             return Some(t);
@@ -666,9 +655,9 @@ impl fmt::Debug for ErrorFrame<'_> {
     }
 }
 
-/// `e`'s frames, outermost first, with each shared memoizer error replaced by
-/// its inner error's frames. A [`MultiError`] is one frame here (its members
-/// are not visited): the text a renderer joins.
+/// The frames of `e`, outermost first. Each error shared by a memoizer is
+/// replaced by the frames of its inner error. A [`MultiError`] is one frame here,
+/// and its members are not visited. A renderer joins the text of these frames.
 pub fn frames(e: &anyhow::Error) -> Vec<ErrorFrame<'_>> {
     let mut out = Vec::new();
     push_frames(e, &mut out);
@@ -684,16 +673,16 @@ fn push_frames<'a>(level: &'a anyhow::Error, out: &mut Vec<ErrorFrame<'a>>) {
     }
 }
 
-/// Visit every frame of `e` in walk order: [`frames`]' order, and after a
-/// [`MultiError`] frame, each member's frames in the members' order. Stops at
-/// the first `Break`.
+/// Visit every frame of `e`: in the order of [`frames`], and after a
+/// [`MultiError`] frame, the frames of each member in turn. Stops at the first
+/// `Break`.
 ///
-/// It descends into an anyhow error only where one is held by a
-/// [`SharedAnyhow`] or a [`MultiError`]. An anyhow error that rides as another
-/// error's std `source()` (a `TargetFailure`'s cause, a provider's own wrapper) is
-/// walked as plain std frames: its root object is found, but a typed
-/// *context* in it is not. Look in such an error directly (a
-/// `TargetFailure`'s `source`).
+/// It goes into an anyhow error only where a [`SharedAnyhow`] or a [`MultiError`]
+/// holds it. An anyhow error can also be the std `source()` of another error, such
+/// as the cause of a `TargetFailure` or of a provider's own wrapper. That one is
+/// walked as plain std frames: its root error is found, but a typed *context* in
+/// it is not. Look in such an error directly (the `source` of the
+/// `TargetFailure`).
 pub fn walk<'a, B>(
     e: &'a anyhow::Error,
     visit: &mut dyn FnMut(ErrorFrame<'a>) -> std::ops::ControlFlow<B>,
@@ -713,13 +702,17 @@ pub fn walk<'a, B>(
     std::ops::ControlFlow::Continue(())
 }
 
-/// Whether every failure `e` carries is a `T`: a `T` on its chain (a context
-/// added with `.context(T)` included, as [`ErrorFrame::downcast_ref`] sees
-/// it), or a [`MultiError`] on it whose members each are (through
-/// [`SharedAnyhow`] wrappers, as [`walk`] goes). An aggregate with no members
-/// is not, nor is a chain holding neither. Where [`find`] asks "is there a
-/// `T`", this asks "is there nothing else": one aggregate holding a `T`
-/// beside a genuine failure answers yes to the first and no here.
+/// Whether every failure in `e` is a `T`. That is so in two cases, and it looks
+/// through [`SharedAnyhow`] wrappers as [`walk`] does:
+///
+/// - The chain of `e` holds a `T`. A context added with `.context(T)` counts, as
+///   in [`ErrorFrame::downcast_ref`].
+/// - The chain holds a [`MultiError`], and this is true of each of its members. A
+///   `MultiError` with no members does not count.
+///
+/// [`find`] asks "is there a `T`". This asks "is there nothing else". For an
+/// aggregate that holds a `T` beside another failure, `find` returns the `T` and
+/// this returns `false`.
 pub fn only<T: std::error::Error + Send + Sync + 'static>(e: &anyhow::Error) -> bool {
     only_where(e, &|frame| frame.downcast_ref::<T>().is_some())
 }
@@ -749,8 +742,8 @@ pub fn find<T: std::error::Error + Send + Sync + 'static>(e: &anyhow::Error) -> 
     .break_value()
 }
 
-/// The last `T` in walk order: the innermost one (within the last member of a
-/// [`MultiError`] that holds any).
+/// The last `T` in walk order: the innermost one. In a [`MultiError`], it is the
+/// innermost one of the last member that holds any.
 pub fn innermost<T: std::error::Error + Send + Sync + 'static>(e: &anyhow::Error) -> Option<&T> {
     let mut found = None;
     let std::ops::ControlFlow::Continue(()) = walk::<std::convert::Infallible>(e, &mut |f| {
@@ -764,63 +757,57 @@ pub fn innermost<T: std::error::Error + Send + Sync + 'static>(e: &anyhow::Error
 
 // ---- Stuck-cell inventory ----
 //
-// A thread dump answers "what is each *thread* doing", which for this engine is
-// the wrong question: the work lives in parked futures on the heap, and a wedged
-// build shows every thread idle and says nothing about the thousands of awaits
-// that are stuck. The inventory answers the question the dump cannot — *which*
-// cells are incomplete, how many tasks are parked on each, and whether anybody
-// is still on the hook to poll them.
+// A thread dump says what each *thread* does. That does not help here, because
+// the work is in parked futures on the heap. When a build is stuck, every thread
+// is idle, and the dump says nothing about the thousands of awaits that are
+// stuck. The inventory says *which* cells are incomplete, how many callers wait
+// on each, and whether a live task still computes it.
 //
-// Unlike cycle detection and phase tracing, this is always on. It costs one
-// registration per `Memoizer` construction (a handful per request, not per
-// target) and nothing at all per `once` call; everything else happens only when
-// a dump is requested. A diagnostic that has to be switched on cannot help with
-// the hang you did not anticipate — the same argument `src/diag.rs` makes for
-// installing the `SIGQUIT` handler unconditionally.
+// Unlike cycle detection and the phase trace, this is always on, because nobody
+// can switch it on after a hang that they did not expect. `src/diag.rs` always
+// installs the `SIGQUIT` handler for the same reason. It costs one registration
+// for each new `Memoizer` (a few per request, not per target) and nothing per
+// `once` call. All other work happens only when somebody asks for a dump.
 
 /// One incomplete cell, as reported by [`inventory`].
 #[derive(Debug, Clone)]
 pub struct StuckCell {
     /// Which memoizer it belongs to (`result`, `spec`, `def`, …).
     pub tag: &'static str,
-    /// `format!("{:?}")` of the cell key — for `mem_result` this is the addr.
+    /// `format!("{:?}")` of the cell key. For `mem_result`, this is the addr.
     pub key: String,
-    /// Joiners currently interested in the cell. `Option` for a source that
-    /// cannot sample it without blocking (none today — the task cell always
-    /// reports `Some`; kept optional so a future source may decline).
+    /// How many callers want the value. `None` is for a source that cannot read
+    /// this without blocking. The task cell always reports `Some`.
     pub waiters: Option<usize>,
-    /// Whether the spawned task is still live — somebody is on the hook to
-    /// finish this cell. `false` on an incomplete cell is the stranded
-    /// signal: the task died without publishing.
+    /// Whether the spawned task is still live. `false` on an incomplete cell
+    /// means that it is stranded: the task died without publishing.
     pub has_driver: bool,
-    /// How many aborted predecessors this cell's key has had. A climbing
-    /// count is abort/rejoin thrash — work being redone, not work being slow.
+    /// How many aborted predecessors this cell's key has had. If the count keeps
+    /// growing, the work is aborted and started again, and is not just slow.
     pub restarts: u32,
-    /// How long the computation has been in flight. Same `Option` stance as
-    /// `waiters` — the task cell always reports `Some`.
+    /// How long the computation has been in flight. `None` as for `waiters`: the
+    /// task cell always reports `Some`.
     pub age: Option<Duration>,
 }
 
 impl StuckCell {
-    /// Waiters are parked on this cell and nobody is going to poll it.
+    /// Callers wait on this cell, and no live task computes it.
     pub fn is_stranded(&self) -> bool {
         !self.has_driver && self.waiters.is_some_and(|n| n > 0)
     }
 
-    /// Nobody is awaiting this cell, and it never finished.
+    /// Nobody awaits this cell, and it never finished.
     ///
-    /// Under the task cell this is a *transient* state, not a leak: the last
-    /// joiner's departure evicts the cell and aborts its task, so a sampled
-    /// abandoned cell is an abort still in flight (or a dump racing the
-    /// eviction). One in a single snapshot is routine; the same cell
-    /// abandoned across consecutive snapshots means the teardown is not
-    /// progressing — that is the signal worth chasing.
+    /// This is normally a short state and not a leak. When the last joiner
+    /// leaves, the cell is evicted and its task is aborted, so the snapshot was
+    /// taken during that. One such cell in one snapshot is normal. The same cell
+    /// in several snapshots in a row means that its teardown is stuck.
     pub fn is_abandoned(&self) -> bool {
         !self.has_driver && self.waiters == Some(0)
     }
 }
 
-/// Type-erased handle on one live `Memoizer`'s cache.
+/// The cells of one `Memoizer`, without its key and value types.
 trait CellSource: Send + Sync {
     /// Append this memoizer's incomplete cells. Returns `false` once the
     /// memoizer is gone, so the registry can drop the entry.
@@ -829,9 +816,10 @@ trait CellSource: Send + Sync {
 
 static SOURCES: Mutex<Vec<Box<dyn CellSource>>> = Mutex::new(Vec::new());
 
-/// Registry length at which the next prune of dead entries happens. Doubles
-/// each time, so pruning is amortised O(1) per registration rather than a walk
-/// of the whole registry on every `Memoizer` construction.
+/// The length of the registry at which its dead entries are next removed. After
+/// each removal it is set to twice the entries that are left. So the average cost
+/// per registration is constant, and a new `Memoizer` does not walk the whole
+/// registry.
 static PRUNE_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(64);
 
 fn sources() -> std::sync::MutexGuard<'static, Vec<Box<dyn CellSource>>> {
@@ -841,8 +829,8 @@ fn sources() -> std::sync::MutexGuard<'static, Vec<Box<dyn CellSource>>> {
 fn register_source(source: Box<dyn CellSource>) {
     let mut sources = sources();
     sources.push(source);
-    // Every request builds its own memoizers, so without this the registry
-    // grows for the life of the process even though most entries are dead.
+    // Every request builds its own memoizers. Without this, the registry would
+    // grow for the life of the process, although most of its entries are dead.
     if sources.len() >= PRUNE_AT.load(Ordering::Relaxed) {
         let mut scratch = Vec::new();
         sources.retain(|s| s.collect(&mut scratch));
@@ -850,10 +838,10 @@ fn register_source(source: Box<dyn CellSource>) {
     }
 }
 
-/// Every incomplete cell across every live memoizer.
+/// Every incomplete cell of every live memoizer.
 ///
-/// Ordered stranded-first, then by descending waiter count, so the head of the
-/// list is the part of a wedged graph worth reading.
+/// Stranded cells come first, then abandoned ones, then those with the most
+/// waiters. So the start of the list shows best why a build is stuck.
 pub fn inventory() -> Vec<StuckCell> {
     let mut out = Vec::new();
     {
@@ -871,9 +859,8 @@ pub fn inventory() -> Vec<StuckCell> {
     out
 }
 
-/// Render an [`inventory`] as diagnostic text, listing at most `limit` cells.
-///
-/// Diagnostic text, not an interface — nothing should parse it.
+/// Render an [`inventory`] as text for a person, with at most `limit` cells. No
+/// program should parse it.
 pub fn render_inventory(cells: &[StuckCell], limit: usize) -> String {
     let mut out = String::new();
     if cells.is_empty() {
@@ -894,7 +881,7 @@ pub fn render_inventory(cells: &[StuckCell], limit: usize) -> String {
     out.push_str(&format!("  in-flight    {}\n", parts.join(", ")));
 
     if stranded > 0 {
-        // The headline: waiters with no driver is a lost wake-up, not slow work.
+        // This comes first, because these cells never finish. They are not slow.
         out.push_str(&format!(
             "  stranded     {stranded} cell(s) have waiters but no driver — nobody will poll them\n"
         ));
@@ -941,20 +928,16 @@ pub fn render_inventory(cells: &[StuckCell], limit: usize) -> String {
     out
 }
 
-/// One sampling of everything [`render_report`] prints.
+/// One reading of everything that [`render_report`] prints.
 ///
-/// Rendering reads three independent process-wide sources ([`inventory`],
-/// [`dump_wait_graph`], [`dump_phases`]), each of which moves
-/// while a build runs. Sampling is split from formatting for the same reason
-/// [`inventory`] is split from [`render_inventory`] one screen up: so a value
-/// can be rendered more than once — by two writers being held against each
-/// other, or by one caller emitting both a capped and an uncapped view —
-/// without that being two reads of a moving target.
+/// The report has three process-wide sources: [`inventory`],
+/// [`dump_wait_graph`] and [`dump_phases`]. Each of them changes while a build
+/// runs. So reading them is separate from formatting them. A caller can then
+/// render one reading twice, e.g. once with a limit and once in full, and both
+/// texts show the same cells.
 ///
-/// It is a snapshot, not a consistent cut: the four sources are sampled in
-/// order under their own locks, so they can disagree with each other by however
-/// much moved in between. That is fine for a diagnostic and is not what the
-/// split is for.
+/// The three sources are read one after the other, each under its own lock. So
+/// they can disagree by what changed in between, which is fine for a diagnostic.
 #[derive(Debug)]
 pub struct ReportSnapshot {
     cells: Vec<StuckCell>,
@@ -963,14 +946,10 @@ pub struct ReportSnapshot {
 }
 
 impl ReportSnapshot {
-    /// Build a snapshot from values instead of from the live process, so
-    /// [`render_report`]'s output can be asserted against a controlled input.
-    ///
-    /// Without this the only way to exercise the format is to render whatever
-    /// the process registry happens to hold, which reduces every assertion to a
-    /// `contains` and leaves the branches that matter during an incident — an
-    /// empty inventory, an abandoned cell — uncovered. [`capture_report`] is the
-    /// live path.
+    /// Build a snapshot from given values, so that a test can check the exact
+    /// output of [`render_report`]. A test cannot control what the registry of
+    /// the process holds, so it could not reach cases such as an empty inventory
+    /// or an abandoned cell. [`capture_report`] reads the live process.
     pub fn from_parts(cells: Vec<StuckCell>, wait_graph: String, phases: String) -> Self {
         Self {
             cells,
@@ -979,15 +958,15 @@ impl ReportSnapshot {
         }
     }
 
-    /// The sampled cells, for a caller that needs to hand the *same* sample to
-    /// more than one renderer (see the stall watchdog's `sample_once`) instead
-    /// of taking a second, independent live read.
+    /// The cells of this snapshot, for a caller that gives the *same* cells to
+    /// more than one renderer (`sample_once` of the stall watchdog). A second
+    /// call to [`inventory`] could return other cells.
     pub fn cells(&self) -> &[StuckCell] {
         &self.cells
     }
 }
 
-/// Sample the in-flight state once, for [`render_report`].
+/// Read the in-flight state once, for [`render_report`].
 pub fn capture_report() -> ReportSnapshot {
     ReportSnapshot {
         cells: inventory(),
@@ -996,18 +975,17 @@ pub fn capture_report() -> ReportSnapshot {
     }
 }
 
-/// Format a [`capture_report`] sampling: the complete in-flight picture — every
-/// incomplete cell, the wait-for graph, and each invocation's next-await label.
+/// Format a [`capture_report`] snapshot: every incomplete cell, the wait-for
+/// graph, and the phase of each invocation.
 ///
-/// Uncapped, and rendered identically wherever it is written — the `SIGQUIT`
-/// dump and the stall watchdog's companion file are the same text, so a reader
-/// does not have to learn two formats or wonder which one is truncated. There
-/// is deliberately no "capture and render" convenience wrapper: a third entry
-/// point is a third thing a writer can pick, and the two writers agreeing is the
-/// property here.
+/// It has no limit on the number of cells. The `SIGQUIT` dump and the companion
+/// file of the stall watchdog both hold this same text, so a reader learns one
+/// format and knows that it is complete. On purpose, no function captures and
+/// renders in one call. The two writers could then come to use different
+/// functions and disagree.
 ///
-/// The gated sections self-describe when off rather than being absent, because
-/// a missing section reads as "nothing to report" when it means "not recorded".
+/// A section that is switched off says so. If it were missing, a reader would
+/// think that there is nothing to report, and not that nothing was recorded.
 pub fn render_report(snapshot: &ReportSnapshot) -> String {
     format!(
         "=== in-flight inventory ({} incomplete cells) ===\n{}\
@@ -1024,12 +1002,12 @@ pub struct Memoizer<K, V> {
     inner: task_cell::TaskInner<K, V>,
 }
 
-/// If a memoizer await takes longer than this, we panic with the key info to
-/// surface a likely deadlock instead of hanging forever. Off by default — set
-/// `HEPH_MEMOIZER_STALL_SECS=<seconds>` to enable when debugging.
+/// A memoizer await that takes longer than this panics and names its key. A
+/// likely deadlock is then visible and does not hang forever. It is off by
+/// default. To debug, set `HEPH_MEMOIZER_STALL_SECS=<seconds>`.
 ///
-/// Cached in a `OnceLock` because `std::env::var` takes a global libc mutex; the
-/// previous per-call lookup serialized every memoizer waiter on env access.
+/// The value is kept in a `OnceLock`, because `std::env::var` takes a global
+/// lock. Reading it on every call would serialize all waiters on that lock.
 fn stall_threshold() -> Option<Duration> {
     static THRESHOLD: OnceLock<Option<Duration>> = OnceLock::new();
     *THRESHOLD.get_or_init(|| {
@@ -1051,9 +1029,9 @@ where
     K: std::hash::Hash + Eq + Send + Sync + 'static + fmt::Debug + Clone,
     V: Clone + Send + Sync + 'static,
 {
-    /// Every cold computation is spawned as a task on `handle` — captured
-    /// here, never discovered at spawn time. See `task_cell`'s module docs
-    /// for the state machine and its guarantees.
+    /// Every computation that suspends runs as a task on `handle`. The handle is
+    /// given here and never looked up at spawn time. The module docs of
+    /// `task_cell` describe the state machine and its guarantees.
     pub fn with_tag_task(tag: &'static str, handle: tokio::runtime::Handle) -> Self {
         Self {
             inner: task_cell::TaskInner::new(tag, handle),
@@ -1064,14 +1042,13 @@ where
         self.inner.tag()
     }
 
-    /// Non-inserting peek: returns the memoized value only if it is already
-    /// *completed* (not in-flight, not absent). Lets a caller take a cheap path
-    /// on a cache hit (e.g. registering a dep edge with `note_dep` instead of a
-    /// full `result`) without disturbing the cache or deduping with in-flight work.
+    /// The memoized value, only if it is already *completed*. `None` if it is in
+    /// flight or absent. This inserts nothing and joins no computation. So a
+    /// caller can take a cheap path on a hit, e.g. record a dep edge with
+    /// `note_dep` and skip a full `result`.
     ///
-    /// Borrowed-key generic like `HashMap::get`: the hit path is the whole point
-    /// of this method, and making the caller mint an owned key to ask puts an
-    /// allocation back on it.
+    /// Takes a borrowed key, as `HashMap::get` does, so that a hit needs no owned
+    /// key and so no allocation.
     pub fn peek<Q>(&self, key: &Q) -> Option<V>
     where
         K: std::borrow::Borrow<Q>,
@@ -1080,17 +1057,18 @@ where
         self.inner.peek(key)
     }
 
-    /// The keys that satisfy `pred` and are being computed right now. By the
-    /// time a caller acts on one, it may have ended. Walks the whole table:
-    /// not for a hot path.
+    /// The keys that satisfy `pred` and are being computed. A computation may have
+    /// ended by the time the caller acts on its key. This walks the whole table,
+    /// so do not use it on a hot path.
     pub fn in_flight_keys(&self, pred: impl Fn(&K) -> bool) -> Vec<K> {
         self.inner.in_flight_keys(pred)
     }
 
-    /// Remove `key` iff its computation has completed and its value satisfies
-    /// `pred`, so the next call computes it again. An in-flight computation is
-    /// never touched, and deciding on the stored value (not on the key alone)
-    /// spares a value a concurrent caller has already replaced it with.
+    /// Remove `key` if and only if its computation has completed and its value
+    /// satisfies `pred`. The next call then computes it again. An in-flight
+    /// computation is never touched. `pred` looks at the stored value, because a
+    /// concurrent caller may already have replaced the value that this caller
+    /// wants to remove.
     pub fn evict_if<Q>(&self, key: &Q, pred: impl FnOnce(&V) -> bool)
     where
         K: std::borrow::Borrow<Q>,
@@ -1099,10 +1077,11 @@ where
         self.inner.evict_if(key, pred);
     }
 
-    /// `value`, computed elsewhere, as the value of `key`: unless it has one
-    /// that `over` does not give up. Returns the one it has then, which is the
-    /// same for all who ask, now or later. A computation of `key` that is
-    /// under way ends here, and whoever waits for it gets that value.
+    /// Make `value`, which was computed elsewhere, the value of `key`. If `key`
+    /// already has a value, it is replaced only if `over` allows it. Returns the
+    /// value that `key` then has, and every other caller gets that same value. A
+    /// computation of `key` that is still running is aborted, and its waiters get
+    /// that value too.
     pub fn settle(&self, key: &K, value: V, over: impl FnOnce(&V) -> bool) -> V {
         self.inner.settle(key, value, over)
     }
@@ -1116,21 +1095,16 @@ where
     }
 }
 
-/// Run a memoized computation, turning a panic into an `Err` for every awaiter.
+/// Run a memoized computation, and turn a panic into an `Err` for every awaiter.
 ///
-/// Without this a panicking cell strands the graph rather than failing it. The
-/// cell can only ever publish a value, so an unwinding poll leaves it with no
-/// value and no future, and every task parked on it waits forever — one
-/// panicking target silently hanging every one of its reverse-deps. (`Shared`
-/// has the same defect: its poison path never drains the waker slab. It was
-/// partly masked before, because any inner progress woke everyone; with
-/// completion-only wakes there is no masking left.)
+/// Without this, a panic drops the task before it publishes, and the cell is
+/// poisoned. The waiters then get an error that does not hold the panic message.
 ///
-/// It also removes an abort vector. `provider_get` / `provider_list` /
-/// `driver_parse` are awaited directly by host workers with nothing between them
-/// and the `extern "C"` seam, where an unwind aborts the process — and
-/// `unwrap_used` / `panic` are `warn`, not `deny`, so panics inside plugin
-/// providers are reachable. `hcore::blocking` already takes this shape.
+/// The waiters must get an error and not a panic. Host workers await calls such
+/// as `provider_get`, `provider_list` and `driver_parse` with nothing between
+/// them and the `extern "C"` seam. An unwind across that seam aborts the process.
+/// Plugin code can panic, because the lints `unwrap_used` and `panic` only warn.
+/// `hcore::blocking` turns a panic into an error in the same way.
 async fn guard_panics<T, Fut>(fut: Fut) -> Result<T, Arc<anyhow::Error>>
 where
     Fut: Future<Output = anyhow::Result<T>>,
@@ -1152,17 +1126,15 @@ where
     let Some(threshold) = stall_threshold() else {
         return waiter.await;
     };
-    // `timeout_without_reactor` needs `Unpin`; a pinned `&mut` reference is.
+    // `timeout_without_reactor` needs `Unpin`, and a pinned `&mut` is `Unpin`.
     let waiter = std::pin::pin!(waiter);
     match stall::timeout_without_reactor(threshold, waiter).await {
         Ok(v) => v,
         Err(()) => {
-            // Debug-only: opt-in via HEPH_MEMOIZER_STALL_SECS. Panic surfaces a
-            // suspected deadlock with as much state as we can dump:
-            //   * the offending cell.
-            //   * the awaiting task's IN_FLIGHT frame stack (if scoped).
-            //   * the cycle-detector's wait-for graph (cells + waits) so
-            //     cross-task hangs that escaped detection are diagnosable.
+            // Only for debugging (`HEPH_MEMOIZER_STALL_SECS`). The panic reports
+            // a likely deadlock with all the state that can help. The wait-for
+            // graph is there for a hang across tasks that the cycle detection
+            // missed.
             let in_flight = current_frame()
                 .map(|f| {
                     format_frame_stack(&f)
@@ -1195,9 +1167,8 @@ where
     }
 }
 
-/// Format the full wait-for graph for diagnostics. Includes every live cell
-/// (owner + debug key) and every task currently registered as a waiter. Used
-/// only by the stall-panic dump.
+/// Format the full wait-for graph for the stall panic and the in-flight report:
+/// every live cell with its owner, and every invocation that waits.
 pub fn dump_wait_graph() -> String {
     if !cycle_detection_enabled() {
         return "  (cycle detection disabled — set HEPH_DEBUG_MEMOIZER_CYCLE=1)".to_string();
@@ -1205,24 +1176,19 @@ pub fn dump_wait_graph() -> String {
     format_wait_graph()
 }
 
-/// The lock-and-format half of [`dump_wait_graph`], split out for the same
-/// reason as [`format_phases`]: `cycle_detection_enabled` is a process-cached
-/// flag, so a test cannot force this past the gate above on demand.
+/// [`dump_wait_graph`] without the check that cycle detection is on. A test
+/// cannot turn it on, because `cycle_detection_enabled` keeps its first answer
+/// for the whole process.
 fn format_wait_graph() -> String {
     format_wait_graph_from(wait_graph())
 }
 
-/// Takes the mutex as a parameter for the same reason as
-/// [`format_phases_from`]: so a test can poison a private `Mutex` instead of
-/// the process-wide static.
+/// Takes the mutex as a parameter, so that a test can poison a `Mutex` of its
+/// own and not the static of the process, as for [`format_phases_from`].
 fn format_wait_graph_from(m: &Mutex<WaitGraph>) -> String {
-    // `try_lock` — see `format_phases_from` for why a diagnostic must never
-    // block on the process it is diagnosing. `HEPH_DEBUG_MEMOIZER_CYCLE=1`
-    // makes this mutex hot on every `once()`, so a blocking `lock()` is
-    // starvable by a busy engine.
-    //
-    // Recover a poisoned guard instead of panicking a second time — see
-    // `format_phases`.
+    // `try_lock`, and ignore poisoning, for the reasons in `format_phases_from`.
+    // With `HEPH_DEBUG_MEMOIZER_CYCLE=1`, every `once()` takes this mutex, so a
+    // blocking `lock()` could wait for as long as the engine stays busy.
     let wg = match m.try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1271,7 +1237,6 @@ fn format_wait_graph_from(m: &Mutex<WaitGraph>) -> String {
             }
         }
     }
-    // Trim trailing newline for cleaner panic output.
     if out.ends_with('\n') {
         out.pop();
     }
@@ -1283,23 +1248,24 @@ where
     K: std::hash::Hash + Eq + Send + Sync + 'static + fmt::Debug + Clone,
     T: Clone + Send + Sync + 'static,
 {
-    /// Compute-once memoizer for `anyhow::Result`-returning async closures.
+    /// The value of `key`, computed by `f` at most once for all concurrent callers.
     ///
-    /// Wraps errors in `Arc` internally for shareability across concurrent waiters.
-    /// Returns `Result<T, Arc<anyhow::Error>>` so callers can inspect the error
-    /// (e.g. downcast_ref) before converting to `anyhow::Error` via `unwrap_arc_err`.
+    /// All waiters share an error, so it is in an `Arc`. A caller can look at it
+    /// (e.g. with `downcast_ref`) before it makes an `anyhow::Error` of it with
+    /// `unwrap_arc_err`.
     ///
-    /// Same-task re-entry on the same key returns [`MemoizerCycleError`] instead of
-    /// awaiting the in-flight shared future (which would deadlock). Callers can detect
-    /// this via [`downcast_chain_ref::<MemoizerCycleError>`] and treat as a cycle.
+    /// With `HEPH_DEBUG_MEMOIZER_CYCLE=1`, a call that closes a cycle returns a
+    /// [`MemoizerCycleError`] and does not wait. Callers find it with
+    /// [`downcast_chain_ref::<MemoizerCycleError>`] and treat it as a cycle.
     ///
-    /// Cycle errors (direct or transitively bubbled up from an inner memoizer call)
-    /// are NOT cached — they are context-dependent (only valid for the current call
-    /// chain). The cache entry is evicted before returning so a future, non-cyclic
-    /// caller can compute the real result.
+    /// A `MemoizerCycleError` is NOT cached, also when it comes from an inner
+    /// memoizer call. It is only true for the current call chain. Its cell is
+    /// evicted before this returns, so that a later caller with no cycle computes
+    /// the real result.
     ///
-    /// A wait that would never end (see [`try_once`](Self::try_once)) is an
-    /// error too, a [`WaitCycle`]: this caller's alone, never the cell's.
+    /// A wait that would never end (see [`try_once`](Self::try_once)) is an error
+    /// too, a [`WaitCycle`]. Only this caller gets it, and the cell is not
+    /// affected.
     pub async fn once<F, Fut>(&self, key: K, f: F) -> Result<T, Arc<anyhow::Error>>
     where
         F: FnOnce() -> Fut + Send + 'static,
@@ -1309,9 +1275,9 @@ where
         done.unwrap_or_else(|refused| Err(Arc::new(refused.into())))
     }
 
-    /// [`once`](Self::once) for a caller that has something else to do if the
-    /// value waits on it in turn: its wait is then refused, and `key` is still
-    /// being computed for whoever else asked.
+    /// [`once`](Self::once) for a caller that can do without the value. If the
+    /// computation of `key` waits on this caller, the wait is refused with
+    /// [`WaitCycle`]. `key` is still computed for everyone else who asked.
     pub async fn try_once<F, Fut>(
         &self,
         key: K,
@@ -1323,11 +1289,7 @@ where
     {
         let tag = self.tag();
 
-        // Fast path: cycle detection disabled. Skip key hashing, the frame
-        // push, the task_local::scope wrap, AND the wait-for graph bookkeeping
-        // entirely — these only exist to surface dependency cycles instead of
-        // deadlocking the runtime, and most runs don't have cycles. Opt back in
-        // with `HEPH_DEBUG_MEMOIZER_CYCLE=1`.
+        // Fast path. Everything below serves only the debug cycle detector.
         if !cycle_detection_enabled() {
             return self.process_result(key, || guard_panics(f())).await;
         }
@@ -1335,8 +1297,8 @@ where
         let key_hash = compute_key_hash(&key);
         let debug_key: Arc<str> = Arc::from(format!("{:?}", key));
 
-        // Same-task self-recursion: walk the current task's IN_FLIGHT chain
-        // and bail before we'd re-enter our own in-flight future.
+        // Self-recursion: if this key is already in the IN_FLIGHT chain, this
+        // call would await its own in-flight future.
         if let Some(reentry) = check_recursion(tag, key_hash) {
             let stack = format_frame_stack(&reentry);
             return Ok(Err(Arc::new(anyhow::Error::new(MemoizerCycleError {
@@ -1351,25 +1313,21 @@ where
         let me = fresh_invocation_id();
         let parent = current_parent_invocation_id();
 
-        // Wait-for cycle check.
+        // Wait-for cycle check. `waiting[I]` is the set of cells that invocation
+        // `I` is blocked on. This call adds up to two edges:
         //
-        // Semantics of the wait-for graph: `waiting[I]` is the set of cells
-        // that invocation `I` is currently blocked awaiting. Edges:
-        //   * `waiting[parent].insert(cell)` — the parent invocation is now
-        //     blocked on this cell (via us). Parent may have multiple
-        //     concurrent children in `try_join_all`; we add an edge per
-        //     child so the cycle detector can walk through any of them.
-        //   * `waiting[me].insert(cell)` — we (this `once()` call) are
-        //     blocked on the cell. Skipped when we become the owner: the
-        //     edge would be a self-loop (`cell -> me -> cell`), trivially
-        //     "cyclic" but not a deadlock. Cycles through the owner are
-        //     reachable via `waiting[parent]` once the owner's compute
-        //     closure enters its own inner `once()`.
+        //   * `waiting[parent]` gets the cell, because the parent invocation is
+        //     blocked on it through this call. A parent can have many children in
+        //     `try_join_all`. Each child adds an edge, so the detector can go
+        //     through any of them.
+        //   * `waiting[me]` gets the cell, because this call is blocked on it.
+        //     The owner of the cell adds no such edge. It would be a loop
+        //     (`cell -> me -> cell`) that is not a deadlock. A cycle through the
+        //     owner is still found: when the owner's computation calls `once()`
+        //     itself, that call adds an edge from its parent, which is the owner.
         //
-        // Cycle detection runs only when registering a *new waiter* (cell
-        // already owned by someone else). Owners don't trigger checks
-        // because no new wait edge that could close a cycle is added at
-        // owner registration time.
+        // Only a *new waiter* on a cell that somebody else owns looks for a
+        // cycle. A new cell waits on nothing yet, so its owner closes no cycle.
         let mut became_owner = false;
         let mut waiter_registered = false;
         {
@@ -1414,18 +1372,14 @@ where
         let frame = push_frame(tag, key_hash, Arc::clone(&debug_key), me);
         let key_for_evict = key.clone();
 
-        // The scope goes around the *cell's* future, not around the await.
+        // The *cell's* future gets a scope of its own, not only this await.
         //
-        // `IN_FLIGHT` is a task-local, so a cell polled by a driver other than
-        // its creator would otherwise see that driver's chain. Under the old
-        // wake-everyone behavior the creator kept retaking the poll, so a wrong
-        // chain was transient; with the driver stable, whichever chain first won
-        // the election would be captured for good — and `check_recursion` would
-        // then report `SelfRecursion` for a graph that has no cycle, which makes
-        // `EngineProviderExecutor::query` skip a perfectly good addr. Scoping at
-        // creation makes `IN_FLIGHT` mean "the lineage that created this cell",
-        // which is exactly what self-recursion detection needs; cross-lineage
-        // cycles remain the wait-for graph's job.
+        // `IN_FLIGHT` is a task-local, and the cell's future does not stay on its
+        // creator's task. With this scope, `IN_FLIGHT` is always the call chain
+        // that created the cell, whatever task polls it. `check_recursion` needs
+        // exactly that chain. With another one, it could report `SelfRecursion`
+        // for a graph that has no cycle. The wait-for graph finds the cycles
+        // between two chains.
         let creator_frame = frame.clone();
         let result = IN_FLIGHT
             .scope(
@@ -1436,7 +1390,7 @@ where
             )
             .await;
 
-        // Cleanup: clear only what we set.
+        // Remove only what this call added.
         {
             let mut wg = wait_graph().lock().expect("wait_graph poisoned");
             if waiter_registered {
@@ -1452,10 +1406,9 @@ where
             }
         }
 
-        // Drop any phase entry recorded by user code under this invocation
-        // id. Without this, the phase map accumulates entries for completed
-        // invocations indefinitely, polluting the stall-panic dump with
-        // stale phases that don't correspond to currently in-flight work.
+        // Drop the phase that the body recorded under this invocation id. Without
+        // this, the map would keep an entry for every completed invocation, and
+        // the dump would show phases of work that is not in flight.
         if phase_trace_enabled() {
             phases().lock().expect("phases mutex poisoned").remove(&me);
         }
@@ -1468,24 +1421,24 @@ where
         result
     }
 
-    /// The value of `key` if somebody computed it, or once whoever is
-    /// computing it has; `None` if nobody is. Never computes it, and leaves
-    /// nothing behind. The wait is one like any other: a [`look`] that it
-    /// closes a cycle with is given up, and with no look in it the wait is
-    /// refused, which is `None` as well.
+    /// The value of `key`, if it is computed or being computed. In the second case
+    /// this waits for it. `None` if nobody computes it. This never computes the
+    /// value itself, and leaves nothing behind.
+    ///
+    /// The wait can close a cycle, like any other wait. A [`look`] in that cycle
+    /// is then given up. If the cycle has no look, this wait is refused, and the
+    /// result is `None` too.
     pub async fn join(&self, key: &K) -> Option<Result<T, Arc<anyhow::Error>>> {
         task_cell::catch_poison(async { self.inner.join(key).await.transpose() })
             .await
             .transpose()
     }
 
-    /// `process` with the poison contract applied: a poisoned cell panics
-    /// its joiners (`task_cell::wait_done`), and for this `Result`-typed
-    /// surface that panic is caught and memoized-shaped as an `Err` — a
-    /// shut-down runtime or an unguarded body panic degrades to a failed
-    /// target instead of unwinding into a cdylib seam, where an unwind is an
-    /// abort. Any non-poison panic is resumed, so the debug-only stall panic
-    /// stays loud.
+    /// `try_process`, but a poisoned cell gives an `Err`. A poisoned cell panics
+    /// its joiners (`task_cell::wait_done`), and this catches that panic. So a
+    /// runtime that shut down, or a panic outside the guard, only fails a target.
+    /// It does not unwind into a cdylib seam, which would abort the process. Any
+    /// other panic is resumed, so the stall panic for debugging is not hidden.
     async fn process_result<F, Fut>(
         &self,
         key: K,
@@ -1508,18 +1461,15 @@ where
         }
     }
 
-    /// Evict `key` iff its cell completed with a cycle error.
+    /// Evict `key` if and only if its cell completed with a cycle error.
     ///
-    /// Cycle errors are context-dependent — valid only for the call chain that
-    /// produced them — so they must not stay memoized. But each of N waiters
-    /// that received the error runs this eviction, and a blind `remove(key)`
-    /// from the second waiter onward can land on an *innocent* cell a later
-    /// caller re-created under the same key (cancel-on-abandonment makes
-    /// re-creation ordinary): evicting one in flight forfeits its memoization
-    /// (a duplicate compute), and evicting one completed with a real value
-    /// forfeits the value. Checking the stored value keys the eviction to
-    /// exactly the cells it exists for; an in-flight cell (`peek() == None`)
-    /// is never touched.
+    /// A cycle error is only true for the call chain that produced it, so it must
+    /// not stay memoized. Each of the N waiters that got the error runs this
+    /// eviction. From the second one on, a later caller may already have built a
+    /// fresh cell under the same key. A plain `remove(key)` could then evict that
+    /// cell. If it were in flight, the next caller would compute the value a second
+    /// time. If it were completed, its real value would be lost. So this checks the
+    /// stored value, and never touches a cell that is in flight.
     fn evict_cached_cycle_error(&self, key: &K) {
         let holds_cycle_error = |v: &Result<T, Arc<anyhow::Error>>| match v {
             Err(e) => downcast_chain_ref::<MemoizerCycleError>(e).is_some(),
@@ -1531,19 +1481,17 @@ where
 
 // ---- Spawn helpers ----
 
-/// Wrap `fut` so the spawned task inherits the parent's IN_FLIGHT call
-/// chain (task-local frames don't auto-propagate across `tokio::spawn`).
-/// Use in place of `tokio::spawn` at every site reachable from
-/// `Memoizer::once`.
+/// Spawn `fut` on a task that inherits the caller's IN_FLIGHT call chain. A plain
+/// `tokio::spawn` does not pass task-locals on. Use this in place of
+/// `tokio::spawn` everywhere that `Memoizer::once` can reach.
 ///
-/// Invocation identity is allocated fresh per `once()` call. Inheriting
-/// the parent frame means the spawned task's first `once()` sees the
-/// caller's invocation as its parent in the wait-for graph, so spawned
-/// work is reachable from the caller for cycle detection.
+/// The first `once()` on the spawned task then has the caller's invocation as its
+/// parent in the wait-for graph. So the cycle detection can follow the spawned
+/// work from the caller. The chain exists only with
+/// `HEPH_DEBUG_MEMOIZER_CYCLE=1`.
 ///
-/// The frames are only kept with `HEPH_DEBUG_MEMOIZER_CYCLE`. What the task
-/// waits on always counts as the caller's wait ([`WaitCtx`]), so the caller
-/// must be waiting for the task.
+/// A wait of the task always counts as a wait of the caller ([`WaitCtx`]). So the
+/// caller must wait for the task.
 pub fn spawn_with_cycle_ctx<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
@@ -1557,15 +1505,15 @@ where
     tokio::spawn(async move { IN_FLIGHT.scope(inherited_frame, fut).await })
 }
 
-/// [`spawn_with_cycle_ctx`] variant that spawns onto an explicit runtime
-/// [`Handle`](tokio::runtime::Handle) — for spawns issued from a context with
-/// no ambient runtime, such as a plugin ABI `extern "C"` entry point (where a
-/// bare `tokio::spawn` would panic, or land on whichever runtime happens to be
-/// current rather than the intended one). Same frame inheritance as
-/// [`spawn_with_cycle_ctx`]: the spawned task's first `once()` sees the
-/// caller's invocation as its parent in the wait-for graph, so under
-/// `HEPH_DEBUG_MEMOIZER_CYCLE=1` a cycle through the seam errors instead of
-/// hanging.
+/// [`spawn_with_cycle_ctx`] on a given runtime
+/// [`Handle`](tokio::runtime::Handle). It is for a caller with no current runtime,
+/// such as an `extern "C"` entry point of a plugin. There, a plain `tokio::spawn`
+/// would panic, or use whichever runtime is current.
+///
+/// The task inherits the call chain in the same way. So with
+/// `HEPH_DEBUG_MEMOIZER_CYCLE=1`, a cycle through the seam is an error and not a
+/// hang. Unlike in [`spawn_with_cycle_ctx`], a wait of the task does not count as
+/// a wait of the caller.
 pub fn spawn_on_with_cycle_ctx<F>(
     handle: &tokio::runtime::Handle,
     fut: F,
@@ -1581,8 +1529,7 @@ where
     handle.spawn(async move { IN_FLIGHT.scope(inherited_frame, fut).await })
 }
 
-/// `JoinSet::spawn` analogue with the same IN_FLIGHT inheritance semantics
-/// as [`spawn_with_cycle_ctx`].
+/// [`spawn_with_cycle_ctx`] for a task of a `JoinSet`.
 pub fn join_set_spawn<F>(set: &mut tokio::task::JoinSet<F::Output>, fut: F)
 where
     F: Future + Send + 'static,
@@ -1599,16 +1546,15 @@ where
 
 #[cfg(test)]
 mod tests {
-    /// Shared runtime for memoizer construction in tests — sync and async
-    /// alike use one static handle (cross-runtime joins are a supported,
-    /// tested shape).
+    /// The runtime that the memoizers of these tests spawn on. Sync and async
+    /// tests share it. A caller may join a cell from another runtime.
     fn test_handle() -> tokio::runtime::Handle {
         static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
         RT.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                // Enough workers that one test's parked or slow body cannot
-                // starve every other test's abort processing — the suite runs
-                // in parallel against this one shared runtime.
+                // The tests run in parallel on this one runtime. With enough
+                // workers, a slow body of one test does not delay the aborts of
+                // the others.
                 .worker_threads(4)
                 .enable_all()
                 .build()
@@ -1618,9 +1564,9 @@ mod tests {
         .clone()
     }
 
-    /// Bounded wait for an eventual condition — task-cell teardown is
-    /// asynchronous: aborts and their destructor cascades land when the
-    /// runtime processes them, not on the awaiter's drop.
+    /// Wait at most 5 seconds until `pred` is true. A cell is not torn down when
+    /// its awaiter is dropped. The abort and the destructors run later, when the
+    /// runtime processes them.
     async fn eventually(what: &str, mut pred: impl FnMut() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !pred() {
@@ -1638,8 +1584,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::{Duration, sleep};
 
-    /// Sets a flag when dropped, so a test can observe an abandoned
-    /// computation's captured state actually being released.
+    /// Sets a flag when dropped, so a test can see that an abandoned computation
+    /// released what it held.
     struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
     impl Drop for DropFlag {
@@ -1648,8 +1594,9 @@ mod tests {
         }
     }
 
-    /// A value from elsewhere ends a computation still running, for all who
-    /// wait for it, and what that held is let go. One that is there stays.
+    /// A value from elsewhere ends a computation that is still running. All its
+    /// waiters get that value, and what the computation held is released. A value
+    /// that is already there stays, unless `over` allows its replacement.
     #[tokio::test]
     async fn a_key_is_settled_once() {
         let m: Memoizer<&str, u32> = Memoizer::with_tag_task("settle-test", test_handle());
@@ -1674,8 +1621,8 @@ mod tests {
         assert_eq!(m.process("unasked", || async { 7 }).await, 4);
     }
 
-    /// A computation ended by [`Memoizer::settle`] is over before another for
-    /// its key begins, as after an abandoned one.
+    /// A computation ended by [`Memoizer::settle`] is dropped before the next one
+    /// for its key begins, as an abandoned one is.
     #[tokio::test]
     async fn a_settled_computation_has_no_other_beside_it() {
         let m: Memoizer<&str, u32> = Memoizer::with_tag_task("settle-grave-test", test_handle());
@@ -1695,8 +1642,8 @@ mod tests {
         assert_eq!(over.await, 1);
     }
 
-    /// Whether the value comes before the computation's own or after, all get
-    /// the same one.
+    /// A settled value can come before or after the computation's own value. In
+    /// both cases, all callers get the same one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_value_settled_as_the_computation_ends_is_one_value() {
         for _ in 0..500 {
@@ -1722,14 +1669,9 @@ mod tests {
         }
     }
 
-    /// **The wedge this exists for.**
-    ///
-    /// A cell keeps its in-flight future while awaiters come and go. When the
-    /// last one goes there is no successor, and that future is parked for good
-    /// while still holding everything it captured — in the real failure, a
-    /// worker permit. Twelve of them held the entire pool while the build sat
-    /// idle, each re-woken every 250ms into a graph with nobody left to receive
-    /// the wake.
+    /// Without the cancellation, a computation that nobody awaits keeps what it
+    /// holds, such as a worker permit. Enough of them hold every permit, and the
+    /// build stops while it is idle.
     #[tokio::test]
     async fn dropping_the_last_awaiter_cancels_the_computation() {
         let m: Memoizer<String, u32> =
@@ -1741,7 +1683,7 @@ mod tests {
             let dropped = std::sync::Arc::clone(&dropped);
             let entered = std::sync::Arc::clone(&entered);
             move || async move {
-                // Stands in for the worker permit: held across the await, so it
+                // In place of a worker permit. It is held across the await, so it
                 // is released only if the future itself is dropped.
                 let _held = DropFlag(dropped);
                 entered.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1749,10 +1691,8 @@ mod tests {
             }
         }));
         assert!(futures::poll!(&mut only).is_pending());
-        // The body is a spawned task: wait until it has provably started (and
-        // holds the stand-in permit) — an abort landing before the first poll
-        // is a *correct* cancellation of never-started work, but it is not
-        // what this test exists to prove.
+        // Wait until the body has started and holds the permit. An abort before
+        // its first poll is correct too, but this test would then prove nothing.
         eventually("the body takes the stand-in permit", || {
             entered.load(std::sync::atomic::Ordering::SeqCst)
         })
@@ -1770,11 +1710,9 @@ mod tests {
         .await;
     }
 
-    /// Cancelling evicts the key, so the next caller builds a fresh cell.
-    ///
-    /// Without the eviction the cancelled cell stays in the map with no value
-    /// and no future — and `Await::poll` on that parks forever, turning a
-    /// cancellation into a different hang.
+    /// A cancellation evicts the key, so the next caller builds a fresh cell.
+    /// Without the eviction, that caller would join a cell whose task is aborted,
+    /// and would never get a value.
     #[tokio::test]
     async fn a_cancelled_key_is_recomputed_by_the_next_caller() {
         let m: Memoizer<String, u32> =
@@ -1795,9 +1733,8 @@ mod tests {
         assert_eq!(v, 7);
     }
 
-    /// One awaiter leaving is not abandonment. The single-flight contract is the
-    /// whole point of the type: a joiner must keep the computation alive and
-    /// still receive its value.
+    /// A computation is abandoned only when its last awaiter leaves. A joiner that
+    /// stays keeps it alive and gets its value.
     #[tokio::test]
     async fn a_remaining_awaiter_keeps_the_computation_alive() {
         let m: Memoizer<String, u32> =
@@ -1821,7 +1758,7 @@ mod tests {
         assert!(futures::poll!(&mut stays).is_pending());
 
         drop(leaves);
-        // Let any (wrong) cancellation land before asserting it didn't.
+        // Give a wrong cancellation the time to happen.
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }
@@ -1830,8 +1767,8 @@ mod tests {
             "a computation someone is still awaiting must not be cancelled"
         );
 
-        // `notify_one` (stores a permit): the body runs in a spawned task and
-        // may not have registered yet — `notify_waiters` would be lost.
+        // `notify_one` stores a permit. The body may not have registered yet, and
+        // it would then miss a `notify_waiters`.
         gate.notify_one();
         let v = tokio::time::timeout(Duration::from_secs(5), &mut stays)
             .await
@@ -1839,32 +1776,20 @@ mod tests {
         assert_eq!(v, 11, "and served the original computation's value");
     }
 
-    /// A leaf that stores the waker it was polled with must not defeat
-    /// cancellation.
+    /// An abandoned computation is dropped even if somebody still holds the waker
+    /// that it was polled with. Real leaf futures store that waker outside
+    /// themselves: a `tokio::sync::oneshot` in its channel, a `Semaphore` in its
+    /// wait list, `hcore::blocking::run` in the join slot of its task. If a stored
+    /// waker kept the computation alive, it would keep its worker permit forever.
     ///
-    /// The cell **is** its own waker, so any such leaf holds a strong clone of
-    /// it — as does every child cell's waker slab. An earlier version of this
-    /// fix gated on `Arc::strong_count` and was therefore dead on arrival in
-    /// production, where every parked computation has at least one. Only
-    /// `futures::future::pending()` — which never registers a waker at all —
-    /// made it look correct.
-    ///
-    /// The cell *is* its own waker: `Await::poll` polls the inner future with
-    /// `waker_ref(cell)`, and every clone of that waker is a strong clone of
-    /// `Arc<Cell>`. Real leaves store the waker they are polled with — a
-    /// `tokio::sync::oneshot` keeps it in the channel, `Semaphore::acquire`
-    /// parks it in the wait list, and `hcore::blocking::run` parks it in its
-    /// blocking task's join slot for the whole wait. Each of those is a
-    /// phantom "joiner" to `Arc::strong_count > 2`, so the guard bails and the
-    /// abandoned future — and the worker permit it holds — is retained forever.
-    /// `futures::future::pending()` is the one pending future that never stores
-    /// its waker, which is why the test above goes green.
+    /// `futures::future::pending()` never stores its waker, so the tests above
+    /// cannot show this.
     #[tokio::test]
     async fn cancellation_survives_a_leaf_that_stores_its_waker() {
         let m: Memoizer<String, u32> = Memoizer::with_tag_task("abandon-waker-test", test_handle());
         let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // Stands in for the oneshot / semaphore / PENDING slot that holds the
-        // waker outside the future itself.
+        // In place of the channel or wait list that holds the waker outside the
+        // future itself.
         let stash: std::sync::Arc<Mutex<Option<std::task::Waker>>> =
             std::sync::Arc::new(Mutex::new(None));
 
@@ -1874,7 +1799,6 @@ mod tests {
             move || async move {
                 let _held = DropFlag(dropped);
                 futures::future::poll_fn(move |cx| {
-                    // What every real pending leaf does with its context.
                     *stash.lock().expect("stash") = Some(cx.waker().clone());
                     std::task::Poll::<u32>::Pending
                 })
@@ -1882,8 +1806,7 @@ mod tests {
             }
         }));
         assert!(futures::poll!(&mut only).is_pending());
-        // The body is a spawned task: the stored waker doubles as the proof
-        // it actually started before the abandonment.
+        // A stored waker also shows that the body started before it is abandoned.
         eventually("the leaf stores its waker", || {
             stash.lock().expect("stash").is_some()
         })
@@ -1896,22 +1819,10 @@ mod tests {
         .await;
     }
 
-    /// The production chain from the wedge, in miniature.
-    ///
-    /// An outer `result` cell computes by awaiting an inner `execute` cell that
-    /// holds a worker permit. The outer cell's last awaiter goes away
-    /// (fail-fast). Cancelling the outer computation has to cascade into the
-    /// inner one, or the permit is held for the life of the process — twelve of
-    /// those held the whole pool while the build sat idle.
-    ///
-    /// `result` (outer memoizer) computes by awaiting `execute` (inner
-    /// memoizer), whose computation holds the permit stand-in and parks. The
-    /// outer cell's future is polled with `waker_ref(outer)`, so the inner
-    /// cell's waker slab holds a strong clone of the *outer* `Arc<Cell>`
-    /// (`Wakers::register` clones `cx.waker()`). When the outer cell's last
-    /// awaiter goes away, its guard sees strong_count == 3 (map + guard + the
-    /// inner slab's clone), bails, and the cascade that was supposed to free
-    /// the permit never starts.
+    /// An outer cell awaits an inner cell that holds a worker permit. When the last
+    /// awaiter of the outer cell leaves (fail-fast), both computations are
+    /// cancelled. If only the outer one were, the inner one would hold its permit
+    /// for the life of the process.
     #[tokio::test]
     async fn abandoning_the_outer_cell_cascades_to_the_inner_computation() {
         let outer: std::sync::Arc<Memoizer<String, u32>> = std::sync::Arc::new(
@@ -1921,9 +1832,8 @@ mod tests {
             Memoizer::with_tag_task("abandon-chain-inner", test_handle()),
         );
         let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // Held by the test past the drop, like a oneshot sender or a semaphore
-        // wait list. Its content is a clone of the inner cell's own waker — the
-        // strong `Arc<Cell>` clone that made the strong-count gate a false pass.
+        // The test holds the waker of the inner body past the drop, as a oneshot
+        // sender or the wait list of a semaphore does.
         let stash: std::sync::Arc<Mutex<Option<std::task::Waker>>> =
             std::sync::Arc::new(Mutex::new(None));
 
@@ -1934,11 +1844,9 @@ mod tests {
             move || async move {
                 inner
                     .process("addr".to_string(), move || async move {
-                        // The execute future: permit held across a park on a
-                        // leaf that stores the waker it is polled with.
-                        // `futures::future::pending()` is forbidden here — it
-                        // never touches `cx`, so it stores no waker, holds no
-                        // `Arc<Cell>` clone, and turns this into a false pass.
+                        // Do not use `futures::future::pending()` here. It stores
+                        // no waker, so the test could pass when a stored waker
+                        // keeps the computation alive.
                         let _permit = DropFlag(dropped);
                         futures::future::poll_fn(move |cx| {
                             *stash.lock().expect("stash") = Some(cx.waker().clone());
@@ -1950,16 +1858,12 @@ mod tests {
             }
         }));
         assert!(futures::poll!(&mut only).is_pending());
-        // The bodies run in spawned tasks: wait for the leaf to actually park.
         eventually("the leaf stores its waker", || {
             stash.lock().expect("stash").is_some()
         })
         .await;
         assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
 
-        // The outer cell's last awaiter goes away — the abandoned `result`
-        // cell from the dump. The permit must come back (eventually: the
-        // abort cascade is processed by the runtime).
         drop(only);
         eventually(
             "the cascade releases what the inner computation holds",
@@ -1968,31 +1872,18 @@ mod tests {
         .await;
     }
 
-    /// The production wedge (pids 2082719 and 2055961), end to end.
+    /// The engine's chain of cells: `result` awaits `locked_result`, which awaits
+    /// `execute_cache`, which holds a semaphore permit. Fail-fast drops the only
+    /// awaiter of `result` while the innermost body waits for a blocking job.
     ///
-    /// The proven chain, layer for layer (the `errors.go` chain in the 2082719
-    /// dump: `[result]` ABANDONED -> `[locked_result]` -> `[execute_cache]` ->
-    /// phase `execute:sandbox_remove`): a `result` cell computes by awaiting a
-    /// `locked_result` cell, which computes by awaiting an `execute_cache`
-    /// cell, whose computation takes a real semaphore permit and then parks on
-    /// a leaf that **stores the waker it is polled with** — what
-    /// `hcore::blocking::run`'s `JoinHandle` await does. That stored waker is a strong
-    /// clone of the `execute_cache` cell, which is what made any
-    /// `Arc::strong_count` gate a false pass; `futures::future::pending()`
-    /// stores nothing and is forbidden here, and the stash assertion below
-    /// keeps a refactor from silently downgrading the leaf.
+    /// Without a cancellation of every cell in the chain, the permit never comes
+    /// back. The build then stops when all permits are held this way. The inner
+    /// cells would still look healthy in a report, because each has a waiter.
     ///
-    /// Fail-fast drops the single outermost awaiter; the "blocking job" then
-    /// finishes and fires the stored waker, which climbs cell-waker by
-    /// cell-waker toward the abandoned `result` cell and reaches nobody.
-    ///
-    /// Assertions, in priority order: (a) the permit comes back — the wedge
-    /// held 12/12 with `unaccounted = 0`; (b) an unrelated acquirer is served;
-    /// (c) the inventory holds no cell under any of the three tags — the
-    /// cascade reached every layer, leaving none of the healthy-looking
-    /// `waiters=1 driver=true` husks the dumps show under every holder; (d) a
-    /// later caller for the same key recomputes. Verified to fail on the
-    /// pre-fix tree at (a) with `available_permits` stuck at 0.
+    /// The innermost wait stores its waker, as `hcore::blocking::run` does while it
+    /// awaits its `JoinHandle`. Do not use `futures::future::pending()` in its
+    /// place, because that stores no waker. The check of `stash` below fails if
+    /// somebody does.
     #[tokio::test]
     async fn abandoned_chain_returns_the_worker_permit_to_the_semaphore() {
         let mem_result: Arc<Memoizer<String, u32>> =
@@ -2007,10 +1898,9 @@ mod tests {
         ));
 
         let permits = Arc::new(tokio::sync::Semaphore::new(1));
-        // Held by the test past the drop, like the join slot inside
-        // `blocking::run`: the leaf's stored waker must survive the abandonment
-        // so the job-finished-late wake can be delivered into the torn-down
-        // chain, exactly as the idle-pool-jobs-finished dumps describe.
+        // The test holds the waker past the drop, as the join slot in
+        // `blocking::run` does. So the job can wake the chain after it is torn
+        // down.
         let stash: Arc<Mutex<Option<std::task::Waker>>> = Arc::new(Mutex::new(None));
         let job_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -2039,9 +1929,6 @@ mod tests {
             })
         }));
 
-        // Exactly one awaiter of the outermost cell, polled exactly once.
-        // The chain's bodies run in spawned tasks: wait for the leaf to take
-        // the permit and park.
         assert!(futures::poll!(&mut outer).is_pending());
         eventually("the parked execute computation holds the permit", || {
             permits.available_permits() == 0
@@ -2060,26 +1947,22 @@ mod tests {
             );
         }
 
-        // Fail-fast drops the only awaiter of the result cell.
+        // Fail-fast drops the only awaiter of the `result` cell.
         drop(outer);
 
-        // (a) The permit came back (eventually — the abort cascade is
-        // processed by the runtime): the inversion of the wedge itself.
         eventually(
             "the worker permit returns when the chain is abandoned",
             || permits.available_permits() == 1,
         )
         .await;
 
-        // The blocking job finishes *after* the abandonment, exactly as in the
-        // dumps (pool idle, jobs long since done, results never read): its wake
-        // lands in the torn-down chain and must be harmless.
+        // The blocking job finishes *after* the chain is abandoned. Its wake must
+        // do no harm.
         job_done.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(waker) = stash.lock().expect("stash").take() {
             waker.wake();
         }
 
-        // (b) An unrelated acquirer is served.
         let reacquired =
             tokio::time::timeout(Duration::from_secs(5), Arc::clone(&permits).acquire_owned())
                 .await;
@@ -2089,10 +1972,6 @@ mod tests {
         );
         drop(reacquired);
 
-        // (c) No layer is left behind: the dumps show every holder's
-        // `locked_result` / `execute_cache` rows looking healthy
-        // (`waiters=1 driver=true`) even under a proven-abandoned top — the
-        // cascade must leave no such husk at any layer.
         for tag in ["repro-result", "repro-locked_result", "repro-execute_cache"] {
             assert_eq!(
                 in_flight(tag),
@@ -2101,7 +1980,6 @@ mod tests {
             );
         }
 
-        // (d) A later caller for the same key recomputes.
         let v = tokio::time::timeout(
             Duration::from_secs(5),
             mem_result.process("//pkg:tgt".to_string(), || async { 42 }),
@@ -2111,9 +1989,8 @@ mod tests {
         assert_eq!(v, 42, "the key must be recomputable after the cancellation");
     }
 
-    /// Task-mode `once`: values memoize, and a panicking body memoizes as an
-    /// `Err` (the panic guard runs *inside* the spawned task) — the full
-    /// `once` surface works unchanged over the task cell.
+    /// `once` memoizes a value. A body that panics is memoized as an `Err`,
+    /// because the panic guard is part of the computation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn task_mode_once_memoizes_values_and_guards_panics() {
         type V = Result<Arc<u32>, Arc<anyhow::Error>>;
@@ -2144,9 +2021,9 @@ mod tests {
         );
     }
 
-    /// Task-mode `once` against a shut-down runtime: the spawn failure
-    /// surfaces as a memoized `Err`, never a hang and never an unwind out of
-    /// `once` (inside a cdylib that unwind would be an abort).
+    /// On a runtime that shut down, `once` returns an `Err`. It must not hang. It
+    /// must not unwind either, because inside a cdylib that would abort the
+    /// process.
     #[tokio::test]
     async fn task_mode_once_on_a_dead_runtime_returns_err() {
         type V = Result<Arc<u32>, Arc<anyhow::Error>>;
@@ -2162,9 +2039,9 @@ mod tests {
             .await
             .expect("shut down the runtime");
 
-        // Suspends, so finishing it requires a spawn — which is the thing that
-        // fails on a dead runtime. A body that completed inline would need no
-        // runtime and would legitimately succeed (see `task_cell::inline_first`).
+        // The body suspends, so it needs a spawn, and that fails on a dead
+        // runtime. A body that completes inline needs no runtime and succeeds
+        // (see `task_cell::inline_first`).
         let v = tokio::time::timeout(
             Duration::from_secs(5),
             m.once("k".to_string(), || async {
@@ -2181,10 +2058,9 @@ mod tests {
         );
     }
 
-    /// Task-mode twin of `cycle_error_eviction_spares_an_innocent_recreated_cell`:
-    /// the eviction is value-keyed through `TaskInner::evict_if` — a cached
-    /// cycle error is evicted, an in-flight successor and a real value are
-    /// spared.
+    /// A cached cycle error is evicted, and a real value under the same key is not.
+    /// Several waiters can evict one cycle error. A late one must not remove the
+    /// value that a later caller computed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn task_mode_cycle_error_eviction_spares_an_innocent_recreated_cell() {
         type V = Result<Arc<u32>, Arc<anyhow::Error>>;
@@ -2209,7 +2085,6 @@ mod tests {
             "a cached cycle error must be evicted from the task cell map"
         );
 
-        // A completed innocent value is spared.
         let v = m
             .process(key.clone(), || async move { Ok(Arc::new(5u32)) as V })
             .await;
@@ -2221,10 +2096,9 @@ mod tests {
         );
     }
 
-    /// Task-mode cycle detection, end to end. The detection flag is
-    /// process-latched (`OnceLock` over the env), so the actual assertion runs
-    /// in a subprocess of this test binary with the env set at startup; this
-    /// driver only checks the subprocess verdict.
+    /// Runs [`task_mode_self_cycle_errors_helper`] in a subprocess of this test
+    /// binary. `HEPH_DEBUG_MEMOIZER_CYCLE` is read once per process, so it must be
+    /// set when the process starts.
     #[test]
     fn task_mode_cycle_detection_is_intact() {
         let exe = std::env::current_exe().expect("current_exe");
@@ -2246,10 +2120,9 @@ mod tests {
         );
     }
 
-    /// Body of [`task_mode_cycle_detection_is_intact`] — a same-task re-entry
-    /// through a spawned task-cell body must produce `MemoizerCycleError`, not
-    /// an eternal park. Proves `IN_FLIGHT` scoping survives the spawn (the
-    /// creator-frame wrap travels with the body future into the task).
+    /// The body of [`task_mode_cycle_detection_is_intact`]. A computation that asks
+    /// for its own key gets a `MemoizerCycleError` and does not wait forever. So
+    /// the computation sees the `IN_FLIGHT` chain of the call that created it.
     #[tokio::test]
     #[ignore = "driven by task_mode_cycle_detection_is_intact — needs HEPH_DEBUG_MEMOIZER_CYCLE=1 latched at process start"]
     async fn task_mode_self_cycle_errors_helper() {
@@ -2265,9 +2138,6 @@ mod tests {
         let v = tokio::time::timeout(Duration::from_secs(5), {
             let m2 = Arc::clone(&m);
             m.once("A".to_string(), move || async move {
-                // Re-enter our own in-flight key from inside the spawned body.
-                // Without detection this deadlocks (the timeout above catches
-                // it); with it, the inner call must return the typed error.
                 let inner = m2
                     .once("A".to_string(), || async { Ok(Arc::new(1u32)) })
                     .await;
@@ -2288,12 +2158,10 @@ mod tests {
         );
     }
 
-    /// A body that panics in raw `process` (no `once` guard) fails its
-    /// joiner loudly — the poisoned cell's typed panic — and the unwinding
-    /// joiner still cancels and evicts: the next caller recomputes instead of
-    /// parking on the remains. (The poll cell's version of this proved the
-    /// unwind path through a poisoned slot mutex; the task cell has no slot
-    /// to poison, but the evict-on-unwind property is the same contract.)
+    /// `process` does not have the panic guard of `once`. A body that panics there
+    /// poisons its cell, and the joiner panics. The unwinding joiner still evicts
+    /// the cell. So the next caller computes the value again, and does not wait on
+    /// a dead cell.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unwinding_awaiter_still_cancels_and_evicts() {
         let m: Memoizer<String, u32> =
@@ -2318,12 +2186,9 @@ mod tests {
         assert_eq!(v, 9);
     }
 
-    /// Joiners and abandoners racing on one key: nobody hangs, and a caller
-    /// that stays is always served.
-    ///
-    /// The deterministic single-interleaving cases each have their own test
-    /// above; this is the schedule-shaken version, honest about what it is — it
-    /// explores interleavings probabilistically rather than proving one.
+    /// One caller joins a key while another abandons it. Nobody hangs, and the
+    /// caller that stays gets the value. This tries many schedules by chance and
+    /// proves none of them. The tests above each force one schedule.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_joiners_and_abandoners_never_strand_a_survivor() {
         let m: Arc<Memoizer<u64, u64>> = Arc::new(Memoizer::with_tag_task(
@@ -2332,9 +2197,8 @@ mod tests {
         ));
 
         for round in 0u64..200 {
-            // A latched flag, not a Notify: the bodies run in spawned tasks
-            // that may not have registered anything when the release happens —
-            // a notification would be lost, a latch cannot be.
+            // A flag and not a `Notify`: a body that has not started yet would
+            // miss a notification, but it still sees the flag.
             let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let body = move |gate: Arc<std::sync::atomic::AtomicBool>| async move {
                 while !gate.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2343,16 +2207,16 @@ mod tests {
                 round
             };
 
-            // The abandoner: polls once, then is dropped.
+            // This caller is polled once and then dropped.
             let mut doomed = Box::pin(m.process(round, enclose!((gate) move || body(gate))));
             let _ = futures::poll!(&mut doomed);
 
-            // The survivor joins (or recreates) concurrently with the drop.
+            // This caller joins the cell, or builds a new one, during the drop.
             let survivor = tokio::spawn({
                 enclose!((m, gate) async move {
                     let fut = m.process(round, enclose!((gate) move || body(gate)));
-                    // Open the gate only once the survivor is in, so every
-                    // round exercises an in-flight cell rather than a warm hit.
+                    // Open the gate only after this caller joined, so that it
+                    // meets a cell in flight and not a completed one.
                     tokio::pin!(fut);
                     let first = futures::poll!(&mut fut);
                     gate.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2373,9 +2237,9 @@ mod tests {
         }
     }
 
-    /// Only cells that are still computing. A completed cell is not stuck, and
-    /// a report that listed every warm hit on a 27k-target build would bury the
-    /// handful that matter.
+    /// The inventory lists only cells that are still computing. A large build has
+    /// tens of thousands of completed cells. In a list of all of them, nobody
+    /// would find the few that are stuck.
     #[tokio::test]
     async fn inventory_lists_incomplete_cells_and_drops_completed_ones() {
         let m: Memoizer<String, u32> = Memoizer::with_tag_task("inv-complete-test", test_handle());
@@ -2389,7 +2253,6 @@ mod tests {
             }
         });
         tokio::pin!(held);
-        // One poll to insert the cell and park on it.
         assert!(
             futures::poll!(&mut held).is_pending(),
             "the gated cell must not resolve yet"
@@ -2407,8 +2270,7 @@ mod tests {
             listed[0].key
         );
 
-        // `notify_one` (stores a permit): the body is a spawned task and may
-        // not have registered yet.
+        // `notify_one` stores a permit, for a body that has not registered yet.
         gate.notify_one();
         assert_eq!(held.await, 1);
         assert!(
@@ -2417,9 +2279,8 @@ mod tests {
         );
     }
 
-    /// The registry holds `Weak`s: a request's memoizers must not keep reporting
-    /// after the request is gone, or a long-lived process accumulates the whole
-    /// history of every build it ever ran.
+    /// The registry holds only `Weak`s. Otherwise a process that lives long would
+    /// keep, and report, the memoizers of every request that it ever ran.
     #[tokio::test]
     async fn inventory_drops_memoizers_that_are_gone() {
         {
@@ -2440,12 +2301,8 @@ mod tests {
         );
     }
 
-    /// The knob is spelled like every other one, and the old spelling still
-    /// works.
-    ///
-    /// Dropping the legacy name would fail silently in the worst place: someone
-    /// re-runs a wedged build with the spelling they used last time, gets an
-    /// empty phase map, and reads that as "the trace had nothing to say".
+    /// Only `HEPH_PHASE_TRACE=1` turns the phase trace on. The name in lower case,
+    /// `heph_PHASE_TRACE`, does not.
     #[test]
     fn phase_trace_is_opt_in_under_the_canonical_name() {
         let only = |want: &'static str| move |name: &str| (name == want).then(|| "1".to_string());
@@ -2453,7 +2310,7 @@ mod tests {
         assert!(phase_trace_from(only("HEPH_PHASE_TRACE")));
         assert!(
             !phase_trace_from(only("heph_PHASE_TRACE")),
-            "the old lowercase spelling is gone, not aliased"
+            "the lowercase spelling does not turn it on"
         );
         assert!(!phase_trace_from(|_| None));
         assert!(
@@ -2499,13 +2356,9 @@ mod tests {
         );
     }
 
-    /// The full report over a *controlled* snapshot.
-    ///
-    /// Every other assertion on this text renders whatever the live process
-    /// registry happens to hold, so it can only ask whether a substring is
-    /// present. This one fixes the input, which is the only way to state that
-    /// the header count agrees with the lines below it, that the listing is
-    /// uncapped, and that the gated sections are echoed rather than rewritten.
+    /// Renders the full report from a fixed snapshot. The registry of the live
+    /// process holds the cells of other tests too, so only a fixed snapshot can
+    /// show that the count in the header is right and that every cell is listed.
     #[test]
     fn render_report_counts_what_it_lists_and_never_caps_it() {
         let mut cells = vec![
@@ -2526,7 +2379,7 @@ mod tests {
                 age: None,
             },
         ];
-        // Enough to trip any cap a future edit might reintroduce.
+        // Enough cells to exceed a limit, if somebody adds one.
         cells.extend((0..40).map(|i| StuckCell {
             tag: "spec",
             key: format!("//p:{i}"),
@@ -2548,8 +2401,7 @@ mod tests {
         );
         assert!(
             !text.contains("… and "),
-            "the full report is uncapped — a truncated one is the thing this \
-             renderer exists to avoid: {text}"
+            "the full report has no limit on the number of cells: {text}"
         );
         assert!(
             text.contains("[result] //a:stranded waiters=2 driver=false STRANDED"),
@@ -2563,14 +2415,14 @@ mod tests {
             text.contains("//p:39"),
             "the last cell is listed too: {text}"
         );
-        // The gated sections are pass-through: this renderer must not restate
-        // them, or "not recorded" turns into "nothing to report".
+        // These two sections are printed as they are. They say themselves when
+        // nothing was recorded.
         assert!(text.contains("  GRAPH-SECTION"), "{text}");
         assert!(text.contains("  PHASES-SECTION"), "{text}");
     }
 
-    /// The empty case has to say *why* it is empty. "No section" and "no cells"
-    /// read identically to someone opening this file during an incident.
+    /// An empty report must say that no cell is in flight. If the section were
+    /// missing, a reader could not tell that from a report that is not complete.
     #[test]
     fn render_report_says_nothing_is_in_flight_rather_than_showing_nothing() {
         let text = render_report(&ReportSnapshot::from_parts(
@@ -2590,32 +2442,12 @@ mod tests {
         assert!(text.contains("memoizer phases"), "{text}");
     }
 
-    /// A panic while some other caller held the `phases` lock must not turn
-    /// `dump_phases`'s dump into a second panic — it should recover the
-    /// poisoned guard and still render, same as `ApprovalCenter::lock`.
+    /// A held lock must not block the dump. With `HEPH_PHASE_TRACE=1`, a busy
+    /// engine takes this lock all the time, and a dump that waits for it could hang
+    /// on the very run that somebody wants to diagnose.
     ///
-    /// Goes through `format_phases_from` on a private `Mutex`, for two
-    /// reasons: `phase_trace_enabled` caches its answer for the whole
-    /// process the first time anything reads it, so a test cannot reliably
-    /// force `dump_phases` past its disabled-gate once some other test in
-    /// this binary has already read the flag as `false`; and poisoning the
-    /// real `phases()` static would poison it for every other test in this
-    /// binary for the rest of the process (a `Mutex`'s poison never clears),
-    /// not just this one.
-    /// A held lock must not block the dump.
-    ///
-    /// `TaskSource::collect` states the rule — "never block a diagnostic dump on
-    /// the process being dumped" — and takes its map with `try_lock`. These two
-    /// sections did not, and they are the ones gated behind `HEPH_PHASE_TRACE=1`
-    /// and `HEPH_DEBUG_MEMOIZER_CYCLE=1`, which are precisely the flags that make
-    /// these mutexes hot: every phase transition and every `once()` respectively.
-    /// std's `Mutex` is not fair, so a blocking `lock()` here is starvable by a
-    /// busy engine for as long as it stays busy — turning "dump the state" into
-    /// "hang the dumper" on the exact run someone is trying to diagnose.
-    ///
-    /// Deterministic without a second thread: `try_lock` on a mutex this thread
-    /// already holds returns `WouldBlock` (std's `Mutex` is not reentrant), so
-    /// the guard below reproduces contention exactly.
+    /// One thread is enough here, because std's `Mutex` is not reentrant.
+    /// `try_lock` returns `WouldBlock` for a mutex that the same thread holds.
     #[test]
     fn format_phases_does_not_block_on_a_held_lock() {
         let m: Mutex<HashMap<u64, &'static str>> = Mutex::new(HashMap::new());
@@ -2627,8 +2459,8 @@ mod tests {
         );
     }
 
-    /// Same as `format_phases_does_not_block_on_a_held_lock`, for the
-    /// wait-for-graph lock.
+    /// As `format_phases_does_not_block_on_a_held_lock`, for the lock of the
+    /// wait-for graph.
     #[test]
     fn format_wait_graph_does_not_block_on_a_held_lock() {
         let m: Mutex<WaitGraph> = Mutex::new(WaitGraph::new());
@@ -2640,6 +2472,9 @@ mod tests {
         );
     }
 
+    /// If a caller panicked while it held the lock, the dump must still render and
+    /// not panic as well. The `Mutex` is private to this test, because poisoning
+    /// the static would last for the rest of the process.
     #[test]
     fn format_phases_recovers_from_a_poisoned_lock() {
         let m: Mutex<HashMap<u64, &'static str>> = Mutex::new(HashMap::new());
@@ -2652,14 +2487,12 @@ mod tests {
                 .join()
         }));
 
-        // Before the fix, this line panics with "phases mutex poisoned"
-        // instead of returning.
         let text = format_phases_from(&m);
         assert!(text.contains("(none)") || text.contains("inv "), "{text}");
     }
 
-    /// Same as `format_phases_recovers_from_a_poisoned_lock`, for the
-    /// wait-for-graph lock.
+    /// As `format_phases_recovers_from_a_poisoned_lock`, for the lock of the
+    /// wait-for graph.
     #[test]
     fn format_wait_graph_recovers_from_a_poisoned_lock() {
         let m: Mutex<WaitGraph> = Mutex::new(WaitGraph::new());
@@ -2674,8 +2507,6 @@ mod tests {
                 .join()
         }));
 
-        // Before the fix, this line panics with "wait_graph poisoned" instead
-        // of returning.
         let text = format_wait_graph_from(&m);
         assert!(
             text.contains("(empty)") || text.contains("cells (owned)"),
@@ -2699,21 +2530,18 @@ mod tests {
         assert!(text.contains("… and 3 more"), "{text}");
     }
 
-    /// A panicking memoized computation must fail every awaiter, not hang them.
-    ///
-    /// Before `guard_panics`, an unwinding cell left no value and no future, and
-    /// every task parked on it waited forever — one panicking target silently
-    /// hanging all of its reverse-deps. The `tokio::time::timeout` here is the
-    /// assertion: without the fix these awaits never return.
-    /// A memoizer over a fallible value, shared the way the engine shares one.
+    /// A memoizer over a fallible value, shared as the engine shares one.
     type FallibleMemo = Arc<Memoizer<String, Result<Arc<i32>, Arc<anyhow::Error>>>>;
 
+    /// A computation that panics must fail every awaiter with the panic message.
+    /// Otherwise one target that panics could hang everything that depends on it.
+    /// The `tokio::time::timeout` catches that hang.
     #[tokio::test]
     async fn panic_in_a_memoized_task_fails_every_waiter() {
         let memo: FallibleMemo = Arc::new(Memoizer::with_tag_task("memoizer", test_handle()));
         let key = "boom".to_string();
 
-        // The first caller panics; three more join the same in-flight cell.
+        // The first caller's computation panics. Three more callers join its cell.
         let waiters: Vec<_> = (0..4)
             .map(|i| {
                 let (memo, key) = (Arc::clone(&memo), key.clone());
@@ -2824,10 +2652,10 @@ mod tests {
         }
     }
 
-    /// Every frame is written whole, as `{:#}` writes it: a frame that embeds
-    /// its source's text (each object_store layer does) repeats it, since
-    /// nothing may cut a frame against another's text. Only an empty frame,
-    /// data riding the chain, is left out.
+    /// Every frame is written whole, as `{:#}` writes it. A frame that holds the
+    /// text of its source (as each object_store layer does) repeats that text,
+    /// because no frame may be cut by comparing it with another. Only an empty
+    /// frame, which carries data, is left out.
     #[test]
     fn chain_message_writes_every_frame_whole() {
         let retry = embeds("Error performing POST https://t", " - ", "400 Bad Request");
@@ -2859,18 +2687,16 @@ mod tests {
     #[test]
     fn unwrap_arc_err_shared_arc_preserves_type_via_chain() {
         let arc = Arc::new(anyhow::Error::new(Marker("b")));
-        let _keepalive = Arc::clone(&arc); // force shared, blocks try_unwrap
+        let _keepalive = Arc::clone(&arc); // makes `try_unwrap` fail
         let err = unwrap_arc_err(arc);
-        // Top-level downcast does not see Marker (wrapped in SharedAnyhow).
         assert!(err.downcast_ref::<Marker>().is_none());
-        // Chain-walking downcast does find it.
         assert!(downcast_chain_ref::<Marker>(&err).is_some());
     }
 
     #[test]
     fn downcast_chain_ref_walks_nested_shared_anyhow() {
-        // Simulate two stacked memoizers: inner returns CycleError, outer
-        // wraps it via unwrap_arc_err, then is itself memoized + unwrapped.
+        // As with two nested memoizers: the error of the inner one is unwrapped,
+        // memoized by the outer one, and unwrapped again.
         let inner_arc = Arc::new(anyhow::Error::new(Marker("nested")));
         let _inner_keep = Arc::clone(&inner_arc);
         let outer_err = unwrap_arc_err(inner_arc);
@@ -2878,13 +2704,13 @@ mod tests {
         let _outer_keep = Arc::clone(&outer_arc);
         let err = unwrap_arc_err(outer_arc);
 
-        // Two nested SharedAnyhow layers — single-level peek would miss it.
+        // The `Marker` is under two `SharedAnyhow` layers.
         assert!(err.downcast_ref::<Marker>().is_none());
         assert!(err.downcast_ref::<SharedAnyhow>().is_some());
         assert!(downcast_chain_ref::<Marker>(&err).is_some());
     }
 
-    /// A context the walker has to find: a `Display` that is not an error.
+    /// A typed context that the walker has to find.
     #[derive(Debug)]
     struct Tag(&'static str);
 
@@ -2929,12 +2755,12 @@ mod tests {
         assert_eq!(innermost::<Marker>(&multi).map(|m| m.0), Some("second"));
         // `frames` keeps the members inside the one `MultiError` frame.
         assert_eq!(frames(&multi).len(), 2);
-        // A `Marker` beside a plain failure: found, but not the only one.
+        // There is a `Marker`, but also a plain failure beside it.
         assert!(!only::<Marker>(&multi));
     }
 
-    /// `only`: every failure a `T`, through contexts, shared wrappers and
-    /// nested aggregates; one other failure anywhere, or none at all, is no.
+    /// `only` looks through contexts, shared wrappers and nested aggregates. It is
+    /// `false` if there is one other failure anywhere, or no failure at all.
     #[test]
     fn only_asks_whether_every_failure_is_a_t() {
         let m = |s: &'static str| anyhow::Error::new(Marker(s));
@@ -2976,14 +2802,14 @@ mod tests {
         assert_eq!(tags, ["outer", "mid", "inner"]);
         assert_eq!(innermost::<Tag>(&e).map(|t| t.0), Some("inner"));
         assert_eq!(find::<Tag>(&e).map(|t| t.0), Some("outer"));
-        // A string context is no `Tag`, though anyhow's downcast on its level
+        // A string context is not a `Tag`, although anyhow's downcast on its level
         // finds the `Tag` under it.
         let plain = anyhow::Error::new(Marker("r"))
             .context(Tag("t"))
             .context("text");
         let first = frames(&plain).into_iter().next().expect("a frame");
         assert!(first.downcast_ref::<Tag>().is_none());
-        // `{:#}` reads as it did without the nesting.
+        // `{:#}` writes the same text as without the nesting.
         assert_eq!(format!("{e:#}"), "outer: mid: inner: marker(root)");
     }
 
@@ -2999,11 +2825,11 @@ mod tests {
 
     impl std::error::Error for Note {}
 
-    /// U34: `ErrorFrame::downcast_ref`'s range check. On one anyhow level,
-    /// anyhow's own downcast finds the `.context(T)` from every frame of the
-    /// level; the walker answers only on the context's own frame, never on
-    /// the context above it or on the error it wraps, whether that error sits
-    /// behind its own pointer (an anyhow error) or inline (a std error).
+    /// Tests the range check in `ErrorFrame::downcast_ref`. anyhow's own downcast
+    /// finds a `.context(T)` from every frame of its level. The walker must find it
+    /// only on the context's own frame. It must not find it on the context above
+    /// it, or on the error that it wraps. That error can be behind its own pointer
+    /// (an anyhow error) or inline (a std error).
     #[test]
     fn walker_finds_a_context_frame_and_not_its_siblings() {
         let tagged = |e: &anyhow::Error| -> Vec<Option<&'static str>> {
@@ -3029,9 +2855,9 @@ mod tests {
         assert!(below[1].downcast_ref::<Marker>().is_some());
     }
 
-    /// A nested error hands out another owned handle on the same inner
-    /// error; one with a context over it does not (the handle would drop
-    /// the context).
+    /// `share` gives another handle on the inner error of a nested error. It gives
+    /// none if there is a context over it, because the handle would lose that
+    /// context.
     #[test]
     fn share_is_another_handle_on_a_nested_error_only() {
         let e = nest(anyhow::Error::new(Marker("m")).context(Tag("t")));
@@ -3141,22 +2967,20 @@ mod tests {
 
     #[test]
     fn wait_graph_no_cycle_when_owner_missing() {
-        // Owner record absent (e.g., cell was cleaned up mid-walk).
+        // The cell has no record, e.g. because its owner is done and removed it.
         let mut wg = WaitGraph::new();
         let x: CellId = ("a", 1);
         wg.add_wait(1, x);
-        // wg.cells doesn't have x.
 
         assert!(wg.find_cycle(1).is_none());
     }
 
     #[test]
     fn wait_graph_finds_cycle_via_multi_edge_dfs() {
-        // Invocation P (id 1) has TWO concurrent children (try_join_all):
-        // P waits on both X and Y. X is owned by 10, Y by 20. 10 waits on
-        // Z (owned by P). The cycle is P -> X -> 10 -> Z -> P. The other
-        // edge P -> Y is a dead-end (20 has no waits). DFS must explore
-        // both edges and find the cycle via X.
+        // Invocation P (id 1) waits on both X and Y, as with `try_join_all`. X is
+        // owned by 10, and Y by 20. 10 waits on Z, which P owns. The cycle is
+        // P -> X -> 10 -> Z -> P. The edge P -> Y leads nowhere, because 20 waits
+        // on nothing. The search must follow both edges.
         let mut wg = WaitGraph::new();
         let x: CellId = ("a", 1);
         let y: CellId = ("a", 2);
@@ -3171,8 +2995,8 @@ mod tests {
         let path = wg
             .find_cycle(1)
             .expect("cycle expected via DFS over multi-edges");
-        // DFS may visit Y first (dead-end, popped) then X→Z (closing the
-        // cycle). Final path contains exactly the cycle-closing edges.
+        // The search may visit Y first. The path must hold only the cells of the
+        // cycle.
         assert_eq!(path, vec![x, z], "unexpected cycle path: {path:?}");
     }
 
@@ -3212,17 +3036,13 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    // Concurrent callers of `once(K)` on the same task should not be
-    // flagged as a cycle. With per-invocation ids, the second caller has
-    // a different id from the owner; its wait edge points at K (owned by
-    // the first caller), and the first caller has no outgoing waits (it
-    // is computing K, no inner once() in flight) — DFS dead-ends, no
-    // cycle.
+    // Two concurrent callers of `once(K)` on one task are not a cycle. Each call has
+    // its own id. The second caller waits on K, which the first one owns. The first
+    // one computes K and waits on nothing.
     #[test]
     fn wait_graph_concurrent_same_cell_callers_no_cycle() {
         let mut wg = WaitGraph::new();
         let k: CellId = ("packages", 42);
-        // Invocation 10 owns K. Invocation 11 (second caller) waits on K.
         wg.cells.insert(k, mk_record(10, "K"));
         wg.add_wait(11, k);
         assert!(
@@ -3231,16 +3051,14 @@ mod tests {
         );
     }
 
-    // Regression check: an owner must NOT register a self-edge
-    // (wait[owner].insert(its_cell)) — that would make every solo owner
-    // look like a 1-cycle on its own cell.
+    // An owner must NOT add a wait on its own cell. Otherwise every owner would look
+    // like a cycle.
     #[test]
     fn wait_graph_owner_with_no_pending_inner_is_not_a_cycle() {
         let mut wg = WaitGraph::new();
         let x: CellId = ("packages", 42);
         wg.cells.insert(x, mk_record(7, "X"));
-        // Invocation 7 is computing X. No inner once() in flight, so
-        // waiting[7] is empty.
+        // Invocation 7 computes X and waits on nothing.
         assert!(
             wg.find_cycle(7).is_none(),
             "owner of X must not be flagged as cycling on X"
@@ -3249,16 +3067,12 @@ mod tests {
 
     #[tokio::test]
     async fn with_cycle_ctx_is_a_no_op_passthrough() {
-        // Per-invocation ids made the block_on root scoping redundant.
-        // with_cycle_ctx is kept only as a pass-through for callers that
-        // still wrap their top-level future with it.
         let v = with_cycle_ctx(async { 42 }).await;
         assert_eq!(v, 42);
     }
 
-    // Phase registry is opt-in via env. We can't toggle the OnceLock cache
-    // mid-process, so this test exercises the lower-level state machine
-    // directly: write to the PHASES map and assert dump_phases formats it.
+    // The phase trace is read from the environment once per process, so a test
+    // cannot turn it on. This one writes to the PHASES map directly.
     #[test]
     fn phase_registry_dump_format() {
         let map = phases();
@@ -3267,7 +3081,6 @@ mod tests {
             g.insert(101, "execute:semaphore_acquire");
             g.insert(202, "pluginexec:wait_subprocess");
         }
-        // Bypass the env-var gate to exercise the formatter directly.
         let dump = {
             let g = map.lock().expect("phases");
             let mut entries: Vec<_> = g.iter().collect();
@@ -3286,7 +3099,7 @@ mod tests {
             dump.contains("inv 202 @ pluginexec:wait_subprocess"),
             "got: {dump}"
         );
-        // Clean up — other tests may share the global PHASES map.
+        // Other tests may share the global PHASES map.
         let mut g = map.lock().expect("phases");
         g.remove(&101);
         g.remove(&202);

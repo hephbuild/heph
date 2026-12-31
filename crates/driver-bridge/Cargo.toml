@@ -13,12 +13,11 @@ hplugin = { package = "plugin", path = "../plugin" }
 hmodel = { package = "model", path = "../model" }
 hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 htelemetry = { package = "telemetry", path = "../telemetry" }
-# The FUSE machinery (and its `fuser`/libfuse link) lives behind this crate so
-# the contract-level `driver-support` — and therefore every plugin — stays
-# fuse-free. Only crates that orchestrate the sandbox (this crate + the engine)
-# link fuse. `default-features = false`: the `fuse-sandbox`/`fuser` mount path is
-# enabled at the engine/`heph` bin; the types used here (LayeredFs, Layer,
-# SlotGuard) are feature-independent.
+# Only the crates that set up the sandbox (this one and the engine) link
+# `fuser`/libfuse. `driver-support`, and so every plugin, does not.
+# `default-features = false`: the engine and the `heph` binary turn on the
+# `fuse-sandbox`/`fuser` mount path. The types used here (LayeredFs, Layer,
+# SlotGuard) do not depend on that feature.
 hsandboxfuse = { package = "sandboxfuse", path = "../sandboxfuse", default-features = false }
 anyhow = "1.0.104"
 async-trait = "0.1.92"

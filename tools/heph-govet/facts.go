@@ -1,6 +1,6 @@
 package main
 
-// Fact producers (spec A5, A15, D12).
+// Fact producers.
 //
 // A dependency's facts are written by the run that analyzed it, under that
 // run's config, and read by every importer, under the importer's. golangci-lint
@@ -11,15 +11,16 @@ package main
 //   - the producers are every analyzer with fact types (Requires included)
 //     across every linter golangci-lint's builder constructs, under its default
 //     config with every govet analyzer on (producerConfig);
-//   - every run gob-registers all their fact types (A5), so a facts file any
-//     run wrote decodes in any other;
+//   - every run gob-registers all their fact types, so a facts file any run
+//     wrote decodes in any other;
 //   - a lint run (`_lint-analyze`) runs the producers its enabled linters do
 //     not already run as silent roots: they write facts and report nothing;
-//   - a facts-only run (`-heph-facts-only`, the `_lint-facts` target, D12)
-//     runs the producers alone, under golangci-lint's default config.
+//   - a facts-only run (`-heph-facts-only`, the `_lint-facts` target) runs the
+//     producers alone, under golangci-lint's default config.
 //
-// A setting that shapes facts (govet `printf.funcs`) applies only in the
-// packages analyzed under the config that sets it (exemption E8, D20).
+// One difference from golangci-lint is accepted: a setting that shapes facts
+// (govet `printf.funcs`) applies only in the packages analyzed under the config
+// that sets it.
 
 import (
 	"encoding/gob"
@@ -104,7 +105,7 @@ func producerLinters(cfg *config.Config, modulePath string) ([]producerLinter, e
 }
 
 // registerFactTypes gob-registers the fact types of every analyzer reachable
-// from as (spec A5). unitchecker registers only those of the analyzers it
+// from as. unitchecker registers only those of the analyzers it
 // runs; a facts file written by a run with another config must still decode.
 // It then fixes their gob type ids (fixGobTypeIDs), in the same order.
 func registerFactTypes(as []*analysis.Analyzer) error {
@@ -211,12 +212,12 @@ func silentProducers(pls []producerLinter, cov *factCoverage, enabled map[string
 }
 
 // unreadProducer reports whether no analyzer heph-govet runs reads a's facts,
-// so a silent run of it costs time and changes no finding (spec D60):
+// so a silent run of it costs time and changes no finding:
 //   - findcall's facts feed only its own facts (it exports a package fact when
 //     any object fact is visible); its diagnostics come from the package's own
 //     call sites, never from a fact;
-//   - contextcheck's are read by contextcheck alone, which is refused (D24)
-//     unless contextcheckAllowed.
+//   - contextcheck's are read by contextcheck alone, which heph-govet refuses
+//     to run unless contextcheckAllowed.
 //
 // The lint's own analyzers are not silent producers, so an enabled findcall
 // still runs, as golangci-lint runs it.
@@ -246,11 +247,11 @@ func silence(a *analysis.Analyzer) {
 	}
 }
 
-// factsOnlyAnalyzers is the facts-only run's analyzer set (D12): every
-// producer whose facts something reads (unreadProducer, D60), set up under
-// golangci-lint's default config, silenced. No
-// emission analyzer: unitchecker's VetxOnly filter keeps every analyzer that
-// requires a producer, and the emission analyzer requires them all.
+// factsOnlyAnalyzers is the facts-only run's analyzer set: every producer whose
+// facts something reads (unreadProducer), set up under golangci-lint's default
+// config, silenced. It leaves the emission analyzer out: unitchecker's VetxOnly
+// filter keeps every analyzer that requires a producer, and the emission
+// analyzer requires them all.
 func factsOnlyAnalyzers(unit unitStub, runGo string) ([]*analysis.Analyzer, error) {
 	cfg, err := producerConfig(runGo)
 	if err != nil {

@@ -1,11 +1,10 @@
-//! The frozen address of a file a plugin ships:
-//! `//@heph/plugin/<plugin>:file@path=<path>`.
+//! The address of a file that a plugin ships:
+//! `//@heph/plugin/<plugin>:file@path=<path>`. BUILD files and plugin code store
+//! this form, so it never changes.
 //!
-//! The path is an argument, never the name: a target name may not hold `/`
-//! (`check_name`). [`Addr`]'s `Display` quotes the value only when a bare one
-//! cannot hold it, and escapes `"` and `\` inside, so every address built
-//! here parses back to itself. BUILD files and plugin code store the form, so
-//! it never changes.
+//! The path is an argument and not the name, because a target name may not hold
+//! `/` (`check_name`). [`Addr`]'s `Display` quotes and escapes the value when
+//! needed, so every address built here parses back to itself.
 
 use super::Addr;
 use crate::htpkg::PkgBuf;
@@ -20,8 +19,8 @@ pub const PLUGIN_FILE_TARGET: &str = "file";
 /// The argument naming the plugin path, `<asset>` or `<asset>/<relpath>`.
 pub const PLUGIN_FILE_ARG: &str = "path";
 
-/// `//@heph/plugin/<plugin>:file@path=<path>`. Builds the address only: the
-/// plugin name and the path are checked where it resolves.
+/// `//@heph/plugin/<plugin>:file@path=<path>`. This does not check the plugin
+/// name or the path: that happens where the address resolves.
 pub fn plugin_file_addr(plugin: &str, path: &str) -> Addr {
     Addr::new(
         PkgBuf::from(format!("{PLUGIN_PKG_PREFIX}{plugin}")),
@@ -30,8 +29,8 @@ pub fn plugin_file_addr(plugin: &str, path: &str) -> Addr {
     )
 }
 
-/// The plugin a `@heph/plugin/<plugin>` package belongs to; `None` for any
-/// other package, `@heph/plugin` itself and a nested one included.
+/// The plugin that a `@heph/plugin/<plugin>` package belongs to. `None` for any
+/// other package, including `@heph/plugin` itself and a nested package.
 pub fn plugin_of_package(package: &str) -> Option<&str> {
     package
         .strip_prefix(PLUGIN_PKG_PREFIX)
@@ -43,9 +42,8 @@ mod tests {
     use super::*;
     use crate::htaddr::parse_addr;
 
-    /// Every relpath of the spec's table gives an address that parses back to
-    /// itself through `Display`; a plugin named `download` or `file` gets its
-    /// own package.
+    /// Every path here gives an address that parses back to itself through
+    /// `Display`. A plugin named `download` or `file` gets its own package.
     #[test]
     fn plugin_address_roundtrip() {
         let paths = [
@@ -92,8 +90,8 @@ mod tests {
             plugin_file_addr("node", "a\"b").to_string(),
             "//@heph/plugin/node:file@path=\"a\\\"b\""
         );
-        // `file` and `download` are plugins like any other: their packages
-        // differ from each other's and from a plugin's own target name.
+        // `file` and `download` are plugins like any other, so each has its own
+        // package.
         assert_ne!(
             plugin_file_addr("file", "x").package,
             plugin_file_addr("download", "x").package

@@ -1,8 +1,7 @@
 //! One failure, drawn from its [`FailureRecord`]: the box every text
 //! renderer prints (the report after the TUI, the line backend's live block,
-//! the CI end-of-run box), and the facts `--json` adds from the same record
-//! (error-reporting D5). Written once here, so no two renderers can say a
-//! failure differently.
+//! the CI end-of-run box), and the facts `--json` adds from the same record.
+//! It is written once here, so no two renderers can say a failure differently.
 //!
 //! ```text
 //! ✗ //p:t · exit status 1
@@ -22,16 +21,16 @@
 //!   log: heph log //p:t
 //! ```
 //!
-//! Pure but for two reads, both bounded and both of files the record names:
-//! the source file a location points into (P9: the excerpt is re-framed
-//! from the file as it is now, never from the producer's layout), and the
-//! failure slot's log, through [`hcore::failure_log::open_tail`], which says
-//! whether the log is still this failure's.
+//! The code is pure except for two bounded reads of files the record names:
+//! - the source file a location points into. The excerpt is framed again from
+//!   the file as it is on disk, never from the producer's layout;
+//! - the failure slot's log, through [`hcore::failure_log::open_tail`], which
+//!   says whether the log is still this failure's.
 //!
 //! Every text heph wrote (the message, a cause, a hint, a location) goes
 //! through [`message`]: heph's home redacted, workspace paths relative,
-//! controls escaped. A log line keeps its paths (D2) and goes through
-//! [`escape_log_tail`]; heph's home is still redacted from it (I9).
+//! controls escaped. A log line keeps its paths and goes through
+//! [`escape_log_tail`]; heph's home is still redacted from it.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -54,18 +53,19 @@ use crate::tui::text::{
     escape_log_tail, expand_tabs, message, sgr_len, width,
 };
 
-/// How many failures the report draws as full boxes; each further one gets
-/// one line (D7b, U7: confirmed by the user, 2026-11-27).
+/// The report draws at most this many failures as full boxes. Each further
+/// failure gets one line.
 pub const BOX_CAP: usize = 50;
 
-/// How many culprits the totals line names before `+N more` (D6.1c).
+/// How many culprits the totals line names before `+N more`.
 pub const TOTALS_NAMED: usize = 5;
 
 /// The widest a culprit's name gets on the totals line, in columns.
 pub const TOTALS_NAME_MAX: usize = 120;
 
 /// The largest source file an excerpt is read from. A hand-written source
-/// file is far smaller; past this, the location is named without an excerpt.
+/// file is far smaller. The location in a larger file is named without an
+/// excerpt.
 const SOURCE_READ_CAP: u64 = 4 * 1024 * 1024;
 
 /// Which screen a box is drawn for.
@@ -76,8 +76,8 @@ pub enum RenderMode {
     /// (the slot's log, its `out/`) are named, for a CI log to point at.
     #[default]
     Line,
-    /// The report after the TUI is torn down: no path into heph's home
-    /// (I9); the log and the kept outputs are named by the command that
+    /// The report after the TUI is torn down. It shows no path into heph's
+    /// home: the log and the kept outputs are named by the command that
     /// reads them.
     Report,
 }
@@ -93,9 +93,9 @@ pub struct RenderCtx {
     /// Where a location's file is read from to frame its excerpt; `None`
     /// names the location without one.
     pub source_root: Option<PathBuf>,
-    /// The columns rows wrap at, read when the box is drawn (the report
-    /// wraps at the width the terminal has after teardown); `None` never
-    /// wraps (a CI log).
+    /// The columns rows wrap at, read when the box is drawn: the report
+    /// wraps at the width the terminal has after teardown. `None` never
+    /// wraps, for a CI log.
     pub width: Option<usize>,
     /// Paint the box, and keep the log's own SGR colours.
     pub color: bool,
@@ -119,8 +119,8 @@ impl Default for RenderCtx {
 }
 
 /// The facts `run --json` (contract 2) adds to a failure's entry, from the
-/// same record the boxes are drawn from (D5, PR 4). Every field is written,
-/// `location` as `null` when there is none.
+/// same record the boxes are drawn from. Every field is written, `location`
+/// as `null` when there is none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Contract2Fields {
     pub stage: Stage,
@@ -128,8 +128,8 @@ pub struct Contract2Fields {
     pub hints: Vec<Hint>,
     /// A cap cut something from the record.
     pub truncated: bool,
-    /// The failure slot was filled again by a newer failed run since this
-    /// failure: its log is no longer this one's.
+    /// A newer failed run filled the failure slot after this failure, so the
+    /// slot's log is not this failure's.
     pub log_replaced: bool,
     /// The run's output reached a terminal while it ran.
     pub streamed: bool,
@@ -175,14 +175,14 @@ fn log_addr(rec: &FailureRecord) -> &str {
     rec.addr.as_deref().unwrap_or(&rec.entry)
 }
 
-/// The row of a log whose slot is gone (PV-2). The slot is cleared when the
+/// The row of a log whose slot is gone. The slot is cleared when the
 /// target next resolves, and by `heph tool gc` or a clean
 /// (`docs/FAILURE_OUTPUTS.md`); no command reads it back.
 const LOG_CLEARED: &str = "log cleared (a later run, gc or clean removed it); re-run to regenerate";
 
-/// Why no log was kept, when the record says (PV-2): a run whose outputs are
+/// Why no log was kept, when the record says. A run whose outputs are
 /// credential material keeps its log in memory only, and its tail is all the
-/// box has. Said as the `sandbox:` row says the same fact:
+/// box has. The words are those of the `sandbox:` row for the same fact:
 /// `(credential material)`.
 fn none_kept_why(rec: &FailureRecord) -> Option<&'static str> {
     rec.log
@@ -205,11 +205,11 @@ fn status(rec: &FailureRecord) -> Option<String> {
         .map(|_| "generated output differs from tree".to_owned())
 }
 
-/// The message is said by the header's [`status`], so a renderer leaves it
-/// out: compact replaced it with how the process ended
-/// ([`FailureRecord::message_is_status`]), or it is a `--frozen` check's,
-/// whose diff the box draws. A driver's own diagnostic beside an exit is
-/// not, and is shown.
+/// Whether the header's [`status`] says the message, so that a renderer
+/// leaves it out. That is so in two cases: compact replaced the message with
+/// how the process ended ([`FailureRecord::message_is_status`]), or it is
+/// the message of a `--frozen` check, whose diff the box draws. A driver's
+/// own diagnostic beside an exit is shown.
 fn message_in_header(rec: &FailureRecord) -> bool {
     match rec.process_end() {
         Some(_) => rec.message_is_status(),
@@ -218,12 +218,13 @@ fn message_in_header(rec: &FailureRecord) -> bool {
 }
 
 /// The message a renderer shows under its header, or `None` when the
-/// header's status says all of it ([`message_in_header`]). A message that
-/// says the status the header carries beside a wrapper's words
-/// (`<remedy>: exit status 1`) is shown as those words alone
-/// ([`FailureRecord::message_beside_status`], PV r2 M1): the record carries
-/// them apart, so nothing is cut from the message's text. The record, and
-/// so `--json`'s `error`, keeps the whole message.
+/// header's status says all of it ([`message_in_header`]).
+///
+/// A message can hold a wrapper's words and the status the header carries
+/// (`<remedy>: exit status 1`). Then only the wrapper's words are shown
+/// ([`FailureRecord::message_beside_status`]). The record carries them
+/// apart, so nothing is cut from the message's text. The record, and so
+/// `--json`'s `error`, keeps the whole message.
 fn shown_message(rec: &FailureRecord) -> Option<&str> {
     if message_in_header(rec) {
         return None;
@@ -268,9 +269,11 @@ fn walk_rows(walk: &CredentialWalkData, ctx: &RenderCtx) -> Vec<String> {
     rows
 }
 
-/// The rows under a box's header that say what failed: the message's lines,
-/// left out when the header's status says it; its causes, one `- ` row
-/// each, then `+N more`; an abandoned run's row; a credential's walk.
+/// The rows under a box's header that say what failed, in this order:
+/// - the message's lines, left out when the header's status says it;
+/// - its causes, one `- ` row each, then `+N more`;
+/// - an abandoned run's row;
+/// - a credential's walk.
 fn message_rows(rec: &FailureRecord, ctx: &RenderCtx) -> Vec<String> {
     let mut rows = Vec::new();
     if let Some(shown) = shown_message(rec) {
@@ -292,12 +295,16 @@ fn message_rows(rec: &FailureRecord, ctx: &RenderCtx) -> Vec<String> {
     rows
 }
 
-/// What the incomplete-selection block shows for one skipped scope, one
-/// row each, from the record a box would draw for it (S1): the header's
-/// status when there is one, the box's [`message_rows`]; when the failure is
-/// not the scope's `own`, `in <culprit>`, unless the location below names
-/// the culprit's own file; the location as `at <file>:<line>:<col>`; then
-/// every hint. Never the error's chain: the block's first column names the
+/// What the incomplete-selection block shows for one skipped scope, from the
+/// record a box would draw for it, one row each:
+/// - the header's status, when there is one;
+/// - the box's [`message_rows`];
+/// - `in <culprit>`, when the failure is not the scope's `own`, unless the
+///   location below names the culprit's own file;
+/// - the location as `at <file>:<line>:<col>`;
+/// - every hint.
+///
+/// The error's chain is never shown: the block's first column names the
 /// scope, and the record's message is what went wrong.
 pub fn gap_rows(rec: &FailureRecord, own: bool, ctx: &RenderCtx) -> Vec<String> {
     let mut rows: Vec<String> = status(rec).into_iter().collect();
@@ -320,12 +327,12 @@ pub fn gap_rows(rec: &FailureRecord, own: bool, ctx: &RenderCtx) -> Vec<String> 
 /// One failure's box, ending in a newline. See the module docs for the
 /// layout:
 /// 1. the header, `✗ //t · exit status 1` (or `✗ d/BUILD`);
-/// 2. the message, wrapped, left out when the header's status says it (a
-///    process's exit or timeout with no diagnostic of its driver's, a diff);
-///    then its causes, one `- ` row each: an aggregate's members, or the
-///    frames under a diagnostic (a plugin's host-callback failure: the
-///    host's words), outermost first; then a credential's walk, one row
-///    per source with its hint ([`walk_rows`]);
+/// 2. the message, wrapped. It is left out when the header's status says it:
+///    a process's exit or timeout with no diagnostic of its driver's, or a
+///    diff. Then its causes, outermost first, one `- ` row each: an
+///    aggregate's members, or the frames under a diagnostic (for a plugin's
+///    host-callback failure, the host's words). Then a credential's walk,
+///    one row per source with its hint ([`walk_rows`]);
 /// 3. the location's excerpt (`╭─[p/BUILD:4:5]`) with a marker under the
 ///    span, the near-miss hint at its end; `at p/BUILD:4` when the file
 ///    cannot frame it;
@@ -333,7 +340,7 @@ pub fn gap_rows(rec: &FailureRecord, own: bool, ctx: &RenderCtx) -> Vec<String> 
 /// 5. `reached by:`;
 /// 6. the log, as [`tail_rows`] decides, or why it is not this failure's;
 /// 7. what the run left behind, with what failed after the exit in rows of
-///    its own, which the message never says (U43).
+///    its own, because the message never says it.
 pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     let mut b = BoxWriter::new(ctx);
     let d = &rec.diagnostic;
@@ -406,8 +413,8 @@ pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
         } else {
             LogRow::Omit
         };
-        // What failed after the exit, said once (U43): never in the
-        // message, always in rows of their own.
+        // What failed after the exit is said once: never in the message,
+        // always in rows of its own.
         b.out.push_str(&left_behind_rows_in(
             log_addr(rec),
             left,
@@ -422,7 +429,7 @@ pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
 /// What every renderer prints for one failure, ending in a newline: its box
 /// ([`render_box`]), or, for a failure its streamed line already told
 /// ([`FailureRecord::told_streamed`]), only the lines naming what failed
-/// after the exit ([`after_exit_lines`], U43). Empty when the streamed line
+/// after the exit ([`after_exit_lines`]). Empty when the streamed line
 /// said it all ([`FailureRecord::told_in_full`]).
 pub fn render_failure(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     if rec.told_streamed() {
@@ -432,17 +439,17 @@ pub fn render_failure(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     }
 }
 
-/// What failed after a streamed failure's exit, which its streamed line was
-/// told before (U43): one line each, `✗ //t · <what>: <why>`, the header in
-/// the streamed line's red bold, each ending in a newline. The exec failure
-/// is not told again, nor its log.
-/// - `failure_out not kept: <why>`, when keeping the matches failed (I7),
+/// What failed after a streamed failure's exit. The streamed line was
+/// printed before that, so it cannot say it. One line each,
+/// `✗ //t · <what>: <why>`, the header in the streamed line's red bold, each
+/// ending in a newline. The exec failure is not told again, nor its log.
+/// - `failure_out not kept: <why>`, when keeping the matches failed,
 ///   then that this run's matches are lost and where its log is;
 /// - the `in_place` write-back on failure: `fixes written, …:` with the
 ///   paths and the restore under it, as the box words them; or `fixes not
 ///   written: <reason>`, with the refusal under it; or, when the write
 ///   failed, `fixes not written: the write failed: <its error>`;
-/// - then what it kept (RUN-20, RUN-25): `sandbox: <what became of it>`,
+/// - then what it kept: `sandbox: <what became of it>`,
 ///   the box's `sandbox:` row; `kept: <groups> · <where>`, the box's
 ///   `outputs:` row ([`kept_outputs`]): the slot's `out/` in
 ///   [`RenderMode::Line`], the command that lists them otherwise.
@@ -465,7 +472,7 @@ pub fn after_exit_lines(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     // Two spaces, where the box indents by four: these lines have no box
     // rule to clear. They hang off a `✗ //t` header, and two columns is the
     // width of its `✗ `, so a further line starts under the culprit's name.
-    // A fact's frames are joined here, to print, and only here.
+    // A fact's frames are joined only here, to print them.
     let told = |out: &mut String, what: &str, frames: &[String]| {
         let text = hcore::events::JoinedFrames(frames).to_string();
         let text = message(&text, &ctx.redact, &ctx.rel);
@@ -489,9 +496,9 @@ pub fn after_exit_lines(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     }
     match &left.fixes {
         None => {}
-        // The write's error says why on the line itself (PV). Matched on
-        // the typed cause, never the reason's words (U44): a record from
-        // before the cause gets the generic row below.
+        // The write's error says why on the line itself. It is matched on
+        // the typed cause, never on the reason's words. An older record has
+        // no typed cause and gets the generic row below.
         Some(hcore::events::FixesData::NotWritten {
             detail,
             cause: Some(hcore::events::NotWrittenCause::WriteFailed),
@@ -520,9 +527,9 @@ pub fn after_exit_lines(rec: &FailureRecord, ctx: &RenderCtx) -> String {
             }
         }
     }
-    // What it kept (RUN-20, RUN-25), after what failed, so an overflow line
-    // (its first) names a failure when there is one; in the box's order and
-    // in the box's text, from the typed fields: the sandbox as its
+    // What it kept comes after what failed: an overflow line shows only the
+    // first line, which must name a failure when there is one. The order and
+    // the text are the box's, from the typed fields: the sandbox as its
     // `sandbox:` row names it, the matches as its `outputs:` row does.
     if let Some(sandbox) = &left.sandbox {
         out.push_str(&head);
@@ -567,9 +574,10 @@ pub fn render_report<'a>(
             out.push('\n');
         }
         if rec.told_streamed() {
-            // Its first after-exit line, and the fixes' fact when that line
-            // is the failure_out's, cut to the width before it is painted,
-            // as `one_line` is: the exec failure was told (U43).
+            // The streamed line told the exec failure. So this line is the
+            // first after-exit line, with the fixes' fact when that line is
+            // the failure_out's. It is cut to the width before it is
+            // painted, as `one_line` is.
             let plain = plain.get_or_insert_with(|| RenderCtx {
                 color: false,
                 ..ctx.clone()
@@ -599,10 +607,10 @@ pub fn render_report<'a>(
 }
 
 /// The fixes' fact of a streamed failure whose failure_out was not kept
-/// too, as its overflow line names it after the failure_out's: its first
-/// after-exit line is the failure_out's, so the fixes' would be lost past
-/// the cap. `None` when the failure_out was kept or no fixes are told
-/// ([`after_exit_lines`]' cases, from the typed fields).
+/// either. Its first after-exit line is the failure_out's, so without this
+/// the overflow line past the cap would lose the fixes' fact. `None` when
+/// the failure_out was kept or no fixes are told ([`after_exit_lines`]'
+/// cases, from the typed fields).
 fn fixes_after_not_kept(rec: &FailureRecord) -> Option<&'static str> {
     if rec.left_behind.as_ref()?.outputs_not_kept.is_empty() {
         return None;
@@ -622,11 +630,11 @@ fn fixes_fact(rec: &FailureRecord) -> Option<&'static str> {
     }
 }
 
-/// A failure past the report's cap: its header, its message's first line
-/// unless the header's status says it, then what failed after the exit,
-/// named from the typed fields (`· failure_out not kept`, `· fixes
-/// written` / `· fixes not written`), since the message never says it
-/// (U43); cut to the width.
+/// A failure past the report's cap, on one line cut to the width: its
+/// header, its message's first line unless the header's status says it, then
+/// what failed after the exit. The message never says the last part, so it
+/// is named from the typed fields (`· failure_out not kept`, `· fixes
+/// written` / `· fixes not written`).
 pub fn one_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     let mut line = format!("✗ {}", culprit_name(rec, ctx));
     if let Some(status) = status(rec) {
@@ -657,13 +665,14 @@ pub fn one_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
 }
 
 /// The one line a target whose output streamed to the terminal gets when
-/// its process fails (D6.1c, U6): `✗ //t · exit status 1 · heph log //t`,
-/// right after its output; the header's red bold under `color`. A driver's
-/// own diagnostic is never hidden by it: its message's lines, its causes
-/// (`- ` each), then its hints, each follow on a line of its own, indented,
-/// as the box would show them (CQ-1), with `ctx`'s home redaction and workspace-relative paths,
-/// as a box words them. Only `ctx.color` and those two are read. No newline
-/// after the last.
+/// its process fails: `✗ //t · exit status 1 · heph log //t`, right after its
+/// output, in the header's red bold under `color`.
+///
+/// It never hides a driver's own diagnostic. The message's lines, its causes
+/// (`- ` each), then its hints follow, each on an indented line of its own,
+/// as the box would show them. They get `ctx`'s home redaction and
+/// workspace-relative paths, as a box words them. Only `ctx.color` and those
+/// two are read. No newline after the last.
 pub fn streamed_exec_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     let addr = log_addr(rec);
     let mut line = format!("✗ {}", clean_inline(addr));
@@ -697,10 +706,10 @@ pub fn streamed_exec_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     line
 }
 
-/// The non-TUI run's last line (D6.1c): `2 failed: //c:y, d/BUILD ·
-/// 3 skipped`, naming at most [`TOTALS_NAMED`] culprits, each cut to
+/// The last line of a run without the TUI: `2 failed: //c:y, d/BUILD ·
+/// 3 skipped`. It names at most [`TOTALS_NAMED`] culprits, each cut to
 /// [`TOTALS_NAME_MAX`] columns, then `+N more` and the command that reads
-/// one of the rest (PV-3). So the line is bounded whatever the run's size.
+/// one of the rest. So the line is bounded whatever the run's size.
 /// Empty when nothing failed or was skipped. No newline.
 pub fn totals_line<S: AsRef<str>>(failed: &[S], skipped: usize) -> String {
     let mut parts = Vec::new();
@@ -729,7 +738,7 @@ pub fn totals_line<S: AsRef<str>>(failed: &[S], skipped: usize) -> String {
     parts.join(" · ")
 }
 
-/// The line a requested target that did not run gets as it ends (D6.1c):
+/// The line a requested target that did not run gets as it ends:
 /// `– //a:root skipped: //c:y failed`. No newline.
 pub fn skipped_line(addr: &str, root: &str) -> String {
     format!(
@@ -739,7 +748,7 @@ pub fn skipped_line(addr: &str, root: &str) -> String {
     )
 }
 
-/// What `--fail-fast` stopped (D5, RUN-24): a line for each target that was
+/// What `--fail-fast` stopped: a line for each target that was
 /// running, `stopped by --fail-fast: //p:slow (was running)`, then how many
 /// queued targets never started. Each line ends in a newline.
 pub fn fail_fast_lines<S: AsRef<str>>(running: &[S], queued: usize) -> String {
@@ -770,10 +779,9 @@ pub enum FrameRow {
     Marker(String),
 }
 
-/// The source file `loc` names, read from under `root`; `None` when there
+/// The source file `loc` names, read from under `root`. `None` when there
 /// is none there (a provider's builtin source, with no file on disk) or it
-/// is over [`SOURCE_READ_CAP`].
-/// Invalid UTF-8 reads as U+FFFD.
+/// is over [`SOURCE_READ_CAP`]. Invalid UTF-8 reads as U+FFFD.
 fn read_source(root: &Path, loc: &SourceLoc) -> Option<String> {
     let path = root.join(&loc.file);
     let meta = std::fs::metadata(&path).ok()?;
@@ -784,13 +792,13 @@ fn read_source(root: &Path, loc: &SourceLoc) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The excerpt of `source` (the located file as it is now) at `loc`, framed
-/// as a log is (P9, U4): the span's lines numbered, each marked under the
-/// span, `label` (the near-miss hint) at the end of the last marker.
+/// The excerpt of `source` (the located file as it is on disk) at `loc`,
+/// framed as a log is. The span's lines are numbered, each is marked under
+/// the span, and `label` (the near-miss hint) ends the last marker.
 ///
 /// - `snippet` (the producer's lines, as it read them at eval) only says how
-///   many lines the span covers: as many as it has, when they are still the
-///   file's lines there; one otherwise. Its layout is never reused.
+///   many lines the span covers. That is as many as `snippet` has when they
+///   are still the file's lines there, else one. Its layout is never reused.
 /// - Columns count chars, not bytes. A tab is laid out as spaces and the
 ///   marker follows it. A leading BOM and each line's CR are dropped.
 /// - On one line the span is the token at `loc`: an identifier, a quoted
@@ -800,10 +808,10 @@ fn read_source(root: &Path, loc: &SourceLoc) -> Option<String> {
 ///   marking each cut, the whole within the cap.
 /// - Control characters are shown escaped.
 ///
-/// `None` (the caller names `file:line` with no excerpt) when the location
-/// names its file alone, with no position to excerpt, when there is no
-/// source (a provider's builtin source, with no file on disk) or the span is not in it
-/// (the file was shortened since eval).
+/// On `None` the caller names `file:line` with no excerpt. It is `None` when:
+/// - the location names its file alone, with no position to excerpt;
+/// - there is no source (a provider's builtin source, with no file on disk);
+/// - the span is not in the source (the file was shortened since eval).
 pub fn reframe(
     source: Option<&str>,
     snippet: Option<&str>,
@@ -1238,13 +1246,13 @@ impl<'a> BoxWriter<'a> {
             }
         };
         // A log of 0 bytes, by its length: the run wrote nothing, and there
-        // is nothing to show (RUN-19).
+        // is nothing to show.
         if open.len == 0 {
             return;
         }
         if rec.streamed && readable {
             // The user saw it: no line of it, only how long it is. A log
-            // `heph log` cannot open gets its tail instead (U26).
+            // `heph log` cannot open gets its tail instead.
             let total = match counted {
                 0 => failure_log::count_lines(&open.file)
                     .ok()
@@ -1321,11 +1329,11 @@ fn push_tail(
     render_log_box(out, &rows, &label, ctx.width, ctx.color);
 }
 
-/// A log tail held in memory, with no file behind it (a run whose outputs
-/// are credential material, already scrubbed), framed exactly as a box
-/// frames a record's [`LogRef::memory_tail`]: for a renderer that draws a
-/// failure no record carries. `lines` is the log's line count as the slot
-/// counted it (0 when it kept no file). Nothing when `tail` is empty.
+/// A log tail held in memory, with no file on disk: the log of a run whose
+/// outputs are credential material, already scrubbed. It is framed exactly
+/// as a box frames a record's [`LogRef::memory_tail`], for a renderer that
+/// draws a failure no record carries. `lines` is the log's line count as the
+/// slot counted it (0 when it kept no file). Nothing when `tail` is empty.
 pub fn render_memory_tail(out: &mut String, tail: &str, lines: u64, ctx: &RenderCtx) {
     if tail.is_empty() {
         return;
@@ -1405,13 +1413,15 @@ impl Frame {
     }
 }
 
-/// A log tail in its frame, indented two spaces, the gutter's line numbers
-/// those of the whole log (the last 10 lines of a 100-line log read 91–100).
-/// What is shown is `rows`' ([`tail_rows`]): a note with no line (a
-/// streamed tail's pointer) is one dim row and no frame; the
-/// earlier-lines note opens the frame. The lines go through
-/// [`escape_log_tail`] (D6.1b), keeping their SGR colours with `color`,
-/// their tabs expanded to [`TAB_STOP`], and wrap at `width` when given.
+/// A log tail in its frame, indented two spaces. The gutter's line numbers
+/// are those of the whole log (the last 10 lines of a 100-line log read
+/// 91–100).
+///
+/// `rows` ([`tail_rows`]) decides what is shown. A note with no line (a
+/// streamed tail's pointer) is one dim row and no frame. The earlier-lines
+/// note opens the frame. The lines go through [`escape_log_tail`], keep
+/// their SGR colours with `color`, have their tabs expanded to [`TAB_STOP`],
+/// and wrap at `width` when given.
 ///
 /// ```text
 ///      ╭─[log]

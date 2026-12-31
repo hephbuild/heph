@@ -1,20 +1,20 @@
-//! Whether a local cache entry is too old for its target's `max_age_local`
-//! (D17, D27).
+//! Whether a local cache entry is too old for its target's `max_age_local`.
 //!
-//! Age is `max(0, R − written_at)`, where `R` is the root request's start, so
-//! an entry written during the run — by this request, another process, or a
-//! nested request — reads as age 0 and is fresh. "Future-dated" is measured
-//! against the wall clock *now*, not `R`, with a skew allowance: an entry
+//! Age is `max(0, R − written_at)`, where `R` is the root request's start. So
+//! an entry written during the run has age 0 and is fresh, whether this
+//! request, another process or a nested request wrote it.
+//!
+//! "Future-dated" is measured against the wall clock *now*, not `R`. An entry
 //! written up to [`FUTURE_SKEW`] ahead of now is fresh, one further ahead is
-//! expired. An entry with no `written_at` (written before the column existed,
-//! by an older heph, or filled from a remote cache) is expired.
+//! expired. An entry with no `written_at` is expired: an older heph wrote it,
+//! before the column existed, or it was filled from a remote cache.
 
 use hplugin::driver::MaxAgeLocal;
 use std::time::Duration;
 
-/// How far ahead of the wall clock a `written_at` may be and still count:
-/// clocks of processes on one machine agree, but a clock stepped back (NTP, a
-/// VM resume) should not expire every entry at once.
+/// How far ahead of the wall clock a `written_at` may be and still count.
+/// Processes on one machine share a clock, but a clock set back (NTP, a VM
+/// resume) should not expire every entry at once.
 pub(crate) const FUTURE_SKEW: Duration = Duration::from_secs(5 * 60);
 
 /// Why an entry is too old for its target's `max_age_local`.
@@ -54,9 +54,8 @@ pub(crate) fn check(
     Ok(())
 }
 
-/// The miss's reason, as the `CacheOutcome` event carries it (D28): what
-/// expired the entry, and that `max_age_local` also keeps the target off the
-/// remote cache.
+/// The miss's reason, as the `CacheOutcome` event carries it: what expired the
+/// entry, and that `max_age_local` also keeps the target off the remote cache.
 pub(crate) fn reason(expired: &Expired, max_age: MaxAgeLocal) -> String {
     let max = hcore::units::format_duration(max_age.duration());
     let why = match expired {
@@ -136,9 +135,9 @@ mod tests {
         assert_eq!(check(None, NOW, NOW, hour), Err(Expired::NoWriteTime));
     }
 
-    /// An entry written after the request started — by this run, by another
-    /// process, or by a nested request — is age 0, however long the run has
-    /// gone on.
+    /// An entry written after the request started has age 0, however long the
+    /// run has gone on. The writer can be this run, another process or a
+    /// nested request.
     #[test]
     fn an_entry_written_after_the_request_started_is_fresh() {
         let minute = max_age(60_000);

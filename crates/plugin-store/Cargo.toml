@@ -13,8 +13,9 @@ anyhow = "1.0.104"
 archive = { path = "../archive" }
 # `fsutil::remove_dir_all`, which removes the read-only trees the store makes.
 hcore = { package = "core", path = "../core" }
-# `HttpSource`: the blocking download with connect/read bounds and no total
-# one, on a runtime of its own (callers are rayon workers with none).
+# The blocking download of `source::download`. It limits the connect and read
+# times but not the total time. It has its own runtime, because the callers are
+# rayon workers, which have none.
 hfetch = { package = "fetch", path = "../fetch" }
 # `FRWLock`: the per-key flock the build, the holds and the removals share.
 hlock = { package = "lock", path = "../lock" }

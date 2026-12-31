@@ -1,8 +1,8 @@
 //! What each side says of itself. Nothing else says it: a feature that heph gets, or the lowest
 //! number that it speaks, changes here or in the schema.
 //!
-//! `protocol/heph.txt` beside the ledger records heph's, since a plugin that was built needs what heph
-//! once offered for as long as anyone uses it. The tests under `agree` compare the two.
+//! `protocol/heph.txt` beside the ledger records heph's hello. A built plugin needs what heph offered
+//! at that time for as long as anyone uses the plugin. The tests under `agree` compare the two.
 
 use super::features;
 use crate::agree::Hello;
@@ -11,12 +11,12 @@ use crate::ledger::Ledger;
 use anyhow::{Context, ensure};
 use std::collections::BTreeSet;
 
-/// The lowest number that either side speaks. A higher one of heph's refuses every plugin built
-/// before it.
+/// The lowest number that either side speaks. If heph's is raised, heph refuses every plugin that
+/// speaks only lower numbers.
 const MIN: u32 = 1;
 
-/// The plugin's features that heph cannot work without. One more refuses every plugin built before
-/// it.
+/// The plugin's features that heph cannot work without. If one is added, heph refuses every plugin
+/// that was built before the feature.
 const NEEDS: &[&Feature] = &[];
 
 /// heph's hello when nothing is held back: the `full` of an [`Offer`](crate::agree::Offer).

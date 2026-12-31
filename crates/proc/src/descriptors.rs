@@ -2,27 +2,31 @@
 //! passed to heph (`heph run //x -- <(cmd)`). Nothing else heph has open.
 //!
 //! macOS cannot open a pipe that is close-on-exec from the start: std opens it
-//! and sets the flag after, two syscalls. A child another thread starts in
-//! between is given the write end. The pipe then does not end when the process
-//! it was made for does, only once that other child is gone too, and heph waits
-//! for the output of a target that has long exited; for ever, when the other
+//! and then sets the flag, in two syscalls. A child that another thread starts
+//! in between is given the write end. The pipe then ends only once that other
+//! child is gone too, not when the process it was made for exits. So heph waits
+//! for the output of a target that has exited, and waits for ever when the other
 //! child waits for something in turn. Accepted sockets have the same gap.
 //!
-//! No care taken where the pipe is opened closes it: a plugin's library has its
-//! own copy of this crate and of std. So the *child* does, on its way to `exec`,
-//! with every other descriptor it was given, whoever opened it. There are two
-//! ways. In a `posix_spawn` the kernel does it: `proc_exec`, which starts the
-//! targets. [`pass_only_stdio`] is for a command std starts, a few per run: it
-//! needs a `fork`, which costs the more the more memory heph holds. Every
-//! command heph starts goes through one of them but for a few, each listed with
-//! its reason in `tests/root/descriptors_gate.rs`, which fails on a new one. A
-//! third-party library or a plugin that starts a process itself is not covered.
+//! The code that opens the pipe cannot close this gap: a plugin's library has
+//! its own copy of this crate and of std. So the *child* closes every other
+//! descriptor it was given on its way to `exec`, whoever opened it. There are
+//! two ways:
+//! - In a `posix_spawn` the kernel does it. `proc_exec`, which starts the
+//!   targets, uses this way.
+//! - [`pass_only_stdio`] is for a command std starts, a few per run. It needs a
+//!   `fork`, which costs more when heph holds more memory.
 //!
-//! Linux opens each of these close-on-exec in the one syscall: std its pipes
+//! Every command heph starts goes through one of the two, except a few. Each
+//! exception is listed with its reason in `tests/root/descriptors_gate.rs`,
+//! which fails on a new one. A third-party library or a plugin that starts a
+//! process itself is not covered.
+//!
+//! Linux opens each of these close-on-exec in one syscall: std its pipes
 //! (`pipe2`) and sockets, the session agent the descriptors it receives
 //! (`MSG_CMSG_CLOEXEC`). So [`pass_only_stdio`] does nothing there.
-//! [`pass_only_stdio_detached`] does, on both: what the caller passed to heph is
-//! no accident, and still not for a child that outlives heph.
+//! [`pass_only_stdio_detached`] acts on both systems: a child that outlives heph
+//! must not get even what the caller passed to heph on purpose.
 
 use std::process::Command;
 
@@ -40,9 +44,11 @@ pub fn record_inherited() {
 /// `pre_exec` that lowers the open-file limit.
 ///
 /// On macOS this is a `pre_exec`, so the spawn is a `fork` where std would have
-/// used `posix_spawn`; it settles [`crate::fork_safety`] for that. In a large
-/// build a `fork` costs heph tens of milliseconds, most of them after it, in
-/// page faults: start what runs once per target through [`crate::proc_exec`].
+/// used `posix_spawn`. This function calls `prime` of [`crate::fork_safety`] for
+/// that. In a large build a `fork` costs heph tens of milliseconds, most of them
+/// after it, in page faults. So start what runs once per target through
+/// [`crate::proc_exec`].
+///
 /// The descriptors are marked rather than closed: std reports a failed `exec`
 /// through one of them.
 pub fn pass_only_stdio(cmd: &mut Command) {
@@ -196,7 +202,7 @@ mod imp {
         use crate::descriptors::testing::HalfOpenPipe;
         use std::os::fd::AsRawFd as _;
 
-        /// A list that did not fit is not taken for the whole of it.
+        /// A list that did not fit is not treated as complete.
         #[test]
         fn a_list_cut_short_still_reaches_every_descriptor() {
             let pipe = HalfOpenPipe::open();
@@ -216,9 +222,10 @@ pub mod testing {
     use std::os::fd::AsRawFd as _;
     use std::time::Duration;
 
-    /// A pipe as another thread's looks in between std's two syscalls: open,
-    /// and not close-on-exec yet. A child started while it is there is the race,
-    /// every time (1% of children when 16 threads spawn at once).
+    /// A pipe in the state another thread's pipe has between std's two syscalls:
+    /// open, and not close-on-exec yet. A child started while it exists hits the
+    /// race every time. Without it, 1% of children do when 16 threads spawn at
+    /// once.
     #[derive(Debug)]
     pub struct HalfOpenPipe {
         read: PipeReader,
@@ -239,8 +246,8 @@ pub mod testing {
             &self.write
         }
 
-        /// Close this process's write end. Whether the pipe then ends, as it
-        /// must when no child was given it.
+        /// Close this process's write end, and return whether the pipe then ends.
+        /// It must when no child was given it.
         pub fn ends_once_closed(self) -> bool {
             let Self { read, write } = self;
             drop(write);
@@ -270,8 +277,8 @@ mod tests {
     const CHILD: &str = "HEPH_PROC_INHERITED_CHILD";
 
     /// What the caller of heph passed to heph reaches heph's children, as it
-    /// does on Linux: `heph run //x -- <(cmd)` names one in its arguments. In a
-    /// process of its own, since the record is made once per process.
+    /// does on Linux: `heph run //x -- <(cmd)` names one in its arguments. The
+    /// test runs in its own process, since the record is made once per process.
     #[test]
     fn a_descriptor_of_the_caller_is_passed_on() {
         let (read, mut write) = std::io::pipe().expect("pipe");
@@ -337,12 +344,12 @@ mod tests {
     const STRANGER: &str = "HEPH_PROC_STRANGER";
 
     /// `Command::spawn` returns once its own pipe, the one that reports a failed
-    /// `exec`, has ended. Nothing bounds that read, so a child another thread
-    /// forked before std had marked the pipe held the spawn up for as long as
-    /// that child ran.
+    /// `exec`, has ended. Nothing bounds that read. Without this crate's marking,
+    /// a child that another thread forks before std marks the pipe holds the
+    /// spawn up for as long as that child runs.
     ///
-    /// Here the process being spawned keeps its end of that pipe, as if not
-    /// marked yet, and starts the other child itself, the way heph does.
+    /// Here the process being spawned keeps its end of that pipe, as if it were
+    /// not marked yet, and starts the other child itself, the way heph does.
     #[test]
     fn a_spawn_does_not_wait_for_another_child() {
         let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));

@@ -4,8 +4,8 @@
 )]
 
 //! The go plugin finds no package in a folder that the workspace's `fs.skip`
-//! names, and an import of one there goes on working: `docs/GO_MODULES.md`,
-//! "Folders that heph skips".
+//! names, but an import of a package there still works. `docs/GO_MODULES.md`,
+//! "Folders that heph skips", has the details.
 //!
 //! `test_codegen_root_build_with_generated_pkg_skipped` in `codegen.rs` builds
 //! an import of a *generated* package there.
@@ -34,7 +34,7 @@ async fn packages(ws: &Workspace, prefix: &str) -> anyhow::Result<BTreeSet<Strin
         .await
         .with_context(|| format!("query //{prefix}/..."))?;
     let packages = addrs.iter().map(|a| a.package.to_string());
-    // Those that heph brings with it.
+    // heph itself provides the packages under `@heph/`.
     Ok(packages.filter(|p| !p.starts_with("@heph/")).collect())
 }
 
@@ -112,8 +112,8 @@ async fn a_checked_in_package_in_a_skipped_folder_builds_and_lints_for_an_import
     Ok(())
 }
 
-/// The finding depends on a type of the import, so an analysis which gave up on
-/// that would not have it.
+/// The finding depends on a type from the import, so an analysis that cannot
+/// load the import does not report it.
 #[tokio::test]
 async fn an_importer_of_a_generated_package_in_a_skipped_folder_is_linted() -> anyhow::Result<()> {
     require_go!();
@@ -140,9 +140,9 @@ async fn an_importer_of_a_generated_package_in_a_skipped_folder_is_linted() -> a
     Ok(())
 }
 
-/// `fs.skip: ["lib/**"]` hides the files themselves, from the go plugin as from
-/// everything else, so what is checked in there cannot be imported. The reason
-/// is Go's, and names the import.
+/// `fs.skip: ["lib/**"]` hides the files themselves from the go plugin and from
+/// everything else, so a package that is checked in there cannot be imported.
+/// The error is the one from Go, and it names the import.
 #[tokio::test]
 async fn an_import_of_hidden_files_fails_naming_it() -> anyhow::Result<()> {
     require_go!();

@@ -4,12 +4,12 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! Target timeouts end to end: a BUILD file declares `timeout` on a bash
-//! target, the driver moves it onto the def, and the engine — not the driver —
-//! holds the run to it. The engine's half (cancel, grace, abandon) is unit
-//! tested in `engine::run_timeout`; this proves the declaration reaches it and
-//! what a timed-out target looks like to the caller: a failure, not a
-//! cancellation, never cached, and a cache key the timeout does not move.
+//! Target timeouts end to end. A BUILD file declares `timeout` on a bash
+//! target, the driver moves it onto the def, and the engine enforces it, not
+//! the driver. The engine's part (cancel, grace, abandon) has unit tests in
+//! `engine::run_timeout`. These tests prove that the declaration reaches it,
+//! and what the caller sees. A timed-out target is a failure, not a
+//! cancellation, and is never cached. The timeout does not move the cache key.
 
 use heph::engine::event::{BuildEvent, BuildEventKind};
 use heph::engine::{Config, Engine, OutputMatcher, ResultOptions};
@@ -115,10 +115,10 @@ target(
     )
 }
 
-/// The run is stopped at its timeout through the driver's own cancellation
-/// (well inside the grace, so not abandoned), and the target fails as timed
-/// out — recorded as a failure, which a cancellation never is. It is not
-/// cached: the next build runs it, and times out, again.
+/// The driver's own cancellation stops the run at its timeout, well inside
+/// the grace, so the run is not abandoned. The target fails as timed out, and
+/// that is recorded as a failure, which a cancellation never is. It is not
+/// cached: the next build runs it again, and it times out again.
 #[tokio::test]
 async fn a_run_past_its_timeout_fails_as_timed_out() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -152,9 +152,9 @@ async fn a_run_past_its_timeout_fails_as_timed_out() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A run that finishes inside its timeout is an ordinary success, and the
-/// timeout is in no hash: changing it, or removing it, keeps the cache key,
-/// so the next invocation is a hit rather than a rebuild.
+/// A run that finishes inside its timeout is an ordinary success. The timeout
+/// is in no hash: to change it or remove it keeps the cache key, so the next
+/// invocation is a hit.
 #[tokio::test]
 async fn the_timeout_does_not_move_the_cache_key() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -223,21 +223,22 @@ async fn build_raw(
     Ok((err, rs.take_failures()))
 }
 
-/// The process the timeout kills is the run's whole process group, not just
-/// the shell: a backgrounded grandchild the shell is waiting on is gone too.
+/// The timeout kills the run's whole process group, not only the shell. A
+/// background grandchild that the shell waits for is gone too.
 ///
-/// A non-interactive shell starts a `&` job with SIGINT ignored, so the
-/// group's SIGINT never reaches this `sleep`; only the SIGKILL to the group
-/// once the shell has exited does.
+/// A non-interactive shell starts a `&` job with SIGINT ignored, so the SIGINT
+/// to the group does not stop this `sleep`. Only the SIGKILL does, which the
+/// group gets once the shell has exited.
 #[tokio::test]
 async fn a_timeout_kills_the_runs_grandchildren() -> anyhow::Result<()> {
     assert_timeout_kills_grandchild("sleep 300").await
 }
 
-/// The same, for a grandchild that holds none of the run's output pipes. One
-/// that does is also killed by the post-exit drain's escalation on macOS,
-/// which is how the test above passed there while the group was never killed
-/// on Linux; this one passes only if the cancel path itself kills the group.
+/// The same as the test above, for a grandchild that holds none of the run's
+/// output pipes. On macOS, the drain after the exit also kills a grandchild
+/// that does hold one, so the test above can pass there when the cancel path
+/// does not kill the group. This test passes only if the cancel path itself
+/// kills the group.
 #[tokio::test]
 async fn a_timeout_kills_a_grandchild_detached_from_the_runs_output() -> anyhow::Result<()> {
     assert_timeout_kills_grandchild("sleep 300 >/dev/null 2>&1").await
@@ -284,9 +285,9 @@ target(
     Ok(())
 }
 
-/// Whether `pid` no longer runs: reaped, or a zombie. A killed orphan is
-/// reparented to whichever ancestor reaps orphans, and until that one gets to
-/// it `kill(pid, 0)` still succeeds; the zombie runs nothing, so it counts.
+/// Whether `pid` has stopped running: reaped, or a zombie. A killed orphan gets
+/// the ancestor that reaps orphans as its parent. Until that ancestor reaps it,
+/// `kill(pid, 0)` still succeeds. A zombie runs nothing, so it counts as gone.
 pub(crate) fn process_gone(pid: libc::pid_t) -> bool {
     // SAFETY: signal 0 only checks that the pid exists; nothing is sent.
     let rc = unsafe { libc::kill(pid, 0) };
@@ -316,8 +317,8 @@ fn slot_log(engine: &Engine, addr: &str) -> Option<String> {
 
 /// A timed-out target keeps what it printed before it was stopped: the
 /// failure slot holds its log, as for any failure. The engine's error is a
-/// timeout, and nothing in its chain reads as a cancellation (which is what
-/// would make the CLI drop it as "cancelled" rather than show it).
+/// timeout, and nothing in its chain reads as a cancellation. Otherwise the
+/// CLI would drop the error as "cancelled" and not show it.
 #[tokio::test]
 async fn a_timed_out_target_keeps_its_log() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -349,8 +350,8 @@ async fn a_timed_out_target_keeps_its_log() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A driver whose run never returns and ignores its token: what a timeout
-/// does when cancelling the run does not stop it.
+/// A driver whose run never returns and ignores its token, so a cancellation
+/// does not stop it.
 struct Unstoppable;
 
 #[async_trait::async_trait]
@@ -371,8 +372,8 @@ impl hplugin::driver::Driver for Unstoppable {
         req: hplugin::driver::ParseRequest,
         _ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
     ) -> anyhow::Result<hplugin::driver::ParseResponse> {
-        // Fixed rather than read from the spec: this driver stands in for one
-        // whose run ignores cancellation, not for how a spec declares it.
+        // The timeout is fixed, not read from the spec: these tests are about
+        // a run that ignores its cancellation, not about the declaration.
         Ok(hplugin::driver::ParseResponse {
             target_def: hplugin::driver::targetdef::TargetDef {
                 addr: req.target_spec.addr.clone(),
@@ -407,10 +408,10 @@ impl hplugin::driver::Driver for Unstoppable {
     }
 }
 
-/// A run that ignores its cancellation is abandoned once the grace runs out:
-/// the build does not hang on it, and the target fails saying it was
-/// abandoned. The failure is recorded; an abandoned run returned nothing, so
-/// there is no log and no failure slot to expect.
+/// The engine abandons a run that ignores its cancellation once the grace
+/// ends. The build does not hang on it, and the target fails with an error
+/// that says it was abandoned. The failure is recorded. An abandoned run
+/// returned nothing, so there is no log and no failure slot.
 #[tokio::test]
 async fn a_run_that_ignores_its_cancellation_is_abandoned() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -447,9 +448,9 @@ async fn a_run_that_ignores_its_cancellation_is_abandoned() -> anyhow::Result<()
     Ok(())
 }
 
-/// The managed bash driver, but its run is handed a token nothing cancels:
-/// a sandboxed run that ignores its timeout's cancellation, so the engine
-/// abandons it after the grace with its tree still on disk.
+/// The managed bash driver, but its run gets a token that nothing cancels. It
+/// is a sandboxed run that ignores the cancellation of its timeout, so the
+/// engine abandons it after the grace, with its tree still on disk.
 struct DeafBash(pluginexec::Driver);
 
 #[async_trait::async_trait]
@@ -489,9 +490,9 @@ impl heph::engine::driver_managed::ManagedDriver for DeafBash {
     }
 }
 
-/// An abandoned sandboxed run of `//p:deaf`, on an engine whose sandbox
-/// removals are held by `gate` (closed) until the test opens it: a run whose
-/// failure queued a removal still holds its `sandbox` slot when this returns.
+/// An abandoned sandboxed run of `//p:deaf`. The closed `gate` holds the
+/// engine's sandbox removals until the test opens it. So if the failure queued
+/// a removal, the run still holds its `sandbox` slot when this returns.
 pub(crate) struct Abandoned {
     pub(crate) engine: Arc<Engine>,
     pub(crate) failure: Arc<heph::engine::error::TargetFailure>,
@@ -581,11 +582,11 @@ target(
     }
 }
 
-/// A sandboxed run abandoned after its timeout's grace may still have a live
-/// process writing to its tree, so the failed-sandbox removal does not race
-/// it: nothing is queued, the run's `sandbox` slot is back at once (while
-/// removals are held, so a queued one would still hold it), the tree is left
-/// on disk for the next run, and the failure box says so.
+/// A sandboxed run abandoned after the grace may still have a live process
+/// that writes to its tree, so no removal of the sandbox is queued. The tree
+/// stays on disk for the next run, and the failure box says so. The run's
+/// `sandbox` slot is back at once. The test holds removals, so a queued one
+/// would still hold the slot.
 #[tokio::test]
 async fn an_abandoned_runs_sandbox_is_left_and_its_slot_returned() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -631,8 +632,8 @@ async fn an_abandoned_runs_sandbox_is_kept_under_the_flag() -> anyhow::Result<()
     Ok(())
 }
 
-/// A driver that does not carry `timeout` refuses it at parse, naming it,
-/// rather than silently running unbounded.
+/// A driver that does not support `timeout` refuses it at parse and names it.
+/// Otherwise the target would run without a limit, and nothing would say so.
 #[tokio::test]
 async fn a_driver_without_timeouts_refuses_one() -> anyhow::Result<()> {
     let ws = crate::common::Workspace::new();
@@ -670,9 +671,9 @@ fn result_end(events: &[BuildEvent], addr: &str) -> Option<hcore::events::TimedO
 }
 
 /// A consumer tells a timeout from any other failure by the typed field on
-/// `ResultEnd`, not by reading the message: set for a timed-out target, with
-/// its timeout and whether it was abandoned; unset for a target that failed
-/// on its own.
+/// `ResultEnd`, not by the message. For a timed-out target it holds the timeout
+/// and whether the run was abandoned. It is unset for a target that failed on
+/// its own.
 #[tokio::test]
 async fn result_end_says_the_target_timed_out() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -709,10 +710,10 @@ target(name = "boom", driver = "bash", run = "exit 3", out = "out.txt", timeout 
     Ok(())
 }
 
-/// `apply_transitive` re-derives the def; the timeout is restored from the
-/// parse, so a driver that drops it there (as one rebuilding its def from
-/// scratch would) does not leave a target with deps carrying transitive
-/// settings unbounded.
+/// `apply_transitive` derives the def again, and a driver that builds its def
+/// from nothing there drops the timeout. The engine restores it from the
+/// parse. Without this, a target whose deps carry transitive settings would
+/// run without a limit.
 #[tokio::test]
 async fn a_timeout_survives_apply_transitive() -> anyhow::Result<()> {
     struct DropsTimeout(pluginexec::Driver);
@@ -792,11 +793,11 @@ target(name = "c", driver = "drops", run = "echo $T; sleep 60; echo done > $OUT"
     Ok(())
 }
 
-/// The managed bash driver with heph's own work around its process made
-/// slow: `before` inside `run` ahead of the spawn (what slow staging or a
-/// slow runner preparation costs) and `after` once the process has exited
-/// (what slow output collection costs). It arms the run clock exactly as bash
-/// does, so the timeout sees what it would see on a real slow tree.
+/// The managed bash driver, with heph's own work around its process made slow.
+/// `before` is spent inside `run`, before the spawn, as slow staging or a slow
+/// runner preparation would. `after` is spent once the process has exited, as
+/// slow output collection would. It arms the run clock exactly as bash does,
+/// so the timeout behaves as it does on a real slow tree.
 struct PaddedBash {
     inner: pluginexec::Driver,
     before: Duration,
@@ -886,8 +887,8 @@ async fn slow_preparation_does_not_count_against_the_timeout() -> anyhow::Result
     Ok(())
 }
 
-/// Nor does what heph does once the process has exited: 3s after it does not
-/// time out a 1s target.
+/// The timeout does not cover what heph does once the process has exited: 3s
+/// spent after the exit does not time out a 1s target.
 #[tokio::test]
 async fn slow_collection_does_not_count_against_the_timeout() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -897,9 +898,10 @@ async fn slow_collection_does_not_count_against_the_timeout() -> anyhow::Result<
     Ok(())
 }
 
-/// A process that outlasts its timeout still times out after a slow
-/// preparation, from its spawn, and fails exactly as any timed-out target:
-/// a failure, recorded, stopped through its own cancellation (not abandoned).
+/// After a slow preparation, a process that outlasts its timeout still times
+/// out, counted from its spawn. It fails as any timed-out target does: the
+/// failure is recorded, and its own cancellation stops it, so it is not
+/// abandoned.
 #[tokio::test]
 async fn a_process_past_its_timeout_times_out_after_a_slow_preparation() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -937,10 +939,10 @@ async fn a_process_past_its_timeout_times_out_after_a_slow_preparation() -> anyh
     Ok(())
 }
 
-/// The `ResultEnd` of `addr`'s timed-out run: its typed timeout and the log
-/// tail its record names (the end carries a reference, never the text; P13),
-/// read from the failure slot. It is a root failure, not a stop: the CI view
-/// prints nothing live for a stop.
+/// The `ResultEnd` of `addr`'s timed-out run: its typed timeout, and the log
+/// tail its record names, read from the failure slot. The event carries a
+/// reference to the log, never its text. It is a root failure, not a stop: the
+/// CI view prints nothing live for a stop.
 fn timed_out_end(
     events: &[BuildEvent],
     addr: &str,
@@ -986,10 +988,10 @@ fn timed_out_end(
 /// shows under the failure's header.
 const CHATTY: &str = "for i in $(seq 1 30); do echo line $i; done; sleep 60; echo done > $OUT";
 
-/// A timed-out run's `ResultEnd` names a log holding the last lines of what
-/// it printed, as any failure's does: the line backend prints them live under the
-/// "timed out" header. Stopped within its grace, the run fills its failure
-/// slot, and the tail comes from there.
+/// The `ResultEnd` of a timed-out run names a log that holds the last lines it
+/// printed, as for any failure. The line backend prints them live under the
+/// "timed out" header. A run stopped within its grace fills its failure slot,
+/// and the tail comes from there.
 #[tokio::test]
 async fn a_timed_out_result_end_carries_its_log_tail() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1021,9 +1023,9 @@ async fn a_timed_out_result_end_carries_its_log_tail() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An abandoned run's `ResultEnd` carries the last lines it printed before it
-/// was abandoned, read from its live log: the run never returned, so nothing
-/// it handed back can hold them.
+/// The `ResultEnd` of an abandoned run carries the last lines it printed before
+/// it was abandoned. They come from its live log, because the run never
+/// returned anything that could hold them.
 #[tokio::test]
 async fn an_abandoned_result_end_carries_its_log_tail() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1063,14 +1065,15 @@ async fn an_abandoned_result_end_carries_its_log_tail() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Build a bash target running `script` under a 1s timeout, as the binary
-/// does: on a multi-thread runtime. Returns how long the build took and the
+/// Build a bash target that runs `script` under a 1s timeout, on a multi-thread
+/// runtime, as the binary does. Returns how long the build took and the
 /// `ResultEnd`'s timeout and tail.
 ///
 /// The other tests here run on a current-thread runtime, where exec's output
-/// tee awaits rather than parks, and so never saw that on macOS a run whose
-/// pipes stay open used to be stopped only once it closed them: `sleep 60`
-/// ran its minute, then failed as "timed out after 1s".
+/// tee awaits. On a multi-thread runtime it parks its thread. If the timeout
+/// did not end that wait, a run on macOS whose pipes stay open would go on until
+/// it closes them: `sleep 60` would run its minute, then fail as "timed out
+/// after 1s". Only a multi-thread runtime can show this.
 async fn timed_out_on_multi_thread(
     script: &str,
 ) -> anyhow::Result<(
@@ -1125,25 +1128,24 @@ async fn a_run_holding_its_pipes_is_stopped_at_its_timeout_on_a_multi_thread_run
     Ok(())
 }
 
-/// The shape of a test runner: a parent waiting on workers that share its
-/// output, and print on their way out when interrupted. Their lines, the
-/// last ones printed after the cancel included, reach the tail.
+/// The script has the shape of a test runner: a parent waits for workers that
+/// share its output, and that print a line when they are interrupted. All their
+/// lines reach the tail, also the last ones, printed after the cancel.
 ///
-/// The timeout's SIGINT lands 1s after the spawn, wherever the script has
-/// got to. A runner stalled for that whole second can take it before it
-/// is ready (once in CI, run 44826814881), so the script is built for
-/// every early landing to end in one of two shapes that are retried:
+/// The timeout's SIGINT arrives 1s after the spawn, wherever the script is.
+/// On a slow CI machine it can arrive before the script is ready. An early
+/// SIGINT always ends in one of two results, and the test retries on both:
 ///   - before the runner's `trap '' INT`: bash dies of it at once, with
 ///     no worker line.
-///   - before the worker's `trap`: the worker ignores it, as bash starts
+///   - before the worker's `trap`: the worker ignores it, because bash starts
 ///     a `&` job with SIGINT ignored and the runner ignores it too. The
 ///     worker prints all its lines, and only the SIGKILL after the cancel
 ///     grace ends it.
 ///
 /// The worker prints before it traps, so a SIGINT can never cut its lines
-/// short or arrive between them and the trap. A tail that has every
-/// worker line and no interrupt line, well inside the grace, is a worker
-/// whose last line was lost: that still fails at once.
+/// short or arrive between them and the trap. A tail with every worker line
+/// and no interrupt line, well inside the grace, means that the worker's last
+/// line was lost. That fails at once, without a retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_runners_workers_output_survives_its_timeout_on_a_multi_thread_runtime()
 -> anyhow::Result<()> {

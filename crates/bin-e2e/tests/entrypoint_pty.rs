@@ -3,11 +3,14 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! `entrypoint = True` on a real terminal: what only a PTY can show. The TUI
-//! steps aside for the tool, which sees a tty; the terminal's Ctrl-C belongs
-//! to the tool and reaches it once, with heph silent; the supervisor survives
-//! it; and the terminal is handed back on exit. `--shell` on an entrypoint is
-//! `shell_pty.rs`'s `entrypoint_shell_pty`.
+//! `entrypoint = True` on a real terminal: what only a PTY can show.
+//!
+//! - The TUI pauses for the tool, which sees a tty.
+//! - The terminal's Ctrl-C belongs to the tool and reaches it once. heph prints
+//!   nothing about it, and the supervisor survives it.
+//! - heph restores the terminal on exit.
+//!
+//! `entrypoint_shell_pty` in `shell_pty.rs` tests `--shell` on an entrypoint.
 //!
 //! Every assertion reads the screen through `vt100` (`common::pty`).
 
@@ -26,19 +29,20 @@ const SHORT: Duration = Duration::from_secs(30);
 /// The dependency keeps the TUI up for a second, so its box (labelled with
 /// what the run does) is painted before the tool takes the terminal.
 ///
-/// `trapper`'s `sleep 0.05 || true`: the terminal's Ctrl-C reaches the whole
-/// foreground group, its `sleep` included, and the bash driver runs with
-/// `-e`, so a `sleep` killed by SIGINT would end the tool with 130. It ignores
-/// SIGHUP so that, once heph (the PTY's session leader) is gone, only the
-/// supervisor can end it.
+/// `trapper` runs `sleep 0.05 || true` because the terminal's Ctrl-C reaches the
+/// whole foreground group, its `sleep` included. The bash driver runs with
+/// `-e`, so a `sleep` killed by SIGINT would end the tool with 130. `trapper`
+/// ignores SIGHUP so that, once heph (the PTY's session leader) is gone, only
+/// the supervisor can end it.
 ///
 /// Its traps print through `say`, which retries the write once and never fails.
 /// When two signals land together (the kernel's group TERM and the relay's), the
 /// second interrupts the first trap's `echo` mid-write: `write error:
 /// Interrupted system call`. Under `-e` a failing command in a trap ends the
-/// script, so the tool exited 1 and the next Ctrl-C found nothing to reach.
-/// The retry prints the counter's value then, which the second trap may already
-/// have moved: a count can show twice, never one past the signals sent.
+/// script, so without `say` the tool exits 1 and the next Ctrl-C reaches nothing.
+/// The retry prints the counter's value at that moment, which the second trap may
+/// already have raised. So a count can show twice, but never one past the signals
+/// sent.
 const BUILD: &str = r#"
 target(name = "slow", driver = "bash", run = "sleep 1", cache = False)
 target(name = "tty", driver = "bash", entrypoint = True, deps = {"s": ":slow"}, run = """
@@ -269,9 +273,9 @@ fn logs_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 /// Run `command` under a shell that holds the terminal open around it, which a
-/// heph leading the session could not, and hand the terminal's settings back
-/// from before and after. `act` gets the terminal while the command runs. Returns
-/// the command's status.
+/// heph leading the session could not. `act` gets the terminal while the command
+/// runs. Asserts that the terminal's settings are the same before and after.
+/// Returns the terminal and the command's status.
 fn run_held(
     dist: &Dist,
     ws: &Workspace,
@@ -314,10 +318,10 @@ fn daemon_pid(pidfile: &std::path::Path) -> anyhow::Result<i32> {
 
 /// Whether `pid` is running: a zombie has already died.
 ///
-/// Asked of the kernel, not of `ps`: a fork and exec of `ps` on a loaded runner
+/// This asks the kernel, not `ps`: a fork and exec of `ps` on a loaded runner
 /// takes long enough that its answer is about a later moment than the caller's.
-/// Waiting on it once failed a test whose process was still there when the test
-/// acted, and gone by the time `ps` looked.
+/// With `ps`, a test fails when its process is there as the test acts, and gone
+/// by the time `ps` looks.
 fn running(pid: i32) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -370,7 +374,7 @@ fn workspace() -> anyhow::Result<Workspace> {
     Ok(ws)
 }
 
-/// The TUI steps aside for the tool: the tool gets the terminal on all three
+/// The TUI pauses for the tool: the tool gets the terminal on all three
 /// fds, and the cursor is visible again once heph exits.
 #[test]
 fn entrypoint_tui_pauses_for_tool() -> anyhow::Result<()> {
@@ -394,8 +398,8 @@ fn answer(pty: &mut Pty, target: &str, key: &[u8]) {
 }
 
 /// An entrypoint's `approval` is answered on the TUI, from the keyboard, before
-/// the tool gets the terminal: what is typed next is the tool's, and what was
-/// piped in never answers. A "no" runs nothing.
+/// the tool gets the terminal. What is typed next goes to the tool, and piped
+/// input never answers. A "no" runs nothing.
 #[test]
 fn approval_is_answered_before_the_tool_gets_the_terminal() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -435,11 +439,11 @@ target(name = "copy", driver = "bash", entrypoint = True, approval = True, run =
     Ok(())
 }
 
-/// The terminal's Ctrl-C is the tool's (N4a): a tool that traps SIGINT and
-/// keeps running sees each press exactly once — the kernel delivers it, and
-/// the relay skips it — heph prints nothing about it and does not exit 130,
-/// and the run ends with the tool's later status. A USR1 sent to heph's pid
-/// under the terminal is relayed, once.
+/// The terminal's Ctrl-C belongs to the tool. A tool that traps SIGINT and keeps
+/// running sees each press exactly once: the kernel delivers it, and the relay
+/// skips it. heph prints nothing about it and does not exit 130, and the run
+/// ends with the tool's later status. A USR1 sent to heph's pid under the
+/// terminal is relayed, once.
 #[test]
 fn entrypoint_ctrl_c_goes_to_tool() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -464,8 +468,8 @@ fn entrypoint_ctrl_c_goes_to_tool() -> anyhow::Result<()> {
 
     pty.send(&[0x03]);
     pty.wait_for("got-int-2", Duration::from_secs(20));
-    // The presses were bytes to the tool's PTY, no signal heph received: the
-    // tool's exit 7 is a failure, 1 (U15), not a cancel.
+    // The presses were bytes to the tool's PTY, and heph received no signal. So
+    // the tool's exit 7 is a failure, which exits 1, and not a cancel.
     assert_eq!(pty.wait_exit(DEADLINE), Ended::Code(1), "{}", pty.seen());
 
     let seen = pty.seen();
@@ -484,15 +488,15 @@ fn entrypoint_ctrl_c_goes_to_tool() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Signals sent with `kill` under `--raw` while heph is the terminal's foreground
-/// (R2), where the tool shares heph's group. A default run has its own session,
-/// so none of this applies to it:
+/// Signals sent with `kill` under `--raw` while heph is the terminal's
+/// foreground, where the tool shares heph's group. In a default run the tool has
+/// its own session, so none of this applies to it:
 /// - a TERM to heph's pid is relayed, exactly once;
-/// - an INT to heph's pid is dropped (X5): in the shared group it cannot be
+/// - an INT to heph's pid is dropped: in the shared group it cannot be
 ///   told apart from the terminal's own, which already reached the tool;
 /// - a TERM to the whole group (`kill -TERM -<pgid>`, `kill 0`) reaches the
-///   tool at least once — from the kernel, and again from the relay, which
-///   cannot tell it from one sent to heph's pid alone (D11).
+///   tool at least once: from the kernel, and again from the relay, which
+///   cannot tell it from one sent to heph's pid alone.
 ///
 /// heph acts on none of them.
 #[test]
@@ -515,7 +519,7 @@ fn entrypoint_kill_under_a_terminal() -> anyhow::Result<()> {
     std::thread::sleep(Duration::from_millis(500));
     assert!(
         !pty.seen().contains("got-int-1"),
-        "an INT to heph's pid under the terminal is dropped (X5)\n{}",
+        "an INT to heph's pid under the terminal is dropped\n{}",
         pty.screen()
     );
 
@@ -552,10 +556,10 @@ fn entrypoint_kill_under_a_terminal() -> anyhow::Result<()> {
 }
 
 /// The supervisor sidecar shares heph's process group, so the terminal's
-/// Ctrl-C reaches it too. It must survive it: after a Ctrl-C the tool keeps
-/// running (it is the tool's), and a `kill -9` of heph then still has a
-/// supervisor to reap the tool (R20's documented way out of a tool that traps
-/// INT and QUIT).
+/// Ctrl-C reaches it too. It must survive: the Ctrl-C belongs to the tool, which
+/// keeps running, and a later `kill -9` of heph needs a supervisor to reap the
+/// tool. That `kill -9` is the documented way to end a tool that traps INT and
+/// QUIT.
 #[test]
 fn supervisor_survives_ctrl_c_and_reaps_after_kill_9() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -582,7 +586,7 @@ fn supervisor_survives_ctrl_c_and_reaps_after_kill_9() -> anyhow::Result<()> {
 }
 
 /// The default run: the tool has a terminal on all three fds, and a tool that
-/// fails makes heph exit 1, whether it exited or died of a signal (U15, U19).
+/// fails makes heph exit 1, whether it exited or died of a signal.
 #[test]
 fn default_run_is_a_tty_with_exit_status() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -613,9 +617,9 @@ fn default_run_forwards_resize() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A Ctrl-C through the PTY: a tool that traps INT sees it, and heph runs on
-/// until the tool says otherwise. The presses are bytes to the tool's PTY, no
-/// signal heph receives, so the tool's exit 7 makes heph exit 1.
+/// A Ctrl-C through the PTY: a tool that traps INT sees it, and heph runs until
+/// the tool exits. The presses are bytes to the tool's PTY, and heph receives no
+/// signal, so the tool's exit 7 makes heph exit 1.
 #[test]
 fn default_run_ctrl_c_reaches_the_tool() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -632,8 +636,8 @@ fn default_run_ctrl_c_reaches_the_tool() -> anyhow::Result<()> {
 }
 
 /// A Ctrl-C through the PTY kills a tool that does not trap INT. heph never
-/// received the signal, so it exits 1, not 130 (U42 (b)), and the line names
-/// the signal that killed the tool.
+/// received the signal, so it exits 1, not 130, and the line names the signal
+/// that killed the tool.
 #[test]
 fn default_run_ctrl_c_killing_the_tool_exits_1_and_names_the_signal() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -654,7 +658,8 @@ fn default_run_ctrl_c_killing_the_tool_exits_1_and_names_the_signal() -> anyhow:
 
 /// The tool is alone in its session, so its group is orphaned and the terminal's
 /// SIGTSTP does nothing to a tool that does not handle it. The line typed after
-/// the Ctrl-Z goes through the same PTY behind it, so its echo is the barrier.
+/// the Ctrl-Z goes through the same PTY, so its echo proves that the Ctrl-Z was
+/// handled.
 #[test]
 fn plain_tool_under_ctrl_z_keeps_running() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -703,9 +708,9 @@ fn tool_handling_sigtstp_sees_it() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A tool that stops itself takes heph with it, and the shell gets the terminal
-/// back: cooked, and showing all the tool wrote before stopping, the switch to
-/// the alternate screen included. `fg` resumes both.
+/// When a tool stops itself, heph stops too, and the shell gets the terminal
+/// back. The terminal is cooked and shows all the tool wrote before it stopped,
+/// the switch to the alternate screen included. `fg` resumes both.
 #[test]
 fn self_sigstop_suspends_and_resumes() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -741,7 +746,7 @@ fn self_sigstop_suspends_and_resumes() -> anyhow::Result<()> {
 
 /// heph leading its session, as under `ssh -t host heph run //x` or `tmux new
 /// heph …`: the parent is not in the session, so no shell there could resume a
-/// stopped heph, and it must not stop. The tool carries on.
+/// stopped heph, and it must not stop. The tool continues.
 #[test]
 fn self_stop_as_session_leader_continues_the_tool() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -755,8 +760,8 @@ fn self_stop_as_session_leader_continues_the_tool() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The tool dies while heph is stopped and cannot reap it. On `fg` the continue
-/// finds nobody and no error comes of it, and the status is the tool's.
+/// The tool dies while heph is stopped and cannot reap it. On `fg` heph continues
+/// a tool that is gone, which is no error, and the status is the tool's.
 #[test]
 fn tool_dies_while_heph_stopped() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -783,7 +788,7 @@ fn tool_dies_while_heph_stopped() -> anyhow::Result<()> {
 
 /// A wrapper sharing heph's group, as `make` or `/bin/sh -c 'heph …; echo after'`
 /// is, never stops with it, so the shell would never see a stop and the prompt
-/// would never come back. heph does not stop, and the wrapper carries on.
+/// would never come back. heph does not stop, and the wrapper continues.
 #[test]
 fn self_stop_under_a_wrapper_continues_the_tool() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -792,7 +797,7 @@ fn self_stop_under_a_wrapper_continues_the_tool() -> anyhow::Result<()> {
     pty.type_line(r#"/bin/sh -c '"$HEPH" run //app:stopper; echo "after=$?="'"#);
     pty.wait_for("about-to-stop", DEADLINE);
     pty.wait_for("resumed-after-fg", SHORT);
-    // The wrapper carried on and saw heph's status: the tool's exit 4 is a
+    // The wrapper continued and saw heph's status: the tool's exit 4 is a
     // failure, 1, whose line names the tool's code.
     pty.wait_for("✗ //app:stopper · exit status: 4", SHORT);
     pty.wait_for("after=1=", SHORT);
@@ -847,8 +852,9 @@ echo "finished-$?-"; read -r _
     Ok(())
 }
 
-/// The window is resized while heph is stopped: nothing can tell the tool yet.
-/// `fg` tells it, once. The USR1 relayed behind it is the barrier for a second.
+/// The window is resized while heph is stopped, when nothing can tell the tool.
+/// After `fg` the tool sees the resize once. The USR1 relayed after it proves
+/// that no second one came.
 #[test]
 fn resize_while_stopped_seen_once() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -961,9 +967,10 @@ fn stop_bg_fg_keeps_the_keyboard() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A TERM to a stopped heph waits like any signal to a stopped process: the
-/// shell's echo proves the window passed with heph still stopped and silent.
-/// After `fg` it is forwarded, once; the USR1 behind it is the barrier.
+/// A TERM to a stopped heph waits, like any signal to a stopped process. The
+/// shell's echo proves that time passed with heph still stopped and silent.
+/// After `fg` heph forwards the TERM once. The USR1 sent after it proves that no
+/// second one came.
 #[test]
 fn term_while_stopped_pending_until_fg() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -998,13 +1005,13 @@ fn term_while_stopped_pending_until_fg() -> anyhow::Result<()> {
 /// The tool has gone and a child of its still holds the PTY. A SIGTSTP then stops
 /// nothing, and the shell sees no stop at all.
 ///
-/// Only Linux has a drain window to send it in, whose barrier is the child's next
-/// line, printed by the pump of a heph still running. On macOS the tool's exit,
-/// as the session leader, revokes the PTY: the master reads EOF within
-/// milliseconds and the child's writes fail with EIO (measured), so heph is
-/// leaving, or gone, when the signal arrives. So macOS proves that a late TSTP
-/// costs nothing (the status stands, no `Stopped`, no wait), and cannot prove that
-/// the signal landed inside a drain.
+/// Only Linux has a drain to send the signal in. There the child's next line
+/// proves that heph still runs, because heph's pump prints it. On macOS the
+/// tool's exit, as the session leader, revokes the PTY: the master reads EOF
+/// within milliseconds and the child's writes fail with EIO (measured). So heph is
+/// leaving, or gone, when the signal arrives. macOS proves that a late TSTP
+/// changes nothing (the same status, no `Stopped`, no wait), and cannot prove
+/// that the signal landed inside a drain.
 #[test]
 fn stop_during_drain_is_ignored() -> anyhow::Result<()> {
     const LIMIT: Duration = Duration::from_secs(20);
@@ -1061,10 +1068,10 @@ fn stop_during_drain_is_ignored() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The terminal is the caller's again after every way out: a normal exit, a
+/// The caller's terminal is restored however the run ends: a normal exit, a
 /// tool's signal death, a TERM or a HUP to heph, and a spawn that failed after
 /// the terminal went raw, whose error prints cooked. A PTY that cannot be opened
-/// fails the run loudly, and the tool never runs without it.
+/// fails the run with an error, and the tool never runs without it.
 #[test]
 fn default_run_restores_the_terminal() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -1109,8 +1116,8 @@ fn default_run_restores_the_terminal() -> anyhow::Result<()> {
     assert!(seen.contains("PTY"), "failed silently\n{seen}");
     assert!(!seen.contains("all-fds-a-tty"), "fell back\n{seen}");
 
-    // The terminal closes under heph: there are no settings left to read, so
-    // what is left to prove is that the run ends and the tool with it.
+    // The terminal closes under heph. There are no settings left to read, so this
+    // proves only that the run and the tool end.
     let mut pty = Pty::spawn(&dist, ws.root(), &["run", "//app:hold"], &[]);
     pty.wait_for("hold-ready", DEADLINE);
     let tool = pty.number_after("tool-pid-");
@@ -1121,8 +1128,8 @@ fn default_run_restores_the_terminal() -> anyhow::Result<()> {
 }
 
 /// heph cannot clean up after `kill -9`. The supervisor reaps the tool, and the
-/// next invocation sweeps the sandbox. Nothing here says the terminal stays raw,
-/// which is only a known cost.
+/// next invocation sweeps the sandbox. The terminal stays raw, a known limit that
+/// this test does not assert.
 #[test]
 fn default_run_sigkill_cleans_up() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -1167,7 +1174,7 @@ fn pty_signal_name(dist: &Dist, ws: &Workspace) -> anyhow::Result<String> {
 }
 
 /// On the PTY a credential the tool echoes prints as is, and nothing keeps a
-/// copy: the host never sees the bytes as anything but bytes for the terminal.
+/// copy: heph only passes the bytes on to the terminal.
 #[test]
 fn default_run_no_log_no_redaction() -> anyhow::Result<()> {
     const SECRET: &str = "not-redacted-e2e-secret";
@@ -1271,9 +1278,9 @@ fn background_run_inherits() -> anyhow::Result<()> {
     assert_eq!(pty.last_status(), 0, "{}", pty.seen());
     assert_eq!(pty.termios(), before, "{}", pty.screen());
 
-    // Under a shell without job control, as `timeout` is then what makes the group.
-    // An interactive shell's job already leads its group, so its `setpgid` changes
-    // nothing and heph stays the foreground there, TUI included.
+    // This needs a shell without job control, where `timeout` makes the group. An
+    // interactive shell's job already leads its group, so the `setpgid` of
+    // `timeout` changes nothing and heph stays the foreground there, TUI included.
     let (timed, status) = run_held(
         &dist,
         &ws,
@@ -1325,8 +1332,8 @@ fn raw_prints_only_the_tool() -> anyhow::Result<()> {
 }
 
 /// Every signal sent to heph, or to heph's group, reaches the tool exactly once,
-/// and a resize once, through the PTY. A USR2 relayed behind each is the barrier
-/// a duplicate would have to beat, and is counted as well.
+/// and a resize once, through the PTY. The test relays a USR2 after each one: a
+/// duplicate would arrive before it. The USR2s are counted as well.
 #[test]
 fn default_run_signals_forwarded_once() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -1380,11 +1387,11 @@ fn default_run_signals_forwarded_once() -> anyhow::Result<()> {
 /// is gone, and it is sleeping well past the deadline.
 ///
 /// The foreground child prints the ready line itself, from a subshell that then
-/// `exec`s the sleep. Printed by bash before `sleep 100`, the line could reach
-/// us before the sleep existed: bash takes the signal itself in that window and
-/// defers its trap until the sleep, which never got it, ends 100s later. That is
-/// what flaked on darwin/arm64, where the fork is slow. The subshell's INT is
-/// back to its default once it runs, so from its line on a signal ends it.
+/// `exec`s the sleep. If bash printed the line before `sleep 100`, it could reach
+/// the test before the sleep exists. bash would take the signal itself, and defer
+/// its trap until the sleep, which never got it, ends 100s later. A slow fork, as
+/// on darwin/arm64, makes that likely. The subshell's INT is back to its default
+/// once it runs, so after its line a signal ends it.
 #[test]
 fn relay_reaches_the_foreground_group() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -1439,8 +1446,8 @@ fn default_run_drain_is_bounded() -> anyhow::Result<()> {
         pty.seen()
     );
     if cfg!(target_os = "linux") {
-        // The limit starts as the run returns, a moment before the tool's pid
-        // could be seen gone.
+        // The limit starts as the run returns, a moment before the test can see
+        // that the tool's pid is gone.
         assert!(
             elapsed + Duration::from_millis(200) >= LIMIT,
             "heph left after {elapsed:?}\n{}",
@@ -1468,10 +1475,10 @@ fn every_line_arrived(pty: &Pty) {
         .find("line-000001")
         .expect("the first line went missing");
     let tail = text.get(start..).unwrap_or_default();
-    // Once a PTY slave's queue fills, XNU emits `\r\r\n` every 4095 bytes. That
-    // was measured on a plain PTY with no heph involved, so on macOS `\r+\n` is
-    // one line ending, up to that rate: a real double translation, on every line,
-    // is far past it. Linux keeps the exact `\r\n`, so it fails there by itself.
+    // Once a PTY slave's queue fills, XNU emits `\r\r\n` every 4095 bytes, as
+    // measured on a plain PTY without heph. So on macOS `\r+\n` is one line ending,
+    // up to that rate. A real double translation, on every line, is far past it.
+    // Linux keeps the exact `\r\n`, so a double translation always fails there.
     let lines: Vec<&str> = if cfg!(target_os = "macos") {
         let doubled = tail.matches("\r\r\n").count();
         let allowed = tail.len() / 4095 + 1;
@@ -1536,16 +1543,14 @@ fn bytes_typed_after_exit_reach_the_shell() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The same while heph is still finishing: the TUI stays down after the tool,
-/// since coming back means reading the terminal. The sandbox the tool filled
-/// takes heph long enough to remove that a resume would have happened, and
-/// taken the line.
+/// The same while heph is still finishing: the TUI does not resume after the
+/// tool, because a resumed TUI reads the terminal. The sandbox the tool filled
+/// takes heph so long to remove that a resumed TUI would take the line.
 ///
-/// How long heph finishes is how long the removal takes, which nothing in the
-/// test controls: on a loaded runner it can end before the test has seen the
-/// tool go. A line typed after heph left tests nothing, so that run is a miss
-/// and the test runs `//app:litter` again; only a line typed while heph was
-/// still there counts, and the test fails if no run catches it.
+/// The test does not control how long the removal takes. On a loaded runner it
+/// can end before the test has seen the tool go. A line typed after heph left
+/// tests nothing, so the test then runs `//app:litter` again. Only a line typed
+/// while heph is still there counts, and the test fails if no run catches it.
 #[test]
 fn bytes_typed_while_heph_finishes_reach_the_shell() -> anyhow::Result<()> {
     const ATTEMPTS: u32 = 5;
@@ -1574,7 +1579,7 @@ fn bytes_typed_while_heph_finishes_reach_the_shell() -> anyhow::Result<()> {
     )
 }
 
-/// The tool closes all of its stdio and carries on: that ends its output, not
+/// The tool closes all of its stdio and keeps running: that ends its output, not
 /// its run. heph waits for it and returns its status.
 #[test]
 fn tool_closes_slave_without_exiting() -> anyhow::Result<()> {
@@ -1683,9 +1688,9 @@ echo "waited=$?="; read -r _
     Ok(())
 }
 
-/// `--raw` on a build target never passes stdin: two runs that differ only in
-/// what they were piped share a cache key, so the second cannot be allowed to get
-/// what the first made of it.
+/// `--raw` on a build target never passes stdin. Two runs that differ only in
+/// their piped input share a cache key, so the second would get what the first
+/// made from its own input.
 #[test]
 fn raw_build_target_gets_no_stdin() -> anyhow::Result<()> {
     use std::io::Write as _;
@@ -1779,8 +1784,8 @@ fn piped_stdin_does_not_reach_a_cached_build() -> anyhow::Result<()> {
 /// What a person types is no input of the cache key either, so the action must
 /// not see it: a `K` typed into this run would be what every later run gets from
 /// the cache. The action reads `/dev/null` instead; only `--shell` gets the
-/// keyboard. The keystrokes go in once the action is at its `cat`, so a wrapper
-/// that still relayed the terminal would hand them straight to it.
+/// keyboard. The test types once the action is at its `cat`, so a wrapper that
+/// relayed the terminal would pass the keys to it.
 #[test]
 fn typed_stdin_does_not_reach_a_cached_build() -> anyhow::Result<()> {
     let dist = Dist::locate();

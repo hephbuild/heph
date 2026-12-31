@@ -1,8 +1,8 @@
 //! The object path of a cache key under each cloud plugin's schemes, pinned
-//! byte for byte: a path that moved would orphan every entry a previous
-//! version wrote. Core's own schemes are pinned beside the engine's golden
-//! remote-cache bytes; these are the plugins', so they are built here through
-//! each plugin crate's own builder.
+//! byte for byte. If a path moves, no later version finds the entries that a
+//! previous version wrote. The schemes of core are pinned beside the engine's
+//! golden remote-cache bytes. The schemes here belong to plugins, so each path
+//! is built through the plugin crate's own builder.
 
 use hplugin::cache_backend::{BackendContext, OpenRequest};
 use hplugin::credential::Material;

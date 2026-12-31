@@ -60,16 +60,14 @@ impl Display for TargetAddr {
 
 /// Split a `[…]` filter list on commas, ignoring commas nested inside `{}`.
 ///
-/// The filter list is comma-separated and its patterns are globs, and glob
-/// alternation is also comma-separated (`src/{a,b}.go`) — so a naive
-/// `split(',')` would tear `{a,b}` into `{a` and `b}`. Neither half compiles as
-/// a glob, so both would degrade to literal matches and silently select
-/// nothing. Tracking brace depth keeps alternation working and costs one
-/// counter.
+/// The patterns of the list are globs, and glob alternation also uses commas
+/// (`src/{a,b}.go`). A plain `split(',')` would split `{a,b}` into `{a` and
+/// `b}`. Neither half compiles as a glob, so both would become literal matches
+/// and silently select nothing.
 ///
-/// Unbalanced braces are left to the glob compiler, which rejects them (and
-/// `PathFilter` then treats the pattern as a literal) — this function only
-/// decides where the commas are.
+/// This function only decides where the commas are. It leaves unbalanced
+/// braces to the glob compiler, which rejects them. `PathFilter` then treats
+/// the pattern as a literal.
 fn split_filters(rest: &str) -> Vec<String> {
     if rest.is_empty() {
         return vec![];
@@ -99,14 +97,10 @@ fn split_filters(rest: &str) -> Vec<String> {
 /// has one.
 ///
 /// A filter list follows the target name, and an address always names its
-/// target after a `:` (`//pkg:name`, `:name`, `./pkg:name`), so a `[` before
+/// target after a `:` (`//pkg:name`, `:name`, `./pkg:name`). So a `[` before
 /// the first `:` is part of the package (`//app/[slug]:page`) and never
 /// opens one. Nor does a `[` escaped with `\`, which is how an fs glob's addr
 /// carries a literal bracket (`//@heph/fs:glob@p=app/\[slug\]/*.txt`).
-///
-/// Every string that had a filter list before still has the same one: only
-/// a `[` the old rule would have refused as unclosed, or split out of an
-/// escaped glob, reads differently.
 fn filter_list_start(v: &str) -> Option<usize> {
     let name_start = v.find(':')?;
     let bracket = unquoted(v).filter(|&(_, b)| b == b'[').last()?.0;
@@ -170,7 +164,7 @@ impl TargetAddr {
 
     pub fn parse(v: &str, base: &PkgBuf) -> anyhow::Result<Self> {
         // Strip optional trailing [filter1,filter2] suffix.
-        // bracket is a byte offset from rfind; '[' is ASCII so split_at is always on a char boundary.
+        // `bracket` is the byte offset of an ASCII `[`: a char boundary.
         let (v, filters) = if let Some(bracket) = filter_list_start(v) {
             let (addr_part, bracket_part) = v.split_at(bracket);
             let rest = bracket_part
@@ -225,7 +219,7 @@ mod tests {
     }
 
     /// A `[` in the package, or an escaped one, never opens a filter list; a
-    /// `[` after the name still does.
+    /// `[` after the name does.
     #[test]
     fn parse_brackets_outside_the_filter_list() {
         let t = TargetAddr::parse("//app/[slug]:page", &base()).unwrap();
@@ -289,8 +283,8 @@ mod tests {
         assert_eq!(t.filters, vec!["**/*.go", "bin/**"]);
     }
 
-    /// Glob alternation is itself comma-separated, so the filter split must be
-    /// brace-aware or `{a,b}` is torn in half and silently matches nothing.
+    /// Glob alternation also uses commas. A filter split that ignores braces
+    /// cuts `{a,b}` in half, and it silently matches nothing.
     #[test]
     fn parse_keeps_brace_alternation_intact() {
         let t = TargetAddr::parse("//foo:bar[src/{a,b}.go,README.md]", &base()).unwrap();
@@ -303,10 +297,9 @@ mod tests {
         assert_eq!(t.filters, vec!["{a,{b,c}}", "d"]);
     }
 
-    /// `param_value_roundtrips_all_parsers`: the `TargetAddr::parse` (deps)
-    /// and `${src://…}` thirds. Each value prints quoted where it must, and
-    /// reads back whole, with and without an output selector and a filter
-    /// list.
+    /// Each value prints quoted where it must. `TargetAddr::parse` (deps) and
+    /// a `${src://…}` reference both read it back whole, with and without an
+    /// output selector and a filter list.
     #[test]
     fn param_value_roundtrips_all_parsers() {
         for v in [
@@ -334,8 +327,8 @@ mod tests {
             for (suffix, output, filters) in [
                 ("", None, vec![]),
                 ("|bin", Some("bin"), vec![]),
-                // A brace in a *filter* still closes a `${src://…}` (it always
-                // has); only a value's braces are quoted.
+                // No filter here has a brace: it would close a `${src://…}`.
+                // Only a value's braces are quoted.
                 ("[a.go,b.go]", None, vec!["a.go", "b.go"]),
                 ("|bin[x]", Some("bin"), vec!["x"]),
             ] {
@@ -404,7 +397,8 @@ pub mod sandbox {
         pub deps: Vec<Dep>,
         pub env: HashMap<String, Env>,
         // Where each entry is in tools/deps, for O(log n) dedup. Derived from
-        // them; not serialized so wire format and hashin bytes are unchanged.
+        // them, so not serialized: neither the wire format nor the hashin
+        // holds them.
         #[serde(skip)]
         tool_keys: BTreeMap<String, usize>,
         #[serde(skip)]
@@ -741,8 +735,8 @@ pub mod sandbox {
         }
 
         /// One entry declared twice does all that either asks for, whichever
-        /// comes first: a hashed one is never hidden by an unhashed one. It
-        /// stays the first in place and id, and what it is noted under.
+        /// comes first: an unhashed one never hides a hashed one. It keeps the
+        /// place and the id of the first, and is noted once.
         #[test]
         fn a_duplicate_adds_what_it_asks_for() {
             let flags = [(true, false), (false, true)];
@@ -826,9 +820,9 @@ pub mod sandbox {
             }
         }
 
-        // Regression: two direct deps each declaring the same transitive tool
-        // produced duplicate `Input`s downstream, which then unpacked twice
-        // and trip EEXIST in pluginexec's symlink loop.
+        // Without the dedup, two direct deps that declare the same transitive
+        // tool give duplicate `Input`s. Those unpack twice, and pluginexec's
+        // symlink loop fails with EEXIST.
         #[test]
         fn merge_sandbox_dedupes_same_tool_across_transitives() {
             let mut sb = Sandbox::default();
@@ -971,20 +965,19 @@ pub mod targetdef {
 
     /// A `RawDef` carried as serialized bytes rather than a concrete value.
     ///
-    /// `RawDef` is serialize-only (erased), which is enough to ship a target def
-    /// out of the process, but a driver's `run`/`apply_transitive` needs its
-    /// concrete config type back. This carrier closes that loop: it holds the
-    /// serialized value and lazily deserializes it into the requested type on
-    /// the first [`TargetDef::def_de`] call, caching the materialized value so a
-    /// `&T` can be handed out (same ergonomics as the in-process downcast path).
+    /// `RawDef` can only be serialized (its type is erased), but a driver's
+    /// `run` and `apply_transitive` need the concrete config type back. This
+    /// type holds the serialized value and deserializes it into the requested
+    /// type on the first [`TargetDef::def_de`] call. It caches the result, so
+    /// that call can return a `&T`, as the in-process downcast does.
     ///
-    /// This is how a `TargetDef` round-trips across the plugin boundary (proto /
-    /// shm / wasm): the host wraps the wire blob in a `RawDefBytes`, and the
-    /// driver reads it with `def_de::<ConcreteDef>()`.
+    /// This is how a `TargetDef` crosses the plugin boundary and comes back:
+    /// the host wraps the blob in a `RawDefBytes`, and the driver reads it with
+    /// `def_de::<ConcreteDef>()`.
     ///
-    /// The blob is kept as the validated JSON text it arrived as: the host
-    /// never looks inside a driver's def, only carries it, so building a value
-    /// tree for it would be work nobody reads.
+    /// The blob stays the validated JSON text it arrived as. The host only
+    /// carries a driver's def and never looks inside it, so nothing would read
+    /// a value tree built from it.
     pub struct RawDefBytes {
         json: Box<serde_json::value::RawValue>,
         cell: std::sync::OnceLock<Box<dyn Any + Send + Sync>>,
@@ -1010,10 +1003,10 @@ pub mod targetdef {
             T: serde::de::DeserializeOwned + Send + Sync + 'static,
         {
             let boxed = self.cell.get_or_init(|| {
-                // Through a `Value`, as the carrier deserialized before it held
-                // text: serde_json's `arbitrary_precision`, which the starlark
-                // fork enables workspace-wide, hands numbers to a type from a
-                // `Value` and from text by different paths.
+                // Through a `Value`, not straight from the text. With serde_json's
+                // `arbitrary_precision`, which the starlark fork enables for the
+                // whole workspace, a type receives numbers from a `Value` and
+                // from text by different paths.
                 let v: T = serde_json::from_str::<serde_json::Value>(self.json.get())
                     .and_then(serde_json::from_value)
                     .expect("RawDefBytes: deserialize into requested raw_def type");
@@ -1026,10 +1019,10 @@ pub mod targetdef {
     }
 
     // Serialize as the wrapped value, so re-serializing a round-tripped
-    // `TargetDef` yields the original value. It goes through a `Value` so
-    // object keys come out sorted, as they always have for a round-tripped def
-    // (`inspect def`): this is the display path. Forwarding the blob across the
-    // seam copies [`RawDefBytes::json`] instead.
+    // `TargetDef` yields the original value. This is the display path
+    // (`inspect def`): it goes through a `Value` so object keys come out
+    // sorted. Forwarding the blob to a plugin copies [`RawDefBytes::json`]
+    // instead.
     impl serde::Serialize for RawDefBytes {
         fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
             serde_json::from_str::<serde_json::Value>(self.json.get())
@@ -1042,7 +1035,7 @@ pub mod targetdef {
     ///
     /// `enabled` gates local caching; `remote_enabled` gates the remote cache
     /// (only meaningful when `enabled`). `history` is how many cache revisions
-    /// (distinct input hashes) to retain for this target — GC trims older ones.
+    /// (distinct input hashes) to retain for this target: GC trims older ones.
     /// `max_age_local` bounds how old a local entry may be and still hit (see
     /// [`MaxAgeLocal`](super::MaxAgeLocal)); none of it reaches any hash.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1051,8 +1044,7 @@ pub mod targetdef {
         pub enabled: bool,
         pub remote_enabled: bool,
         pub history: u32,
-        /// Absent from `inspect def` when unset, so a def without one prints
-        /// as it always has.
+        /// Absent from `inspect def` when unset.
         #[serde(rename = "max_age_local_ms", skip_serializing_if = "Option::is_none")]
         pub max_age_local: Option<super::MaxAgeLocal>,
         /// What the target's dependents are keyed on. Read it through
@@ -1129,10 +1121,10 @@ pub mod targetdef {
         }
 
         /// Whether the remote cache may be read or written for this target:
-        /// `remote_enabled`, and no `max_age_local` (D17). The remote keeps no
-        /// write time, so a remote hit could hand back an entry older than the
-        /// max age. The one predicate the engine asks; `remote_enabled` alone
-        /// is what the driver declared.
+        /// `remote_enabled`, and no `max_age_local`. The remote keeps no write
+        /// time, so a remote hit could give back an entry older than the max
+        /// age. The engine asks only this function; `remote_enabled` alone is
+        /// what the driver declared.
         pub fn remote(&self) -> bool {
             self.remote_enabled && self.max_age_local.is_none()
         }
@@ -1141,9 +1133,9 @@ pub mod targetdef {
     /// What an entrypoint target declares to the engine: the one thing the
     /// engine needs to know about it beyond the def ([`TargetDef::entrypoint`]).
     ///
-    /// `#[non_exhaustive]` in a plugin author's build: built with
-    /// [`Entrypoint::new`] there, so a later field is not a source break for
-    /// every declaring driver.
+    /// `#[non_exhaustive]` in a plugin author's build, so a driver there builds
+    /// it with [`Entrypoint::new`]. A new field then does not break the source
+    /// of every declaring driver.
     // `Hash` covers `offers_pty`, which is no part of what a driver may hash: it
     // says what the driver's code can do, not what the target is. A def hash takes
     // the fields it means, by name, and never this whole struct.
@@ -1219,18 +1211,18 @@ pub mod targetdef {
         /// passing run collects nothing from it, and what a failure keeps goes
         /// to the failure slot, never into a cache entry. A driver keeps it off
         /// its own def (and its def hash) and never merges it into
-        /// [`outputs`](Self::outputs). Crosses the plugin ABI as
-        /// `pb::TargetDef.failure_outputs` (since 0.21.0); a def from an older
-        /// plugin decodes empty. Skipped when empty, so `inspect def --json`
-        /// of every other target is unchanged.
+        /// [`outputs`](Self::outputs). It crosses the plugin ABI as
+        /// `pb::TargetDef.failure_outputs`; a def from a plugin that predates
+        /// the field decodes empty. `inspect def --json` leaves it out when
+        /// empty.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         pub failure_outputs: Vec<FailureOutput>,
         pub support_files: Vec<path::Path>,
         pub cache: CacheConfig,
         /// `Some` when the target is an entrypoint (`entrypoint = True` on
-        /// exec/bash, or any driver's equivalent): it is *invoked* in the
-        /// caller's world, never built. The engine reads this, not the
-        /// driver's name: it forces `cache` off, refuses the target as anyone's
+        /// exec/bash, or any driver's equivalent): it is *invoked* in its
+        /// caller's place, never built. The engine reads this, not the
+        /// driver's name. It forces `cache` off, refuses the target as anyone's
         /// input or as one of a selection, refuses undeclared args before any
         /// dep builds, and resolves the run's cwd from
         /// [`workdir`](Entrypoint::workdir).
@@ -1238,14 +1230,14 @@ pub mod targetdef {
         /// Set by the declaring driver's `parse`. It crosses the plugin ABI
         /// (`pb::TargetDef.entrypoint`); a def from a plugin that predates the
         /// field decodes to `None`, so it is never an entrypoint and never
-        /// receives [`RunOptions`](super::RunOptions). Skipped when `None`, so
-        /// `inspect def --json` of every other target is unchanged.
+        /// receives [`RunOptions`](super::RunOptions). `inspect def --json`
+        /// leaves it out when `None`.
         ///
-        /// Concurrency (N10): an entrypoint's `run` may be called many times
-        /// at once for the same addr — two terminals running the same tool —
-        /// each with a `sandbox_dir` of its own, and with no execute lock
+        /// Concurrency: an entrypoint's `run` may be called many times at once
+        /// for the same addr, as when two terminals run the same tool. Each
+        /// call has a `sandbox_dir` of its own, and no execute lock is held
         /// around it. A declaring driver keeps per-run state inside that
-        /// `sandbox_dir`; anything it keys by addr outside it (a fixed scratch
+        /// `sandbox_dir`. Anything it keys by addr outside it (a fixed scratch
         /// path, a pid file, a per-addr lock held for the run) breaks
         /// concurrent invocations.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1260,10 +1252,9 @@ pub mod targetdef {
         /// Set by the driver's `parse` from the `resources` config key through
         /// [`Resources::from_config`](super::Resources::from_config). **Never
         /// part of a def hash**: a target's outputs must not depend on what it
-        /// reserved. Crosses the plugin ABI as `pb::TargetDef.resources`
-        /// (since 0.17.4); a def from an older plugin decodes empty. Skipped
-        /// when empty, so `inspect def --json` of every other target is
-        /// unchanged.
+        /// reserved. It crosses the plugin ABI as
+        /// `pb::TargetDef.resources`; a def from a plugin that predates the
+        /// field decodes empty. `inspect def --json` leaves it out when empty.
         #[serde(skip_serializing_if = "super::Resources::is_empty")]
         pub resources: super::Resources,
         /// [`resources`](Self::resources) parsed against the configured pool
@@ -1276,29 +1267,28 @@ pub mod targetdef {
         /// called. `None` is no limit.
         ///
         /// Set by the driver's `parse` from the `timeout` config key (a
-        /// `timeout: Option<Timeout>` field on its spec); **enforced by the
-        /// engine**, never by the driver: past it the engine cancels the run's
-        /// token, waits a grace period, then abandons the run and fails the
-        /// target. **Never part of a def hash**: a limit does not change what a
-        /// run that finishes within it produces. Crosses the plugin ABI as
-        /// `pb::TargetDef.timeout_ms` (since 0.19.1); a def from an older
-        /// plugin decodes to `None`. Serialized as `timeout_ms`, exact, like
-        /// the wire; skipped when `None`, so `inspect def --json` of every
-        /// other target is unchanged.
+        /// `timeout: Option<Timeout>` field on its spec). **The engine enforces
+        /// it**, never the driver: past it the engine cancels the run's token,
+        /// waits a grace period, then abandons the run and fails the target.
+        /// **Never part of a def hash**: a limit does not change what a run
+        /// that finishes within it produces. It crosses the plugin ABI as
+        /// `pb::TargetDef.timeout_ms`; a def from a plugin that predates
+        /// the field decodes to `None`. Serialized as `timeout_ms`, exact, as
+        /// the protocol does. `inspect def --json` leaves it out when `None`.
         #[serde(rename = "timeout_ms", skip_serializing_if = "Option::is_none")]
         pub timeout: Option<super::Timeout>,
-        /// The driver's word, for this target, that a `${word://…}` in its
-        /// options with a word heph does not know is a mistake: heph then
-        /// refuses the target once it is parsed, before anything runs. `false`
-        /// leaves such a one as text.
+        /// The driver declares, for this target, that a `${word://…}` in its
+        /// options with a word heph does not know is a mistake. heph then
+        /// refuses the target once it is parsed, before anything runs. With
+        /// `false`, heph leaves such a reference as text.
         ///
-        /// Set by the driver's `parse`, and only heard there: what
-        /// `apply_transitive` says of it is not. For a driver whose run cannot
-        /// mean anything else by that text, as a shell's cannot.
+        /// Set by the driver's `parse`; heph ignores the value that
+        /// `apply_transitive` returns. It is for a driver whose run cannot mean
+        /// anything else by that text, such as one that runs a shell.
         /// `docs/DEFERRED_VALUES.md` has the rule. **Never part of a def
         /// hash**: it only refuses. The older plugin interface does not carry
-        /// it, so a def from there decodes to `false`. Skipped when `false`,
-        /// so `inspect def --json` of every other target is unchanged.
+        /// it, so a def from there decodes to `false`. `inspect def --json`
+        /// leaves it out when `false`.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         pub strict_references: bool,
     }
@@ -1412,9 +1402,9 @@ pub mod targetdef {
             self
         }
 
-        /// The one answer to "what are this target's dependents keyed on?"
-        /// (D1). Every place that makes a key asks it, so a run, a hit and a
-        /// target that never ran on this machine give the same key (H2).
+        /// What this target's dependents are keyed on. Every place that makes a
+        /// key asks this function, so a run, a hit and a target that never ran
+        /// on this machine give the same key.
         pub fn dependents_key(&self) -> DependentsKey {
             self.cache.dependents_key
         }
@@ -1444,22 +1434,21 @@ pub mod targetdef {
         }
 
         pub fn def<T: 'static>(&self) -> &T {
-            // Deref to `&dyn RawDef` before `as_any`: on a bare `self.raw_def`
-            // (an `Arc<dyn RawDef>`), method resolution would pick the blanket
-            // `RawDef` impl for `Arc<dyn RawDef>` itself (which now matches, since
-            // `dyn RawDef: Serialize`), returning the Arc's own type rather than
-            // dynamically dispatching to the stored value.
+            // Deref to `&dyn RawDef` before `as_any`. The blanket `RawDef` impl
+            // also covers `Arc<dyn RawDef>` itself, since `dyn RawDef: Serialize`.
+            // On a bare `self.raw_def`, method resolution would pick that impl
+            // and return the Arc's own type, not the stored value's.
             RawDef::as_any(self.raw_def.as_ref())
                 .downcast_ref::<T>()
                 .expect("TargetDef raw_def type mismatch: wrong type T requested")
         }
 
-        /// Like [`def`](Self::def), but also works when the raw_def crossed a
-        /// process boundary and arrived as a serialized [`RawDefBytes`]: it
-        /// downcasts the concrete value in-process (zero cost), or deserializes
-        /// the carried blob into `T` on first use (cached). Remote-capable
-        /// drivers read their config with this instead of `def`, and their
-        /// def type must be `Serialize + DeserializeOwned`.
+        /// Like [`def`](Self::def), but also works when the raw_def crossed the
+        /// plugin boundary and arrived as a serialized [`RawDefBytes`]. It
+        /// downcasts an in-process value at no cost, or deserializes the blob
+        /// into `T` on first use and caches it. A driver that can run in a
+        /// plugin reads its config with this instead of `def`, and its def type
+        /// must be `Serialize + DeserializeOwned`.
         pub fn def_de<T>(&self) -> &T
         where
             T: serde::de::DeserializeOwned + Send + Sync + 'static,
@@ -1559,8 +1548,7 @@ pub mod targetdef {
 
         #[test]
         fn raw_def_bytes_serializes_with_sorted_keys() {
-            // `inspect def` prints a round-tripped def with sorted keys, as it
-            // did when the carrier held a `Value`.
+            // `inspect def` prints a round-tripped def with sorted keys.
             let raw =
                 RawDefBytes::from_json_slice(br#"{"z": 1, "a": {"y": 2, "b": 3}}"#).expect("wrap");
             assert_eq!(
@@ -1577,11 +1565,10 @@ pub mod targetdef {
         }
     }
 
-    /// Input annotation on an [`InputMode::Tool`] input: text the engine
-    /// appends to the error it fails the consumer with when the tool does not
-    /// produce exactly one file. It lets a consumer that knows how its tools
-    /// are declared say how to fix one, since the engine's own advice is
-    /// generic.
+    /// Input annotation on an [`InputMode::Tool`] input. When the tool does not
+    /// produce exactly one file, the engine fails the consumer and appends this
+    /// text to the error. The engine's own advice is generic; a consumer that
+    /// knows how its tools are declared can say how to fix one.
     ///
     /// The text is diagnostic, so it is **off every hash**: [`Input`]'s
     /// [`Hash`] leaves this key out, so changing the wording re-keys nothing.
@@ -1670,16 +1657,17 @@ pub mod targetdef {
         /// field for it, and refuses a def that names an input rather than
         /// drop the name.
         ///
-        /// Hashed and serialized **only when non-empty**, so a def that
-        /// names no dep hashes and serializes byte-for-byte as before the
-        /// field existed.
+        /// Hashed and serialized **only when non-empty**. A def that names no
+        /// dep then has the same bytes and hash as in a heph that predates the
+        /// field, so recorded keys stay valid.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub dep_name: String,
     }
 
-    /// Every field but [`Input::origin`], in declaration order: the bytes the
-    /// derived impl wrote before that field existed, so no def hash moved.
-    /// Destructured, so a new field must decide here whether it reaches one.
+    /// Every field but [`Input::origin`], in declaration order: the bytes a
+    /// derived impl writes without that field. Recorded def hashes hold these
+    /// bytes, so they must not change. Destructured, so whoever adds a field
+    /// must decide here whether it reaches a hash.
     impl std::hash::Hash for Input {
         fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
             let Self {
@@ -1697,7 +1685,8 @@ pub mod targetdef {
             origin_id.hash(state);
             // Every annotation but the diagnostic tool hint. This writes what
             // `BTreeMap`'s own impl writes (the length, then each pair in key
-            // order), so a map without the hint hashes as it always did.
+            // order), so a map without the hint has the hash of the plain map,
+            // which recorded def hashes hold.
             let kept = annotations
                 .iter()
                 .filter(|(key, _)| key.as_str() != TOOL_HINT_ANNOTATION);
@@ -1707,10 +1696,10 @@ pub mod targetdef {
             }
             hashed.hash(state);
             runtime.hash(state);
-            // Only a named dep writes anything here, so an unnamed one hashes
-            // as it did before the field existed. The tag starts with a NUL,
-            // which no `Addr` hash (the next element of a stream of inputs)
-            // can start with, so the stream stays unambiguous.
+            // Only a named dep writes anything here, so an unnamed one keeps
+            // the hash that a heph without this field recorded. The tag starts
+            // with a NUL, which no `Addr` hash (the next element of a stream of
+            // inputs) can start with, so the stream stays unambiguous.
             if !dep_name.is_empty() {
                 state.write(DEP_NAME_HASH_TAG);
                 dep_name.hash(state);
@@ -1763,8 +1752,8 @@ pub mod targetdef {
     }
 
     /// Where a target declared one of its inputs: the option it is listed in,
-    /// or the deferred reference it came from. Display only — what a failure
-    /// of the input says the author wrote — never part of a hash.
+    /// or the deferred reference it came from. A failure of the input shows it
+    /// as what the author wrote. Never part of a hash.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub enum InputOrigin {
@@ -1791,10 +1780,10 @@ pub mod targetdef {
         /// `runner`: the exec runner the target's command runs inside, named
         /// on the target or by the driver's workspace-wide `runner:` option.
         ///
-        /// The one origin the host reads for more than a failure's text: a
-        /// run whose presented credential files qualify for a rewrite
-        /// resolves its `Runner` inputs to tell whether the target will see
-        /// one (`docs/EXEC_RUNNERS.md`, R-E3). Still never part of a hash.
+        /// The host reads this origin for more than a failure's text. A run
+        /// whose presented credential files qualify for a rewrite resolves its
+        /// `Runner` inputs to tell whether the target will see one. See
+        /// `docs/EXEC_RUNNERS.md`. Still never part of a hash.
         Runner,
         /// A `${runtime_read://…}` reference in the target's config: read at
         /// run like `${read://…}`, but never hashed.
@@ -1829,10 +1818,10 @@ pub mod targetdef {
 
         /// The option of the declaring call the input is listed in, as the
         /// call spells it: what a diagnostic about the input points at.
-        /// `None` when it names no option (a `${read://}`, `${runtime_read://}`
-        /// or `${src://}` reference sits in whatever config field holds it, and
-        /// an input whose builder did not say has none), and the diagnostic
-        /// points at the call.
+        /// `None` when it names no option, and the diagnostic then points at
+        /// the call. A `${read://}`, `${runtime_read://}` or `${src://}`
+        /// reference can be in any config field, so it names none. Nor does an
+        /// input whose builder did not say.
         pub fn field(self) -> Option<&'static str> {
             match self {
                 Self::Unspecified | Self::Read | Self::RuntimeRead | Self::Src | Self::Driver => {
@@ -1934,9 +1923,9 @@ pub mod targetdef {
         ///
         /// `Glob` is pattern text in the dialect of the `glob` crate, which
         /// the output collector compiles: `?`, `*`, `**` as a whole
-        /// component, `[...]` / `[!...]`, and no backslash escape. Any
-        /// literal part of it — the package directory above all — goes in
-        /// through [`escape_glob_literal`], or a package like `app/[slug]`
+        /// component, `[...]` / `[!...]`, and no backslash escape. Pass every
+        /// literal part of it, the package directory included, through
+        /// [`escape_glob_literal`]. Otherwise a package like `app/[slug]`
         /// reads as a character class and the pattern matches nothing.
         ///
         /// That dialect binds the globs the collector expands (`collect:
@@ -1966,7 +1955,7 @@ pub mod targetdef {
 
         /// The character an [`escape_glob_literal`] class at the start of
         /// `pattern` stands for: `[[]`, `[]]`, `[*]` or `[?]`, each three
-        /// bytes long. `None` for anything else, a real class included —
+        /// bytes long. `None` for anything else, a real class included:
         /// `[[x]` and `[!]]` are patterns, not escapes.
         pub fn glob_literal_escape_at(pattern: &str) -> Option<char> {
             match pattern.as_bytes() {
@@ -2038,9 +2027,9 @@ pub mod targetdef {
             }
         }
 
-        /// Spelled as the unit variants it had before `InPlace` carried a
-        /// field, so `inspect def --json` keeps saying `"InPlace"` for exec's
-        /// `in_place`; `in_place_on_success` is `"InPlaceOnSuccess"`.
+        /// Spelled as unit variants, because readers of `inspect def --json`
+        /// expect the plain string `"InPlace"` for exec's `in_place`.
+        /// `in_place_on_success` is `"InPlaceOnSuccess"`.
         impl Serialize for CodegenMode {
             fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
                 let (index, name) = match self {
@@ -2152,12 +2141,13 @@ pub enum InputHash {
     /// It isn't: the input's target has `cache.key_on = "inputs"`, so the key
     /// of the target that runs covers this text in the hash's place, and two
     /// contents can have one key. What is ordered by the hash is ordered by
-    /// this instead. It is no hash of the content, and no driver's to use.
+    /// this instead. It is not a hash of the content, and a driver must not
+    /// use it.
     KeyedOnInputs(std::sync::Arc<str>),
     /// It isn't: the target that runs doesn't hash the input
     /// (`Input.hashed`), so its key says nothing of it.
     Unhashed,
-    /// It isn't, as a plugin sees it: heph sent none, and not why.
+    /// It isn't, as a plugin sees it: heph sent no hash, and not the reason.
     NotSent,
 }
 
@@ -2257,11 +2247,11 @@ pub mod outputartifact {
         /// When true, `source_path` is a durable workspace source file (not a
         /// sandbox-produced output) and is safe to reference by path for the
         /// whole build. The engine's local-cache write skips tar-packing such
-        /// an artifact on the *uncached* (tmp) path and reads the source
-        /// directly on consume — see [`Engine::cache_locally`]. Only set by
-        /// source providers (e.g. `@heph/fs:file`); a driver whose output lives
-        /// in a sandbox that is cleaned after caching MUST leave this false, or
-        /// the path dangles before the consumer reads it.
+        /// an artifact on the *uncached* (tmp) path, and a consumer reads the
+        /// source directly: see [`Engine::cache_locally`]. Only set by source
+        /// providers (e.g. `@heph/fs:file`). A driver whose output lives in a
+        /// sandbox that is cleaned after caching MUST leave this false, or the
+        /// file is gone before the consumer reads it.
         ///
         /// [`Engine::cache_locally`]: ../../../../engine/index.html
         pub passthrough: bool,
@@ -2310,7 +2300,7 @@ pub mod outputartifact {
     }
 
     impl ContentPath {
-        /// A file the engine may consume — see [`ContentPath::owned`].
+        /// A file the engine may consume: see [`ContentPath::owned`].
         pub fn owned(path: impl Into<String>) -> Self {
             Self {
                 path: path.into(),
@@ -2328,16 +2318,16 @@ pub mod outputartifact {
     }
 
     /// A zero-copy, path-rewritten view over an artifact the driver received as
-    /// an *input* — see [`hcore::hartifactcontent::view`].
+    /// an *input*: see [`hcore::hartifactcontent::view`].
     ///
     /// This is how a target relocates or filters another target's outputs
     /// without copying them: no sandbox, no subprocess, and no second copy of
-    /// the bytes in the cache. The producing target must declare itself
-    /// uncacheable, because the view owns no durable bytes of its own — it
-    /// borrows its source's, exactly as [`ContentFile::passthrough`] borrows a
-    /// workspace file's. The engine enforces nothing here; a driver that
-    /// returns a view from a *cacheable* target would have it packed and
-    /// stored, which is merely wasteful, not wrong.
+    /// the bytes in the cache. The target that returns it must declare itself
+    /// uncacheable, because the view has no durable bytes of its own. It
+    /// borrows those of its source, as [`ContentFile::passthrough`] borrows
+    /// those of a workspace file. The engine does not enforce this: it packs
+    /// and stores a view from a *cacheable* target, which is wasteful but not
+    /// wrong.
     ///
     /// Host-only: a view holds a live `Arc<dyn Content>` into the host's cache,
     /// so it cannot cross the plugin ABI (see
@@ -2441,8 +2431,8 @@ pub mod outputartifact {
                     },
                 }))),
                 Content::File(file) => Box::new(std::iter::once((|| {
-                    // Opened once and `fstat`ed, rather than a `stat` by path
-                    // plus an open — one path resolution, not two.
+                    // An open and an `fstat` resolve the path once; a `stat`
+                    // by path and an open resolve it twice.
                     let f = File::open(&file.source_path)?;
                     let size = f.metadata()?.len();
                     Ok(WalkEntry {
@@ -2498,14 +2488,14 @@ pub mod outputartifact {
 
 /// A scratch cache the host has resolved, locked and created for this run.
 ///
-/// The driver's job is only to place it and announce it: symlink `path` (relative
-/// to the target's cwd) at `dir`, and set `env` to `dir`. Everything else — which
-/// declaration this came from, how the slot was keyed, which lock is held — is the
-/// host's, and deliberately not visible here.
+/// The driver only symlinks `path` (relative to the target's cwd) to `dir`, and
+/// sets `env` to `dir`. The host handles the rest, which is deliberately not
+/// visible here: which declaration this came from, how the slot was keyed, and
+/// which lock is held.
 ///
-/// `dir` is the *canonical* slot path, not the in-sandbox mount, and that is the
-/// point: tools bake absolute paths into their cache entries, so every consumer
-/// must see one stable string for the same cache or it is present and inert.
+/// `dir` is the *canonical* slot path, not the mount in the sandbox. Tools write
+/// absolute paths into their cache entries, so every consumer must see the same
+/// string for the same cache. Otherwise the cache is there but never hits.
 #[derive(Clone, Debug)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ScratchMount {
@@ -2540,30 +2530,27 @@ impl ScratchMount {
 
 /// The largest a single presented environment value may be.
 ///
-/// Environment values *are* the material — a token a tool reads from its
-/// environment has nowhere else to live — so unlike a presentation file they
-/// cross inline. That makes them the one place a credential can push against
-/// `execve`'s `ARG_MAX`, so the bound is stated here rather than discovered as a
-/// spawn failure. Anything larger is a `files` presentation, which is also the
-/// right shape for it: a 32 KiB credential is a document, not a token.
+/// An environment value holds the material itself, unlike a presentation file,
+/// which is passed by path. So it counts towards `execve`'s `ARG_MAX`. Without
+/// this limit, a value that is too large shows up only as a spawn failure.
+/// Present anything larger with `files`.
 ///
-/// Generous next to every real credential (a session token is a few kilobytes, a
-/// JWT rarely more) and small next to the smallest `ARG_MAX` on any supported
-/// target.
+/// The limit is far above every real credential (a session token is a few
+/// kilobytes, a JWT rarely more) and far below the smallest `ARG_MAX` on any
+/// supported target.
 pub const CREDENTIAL_ENV_MAX_BYTES: usize = 32 * 1024;
 
 /// A credential the host resolved, acquired and materialized for this run.
 ///
-/// Deliberately the *smallest* thing that can carry an identity. The material
-/// itself, the chain that produced it, which source won and when it expires are
-/// all the host's and are not visible here — a driver's job is to hand its child
-/// an environment, not to understand an identity.
+/// It deliberately holds as little as possible. The chain that produced the
+/// credential, which source won and when it expires stay with the host: a driver
+/// only gives its child an environment.
 ///
-/// Presentation **files** are not in this type at all: the host wrote them under
-/// the run's `sandbox_dir` at `0600` and deletes them when the run ends whatever
-/// its outcome, and the `env` templates that point at them already carry their
-/// paths. So a driver that does nothing but apply `env` and `path_prefix` is a
-/// complete implementation.
+/// Presentation **files** are not in this type. The host wrote them under the
+/// run's `sandbox_dir` at `0600`, and deletes them when the run ends, whatever
+/// its outcome. The `env` values that point at them already hold their paths. So
+/// a driver that only applies `env` and `path_prefix` is a complete
+/// implementation.
 ///
 /// `Debug` is hand-written: of `env` it shows the names, of `redact` how many
 /// there are, and never a value.
@@ -2573,11 +2560,10 @@ pub struct CredentialMount {
     /// The declaring target, for diagnostics.
     pub addr: Addr,
     /// Runtime environment for the target. Never hashed and never `pass_env`, so
-    /// it cannot reach a def hash by construction.
+    /// it cannot reach a def hash.
     pub env: std::collections::BTreeMap<String, String>,
     /// Directories to put on `PATH` right after the target's own tools, so a
-    /// declared tool of the same name wins (D20), and ahead of everything
-    /// else.
+    /// declared tool of the same name wins, and ahead of everything else.
     ///
     /// Only a credential-helper protocol that resolves its helper by
     /// executable name needs this: nothing else would find a credential's
@@ -2587,14 +2573,12 @@ pub struct CredentialMount {
     pub path_prefix: Vec<std::path::PathBuf>,
     /// Every material value this target's output must be scrubbed of.
     ///
-    /// Redaction belongs at the **output tee**, before bytes reach disk — not at
-    /// render. The captured log is packed into the cache as an artifact and
-    /// lifted into the failure event, the JSON output and the CI report, so
-    /// redacting where it is displayed misses everything that matters.
+    /// Redact at the **output tee**, before bytes reach disk, not where the log
+    /// is displayed. The captured log is packed into the cache as an artifact,
+    /// and copied into the failure event, the JSON output and the CI report.
     ///
-    /// Best-effort by construction: a short secret cannot be scrubbed without
-    /// corrupting ordinary output, so [`REDACT_MIN_LEN`] is a floor and is
-    /// documented rather than hidden.
+    /// Best effort: a value shorter than [`REDACT_MIN_LEN`] is not scrubbed,
+    /// because that would corrupt ordinary output.
     pub redact: Vec<String>,
     /// This credential's own netrc file, holding only its entries, when it
     /// presents as `heph.auth.netrc`.
@@ -2645,15 +2629,12 @@ mod credential_mount_tests {
 
 /// The shortest material value worth scrubbing from a target's output.
 ///
-/// Redaction is a substring replacement over a byte stream, so a short secret
-/// cannot be redacted without corrupting output that merely happens to contain
-/// those bytes — `"1"` would rewrite every number a build prints. Eight
-/// characters is short enough to cover every real token and long enough that a
-/// collision with ordinary output is vanishingly unlikely.
+/// Redaction replaces substrings in a byte stream, so redacting a short secret
+/// also corrupts ordinary output that contains the same bytes: `"1"` would
+/// rewrite every number a build prints. Eight bytes is short enough to cover
+/// every real token, and long enough that ordinary output almost never matches.
 ///
-/// This is a stated limit, not a hidden one: a credential whose material is
-/// shorter than this is **not** redacted, and that must be said out loud rather
-/// than left for someone to discover in a log.
+/// A credential whose material is shorter than this is **not** redacted.
 pub const REDACT_MIN_LEN: usize = 8;
 
 /// How long a target's run may take: the `timeout` attribute, e.g.
@@ -2792,8 +2773,8 @@ impl MaxAgeLocal {
     }
 
     /// Read a `max_age_local` value: a duration string (`"1h"`, `"24h"`,
-    /// `"1h30m"`) or a whole number of seconds above zero — the grammar of
-    /// every duration heph reads ([`hcore::units::parse_duration`]).
+    /// `"1h30m"`) or a whole number of seconds above zero. This is the grammar
+    /// of every duration heph reads ([`hcore::units::parse_duration`]).
     pub fn from_value(v: &Value) -> anyhow::Result<Self> {
         let d = match v {
             Value::String(s) => hcore::units::parse_duration(s)
@@ -2830,11 +2811,10 @@ impl Serialize for MaxAgeLocal {
 /// What a target declares it reserves from the engine's resource pools, **as
 /// written**: each declared pool's amount as text (`"0.5"`, `"2G"`, `"1"`).
 ///
-/// A pool's unit lives in the engine's config, which a driver never sees, so
-/// a driver only checks the shape (a dict of pool name to a number or a
-/// string) and the engine parses each amount against its pool's unit when it
-/// links the def ([`parse`](Self::parse) → [`Demand`]), where an error still
-/// names the target.
+/// A pool's unit is in the engine's config, which a driver never sees. So a
+/// driver only checks the shape: a dict of pool name to a number or a string.
+/// The engine parses each amount against its pool's unit when it links the def
+/// ([`parse`](Self::parse) → [`Demand`]), where an error still names the target.
 ///
 /// A driver builds it with [`from_config`](Self::from_config) in its `parse`
 /// and sets [`TargetDef::resources`](targetdef::TargetDef::resources). A
@@ -2983,7 +2963,7 @@ impl Resources {
 
     /// `self`, with `amount` (as written) of `pool` when the target did not
     /// declare `pool` itself: the driver advertising what its targets cost.
-    /// The target's own declaration wins. The entry is an ordinary one — it
+    /// The target's own declaration wins. The entry is an ordinary one: it
     /// crosses the plugin ABI, shows in `heph inspect def` and, like every
     /// declaration, is never hashed. Fails when it would be the
     /// [`MAX_POOLS`](Self::MAX_POOLS)+1th pool.
@@ -3073,8 +3053,8 @@ impl Demand {
     }
 
     /// What the target reserves from `pool`: the declared amount, else the
-    /// default — [`Resources::DEFAULT_CPU_MICROS`] for `cpu`, 0 for every
-    /// other pool.
+    /// default ([`Resources::DEFAULT_CPU_MICROS`] for `cpu`, 0 for every other
+    /// pool).
     pub fn amount(&self, pool: &str) -> u64 {
         match self.declared(pool) {
             Some(n) => n,
@@ -3173,7 +3153,7 @@ fn check_float(f: f64) -> anyhow::Result<()> {
 ///
 /// Advisory: heph reports it, nothing enforces it. A target's outputs must not
 /// depend on it, and it never reaches a hash. Crosses the plugin ABI as
-/// `pb::ManagedRunRequest.allotment` (since 0.17.4).
+/// `pb::RunRequest.allotment`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Allotment(std::collections::BTreeMap<String, String>);
 
@@ -3194,13 +3174,14 @@ impl Allotment {
     }
 
     /// The value of the claimed `${resource:<pool>}` `r` for the run `target`
-    /// was granted `allotment`: the pool's rendered amount, or — for a pool
-    /// the run was granted none of, which the engine's link-time check limits
-    /// to names that are no pool — `r`'s own text, untouched.
+    /// was granted `allotment`: the pool's rendered amount. For a pool the run
+    /// was granted none of, it is `r`'s own text, unchanged. The engine's check
+    /// at link lets that happen only for a name that is no pool.
     ///
-    /// The one resolver, for every site that substitutes one (the host's own
-    /// config pass and the managed layer's `${src:}` pass). A run that was told no
-    /// allotment at all is an error, which only a heph bug produces.
+    /// Every site that substitutes such a reference uses this resolver: the
+    /// host's own config pass and the managed layer's `${src:}` pass. A run
+    /// that was told no allotment at all is an error, which only a heph bug
+    /// produces.
     pub fn reference(
         allotment: Option<&Self>,
         r: &hcore::template::Ref<'_>,
@@ -3220,12 +3201,11 @@ impl Allotment {
 /// The ports an invocation's client bound for the target's endpoints, by
 /// name: what `${endpoint:<name>}` renders, as `127.0.0.1:<port>`.
 ///
-/// Lives for one run of one target (EP5): it rides on that run's
-/// [`RunRequest::endpoints`] and nowhere else — never on a request's shared
-/// state, so a dep never inherits it; never persisted, cached or hashed. A
-/// build's run carries an empty one. The host completes every reference to it
-/// (the engine's config pass, the managed layer's `${src:}` pass), so it never
-/// crosses the plugin seam.
+/// Lives for one run of one target: only that run's [`RunRequest::endpoints`]
+/// holds it. It is never in a request's shared state, so a dep never inherits
+/// it. It is never persisted, cached or hashed. A build's run carries an empty
+/// one. The host completes every reference to it (the engine's config pass, the
+/// managed layer's `${src:}` pass), so it never crosses the plugin seam.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EndpointBinding(
     std::collections::BTreeMap<hmodel::endpoint::EndpointName, std::num::NonZeroU16>,
@@ -3265,17 +3245,16 @@ impl EndpointBinding {
         self.0.iter().map(|(k, v)| (k, *v))
     }
 
-    /// What `${endpoint:<name>}` renders for `port` (ED10): IPv4 loopback,
-    /// the one address form.
+    /// What `${endpoint:<name>}` renders for `port`: always an IPv4 loopback
+    /// address.
     pub fn address(port: std::num::NonZeroU16) -> String {
         format!("127.0.0.1:{port}")
     }
 }
 
-/// A claimed reference whose value only the run knows, typed: what the
-/// engine's walk records on a def and what the runtime resolver matches on.
-/// Every match on it is exhaustive, so a kind added here is handled by every
-/// site that reads one, or the build breaks.
+/// A claimed reference whose value only the run knows, typed. The engine's walk
+/// records it on a def, and the runtime resolver matches on it. Every match on
+/// it is exhaustive, so the build breaks until each one handles a new kind.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum RuntimeRef {
@@ -3310,10 +3289,10 @@ impl RuntimeRef {
 /// What one run substitutes its [`RuntimeRef`]s from: its allotment and its
 /// endpoint binding.
 ///
-/// The one runtime resolver (ED15), for every site that substitutes a
-/// runtime reference: the engine's config pass for a field it can finish, and
-/// the managed layer's pass for a field that also names a `${src:…}`. Two
-/// resolvers would be two answers to what `${endpoint:debug}` means.
+/// Every site that substitutes a runtime reference uses this resolver: the
+/// engine's config pass for a field it can finish, and the managed layer's pass
+/// for a field that also names a `${src:…}`. With two resolvers,
+/// `${endpoint:debug}` could mean two things.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct RuntimeValues<'a> {
@@ -3494,9 +3473,9 @@ mod input_origin_tests {
         h.finish()
     }
 
-    /// The tool hint is off the hash, and leaving it out did not move the
-    /// hash of an input that has none: the fields hash as the derived impl
-    /// over the whole `BTreeMap` did.
+    /// The tool hint is off the hash. An input that has no hint hashes as a
+    /// derived impl over the whole `BTreeMap` does: recorded def hashes hold
+    /// that value.
     #[test]
     fn tool_hint_is_off_the_input_hash() {
         use super::targetdef::{Input, InputMode, TOOL_HINT_ANNOTATION};
@@ -3532,10 +3511,10 @@ mod input_origin_tests {
         );
     }
 
-    /// An unnamed dep hashes and serializes byte-for-byte as an `Input` did
-    /// before `dep_name` existed (the stream and the JSON pinned here are
-    /// origin/master's), so no def that names no dep moves. A name moves
-    /// both, and the JSON without the field still reads as unnamed.
+    /// An unnamed dep hashes and serializes byte-for-byte as an `Input`
+    /// without a `dep_name` field. Recorded def hashes hold those bytes, so
+    /// the stream and the JSON pinned here must not change. A name changes
+    /// both, and JSON without the field reads as unnamed.
     #[test]
     fn dep_name_off_the_hash_when_empty() {
         use super::targetdef::{Input, InputMode};
@@ -3550,7 +3529,7 @@ mod input_origin_tests {
             annotations,
         );
 
-        // The stream origin/master's impl wrote: every field, no `dep_name`.
+        // The recorded stream: every field, no `dep_name`.
         let mut h = std::collections::hash_map::DefaultHasher::new();
         plain.r#ref.hash(&mut h);
         plain.mode.hash(&mut h);
@@ -3858,26 +3837,26 @@ pub struct RunRequest<'a, 'io> {
     /// it does not cache, it is a path nothing can be created at.
     pub sandbox_dir: std::path::PathBuf,
     /// Scratch caches to mount for this run, already locked and created by the
-    /// host. Empty for the overwhelming majority of targets.
+    /// host. Empty for most targets.
     pub scratch: Vec<ScratchMount>,
     /// Credentials to present for this run, already acquired and materialized by
-    /// the host. Empty for the overwhelming majority of targets.
+    /// the host. Empty for most targets.
     pub credentials: Vec<CredentialMount>,
     /// Deferred option values, keyed by the field's raw text.
     ///
-    /// Read through [`resolve`](RunRequest::resolve) rather than directly: a
-    /// driver that reached in here would have to know that a field with no
-    /// reference in it has no entry, and that an entry may not be finished yet.
+    /// Read them through [`resolve`](RunRequest::resolve), not directly. A field
+    /// with no reference in it has no entry here, and an entry may not be
+    /// finished yet.
     pub deferred: std::collections::BTreeMap<String, DeferredValue>,
-    /// How the run meets the caller's world: cwd, environment, args, stdio.
-    /// [`Default`] (every build) is today's sandboxed, captured run.
+    /// What the run takes from its caller: cwd, environment, args, stdio.
+    /// [`Default`] (every build) is a sandboxed, captured run.
     ///
     /// Only an entrypoint's run (a def with
     /// [`TargetDef::entrypoint`](targetdef::TargetDef::entrypoint) set) ever
-    /// gets a non-default value (N6/N9): such a run is uncached and no one's
-    /// input, so a driver may honour these without asking what they do to a
-    /// cache key. They are never hashed. Such a run may be one of several in
-    /// flight for the same addr, each in its own `sandbox_dir` (see
+    /// gets a non-default value. Such a run is uncached and no target's input,
+    /// so a driver may apply these although no cache key holds them. They are
+    /// never hashed. Several such runs may be in flight for the same addr, each
+    /// in its own `sandbox_dir` (see
     /// [`TargetDef::entrypoint`](targetdef::TargetDef::entrypoint)).
     ///
     /// Under [`RunStdio::Inherit`], a managed driver's `run` is called after
@@ -3891,32 +3870,30 @@ pub struct RunRequest<'a, 'io> {
     pub winsize: Option<WinSizeReceiver>,
     /// What the engine reserved for this run, to tell the target
     /// (`${resource:<pool>}`). `None` means "told nothing". Never hashed.
-    /// Crosses the plugin seam as
-    /// `ManagedRunRequest.allotment` (since 0.17.4).
+    /// It crosses the plugin protocol as `RunRequest.allotment`.
     pub allotment: Option<Allotment>,
     /// The ports this run's client bound for the target's endpoints
     /// (`${endpoint:<name>}`). Empty on every build; set only for an
-    /// entrypoint's invocation (EP5). Never hashed. In-process only: the host
+    /// entrypoint's invocation. Never hashed. In-process only: the host
     /// completes every reference to it before the run crosses the plugin
     /// seam, so it is never sent.
     pub endpoints: EndpointBinding,
     /// The clock the target's `timeout` runs on, for a driver that
     /// [arms it](Driver::arms_run_clock). Inert (the default) for every other
     /// run: a target with no timeout, a `--shell`, a driver that does not arm
-    /// it. In-process only: it never crosses the plugin seam, so a cdylib
-    /// driver's run is timed whole.
+    /// it. For a loaded plugin's driver, the SDK sets a clock that reports its
+    /// start and its stop to heph.
     pub clock: RunClock,
     /// The [`stdout`](Self::stdout) / [`stderr`](Self::stderr) writers *are*
     /// the run's log: the host scrubs secrets out of them, stores the bytes
     /// and serves them, so the driver writes everything it would have logged
     /// there and returns no log file of its own.
     ///
-    /// `false` (the default): the writers are a live view at most, and a
-    /// driver that keeps a log returns it as an artifact at the end of the
-    /// run instead of streaming it, which the host imports and scrubs.
-    /// Only ever set on a captured run. Never hashed. Crosses the plugin seam
-    /// as `ManagedRunRequest.log_capture` (since 0.21.1, so every plugin the
-    /// host loads reads it).
+    /// `false` (the default): the writers are a live view at most. A driver
+    /// that keeps a log then returns it as an artifact at the end of the run,
+    /// and the host imports and scrubs that. Only ever set on a captured run.
+    /// Never hashed. It does not cross the plugin protocol: in a loaded plugin,
+    /// the SDK sets it for a captured run.
     pub log_capture: bool,
     /// Where the driver reads which target the files of the inputs that opted
     /// in came from ([`SOURCE_MAP_ANNOTATION`](targetdef::SOURCE_MAP_ANNOTATION)).
@@ -3952,19 +3929,19 @@ pub enum RunClockState {
 
 /// A run's handle on the clock its target's `timeout` runs on.
 ///
-/// The engine holds a target to its `timeout` while its process runs, not
-/// while heph prepares or tidies up after it. A driver that spawns the
-/// target's process says so with [`Driver::arms_run_clock`], then calls
+/// A target's `timeout` limits the time its process runs, not the time heph
+/// takes to prepare it or to clean up after it. A driver that spawns the
+/// target's process says so with [`Driver::arms_run_clock`]. It then calls
 /// [`start`](Self::start) right after the spawn and [`stop`](Self::stop) once
-/// the process has exited; the engine's deadline runs between the two. A
+/// the process has exited. The engine's deadline runs between the two. A
 /// driver that does not arm it has its whole `run` timed.
 ///
 /// Each call is idempotent, and a [`start`](Self::start) after a
 /// [`stop`](Self::stop) does nothing: the clock runs once per run. The
 /// default is inert: both calls do nothing.
 ///
-/// Nothing here reaches the run: the driver must not tell the process when
-/// its clock started, any more than its limit (`docs/TIMEOUTS.md`).
+/// Nothing here reaches the run: the driver must tell the process neither when
+/// its clock started nor its limit (`docs/TIMEOUTS.md`).
 #[derive(Debug, Clone, Default)]
 pub struct RunClock(Option<std::sync::Arc<Ticks>>);
 
@@ -3987,10 +3964,11 @@ impl RunClock {
         (Self(Some(std::sync::Arc::new(Ticks { state, told }))), rx)
     }
 
-    /// A clock for an engine that is not in this process: `told` hears of the
-    /// start and of the stop, each once and in this order, before the call
-    /// that makes it returns. So it may not wait, nor use the clock. A stop
-    /// without a start is told alone.
+    /// A clock for an engine that is not in this process. The clock calls `told`
+    /// for the start and for the stop, each once and in this order, before
+    /// [`start`](Self::start) or [`stop`](Self::stop) returns. So `told` must
+    /// not wait, nor use the clock. For a stop without a start, it gets only
+    /// the stop.
     pub fn telling(told: impl Fn(RunClockState) + Send + Sync + 'static) -> Self {
         let (state, _) = tokio::sync::watch::channel(RunClockState::Idle);
         let told = Box::new(told);
@@ -4028,8 +4006,8 @@ impl RunClock {
 /// supports (exec honours all of them) and the engine is the only sender.
 ///
 /// Not `Clone`: [`RunStdio::Inherit`] owns the signal receiver, which moves into
-/// the driver's spawn. `Debug` is hand-written and prints `base_env` keys only —
-/// the caller's environment holds secrets.
+/// the driver's spawn. `Debug` is written by hand and prints only the keys of
+/// `base_env`, because the caller's environment holds secrets.
 ///
 /// `#[non_exhaustive]`: built with [`Default`] and the `with_*` setters, so a
 /// later option is not a source break for every sender.
@@ -4074,10 +4052,11 @@ impl RunOptions {
         self
     }
 
-    /// Every field at its default: a build's run. What a def that declared no
-    /// entrypoint must always be sent (N9).
+    /// Every field is at its default, as in a build's run. The engine refuses to
+    /// send anything else to a def that declares no entrypoint.
     pub fn is_default(&self) -> bool {
-        // Destructured, so a new field cannot be forgotten here (N9 rests on it).
+        // Destructured, so that a new field cannot be forgotten here. The
+        // engine's refusal depends on it.
         let Self {
             cwd,
             base_env,
@@ -4108,8 +4087,8 @@ impl std::fmt::Debug for RunOptions {
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub enum RunStdio {
-    /// Today's behaviour: the driver captures output (pipes or its own PTY,
-    /// teed into the log) and copies it to the request's `stdout`/`stderr`.
+    /// The driver captures output (pipes or its own PTY, teed into the log) and
+    /// copies it to the request's `stdout`/`stderr`.
     #[default]
     Captured,
     /// The process inherits heph's own fds 0–2 and its terminal, in heph's
@@ -4118,9 +4097,9 @@ pub enum RunStdio {
     Inherit(Foreground),
     /// The process runs on a PTY the host owns: fds 0–2 are the slave, in a
     /// session of its own with the slave as controlling terminal. The host
-    /// pumps the master, so the request's streams are `None` here too. The only
-    /// way to get one is the [`Handover`] turning an `Inherit` into it, for a
-    /// def whose driver offered it ([`targetdef::Entrypoint::offers_pty`]).
+    /// pumps the master, so the request's streams are `None` here too. In the
+    /// host, only the [`Handover`] makes one, out of an `Inherit`, for a def
+    /// whose driver offered it ([`targetdef::Entrypoint::offers_pty`]).
     Pty(PtyStdio),
 }
 
@@ -4137,9 +4116,9 @@ impl RunStdio {
 
 /// A run on a host-owned PTY ([`RunStdio::Pty`]).
 ///
-/// `#[non_exhaustive]`: built by [`RunOptions::fire_handover`] and the plugin
-/// seam's decoder. Pass it to `hexecrunner`'s foreground spawn and wait, which
-/// spawn onto the slave and report stops.
+/// `#[non_exhaustive]`: built by [`RunOptions::fire_handover`], and by the SDK
+/// for a run that came over the plugin protocol. Pass it to `hexecrunner`'s
+/// foreground spawn and wait, which spawn onto the slave and report stops.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct PtyStdio {
@@ -4194,44 +4173,50 @@ pub type WinSizeReceiver = tokio::sync::watch::Receiver<WinSize>;
 #[non_exhaustive]
 pub struct Foreground {
     /// Signals the host relays to the process while it runs. The driver that
-    /// spawned it delivers each with `kill(pid, signo)`, selecting over this
-    /// and the child's exit in one task so it never signals a reaped pid. A
+    /// spawned it delivers each with `kill(pid, signo)`. It selects over this
+    /// and the child's exit in one task, so it never signals a reaped pid. A
     /// signal sent before the spawn waits here until the child exists; one
     /// left when the child exits is dropped. A closed channel means "no more
     /// signals", never a cancel.
     pub signals: SignalReceiver,
     /// Signal dispositions to set in the child before it execs, so it keeps
-    /// the caller's (a `nohup`'d SIGINT stays ignored). The host recorded
-    /// them at startup, before changing any; a plugin cannot read that host
-    /// state, so it travels as data. Signals not listed are left as the
-    /// spawn would leave them.
+    /// the caller's (a `nohup`'d SIGINT stays ignored). The host records them
+    /// at startup, before it changes any. A plugin cannot read that host state,
+    /// so it travels as data. Signals not listed are left as the spawn would
+    /// leave them.
     pub dispositions: Vec<(Signal, Disposition)>,
     /// The `RLIMIT_NOFILE` soft limit to set in the child before it execs: the
-    /// caller's, before heph raised its own (R8). Host state a plugin cannot
-    /// read, so it travels as data. `None` leaves the process's current limit.
+    /// caller's, recorded before heph raises its own. A plugin cannot read that
+    /// host state, so it travels as data. `None` leaves the process's current
+    /// limit.
     pub nofile: Option<u64>,
     /// The signals to block in the child before it execs: the caller's mask
     /// (std clears it in every child otherwise). Host state, as above.
     pub blocked: Vec<Signal>,
-    /// Host-only: what the host does at the moment the terminal is handed to
-    /// the program — after the inputs are materialized, right before the
-    /// driver that spawns it is called. Fired at most once, by the managed
-    /// layer for a managed driver and by the engine for any other. Never
-    /// crosses the plugin seam. See [`Handover`].
+    /// Host-only: what the host does when it hands the terminal to the program.
+    /// That is after the inputs are materialized, right before the driver that
+    /// spawns the program is called. Fired at most once, by the managed layer
+    /// for a managed driver and by the engine for any other. Never crosses the
+    /// plugin protocol. See [`Handover`].
     pub handover: Option<Handover>,
-    /// What the host does the moment the program has exited, fired right
-    /// after the wait reaped it and the driver's own outcome is settled: by
-    /// the foreground wait itself, which captured it with
-    /// `ForegroundCommand::with_foreground` (unless the wait was cancelled), or
-    /// by a driver that takes it out first and fires it after its own checks.
+    /// What the host does when the program has exited. It is fired right after
+    /// the wait reaps the program, by one of two:
+    ///
+    /// - The foreground wait, which gets the hook through
+    ///   `ForegroundCommand::with_foreground`. It does not fire it if the run
+    ///   was cancelled.
+    /// - A driver that still has checks to make after the wait. It takes the
+    ///   hook out first, and fires it once its own outcome is settled.
+    ///
     /// A run that never fires it is marked exited when it returns. The hook
-    /// itself never crosses the plugin seam: a cdylib's `Foreground` carries
-    /// the SDK's, which sends `RunOutFrame.exited` (since 0.22.0), and the
-    /// host fires its own on reading that frame. See [`ToolExited`].
+    /// itself never crosses the plugin protocol: in a loaded plugin, this is a
+    /// hook of the SDK's, which sends an `Exited` event, and the host fires its
+    /// own when it gets that event. See [`ToolExited`].
     pub on_exit: Option<ToolExited>,
-    /// Host-only: whether the driver that will spawn can take a PTY slave,
-    /// which the engine worked out before anything built. Handed to the
-    /// [`Handover`], which decides the run's mode. Never crosses the seam.
+    /// Host-only: whether the driver that will spawn can take a PTY slave. The
+    /// engine works it out before anything builds, and it is handed to the
+    /// [`Handover`], which decides the run's mode. Never crosses the plugin
+    /// protocol.
     pub pty_offered: bool,
 }
 
@@ -4290,13 +4275,15 @@ impl hcore::process::CallerState for Foreground {
 }
 
 /// A one-shot hook the host runs when a run in the caller's terminal is about
-/// to spawn its program ([`Foreground::handover`]): the binary stops treating
-/// Ctrl-C as "cancel" from that moment, while everything before it — deps,
-/// materializing the closure — stays cancellable (R9). It is also where the
-/// host decides the run's terminal mode: it may open a PTY and hand back the
-/// slave, which turns the run's `Inherit` into a [`RunStdio::Pty`]. That
-/// decision is made here and not when the options are assembled, so a `Pty`
-/// can never skip the transparency and the relay.
+/// to spawn its program ([`Foreground::handover`]). From that moment the binary
+/// stops treating Ctrl-C as "cancel". Everything before it, such as building
+/// deps and materializing the inputs, stays cancellable.
+///
+/// The host also decides the run's terminal mode here: it may open a PTY and
+/// hand back the slave, which turns the run's `Inherit` into a
+/// [`RunStdio::Pty`]. It does not decide when the options are assembled, so a
+/// `Pty` always has the [`Foreground`] of an `Inherit`: the caller's state and
+/// the signal relay.
 pub struct Handover(Box<HandoverFn>);
 
 type HandoverFn = dyn FnOnce(bool) -> anyhow::Result<Option<PtyHandover>> + Send + Sync;
@@ -4346,7 +4333,7 @@ impl RunOptions {
     /// Fire the [`Foreground::handover`] hook, if this run has one that has
     /// not fired yet. Called by whoever hands the request to the driver that
     /// spawns the program. `Err` is a host failure with nothing spawned (a PTY
-    /// that could not be opened), which fails the run loudly.
+    /// that could not be opened), and it fails the run.
     pub fn fire_handover(&mut self) -> anyhow::Result<()> {
         let RunStdio::Inherit(fg) = &mut self.stdio else {
             return Ok(());
@@ -4373,7 +4360,7 @@ pub use hcore::process::{Disposition, Signal};
 
 /// The receiving end of a run's signal relay ([`Foreground::signals`]).
 /// Unbounded: the sender is a signal listener that must never block, and a
-/// burst of signals is a handful of integers.
+/// burst of signals is only a few integers.
 pub type SignalReceiver = tokio::sync::mpsc::UnboundedReceiver<Signal>;
 /// The host's end of [`SignalReceiver`].
 pub type SignalSender = tokio::sync::mpsc::UnboundedSender<Signal>;
@@ -4395,26 +4382,24 @@ pub fn continue_channel() -> (ContinueSender, ContinueReceiver) {
 
 /// A deferred field, before or after the sandbox exists.
 ///
-/// Two states rather than two fields, because "not finished" has to be
-/// *representable* to be reportable: a separate pending list would be absent
-/// from this map, and an unfinished field would then look exactly like a field
-/// that was never deferred.
+/// One map holds both states, so that an unfinished field can be reported. With
+/// a separate list of pending fields, an unfinished field would be absent from
+/// this map, and would look exactly like a field that was never deferred.
 ///
 /// Its `Debug` shows how long a producer's contents are, never the contents.
 #[derive(Clone)]
 pub enum DeferredValue {
     /// Substituted by the host, ready to read.
     Ready(Substituted),
-    /// Names a `${src://…}` — the sandbox *path* of an artifact, which only the
-    /// layer that staged it knows. Completed into [`Ready`](Self::Ready) by the
-    /// managed-driver layer, host-side, before any driver sees the request; it
-    /// is therefore the one variant that never crosses the plugin ABI.
+    /// Names a `${src://…}`: the sandbox *path* of an artifact, which only the
+    /// layer that staged it knows. The managed-driver layer, on the host's side,
+    /// completes it into [`Ready`](Self::Ready) before any driver sees the
+    /// request. So this variant never crosses the plugin protocol.
     ///
-    /// The pieces are carried alongside the author's text rather than
-    /// substituted into it, so the completing pass runs **once** over what the
-    /// author wrote. Half-substituting here and finishing later would re-scan
-    /// text that already contains a producer's bytes — the re-interpretation
-    /// [`hcore::template`] is single-pass to prevent.
+    /// The pieces are carried beside the author's text and not substituted into
+    /// it, so the completing pass runs **once** over what the author wrote. A
+    /// second pass over a half-substituted text would scan a producer's bytes
+    /// for references. [`hcore::template`] is single-pass to prevent that.
     NeedsSandbox {
         /// `${read://…}` values the host already resolved, keyed by the address
         /// as written.
@@ -4488,10 +4473,10 @@ impl<'a, 'io> RunRequest<'a, 'io> {
         }
     }
 
-    /// The same request against another def — every other field, the
-    /// stdio and the options included, moves across unchanged. For a layer
-    /// that re-parses the target with a different driver (the shell fallback)
-    /// without having to name, and so silently drop, a field.
+    /// The same request against another def. Every other field, the stdio and
+    /// the options included, moves across unchanged. For a layer that re-parses
+    /// the target with a different driver (the shell fallback): it does not
+    /// name the fields itself, so it cannot drop one silently.
     pub fn with_target<'b>(self, target: &'b targetdef::TargetDef) -> RunRequest<'b, 'io>
     where
         'a: 'b,
@@ -4522,8 +4507,8 @@ impl<'a, 'io> RunRequest<'a, 'io> {
 
     /// The value of a deferred field.
     ///
-    /// Takes `&self`, which is what makes it reachable only at run — using an
-    /// unresolved value is therefore a compile error rather than a bug that ships.
+    /// It is a method of the request, which exists only at run. So using an
+    /// unresolved value is a compile error.
     ///
     /// A field with no reference in it resolves to its own text, so a driver never
     /// branches on whether the author used one.
@@ -4534,8 +4519,7 @@ impl<'a, 'io> RunRequest<'a, 'io> {
         match self.deferred.get(d.raw()) {
             Some(DeferredValue::Ready(v)) => return Ok(std::borrow::Cow::Borrowed(v.as_str())),
             // Only reachable if a request skipped the managed-driver layer that
-            // completes these. Distinguishable from "never deferred" precisely
-            // because the entry is here, which is why the two states share a map.
+            // completes these.
             Some(DeferredValue::NeedsSandbox { .. }) => anyhow::bail!(
                 "{:?} names a `${{src://…}}` that was never completed — the sandbox path is \
                  filled in after an artifact is staged and before any driver runs, so this is a \
@@ -4544,12 +4528,12 @@ impl<'a, 'io> RunRequest<'a, 'io> {
             ),
             None => {}
         }
-        // The host walks the whole config, so a reference it did not resolve is a
-        // host bug rather than an author's — say so, instead of handing the
-        // driver the reference text as if it were a value.
+        // The host walks the whole config, so a reference it did not resolve is
+        // the host's bug and not the author's. Fail, so that the driver does not
+        // get the reference text as if it were a value.
         //
         // Only a *deferred* kind counts. `${FOO:-default}` and every other shell
-        // construct passes straight through, because heph does not own them and a
+        // construct passes through unchanged: heph does not own them, and a
         // deferrable field must still accept a command that uses one.
         if hcore::template::has_deferred_ref(d.raw()) {
             anyhow::bail!(
@@ -4599,7 +4583,8 @@ mod resolve_tests {
         }
     }
 
-    /// The three states a driver can be handed, and only one of them is a value.
+    /// An unfinished field and a reference with no entry are the host's bugs, and
+    /// `resolve` must not return their text as a value.
     #[test]
     fn resolve_distinguishes_ready_from_unfinished_from_never_deferred() {
         let (id, t) = ("r".to_string(), target());
@@ -4621,16 +4606,13 @@ mod resolve_tests {
             r.resolve(&Deferred::new("echo hi")).expect("literal"),
             "echo hi"
         );
-        // …including one carrying a construct heph does not own.
+        // The same for a field with a shell construct, which heph does not own.
         assert_eq!(
             r.resolve(&Deferred::new("${FOO:-d}")).expect("not ours"),
             "${FOO:-d}"
         );
 
-        // Present but unfinished: reported against the host, never handed over
-        // as if the reference text were a value. This is the state a separate
-        // pending list could not express — it would simply be absent, and an
-        // unfinished field would look exactly like a literal.
+        // Present but unfinished: the error blames the host.
         let stuck = req(
             &id,
             &t,
@@ -4649,8 +4631,8 @@ mod resolve_tests {
         assert!(msg.contains("never completed"), "{msg}");
         assert!(msg.contains("bug in heph"), "blames the host: {msg}");
 
-        // Absent entirely, but the text does name a reference: also the host's
-        // fault, and also loud.
+        // Absent, but the text names a reference: also the host's bug, and also
+        // an error.
         let missing = req(&id, &t, BTreeMap::new());
         let err = missing
             .resolve(&Deferred::new("${read://a:b}"))
@@ -4658,9 +4640,10 @@ mod resolve_tests {
         assert!(format!("{err:#}").contains("did not resolve"), "{err:#}");
     }
 
-    /// A driver that put a field's text into a longer one asks for a text the
-    /// host resolved nothing for: refused, not run with the reference in it.
-    /// The same text behind an escape is the author's literal.
+    /// A driver that puts a field's text into a longer one asks for a text that
+    /// the host did not resolve. It is refused: otherwise the target would run
+    /// with the reference in its text. The same text behind an escape is the
+    /// author's literal.
     #[test]
     fn joined_text_is_refused() {
         let (id, t) = ("r".to_string(), target());
@@ -4681,39 +4664,38 @@ mod resolve_tests {
 }
 
 /// Cleanup closure a driver returns for the engine to run after `cache_locally`.
-/// The FUSE/OS sandbox layers each supply their own teardown; the engine's
-/// `sandbox_cleaner` enqueues it. Defined here (the contract) because
-/// `RunResponse` carries it.
+/// The FUSE and OS sandbox layers each supply their own teardown, and the
+/// engine's `sandbox_cleaner` queues it.
 pub type SandboxCleanupJob = Box<dyn FnOnce() -> std::io::Result<()> + Send + 'static>;
 
-/// An opaque, type-erased RAII guard a driver returns for the engine to hold and
-/// drop. The contract only ever holds and drops these (drop deregisters the
-/// resource); it never inspects them — so the concrete type (e.g. the FUSE
-/// driver's slot guard) stays in the driver crate, and the contract does NOT
-/// link the FUSE implementation. Erasing it here is what keeps `plugin` (and the
-/// whole contract layer above it) free of the `sandboxfuse`/`fuser`/libfuse edge.
+/// An RAII guard a driver returns for the engine to hold and then drop, which
+/// releases the resource. The engine never looks inside, so the type is erased:
+/// the concrete type (e.g. the FUSE driver's slot guard) stays in the driver
+/// crate. Without that, `plugin` and every crate that depends on it would link
+/// `sandboxfuse`, `fuser` and libfuse.
 pub type SandboxGuard = Box<dyn std::any::Any + Send + 'static>;
 
-/// The most host paths one run may declare, after dedup (I8).
+/// The most host paths one run may declare, after dedup.
 pub const MAX_HOST_PATHS: usize = 64;
 
 /// A host path a run's outputs name, which the engine checks on every local
 /// cache hit: a hit whose path is gone is rebuilt rather than served.
 ///
 /// Absolute, normalized (no `.` or `..` component, no empty one; a single
-/// trailing `/` is dropped), UTF-8, and free of NUL bytes: checked when
-/// constructed, so a list that crossed the plugin seam is checked again on
-/// decode. Whether it exists is the engine's to check, when it writes the
-/// entry. Never part of any hash.
+/// trailing `/` is dropped), UTF-8, and free of NUL bytes. The constructor
+/// checks this, so a list that crossed the plugin protocol is checked again on
+/// decode. The engine checks that the path exists, when it writes the entry.
+/// Never part of any hash.
 ///
-/// The paths a driver declares must cover what its outputs name: for a nix
+/// The paths a driver declares must cover what its outputs name. For a nix
 /// store path, one path per closure is enough, since nix never collects a path
 /// a live one references.
 ///
-/// Only entries written with a list are checked: v1/v2 entries, and revisions
-/// mirrored from the remote, are served unchecked. A driver that starts
-/// declaring host paths must therefore change its def hash (bump its format
-/// version), or the entries it cached before keep being served unchecked.
+/// Only entries written with a list are checked. An entry with a v1 or v2
+/// manifest, and a revision mirrored from the remote, is served unchecked. So a
+/// driver that starts to declare host paths must change its def hash (bump its
+/// format version), or the entries it cached before keep being served
+/// unchecked.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HostPath(String);
 
@@ -4780,7 +4762,8 @@ impl HostPath {
         Ok(out)
     }
 
-    /// Sort, deduplicate and cap an already-validated list (I8).
+    /// Sort and deduplicate a list of valid paths, and refuse it if it is still
+    /// longer than [`MAX_HOST_PATHS`].
     pub fn normalize_list(paths: &mut Vec<Self>) -> anyhow::Result<()> {
         paths.sort();
         paths.dedup();
@@ -4803,7 +4786,7 @@ impl std::fmt::Display for HostPath {
 mod host_path_tests {
     use super::{HostPath, MAX_HOST_PATHS};
 
-    /// The shape half of I8's adversarial table; existence is the engine's.
+    /// Only the shape of a path. The engine checks that it exists.
     #[test]
     fn host_path_shapes() {
         for bad in [
@@ -4858,19 +4841,19 @@ pub struct RunResponse {
     /// [`HostPath`]). Empty for nearly every driver. Ignored for a target with
     /// caching off; a target with `cache.remote` on that declares any fails.
     pub host_paths: Vec<HostPath>,
-    /// Cleanup closure owned by the layer that built the sandbox. The
-    /// FUSE bridge rms its upper-side dir directly (bypassing the live
-    /// mount, which has an orphan-on-upper bug for `unlink` of dirs);
-    /// the OS bridge rms the plain sandbox dir. Result.rs hands this
-    /// to `sandbox_cleaner::enqueue` after `cache_locally` finishes,
-    /// so the cleaner thread never has to branch on FUSE vs OS.
+    /// Removes the sandbox. It comes from the layer that built the sandbox, so
+    /// the cleaner thread does not need to know whether that was FUSE or the OS.
+    /// The engine queues it once `cache_locally` has finished.
+    ///
+    /// The OS bridge removes the plain sandbox dir. The FUSE bridge removes its
+    /// upper dir directly and not through the live mount: `unlink` of a
+    /// directory through the mount leaves the directory behind in the upper dir.
     pub sandbox_cleanup: Option<crate::driver::SandboxCleanupJob>,
-    /// Opaque sandbox guards (the FUSE driver's slot guards) held open until the
-    /// result lifecycle ends, alongside the cleanup `defer!` in result.rs.
-    /// Dropping a guard deregisters its slot from the shared `LayeredFs`.
-    /// Result.rs holds them across `cache_locally` and drops them in the same
-    /// defer that enqueues the sandbox-dir cleanup. Type-erased ([`SandboxGuard`])
-    /// so the contract does not depend on the FUSE implementation.
+    /// What the sandbox needs while its outputs are read, such as the FUSE
+    /// driver's slot guards and the OS bridge's holds on staged entries. The
+    /// engine holds them across `cache_locally`, and drops them right before it
+    /// queues the cleanup. Dropping a slot guard deregisters its slot from the
+    /// shared `LayeredFs`.
     pub sandbox_guards: Vec<SandboxGuard>,
 }
 
@@ -4906,19 +4889,25 @@ pub struct DriverField {
     pub ty: hcore::htvalue::signature::ParamType,
     pub doc: String,
     pub required: bool,
-    /// Whether the field's value is data rather than shape: its type is a
-    /// [`Deferred`] (or a container of one), so it may carry a `${read://…}`
-    /// (when the driver [accepts deferred values](DriverSchema::accepts_deferred))
-    /// and a `${param:…}`, which the host substitutes after `get` for a target
-    /// that declares params. A field without it (deps, outputs, a runner, a
-    /// name…) refuses `${param:…}`, so a param's value can never choose an edge,
-    /// an output or a runner (I4).
+    /// Whether the field's value is data and does not shape the graph. Its type
+    /// is then a [`Deferred`] (or a container of one), so it may carry:
     ///
-    /// Per field, unlike `accepts_deferred`: `bash` refuses `${read://…}` in
-    /// `run`, which is still a `Deferred` field, and a param is substituted
-    /// before any driver parses, so `bash` takes `${param:…}` there. Derived by
-    /// `#[derive(Spec)]` from the field's type; `false` for a hand-written
-    /// field. It crosses the plugin seam (`SchemaField.deferred`, ABI 0.24).
+    /// - a `${read://…}`, when the driver
+    ///   [accepts deferred values](DriverSchema::accepts_deferred);
+    /// - a `${param:…}`, which the host substitutes after `get` for a target
+    ///   that declares params.
+    ///
+    /// A field without it (deps, outputs, a runner, a name…) refuses
+    /// `${param:…}`, so a param's value can never choose an edge, an output or a
+    /// runner.
+    ///
+    /// Unlike `accepts_deferred`, it is per field. `bash` refuses `${read://…}`
+    /// in `run`, which is still a `Deferred` field. It takes `${param:…}` there,
+    /// because a param is substituted before any driver parses.
+    ///
+    /// `#[derive(Spec)]` derives it from the field's type. It is `false` for a
+    /// hand-written field. It crosses the plugin protocol
+    /// (`SchemaField.deferred`).
     pub deferred: bool,
 }
 
@@ -4951,26 +4940,24 @@ impl DriverField {
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct DriverSchema {
     pub fields: Vec<DriverField>,
-    /// Whether this driver understands **deferred values** — a
-    /// `${read://pkg:name}` reference in an option, resolved by the host at run.
+    /// Whether this driver understands **deferred values**: a
+    /// `${read://pkg:name}` reference in an option, which the host resolves at
+    /// run. The host refuses a reference in a target of a driver that does not.
     ///
-    /// Whole-driver granularity, and that is the whole of what the wire carries.
-    /// Per-*field* safety needs no flag: [`Deferred`] is the one type that
-    /// accepts a reference, and `String::from_spec_value` rejects the reserved
-    /// prefixes everywhere else, so a reference in `out`, `deps`, `name` or a
-    /// glob is a parse error in every driver at once. A flat per-field flag could
-    /// not describe a reference nested three levels inside a list-of-maps either,
-    /// which is exactly the shape a credential's `sources` has.
+    /// It is for the whole driver. Which fields take a reference needs no flag:
+    /// [`Deferred`] is the only type that accepts one, and
+    /// `String::from_spec_value` rejects the reserved prefixes. So a reference in
+    /// `out`, `deps`, `name` or a glob is a parse error in every driver.
     ///
-    /// What is left is the mixed-version case. A plugin built before this feature
-    /// carries an old `String` decoder that rejects nothing: it would decode
-    /// `"${read://infra:role-arn}"` as a literal, synthesize no edge, never build
-    /// the producer, and run the target with the reference *text* as the value —
-    /// exiting 0 if the tool tolerates it. Not cache poisoning (the two plugins
-    /// compute different `hashin`s, so neither serves the other's artifact), but a
-    /// silent wrong value is a break regardless. `false` is the default on every
-    /// path, including a schema decoded from an older plugin, so the host refuses
-    /// references for anything that has not said otherwise.
+    /// The refusal protects against a driver whose own decoder checks nothing.
+    /// It would read `"${read://infra:role-arn}"` as a literal, and run the
+    /// target with the text of the reference as the value. That run could exit 0.
+    /// So the default is `false`.
+    ///
+    /// It does not cross the plugin protocol. For a loaded plugin's driver, the
+    /// host takes it as true if any field is [`deferred`](DriverField::deferred).
+    /// So a driver whose references are deeper in a value than the derive looks
+    /// must mark that field.
     pub accepts_deferred: bool,
 }
 
@@ -4994,11 +4981,10 @@ pub type DriverSchemas = std::collections::BTreeMap<String, DriverSchema>;
 /// buildfile plugin builds `heph.types.<driver>.Kwargs` from them.
 ///
 /// Sealed once, when the engine seals its function registry (every plugin is
-/// registered by then); reading it before is an error, never an empty set,
-/// for the same reason as `FunctionSlot`: a plugin that cached an empty set
-/// would serve it for its whole life. Unlike the function registry, the
-/// schemas are plain data that keep nothing alive, so the slot holds them
-/// strongly.
+/// registered by then). Reading it before is an error and not an empty set,
+/// because a plugin that cached an empty set would serve it for its whole life.
+/// `FunctionSlot` does the same. Unlike the function registry, the schemas are
+/// plain data that keep nothing alive, so the slot holds them strongly.
 #[derive(Debug, Default)]
 pub struct DriverSchemaSlot {
     sealed: std::sync::OnceLock<std::sync::Arc<DriverSchemas>>,
@@ -5073,10 +5059,9 @@ mod schema_slot_tests {
 
 /// A driver option whose value may arrive late.
 ///
-/// The problem it solves: a driver option's value has to be a literal in the
-/// BUILD file, but the value's owner is somewhere else — Terraform state, a
-/// release process, a script. Copying it in makes a second source of truth that
-/// someone has to keep agreeing with the first, purely to satisfy heph.
+/// Without it, an option's value must be a literal in the BUILD file, even when
+/// something else owns the value: Terraform state, a release process, a script.
+/// Somebody then has to keep the copy in the BUILD file up to date by hand.
 ///
 /// # The whole of a driver's diff
 ///
@@ -5090,24 +5075,26 @@ mod schema_slot_tests {
 ///
 /// No parsing, no edge collection, no substitution call, no schema annotation.
 /// The host walks the raw config for references, appends the dependency edges
-/// after `parse`, resolves the producers and hands the values over — because both
-/// of the obligations a driver could have had here fail *silently*: a missed edge
-/// means the producer never builds and the value never enters the key, and a
-/// missed substitution means the reference text is used as the value.
+/// after `parse`, resolves the producers and hands the values over. A driver has
+/// no part in it, because a driver's mistake here would be silent. With a missed
+/// edge, the producer never builds and the value never enters the key. With a
+/// missed substitution, the reference text is used as the value.
 ///
 /// # Why it does not deref
 ///
-/// Reading it requires a [`RunRequest`], which exists only at run. So the one
-/// remaining way to get this wrong — using an unresolved value — is a compile
-/// error rather than a runtime surprise. The author cannot write the bug.
-/// `transparent`, so the serialized shape is the string it replaced.
+/// Reading it requires a [`RunRequest`], which exists only at run. So using an
+/// unresolved value is a compile error.
 ///
-/// Not cosmetic: `heph inspect def` prints a driver's `raw_def` verbatim, so
-/// without this, retyping `run` from `Vec<String>` to `Vec<Deferred<String>>`
-/// would turn `["sh", "-c", …]` into `[{"raw":"sh"}, …]` for every exec and bash
-/// target — a silent shape change for anything parsing that output. A def hash
-/// is not made of that shape: it holds addresses, and `Hash` below leaves them
-/// out.
+/// # Why it is `transparent`
+///
+/// It serializes as a plain string, so a field that changes from `String` to
+/// `Deferred<String>` keeps its serialized shape. `heph inspect def` prints a
+/// driver's `raw_def` verbatim. Without `transparent`, `run` of every exec and
+/// bash target would print as `[{"raw":"sh"}, …]` and not as
+/// `["sh", "-c", …]`, which breaks whatever parses that output.
+///
+/// A def hash is not made from the serialized shape: that shape holds
+/// addresses, and `Hash` below leaves them out.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct Deferred<T> {
@@ -5131,20 +5118,20 @@ impl<T> Deferred<T> {
     /// The unresolved text.
     ///
     /// For the host (which does the substitution) and for diagnostics. A driver
-    /// wanting the *value* calls [`RunRequest::resolve`]; this deliberately does
-    /// not give it one.
+    /// that wants the *value* calls [`RunRequest::resolve`].
     pub fn raw(&self) -> &str {
         &self.raw
     }
 }
 
-/// By its parts, a `${read://…}` and a `${src://…}` without their address: heph
-/// makes each a hashed input whose record in the key binds the content to its
-/// place, so renaming a producer rebuilds nothing
-/// ([`hash_text`](hcore::references::hash_text) has the bytes).
+/// Hashes the text by its parts, and leaves out the address of a `${read://…}`
+/// and of a `${src://…}`. heph makes each a hashed input whose record in the key
+/// binds the content to its place, so renaming a producer rebuilds nothing. See
+/// [`hash_text`](hcore::references::hash_text) for the bytes.
 ///
-/// It is not what a `String` hashes to, a text without a reference included. So
-/// retyping a field moves the def hash of every target of the driver.
+/// A `String` hashes differently, even for a text without a reference. So
+/// changing a field from one type to the other moves the def hash of every
+/// target of the driver.
 impl<T> std::hash::Hash for Deferred<T> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         hcore::references::hash_text(&self.raw, state);
@@ -5165,7 +5152,7 @@ impl<T> std::fmt::Debug for Deferred<T> {
     }
 }
 
-/// Parses targets into defs, and runs them, without a sandbox of heph's.
+/// Parses targets into defs, and runs them, without a sandbox from heph.
 ///
 /// Two heph processes may run one target at the same moment when it is not
 /// cached. A driver whose runs write anything shared outside their outputs (a
@@ -5197,9 +5184,9 @@ pub trait Driver: Send + Sync {
         ctoken: &(dyn hasync::Cancellable + Send + Sync),
     ) -> anyhow::Result<RunResponse>;
     /// Whether [`run_shell`](Self::run_shell) is this driver's own. False for a
-    /// managed driver that leaves `--shell` to the host's exec fallback, which
-    /// is what spawns then, and which can take a PTY slave whatever the driver
-    /// itself offered.
+    /// managed driver that leaves `--shell` to the host's exec fallback. The
+    /// fallback then spawns the shell, and it can take a PTY slave whatever the
+    /// driver itself offered.
     fn supports_shell(&self) -> bool {
         true
     }
@@ -5209,11 +5196,9 @@ pub trait Driver: Send + Sync {
     /// there, or may write nothing until it returns its log. Diagnostics only
     /// (what a reader says while no byte has arrived); it never reaches a hash.
     ///
-    /// The answer is declared (every cdylib the host loads reads
-    /// `log_capture`, so a cdylib answers true), never observed: a driver
-    /// that answers true and then ignores `log_capture` is not detected, and
-    /// reads as a silent streaming run
-    /// until it returns.
+    /// The driver declares the answer, and heph does not check it. A driver that
+    /// answers true and then ignores `log_capture` looks like a streaming run
+    /// that prints nothing, until it returns.
     fn streams_log(&self) -> bool {
         true
     }
@@ -5230,14 +5215,15 @@ pub trait Driver: Send + Sync {
         false
     }
     /// Whether a consumer of this driver's targets gets the `transitive` of the
-    /// targets' deps, as it would by depending on those directly. For a driver
-    /// that re-exports what its deps are, not one that makes something of them.
-    /// The target's own `transitive` is added to it, and wins where both set
-    /// one variable. False (the default): a consumer gets the target's own
+    /// targets' deps, as it would by depending on those directly. True is for a
+    /// driver that re-exports its deps, not for one that makes something from
+    /// them. The target's own `transitive` is added to it, and wins where both
+    /// set one variable. False (the default): a consumer gets the target's own
     /// `transitive` alone.
     ///
     /// True makes the engine build the target's def while it builds a
-    /// consumer's, so it is asked of the driver, before any def is at hand.
+    /// consumer's. So the driver answers this, and not a def: there is no def
+    /// yet when the engine asks.
     fn forwards_transitive(&self) -> bool {
         false
     }

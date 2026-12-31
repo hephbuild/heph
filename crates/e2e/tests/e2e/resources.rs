@@ -3,18 +3,19 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! Target resources end to end: a BUILD file declares `resources`, the driver
-//! puts them on the def, the engine refuses an unknown pool at link time and
-//! admits each execute through the resource pool, whose capacities come from
-//! the engine's `Config` (what `.hephconfig`'s `resources:` and the per-run
-//! overrides resolve to; the CLI spellings are tested in `global.rs`).
+//! Target resources end to end. A BUILD file declares `resources`, and the
+//! driver puts them on the def. The engine refuses an unknown pool at link time
+//! and admits each execute through the resource pool. The pool's capacities come
+//! from the engine's `Config`, which holds the result of `.hephconfig`'s
+//! `resources:` and the per-run overrides. `global.rs` tests the CLI spellings.
 //!
-//! The overlap probe: two targets each block on a gate file in their own
-//! `TempDir`. The test waits — with a deadline — until the pool snapshot shows
-//! one held and the other queued, checks the queued one has no `ExecuteStart`,
-//! opens the gate and asserts the two `ExecuteStart`/`ExecuteEnd` pairs never
-//! interleave in stream order. `two_small_targets_do_overlap` is the positive
-//! control: the same probe sees the overlap when the pool has room for both.
+//! The overlap probe runs two targets that each block on a gate file in the
+//! test's `TempDir`. The test waits, with a deadline, until the pool snapshot
+//! shows one held and the other queued. It checks that the queued one has no
+//! `ExecuteStart` and opens the gate. It then asserts that the two
+//! `ExecuteStart`/`ExecuteEnd` pairs do not interleave in stream order.
+//! `two_small_targets_do_overlap` is the positive control: the same probe sees
+//! the overlap when the pool has room for both.
 
 use hcore::capacity::{Capacity, PoolSpec, Unit};
 use heph::engine::event::{BuildEvent, BuildEventKind, EventReceiver};
@@ -108,8 +109,8 @@ target(
     )
 }
 
-/// Build `addrs` as one batch; the failure registry's root causes are folded
-/// into the error, as the CLI renders them.
+/// Builds `addrs` as one batch. The error holds the root causes of the failure
+/// registry, as the CLI renders them.
 async fn build(
     engine: Arc<Engine>,
     addrs: Vec<String>,
@@ -338,8 +339,8 @@ async fn custom_pool_of_one_serializes() -> anyhow::Result<()> {
     .await
 }
 
-/// An old plugin's def carries no `resources`: it reserves the default 1 cpu,
-/// so two of them on a 1-cpu pool serialise exactly like declared ones.
+/// The def of an old plugin carries no `resources`, so it reserves the default
+/// 1 cpu. Two of them on a 1-cpu pool serialise like declared ones.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn empty_resources_count_as_cpu_one() -> anyhow::Result<()> {
     assert_serialised(&[("cpu", MICROS)], "{}", "cpu", MICROS).await
@@ -376,10 +377,9 @@ async fn two_small_targets_do_overlap() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A custom pool declared with no value is unbounded: two targets each
-/// reserving far more of it than any bounded pool would hold run at once (the
-/// probe and its positive control above), each holding its whole, unclamped
-/// declaration.
+/// A custom pool declared with no value is unbounded. Two targets that each
+/// reserve far more than a bounded pool would hold run at once. Each holds its
+/// whole declaration, unclamped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unbounded_custom_pool_admits_concurrently() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -471,8 +471,8 @@ async fn hashin(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<String> {
         .clone())
 }
 
-/// D7: a `cpu: 3` target's `${resource:cpu}` is 3, and a target that
-/// declares nothing is told the 1 cpu it was granted.
+/// The `${resource:cpu}` of a `cpu: 3` target is 3. For a target that declares
+/// nothing, it is the 1 cpu that the target was granted.
 #[tokio::test]
 async fn target_sees_its_allotment() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -519,8 +519,9 @@ async fn custom_pool_allotment_renders() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A large whole number of a BUILD file reaches the target's process digit by
-/// digit: 2^53 + 1, which a float rounds to 2^53, and the largest there is.
+/// A large whole number in a BUILD file reaches the target's process exactly.
+/// The cases are 2^53 + 1, which a float rounds to 2^53, and the largest number
+/// allowed.
 #[tokio::test]
 async fn a_large_whole_number_is_exact_in_the_output() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -556,10 +557,11 @@ fn assert_has(err: &str, needles: &[&str]) {
     }
 }
 
-/// A `${resource:<pool>}` naming a pool the engine has but the target does
-/// not reserve is refused when the def is linked, naming the field and the
-/// fix; reserving it lets it through. Declaring 0 of it says so, rather than
-/// telling the author to add what they already wrote.
+/// A `${resource:<pool>}` whose pool the engine has but the target does not
+/// reserve is refused when the def is linked. The error names the field and the
+/// fix, and a target that reserves the pool is accepted. When the target declares
+/// 0 of the pool, the error says so. It must not tell the author to add what they
+/// already wrote.
 #[tokio::test]
 async fn reference_to_an_unreserved_pool_is_refused_at_link() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -592,9 +594,9 @@ target(name = "ok", driver = "bash", run = "echo $G > $OUT", out = "o.txt", env 
     Ok(())
 }
 
-/// A pool-shaped name that is no configured pool is a link error with a
-/// "did you mean" when one is near, the two ways to declare it, and the
-/// known pools; a far name gets no guess.
+/// A pool-shaped name that is no configured pool is a link error. The error lists
+/// the two ways to declare the pool and the known pools. It has a "did you mean"
+/// only when a known name is near.
 #[tokio::test]
 async fn reference_to_an_unconfigured_pool_is_refused_with_a_hint() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -630,10 +632,10 @@ target(name = "far", driver = "bash", run = "echo $X > $OUT", out = "f.txt", env
     Ok(())
 }
 
-/// `sandbox` is the engine's pool: it always exists, but a target may neither
-/// declare it (the engine demands one per managed run on its own) nor read
-/// it (no part of the allotment). Both are link errors naming the pool and
-/// how to size it instead; neither is mistaken for an unknown pool.
+/// `sandbox` is the engine's own pool, and it always exists. A target may not
+/// declare it, because the engine itself takes one slot per managed run. A target
+/// may not read it, because it is not part of the allotment. Both are link errors
+/// that name the pool and how to size it. Neither reports an unknown pool.
 #[tokio::test]
 async fn the_sandbox_pool_is_neither_declared_nor_read_by_a_target() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -673,9 +675,9 @@ target(name = "reads", driver = "bash", run = "echo $S > $OUT", out = "r.txt", e
     Ok(())
 }
 
-/// U5: the allotment never reaches the key. A `cpu: 4` target built under
-/// capacity 1 (told 1), then under capacity 4: the same `hashin`, and the
-/// second run is served the first's output.
+/// The allotment never reaches the key. A `cpu: 4` target is built under
+/// capacity 1, so its `${resource:cpu}` is 1, and then under capacity 4. Both
+/// runs have the same `hashin`, and the second gets the first's output.
 #[tokio::test]
 async fn jobs_flag_does_not_move_the_cache_key() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -699,9 +701,9 @@ async fn jobs_flag_does_not_move_the_cache_key() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Build `first` alone until it holds `first_cpu` of the cpu pool, then
-/// `second`, until the pool shows it queued; open `gate`, let both finish, and
-/// return the execute trace of the two.
+/// Builds `first` alone until it holds `first_cpu` of the cpu pool, then
+/// `second` until the pool shows it queued. Then opens `gate`, lets both finish,
+/// and returns the execute trace of the two.
 async fn first_then_second(
     engine: &Arc<Engine>,
     first: &str,
@@ -786,9 +788,9 @@ async fn unknown_pool_is_a_def_time_error() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An amount that is not a count (`"64G"`) on an undeclared pool: the hint
-/// names the unit the new pool needs, since a bare `<n>` would declare a
-/// count and then refuse the same amount.
+/// For an amount that is not a count (`"64G"`) on an undeclared pool, the hint
+/// names the unit that the new pool needs. A bare `<n>` would declare a count
+/// pool, which refuses the same amount.
 #[tokio::test]
 async fn unknown_pool_hint_names_the_unit_of_the_amount() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -866,8 +868,8 @@ async fn zero_capacity_pool_errors_at_admission_naming_the_override() -> anyhow:
     Ok(())
 }
 
-/// `heph validate`'s link walk (get_def, then link) is green on a pool at
-/// capacity 0: the pool exists, the run sets it.
+/// `heph validate`'s link walk (get_def, then link) passes on a pool at capacity
+/// 0. The pool exists, and a run can set its capacity.
 #[tokio::test]
 async fn validate_passes_with_a_zero_capacity_pool() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -883,8 +885,8 @@ async fn validate_passes_with_a_zero_capacity_pool() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A per-run override (what `--resource gpu=1` / `HEPH_RESOURCE_GPU=1` resolve
-/// to in `Config.resources`) over the config's 0 lets it run.
+/// A per-run override of the config's 0 lets the target run. `--resource gpu=1`
+/// and `HEPH_RESOURCE_GPU=1` both resolve to it in `Config.resources`.
 #[tokio::test]
 async fn override_lifts_a_zero_capacity_pool() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -896,8 +898,8 @@ async fn override_lifts_a_zero_capacity_pool() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// U5: the declaration reaches no hash. Rebuilding after editing `resources`
-/// is a cache hit with the same `hashin`.
+/// The declaration reaches no hash. A rebuild after an edit of `resources` is a
+/// cache hit with the same `hashin`.
 #[tokio::test]
 async fn changing_resources_keeps_the_cache_hit() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -984,14 +986,14 @@ target(name = "g", driver = "relocate", dep = "//p:leaf", prefix = "moved", reso
         ],
         "g waited for a's cpu"
     );
-    // Told nothing: `g` spawns nothing, so its allotment reaches no env
-    // and its output is the dep's bytes, unchanged.
+    // `g` spawns no process, so its allotment reaches no env. Its output is the
+    // dep's bytes, unchanged.
     assert_eq!(output(&engine, "//p:g").await?, "leaf");
     Ok(())
 }
 
-/// A group is spliced into its consumers and never executes, so it reserves
-/// nothing: building one starts its members alone.
+/// The engine replaces a group by its members in each consumer. The group never
+/// executes, so it reserves nothing: a build of it starts only its members.
 #[tokio::test]
 async fn a_group_never_executes() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1012,8 +1014,8 @@ target(name = "g", driver = "group", deps = ["//p:leaf"])
 }
 
 /// `${resource:memory}` with no memory declared is refused when the def is
-/// linked — so after a declaration is dropped, a cache hit cannot hide it —
-/// and a declaration lets it through.
+/// linked. A cache hit then cannot hide the error after somebody removes the
+/// declaration. With a declaration, the reference is accepted.
 #[tokio::test]
 async fn memory_reference_without_memory_is_a_def_time_error() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1049,8 +1051,8 @@ target(name = "ok", driver = "bash", run = "echo $M > $OUT", out = "o.txt", env 
     Ok(())
 }
 
-/// D11: `heph inspect def` serialises the def, and `resources` is on it as
-/// written; a target that declares nothing prints no key.
+/// `heph inspect def` serialises the def, and `resources` is on it as written. A
+/// target that declares nothing prints no `resources` key.
 #[tokio::test]
 async fn inspect_def_prints_resources() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1080,7 +1082,7 @@ target(name = "plain", driver = "bash", run = "echo t > $OUT", out = "t.txt")
     Ok(())
 }
 
-/// D10: `heph validate`'s link walk reports an unknown pool with the message
+/// `heph validate`'s link walk reports an unknown pool with the message
 /// that names the fix.
 #[tokio::test]
 async fn validate_reports_an_unknown_pool() -> anyhow::Result<()> {
@@ -1127,11 +1129,11 @@ fn announced(events: &[BuildEvent], addr: &str) -> Option<Announced> {
     })
 }
 
-/// D8: `RequestConfig` announces every pool's capacity (and `max_workers`,
-/// the cpu capacity in CPUs); `ExecuteStart` carries what the target declared
-/// and what it was granted — clamped to the pool, and `cpu: 1` for a target
-/// that declares nothing. The `sandbox` slot each run also holds is the
-/// engine's, never part of `reserved`.
+/// `RequestConfig` announces the capacity of every pool, and `max_workers`, the
+/// cpu capacity in CPUs. `ExecuteStart` carries what the target declared and what
+/// it was granted. The grant is clamped to the pool, and is `cpu: 1` for a target
+/// that declares nothing. Each run also holds a `sandbox` slot, which belongs to
+/// the engine and is never part of `reserved`.
 #[tokio::test]
 async fn request_config_announces_pools_and_execute_start_reserved() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1220,11 +1222,11 @@ fn admission_waits(events: &[BuildEvent]) -> (Vec<WaitStart>, Vec<String>) {
     (starts, ends)
 }
 
-/// D8: a wait past the notice threshold is announced as
-/// `AdmissionWaitStart { pool, need, free, ahead }`, paired with an
-/// `AdmissionWaitEnd` before the target's `ExecuteStart`. Three `cpu: 1`
-/// targets on a 1-cpu pool: one runs, the other two wait, the second of them
-/// behind the first. An uncontended run announces nothing.
+/// A wait past the notice threshold is announced as
+/// `AdmissionWaitStart { pool, need, free, ahead }`. An `AdmissionWaitEnd` follows
+/// it before the target's `ExecuteStart`. With three `cpu: 1` targets on a 1-cpu
+/// pool, one runs and the other two wait, one behind the other. A run that does
+/// not wait announces nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admission_wait_is_announced_past_the_notice_threshold() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1304,7 +1306,7 @@ async fn admission_wait_is_announced_past_the_notice_threshold() -> anyhow::Resu
         );
     }
 
-    // Uncontended: room for everything, nothing announced.
+    // With room for every target, nothing is announced.
     let ws = tempfile::tempdir()?;
     write_build(
         ws.path(),
@@ -1346,9 +1348,9 @@ impl std::io::Write for Captured {
     }
 }
 
-/// D8: the clamp is logged at `info` once per addr per request, however many
-/// dependents reach the clamped target. A current-thread runtime, so the
-/// thread-local subscriber sees every engine task.
+/// The clamp is logged at `info` once per addr per request, however many
+/// dependents reach the clamped target. The test uses a current-thread runtime so
+/// that the thread-local subscriber sees every engine task.
 #[tokio::test]
 async fn clamp_is_logged_once_per_addr_per_request() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1365,12 +1367,12 @@ target(name = "b", driver = "bash", run = "echo b > $OUT", out = "b.txt", deps =
     let log = Captured::default();
     let writer = log.clone();
     let res = {
-        // A second live dispatcher, held for the test. With only one,
-        // tracing-core caches a callsite's interest from whichever thread
-        // registers it first, and under `cargo test` that is often another
-        // test's thread with no subscriber: the clamp line would be cached as
-        // "never" and lost here. With two, interest comes from every live
-        // dispatcher. (nextest runs each test alone in a process.)
+        // The test holds a second live dispatcher. With only one, tracing-core
+        // caches a callsite's interest from the thread that registers it first.
+        // Under `cargo test` that is often another test's thread with no
+        // subscriber, so the clamp line would be cached as "never" and lost
+        // here. With two, interest comes from every live dispatcher. nextest
+        // runs each test in its own process and does not have the problem.
         let _second = hcore::blocking::set_default(&tracing_subscriber::registry().into());
         let _guard = hcore::blocking::set_default(
             &tracing_subscriber::fmt()
@@ -1391,8 +1393,9 @@ target(name = "b", driver = "bash", run = "echo b > $OUT", out = "b.txt", deps =
     assert_eq!(clamps.len(), 1, "one clamp line: {text}");
     let line = clamps.first().copied().unwrap_or_default();
     assert!(line.contains("INFO") && line.contains("//p:big"), "{line}");
-    // The grant a log reports is the run's allotment: the `sandbox` slot
-    // every managed run also takes is the engine's, split off before the run.
+    // The grant that the log reports is the run's allotment. The `sandbox` slot
+    // that every managed run also takes belongs to the engine, which removes it
+    // from the grant before the run.
     let admitted: Vec<&str> = text
         .lines()
         .filter(|l| l.contains("admitted") && l.contains("granted"))
@@ -1405,9 +1408,9 @@ target(name = "b", driver = "bash", run = "echo b > $OUT", out = "b.txt", deps =
     Ok(())
 }
 
-/// D7: `${resource:cpu}` in an `env` value is substituted at run with the
-/// run's whole CPUs, while the def hash covers the reference text — so the
-/// key does not move with the capacity the run was granted.
+/// `${resource:cpu}` in an `env` value is replaced at run by the run's whole
+/// CPUs. The def hash covers the text of the reference, so the key does not move
+/// with the capacity that the run was granted.
 #[tokio::test]
 async fn reference_in_env_is_hashed_as_text_and_expanded_at_run() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1423,9 +1426,9 @@ async fn reference_in_env_is_hashed_as_text_and_expanded_at_run() -> anyhow::Res
     Ok(())
 }
 
-/// A dependency's transitive `env` takes no deferred reference of any kind —
-/// `${resource:}` included: it is the dependent's link error, naming the
-/// variable, never text that reaches the process.
+/// The transitive `env` of a dependency takes no deferred reference of any kind,
+/// `${resource:}` included. The dependent gets a link error that names the
+/// variable. The text never reaches the process.
 #[tokio::test]
 async fn deferred_reference_in_transitive_env_is_refused() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1463,9 +1466,9 @@ target(name = "c_sr", driver = "bash", run = "echo x > $OUT", out = "c3.txt", de
     Ok(())
 }
 
-/// An argument that is not pool-shaped (`[a-z][a-z0-9_]{0,63}`) is not
-/// heph's: the text reaches the target's environment untouched, like any
-/// other `${…}` heph does not own — beside a real reference too.
+/// heph does not own a reference whose argument is not pool-shaped
+/// (`[a-z][a-z0-9_]{0,63}`). Its text reaches the target's environment unchanged,
+/// like any other `${…}` that heph does not own, beside a real reference too.
 #[tokio::test]
 async fn non_pool_shaped_resource_reference_passes_through() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1497,9 +1500,9 @@ async fn nested_shell_brace_form_reaches_bash_untouched() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Custom pools in other units: a `bytes` pool's amount is read as a size
-/// and rendered in bytes, a `cpu`-unit pool's fraction renders rounded up,
-/// and an amount its pool's unit refuses is a link error naming the target,
+/// Custom pools in other units. The amount of a `bytes` pool is read as a size
+/// and rendered in bytes. A fraction of a `cpu`-unit pool is rendered rounded up.
+/// An amount that the pool's unit refuses is a link error that names the target,
 /// the pool and the unit.
 #[tokio::test]
 async fn custom_pools_read_and_render_in_their_unit() -> anyhow::Result<()> {
@@ -1539,9 +1542,9 @@ target(name = "half_gpu", driver = "bash", run = "echo x > $OUT", out = "g.txt",
     Ok(())
 }
 
-/// What a target reserves is its parse's: a driver whose
-/// `apply_transitive` rebuilds the def without `resources` (as a cdylib
-/// across the ABI may) does not drop the declaration.
+/// A target reserves what the driver's `parse` returned. An `apply_transitive`
+/// that rebuilds the def without `resources`, as a loaded plugin's may, does not
+/// drop the declaration.
 #[tokio::test]
 async fn resources_survive_apply_transitive() -> anyhow::Result<()> {
     struct DropsResources(pluginexec::Driver);
@@ -1624,8 +1627,8 @@ target(name = "c", driver = "drops", run = "echo $G > $OUT", out = "c.txt", deps
     Ok(())
 }
 
-/// A value naming a `${src://…}` is finished by the managed layer once the
-/// artifact is staged; a `${resource:…}` beside it is substituted in that same
+/// The managed layer completes a value that names a `${src://…}` once the
+/// artifact is staged. It substitutes a `${resource:…}` beside it in the same
 /// pass, from the same allotment.
 #[tokio::test]
 async fn reference_beside_a_src_reference_is_substituted_in_one_pass() -> anyhow::Result<()> {
@@ -1656,11 +1659,11 @@ struct CancelledWhileQueued {
     events: Vec<BuildEvent>,
 }
 
-/// `//p:busy` holds the only CPU behind a closed gate; `//p:parked` queues
-/// for it in its own request, which is cancelled once the snapshot shows it
-/// queued (and, with a `notice`, once its wait was announced). The gate stays
-/// closed until the cancelled run has ended, so the CPU never came back and
-/// ending at all proves the run did not wait for it.
+/// `//p:busy` holds the only CPU behind a closed gate, and `//p:parked` queues
+/// for that CPU in its own request. The request is cancelled once the snapshot
+/// shows `//p:parked` queued and, with a `notice`, once its wait was announced.
+/// The gate stays closed until the cancelled run has ended, so the CPU is never
+/// free. That the run ends at all proves that it did not wait for the CPU.
 async fn cancel_while_queued_on_cpu(
     notice: Option<Duration>,
 ) -> anyhow::Result<CancelledWhileQueued> {
@@ -1751,8 +1754,8 @@ async fn cancel_while_queued_on_cpu(
     })
 }
 
-/// Asserts the cancelled run ended as a cancellation, recorded no failure,
-/// and left the queue holding nothing, with only busy's CPU out.
+/// Asserts that the cancelled run ended as a cancellation, recorded no failure,
+/// and left the queue without holding anything. Only `//p:busy` holds a CPU.
 fn assert_left_as_a_cancellation(c: &CancelledWhileQueued) {
     match &c.ended {
         Err(e) => assert!(hplugin::error::is_cancelled(e), "{e:#}"),
@@ -1777,8 +1780,8 @@ fn assert_left_as_a_cancellation(c: &CancelledWhileQueued) {
 }
 
 /// A run cancelled while it waits for cpu leaves the queue at once, as a
-/// cancellation, without the cpu ever coming back. Under the notice
-/// threshold, so nothing was announced.
+/// cancellation, although the cpu is never free. The wait is under the notice
+/// threshold, so nothing is announced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_run_cancelled_while_queued_on_cpu_leaves_at_once() -> anyhow::Result<()> {
     let c = cancel_while_queued_on_cpu(None).await?;
@@ -1791,9 +1794,9 @@ async fn a_run_cancelled_while_queued_on_cpu_leaves_at_once() -> anyhow::Result<
     Ok(())
 }
 
-/// The same past the notice threshold: the announced wait is closed by its
-/// `AdmissionWaitEnd` when the cancellation ends it, so no consumer is left
-/// showing a run waiting that has gone.
+/// When a cancellation ends an announced wait, an `AdmissionWaitEnd` closes it.
+/// Without this, a consumer of the events would keep showing that the cancelled
+/// run waits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_announced_wait_on_cpu_is_closed() -> anyhow::Result<()> {
     let c = cancel_while_queued_on_cpu(Some(Duration::from_millis(20))).await?;
@@ -1815,9 +1818,9 @@ async fn a_cancelled_announced_wait_on_cpu_is_closed() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// How long a run that should start at once may take to end. Short on
-/// purpose: where the run would instead wait for a gate the test has not
-/// opened, the test fails here rather than at its runner's timeout.
+/// How long a run that should start at once may take to end. It is short on
+/// purpose. If the run waits for a gate that the test has not opened, the test
+/// fails here and not at the timeout of the test runner.
 const PASS_DEADLINE: Duration = Duration::from_secs(20);
 
 /// Poll the pool snapshot until `cond` holds. `false` when it has not by
@@ -1862,13 +1865,13 @@ async fn join_all(
     Ok(())
 }
 
-/// A waiter that fits what is free starts ahead of the oldest waiter. `hold`
-/// has the only `docker` slot behind a closed gate and `next` queues for it:
-/// it is the head, and what it waits for is `docker`, with three cpus free.
-/// `small` takes a tenth of a cpu and no `docker`, so it takes nothing the
-/// head is short of: built as its own request, it ends while the gate is
-/// still closed. Under strict FIFO it sat behind `next` until the gate
-/// opened, which here is the [`PASS_DEADLINE`] failure.
+/// A waiter that fits what is free starts ahead of the oldest waiter. `hold` has
+/// the only `docker` slot behind a closed gate, and `next` queues for that slot.
+/// `next` is the oldest waiter and waits for `docker`, with three cpus free.
+/// `small` takes a tenth of a cpu and no `docker`, so it takes nothing that `next`
+/// lacks. Built as its own request, it ends while the gate is still closed. With
+/// a strict FIFO admission it would wait behind `next` until the gate opens, and
+/// the test would fail at [`PASS_DEADLINE`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cpu_only_target_runs_while_the_head_waits_on_a_custom_pool() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1894,18 +1897,18 @@ target(
     );
     let engine = engine(ws.path(), caps(&[("cpu", 4 * MICROS), ("docker", 1)]))?;
 
-    // The gate opens whatever was seen, so a failed stage leaves no build
-    // waiting on it; what was seen is judged after.
+    // The gate opens whatever happens in this block, so a failed step leaves no
+    // build waiting on it. The result of the block is checked after that.
     let mut gated_builds = tokio::task::JoinSet::new();
     let seen: anyhow::Result<()> = async {
-        // Stage 1: the only docker slot is held.
+        // `hold` takes the only docker slot.
         gated_builds.spawn(build(Arc::clone(&engine), vec!["//p:hold".into()], None));
         anyhow::ensure!(
             snapshot_within(&engine, DEADLINE, |s| held(s, "docker") == 1, || false).await,
             "hold never held the docker slot (snapshot {:?})",
             engine.resource_snapshot()
         );
-        // Stage 2: a second docker target queues, at the head.
+        // A second docker target queues, as the oldest waiter.
         gated_builds.spawn(build(Arc::clone(&engine), vec!["//p:next".into()], None));
         let next_is_the_head =
             |s: &ResourceSnapshot| s.main.queued == 1 && head_waits_on(s, "docker");
@@ -1914,7 +1917,7 @@ target(
             "next never queued for docker (snapshot {:?})",
             engine.resource_snapshot()
         );
-        // Stage 3: the cpu-only target, as its own build.
+        // The cpu-only target runs as its own build.
         let small = build(Arc::clone(&engine), vec!["//p:small".into()], None);
         tokio::time::timeout(PASS_DEADLINE, small)
             .await
@@ -1968,21 +1971,21 @@ target(
     )
 }
 
-/// The oldest waiter is overtaken by exactly its patience, then the pool
-/// drains for it. Two cpus (what `-j 2` resolves to), two chains `a1..a10`
-/// and `b1..b10` of `cpu: 1` steps, and `wide`, which needs both cpus and is
-/// submitted once `a1` and `b1` hold them. Every later step fits the one cpu
-/// its predecessor freed, so each start takes a cpu `wide` needs and is
-/// charged to it: `wide` starts after min(16 × 2, 4 × 2) = 8 cpus' worth,
-/// eight steps. Strict FIFO starts none of them ahead of it and unbounded
-/// first fit all eighteen.
+/// The oldest waiter is overtaken by exactly its patience, then the pool drains
+/// for it. The pool has two cpus (what `-j 2` resolves to). There are two chains
+/// of `cpu: 1` steps, `a1..a10` and `b1..b10`. `wide` needs both cpus and is
+/// submitted once `a1` and `b1` hold them. Every later step fits the one cpu that
+/// its predecessor freed, so each start takes a cpu that `wide` needs and is
+/// charged to `wide`'s patience. `wide` starts after min(16 × 2, 4 × 2) = 8 cpus,
+/// which is eight steps. A strict FIFO would start none of the steps ahead of it,
+/// and an unbounded first fit would start all eighteen.
 ///
-/// The chains are zipped so the count rests on no timing. `a1` runs until
-/// the gate opens, each `b` step until the next `a` step has started, and
-/// each later `a` step until the `b` step of its own rank has: one step
-/// always holds a cpu, so `wide` never fits early because both chains
-/// happened to be between steps. The steps therefore start in one order,
-/// `a2 b2 a3 b3 …`. Once a step that fits the free cpu is left queued behind
+/// The steps of the two chains wait for each other, so the count does not depend
+/// on timing. `a1` runs until the gate opens. Each `b` step runs until the next
+/// `a` step has started, and each later `a` step until the `b` step with the same
+/// number has. One step therefore always holds a cpu, so `wide` can never fit
+/// early because both chains are between steps. The steps start in one order,
+/// `a2 b2 a3 b3 …`. Once a step that fits the free cpu stays queued behind
 /// `wide`, the test opens `drain`, which ends every wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wide_target_starts_after_exactly_its_patience() -> anyhow::Result<()> {
@@ -2009,8 +2012,8 @@ target(
         } else {
             format!("b{k}")
         };
-        // The last `b` step has no `a` step to wait for: under unbounded
-        // first fit the chains run to their end instead of hanging.
+        // The last `b` step has no `a` step to wait for. If the admission were
+        // an unbounded first fit, the chains would run to their end and not hang.
         let b_until = (k < STEPS).then(|| format!("a{}", k + 1));
         content.push_str(&zipper_step(
             &format!("a{k}"),
@@ -2026,13 +2029,13 @@ target(
         ));
     }
     write_build(ws.path(), "p", &content);
-    // Room for every sandbox the test creates: a step never waits on, and is
-    // never charged for, anything but cpu.
+    // The `sandbox` pool has room for every sandbox of the test, so a step waits
+    // on cpu only and is charged for cpu only.
     let engine = engine(ws.path(), caps(&[("cpu", 2 * MICROS), ("sandbox", 64)]))?;
 
-    // Both requests send into one channel. A step started ahead of `wide`
-    // sent its `ExecuteStart` before it ran, and `wide` is granted only once
-    // every such step has ended, so stream order is start order around it.
+    // Both requests send into one channel. A step sends its `ExecuteStart` before
+    // it runs, and `wide` is granted only once every step started ahead of it has
+    // ended. So the stream shows correctly which steps started before `wide`.
     let (tx, mut rx): (_, EventReceiver) = tokio::sync::mpsc::unbounded_channel();
     let mut builds = tokio::task::JoinSet::new();
     let seen: anyhow::Result<()> = async {
@@ -2058,9 +2061,9 @@ target(
             engine.resource_snapshot()
         );
         std::fs::write(dir.join("open"), "")?;
-        // A step that fits the free cpu and is left queued behind `wide`:
-        // nothing more is admitted ahead of it. Not asserted, only waited
-        // for: whatever happened, the starts below say it.
+        // Wait for a step that fits the free cpu but stays queued behind `wide`:
+        // nothing more is admitted ahead of `wide`. This is not asserted, because
+        // the starts checked below show what happened.
         snapshot_within(
             &engine,
             PASS_DEADLINE,
@@ -2087,9 +2090,10 @@ target(
         .iter()
         .position(|a| *a == "//p:wide")
         .expect("wide started");
-    // `a1` and `b1` held the cpus before `wide` was submitted, and nothing
-    // else could start until the gate opened, which was after it queued:
-    // told apart by name, so no start is counted by when it was observed.
+    // `a1` and `b1` held the cpus before `wide` was submitted. Nothing else could
+    // start until the gate opened, which was after `wide` queued. `a1` and `b1`
+    // are left out by name, so the count does not depend on when a start was
+    // observed.
     let ahead: Vec<&str> = trace
         .iter()
         .take(wide_at)

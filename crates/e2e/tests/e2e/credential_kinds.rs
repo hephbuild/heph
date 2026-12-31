@@ -1,9 +1,9 @@
-//! The kind check (I14, E2): what a credential's source yields against what
-//! its presentation reads. A source whose yield its declaration states is
-//! checked when the declaration is parsed, before anything runs; a target
+//! The kind check compares what a credential's source yields with what its
+//! presentation reads. When the declaration of a source states its yield, the
+//! check runs as the declaration is parsed, before anything runs. A target
 //! source is checked when its material is acquired, before any of it is
 //! stored or presented. Either way the refusal is a typed [`KindMismatch`]
-//! naming the source, and it never holds material.
+//! that names the source and never holds material.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -47,8 +47,8 @@ target(name = "use", driver = "bash", out = "o.txt", cache = False,
 }
 
 /// `//auth:c` over a producer target printing `{"nope": FIELD_SECRET}` and
-/// writing [`FILE_SECRET`] to a file output, presented as `${token}`: a yield
-/// only acquiring it reveals, and one that does not fit.
+/// writing [`FILE_SECRET`] to a file output, presented as `${token}`. Only
+/// acquiring it reveals the yield, and the yield does not fit.
 fn target_source_workspace() -> Workspace {
     workspace(&format!(
         r#"
@@ -111,10 +111,10 @@ fn missing(k: &KindMismatch) -> Vec<&str> {
     k.missing.iter().map(|a| a.name.as_str()).collect()
 }
 
-/// T-K's parse-time rows, end to end: a source whose declared yield its
-/// presentation cannot read is refused when the consumer's def is resolved,
-/// naming the failing source's index, label and kind and the kinds the
-/// presenter accepts — and no source runs, the one that fits included.
+/// A source whose declared yield its presentation cannot read is refused when
+/// the consumer's def is resolved. The refusal names the index, label and kind
+/// of the failing source, and the kinds that the presenter accepts. No source
+/// runs, not even the one that fits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_kind_mismatch_is_refused_at_parse() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -163,8 +163,8 @@ target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:c"],
     Ok(())
 }
 
-/// E2: a target source's yield is known only once it has run, so parse lets
-/// it through and the same check runs at acquire, before presentation — the
+/// The yield of a target source is known only once it has run, so parse lets
+/// it through. The same check runs at acquire, before presentation, and the
 /// consumer never runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_target_source_kind_is_checked_before_present() -> anyhow::Result<()> {
@@ -195,9 +195,9 @@ async fn a_target_source_kind_is_checked_before_present() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// E2: a refused target source's material reaches neither the consumer's
-/// sandbox nor the credential store — the staged file output goes with the
-/// refusal.
+/// The material of a refused target source reaches neither the consumer's
+/// sandbox nor the credential store. The refusal removes the staged file
+/// output.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_mismatching_target_source_writes_nothing() -> anyhow::Result<()> {
     let ws = target_source_workspace();
@@ -226,12 +226,12 @@ async fn a_mismatching_target_source_writes_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The helper half of `a_target_source_reports_cannot_refresh_once` (O-R8,
-/// R-I5): a helper refresh of a target source never re-runs it, since that
-/// resolves a target under the run's lock; the helper is told so, naming
-/// the credential, and nothing is acquired or stored. (A target source's
-/// kind is checked on its first acquire; no refresh re-checks it any more,
-/// since none re-runs it, and an exec source's kind is checked at parse.)
+/// A helper refresh of a target source never re-runs it, since that would
+/// resolve a target under the run's lock. The helper gets an error that says
+/// so and names the credential, and nothing is acquired or stored. No refresh
+/// checks the kind again: a target source is checked on its first acquire, an
+/// exec source at parse. `a_target_source_reports_cannot_refresh_once` covers
+/// the same rule for a live credential.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_refresh_of_a_target_source_cannot_refresh() -> anyhow::Result<()> {
     let ws = target_source_workspace();
@@ -266,9 +266,9 @@ async fn a_helper_refresh_of_a_target_source_cannot_refresh() -> anyhow::Result<
     Ok(())
 }
 
-/// T-K: the refusal still names the source's index, label and kinds once it
-/// has been through the memoizer — typed when the def is read again, and in
-/// words in a run's failure, whose chain is compacted to text.
+/// The refusal still names the source's index, label and kinds after it has
+/// been through the memoizer. It is typed when the def is read again. In a
+/// run's failure, whose chain is compacted to text, it is in words.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_kind_error_survives_the_memoizer() -> anyhow::Result<()> {
     let ws = workspace(
@@ -318,9 +318,9 @@ target(name = "c", driver = "auth.credential",
     Ok(())
 }
 
-/// T-K: a refusal over material — a target source whose fields and file hold
-/// secrets — carries field and file names, never their values, in the error,
-/// a run's every output, `inspect failure` and the failure slots.
+/// The fields and the file of this target source hold secrets. Its refusal
+/// carries field and file names, never their values. That holds for the error,
+/// every output of a run, `inspect failure` and the failure slots.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kind_errors_carry_no_material() -> anyhow::Result<()> {
     let ws = target_source_workspace();
@@ -359,8 +359,8 @@ target(name = "c", driver = "auth.credential",
     ))
 }
 
-/// D4: a raw stdout declared `kind = "bearer"` is the token: the bearer
-/// presentation's check passes at parse, and the consumer is handed it.
+/// A raw stdout declared `kind = "bearer"` is the token. The check of the
+/// bearer presentation passes at parse, and the consumer gets the token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_declared_kind_makes_a_raw_stdout_a_bearer() -> anyhow::Result<()> {
     let ws = raw_stdout_workspace(r#", kind = "bearer""#);
@@ -369,9 +369,9 @@ async fn a_declared_kind_makes_a_raw_stdout_a_bearer() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D4: the same source with no declared kind is still typed from its
-/// fields: it yields `value`, which the presentation does not read, and is
-/// refused at parse, before it runs.
+/// The same source with no declared kind is typed from its fields. It yields
+/// `value`, which the presentation does not read, so it is refused at parse,
+/// before it runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_undeclared_raw_stdout_is_still_refused_at_parse() -> anyhow::Result<()> {
     let ws = raw_stdout_workspace("");
@@ -382,10 +382,10 @@ async fn an_undeclared_raw_stdout_is_still_refused_at_parse() -> anyhow::Result<
     Ok(())
 }
 
-/// An engine with the vendor presenters' plugins configured beside auth's
-/// (D7), each registered directly (no ABI round trip), gh's with its
-/// functions, since its presenter declares an identity-token provider naming
-/// one of them (G8).
+/// An engine with the plugins of the vendor presenters configured beside
+/// auth's. Each is registered directly, not over the plugin protocol. gh's
+/// comes with its functions, since its presenter declares an identity-token
+/// provider that names one of them.
 fn vendor_engine() -> anyhow::Result<htestkit::Workspace> {
     htestkit::WorkspaceBuilder::new()?
         .with_plugin(hplugin_aws::PLUGIN, |_| {
@@ -447,11 +447,11 @@ fn check_kinds(engine: &Engine, sources: Vec<Value>, present: Value) -> anyhow::
     hcore::blocking::block_on(engine.check_declared_kinds(&spec.addr, &def))
 }
 
-/// T-K, every row the parse-time check answers through a vendor plugin's
-/// presenter (the template's rows are the engine's `kind_matching`). A `s3://`
-/// cache row is the bootstrap's (stage 6), and git stands in for the
-/// `github` row's presenter: `heph.gh.present` is a template plus the git
-/// helper.
+/// Every row that the check at parse time answers through a vendor plugin's
+/// presenter. The rows of the template are in the engine's `kind_matching`.
+/// The credential of an `s3://` cache has no row here: the bootstrap handles
+/// it. Some rows for GitHub present through `heph.gh.git`, because
+/// `heph.gh.present` is a template plus the git helper.
 #[tokio::test]
 async fn vendor_kind_matching() -> anyhow::Result<()> {
     use Verdict::{Accepted, Refused};
@@ -632,8 +632,8 @@ async fn vendor_kind_matching() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The `github` row as T-K states it: the kinds the presenter accepts are
-/// named, and so is what the source yields.
+/// A refusal by the git presenter names the kinds that the presenter accepts,
+/// and what the source yields.
 #[tokio::test]
 async fn a_kind_refusal_names_what_was_yielded_and_what_is_accepted() -> anyhow::Result<()> {
     let ws = vendor_engine()?;
@@ -659,8 +659,9 @@ async fn a_kind_refusal_names_what_was_yielded_and_what_is_accepted() -> anyhow:
 }
 
 /// A bearer token presented through `oci.docker` with no `username` is
-/// refused at parse, not when the registry answers: the presenter accepts
-/// only `basic` then, and the refusal ends with its hint naming the setting.
+/// refused at parse, not when the registry answers. Without `username` the
+/// presenter accepts only `basic`, and the refusal ends with a hint that names
+/// the setting.
 /// With `username`, the same source accepts `bearer` too.
 #[tokio::test]
 async fn a_bearer_token_to_docker_needs_a_username() -> anyhow::Result<()> {

@@ -1,8 +1,9 @@
 //! **A plugin that was published once keeps working.** The pinned plugins of `fixtures/plugins.lock`
 //! run in this tree's heph, and give what they give in the heph they were published with.
 //!
-//! Here because the promise is about published bytes: nothing built from this tree can break it.
-//! Both sides are downloaded, so it does not matter where a plugin's source is.
+//! The test is in this crate because the promise is about published bytes: nothing built from this
+//! tree can stand in for them. The plugin and the heph it was published with are both downloaded, so
+//! it does not matter where the plugin's source is.
 
 mod common;
 
@@ -11,8 +12,8 @@ use common::Dist;
 use common::pins::{self, Fixture};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Of every pinned number: each plugin loads, its targets run, a second run hits, and its outputs
-/// and its cache keys are those that the heph of that number gives.
+/// Each plugin of every pinned number loads, its targets run, and a second run is a cache hit. Its
+/// outputs and its cache keys are those that the heph of that number gives.
 #[test]
 fn every_pinned_plugin_runs() {
     let new = Dist::locate();
@@ -38,7 +39,8 @@ fn every_pinned_plugin_runs() {
     }
 }
 
-/// Of every number: heph and at least one plugin, each with all its files, and each from one release.
+/// The lock pins heph and at least one plugin of every number. Each of them has all its files, from
+/// one release.
 #[test]
 fn the_lock_has_every_file_of_each_number() {
     let lock = pins::lock().expect("every line is a pin");
@@ -95,7 +97,7 @@ fn a_line_that_is_no_pin_is_refused() {
         format!("r1 {url}/more sha256={sum}"),
         format!("r1 https://example.com/v1/plugin-gh.json sha256={sum}"),
         format!("r1 https://github.com/someone/releases/download/v1/plugin-gh.json sha256={sum}"),
-        // What is not of a release can change.
+        // A file that is not of a release with a version can change.
         format!("r1 https://github.com/someone/their-plugin/raw/v1/plugin-gh.json sha256={sum}"),
         format!(
             "r1 https://github.com/someone/their-plugin/releases/latest/download/plugin-gh.json sha256={sum}"

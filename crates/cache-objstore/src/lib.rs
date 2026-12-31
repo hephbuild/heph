@@ -2,10 +2,10 @@
 //! the `object_store` crate: the part every object-store backend shares,
 //! whichever store it builds.
 //!
-//! Core builds its own `http(s)://`, `file://` and `memory://` caches with it,
-//! and a cache backend plugin builds its own store with it, turning on that
-//! store's object_store feature in its own manifest. What is here is everything that
-//! does not depend on which store is behind it:
+//! The engine builds its own `http(s)://`, `file://` and `memory://` caches with
+//! it. A cache backend plugin builds its own store with it, and turns on that
+//! store's object_store feature in its own `Cargo.toml`. This crate holds
+//! everything that does not depend on which store is behind it:
 //!
 //! - [`ObjStoreBackend`]: the [`CacheBackend`](hplugin::cache_backend::CacheBackend)
 //!   impl over any `ObjectStore`: streamed transfers to and from the host's
@@ -27,8 +27,8 @@
 //!   [`Endpoint`].
 //!
 //! `object_store` is re-exported so a backend builds its store against the same
-//! version; the plugin's own object_store dependency turns on its store's
-//! feature, which cargo unifies into this one.
+//! version. The plugin's own object_store dependency turns on the feature of its
+//! store, which cargo unifies into this one.
 
 mod auth;
 mod backend;

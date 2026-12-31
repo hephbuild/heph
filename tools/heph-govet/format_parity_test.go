@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-// D19, exemption E6: goimports and swaggo never add or remove an import. The
+// goimports and swaggo never add or remove an import. The
 // source uses `strings` without importing it and imports `os` without using
 // it; golangci-lint's own formatters would fix both from the module graph.
 func TestFormatAddsOrRemovesNoImport(t *testing.T) {
@@ -29,7 +29,7 @@ func TestFormatAddsOrRemovesNoImport(t *testing.T) {
 	}
 }
 
-// D19: gci's `localmodule` section is the module heph-govet is given (the
+// gci's `localmodule` section is the module heph-govet is given (the
 // def's), not the module of the working directory (`go env GOMOD`, here
 // heph-govet's own module).
 func TestFormatGciLocalModuleIsTheDefs(t *testing.T) {
@@ -42,8 +42,9 @@ func TestFormatGciLocalModuleIsTheDefs(t *testing.T) {
 	}
 }
 
-// formatParityModule is T11's module: every formatter has something to do,
-// one file is generated and one is under an excluded path. Its one
+// formatParityModule is the module of TestFormatMatchesGolangciFormatters: every
+// formatter has something to do, one file is generated and one is under an
+// excluded path. Its one
 // third-party import is a sibling module, so golangci-lint's goimports, which
 // loads the module graph, resolves it offline.
 var formatParityModule = map[string]string{
@@ -137,7 +138,7 @@ func readGoFiles(t *testing.T, root string) map[string]string {
 	return out
 }
 
-// T11 (spec D7/D19): heph-govet's `-format`, run per package directory the way
+// heph-govet's `-format`, run per package directory the way
 // the go_format driver runs it, writes what `golangci-lint fmt` writes, for
 // gci, golines, gofumpt, gofmt, goimports and swaggo, with exclusions.
 func TestFormatMatchesGolangciFormatters(t *testing.T) {

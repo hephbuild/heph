@@ -1,39 +1,36 @@
 //! Static validation of `target(...)` and `provider_state(...)` keyword arguments
-//! against the engine's driver / provider-state schemas, surfaced as LSP
-//! diagnostics (the editor's red squiggle) on the offending key or value.
+//! against the engine's driver / provider-state schemas, shown as LSP
+//! diagnostics on the wrong key or value.
 //!
 //! This runs from [`super::context::HephLspContext::parse_file_with_contents`]
-//! whenever the buffer parses — it walks the AST, so it needs precise source
-//! spans, but it does not need the buffer to *evaluate* (it works mid-edit, the
-//! moment a bad key is typed, exactly like the textual completion does).
+//! whenever the buffer parses. It walks the AST and needs its source spans. It
+//! does not need the buffer to *evaluate*, so it works in the middle of an edit.
 //!
 //! Three checks per recognized call:
-//! - **Wrong type** — a keyword argument whose value is a literal that doesn't
+//! - **Wrong type**: a keyword argument whose value is a literal that doesn't
 //!   match the field's declared [`ParamType`]. Non-literal values (variables,
-//!   concatenations, calls) carry no statically-known type, so they're left alone.
-//! - **Unknown key** — a keyword argument that names no known field. Only emitted
+//!   concatenations, calls) have no statically known type and are not checked.
+//! - **Unknown key**: a keyword argument that names no known field. Only emitted
 //!   when the *complete* set of valid keys is known: the driver / provider is
 //!   resolved from a string-literal `driver=` / `provider=` argument and its schema
-//!   is available. Otherwise the key might legitimately belong to an unresolved
-//!   schema, so we stay silent rather than risk a false positive.
-//! - **Missing required key** — a required field (a base field, or a driver/
+//!   is available. Otherwise the key can belong to the unresolved schema, and an
+//!   error would be a false positive.
+//! - **Missing required key**: a required field (a base field, or a driver/
 //!   provider-schema field once resolved) with no keyword argument supplying
-//!   it. Anchored on the call's callee token, since there's no key token to
-//!   underline. Suppressed entirely when the call includes a `*args`/`**kwargs`
-//!   splat — it could supply any key at runtime, so a "missing" field isn't
-//!   necessarily missing.
+//!   it. It is marked on the call's callee token, because there is no key token
+//!   to underline. It is not emitted when the call has a `*args`/`**kwargs`
+//!   splat, which can supply any key at runtime.
 //!
-//! All three apply only to heph's *builtins*. A buffer that binds `target` or
-//! `provider_state` itself — a `def`, an assignment, a `load(...)` import — is
-//! calling its own function, whose signature is nothing the engine knows: a
-//! `def target(name, **kwargs)` macro legitimately takes any key. Checking such
-//! a call against the builtin's schema would underline valid code, so a
-//! shadowed name is skipped entirely.
+//! All three apply only to heph's *builtins*. A buffer can bind `target` or
+//! `provider_state` itself, with a `def`, an assignment or a `load(...)`. It then
+//! calls its own function, whose signature the engine does not know: a
+//! `def target(name, **kwargs)` macro takes any key. The builtin's schema would
+//! mark valid code there, so a shadowed name is skipped.
 //!
 //! With the buildfile option `requireTypeAnnotations` on, each `def`
 //! parameter without a type is marked too, from the same checker
 //! `build-lint-check` runs (`checks::annotations`). Type errors are not shown
-//! here (E3 in the BUILD-file checks spec).
+//! here: only `build-lint-check` reports them.
 
 use super::site::{self, Doc};
 use crate::pluginbuildfile::ast::walk_expr;
@@ -72,7 +69,7 @@ pub(crate) fn validate(ast: &AstModule, doc: &Doc<'_>, engine: &dyn LspEngine) -
                 && let Expr::Identifier(id) = &callee_expr.node
             {
                 let name = id.node.ident.as_str();
-                // The buffer's own `target`/`provider_state`, not heph's — its
+                // The buffer's own `target`/`provider_state`, not heph's. Its
                 // signature is unknown here, so there is nothing to check against.
                 if site::is_rebound(doc.overlay, name) {
                     return;
@@ -98,7 +95,7 @@ pub(crate) fn validate(ast: &AstModule, doc: &Doc<'_>, engine: &dyn LspEngine) -
     // `requireTypeAnnotations`: each unannotated `def` parameter, marked at
     // the parameter, from the checker `build-lint-check` runs. It reads the
     // parse only, so a document that does not evaluate is marked too. Type
-    // errors stay out of the editor (E3).
+    // errors are not shown in the editor: only `build-lint-check` reports them.
     if requires_annotations(engine) {
         out.extend(
             annotations::missing(ast)
@@ -131,9 +128,8 @@ fn check_call(
     // The known fields (name, type, required). Base fields (`target`'s
     // `name`/`driver`/…, or `provider_state`'s `provider`) are always pushed
     // first; `base_count` marks where they end and driver/provider-schema
-    // fields begin, so a missing-required message can attribute a field to
-    // the right source without formatting/cloning a label for every field up
-    // front — only the (at most one) field that's actually missing needs it.
+    // fields begin. A missing-required message uses it to name the source of
+    // a field, so only a missing field pays for formatting a label.
     let mut known: Vec<(String, ParamType, bool)> = Vec::new();
     let base_label: &str;
     let base_count: usize;
@@ -203,9 +199,8 @@ fn check_call(
     }
 
     let mut provided: HashSet<&str> = HashSet::new();
-    // A `*args`/`**kwargs` splat could supply any key at runtime, so a missing
-    // key isn't necessarily missing — stay silent rather than risk a false
-    // positive.
+    // A `*args`/`**kwargs` splat can supply any key at runtime, so reporting a
+    // missing key would risk a false positive.
     let mut has_splat = false;
 
     for arg in args {
@@ -230,7 +225,7 @@ fn check_call(
                             ));
                         }
                     }
-                    // An unknown key — only an error when the valid set is exhaustive.
+                    // An unknown key is an error only when the valid set is complete.
                     None if complete => {
                         out.push(diag(
                             ast,
@@ -247,9 +242,9 @@ fn check_call(
     }
 
     if !has_splat {
-        // A schema field can share a name with a base field (unusual, but not
-        // forbidden); on collision the base field wins, mirroring the
-        // first-match `.find()` lookup used for type-checking above.
+        // A schema field can share a name with a base field. The base field
+        // then wins, as in the first-match `.find()` lookup of the type check
+        // above.
         let mut seen: HashSet<&str> = HashSet::new();
         for (i, (name, _, required)) in known.iter().enumerate() {
             if !seen.insert(name.as_str()) {
@@ -275,11 +270,11 @@ fn check_call(
 
 /// The [`Value`] of a literal expression, or `None` when the expression isn't a
 /// statically-evaluable literal (a variable, call, concatenation, f-string, …).
-/// Numeric values are placeholders — only the *kind* matters for type-checking,
+/// Numeric values are placeholders: only the *kind* matters for type-checking,
 /// except a leading minus, which is tracked so a uint field rejects it. A
 /// string keeps its text, which a field of literals is checked against.
-/// Mirrors `run_file::starlark_to_rust` so the kinds line up with what the engine
-/// would produce at eval time.
+/// The kinds must match those `run_file::starlark_to_rust` produces when the
+/// engine evaluates the file.
 fn literal_value(expr: &AstExpr) -> Option<Value> {
     match &expr.node {
         Expr::Literal(AstLiteral::String(s)) => Some(Value::String(s.node.clone())),
@@ -298,8 +293,8 @@ fn literal_value(expr: &AstExpr) -> Option<Value> {
             "None" => Some(Value::Null()),
             _ => None,
         },
-        // A list is a literal only if every element is — otherwise its element
-        // type can't be checked, so treat the whole thing as non-literal.
+        // A list is a literal only if every element is. Otherwise its element
+        // type can't be checked.
         Expr::List(items) => items
             .iter()
             .map(literal_value)
@@ -435,9 +430,8 @@ mod tests {
                         },
                     ],
                 }),
-                // A required field that collides with a base `target` field
-                // name — exercises the dedup/first-wins path in the
-                // missing-required check.
+                // A required field with the name of a base `target` field, for
+                // the missing-required check, where the first one wins.
                 "shadow" => Some(DriverSchema {
                     accepts_deferred: false,
                     fields: vec![DriverField {
@@ -520,7 +514,7 @@ mod tests {
 
     #[test]
     fn unknown_target_field_is_silent_when_driver_unresolved() {
-        // No driver → the extra key could be a valid driver field, so stay silent.
+        // Without a driver, the extra key can be a valid driver field.
         let msgs = messages("target(name = \"t\", maybe_driver_field = 1)\n");
         assert!(
             msgs.is_empty(),
@@ -598,7 +592,7 @@ mod tests {
 
     #[test]
     fn wrong_type_on_base_field_is_flagged_without_driver() {
-        // `name` is a base field (string) — checkable even with no driver resolved.
+        // `name` is a base field (string), checked even with no driver resolved.
         let msgs = messages("target(name = 1)\n");
         assert!(
             msgs.iter()
@@ -609,7 +603,7 @@ mod tests {
 
     #[test]
     fn non_literal_value_is_not_type_checked() {
-        // A concatenation has no statically-known type → no false positive.
+        // A concatenation has no statically known type.
         // `cmd` is supplied so this doesn't also trip the missing-required check.
         let msgs =
             messages("target(name = PREFIX + \"_t\", driver = \"exec\", cmd = \"echo hi\")\n");
@@ -659,8 +653,8 @@ mod tests {
 
     #[test]
     fn missing_required_driver_field_is_silent_when_driver_unresolved() {
-        // No driver selected → the driver's required fields are unknown, so no
-        // missing-required error for them (only the base `name` field is checked).
+        // With no driver selected, the driver's required fields are unknown.
+        // Only the base `name` field is checked.
         let msgs = messages("target(name = \"t\")\n");
         assert!(
             msgs.is_empty(),
@@ -681,7 +675,7 @@ mod tests {
 
     #[test]
     fn missing_required_field_is_silent_with_kwargs_splat() {
-        // A `**kwargs`-style splat could supply `cmd` at runtime — stay silent.
+        // A `**kwargs` splat can supply `cmd` at runtime.
         let msgs = messages("target(name = \"t\", driver = \"exec\", **extra)\n");
         assert!(
             msgs.is_empty(),
@@ -691,7 +685,7 @@ mod tests {
 
     #[test]
     fn missing_required_field_is_silent_with_args_splat() {
-        // A bare `*args` splat is the same shape as `**kwargs` here.
+        // A `*args` splat can supply a key too.
         let msgs = messages("target(name = \"t\", driver = \"exec\", *extra)\n");
         assert!(
             msgs.is_empty(),
@@ -701,10 +695,9 @@ mod tests {
 
     #[test]
     fn missing_required_driver_field_is_silent_for_unknown_driver() {
-        // An unresolvable driver name is just as unknowable as no driver at
-        // all — the unknown-key check already stays silent here (see
-        // `unknown_target_field_is_silent_when_driver_unresolved`); the
-        // missing-required check must too.
+        // The required fields of an unknown driver are unknown, as with no
+        // driver at all. The unknown-key check reports nothing here either (see
+        // `unknown_target_field_is_silent_when_driver_unresolved`).
         let msgs = messages("target(name = \"t\", driver = \"nope\")\n");
         assert!(
             msgs.is_empty(),
@@ -714,9 +707,9 @@ mod tests {
 
     #[test]
     fn missing_required_field_on_shadowed_base_field_reports_once() {
-        // `shadow`'s required `name` field collides with the base `name`
-        // field; omitting `name` entirely must produce exactly one
-        // missing-required diagnostic for it, not one per source.
+        // `shadow`'s required `name` field has the name of the base `name`
+        // field. A call without `name` must get exactly one missing-required
+        // diagnostic for it, not one per source.
         let msgs = messages("target(driver = \"shadow\")\n");
         let name_msgs: Vec<_> = msgs
             .iter()
@@ -770,7 +763,7 @@ mod tests {
 
     #[test]
     fn diagnostic_range_targets_the_offending_token() {
-        // The unknown-key squiggle must land on the key, not the whole call.
+        // The unknown-key diagnostic must cover the key, not the whole call.
         let content = "target(name = \"t\", driver = \"exec\", bogus = 1)\n";
         let diags = validate_src(content);
         let d = diags
@@ -786,9 +779,9 @@ mod tests {
 
     #[test]
     fn list_with_non_literal_element_is_not_type_checked() {
-        // labels accepts string | list[string]; a list containing a variable can't
-        // be fully typed, so it must be skipped rather than mis-flagged. `cmd` is
-        // supplied so this doesn't also trip the missing-required check.
+        // `labels` accepts string | list[string]. The type of a list that holds a
+        // variable is not fully known, so it must be skipped. `cmd` is supplied so
+        // this doesn't also trip the missing-required check.
         let msgs = messages(
             "target(name = \"t\", driver = \"exec\", cmd = \"echo hi\", labels = [\"a\", X])\n",
         );
@@ -808,18 +801,18 @@ mod tests {
         );
     }
 
-    /// A call that the builtin checks would flag twice — `bogus` is no field of
+    /// A call that the builtin checks flag twice: `bogus` is no field of
     /// `target` or the `exec` driver, and the driver's required `cmd` is absent.
-    /// Shared by the shadowing tests so each one is provably non-vacuous: with
-    /// no shadowing binding it produces both diagnostics
-    /// (`an_unrelated_binding_does_not_suppress_validation`).
+    /// The shadowing tests share it, because
+    /// `an_unrelated_binding_does_not_suppress_validation` proves that it gives
+    /// both diagnostics when nothing shadows `target`.
     const FLAGGED_TARGET_CALL: &str = "target(name = \"t\", driver = \"exec\", bogus = 1)\n";
 
     #[test]
     fn locally_defined_target_macro_is_not_validated() {
         // The buffer defines its own `target`, taking `**kwargs`: `bogus` is a
-        // legitimate key there and `cmd` is no requirement of it. Checking the
-        // call against the builtin's schema would underline working code.
+        // valid key there and `cmd` is not required. Checking the call against
+        // the builtin's schema would mark working code.
         let msgs = messages(&format!(
             "def target(name, **kwargs):\n    pass\n\n{FLAGGED_TARGET_CALL}"
         ));
@@ -831,8 +824,8 @@ mod tests {
 
     #[test]
     fn loaded_target_macro_is_not_validated() {
-        // Same, via `load(...)` — including the aliased form, where the local
-        // name is what the call site uses.
+        // A `load(...)` binds the name too. In the aliased form, the call uses
+        // the local name.
         let msgs = messages(&format!(
             "load(\"//lib\", \"target\")\n\n{FLAGGED_TARGET_CALL}"
         ));
@@ -864,9 +857,9 @@ mod tests {
 
     #[test]
     fn an_unrelated_binding_does_not_suppress_validation() {
-        // Shadowing is per-name: binding `foo` must not silence `target`. Also
-        // pins that the shadowing tests above are not vacuous — the very same
-        // call is flagged here.
+        // Shadowing is per name: binding `foo` must not stop the checks of
+        // `target`. This also proves that the shadowing tests above test
+        // something, because the same call is flagged here.
         let msgs = messages(&format!(
             "def foo(a, **kwargs):\n    pass\n\n{FLAGGED_TARGET_CALL}"
         ));

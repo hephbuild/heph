@@ -40,7 +40,7 @@ fn assert_prints_the_schema(out: &Output) {
         "stderr:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // Piped, the schema is one compact line (the output rules, D5).
+    // Piped, the schema is one compact line.
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.lines().count(), 1, "not one line:\n{stdout}");
     let printed: serde_json::Value = serde_json::from_str(&stdout).expect("stdout is JSON");

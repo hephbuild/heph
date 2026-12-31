@@ -1,17 +1,16 @@
 //! A `heph` child on a real PTY, read through a terminal emulator.
 //!
-//! Every assertion goes through [`vt100`] cells — what a person would have
-//! seen — never through the raw byte stream. Each read is fed to the parser
-//! and the screen is snapshotted into [`Pty::seen`], so text that scrolled
-//! away or was painted over still counts as having been on screen. The one
-//! exception is [`Pty::output`], for a test that counts every byte of a large
-//! transfer, which no screen can hold.
+//! Assertions read [`vt100`] cells, which are what a person would have seen, and
+//! never the raw byte stream. After each read the parser gets the bytes and the
+//! screen is copied into [`Pty::seen`], so text that scrolled away or was painted
+//! over still counts as seen. The one exception is [`Pty::output`], for a test
+//! that counts every byte of a large transfer, which no screen can hold.
 //!
 //! What runs on the PTY is `heph` itself ([`Pty::spawn`]), or a shell that runs
-//! it as a job: [`Pty::shell`] is the interactive one a person has, and
-//! [`Pty::script`] is one with job control and nothing else, because an
-//! interactive bash puts its own termios back whenever a job stops and so hides
-//! what heph left behind.
+//! it as a job. [`Pty::shell`] is the interactive shell that a person has.
+//! [`Pty::script`] is a shell that only has job control: an interactive bash
+//! restores its own termios whenever a job stops, which hides the state heph
+//! left the terminal in.
 
 use super::Dist;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -43,7 +42,7 @@ pub fn screen_rows(s: &vt100::Screen) -> impl Iterator<Item = String> + '_ {
     s.rows(0, s.size().1.get())
 }
 
-/// How long the reader blocks before looking whether the terminal was closed.
+/// How long the reader blocks before it checks whether the terminal was closed.
 const READER_TICK_US: libc::suseconds_t = 50_000;
 
 /// How the child ended.
@@ -54,7 +53,7 @@ pub enum Ended {
     Signal(String),
 }
 
-/// What `tcgetattr` says of the terminal, down to what a shell would notice.
+/// What `tcgetattr` reports of the terminal: the settings a shell would notice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Termios {
     pub iflag: libc::tcflag_t,
@@ -71,10 +70,9 @@ impl Termios {
     }
 }
 
-/// What the terminal was asked for that draws nothing, so only the
-/// emulator's callbacks see it: audible bells, and the text of each
-/// desktop notification (OSC 9, the dialect heph picks with the harness's
-/// environment).
+/// The requests to the terminal that draw nothing, so only the emulator's
+/// callbacks see them: audible bells, and the text of each desktop notification.
+/// heph sends notifications as OSC 9 in the harness's environment.
 #[derive(Default)]
 struct Alerts {
     bells: usize,
@@ -125,19 +123,19 @@ pub struct Pty {
 }
 
 impl Pty {
-    /// Spawn `heph <args>` in `cwd` on a fresh PTY, with the harness's
-    /// neutral environment plus `env`. Cursor-position queries are answered as
-    /// a terminal would (see `common::take_dsr_queries`).
+    /// Spawn `heph <args>` in `cwd` on a new PTY, with the harness's isolated
+    /// environment plus `env`. The harness answers cursor-position queries as a
+    /// terminal would (see `common::take_dsr_queries`).
     pub fn spawn(dist: &Dist, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Self {
         Self::spawn_program(dist, dist.heph().as_os_str(), cwd, args, env, Dsr::Origin)
     }
 
-    /// An interactive bash on the PTY, with `$HEPH` naming the binary, at its
-    /// first prompt. It has no line editor, so what is typed is echoed plainly
-    /// and the terminal stays cooked while it reads.
+    /// An interactive bash on the PTY, at its first prompt. `$HEPH` names the
+    /// binary. The shell has no line editor, so typed text is echoed unchanged
+    /// and the terminal stays cooked while the shell reads.
     pub fn shell(dist: &Dist, cwd: &Path, env: &[(&str, &str)]) -> Self {
         let mut env = env.to_vec();
-        // `\#` makes each prompt one that no earlier screen can satisfy.
+        // `\#` numbers each prompt, so that no earlier screen can match it.
         env.push(("PS1", r"shpty-\#> "));
         let mut pty = Self::spawn_program(
             dist,
@@ -152,9 +150,9 @@ impl Pty {
         pty
     }
 
-    /// `script` under a bash with job control that is not interactive: it reads
-    /// nothing from the keyboard unless told to, and leaves the terminal as a
-    /// stopped job left it. `$HEPH` names the binary.
+    /// `script` under a bash that has job control and is not interactive. It
+    /// reads nothing from the keyboard unless the script says so, and leaves the
+    /// terminal as a stopped job left it. `$HEPH` names the binary.
     pub fn script(dist: &Dist, cwd: &Path, script: &str, env: &[(&str, &str)]) -> Self {
         Self::spawn_program(
             dist,
@@ -166,9 +164,9 @@ impl Pty {
         )
     }
 
-    /// [`Pty::script`] on a terminal that answers a cursor-position query
-    /// with where its cursor is, as a real one does — so an inline viewport
-    /// anchors below what the script printed before it, instead of over it.
+    /// [`Pty::script`] on a terminal that answers a cursor-position query with
+    /// the real position of its cursor. So an inline viewport starts below what
+    /// the script printed before it, and does not draw over it.
     pub fn script_at_cursor(dist: &Dist, cwd: &Path, script: &str, env: &[(&str, &str)]) -> Self {
         Self::spawn_program(
             dist,
@@ -208,8 +206,9 @@ impl Pty {
         cmd.env("HEPH_DISABLE_TELEMETRY", "1");
         cmd.env("RUST_BACKTRACE", "1");
         cmd.env("TERM", "xterm-256color");
-        // The emulator is the terminal, not the one the tests run in: heph
-        // picks its notification dialect from these (OSC 9 without them).
+        // heph picks its notification format from these variables, and uses
+        // OSC 9 without them. They describe the terminal the tests run in, not
+        // the emulator.
         for var in ["TERM_PROGRAM", "KITTY_WINDOW_ID", "TMUX"] {
             cmd.env_remove(var);
         }
@@ -220,9 +219,9 @@ impl Pty {
         let child = pair.slave.spawn_command(cmd).expect("spawn under pty");
         drop(pair.slave);
 
-        // A descriptor of its own rather than `try_clone_reader`, so that the
-        // reader can notice `closing` and let go of its copy of the master: the
-        // terminal only closes when the last one does.
+        // The reader gets its own descriptor instead of `try_clone_reader`, so
+        // that it can notice `closing` and close its copy of the master. The
+        // terminal closes only when the last copy does.
         let raw = pair.master.as_raw_fd().expect("the master's fd");
         // SAFETY: a live fd; the duplicate is owned below.
         let dup = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 3) };
@@ -287,14 +286,14 @@ impl Pty {
             .contents()
     }
 
-    /// Every byte the terminal received. Only for a test that has to count them;
-    /// anything a person would see belongs to [`Pty::screen`].
+    /// Every byte the terminal received. Only for a test that has to count them.
+    /// For what a person would see, use [`Pty::screen`].
     pub fn output(&self) -> Vec<u8> {
         self.shared.lock().expect("screen lock").output.clone()
     }
 
-    /// How many cursor-position queries the terminal was asked. The TUI's inline
-    /// viewport asks; a run that keeps off the terminal must not.
+    /// How many cursor-position queries the terminal received. The TUI's inline
+    /// viewport sends them. A run that does not use the terminal must send none.
     pub fn dsr_queries(&self) -> usize {
         self.shared.lock().expect("screen lock").dsr_queries
     }
@@ -341,10 +340,9 @@ impl Pty {
         self.with_screen(|s| screen_rows(s).collect())
     }
 
-    /// Block until the screen as it is now satisfies `ok`, or panic naming
-    /// `what` with the screen. Unlike [`Pty::wait_for`], an earlier screen
-    /// never satisfies it: this waits for a state, not for text having been
-    /// painted at some point.
+    /// Block until the current screen satisfies `ok`, or panic with `what` and
+    /// the screen. Unlike [`Pty::wait_for`], this waits for a state, so an
+    /// earlier screen never satisfies it.
     pub fn wait_screen(
         &self,
         what: &str,
@@ -395,8 +393,8 @@ impl Pty {
             iflag: t.c_iflag,
             oflag: t.c_oflag,
             cflag: t.c_cflag,
-            // PENDIN is the line discipline's own state: BSD sets it when ICANON
-            // comes back on.
+            // PENDIN is internal state of the line discipline, not a setting:
+            // BSD sets it when ICANON is turned on again.
             lflag: t.c_lflag & !libc::PENDIN,
             cc: t.c_cc.to_vec(),
         }
@@ -422,8 +420,8 @@ impl Pty {
             .set_size(dim(rows), dim(cols));
     }
 
-    /// Close the terminal, as closing its window does: every descriptor of the
-    /// master goes, and whatever the session still has running gets its hangup.
+    /// Close the terminal, as closing its window does. Every descriptor of the
+    /// master is closed, and what still runs in the session gets a hangup.
     pub fn close_terminal(&mut self) {
         self.closing.store(true, Ordering::SeqCst);
         if let Some(reader) = self.reader.take() {
@@ -433,15 +431,15 @@ impl Pty {
         drop(self.master.take());
     }
 
-    /// Block until `needle` is painted on screen after everything earlier
-    /// `wait_for`s matched, or panic with what was seen.
+    /// Block until `needle` is on screen after everything that earlier
+    /// `wait_for` calls matched, or panic with what was seen.
     ///
-    /// A PTY echoes what is typed, so a needle must not appear in a command
-    /// line sent before it (build markers the way `shell_pty.rs`'s
-    /// `echo_marker` does).
+    /// A PTY echoes what is typed, so `needle` must not appear in a command line
+    /// sent before it. `echo_marker` in `shell_pty.rs` shows how to build one.
     ///
-    /// Each read snapshots the whole screen, so text still on screen matches
-    /// again: a needle has to be unique to the moment it stands for.
+    /// Each read copies the whole screen, so text that is still on screen
+    /// matches again. `needle` must appear only from the moment the test waits
+    /// for.
     pub fn wait_for(&mut self, needle: &str, timeout: Duration) {
         let started = Instant::now();
         loop {
@@ -461,25 +459,25 @@ impl Pty {
         }
     }
 
-    /// Type a line into a [`Pty::shell`]: a command it will read at the prompt
-    /// it is at now.
+    /// Type a line into a [`Pty::shell`]: a command for its current prompt.
     pub fn type_line(&self, line: &str) {
         self.send(line.as_bytes());
         self.send(b"\n");
     }
 
     /// Block until a [`Pty::shell`] shows its next prompt, which proves that it
-    /// has the terminal back. Every command line typed moves it on by one.
+    /// has the terminal back. The prompt's number goes up by one for each command
+    /// line typed.
     pub fn wait_prompt(&mut self) {
         let prompt = format!("shpty-{}> ", self.prompt);
-        // Trailing spaces fall off a rendered row.
+        // A rendered row has no trailing spaces.
         self.wait_for(prompt.trim_end(), Duration::from_secs(60));
         self.prompt += 1;
     }
 
     /// Ask a [`Pty::shell`] for the status of the last command, and return it.
     pub fn last_status(&mut self) -> i32 {
-        // The quotes keep the typed line from satisfying the search below.
+        // Without the quotes, the search below would match the typed line.
         let number = self.prompt;
         self.type_line(&format!("echo st''atus-{number}=$?="));
         self.wait_prompt();
@@ -502,8 +500,8 @@ impl Pty {
         number.unwrap_or_default()
     }
 
-    /// Wait for heph to exit, then for the reader to drain, and say how it
-    /// ended; panics if it outlives `timeout` (and kills it).
+    /// Wait for heph to exit, then for the reader to read the rest, and return
+    /// how heph ended. If heph runs past `timeout`, kill it and panic.
     pub fn wait_exit(&mut self, timeout: Duration) -> Ended {
         let started = Instant::now();
         let status = loop {
@@ -521,8 +519,9 @@ impl Pty {
             );
             std::thread::sleep(POLL);
         };
-        // The slave side closed with the child; give the reader its last bytes.
-        // (A tool left running would hold it open: the caller checks that.)
+        // The slave side closed with the child, so let the reader read the last
+        // bytes. A tool that still runs would keep it open: the caller checks
+        // for that.
         let drained = Instant::now();
         while self.reader.as_ref().is_some_and(|r| !r.is_finished())
             && drained.elapsed() < Duration::from_secs(5)
@@ -545,8 +544,9 @@ impl Pty {
     }
 }
 
-/// The reader thread: every byte goes to the emulator, and every query is
-/// answered. Ends at the terminal's end, or when told to let go of the master.
+/// The reader thread. It gives every byte to the emulator and answers every
+/// query. It ends when the terminal does, or when `closing` tells it to close
+/// its copy of the master.
 fn read_terminal(
     fd: OwnedFd,
     shared: &Mutex<Shared>,
@@ -568,8 +568,8 @@ fn read_terminal(
         let Some(chunk) = buf.get(..n) else { break };
         tail.extend_from_slice(chunk);
         let queries = super::take_dsr_queries(&mut tail);
-        // The chunk goes to the emulator first, so a reply that reports the
-        // cursor reports it where the bytes before the query left it.
+        // The emulator gets the chunk first, so that the reply has the cursor
+        // position that the bytes before the query led to.
         let reply = {
             let mut s = shared.lock().expect("screen lock");
             s.dsr_queries += queries;
@@ -625,7 +625,7 @@ fn readable_soon(fd: i32) -> bool {
             &mut tick,
         )
     };
-    // An error is for the read to report.
+    // On an error this returns true, and the read that follows reports it.
     ready != 0
 }
 
@@ -633,8 +633,8 @@ impl Drop for Pty {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
             drop(self.child.kill());
-            // Reap it: a heph still unpacking into the store could recreate a
-            // read-only tree after the chmod below.
+            // Reap it. Otherwise a heph that still unpacks into the store could
+            // create a read-only tree after the chmod below.
             drop(self.child.wait());
         }
         self.closing.store(true, Ordering::SeqCst);

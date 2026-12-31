@@ -1,32 +1,32 @@
-//! Retrying a request the other side turned away *for now*.
+//! Retries a request that the other side refused *for now*.
 //!
-//! The loop is generic: how many attempts, how long between them, stopping the
-//! wait when the run is cancelled, and an error that says what kept happening.
-//! What counts as "for now" is the caller's: each protocol types its answers
-//! differently (an HTTP status, an error envelope's codes), and the caller
-//! passes a classifier that reads them, never the error's text.
+//! The loop is generic. It counts the attempts, waits between them, stops the
+//! wait when the run is cancelled, and returns an error that says what kept
+//! happening. The caller decides what counts as "for now". Each protocol types
+//! its answers differently (an HTTP status, the codes of an error envelope), so
+//! the caller passes a classifier. It reads those types, never the error's text.
 //!
-//! Only an idempotent request belongs here: one that, sent twice, leaves the
-//! other side as sending it once would.
+//! Use this only for an idempotent request: sending it twice must have the same
+//! effect as sending it once.
 
 use super::Cancellable;
 use std::fmt;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-/// How a request turned away for now is retried.
+/// How a request that was refused for now is retried.
 #[derive(Debug, Clone, Copy)]
 pub struct Retry {
-    /// Requests sent in all, the first included.
+    /// The total number of requests sent, the first included.
     pub attempts: u32,
-    /// The wait before the first retry; each later one doubles, up to `max`.
+    /// The wait before the first retry. Each later wait doubles, up to `max`.
     pub first: Duration,
     pub max: Duration,
 }
 
 impl Retry {
-    /// The wait before retry `n` (0 for the first): the doubled delay, capped,
-    /// of which the upper half is random, so that callers turned away together
+    /// The wait before retry `n` (0 for the first). It is a random point in the
+    /// upper half of the doubled, capped delay, so that callers refused together
     /// do not all come back at the same moment.
     pub fn delay(self, n: u32) -> Duration {
         let full = self
@@ -38,8 +38,8 @@ impl Retry {
     }
 }
 
-/// Every attempt was turned away, each time for a reason the classifier
-/// called `kind`. Its source is the last answer, so a caller can still
+/// Every attempt was refused for now. `kind` is the reason the classifier gave
+/// for the last one. The source is the last answer, so a caller can still
 /// `downcast_ref` the client's own error out of the chain.
 #[derive(Debug)]
 pub struct GaveUp<K, E> {
@@ -71,11 +71,11 @@ where
     }
 }
 
-/// Run `op` until it succeeds, fails for good, or has been turned away
-/// `policy.attempts` times ([`GaveUp`]). `classify` says whether an error is
-/// worth another try, and why (`Some(kind)`), or final (`None`, returned as
-/// is). A cancelled run stops waiting at once and fails with the last answer.
-/// `what` names the request in the log line each retry writes.
+/// Run `op` until it succeeds, fails for good, or was refused
+/// `policy.attempts` times ([`GaveUp`]). `classify` returns `Some(kind)`, the
+/// reason, for an error to retry. It returns `None` for a final error, which is
+/// returned as is. A cancelled run stops waiting at once and fails with the
+/// last answer. `what` names the request in the log line of each retry.
 pub async fn with_retry<T, E, K, F, Fut>(
     policy: &Retry,
     ctoken: &(dyn Cancellable + Send + Sync),
@@ -142,7 +142,7 @@ mod tests {
 
     impl std::error::Error for Status {}
 
-    /// 503 is worth another try, anything else is final.
+    /// 503 is retried. Anything else is final.
     fn classify(e: &Status) -> Option<&'static str> {
         (e.0 == 503).then_some("unavailable")
     }
@@ -191,8 +191,8 @@ mod tests {
         assert_eq!(got, 3);
     }
 
-    /// Out of attempts: the error leads with the kind and the count, and the
-    /// last answer is still in the chain, typed.
+    /// When no attempts are left, the error starts with the kind and the count.
+    /// The last answer is still in the chain, typed.
     #[tokio::test]
     async fn out_of_attempts_names_the_kind_and_keeps_the_answer() {
         let mut calls = 0;
@@ -232,7 +232,7 @@ mod tests {
         assert!(matches!(err.downcast_ref::<Status>(), Some(Status(500))));
     }
 
-    /// A cancelled run does not sit out the wait.
+    /// A cancelled run does not finish the wait.
     #[tokio::test]
     async fn cancellation_ends_the_wait() {
         let slow = Retry {

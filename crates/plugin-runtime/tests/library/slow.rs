@@ -1,4 +1,4 @@
-//! A guest that is slow to start: heph's log says that it waits, while it does.
+//! While heph waits for a guest that is slow to start, its log says so.
 
 use super::hosted::{entries, hosts, known_as};
 use super::kept::Late;
@@ -13,8 +13,8 @@ use plugin_runtime::load::linked;
 use serde_json::json;
 use tokio::sync::Semaphore;
 
-/// What heph's log has of the guest `name`, in order: `still starting`, and `opened` or `not opened`
-/// once its host has answered.
+/// What heph's log says about the guest `name`, in order. `still starting` means that heph waits.
+/// `opened` or `not opened` is the answer of the host.
 fn said(name: &str) -> Vec<&'static str> {
     let lines = LINES.lock().expect("the lines");
     let waits = format!("still starting plugin {name:?} on host ");
@@ -43,8 +43,8 @@ async fn until_said(name: &str, last: &[&str]) {
     assert!(says.is_ok(), "{:?}", said(name));
 }
 
-/// Starts the guest `name` of `code` on a thread of its own, and is told at once if that takes longer
-/// than no time at all.
+/// Starts the guest `name` of `code` on a separate thread. The time after which heph logs a slow start is
+/// zero, so heph logs every wait at once.
 fn starts(
     host: &Arc<RemoteHost>,
     name: &str,
@@ -59,7 +59,8 @@ fn starts(
     })
 }
 
-/// `create` is at its gate once the host has opened the guest, and a line that comes then is of it.
+/// The guest's `create` blocks until the test lets it go on. By then the host has opened the guest, so a
+/// `still starting` line after `opened` is about `create`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_create_of_a_guest_is_named() {
     listen();
@@ -73,14 +74,15 @@ async fn a_slow_create_of_a_guest_is_named() {
     started.await.expect("no panic").expect("a guest");
 }
 
-/// Lets [`Gated`] say that it opens nothing.
+/// [`Gated`] refuses to open a guest only once this has a permit.
 static GOES_ON: Semaphore = Semaphore::const_new(0);
 
-/// Lets [`Gated`] say that it can run a plugin.
+/// [`Gated`] answers that it can run a plugin only once this has a permit.
 static ANSWERS: Semaphore = Semaphore::const_new(0);
 
-/// A host that can run every plugin and opens none, and says so once it may. It is by hand, since
-/// nothing of an [`Adapter`](plugin_sdk::host::Adapter)'s author runs in `open`.
+/// A host that can run every plugin and opens none. It gives each answer only once the test allows it. It
+/// implements the protocol itself, because no code of an [`Adapter`](plugin_sdk::host::Adapter)'s author
+/// runs in `open`.
 struct Gated;
 
 impl host::Host for Gated {
@@ -110,7 +112,7 @@ impl host::Host for Gated {
     }
 }
 
-/// The plugin that has it.
+/// The plugin that provides the host [`Gated`].
 struct ByHand;
 
 impl ByHand {
@@ -176,7 +178,8 @@ async fn a_slow_open_of_a_guest_is_named() {
     listen();
     let home = tempfile::tempdir().expect("a home");
     let own = linked::<ByHand>(&given("by_hand", home.path()), Handle::current());
-    // Kept: a host alone does not keep its plugin's processes, and then opens nothing.
+    // Keep the loaded plugin. A host alone does not keep the processes of its plugin alive, and without
+    // them it opens nothing.
     let mut own = own.expect("a plugin");
     let host = own.hosts.remove(0);
     let started = starts(&Arc::new(host), "slow_to_open", "runs");
@@ -188,7 +191,8 @@ async fn a_slow_open_of_a_guest_is_named() {
     assert_eq!(said("slow_to_open"), ["still starting", "not opened"]);
 }
 
-/// The first question to a host, which is asked before it opens anything.
+/// heph asks a host whether it can run a plugin before it asks the host to open the plugin. A slow answer
+/// to this first question is logged too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_that_is_slow_to_say_what_it_can_run_is_named() {
     listen();

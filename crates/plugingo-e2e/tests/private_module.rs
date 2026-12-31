@@ -5,18 +5,18 @@
 
 //! `GOPRIVATE` modules fetched directly with `git`, under the hermetic SDK.
 //!
-//! Nothing here goes near a proxy: `url.insteadOf` in the user's `~/.gitconfig`
-//! points each module's URL at a local repository, so the test proves the whole
-//! path a private module takes (the host's `git`, its global config, the
-//! `GOPRIVATE` bypass, and then listing and compiling what was fetched) without a
-//! network or a credential. Module paths carry a `.git` qualifier because that is
-//! what makes `go` skip its HTTPS `go-get` discovery.
+//! Nothing here uses a proxy: `url.insteadOf` in the user's `~/.gitconfig` points
+//! each module's URL at a local repository. So the test needs no network and no
+//! credential, and still proves the whole path of a private module: the host's
+//! `git`, its global config, the `GOPRIVATE` bypass, then listing and compiling
+//! what was fetched. Module paths carry a `.git` qualifier because that is what
+//! makes `go` skip its HTTPS `go-get` discovery.
 //!
 //! `GOPRIVATE` comes from a `go env -w` file, which is how many people set it. The
 //! same file sets a `GOFLAGS` that must not reach a listing.
 //!
-//! A file of its own because it sets process-wide variables: this test binary holds
-//! this one test, so nothing races those writes.
+//! This test has a file of its own because it sets process-wide variables. It is
+//! the only test in its binary, so nothing races those writes.
 
 mod common;
 
@@ -58,8 +58,8 @@ fn tagged_repo(dir: &Path, files: &[(&str, &str)]) -> anyhow::Result<()> {
     git(dir, &["tag", "v1.0.0"])
 }
 
-/// `go list` leaves its module cache read-only, which `TempDir` cannot delete, and
-/// this has to run however the test ends.
+/// `go list` leaves its module cache read-only, which `TempDir` cannot delete. A
+/// `Drop` makes it writable again however the test ends.
 struct MakeWritable(PathBuf);
 
 impl Drop for MakeWritable {
@@ -229,9 +229,9 @@ async fn private_modules_fetched_with_git_under_the_hermetic_sdk() -> anyhow::Re
     );
 
     // Access comes back and the user runs heph again: a new engine over the same
-    // on-disk cache, which must not have recorded the failure. This time with the
-    // plugin as a loaded library: a module downloaded over the plugin interface,
-    // whose scratch mount has an empty path.
+    // on-disk cache, which must not have recorded the failure. This engine runs the
+    // plugin as a loaded library, so the module is downloaded over the plugin
+    // interface, where its scratch mount has an empty path.
     std::fs::rename(&parked, &gone_repo)?;
     let dir = ws.dir;
     drop(ws.engine);

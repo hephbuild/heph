@@ -1,5 +1,5 @@
-//! A plugin out of a real library, through heph's own `Provider` trait. The plugin is
-//! `fixture/plugin.rs`.
+//! These tests load a plugin from a real library and call it through heph's own `Provider` trait. The
+//! plugin is `fixture/plugin.rs`.
 
 #[path = "library/all_off.rs"]
 mod all_off;
@@ -81,7 +81,8 @@ mod sources;
 mod supervisor;
 #[path = "library/unknown_event.rs"]
 mod unknown_event;
-// What `#[derive(Spec)]` writes in `fixture/enters.rs` names both at the root of the crate.
+// `library/entered.rs` includes `fixture/enters.rs`. The code that `#[derive(Spec)]` generates there
+// expects both names at the root of the crate.
 use hcore::htvalue;
 use hplugin::htspec;
 
@@ -115,18 +116,18 @@ use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
-/// What cargo built of `fixture/plugin.rs`, beside this test.
+/// The library that cargo built from `fixture/plugin.rs`, together with this test.
 fn library() -> PathBuf {
     built("host_fixture")
 }
 
-/// The example `name` of this crate, which is a plugin.
+/// The library of the example `name` of this crate. The example is a plugin.
 fn built(name: &'static str) -> PathBuf {
     plugin_runtime::built::example("plugin-runtime", name).expect("the library")
 }
 
-/// Compiles `source`, C, into a library in `dir`. What it calls may be nowhere. A missing compiler
-/// fails the test: a skip would read as a pass.
+/// Compiles the C code `source` into a library in `dir`. The code may call functions that are not
+/// defined anywhere. A missing compiler fails the test, because a skipped test looks like a pass.
 fn c_library(dir: &Path, source: &str) -> PathBuf {
     let (file, library) = (dir.join("library.c"), dir.join("library.so"));
     std::fs::write(&file, source).expect("a C file");
@@ -159,7 +160,7 @@ fn given(name: &str, home: &Path) -> Load {
     }
 }
 
-/// As a library of its own, or behind a relay ([`relayed`]).
+/// Loads the plugin directly from its library, or as a guest behind a relay (see [`relayed`]).
 fn load(library: &Path, given: &Load, runtime: Handle) -> anyhow::Result<Loaded> {
     match relayed::is_on() {
         true => relayed::load(library, given, runtime),
@@ -167,7 +168,8 @@ fn load(library: &Path, given: &Load, runtime: Handle) -> anyhow::Result<Loaded>
     }
 }
 
-/// Its manifest says what its hello does, or it is refused before anything of the plugin is made.
+/// If the manifest and the hello of a library say different things, heph refuses the library before it
+/// creates any part of the plugin.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_library_is_held_to_its_manifest() {
     use plugin_abi::protocol::{Requires, plugin_hello};
@@ -207,8 +209,9 @@ async fn a_library_is_held_to_its_manifest() {
     }
 }
 
-/// It is refused with a manifest, without one, and where a manifest is written for it. None of its
-/// functions is called: each would end this process.
+/// heph refuses a library that was built before the plugin protocol: with a manifest, without one, and
+/// when heph probes it to write its manifest. heph calls none of its functions. Each of them would abort
+/// this process.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_library_built_before_is_refused_and_not_called() {
     use plugin_abi::agree::{Reason, Refused};
@@ -260,8 +263,8 @@ async fn a_library_built_before_is_refused_and_not_called() {
     assert_eq!(probed.expect_err("it is old").to_string(), without(&name));
 }
 
-/// What it says is what its manifest is written from: also of a library that needs what this heph has
-/// not, and whatever the user holds back of heph.
+/// heph writes a library's manifest from what the library says here. That also works for a library that
+/// needs a feature which this heph does not have. The features that a user turns off do not change it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_library_says_what_it_requires() {
     use plugin_abi::protocol::plugin_hello;
@@ -279,8 +282,8 @@ async fn a_library_says_what_it_requires() {
         serde_json::json!({"protocol": protocol, "needs": ["later.thing"]})
     );
 
-    // As the engine has it, with the kinds, from a plugin that has a component of one.
-    // A release's library, and one that begins with a digit, is no plugin's name.
+    // The engine's probe also gives the kinds of the plugin's components. The file name of a library
+    // need not be a valid plugin name: that of a release is not, nor is one that begins with a digit.
     let dir = hcore::fsutil::tempdir().expect("a directory");
     let engine = Engine::new(Config::for_tests(dir.path())).expect("an engine");
     for (file, kinds) in [
@@ -307,7 +310,7 @@ fn loaded(name: &str) -> anyhow::Result<Loaded> {
     load(&library(), &given(name, home.path()), Handle::current())
 }
 
-/// A component as an engine has it: beside what keeps its plugin's processes.
+/// A component, together with the hold that keeps its plugin's processes alive. An engine keeps both too.
 struct Held<T>(T, ProcessHold);
 
 impl<T> std::ops::Deref for Held<T> {
@@ -347,7 +350,7 @@ fn says(found: &GetResponse) -> Option<&str> {
     }
 }
 
-/// The spec arrives, and what wrote it ran on a thread of the plugin's own.
+/// heph receives the spec, and the plugin's code that wrote it ran on one of the plugin's own threads.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_target_comes_out_of_a_library() {
     let provider = provider();
@@ -371,8 +374,8 @@ async fn a_target_comes_out_of_a_library() {
     assert_eq!(words, "reading the target: no such file");
 }
 
-/// What stops it before heph has a component of it is the error: that `create` failed or panicked, or a
-/// name or a number of components that heph does not take, whatever their kind.
+/// The error says whether `create` failed or panicked, and why. A plugin whose components have a name or
+/// a number that heph does not accept is in [`a_library_that_cannot_be_used_is_refused_in_one_sentence`].
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_that_does_not_start_says_why() {
     for (name, why) in [
@@ -385,9 +388,10 @@ async fn a_plugin_that_does_not_start_says_why() {
     }
 }
 
-/// Whatever the kind, the error names the plugin and the component. One that panics in its name has
-/// none yet. A function's name and declaration are data, so no code of the author's runs for them. What
-/// heph can do without is in `library/declares.rs`.
+/// For every kind of component, the error names the plugin and the component. A component that panics in
+/// `name` has no name yet, so the error gives only its kind. Functions are not here: their name and
+/// declaration are data, so none of the author's code runs for them. The panics that do not stop heph
+/// from loading the plugin are in `library/declares.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panic_as_a_component_says_what_it_is_names_it() {
     for (name, at, panic) in [
@@ -453,7 +457,8 @@ async fn a_panic_as_a_component_says_what_it_is_names_it() {
     }
 }
 
-/// Typed, and with the plugin's name, version and manifest: it is the whole message.
+/// The refusal is a typed error. Its text is the whole message that the user sees, so it names the plugin
+/// and its version or its manifest.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_library_that_cannot_be_used_is_refused_in_one_sentence() {
     let home = tempfile::tempdir().expect("heph's home");
@@ -511,9 +516,9 @@ async fn a_library_that_cannot_be_used_is_refused_in_one_sentence() {
     }
 }
 
-/// The options with each kind of value as written, and the paths. The plugin's directory is there
-/// before the plugin is, and stays as it was when it is loaded again. An empty root is odd, and not a
-/// missing one.
+/// The plugin receives the paths, and the options with each kind of value as the user wrote it. The
+/// plugin's directory exists before the plugin is created, and keeps its files when the plugin is loaded
+/// again. An empty workspace root arrives as an empty path. It does not count as a missing one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_is_built_from_what_heph_gives_it() {
     let home = tempfile::tempdir().expect("heph's home");
@@ -538,7 +543,7 @@ async fn a_plugin_is_built_from_what_heph_gives_it() {
         let found = get(&provider, "//a:built_from").await.expect("a target");
         let found = says(&found).expect("its text");
         let found: serde_yaml::Value = serde_yaml::from_str(found).expect("YAML");
-        // A tag arrives as a map of one entry.
+        // A value with a YAML tag arrives as a map with one entry.
         let mut options = given.options.clone();
         let tagged = serde_yaml::from_str("{'!t': [x]}").expect("YAML");
         options.insert("tagged".to_owned(), tagged);
@@ -555,7 +560,7 @@ async fn a_plugin_is_built_from_what_heph_gives_it() {
     }
 }
 
-/// Paths cross as text.
+/// The plugin protocol carries a path as text, so it cannot carry one that is not UTF-8.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_path_that_is_not_utf8_is_refused_by_its_name() {
     use std::os::unix::ffi::OsStrExt as _;
@@ -591,7 +596,8 @@ async fn a_path_that_is_not_utf8_is_refused_by_its_name() {
     }
 }
 
-/// heph, as a plugin's call sees it: says what the plugin notes, and when nobody has it any more.
+/// heph's executor, as a plugin's call sees it. It sends the test each address that the plugin notes, and
+/// `dropped` when nothing holds the executor any more.
 struct Hears(Sender<String>);
 
 impl ProviderExecutor for Hears {
@@ -615,7 +621,7 @@ impl ProviderExecutor for Hears {
 
 impl Drop for Hears {
     fn drop(&mut self) {
-        // Whoever has stopped listening does not mind.
+        // The test may have dropped the receiver already.
         let _unheard = self.0.send("dropped".to_owned());
     }
 }
@@ -630,11 +636,11 @@ fn heard(addr: &str) -> (GetRequest, Receiver<String>) {
     (request, heard)
 }
 
-/// Long enough for any machine. Only a failure waits for all of it.
+/// A timeout that is long enough for any machine. Only a failing test waits for all of it.
 const LONG: Duration = Duration::from_secs(30);
 
-/// Nobody has polled the call, and the plugin is at work. It stops once the call is dropped, and
-/// gives back what it had for it.
+/// The plugin starts to work on a call before anything polls it. When heph drops the call, the plugin
+/// stops and releases the executor that it had for the call.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_begins_unpolled_and_ends_when_it_is_dropped() {
     let provider = provider();
@@ -647,8 +653,9 @@ async fn a_call_begins_unpolled_and_ends_when_it_is_dropped() {
     assert_eq!(heard.recv_timeout(LONG).as_deref(), Ok("dropped"));
 }
 
-/// What a call has started beside itself has only the call's token to stop by. A dropped call cancels it.
-/// One that has answered does not: what is still there is so on purpose.
+/// Only the token of the call can stop a task that the call has spawned. When heph drops a call, the
+/// token is cancelled. When a call has answered, it is not: a task that still runs then does so on
+/// purpose.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_call_leaves_behind_is_stopped_unless_it_has_answered() {
     let provider = provider();
@@ -681,7 +688,7 @@ async fn what_a_call_leaves_behind_is_stopped_unless_it_has_answered() {
     }
 }
 
-/// The plugin hears of the cancel, and its own answer is what heph gets.
+/// The plugin sees the cancel, and heph gets the plugin's own answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_reaches_the_plugin() {
     let provider = provider();
@@ -693,7 +700,8 @@ async fn a_cancel_reaches_the_plugin() {
     let Ok(Err(GetError::Other(why))) = tokio::time::timeout(LONG, call).await else {
         panic!("it stops with an error");
     };
-    // In its own words, also of a guest: a stop is no failure of the plugin's.
+    // heph adds nothing to the plugin's text, not even for a guest, because a stop is not a failure of
+    // the plugin.
     assert_eq!(why.to_string(), "stopped, timed out: false");
 }
 
@@ -713,9 +721,9 @@ async fn failure_under(
     why.expect("it fails")
 }
 
-/// `text`, which tells of a failed call of the plugin `name`. Of a guest, heph says before the plugin's
-/// words who it is and on which host. That has to be there, once, and is left out here, so that a test
-/// says the same of both.
+/// The error `text` of a failed call of the plugin `name`, without the prefix that heph adds for a guest.
+/// The prefix names the guest and its host, and must be there exactly once. Without it, a test can expect
+/// the same text for a guest and for a plugin that is loaded directly.
 #[track_caller]
 fn without_guest(name: &str, text: &str) -> String {
     match relayed::is_on() {
@@ -724,7 +732,8 @@ fn without_guest(name: &str, text: &str) -> String {
     }
 }
 
-/// [`without_guest`] where heph names every plugin: as `loaded` if it is no guest.
+/// Like [`without_guest`], for a text in which heph names every plugin. `loaded` is how it names a plugin
+/// that is not a guest.
 #[track_caller]
 fn without_name(name: &str, loaded: &str, text: &str) -> String {
     let guest = format!("plugin {name:?} (on host \"passes.passes\" of plugin \"passes\"): ");
@@ -733,7 +742,7 @@ fn without_name(name: &str, loaded: &str, text: &str) -> String {
     text.replace(named, "")
 }
 
-/// [`without_guest`] of all of `why`, where the guest is what it starts with.
+/// [`without_guest`] for the whole chain of `why`. The prefix for a guest must be at its start.
 #[track_caller]
 fn words_of(name: &str, why: &anyhow::Error) -> String {
     let words = format!("{why:#}");
@@ -742,8 +751,8 @@ fn words_of(name: &str, why: &anyhow::Error) -> String {
     own
 }
 
-/// heph asks an error what it is, and not what it says. Where it was made, and who made it, is heph's
-/// to say.
+/// heph recognizes an error by its type, not by its text, so the type must survive the way out of the
+/// plugin. heph itself sets the stage and the plugin of a diagnostic.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugins_error_keeps_its_type() {
     let provider = provider();
@@ -773,8 +782,8 @@ async fn a_plugins_error_keeps_its_type() {
     assert!(is_cancelled(&why), "{why:#}");
 }
 
-/// A plugin that says that it was cancelled has failed, unless heph wanted it to stop: nothing would
-/// report the failure otherwise, and heph would end as if its user had stopped it.
+/// If a plugin says that it was cancelled, but heph did not ask it to stop, the call has failed.
+/// Otherwise nothing would report the failure, and heph would end as if the user had stopped it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_that_heph_did_not_ask_for_is_a_failure() {
     let provider = provider();
@@ -787,14 +796,15 @@ async fn a_cancel_that_heph_did_not_ask_for_is_a_failure() {
     let texts = format!("{why:#}");
     assert_eq!(texts, "starting the plugin \"gives_up\": cancelled");
 
-    // It gave up by itself. That heph wants the same by then is enough.
+    // The plugin gives up by itself here too. It counts as cancelled because heph has cancelled the
+    // token by the time the answer arrives.
     let token = StdCancellationToken::new();
     token.cancel();
     let why = failure_under(&provider, request("//a:gives_up"), &token).await;
     assert!(is_cancelled(&why), "{why:#}");
 }
 
-/// heph, whose every build fails so.
+/// heph's executor, on which every build fails with the error that the function returns.
 struct Fails<F>(F);
 
 impl<F: Fn() -> anyhow::Error + Send + Sync> ProviderExecutor for Fails<F> {
@@ -815,8 +825,8 @@ impl<F: Fn() -> anyhow::Error + Send + Sync> ProviderExecutor for Fails<F> {
     }
 }
 
-/// The plugin asks, heph fails, and the plugin passes that on: a cycle and a cancel are still what
-/// they were, and anything else says whose failure it is.
+/// The plugin asks heph for a build, the build fails, and the plugin returns that error. A cycle and a
+/// cancel keep their type. Any other error becomes a diagnostic that says which call to heph failed.
 #[tokio::test(flavor = "multi_thread")]
 async fn hephs_error_keeps_its_type_through_a_plugin() {
     let provider = provider();
@@ -836,7 +846,7 @@ async fn hephs_error_keeps_its_type_through_a_plugin() {
     assert_eq!(cycle.path, ring());
     assert!(find_diagnostic(&why).is_none(), "{why:#}");
 
-    // heph's work for the plugin stops with the request that heph asked the plugin in.
+    // A build that heph runs for the plugin stops when the request that called the plugin is cancelled.
     let token = StdCancellationToken::new();
     let stops = token.clone();
     let request = GetRequest {
@@ -856,12 +866,12 @@ async fn hephs_error_keeps_its_type_through_a_plugin() {
     assert_eq!(said.message, blames);
     assert_eq!(said.stage, Stage::Spec);
     assert_eq!(said.plugin.as_deref(), Some("fixture"));
-    // An error has one type. The exit is words under the diagnostic.
+    // An error keeps only one type. This one is a diagnostic, so the exit status is only text below it.
     let words = format!("{blames}: process exited with status 3");
     assert_eq!(words_of("fixture", &why), words);
 }
 
-/// heph, which panics whatever it is asked.
+/// heph's executor, which panics on every call.
 struct Panics;
 
 #[expect(clippy::panic, reason = "a panic of heph's is what it is for")]
@@ -883,7 +893,8 @@ impl ProviderExecutor for Panics {
     }
 }
 
-/// A panic of heph's says that it is heph's, also where heph answers on the plugin's own thread.
+/// If heph panics while it answers a plugin, the error says that heph panicked. That also holds when heph
+/// answers on the plugin's own thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panic_of_hephs_says_that_it_is() {
     let provider = provider();
@@ -904,7 +915,7 @@ async fn a_panic_of_hephs_says_that_it_is() {
 const PANIC: &str = "plugin `fixture` panicked in provider `fixture.targets` during \
                      get(//a:panics): a panic in get";
 
-/// The error has the panic's text. The next call is answered as ever.
+/// The error has the panic's text. The plugin still answers the next call.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panic_is_an_error() {
     let provider = provider();
@@ -916,8 +927,8 @@ async fn a_panic_is_an_error() {
     get(&provider, "//a:thread").await.expect("a target");
 }
 
-/// The panic hook of a library's own `std` writes to the process's stderr, which no test harness
-/// catches. So the test above runs in a process of its own here.
+/// A library has its own `std`, whose panic hook writes to the stderr of the process. The test harness
+/// does not capture that, so this test runs `a_panic_is_an_error` in a separate process.
 #[test]
 fn a_panic_is_not_on_stderr() {
     let exe = std::env::current_exe().expect("this test's path");
@@ -957,7 +968,8 @@ fn said(why: &anyhow::Error) -> String {
     )
 }
 
-/// How many items come before the error, if one does, and that nothing comes after it.
+/// Reads the whole list. Returns the number of items and the error, if there is one. Fails if anything
+/// comes after the error.
 fn drained<T>(mut list: List<T>, text: fn(&T) -> String, of: &str) -> (usize, Option<String>) {
     let mut count = 0;
     let mut error = None;
@@ -975,8 +987,8 @@ fn drained<T>(mut list: List<T>, text: fn(&T) -> String, of: &str) -> (usize, Op
     (count, error)
 }
 
-/// A list is whole whatever the number of its pages, and an author's error or panic comes behind the
-/// items before it.
+/// A list is complete, however many pages it has. An error or a panic of the plugin's code comes after
+/// the items that were listed before it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_list_comes_page_by_page() {
     let provider = provider();
@@ -993,7 +1005,7 @@ async fn a_list_comes_page_by_page() {
             &format!("//{of}:"),
         );
         assert_eq!(targets, (count, None));
-        // The author's iterator asked heph, after the first page, and gives heph back at its end.
+        // The plugin's iterator calls heph's executor after the first page, and drops it at the end.
         let noted = (count > 1025).then(|| format!("//{of}:1025"));
         let dropped = "dropped".to_owned();
         for expected in noted.into_iter().chain([dropped]) {
@@ -1009,7 +1021,7 @@ async fn a_list_comes_page_by_page() {
         );
         assert_eq!(packages, (count, None));
     }
-    // heph says the stage and the plugin, on each page.
+    // heph sets the stage and the plugin of the error, whichever page the error is on.
     let fails = r#"Spec of Some("fixture"): no such number"#;
     for (count, package) in [(1, "fails_1"), (1024, "fails_1024"), (1500, "fails_1500")] {
         let targets = list(&provider, package, hears.clone(), &token).await;
@@ -1022,7 +1034,7 @@ async fn a_list_comes_page_by_page() {
     };
     assert_eq!(said(&why), fails);
 
-    // A page with a panic in it is lost.
+    // A panic loses all items of its page. Only the first page of 1024 arrives.
     let targets = list(&provider, "panics_1500", hears, &token).await;
     let text = |target: &ListResponse| target.addr.to_string();
     let (count, why) = drained(targets.expect("a list"), text, "//panics_1500:");
@@ -1032,8 +1044,8 @@ async fn a_list_comes_page_by_page() {
     assert!(why.contains(expected), "{why}");
 }
 
-/// heph has the first page, and the next one doesn't come. heph's only thread has other work meanwhile,
-/// here the cancel that ends the list.
+/// heph has the first page, and the next one never comes. While heph waits for it, heph's only thread
+/// must stay free for other work. Here that work is the cancel that ends the list.
 #[test]
 fn a_page_that_never_comes_blocks_nobody_and_ends_with_the_request() {
     let work = async || {
@@ -1071,9 +1083,9 @@ fn a_page_that_never_comes_blocks_nobody_and_ends_with_the_request() {
     assert_eq!(ended, Ok(()), "it panicked, or heph blocks its thread");
 }
 
-/// The answer of `call`, whose token is cancelled before it in round 0. In each later round a thread
-/// cancels it, 10 µs later than in the one before: before the plugin has the call, while it arrives, or
-/// after.
+/// The answer of `call`. In round 0 its token is cancelled before the call. In each later round another
+/// thread cancels the token, 10 µs later than in the round before. So the rounds together cancel before
+/// the plugin has the call, while the call arrives, and after that.
 async fn cancelled_in<T>(round: u64, call: impl AsyncFnOnce(&StdCancellationToken) -> T) -> T {
     let token = StdCancellationToken::new();
     let other = token.clone();
@@ -1101,8 +1113,9 @@ async fn cancelled_in<T>(round: u64, call: impl AsyncFnOnce(&StdCancellationToke
 
 const ROUNDS: std::ops::Range<u64> = 0..100;
 
-/// A cancel that comes before the plugin has the call isn't lost: the call would never end. The same for
-/// a driver's calls is `a_cancel_reaches_a_driver`, and for a run `a_run_that_is_cancelled_early_ends`.
+/// A cancel that comes before the plugin has the call must reach the plugin. Otherwise the call never
+/// ends. `a_cancel_reaches_a_driver` tests this for a driver's calls, and
+/// `a_run_that_is_cancelled_early_ends` for a run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_before_or_while_a_call_begins_is_not_lost() {
     let provider = provider();
@@ -1114,7 +1127,7 @@ async fn a_cancel_before_or_while_a_call_begins_is_not_lost() {
         let why = why.await;
         assert!(is_cancelled(&why), "get, round {round}: {why:#}");
 
-        // A list that hears nothing of it answers its first page after a second.
+        // If the cancel is lost, the list answers with its first page after about a second.
         let targets = cancelled_in(round, async |token| {
             list(&provider, "endless_0", Arc::new(NoopExecutor), token).await
         });
@@ -1131,7 +1144,7 @@ async fn a_cancel_before_or_while_a_call_begins_is_not_lost() {
     }
 }
 
-/// Whoever stops in the middle of a list leaves nothing in the plugin, also while it lists.
+/// When heph drops a list before its end, the plugin drops it too, even while it is making a page.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_list_ends_in_the_plugin() {
     let provider = provider();
@@ -1143,7 +1156,7 @@ async fn a_dropped_list_ends_in_the_plugin() {
         Arc::new(Hears(hears)),
         &token,
     ));
-    // Until the plugin is at the second page.
+    // Wait until the plugin is making the second page.
     let noted = loop {
         assert!((&mut targets).now_or_never().is_none(), "it has no end");
         match heard.try_recv() {
@@ -1157,14 +1170,14 @@ async fn a_dropped_list_ends_in_the_plugin() {
 
     let (hears, heard) = channel();
     let mut targets = Box::pin(list(&provider, "endless_0", Arc::new(Hears(hears)), &token));
-    // Its first page takes a second.
+    // The first page of this list takes about a second.
     assert!((&mut targets).now_or_never().is_none());
     drop(targets);
     assert_eq!(heard.recv_timeout(LONG).as_deref(), Ok("dropped"));
 }
 
-/// With the last of heph's handles goes everything that the plugin made: a call that was under way,
-/// and the provider itself. Its library stays, and nothing in it runs.
+/// When heph drops its last handle of a plugin, everything that the plugin made is dropped: a call that
+/// is still running, and the provider itself. The library stays loaded, but nothing in it runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_of_a_dropped_plugin_runs() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -1206,14 +1219,15 @@ async fn nothing_of_a_dropped_plugin_runs() {
     assert_eq!(read(&ticks), ended, "it writes no more");
 }
 
-/// heph's own subscriber, which shows whatever arrives.
+/// heph's own subscriber. It records every event in [`LINES`] and [`FIELDS`].
 struct Shown;
 
 type Line = (Level, String, String);
 
 static LINES: Mutex<Vec<Line>> = Mutex::new(Vec::new());
 
-/// All fields of all events, whoever they are of. A line above has those of heph's own only.
+/// All fields of all events, from heph and from plugins. [`LINES`] leaves out the fields of an event,
+/// other than its message, unless the event is from one of heph's own `plugin_*` crates.
 static FIELDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 impl<S: Subscriber> Layer<S> for Shown {
@@ -1238,7 +1252,8 @@ impl<S: Subscriber> Layer<S> for Shown {
         let mut message = Message(String::new(), String::new());
         event.record(&mut message);
         let (level, target) = (*event.metadata().level(), event.metadata().target());
-        // A plugin's line is all text. One of heph's own has its fields.
+        // The message of a plugin's event already has its fields as text. An event of heph's own
+        // `plugin_*` crates has them apart from the message.
         let text = match target.starts_with("plugin_") {
             true => message.0 + &message.1,
             false => message.0,
@@ -1248,7 +1263,8 @@ impl<S: Subscriber> Layer<S> for Shown {
     }
 }
 
-/// Every plugin that is loaded from now on is asked for this much.
+/// Sets heph's log filter and its subscriber, once per process. heph gives the filter to every plugin
+/// that it loads after this.
 fn listen() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -1266,10 +1282,10 @@ fn lines(of: &str) -> Vec<Line> {
     of.cloned().collect()
 }
 
-/// In every part of a credential's question or answer that may have a secret.
+/// The tests put this in every part of a credential's question or answer that may hold a secret.
 const SECRET: &str = "made-up-secret";
 
-/// [`SECRET`] is not in `text`, also not as the numbers of its bytes.
+/// Fails if `text` has [`SECRET`] in it, as text or as the list of its byte values.
 #[track_caller]
 fn hides(text: &str) {
     assert!(!text.contains(SECRET), "{text}");
@@ -1277,7 +1293,7 @@ fn hides(text: &str) {
     assert!(!text.contains(bytes.trim_matches(['[', ']'])), "{text}");
 }
 
-/// Nor is it in an error, however it is shown.
+/// Fails if an error shows [`SECRET`], in any of the formats that can print it.
 #[track_caller]
 fn error_hides(why: &anyhow::Error) {
     hides(&format!("{why:#}\n{why:?}\n{why:#?}"));
@@ -1286,7 +1302,7 @@ fn error_hides(why: &anyhow::Error) {
     }
 }
 
-/// Nor in a line of any log that came until now.
+/// Fails if a log line recorded so far has [`SECRET`] in it.
 #[track_caller]
 fn log_hides() {
     let lines = LINES.lock().expect("the lines");
@@ -1296,8 +1312,9 @@ fn log_hides() {
     hides(&shown);
 }
 
-/// They arrive under their own target and level, with their fields and the spans'. heph finds a
-/// secret also where its line break is escaped in the end. What its filter leaves out is not sent.
+/// A plugin's events arrive with their own target and level, and with their fields and those of their
+/// spans. heph removes a secret even when its line break arrives escaped. The plugin does not send what
+/// heph's filter leaves out.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_plugin_logs_reaches_heph() {
     listen();
@@ -1320,9 +1337,9 @@ async fn what_a_plugin_logs_reaches_heph() {
     assert_eq!(lines("quiet"), [warning]);
 }
 
-/// A plugin that is loaded before heph has a filter sends every line, and tokio has a span around
-/// each task then. Its fields are not in the plugin's lines. Among the other tests, in one process,
-/// there may be a filter already.
+/// A plugin that is loaded before heph has a filter sends every line. tokio then has a span around each
+/// task, and the fields of that span must not be in the plugin's lines. If other tests run in the same
+/// process, heph may already have a filter, and then this test does not cover that case.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_line_has_no_span_of_the_runtime() {
     let before = provider();
@@ -1342,7 +1359,7 @@ async fn what_a_create_that_fails_logs_reaches_heph() {
     assert!(shown.contains(&line), "{shown:?}");
 }
 
-/// What heph's supervisor hears.
+/// heph's process supervisor. It records each `track` and `untrack` in [`SUPERVISED`].
 #[derive(Debug)]
 struct Supervisor;
 
@@ -1368,8 +1385,8 @@ impl SupervisorSink for Supervisor {
     }
 }
 
-/// heph's supervisor has each of them until it ends, and heph ends the one that is left when the
-/// plugin goes. Another plugin of the same library, loaded later, has nothing to do with it.
+/// heph's supervisor tracks each process of a plugin until the process ends. When heph drops the plugin,
+/// it kills the process that is left. Dropping another plugin of the same library does not kill it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_processes_of_a_plugin_are_tracked_and_end_with_it() {
     init_with_sink(Box::new(Supervisor));
@@ -1386,7 +1403,7 @@ async fn the_processes_of_a_plugin_are_tracked_and_end_with_it() {
     left.ends().await;
 }
 
-/// What heph's supervisor heard of a process.
+/// The calls that heph's supervisor got for the process `pid`, in order.
 fn supervised(pid: i32) -> Vec<&'static str> {
     let calls = SUPERVISED.lock().expect("the calls");
     let of = calls.iter().filter(|(_, of)| *of == pid);
@@ -1397,7 +1414,8 @@ fn pid(found: &GetResponse) -> i32 {
     says(found).expect("a pid").parse().expect("a pid")
 }
 
-/// A process that a target of the fixture started and left, and the file that says when it has ended.
+/// A process that a target of the fixture started and left running. The fixture writes `ended` to `file`
+/// when the process has ended.
 struct Left {
     pid: i32,
     file: PathBuf,
@@ -1427,7 +1445,8 @@ impl Left {
         assert_eq!(supervised(self.pid), ["track"]);
     }
 
-    /// The supervisor hears of it once, whoever else was told.
+    /// Waits until the process ends. The supervisor must hear of the end once, even if several plugins
+    /// tracked the process.
     async fn ends(&self) {
         let ends = async {
             while self.read() != "ended" {
@@ -1439,14 +1458,16 @@ impl Left {
     }
 }
 
-/// What the plugin starts from a thread of its own may be for any engine that has the library, as a
-/// server that all of them share is: it ends with the last, whichever that is, also with one that came
-/// after it. The language server has two for a while when it opens its engine again.
+/// A process that the plugin starts from its own thread may serve every engine that has the library
+/// loaded, for example a server that they share. So the process ends with the last plugin of the library,
+/// even if that plugin was loaded after the process started. The language server has two engines for a
+/// while when it opens its engine again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_process_of_no_call_ends_with_the_last_plugin_of_its_library() {
     init_with_sink(Box::new(Supervisor));
     let dir = tempfile::tempdir().expect("a directory");
-    // The plugins of other tests are none of this library's.
+    // This test needs its own copy of the library. Otherwise a plugin of another test could be the last
+    // one of the library.
     let own = dir.path().join("own.so");
     std::fs::copy(library(), &own).expect("a library of its own");
     let provider = || {
@@ -1475,8 +1496,9 @@ async fn a_process_of_no_call_ends_with_the_last_plugin_of_its_library() {
     }
 }
 
-/// The provider stands for whatever keeps the plugin for longer than its engine, such as a runner's
-/// shutdown that never returns. A process that comes after the end has no later one to go with.
+/// Here the provider outlives the holds. It stands for anything that keeps the plugin for longer than its
+/// engine, such as a runner's shutdown that never returns. If a process starts after the last hold is
+/// dropped, heph kills it immediately, because nothing later would end it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_processes_of_a_plugin_end_with_the_last_hold_on_them() {
     init_with_sink(Box::new(Supervisor));
@@ -1513,12 +1535,13 @@ async fn the_processes_of_a_plugin_end_with_the_last_hold_on_them() {
     ended(&late).await;
 }
 
-/// A number that a plugin named may belong to another process when the plugin goes. heph only ends what
-/// is still a child of its own: here it is a grandchild, which leads a group as a plugin's process does.
+/// When heph drops a plugin, a pid that the plugin reported may belong to another process. So heph kills
+/// only a process that is still its own child. Here the pid is that of a grandchild, which leads a process
+/// group as a plugin's process does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_process_that_is_not_hephs_child_outlives_the_plugin_that_named_it() {
     init_with_sink(Box::new(Supervisor));
-    // `&` would give the `cat` /dev/null to read.
+    // Without `<&3`, a `cat` started with `&` could read from /dev/null instead of the pipe.
     let script = "exec 3<&0; set -m; cat <&3 & echo $!; wait";
     let mut shell = Command::new("/bin/sh")
         .args(["-c", script])
@@ -1550,7 +1573,7 @@ async fn a_process_that_is_not_hephs_child_outlives_the_plugin_that_named_it() {
         provider.get(request, &token).await.expect("a target");
     }
     drop(provider);
-    // By then heph has ended the plugin's processes.
+    // When the process of `leaves` has ended, heph has killed the plugin's processes.
     let ends = async {
         while std::fs::read_to_string(&file).expect("a file") != "ended" {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1559,15 +1582,15 @@ async fn a_process_that_is_not_hephs_child_outlives_the_plugin_that_named_it() {
     tokio::time::timeout(LONG, ends).await.expect("it ends");
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // It fails if nobody is left to read it.
+    // The write fails if heph killed the `cat`. The assertion below reports that.
     drop(stdin.write_all(b"ping\n"));
     assert_eq!(read(), "ping");
     drop(stdin);
     shell.wait().expect("the shell ends");
 }
 
-/// A target that needs itself, by way of another one or directly, fails with the ring. Each step of
-/// it goes through the library, and into the engine from there.
+/// A target that needs itself, directly or through another target, fails with an error that shows the
+/// cycle. Each step of the cycle goes through the library and from there into the engine.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ring_of_targets_is_a_cycle() {
     let dir = hcore::fsutil::tempdir().expect("a directory");

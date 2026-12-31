@@ -2,17 +2,17 @@
 //! `build-lint-check`, `build-format-check` and `build-format`, listed in
 //! every package and run by the buildfile plugin's own drivers.
 //!
-//! Every engine here is built the way `heph` builds one: the workspace's
-//! `.hephconfig` loaded and resolved, the binary's builtin plugins and
-//! factories registered (`commands::bootstrap`), and the `plugins:` entries
-//! applied. So the buildfile plugin is the shipped one, its options decoded
-//! from the file, and a check runs in a real sandbox: what it reads is what
-//! its def staged, its failure text lands in the target's failure log, and
-//! `build-format` writes back through the engine's `in_place` path.
+//! Every engine here is built the way `heph` builds one: it loads and resolves
+//! the workspace's `.hephconfig`, registers the binary's builtin plugins and
+//! factories (`commands::bootstrap`), and applies the `plugins:` entries. So
+//! the buildfile plugin is the shipped one, with its options decoded from the
+//! file, and a check runs in a real sandbox. It reads what its def staged, its
+//! failure text goes to the target's failure log, and `build-format` writes
+//! back through the engine's `in_place` path.
 //!
-//! Each run gets a fresh engine, as the next `heph` invocation would: specs
-//! and defs are memoized per engine, so an edit or a flipped option is only
-//! seen by a new one. The on-disk cache is shared between them.
+//! Each run gets a fresh engine, as the next `heph` invocation would. Specs
+//! and defs are memoized per engine, so only a new engine sees an edit or a
+//! changed option. The engines share the on-disk cache.
 
 use futures::TryStreamExt as _;
 use hcore::events::CacheOutcomeKind;
@@ -135,7 +135,7 @@ struct Run {
     failed: BTreeMap<String, String>,
     /// Each recorded culprit's error, keyed by the broken file for a file
     /// culprit and by its addr otherwise: what the failure box renders. A
-    /// target in `failed` only because of one carries the bare
+    /// target that is in `failed` only because of a culprit has the plain
     /// `dependency failed (root: …)` marker instead.
     culprits: BTreeMap<String, String>,
     ok: BTreeSet<String>,
@@ -257,9 +257,9 @@ fn assert_fails(r: &Run, addr: &str) {
     assert!(r.failed.contains_key(addr), "{addr} must fail: {r:#?}");
 }
 
-/// A helper named `*.BUILD` belongs to the package whose directory holds it
-/// (I1): its type error is reported by that package's check, in the spec's
-/// line format, and not by a package that loads it.
+/// A helper named `*.BUILD` belongs to the package whose directory holds it.
+/// That package's check reports its type error, in the documented line format,
+/// and a package that loads it does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn helper_reported_by_owner_only() {
     let ws = Ws::new(
@@ -291,8 +291,8 @@ async fn helper_reported_by_owner_only() {
     assert_passes(&app, "//app:build-lint-check");
 }
 
-/// A loaded file in a directory with no BUILD file is owned by nobody (E1):
-/// no package reports its findings, and it still types its callers.
+/// No package owns a loaded file in a directory with no BUILD file. So no
+/// package reports its findings, but it still types its callers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unowned_file_unreported() {
     let ws = Ws::new(
@@ -330,10 +330,10 @@ async fn unowned_file_unreported() {
     );
 }
 
-/// A container display default types its parameter as a container of `Any`:
-/// lint passes it without `requireTypeAnnotations`, and with it the finding
-/// names the type and asks for one with no `Any`, under the same count line
-/// and footer.
+/// A default such as `[]` types its parameter as a container of `Any`. Lint
+/// passes it without `requireTypeAnnotations`. With the option, the finding
+/// names the type and asks for one with no `Any`, and the count line and the
+/// footer are the same as for any other finding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn require_annotations_container_default() {
     let ws = Ws::new(
@@ -364,8 +364,8 @@ async fn require_annotations_container_default() {
     );
 }
 
-/// `requireTypeAnnotations` gates an untyped `def` parameter: green without
-/// it, a failure with the spec's text and footer with it.
+/// An untyped `def` parameter passes without `requireTypeAnnotations`. With it,
+/// the check fails with the documented text and footer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn require_annotations_gate() {
     let ws = Ws::new(&[("pkg/BUILD", "def make_lib(x):\n    pass\n")], "");
@@ -439,7 +439,7 @@ async fn callable_param_signature_is_checked() {
     );
 }
 
-/// The option is in the lint def hash (I4): a pass cached with it off is not
+/// The option is in the lint def hash: a pass cached with it off is not
 /// reused once it is on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn option_flip_reruns() {
@@ -463,9 +463,9 @@ async fn option_flip_reruns() {
     assert_fails(&flipped, addr);
 }
 
-/// Every file a package loads, transitively, is an input of its lint check
-/// (I4): an edit two loads away re-runs it, and the new verdict is the
-/// edited file's.
+/// Every file a package loads, transitively, is an input of its lint check. An
+/// edit two loads away runs the check again, and the new result is that of the
+/// edited file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loaded_edit_reruns() {
     let ws = Ws::new(
@@ -544,8 +544,8 @@ async fn def_hash(ws: &Ws, addr: &str) -> Vec<u8> {
     def.target_def.hash.clone()
 }
 
-/// The option reaches the lint check's def and nothing else's (I3): an
-/// ordinary target's def hash is the same with it on and off.
+/// The option reaches the lint check's def and no other def: an ordinary
+/// target's def hash is the same with it on and off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn option_off_every_other_hash() {
     let ws = Ws::new(
@@ -571,8 +571,8 @@ async fn option_off_every_other_hash() {
     assert_ne!(lint_off, lint_on, "the lint check's def must");
 }
 
-/// A query target that opts out of provider exclusion (I3's one known
-/// exception) now selects the check targets of BUILD-file packages.
+/// A query target that opts out of provider exclusion selects the check targets
+/// of BUILD-file packages. It is the one ordinary target that they can change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn query_target_sees_checks() {
     let ws = Ws::new(
@@ -653,7 +653,7 @@ async fn second_run_all_hits() {
 }
 
 /// `build-format` rewrites an unformatted file in place, the check passes on
-/// what it wrote, and running it again changes nothing (I5).
+/// what it wrote, and running it again changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn format_writes_back_idempotent() {
     let unformatted = "target(name=\"t\",driver=\"textfile\",text=\"x\")\n";
@@ -691,12 +691,12 @@ async fn format_writes_back_idempotent() {
     assert_eq!(ws.read("pkg/BUILD"), formatted, "formatting is idempotent");
 }
 
-/// A package with one unparseable file is not formatted at all: the run
-/// fails naming that file, and neither file changes on disk, the formattable
-/// one included. The package evaluates every `*.BUILD`, so here evaluation
-/// refuses the file before `build-format` runs; the driver's own refusal of
-/// an unparseable file, for one that changes between parse and run, is
-/// `drivers::tests::format_unparseable_names_file`.
+/// A package with one unparseable file is not formatted at all: the run fails
+/// and names that file, and no file changes on disk, not even the one that can
+/// be formatted. The package evaluates every `*.BUILD`, so here evaluation
+/// refuses the file before `build-format` runs. The driver also refuses an
+/// unparseable file itself, for one that changes between parse and run:
+/// `drivers::tests::format_unparseable_names_file` covers that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn format_unparseable_leaves_package_untouched() {
     let unformatted = "target(name=\"t\",driver=\"textfile\",text=\"x\")\n";
@@ -756,7 +756,7 @@ async fn format_keeps_mode_on_disk() {
     );
 }
 
-/// `indent` is in the format def hash (I6): a pass cached at the default
+/// `indent` is in the format def hash: a pass cached at the default
 /// indent is not reused at another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn indent_change_reruns() {
@@ -807,11 +807,11 @@ async fn ci_selector() {
     assert_eq!(ws.read("fmt/BUILD"), "x=1\n", "nothing was formatted");
 }
 
-/// A user target named like a check shadows it (I2): `//...` stays green and
-/// runs the user's target, and the record `heph validate` fails on names the
-/// conflict. (The validate failure itself is pinned by
-/// `validate::tests::shadowed_check_target_fails` in `src/commands/validate.rs`,
-/// over the same record; `ValidateApp` is not reachable from here.)
+/// A user target named like a check shadows it: `//...` passes and runs the
+/// user's target, and the record that makes `heph validate` fail names the
+/// conflict. `validate::tests::shadowed_check_target_fails` in
+/// `src/commands/validate.rs` tests the validate failure itself, over the same
+/// record, because `ValidateApp` is not reachable from here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shadow_runs_user_target_validate_fails() {
     let ws = Ws::new(
@@ -851,9 +851,9 @@ async fn shadow_runs_user_target_validate_fails() {
 }
 
 /// `heph.types.bash.Kwargs` is built from the schema of the `bash` driver the
-/// shipped engine registers: a wrong-typed key is a lint finding in the
-/// spec's line format, the fixed call passes and builds through the real
-/// driver, and an unknown key fails evaluation naming the key (D8).
+/// shipped engine registers. A key with the wrong type is a lint finding in the
+/// documented line format, and the fixed call passes and builds through the
+/// real driver. An unknown key fails evaluation, and the error names the key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn driver_kwargs_real_driver() {
     const LIB: &str = "\
@@ -888,8 +888,9 @@ def lib(name: str, **kwargs: heph.types.bash.Kwargs):
         ),
     );
     // Only the two targets under test: this BUILD is not formatted, so
-    // `everything()` would run `build-format`, whose write-back races the
-    // lint check's copy of the same file ("modified after it was hashed").
+    // `everything()` would run `build-format`. Its write-back can happen while
+    // the lint check copies the same file, which then fails with "modified
+    // after it was hashed".
     let m = Matcher::Or(
         ["//pkg:build-lint-check", "//pkg:t"]
             .into_iter()
@@ -905,9 +906,9 @@ def lib(name: str, **kwargs: heph.types.bash.Kwargs):
         &format!("{LIB}\nlib(name = \"t\", rnu = \"true\")\n"),
     );
     let m = Matcher::Addr(parse_addr("//pkg:build-lint-check").expect("addr"));
-    // The broken file is the culprit and the check is collateral (D1.b):
-    // the key is named in the file's diagnostic, which the failure box
-    // renders, not in the check's own `dependency failed` marker.
+    // The broken file is the culprit, and the check fails only because of it.
+    // So the file's diagnostic, which the failure box renders, names the key,
+    // and the check's own `dependency failed` marker does not.
     let (marker, culprits) = match try_run(&ws, &m).await {
         Err(e) => (e.error, e.culprits),
         Ok(mut r) => {
@@ -932,8 +933,9 @@ def lib(name: str, **kwargs: heph.types.bash.Kwargs):
     );
 }
 
-/// The managed bash driver registered as `kw`, its schema with one more
-/// field when `extra`: two engines whose driver schemas differ by a field.
+/// The managed bash driver registered as `kw`. Its schema has one more field
+/// when `extra` is set, so two engines can have driver schemas that differ by a
+/// field.
 struct KwBash {
     inner: heph::pluginexec::Driver,
     extra: bool,
@@ -986,9 +988,10 @@ impl heph::engine::driver_managed::ManagedDriver for KwBash {
     }
 }
 
-/// I2: the drivers' `Kwargs` reach no ordinary target. One wrapper, typed
-/// `**kwargs: heph.types.kw.Kwargs` or bare, under driver schemas that differ
-/// by a field: the target's spec and def hash are the same all four ways.
+/// The drivers' `Kwargs` reach no ordinary target. One wrapper is typed
+/// `**kwargs: heph.types.kw.Kwargs` or has no type, under two driver schemas
+/// that differ by a field. The target's spec and def hash are the same in all
+/// four cases.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn driver_kwargs_reach_no_target_def() {
     let ws = Ws::new(&[], "");

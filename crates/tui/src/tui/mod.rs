@@ -67,17 +67,17 @@ fn stdout_is_pipe() -> bool {
 /// `own` this process's group.
 ///
 /// It looks at fd 2, the fd the TUI draws on, and never at fd 0: `echo x | heph
-/// run //t` is still in the foreground and keeps the TUI. A background job is
-/// what disqualifies, because the TUI would go raw and stop on the terminal
-/// before the run ever got to hand it over. A failing `tcgetpgrp` (a terminal
-/// that is not this session's) says nothing about being in the background.
+/// run //t` is still in the foreground and keeps the TUI. A background job gets
+/// no TUI, because setting raw mode would stop it on the terminal before the
+/// run could hand the terminal over. A failing `tcgetpgrp` (a terminal that is
+/// not this session's) says nothing about being in the background.
 ///
-/// Stdout into a pipe disqualifies too. The reader (`heph q //p | grep x`)
+/// Stdout into a pipe gets no TUI either. The reader (`heph q //p | grep x`)
 /// usually prints to the same terminal the TUI draws on, and nothing tells heph
-/// when it does: its lines land in the middle of the inline viewport while the
-/// terminal is raw, so newlines lose their carriage return and stair-step, and
-/// the TUI's redraws are interleaved into the output. Stdout into a file keeps
-/// the TUI, since nothing else writes to the terminal then.
+/// when it does. Its lines land in the middle of the inline viewport. The
+/// terminal is raw, so each new line starts where the last one ended, and the
+/// TUI's redraws mix into the output. Stdout into a file keeps the TUI, since
+/// nothing else writes to the terminal then.
 fn tui_allowed(
     force_off: bool,
     stderr_is_terminal: bool,
@@ -90,10 +90,11 @@ fn tui_allowed(
 
 /// Run `app` on the TUI or the line backend, recording into `session`.
 ///
-/// `session` is the process's one session, threaded from `main` as its own
-/// argument. `sink` must be the sink built over the same slot (it tees log
-/// lines into it); two different slots are a bug in the caller, and the run is
-/// refused with an error before anything starts, in every build.
+/// `session` is the process's one session, passed down from `main` as its own
+/// argument. `sink` must be the sink built over the same slot, because it
+/// copies log lines into it. Two different slots are a bug in the caller: every
+/// build, release included, refuses the run with an error before anything
+/// starts.
 pub async fn run_app<A: App + 'static>(
     app: A,
     sink: LogSink,
@@ -122,20 +123,20 @@ pub async fn run_app_with<A: App + 'static>(
         );
     }
     check_one_slot(session, &sink)?;
-    // A viewer never records itself (A3). The slot opens the process's session
-    // on the first recording run, once the backend has built its view (the
-    // view names the header a viewer rebuilds).
+    // A viewer never records itself. The slot opens the process's session on
+    // the first recording run, once the backend has built its view: the view
+    // names the header that a viewer rebuilds.
     let slot = app.records_session().then_some(&**session);
     // A panic that unwinds out of the run still writes `End { panicked }`.
     let _panic_guard = slot.map(session::PanicGuard);
-    // Establish a stable identity for the runtime's outer `block_on`
-    // future so the memoizer's cross-task wait-for graph doesn't collide
-    // unrelated callers on the sentinel id 0. No-op when the cycle
-    // detector is disabled (the common case).
+    // Give the runtime's outer `block_on` future an identity of its own.
+    // Without one, the memoizer's wait-for graph puts unrelated callers under
+    // the same id, 0. This does nothing when the cycle detector is off, which
+    // is the common case.
     //
     // Each backend owns the build-event channel: it creates the (sender,
-    // receiver) pair, hands the sender to the app via `AppContext`, and consumes
-    // the receiver for rendering. This auto-plumbs the bus into every command.
+    // receiver) pair, gives the sender to the app through `AppContext`, and
+    // renders from the receiver. So every command has the channel.
     hcore::hmemoizer::with_cycle_ctx(async move {
         if interactive {
             backend::interactive::run(app, sink, shutdown, slot, dashboard).await

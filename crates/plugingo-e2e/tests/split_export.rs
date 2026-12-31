@@ -3,14 +3,14 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! Split export data (go-early-export spec, PR 2: S, I3, I4, D5, D10).
+//! Split export data.
 //!
 //! A generated `go.compile` writes its export data to `<pkg>.x` (`-o`, output
 //! group `export`) and its object code to `<pkg>.a` (`-linkobj`, group `a`),
-//! from one compiler process. A compile or a lint reads a non-std lib's
-//! `|export` and a std lib's `|a`; a link reads `|a` of everything. With the
-//! engine's group-scoped dep keys, a change that moves only a lib's object
-//! code leaves its dependents' compiles cached.
+//! from one compiler process. A compile reads a non-std lib's `|export` and a
+//! std lib's `|a`. A link reads `|a` of everything. The engine keys a dep by the
+//! groups the consumer reads, so a change that moves only a lib's object code
+//! leaves the compiles of its dependents cached.
 
 mod common;
 
@@ -44,8 +44,8 @@ fn write(root: &Path, rel: &str, content: &str) -> anyhow::Result<()> {
 }
 
 /// `lib/lib.go` with `F`'s body returning `f` and `Version` set to `version`.
-/// `F` is not inlinable, so its body is not in the export data; the line it
-/// sits on stays the same, so neither are its positions.
+/// `F` is not inlinable, so its body is not in the export data. It stays on the
+/// same line, so its positions there do not change either.
 fn lib_source(f: u32, version: u32) -> String {
     format!(
         "package lib\n\nimport \"fmt\"\n\nconst Version = {version}\n\n\
@@ -132,9 +132,9 @@ async fn run_collecting(ws: &Workspace, addr: &str) -> anyhow::Result<Vec<BuildE
     Ok(events)
 }
 
-/// The cache outcomes the target `addr` names had in `events`, whatever its
-/// args: the engine reports a lib with the args the provider completed it
-/// with (`vp=""`), and these modules have one variant.
+/// The cache outcomes in `events` of the target that `addr` names, whatever its
+/// args. The engine reports a lib with the args that the provider added
+/// (`vp=""`), and these modules have one variant.
 fn outcomes(events: &[BuildEvent], addr: &str) -> anyhow::Result<Vec<CacheOutcomeKind>> {
     let want = parse_addr(addr)?;
     let mut out = Vec::new();
@@ -152,8 +152,8 @@ fn outcomes(events: &[BuildEvent], addr: &str) -> anyhow::Result<Vec<CacheOutcom
     Ok(out)
 }
 
-/// The same engine's state, rebuilt over the same workspace and cache: the
-/// user running heph again after an edit.
+/// A new engine over the same workspace and cache, as when the user runs heph
+/// again after an edit.
 fn reopen(ws: Workspace) -> anyhow::Result<Workspace> {
     let dir = ws.dir;
     drop(ws.engine);
@@ -192,10 +192,9 @@ async fn pack_members(
         .collect())
 }
 
-/// I3, D5: an asm lib's `.x` is its export data alone (`__.PKGDEF`), and its
-/// `.a` the object code, `_go_.o`, plus the members `pack r` added for each
-/// assembled `.s`. The module download needs the network, so a network
-/// failure skips.
+/// An asm lib's `.x` is its export data alone (`__.PKGDEF`). Its `.a` is the
+/// object code, `_go_.o`, plus the members `pack r` added for each assembled
+/// `.s`. The module download needs the network, so a network failure skips.
 #[tokio::test]
 async fn split_archives_hold_export_data_and_object_code() -> anyhow::Result<()> {
     require_go!();
@@ -226,9 +225,9 @@ async fn split_archives_hold_export_data_and_object_code() -> anyhow::Result<()>
     Ok(())
 }
 
-/// The same package compiled from two homes, so two sandbox roots, writes the
-/// same `.x`: export data that named its sandbox would key every dependent on
-/// where its dep happened to build.
+/// The same package compiled from two homes, so in two sandbox roots, writes the
+/// same `.x`. If the export data named its sandbox, the key of every dependent
+/// would depend on where its dep was built.
 #[tokio::test]
 async fn export_data_is_byte_identical_across_homes() -> anyhow::Result<()> {
     require_go!();
@@ -249,10 +248,9 @@ async fn export_data_is_byte_identical_across_homes() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I4: every generated input naming a lib names the group it reads. A compile
-/// reads `export` of a non-std lib and `a` of std; a link reads `a` of
-/// everything; a lint reads `a` of std, and of a non-std lib its facts, which
-/// hold its types.
+/// Every generated input naming a lib names the group it reads. A compile reads
+/// `export` of a non-std lib and `a` of std. A link reads `a` of everything. A
+/// lint reads `a` of std, and of a non-std lib its facts, which hold its types.
 #[tokio::test]
 async fn every_generated_lib_ref_names_its_group() -> anyhow::Result<()> {
     require_go!();
@@ -296,8 +294,8 @@ async fn every_generated_lib_ref_names_its_group() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D10's cutoff: a change to a body the export data does not carry rebuilds
-/// the lib and relinks, and the dependent's compile is a cache hit.
+/// A change to a body that the export data does not carry rebuilds the lib and
+/// links again, and the dependent's compile is a cache hit.
 #[tokio::test]
 async fn body_only_change_keeps_dependent_compile_cached() -> anyhow::Result<()> {
     require_go!();
@@ -322,8 +320,8 @@ async fn body_only_change_keeps_dependent_compile_cached() -> anyhow::Result<()>
     Ok(())
 }
 
-/// The other side of the cutoff: a change to what the lib exports, a
-/// constant's value or a new exported function, recompiles its dependent.
+/// A change to what the lib exports (a constant's value or a new exported
+/// function) recompiles its dependent.
 #[tokio::test]
 async fn exported_change_recompiles_dependent() -> anyhow::Result<()> {
     require_go!();

@@ -1,18 +1,19 @@
-//! The claim rules (G2): what one consumer's credentials, and one
-//! credential's sources, may not present together, checked on the
-//! declarations before anything is acquired.
+//! The claim rules: what one consumer's credentials, and one credential's
+//! sources, may not present together. They are checked on the declarations
+//! before anything is acquired.
 //!
-//! The host knows no presenter's meaning here. Each presenter call of a
-//! presentation is asked once, at parse, what it claims
-//! ([`CredentialPresenter::check`](hplugin::credential::CredentialPresenter::check));
-//! the rules compare claim keys and read the presenter's declaration
+//! The host does not know what a claim means to its presenter. Each presenter
+//! call of a presentation is asked once, at parse, what it claims
+//! ([`CredentialPresenter::check`](hplugin::credential::CredentialPresenter::check)).
+//! The rules compare claim keys and read the presenter's declaration
 //! ([`uniform_claims`](PresenterDecl::uniform_claims),
-//! [`env_claim`](PresenterDecl::env_claim)), and every message's
-//! presenter-specific half is the presenter's own wording.
+//! [`env_claim`](PresenterDecl::env_claim)). The presenter itself words the
+//! part of a message that is specific to it.
 //!
-//! Every presentation a credential could use takes part (each source's
-//! override and the credential's own): which one wins is not known until
-//! acquisition, and a clash only a laptop's source hits must fail in CI too.
+//! Every presentation a credential could use takes part: each source's
+//! override and the credential's own. Which one wins is not known until
+//! acquisition, and a clash that only a laptop's source causes must fail in CI
+//! too.
 
 use crate::engine::credential_presenter::PresenterRegistry;
 use anyhow::Context as _;
@@ -30,7 +31,7 @@ pub(crate) struct PresentationClaims {
 }
 
 impl PresentationClaims {
-    /// Ask every presenter call of `present` what it claims: guarded
+    /// Ask every presenter call of `present` what it claims. This is the guarded
     /// `check`, which also refuses a config the presenter cannot present.
     pub(crate) async fn of(
         presenters: &PresenterRegistry,
@@ -74,10 +75,9 @@ impl PresentationClaims {
     }
 
     /// What this presentation claims of `component`, or `None` when it does
-    /// not present through it. Setting one of the presenter's
-    /// [`env_claim`](PresenterDecl::env_claim) names counts as presenting
-    /// through it, claiming the declared claim, when the presentation does
-    /// not call it.
+    /// not present through it. A presentation that does not call the presenter
+    /// but sets one of its [`env_claim`](PresenterDecl::env_claim) names also
+    /// presents through it, and makes the declared claim.
     fn claims_of<'a>(
         &'a self,
         component: &str,
@@ -92,10 +92,10 @@ impl PresentationClaims {
     }
 }
 
-/// Every source of one credential makes the same claims of each presenter
-/// declaring [`uniform_claims`](PresenterDecl::uniform_claims): a source
-/// claiming one key and another claiming a different one (or none) make a
-/// target reach a different identity depending on which source won.
+/// Every source of one credential must make the same claims of each presenter
+/// declaring [`uniform_claims`](PresenterDecl::uniform_claims). If one source
+/// claimed one key and another a different one (or none), the identity that a
+/// target reaches would depend on which source won.
 /// `sources` is each source's label with the presentation it uses, in chain
 /// order.
 pub(crate) fn check_uniform(
@@ -226,8 +226,8 @@ mod tests {
     use hplugin::credential::{CredentialPresenter, EnvClaim, PresentRequest, Rendered};
     use std::sync::Arc;
 
-    /// A presenter that claims, of each call, the `claims` of its config:
-    /// what the rules see of any presenter, with no meaning attached.
+    /// A presenter that claims, for each call, the `claims` of its config. The
+    /// claims have no meaning beyond their keys.
     #[derive(Debug)]
     struct Claims {
         name: &'static str,
@@ -313,8 +313,8 @@ mod tests {
     }
 
     /// Two credentials may claim different keys of one presenter, or one key
-    /// of two presenters, and not one key of one presenter, whichever of
-    /// their presentations claims it.
+    /// of two presenters. They may not claim one key of one presenter,
+    /// whichever of their presentations claims it.
     #[test]
     fn one_key_of_one_presenter_in_two_credentials_is_refused() {
         consumer(&[
@@ -341,8 +341,8 @@ mod tests {
             "//svc:deploy declares both //auth:a and //auth:c, and both claim `x`"
         );
 
-        // One credential claiming a key through two presentations is the
-        // point: its CI source and its laptop source.
+        // One credential may claim a key through two presentations: that of
+        // its CI source and that of its laptop source.
         consumer(&[(
             "//auth:a",
             vec![
@@ -402,7 +402,7 @@ mod tests {
             "{err}"
         );
 
-        // Beside a credential that does not present through it, nothing.
+        // Beside a credential that does not present through it, no error.
         consumer(&[
             ("//auth:web", vec![pres(&[], &["FX_ID"])]),
             (

@@ -22,16 +22,16 @@ pub struct LinkedTargetDefInput {
     /// The input's reference as written: the dep, its selection and its
     /// filters, which staging hands the run and its key record holds.
     pub r#ref: TargetAddr,
-    /// Whether the input reaches the consumer's key. Staging holds a hashed
-    /// input's artifacts to its key record (D7); an unhashed one is visible
-    /// and never keyed, by design (K7).
+    /// Whether the input reaches the consumer's key. Staging checks a hashed
+    /// input's artifacts against its key record. An unhashed one is visible to
+    /// the run and deliberately never keyed.
     pub hashed: bool,
     pub annotations: std::collections::BTreeMap<String, String>,
     /// The outputs of a tool whose declaration cannot say how many files
-    /// they hold (a glob or a directory, and no file): linking cannot hold
-    /// them to "exactly 1 file", so the run does, once their artifacts
+    /// they hold (a glob or a directory, and no file). Linking cannot check
+    /// them for "exactly 1 file", so the run does, once their artifacts
     /// exist (`Engine::inputs_result_exec`). Empty for anything but a tool.
-    /// A cache hit skips the count, soundly: it is a function of the tool's
+    /// A cache hit can safely skip the count: it is a function of the tool's
     /// entry paths, which its hashouts (folded into the consumer's hashin)
     /// cover.
     pub tool_outputs_counted_at_run: Vec<String>,
@@ -75,8 +75,8 @@ impl Engine {
 /// for a tool, checked to be one file each.
 fn link_input(input: &Input, input_def: &Arc<TargetDef>) -> anyhow::Result<LinkedTargetDefInput> {
     let output_names = if let Some(ref output_name) = input.r#ref.output {
-        // Expansion already refused this for every input kind
-        // (`UndeclaredOutputGroup`, K3); kept as a backstop on the same
+        // Expansion already refuses this for every input kind
+        // (`UndeclaredOutputGroup`). This is a second check with the same
         // predicate.
         if !crate::engine::expand::declares_group(input_def, output_name) {
             anyhow::bail!(
@@ -148,10 +148,10 @@ fn link_input(input: &Input, input_def: &Arc<TargetDef>) -> anyhow::Result<Linke
     })
 }
 
-/// The run-time half of the tool rule for an output linking could not count
-/// (see [`LinkedTargetDefInput::tool_outputs_counted_at_run`]): `artifacts`,
-/// that output's, hold exactly 1 file the reference's `filter` exposes — the
-/// files staging will place.
+/// Check at run a tool output that linking could not count (see
+/// [`LinkedTargetDefInput::tool_outputs_counted_at_run`]). `artifacts`, that
+/// output's, must hold exactly 1 file that the reference's `filter` exposes.
+/// The exposed files are the ones staging places.
 ///
 /// `hint` is the consumer's [`tool_hint`], appended to the error.
 ///
@@ -281,8 +281,8 @@ mod tests {
         })
     }
 
-    /// A glob or a directory and no file — a transforming `group`, an
-    /// `archive.extract` — is counted at run, not refused at link.
+    /// A glob or a directory and no file (a `relocate`, an `archive.extract`)
+    /// is counted at run, not refused at link.
     #[test]
     fn a_tool_output_of_globs_or_dirs_is_counted_at_run() {
         for paths in [
@@ -294,8 +294,8 @@ mod tests {
         }
     }
 
-    /// What linking can count, it still refuses: no path at all, or two
-    /// files, a glob beside them or not.
+    /// Linking refuses what it can count: no path at all, or two files, with
+    /// or without a glob beside them.
     #[test]
     fn a_tool_output_linking_can_count_is_held_at_link() {
         for paths in [
@@ -433,8 +433,9 @@ mod tests {
         count_hinted(vec![vec!["p/a"]], "", &[], Some(HINT)).expect("one file");
     }
 
-    /// Too many files: the first three, sorted across artifacts, and how
-    /// many more; the named output is shown, with the hint.
+    /// For too many files, the error lists the first three, sorted across
+    /// artifacts, and how many more there are. It shows the named output and
+    /// the hint.
     #[test]
     fn the_run_time_count_lists_three_sorted_and_the_rest_as_a_number() {
         let err = count(
@@ -453,8 +454,8 @@ mod tests {
         );
     }
 
-    /// The reference's filter is applied as staging applies it, and none
-    /// left is the no-file hint.
+    /// The reference's filter is applied as staging applies it. When it leaves
+    /// no file, the error gives the no-file hint.
     #[test]
     fn the_run_time_count_sees_what_the_filter_exposes() {
         count(vec![vec!["p/a", "p/b"]], "", &["p/b"]).expect("one file exposed");

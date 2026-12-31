@@ -1,43 +1,45 @@
 //! Cache garbage collection.
 //!
-//! Two entry points, both keyed per-addr and serialized through
-//! [`ResultLock`](crate::engine::result_lock::ResultLock) so GC never deletes a
-//! revision another request/process is reading or rebuilding:
+//! There are two entry points. Both work per addr and take the locks of
+//! [`ResultLock`](crate::engine::result_lock::ResultLock), so GC never deletes a
+//! revision that another request or process is reading or rebuilding:
 //!
-//! - [`Engine::gc_all`] — the `heph gc` sweep. For every `(addr, hashin)` group
-//!   in the cache: if the target no longer resolves (`get_spec` →
-//!   `TargetNotFoundError`) every revision is dropped; otherwise the target is
-//!   trimmed to its `cache.history` newest revisions.
-//! - [`Engine::try_trim_after_write`] — the post-write trim. Non-blocking: it
-//!   trims the just-written target only if its lock is free, and never deletes
-//!   the revision that was just written. Deferred to the end of the request
-//!   that wrote the revision (see `RequestState::defer_trim`) — inline, the
-//!   writing request still holds the target lock it would need. Revisions some
-//!   request is still reading are skipped, not waited on. The whole request's
-//!   batch is drained by
-//!   [`Engine::run_trim_batch_with_delay`], which retries the contended subset.
+//! - [`Engine::gc_all`] is the `heph gc` sweep. It visits every target in the
+//!   cache. If the target does not resolve (`get_spec` returns
+//!   `TargetNotFoundError`), it drops every revision. Otherwise it trims the
+//!   target to its `cache.history` newest revisions.
+//! - [`Engine::try_trim_after_write`] is the post-write trim. It never waits: it
+//!   trims the target only if the target's lock is free, and skips a revision
+//!   that some request is still reading. It never deletes the revision that was
+//!   just written. It runs at the end of the request that wrote the revision
+//!   (see `RequestState::defer_trim`), because during the write the request
+//!   itself holds the target lock. [`Engine::run_trim_batch_with_delay`] runs
+//!   all the trims of a request, and retries the contended ones.
 //!
-//! Revision recency comes from each group's manifest (`created_at_nanos`,
-//! newest manifest version first); the blobs to delete are all those stored
-//! under the revision, the ones a rebuild superseded or never finished
-//! included (see [`Engine::gc_entry`]).
+//! The age of a revision comes from its manifest (`created_at_nanos`, newest
+//! manifest version first). Deleting a revision deletes every blob stored under
+//! it, also those that a rebuild superseded or never finished (see
+//! [`Engine::gc_entry`]).
 //!
-//! The blobs a rebuild superseded in a revision that stays are deleted after
-//! either, under the stricter rules of [`superseded`](crate::engine::superseded).
+//! After either one, the superseded blobs of the revisions that stay are
+//! deleted, under the stricter rules of
+//! [`superseded`](crate::engine::superseded).
 //!
-//! After the sweep, [`Engine::gc_all`] gives `cache.db`'s free pages back to
-//! the filesystem (see `cache_db_space`), converting a database created before
-//! incremental auto-vacuum with a full `VACUUM`. That conversion rewrites the
-//! whole file — minutes, on a large one — under its write lock and the schema
-//! migration lock. Another heph process's cache writes wait meanwhile, retried
-//! for up to `local_cache_sqlite::WRITE_BUSY_RETRY_TOTAL` in all (see
-//! `commit_with_retry`); a process that exits first, or outlasts that
-//! deadline, loses the writes still queued. Each is normally a miss, but can
-//! leave a mixed revision on a `--force` rebuild of a non-reproducible target
-//! (see `cache_db_space`, and the gap documented in
-//! `Engine::cache_locally`). The temporary copy goes to
-//! sqlite's temp directory (`SQLITE_TMPDIR`, `TMPDIR`, …), which on Linux may
-//! be a tmpfs, i.e. RAM; the conversion's free-space check covers it.
+//! After the sweep, [`Engine::gc_all`] gives the free pages of `cache.db` back
+//! to the filesystem (see `cache_db_space`). A database created without
+//! incremental auto-vacuum is converted with a full `VACUUM`. The conversion
+//! rewrites the whole file, which takes minutes on a large one, under the
+//! file's write lock and the schema migration lock. Meanwhile the cache writes
+//! of another heph process wait. They are retried for up to
+//! `local_cache_sqlite::WRITE_BUSY_RETRY_TOTAL` in all (see
+//! `commit_with_retry`). A process that exits first, or waits longer than that,
+//! loses the writes still queued. A lost write is normally a miss. On a
+//! `--force` rebuild of a non-reproducible target it can leave a mixed revision
+//! (see `cache_db_space` and `Engine::cache_locally`).
+//!
+//! The temporary copy goes to sqlite's temp directory (`SQLITE_TMPDIR`,
+//! `TMPDIR`, …). On Linux that may be a tmpfs, which is RAM. The free-space
+//! check of the conversion covers it.
 
 use crate::engine::Engine;
 use crate::engine::cache_db_space::{CompactAction, CompactReport};
@@ -57,40 +59,29 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinSet;
 
-/// How long a [`Engine::run_trim_batch_with_delay`] waits before its one delayed
-/// retry, when an immediate re-probe of the contended subset has already failed.
+/// How long [`Engine::run_trim_batch_with_delay`] waits before its one delayed
+/// retry, after an immediate second attempt on the contended trims has failed.
 ///
-/// **This is a hedge, not a synchronization edge, and it is best-effort.** The
-/// batch is submitted by `RequestStateData`'s drop, and the read guards its
-/// trims contend with are released by whatever still owns them letting go.
-/// No memoized value owns one: a read lives as long as the artifacts that carry
-/// it (and a remote upload holds its own while it reads the revision, released
-/// before that task lets go of the request). So what remains is artifacts still
-/// alive somewhere — chiefly the task-backed memoizer's abort cascade tearing
-/// down the request's abandoned chains, whose in-flight futures may still hold
-/// them, which lands when the runtime processes the aborts, unordered with
-/// respect to the `try_write` this batch is about to attempt — or a task
-/// mid-poll on a runtime worker. A trim can still be lost, and a lost trim
-/// leaves a revision on disk until the next write's trim or the next `heph gc`.
+/// **The wait is best-effort: nothing guarantees that the locks are free after
+/// it.** The drop of `RequestStateData` submits the batch, but artifacts that
+/// are still alive can hold the read guards that block its trims. No memoized
+/// value holds one. A remote upload holds its own while it reads the revision,
+/// and releases it before its task lets go of the request. Two cases remain:
 ///
-/// (This used to be where the blocking pool's backstop registry got flushed:
-/// a registered `Waker`'s `Arc` chain could own the riding read past its
-/// wait's end, so the batch had to force the registry to let go. That registry
-/// is gone — `blocking::run` awaits a `JoinHandle`, whose waker lives in the
-/// task's join slot for exactly the wait's lifetime — so nothing retains a
-/// guard that its owning task hasn't kept alive itself, and there is nothing
-/// left to flush.)
+/// - The memoizer aborted the request's abandoned tasks, and their futures still
+///   hold artifacts. They drop when the runtime processes the aborts, in no
+///   order with the `try_write` of this batch.
+/// - A task is in the middle of a poll on a runtime worker.
 ///
-/// So the delay is sized against the cases the wait can actually recover: an
-/// abort cascade or a finishing task that needs a scheduler hop or two to
-/// reach its drop. Both are typically microseconds to low milliseconds —
-/// usually shorter still, which is why the batch re-probes *before* sleeping
-/// and skips the delay entirely when the release has already landed — and
-/// long-tailed under load, so single-digit milliseconds would be too tight for
-/// the tail. The ceiling is that the wait is charged to the cleaner thread
-/// that gates process exit, *after* the user has their output, ahead of every
-/// sandbox rmdir still queued behind it — so it has to stay well under the
-/// ~100ms at which an exit stall becomes noticeable.
+/// So a trim can still be lost. Its revision then stays on disk until the trim
+/// of the next write, or the next `heph gc`.
+///
+/// Both cases typically end within microseconds to a few milliseconds, so the
+/// batch tries again *before* it sleeps. Under load they can take much longer,
+/// so a delay below 10ms would be too short. The upper limit comes from process
+/// exit: the cleaner thread waits after the user has their output, and exit
+/// waits for that thread. The delay must stay well under the ~100ms at which a
+/// slow exit becomes noticeable.
 pub(crate) const TRIM_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 /// What one [`Engine::try_trim_after_write`] attempt did.
@@ -99,27 +90,27 @@ pub(crate) enum TrimOutcome {
     /// Nothing further is owed for this target: either it was already within
     /// budget (no lock taken) or the lock was free and the trim ran.
     Settled { removed: usize, bytes: u64 },
-    /// `try_lock_target` reported the target lock held by another request or process. The
-    /// **only** outcome worth retrying — a holder exists, and it may let go.
+    /// `try_lock_target` reported that another request or process holds the
+    /// target lock. This is the **only** outcome worth a retry: a holder exists,
+    /// and it may let go.
     Contended,
-    /// Something else went wrong and was logged at the site: without the lock,
-    /// the pre-count or the `existence` probe that corrects it; an `Err` from
-    /// `try_lock_target` itself (a vanished or unwritable lock dir, `EMFILE`,
-    /// `ENOLCK`); or, with the lock held, the barrier, the enumerate, or the
-    /// trim.
+    /// Something else went wrong, and was logged where it happened:
     ///
-    /// Never retried. Not because these faults are permanent — `EMFILE` and
-    /// `ENOLCK` are exactly the transient ones, and fd exhaustion at the end of a
-    /// large build is precisely when a batch runs — but because the retry's only
-    /// mechanism is *waiting for a lock holder to let go*, and an `Err` is not
-    /// evidence that a holder exists. Waiting buys nothing here, and reporting an
-    /// IO fault as contention would send an operator looking for a concurrent
-    /// `heph` that is not there.
+    /// - before the lock: the first count, or the `existence` probe that
+    ///   corrects it;
+    /// - `try_lock_target` itself returned an `Err` (a missing or unwritable
+    ///   lock directory, `EMFILE`, `ENOLCK`);
+    /// - under the lock: the barrier, the listing or the trim.
+    ///
+    /// Never retried, although `EMFILE` and `ENOLCK` can be transient. The retry
+    /// only waits for a lock holder to let go, and an `Err` does not show that
+    /// there is a holder. An IO fault reported as contention would also send the
+    /// user looking for a concurrent `heph` that does not exist.
     Failed,
 }
 
 impl TrimOutcome {
-    /// Settled having deleted nothing — the within-budget early return.
+    /// The target is within its budget, so nothing was deleted.
     pub(crate) const SETTLED_NOTHING: Self = Self::Settled {
         removed: 0,
         bytes: 0,
@@ -128,19 +119,18 @@ impl TrimOutcome {
 
 /// What one batch of deferred post-write trims did.
 ///
-/// Logged by the caller. A silent drain is how `cache.history` went unenforced
-/// for so long, and these are the states a bare success count collapses into one.
+/// The caller logs it. Without the log, or with only a count of successes, a run
+/// that never enforces `cache.history` looks like one that does.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct TrimBatchReport {
     /// Targets in the batch.
     pub batch: usize,
-    /// Targets contended after the first pass — the size of the subset the batch
-    /// re-probed. Not a count of passes.
+    /// Targets contended after the first pass, which the batch tried again. Not
+    /// a count of passes.
     pub retried: usize,
-    /// Targets still contended after the immediate re-probe, i.e. the subset the
-    /// batch actually paid [`TRIM_RETRY_DELAY`] for. Zero here with `retried`
-    /// non-zero is the good case: the release edge landed before the re-probe
-    /// and no delay was charged.
+    /// Targets still contended after the immediate second attempt, for which the
+    /// batch waited [`TRIM_RETRY_DELAY`]. Zero here with a non-zero `retried` is
+    /// the good case: the locks were free in time, and the batch did not sleep.
     pub delayed: usize,
     /// Targets still contended after the final attempt. Their `cache.history`
     /// was not enforced by this run.
@@ -156,22 +146,24 @@ pub(crate) struct TrimBatchReport {
 /// Outcome of a [`Engine::gc_all`] sweep.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GcStats {
-    /// Targets whose spec no longer resolves; all their revisions were removed.
+    /// Targets whose spec does not resolve; all their revisions were removed.
     pub orphan_targets_removed: usize,
     /// Cache revisions deleted (orphan drops + history trims).
     pub revisions_removed: usize,
     /// Cache revisions retained on live targets.
     pub revisions_kept: usize,
-    /// Total bytes freed (summed from the manifests of deleted revisions).
+    /// Total bytes freed: the stored size of every blob deleted, plus the staged
+    /// entries.
     pub bytes_removed: u64,
-    /// Targets that could not be processed (resolve/delete failed). GC logs each
-    /// and keeps going — a single bad target never aborts the sweep.
+    /// Targets that could not be processed, because the resolve or the delete
+    /// failed. GC logs each and continues: one bad target never aborts the sweep.
     pub errored: usize,
-    /// Rows pruned from the shared filesystem-walk cache (stale past the TTL or
-    /// orphaned because their path no longer exists).
+    /// Rows pruned from the shared filesystem-walk cache: older than the TTL, or
+    /// for a path that does not exist.
     pub fswalk_rows_removed: usize,
-    /// Staged read-only input entries (`<home>/stage/`) reclaimed because their
-    /// content hash is no longer referenced by any surviving manifest.
+    /// Staged read-only input entries (`<home>/stage/`) removed. The sweep
+    /// removes every entry whose lock is free, because a later run stages again
+    /// what it needs.
     pub stage_entries_removed: usize,
     /// Entrypoint invocation sandboxes a killed heph left behind
     /// (`<home>/sandbox/<pkg>/__invoke/<name>/<random>` whose `.owner` lock
@@ -200,11 +192,11 @@ struct TargetOutcome {
 /// What phase 1 decided for a target; applied under its lock in phase 2.
 #[derive(Debug, Clone, Copy)]
 enum Decision {
-    /// Spec no longer resolves — drop every revision.
+    /// The spec does not resolve: drop every revision.
     Orphan,
-    /// Live target — keep its `history` newest revisions.
+    /// A live target: keep its `history` newest revisions.
     Trim(u32),
-    /// Resolution failed — leave the target untouched (counted as errored).
+    /// Resolution failed: leave the target untouched, counted as errored.
     Skip,
 }
 
@@ -219,19 +211,21 @@ pub(crate) enum GcEntry {
     /// the memory limits are in this cache, its manifest is in the memory of
     /// the process that wrote it, and no lock says that process is done.
     MaybeInUse,
-    /// Kept: it has a manifest this version does not know the name of, or
-    /// cannot decode (a newer heph's, sharing this cache). Says which and why.
+    /// Kept: it has a manifest whose name this version does not know, or that it
+    /// cannot decode. A newer heph that shares this cache writes those. The text
+    /// says which manifest and why.
     Unreadable(String),
 }
 
 impl Engine {
     /// Delete one cache revision: every blob stored under it, whether a manifest
-    /// names it or not, then its manifests. Not the ones [`GcEntry`] lists.
+    /// names it or not, then its manifests. [`GcEntry`] lists the revisions it
+    /// keeps.
     ///
     /// Shared with [`Engine::clean`]: both commands delete revisions, and only
     /// the *choice* of which ones differs. Callers must hold the addr's target
-    /// lock and this revision's write lock
-    /// (`ResultLock::try_write_revision`). Parks the thread on the cache's write queue.
+    /// lock and this revision's write lock (`ResultLock::try_write_revision`).
+    /// Parks the thread on the cache's write queue.
     pub(crate) fn gc_entry(&self, addr: &Addr, hashin: &str) -> Result<GcEntry> {
         // Listed first, so an entry stored since is never deleted unseen.
         let names = self
@@ -301,9 +295,7 @@ impl Engine {
         Ok(bytes)
     }
 
-    /// Clear all staged read-only inputs under `<home>/stage/`. Delegates to
-    /// [`hdriver_support::stage::clear_stage`] — the staging mechanism and its
-    /// teardown live together in `driver-support`. Returns
+    /// Clear all staged read-only inputs under `<home>/stage/`. Returns
     /// `(entries_removed, bytes_freed)`.
     fn gc_stage(&self) -> (usize, u64) {
         hdriver_support::stage::clear_stage(&self.home.join("stage"))
@@ -313,16 +305,15 @@ impl Engine {
     /// deleting the rest. `protect` is never deleted regardless of age. Returns
     /// `(removed, kept, bytes_freed)`.
     ///
-    /// Takes `target` as proof the caller holds `addr`'s gateway: no build of
-    /// the target can run, so none can write a fresh revision between the
-    /// enumerate that decided what to trim and the delete. The guard is held by
-    /// the caller (not acquired here) so it also covers that enumerate.
+    /// `target` is the proof that the caller holds `addr`'s target lock. While it
+    /// is held, no build of the target can write a new revision between the
+    /// listing that decided what to trim and the delete. The caller takes the
+    /// lock, not this function, so that the lock covers the listing too.
     ///
-    /// Each deletion additionally takes that revision's write lock, without
-    /// waiting. A revision something is still reading — a request riding its
-    /// artifacts, possibly a command that runs for hours — is not garbage yet:
-    /// it is skipped and counted as kept, and the next trim or `heph gc` takes
-    /// it once released.
+    /// Each deletion also takes that revision's write lock, without waiting. A
+    /// revision that a request is still reading is skipped and counted as kept.
+    /// The command that reads it can run for hours. The next trim or `heph gc`
+    /// deletes the revision once it is released.
     fn trim_addr_history(
         &self,
         target: &TargetGuard,
@@ -333,15 +324,15 @@ impl Engine {
     ) -> Result<(usize, usize, u64)> {
         let mut with_ts: Vec<(&str, i64)> = Vec::with_capacity(hashins.len());
         if keep == 0 && protect.is_none() {
-            // Every revision goes: their order is irrelevant, so skip reading
-            // each manifest just to sort them (`gc_entry` reads it anyway).
+            // Every revision goes, so their order does not matter: do not read
+            // each manifest only to sort them. `gc_entry` reads it anyway.
             with_ts.extend(hashins.iter().map(|h| (h.as_str(), 0)));
         } else {
             for hashin in hashins {
-                // A revision with no manifest sorts oldest (ts 0) so it is the
-                // first to be reclaimed. So does one whose manifest does not
-                // decode, which `gc_entry` keeps: it takes no other's place in
-                // the budget.
+                // A revision with no manifest sorts oldest (ts 0), so it is the
+                // first to be deleted. One whose manifest does not decode also
+                // sorts oldest: `gc_entry` keeps it, and it must not take the
+                // place of another revision in the budget.
                 let ts = match self.read_manifest(addr, hashin) {
                     Ok(manifest) => manifest.map_or(0, |m| m.created_at_nanos),
                     Err(e) if e.is::<UndecodableManifest>() => 0,
@@ -374,9 +365,8 @@ impl Engine {
     }
 
     /// Delete one revision under its own write lock, taken without waiting.
-    /// `Ok(None)` when it was left alone: in use, or for a reason of
-    /// [`gc_entry`](Self::gc_entry)'s. See
-    /// [`trim_addr_history`](Self::trim_addr_history).
+    /// `Ok(None)` when it was kept: it is in use, or [`gc_entry`](Self::gc_entry)
+    /// kept it. See [`trim_addr_history`](Self::trim_addr_history).
     fn gc_revision(&self, target: &TargetGuard, addr: &Addr, hashin: &str) -> Result<Option<u64>> {
         let Some(_revision) = self
             .result_lock()
@@ -401,10 +391,9 @@ impl Engine {
 
     /// The target's cached revisions, logged under `stage` when the read fails.
     ///
-    /// `None` rather than the error: every caller here turns a failure into
-    /// [`TrimOutcome::Failed`] after logging, and threading an `anyhow::Error`
-    /// through only to drop it invites a caller to propagate one instead — this is
-    /// a fire-and-forget background lane.
+    /// Returns `None` rather than the error, because every caller turns a failure
+    /// into [`TrimOutcome::Failed`]. The trim runs in the background, so no
+    /// caller may propagate an error.
     fn revisions(&self, addr: &Addr, stage: &'static str) -> Option<Vec<String>> {
         self.local_cache
             .list_target_entries(addr)
@@ -415,59 +404,45 @@ impl Engine {
     }
 
     /// Synchronous post-write trim: keep the target's `keep` newest revisions,
-    /// always preserving `written_hashin`. Runs only if `addr`'s lock is free —
-    /// returns immediately (trimming nothing) when contended, never blocking.
-    /// Fire-and-forget from the background cleaner; errors are logged, not
-    /// propagated.
+    /// and always `written_hashin`. When `addr`'s target lock is held elsewhere,
+    /// it returns at once and trims nothing. It runs on the background cleaner,
+    /// so errors are logged, not propagated.
     ///
-    /// Ordered cheapest-first, mirroring [`gc_apply`](Self::gc_apply): a single
-    /// *unlocked* revision count decides whether there is anything to do at all,
-    /// and only a target genuinely over budget pays for the write lock, the
-    /// write barrier and the per-revision manifest reads. The steady state — a
-    /// target rebuilt within its `cache.history` budget — is the common case on
-    /// every warm run, and it costs one `list_target_entries`, plus at most one
-    /// non-blocking `existence` probe, instead of a lock acquire plus one
-    /// manifest read per revision.
+    /// Like [`gc_apply`](Self::gc_apply), it first counts the revisions *without
+    /// the lock*. Only a target over its budget pays for the target lock, the
+    /// write barrier and one manifest read per revision. On a warm run most
+    /// targets are within budget. Each costs one `list_target_entries` and at
+    /// most one non-blocking `existence` probe.
     ///
-    /// The unlocked count is safe precisely because it can only *skip*: it never
-    /// deletes, so it needs no lock, and a revision that lands between the count
-    /// and the lock is reclaimed by the next write's trim or by `heph gc`. The
-    /// authoritative enumeration is re-taken under the write lock below.
+    /// The count needs no lock, because it can only *skip* the trim. A revision
+    /// that lands between the count and the lock is deleted by the trim of the
+    /// next write or by `heph gc`. The listing that decides what to delete is
+    /// taken again under the lock.
     ///
-    /// **The one revision that must not be missing from that count is our own.**
-    /// `list_target_entries` is a plain `SELECT DISTINCT` with no
-    /// [`wait_if_pending`](crate::engine::local_cache_sqlite) — unlike `exists`,
-    /// which waits — so the revision this call was handed can still be sitting in
-    /// the sqlite writer's queue and be absent here. Then `pre.len() <= keep`
-    /// fires on a target that is genuinely over budget, and the trim returns
-    /// having *never asked for the lock*: not contention, not an error, nothing to
-    /// retry, and indistinguishable in any log from a target that was legitimately
-    /// within budget. That is a systematic, every-run undercount by exactly one —
-    /// self-inflicted, unlike another writer's revision landing late. Any other
-    /// revision arriving late is somebody else's write, and the paragraph above
-    /// covers it.
+    /// **The count must include the revision this request wrote.**
+    /// `list_target_entries` is a plain `SELECT DISTINCT` that does not
+    /// [wait for queued writes](crate::engine::local_cache_sqlite), so that
+    /// revision can still be in the sqlite writer's queue and missing from the
+    /// list. The count is then one too low on every run. A target over its budget
+    /// looks like one within it, and the trim returns without asking for the
+    /// lock, with no error and nothing to retry.
     ///
-    /// So the count is *corrected* for our own write before it is trusted — with
-    /// [`existence`](LocalCache::existence), which reports the write-behind queue
-    /// rather than blocking on it. A queued-or-committed manifest counts as a
-    /// revision, and that is all the budget decision needs. Deliberately not
-    /// `exists` here: `exists` parks the caller until the sqlite writer has
-    /// drained *everything queued ahead of our entry* — at the end of a large
-    /// build, the whole remaining write backlog — and this runs on the
-    /// bookkeeping lane's one FIFO thread, whose `bg_pending` gates process exit
-    /// and whose every later trim queues behind this one. Paying that before knowing whether there is anything to delete would charge
-    /// every within-budget target for a decision it does not need. The wait stays
-    /// where it has always been, inside the lock branch, where the enumeration
-    /// that actually chooses what to delete has to be ordered against our write.
+    /// So the count is corrected with [`existence`](LocalCache::existence), which
+    /// reports a queued write without waiting for it. `exists` would park this
+    /// thread until the sqlite writer has written *everything queued before our
+    /// entry*. At the end of a large build that is the whole write backlog.
+    /// This is the one FIFO thread of the bookkeeping lane: every later trim
+    /// waits behind this one, and process exit waits for its `bg_pending`. Only
+    /// the branch that holds the lock calls `exists`, because the listing that
+    /// chooses what to delete must see our write.
     ///
-    /// Deliberately `try_lock_target` and not a blocking `lock_target`: the lock is a
-    /// cross-process `flock`, so a blocking acquire can wait on another `heph`
-    /// arbitrarily long — on the bookkeeping lane's one FIFO thread (sandbox
-    /// removals have their own lane, `sandbox_cleaner::Lane::Reclaim`), on the
-    /// path that gates exit, and with no runtime to await the async
-    /// `lock_target` on anyway. A skip is recoverable; an unbounded stall
-    /// of every trim queued behind it, and of exit, is not. [`Engine::run_trim_batch_with_delay`] hedges
-    /// the skip instead, with one immediate re-probe and one delayed retry.
+    /// It calls `try_lock_target` and not `lock_target` for the same reason. The
+    /// lock is a cross-process `flock`, so another `heph` could make this thread
+    /// wait for any length of time. There is also no runtime here to await the
+    /// async `lock_target` on. A skipped trim can be made up later, but such a
+    /// wait would stop every later trim and process exit.
+    /// [`Engine::run_trim_batch_with_delay`] tries a skipped trim again: once at
+    /// once, and once after a delay.
     pub(crate) fn try_trim_after_write(
         &self,
         addr: &Addr,
@@ -477,9 +452,8 @@ impl Engine {
         let Some(pre) = self.revisions(addr, "pre-count") else {
             return TrimOutcome::Failed;
         };
-        // Correct the count for our own write only when it cannot already see it.
-        // When it can, there is nothing to ask about and a warm run pays a `Vec`
-        // scan rather than a cache round-trip.
+        // Probe for our own write only when the listing does not have it. A warm
+        // run then usually pays a `Vec` scan, not a cache round-trip.
         let count = if pre.iter().any(|h| h == written_hashin) {
             pre.len()
         } else {
@@ -487,14 +461,12 @@ impl Engine {
                 .local_cache
                 .existence(addr, written_hashin, MANIFEST_CURRENT)
             {
-                // Queued or committed, the revision exists as far as a budget
-                // decision is concerned. `Queued` is dropped without awaiting: it
-                // is the answer, not something to wait on.
+                // A queued revision counts against the budget like a committed
+                // one, so the pending write is not awaited.
                 Ok(Existence::Queued(_) | Existence::Committed(true)) => pre.len() + 1,
-                // Neither queued nor committed: the write we were handed never
-                // landed (the writer thread is gone, or it dropped an oversized
-                // entry). Say so rather than silently trimming to a count that is
-                // missing a revision — the silence is the bug this guards.
+                // Neither queued nor committed: the write never landed. The writer
+                // thread is gone, or it dropped an oversized entry. Log it, since
+                // the count is then missing a revision and nothing else shows it.
                 Ok(Existence::Committed(false)) => {
                     tracing::debug!(
                         %addr,
@@ -509,24 +481,23 @@ impl Engine {
                 }
             }
         };
-        // Undercount by another writer is safe (see above): a target at exactly
-        // `keep` has nothing to delete anyway. `Settled`, not `Contended` — the
-        // lock was never asked for, so there is nothing for a retry to win.
+        // Missing a revision of another writer is safe (see above). The outcome is
+        // `Settled`, not `Contended`: nothing asked for the lock, so a retry has
+        // nothing to gain.
         if count as u32 <= keep {
             return TrimOutcome::SETTLED_NOTHING;
         }
 
         match self.result_lock().try_lock_target(addr) {
             Ok(Some(guard)) => {
-                // Barrier, here and not above: the enumeration that decides *what
-                // to delete* must observe our write, and this is the one path that
-                // deletes. `exists` is the read that waits —
-                // `LocalCacheSQLite::exists` calls `wait_if_pending` on this key,
-                // `LocalCacheSpill::exists` evaluates its sqlite primary first, and
-                // `LocalCacheMem::writer` invalidates rather than populates, so the
-                // mem tier cannot answer from a stale resident entry. Each of those
-                // three is pinned by its own test; without them this is not a
-                // barrier at all, and the failure is silent.
+                // The write barrier: the listing below decides *what to delete*, so
+                // it must see our write. `exists` waits for it, because of three
+                // properties, each with its own test. Without any one of them this
+                // is not a barrier, and nothing reports it:
+                // - `LocalCacheSQLite::exists` calls `wait_if_pending` on this key.
+                // - `LocalCacheSpill::exists` asks its sqlite primary first.
+                // - `LocalCacheMem::writer` invalidates and does not populate, so
+                //   the memory tier cannot answer from a stale entry.
                 if let Err(e) = self
                     .local_cache
                     .exists(addr, written_hashin, MANIFEST_CURRENT)
@@ -534,8 +505,8 @@ impl Engine {
                     tracing::debug!(error = %format!("{e:#}"), %addr, "post-write gc barrier");
                     return TrimOutcome::Failed;
                 }
-                // Re-listed under the lock: authoritative, and it may have grown
-                // since the unlocked pre-count above.
+                // Listed again under the lock: there may be more revisions than
+                // the count above saw.
                 let Some(hashins) = self.revisions(addr, "locked") else {
                     return TrimOutcome::Failed;
                 };
@@ -547,12 +518,12 @@ impl Engine {
                     }
                 }
             }
-            // Contended — another request or process holds the lock. Skip
-            // without blocking, but say so: a silent skip here is exactly how
-            // `cache.history` went unenforced for so long. `debug`, not `warn`,
-            // because a concurrent build of the same target is ordinary and this
-            // fires per addr; the caller retries once, and anything it still
-            // cannot take is reclaimed by the next write's trim or by `heph gc`.
+            // Another request or process holds the lock. Skip without waiting, but
+            // log it: without the log, nobody sees that `cache.history` is not
+            // enforced. The level is `debug`, because a concurrent build of the
+            // same target is ordinary and this fires per addr. The caller tries
+            // again. What it still cannot lock is left to the trim of the next
+            // write or to `heph gc`.
             Ok(None) => {
                 tracing::debug!(%addr, "post-write gc contended");
                 TrimOutcome::Contended
@@ -564,29 +535,26 @@ impl Engine {
         }
     }
 
-    /// Drain one request's batch of deferred post-write trims.
+    /// Run one request's batch of deferred post-write trims.
     ///
-    /// Runs on the background cleaner thread, from `DeferredTrims::drop`. Three
-    /// bounded attempts per target and **at most one sleep for the whole batch**:
+    /// Runs on the background cleaner thread, from `DeferredTrims::drop`. Each
+    /// target gets at most three attempts, and **the whole batch sleeps at most
+    /// once**:
     ///
-    /// 1. one pass over the batch;
-    /// 2. an *immediate* re-probe of whatever came back contended — free, and
-    ///    it wins whenever the release edge (see [`TRIM_RETRY_DELAY`]) landed
-    ///    between the two probes;
-    /// 3. only if that still loses: sleep once, and try that subset a final
-    ///    time.
+    /// 1. One pass over the batch.
+    /// 2. An *immediate* second attempt on the contended targets. It succeeds
+    ///    when the lock was released since the first (see [`TRIM_RETRY_DELAY`]).
+    /// 3. For the targets still contended: one sleep, then a last attempt.
     ///
-    /// Never a loop, and never a blocking `write`: either would trade a
-    /// recoverable skip for an unbounded stall of the bookkeeping lane, which
-    /// gates process exit. The same job then deletes superseded blobs, which
-    /// does loop and waits for its deletes to commit: what bounds that, and
-    /// what stops it, is [`Engine::reclaim_superseded`]'s to say.
+    /// It never loops and never waits for a lock. Either could stall the
+    /// bookkeeping lane without limit, and process exit waits for that lane. A
+    /// skipped trim can be made up later. The same job then deletes superseded
+    /// blobs, which does loop and waits for its deletes to commit.
+    /// [`Engine::reclaim_superseded`] says what bounds and stops that.
     ///
-    /// `delay` is [`TRIM_RETRY_DELAY`] in production, carried in by the request
-    /// (`DeferredTrims::retry_delay_nanos`) rather than read from the constant
-    /// here — so a test can widen the window it has to release a guard in instead
-    /// of racing 25ms on a loaded runner. A flaky test here gets quarantined, and
-    /// then the retry has no coverage at all.
+    /// `delay` is [`TRIM_RETRY_DELAY`] in production. The request carries it
+    /// (`DeferredTrims::retry_delay_nanos`), so that a test can set a longer one
+    /// and does not have to release a guard within 25ms on a loaded runner.
     pub(crate) fn run_trim_batch_with_delay(
         &self,
         trims: impl IntoIterator<Item = (Addr, u32, String)>,
@@ -594,31 +562,25 @@ impl Engine {
     ) -> TrimBatchReport {
         let mut report = TrimBatchReport::default();
 
-        // Nothing to flush before the first pass: the release edge is the
-        // memoizer's abort cascade, which this thread cannot force and does
-        // not need to — see [`TRIM_RETRY_DELAY`]. The passes below are what
-        // absorb its being asynchronous to us.
+        // The locks that block a trim are released on other threads, which this
+        // one cannot hurry (see [`TRIM_RETRY_DELAY`]). So there are several passes.
 
-        // Consumed lazily; the `Vec` is allocated only if something is contended
-        // and is *moved* into, never cloned into. Not pre-sized: the expected
-        // subset is a straggler or two, and reserving the whole batch would cost
-        // the full footprint on every run with a single one.
+        // Not pre-sized: usually one or two trims are contended, if any, and room
+        // for the whole batch would be wasted on them.
         let mut contended: Vec<(Addr, u32, String)> = Vec::new();
         for trim in trims {
             report.batch += 1;
             self.attempt_trim(trim, &mut report, &mut contended);
         }
         if contended.is_empty() {
-            // The overwhelmingly common case: no retry, and so no sleep. The
-            // delay is charged only to a run that actually lost a lock.
+            // The common case: no retry, and so no sleep.
             return report;
         }
         report.retried = contended.len();
 
-        // Re-probe *before* sleeping. The release edge is asynchronous to this
-        // thread (see above), so a guard whose owner was torn down during the
-        // first pass may already be free. One non-blocking `flock` per
-        // contended addr to find out is a good trade against sleeping 25ms.
+        // Try again *before* sleeping: a lock may have been released during the
+        // first pass. One non-blocking `flock` per contended addr costs much less
+        // than a sleep of 25ms.
         let mut delayed: Vec<(Addr, u32, String)> = Vec::new();
         for trim in contended {
             self.attempt_trim(trim, &mut report, &mut delayed);
@@ -628,8 +590,7 @@ impl Engine {
         }
         report.delayed = delayed.len();
 
-        // A slower release edge, then: give it one bounded wait and a final
-        // attempt.
+        // Some locks take longer to be released: wait once, then try a last time.
         std::thread::sleep(delay);
 
         for (addr, keep, hashin) in delayed {
@@ -640,10 +601,10 @@ impl Engine {
                 }
                 TrimOutcome::Contended => {
                     report.still_contended += 1;
-                    // Only worth printing when it is *not* us: `holder_pid`
-                    // reports whoever holds the gateway or last held it, and this
-                    // process stamps it on its own acquires, so our own pid here
-                    // is the uninformative default rather than a finding.
+                    // Our own pid is not logged, because it says nothing about who
+                    // holds the lock now: `holder_pid` reports the process that
+                    // holds the target lock or last held it, and this process
+                    // stamps its pid on each of its own acquires.
                     let holder = self.result_lock().holder_pid(&addr);
                     tracing::debug!(
                         %addr,
@@ -658,10 +619,8 @@ impl Engine {
         report
     }
 
-    /// One attempt, folding a settled or failed outcome into `report` and
-    /// moving a contended one onto `again` for the next pass — moved, not
-    /// cloned, so a batch that never contends allocates nothing beyond the
-    /// (empty) `Vec`.
+    /// One attempt. It adds a settled or failed outcome to `report`, and moves a
+    /// contended trim to `again` for the next pass.
     fn attempt_trim(
         &self,
         trim: (Addr, u32, String),
@@ -678,13 +637,13 @@ impl Engine {
         }
     }
 
-    /// One trim with its panic contained.
+    /// One trim, with its panic caught.
     ///
-    /// The cleaner's own `catch_unwind` wraps the whole job, so an uncontained
-    /// panic here would discard every trim after it with nothing to say which
-    /// one it was. A panicked trim reports [`TrimOutcome::Failed`], never
-    /// `Contended` — retrying it would only panic again, and charge the whole
-    /// batch the delay for the privilege.
+    /// The cleaner's own `catch_unwind` wraps the whole job. If a panic reached
+    /// it, every later trim would be lost, and nothing would say which trim
+    /// panicked. A trim that panics reports [`TrimOutcome::Failed`], never
+    /// `Contended`: a retry would only panic again, after the whole batch has
+    /// waited for the delay.
     fn trim_contained(&self, addr: &Addr, keep: u32, hashin: &str) -> TrimOutcome {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.try_trim_after_write(addr, keep, hashin)
@@ -699,23 +658,22 @@ impl Engine {
 
     /// Sweep the whole local cache in two phases.
     ///
-    /// **Phase 1 (resolve)** decides each target's fate — `Orphan` (spec no
-    /// longer resolves), `Trim(history)`, or `Skip` (resolution failed) — under a
-    /// *single shared* request state. Resolution executes shared, uncacheable
-    /// deps (e.g. `_golist`, `go.mod`); memoizing across the whole sweep runs
-    /// each a handful of times instead of once per dependent target — otherwise
-    /// GC would re-create the very (tmp-keyed) revisions it is trying to reclaim.
-    /// The read guards resolution takes live in that request state and are
+    /// **Phase 1 (resolve)** makes one [`Decision`] per target, all under *one
+    /// shared* request state. Resolution executes shared deps that are not
+    /// cacheable (e.g. `_golist`, `go.mod`). The shared state memoizes them, so
+    /// each runs a few times and not once per dependent target. Otherwise GC
+    /// would create again the revisions (with tmp keys) that it wants to delete.
+    /// The read guards that resolution takes live in that request state, and are
     /// released when it drops at the end of phase 1.
     ///
-    /// **Phase 2 (apply)** acquires each target's target lock and trims/deletes revisions not being read.
-    /// It does *no* resolution and holds no request state, so a per-addr write
-    /// lock can never invert against a read lock the sweep still holds (the
-    /// deadlock that a one-state sweep would hit). Targets are independent
-    /// (distinct addrs → distinct locks) and processed with bounded concurrency.
+    /// **Phase 2 (apply)** takes the target lock of each target and deletes the
+    /// revisions that must go and that nobody is reading. It resolves *nothing*
+    /// and does not hold the state of phase 1, so it can never wait for a read
+    /// lock that the sweep itself holds, which would be a deadlock. Targets have
+    /// distinct locks, so they are processed concurrently, up to a limit.
     ///
-    /// A per-target failure is logged and counted (`GcStats::errored`), never
-    /// aborts the sweep, and every task is joined before the next step.
+    /// A failure on one target is logged and counted (`GcStats::errored`), and
+    /// never aborts the sweep. Every task is joined before the next step.
     pub async fn gc_all(self: Arc<Self>, rs: Arc<RequestState>) -> Result<GcStats> {
         let decisions = Arc::clone(&self).gc_resolve_decisions(&rs).await;
 
@@ -731,9 +689,9 @@ impl Engine {
         let applied = decisions.into_iter().filter(|(_, decision)| {
             let skip = matches!(decision, Decision::Skip);
             if skip {
-                // Skipped target: count already recorded; advance the explored
-                // count without taking its lock. Emitted as the sweep reaches
-                // it, so the events keep the decisions' order.
+                // The target is already counted as errored: only advance the
+                // explored count. Emitted when the sweep reaches the target, so
+                // the events keep the order of the decisions.
                 emit_target_swept(&rs, 0, 0);
             }
             !skip
@@ -764,8 +722,8 @@ impl Engine {
         )
         .await;
 
-        // One pass at a time, whatever the fan-out: each hold keeps every
-        // resolution on this home waiting.
+        // One pass at a time, whatever the fan-out: while a pass holds its lock,
+        // every resolution on this home waits.
         if !superseded.is_empty() {
             let engine = Arc::clone(&self);
             let ctoken = rs.ctoken().clone();
@@ -788,9 +746,9 @@ impl Engine {
             stats.errored += reclaimed.failed;
         }
 
-        // Prune the shared filesystem-walk cache: drop rows untouched past the
-        // TTL and rows whose path no longer exists. Best-effort — a prune failure
-        // never fails the artifact GC.
+        // Prune the shared filesystem-walk cache: drop rows untouched for longer
+        // than the TTL, and rows whose path does not exist. A failure here never
+        // fails the artifact GC.
         let walker = self.walker.clone();
         match hcore::blocking::run(move || walker.prune(hwalk::cached_walker::DEFAULT_TTL, true))
             .await
@@ -799,8 +757,8 @@ impl Engine {
             Err(e) => tracing::warn!(error = %format!("{e:#}"), "fswalk prune failed"),
         }
 
-        // Clear staged read-only inputs — a pure cache, re-materialized on
-        // demand — respecting each entry's advisory lock.
+        // Clear the staged read-only inputs. They are only a cache: a later run
+        // stages again what it needs. An entry whose lock is held is kept.
         let engine = Arc::clone(&self);
         let (stage_removed, stage_bytes) = hcore::blocking::run(move || engine.gc_stage()).await;
         stats.stage_entries_removed = stage_removed;
@@ -877,10 +835,10 @@ impl Engine {
     }
 
     /// Phase 1: resolve every cached target's [`Decision`] under one shared,
-    /// memoizing request state, with bounded concurrency. Resolution failures
-    /// become [`Decision::Skip`] (logged), never aborting. The shared state — and
-    /// every read lock resolution took — is dropped before this returns, so phase
-    /// 2's write locks are safe.
+    /// memoizing request state, with bounded concurrency. A resolution failure is
+    /// logged and becomes [`Decision::Skip`]; it never aborts the sweep. The
+    /// shared state, with every read lock that resolution took, is dropped before
+    /// this returns, so phase 2 can take write locks.
     async fn gc_resolve_decisions(
         self: Arc<Self>,
         rs: &Arc<RequestState>,
@@ -908,8 +866,7 @@ impl Engine {
             },
             |joined| match joined {
                 Ok(entry) => decisions.push(entry),
-                // Logged and dropped — the target is simply left untouched in
-                // phase 2.
+                // Phase 2 leaves this target untouched.
                 Err(join_err) => {
                     tracing::warn!(error = %join_err, "gc: resolve task panicked, skipping target")
                 }
@@ -918,26 +875,24 @@ impl Engine {
         .await;
 
         decisions
-        // `resolve_rs` drops here → releases every read lock resolution took.
+        // `resolve_rs` drops here, which releases every read lock resolution took.
     }
 
-    /// The request state a sweep resolves targets under before it takes any
-    /// write lock — gc's phase 1, `clean`'s graph selection, the failure-slot
-    /// sweep. Private to the sweep (no fail-fast, no approval), sharing the
-    /// caller's event sink and background-work counter.
+    /// The request state under which a sweep resolves targets before it takes any
+    /// write lock. Phase 1 of gc, the graph selection of `clean` and the
+    /// failure-slot sweep use it. It is private to the sweep (no fail-fast, no
+    /// approval), and shares the caller's event sink and background-work counter.
     ///
-    /// **It exists to avoid a deadlock, and only works if the caller drops it
-    /// before deleting.** Resolving executes shared deps, and each execution
-    /// leaves a riding *read* lock in the state that performed it, released
-    /// only when that state drops. A delete takes the addr's *write* lock. Do
-    /// both on one state and a target whose read the resolution still holds
-    /// deadlocks against its own write. So: resolve under this state, drop it,
-    /// then delete.
+    /// **It avoids a deadlock, but only if the caller drops it before
+    /// deleting.** Resolving executes shared deps. Each execution leaves a *read*
+    /// lock in the state that performed it, released only when that state drops.
+    /// A delete takes the *write* lock. With one state for both, the delete would
+    /// wait for a read lock that its own state holds.
     ///
-    /// It also suppresses deferred trims. The executions resolution performs
-    /// would otherwise record post-write trims that fire when this state drops
-    /// — concurrently with the write locks the sweep then takes. The sweep is
-    /// the authoritative trim; it does not need a second one racing it.
+    /// It also suppresses deferred trims. The executions of the resolution would
+    /// otherwise record post-write trims, which would run when this state drops
+    /// and compete with the sweep for the same locks. The sweep trims every
+    /// target itself.
     pub(super) fn sweep_resolve_state(self: &Arc<Self>, rs: &RequestState) -> Arc<RequestState> {
         let resolve_rs = self.new_state_full(
             false,
@@ -1039,19 +994,17 @@ impl Engine {
 
     /// Phase 2: apply a resolved [`Decision`].
     ///
-    /// First does a *cheap, unlocked* revision count. A target that is already
-    /// within budget — a live target with `count <= history`, or an orphan with
-    /// no entries — has nothing to delete, so it is returned without ever taking
-    /// the per-addr write lock. That lock's file open/`unlink`/close churn is the
-    /// dominant cost of a steady-state sweep (profiled ~31% of gc CPU when
-    /// nothing was freed), so skipping it for already-clean targets is the big
-    /// lever. The skip is race-safe: skipping deletes nothing, so no lock is
-    /// needed; a revision a build adds after the check is reclaimed next sweep.
+    /// It first counts the revisions *without the lock*. A live target with
+    /// `count <= history`, or an orphan with no entries, has nothing to delete,
+    /// so it returns without taking the target lock. Otherwise the open, `unlink`
+    /// and close of that lock's file would be the largest cost of a sweep that
+    /// frees nothing: about 31% of its CPU in a profile. The skip needs no lock,
+    /// because it deletes nothing. The next sweep deletes a revision that a build
+    /// adds after the count.
     ///
-    /// Only when work is actually needed is the write lock acquired
-    /// (`acquire_with_notice` surfaces a contended lock as a TUI notice) and the
-    /// entry set re-listed under it (authoritative — it may have changed since
-    /// the unlocked pre-check).
+    /// Otherwise it takes the target lock (`acquire_with_notice` shows a
+    /// contended lock as a TUI notice) and lists the entries again, because they
+    /// may have changed since the count.
     async fn gc_apply(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -1068,7 +1021,6 @@ impl Engine {
             Decision::Skip => false,
         };
         if !needs_lock {
-            // Nothing to delete — retained as-is, no lock taken.
             let kept = if matches!(decision, Decision::Orphan) {
                 0
             } else {
@@ -1095,20 +1047,18 @@ impl Engine {
             .list_target_entries(addr)
             .with_context(|| format!("gc: list entries for {addr}"))?;
 
-        // Everything below deletes, and `LocalCache::delete` parks the calling
-        // thread until the sqlite writer thread commits its batch. `gc_apply` is a
-        // plain `tokio::spawn`ed task and phase 2 runs `fan_out` of them at
-        // once, so parking here parks that many runtime workers on a batch commit —
-        // taking the reactor, the timer wheel and the TUI with them. Onto the
-        // blocking pool, where parking a thread is the contract. The write guard
-        // moves in with the job so the lock still spans every delete it covers.
+        // The deletes below run on the blocking pool. `LocalCache::delete` parks
+        // its thread until the sqlite writer commits the batch, and phase 2 runs
+        // `fan_out` of these tasks at once. On the runtime's workers, that would
+        // stall the reactor, the timers and the TUI. The target guard moves into
+        // the job, so the lock covers every delete.
         let engine = Arc::clone(&self);
         let addr_owned = addr.clone();
         match decision {
             Decision::Orphan => {
-                // Every revision goes — except one still being read, which
-                // `trim_addr_history` keeps (see there). The target counts as an
-                // orphan removed only once nothing of it is left.
+                // Every revision goes, except one that `trim_addr_history` keeps,
+                // such as one still being read. The target counts as a removed
+                // orphan only when nothing of it is left.
                 let (removed, kept, bytes) = hcore::blocking::run(move || {
                     engine
                         .trim_addr_history(&guard, &addr_owned, &hashins, 0, None)
@@ -1142,10 +1092,10 @@ impl Engine {
     }
 }
 
-/// Fold one finished phase-2 task into `stats`. Per-target errors (and task
-/// panics) are logged and counted, never propagated, so the sweep continues.
-/// Emits one `GcTargetSwept` per target so the TUI's "targets explored" count
-/// advances even for failures.
+/// Add one finished phase-2 task to `stats`. An error or a panic of one target
+/// is logged and counted, never propagated, so the sweep continues. Emits one
+/// `GcTargetSwept` per target, failed ones too, so that the TUI's "targets
+/// explored" count advances.
 fn fold_gc_outcome(
     joined: std::result::Result<(Addr, Result<TargetOutcome>), tokio::task::JoinError>,
     rs: &RequestState,
@@ -1167,7 +1117,6 @@ fn fold_gc_outcome(
             emit_target_swept(rs, 0, 0);
         }
         Err(join_err) => {
-            // A panicked task must not take down the sweep.
             tracing::warn!(error = %join_err, "gc: target task panicked, continuing");
             stats.errored += 1;
         }
@@ -1178,18 +1127,18 @@ fn fold_gc_outcome(
 /// flight, and hand each finished task's join result to `fold` as it
 /// completes. Returns once every task has been joined.
 ///
-/// Every sweep (gc's two phases, `clean`, the failure-slot sweep) fans out
-/// through this. Two properties they rely on:
+/// Every sweep (gc's two phases, `clean`, the failure-slot sweep) uses this, and
+/// relies on two properties:
 ///
 /// - **Backpressure.** Before each spawn it waits for a slot, so a source that
-///   yields far faster than the tasks finish — a big cache's enumeration, a
-///   big graph — never queues the whole selection. `items` is pulled one at a
-///   time: an item is pulled, then held until a slot is free for it, so at
-///   most one item waits outside the set. A `limit` of 0 runs one at a time.
+///   yields faster than the tasks finish, such as the listing of a big cache,
+///   never queues the whole selection. It pulls one item from `items` and holds
+///   it until a slot is free, so at most one item waits outside the set. A
+///   `limit` of 0 runs one at a time.
 /// - **Abort on drop.** The tasks live in a [`JoinSet`], so dropping this
-///   future (a cancelled command) aborts every task still waiting at an
-///   await. Detaching them instead — `buffer_unordered` over spawned handles —
-///   would let a dropped sweep go on deleting.
+///   future (a cancelled command) aborts every task that is waiting at an
+///   await. With detached tasks, such as `buffer_unordered` over spawned
+///   handles, a dropped sweep would continue to delete.
 ///
 /// A task that panics reaches `fold` as an `Err`; the others keep going.
 pub(super) async fn bounded_join<I, T, Fut>(
@@ -1268,8 +1217,8 @@ fn cache_db_event(report: &CompactReport) -> BuildEventKind {
             )
         }
     };
-    // Steps that failed after the pages moved ride along with the action's
-    // own detail; they never turn the pass into a failure.
+    // Steps that failed after the pages moved are added to the action's own
+    // detail. They never turn the pass into a failure.
     let detail = match (detail, report.notes.is_empty()) {
         (detail, true) => detail,
         (None, false) => Some(report.notes.join("; ")),
@@ -1365,30 +1314,25 @@ mod tests {
         (Arc::new(engine), dir)
     }
 
-    /// A cache that reproduces the one asymmetry the post-write trim depends on,
-    /// deterministically.
+    /// A cache that reproduces, deterministically, a difference that the
+    /// post-write trim must handle.
     ///
-    /// On the real sqlite backend `exists` waits for an in-flight write of its key
-    /// (`PendingTracker::wait_if_pending`) and `list_target_entries` — a plain
-    /// `SELECT DISTINCT hashin` — does not. So a revision whose manifest write is
-    /// still queued is *invisible to an enumeration and visible to a barrier*, and
-    /// nothing in a CI log distinguishes a trim that skipped because of that from
-    /// a trim that skipped because the target really was within budget.
+    /// On the real sqlite backend `exists` waits for a queued write of its key
+    /// (`PendingTracker::wait_if_pending`). `list_target_entries`, a plain
+    /// `SELECT DISTINCT hashin`, does not. So a listing does not see a revision
+    /// whose manifest write is still queued, but `exists` does.
     ///
-    /// `queued` names such revisions: each is filtered out of every enumeration
-    /// until an `exists` on its manifest clears it, exactly as a real
-    /// `wait_if_pending` would, and is reported by `existence` as
-    /// [`Existence::Queued`] — the non-blocking answer the budget decision uses.
-    /// Everything else is forwarded to a genuine sqlite cache, so the trim under
-    /// test is running against the real backend.
+    /// `queued` names such revisions. Every listing leaves them out until an
+    /// `exists` on the manifest clears them, as a real `wait_if_pending` would.
+    /// `existence` reports them as [`Existence::Queued`], the non-blocking answer
+    /// that the budget decision uses. Everything else is forwarded to a real
+    /// sqlite cache.
     ///
-    /// The *asymmetry itself* — that the real `exists` waits and the real
-    /// `list_target_entries` does not — is not taken on trust from this double.
-    /// It is pinned directly against `LocalCacheSQLite` by
-    /// `queued_write_is_invisible_to_list_target_entries_and_awaited_by_exists`,
-    /// and against the tiers above it by `LocalCacheMem` /  `LocalCacheSpill`'s
-    /// own delegation tests. Without those, a double like this one would be free
-    /// to assert a property the backend had stopped having.
+    /// Other tests check that the real caches differ in this way:
+    /// `queued_write_is_invisible_to_list_target_entries_and_awaited_by_exists`
+    /// for `LocalCacheSQLite`, and the delegation tests of `LocalCacheMem` and
+    /// `LocalCacheSpill` for the tiers above it. Without them, this double could
+    /// model a property that the backend does not have.
     struct QueuedWriteCache {
         inner: Arc<dyn LocalCache>,
         /// `(addr, hashin)` of every revision whose write is "in flight".
@@ -1397,12 +1341,13 @@ mod tests {
     }
 
     impl QueuedWriteCache {
-        /// Hide `hashin` from enumerations until it is barriered.
+        /// Hide `hashin` from listings until an `exists` on its manifest.
         ///
-        /// Consumed by *any* `exists` on that manifest — including the one inside
-        /// `write_revision` and the one inside `present`. So setup writes must
-        /// happen before `queue`, and `present` probes after any `barrier_reads`
-        /// assertion, or the test silently stops testing anything.
+        /// *Any* `exists` on that manifest clears it, also the one inside
+        /// `write_revision` and the one inside `present`. So a test must do its
+        /// setup writes before `queue`, and call `present` after its
+        /// `barrier_reads` assertions. Otherwise it passes without testing
+        /// anything.
         fn queue(&self, addr: &Addr, hashin: &str) {
             self.queued
                 .lock()
@@ -1441,8 +1386,8 @@ mod tests {
         ) -> anyhow::Result<Box<dyn EntryWriter>> {
             self.inner.writer(addr, hashin, name)
         }
-        // The in-flight revision is one this version wrote, so its manifest —
-        // and the post-write barrier's key — is `MANIFEST_CURRENT`.
+        // This version wrote the in-flight revision, so its manifest is named
+        // `MANIFEST_CURRENT`. That is also the key of the post-write barrier.
         fn exists(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<bool> {
             if name == MANIFEST_CURRENT {
                 self.barrier_reads.fetch_add(1, Ordering::SeqCst);
@@ -1453,20 +1398,18 @@ mod tests {
             self.inner.exists(addr, hashin, name)
         }
         fn existence(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<Existence> {
-            // Reports the queue, never waits on it, and never clears it — the
-            // whole point of `existence` is that it settles nothing.
+            // Like the real `existence`, this reports the queue. It never waits
+            // for it and never clears it.
             if name == MANIFEST_CURRENT && self.is_queued(addr, hashin) {
                 return Ok(Existence::Queued(PendingWrite::new(std::future::ready(()))));
             }
             self.inner.existence(addr, hashin, name)
         }
-        /// Mirrors *this* layer's `exists`, as the trait requires — not
-        /// `inner`'s. The bytes really are in the sqlite cache underneath (the
-        /// writes are forwarded), so a blind delegation would answer `true` for
-        /// a revision this double is pretending is still in flight, and the
-        /// asymmetry the double exists to model would only hold for `exists`
-        /// and `existence`. Committed-only, so no `land` and no
-        /// `barrier_reads`: this settles nothing and waits for nothing.
+        /// Answers for *this* layer, as the trait requires, not for `inner`. The
+        /// bytes are already in the sqlite cache underneath, because the writes
+        /// are forwarded. So `inner` would answer `true` for a revision that this
+        /// double reports as in flight. This waits for nothing, so it calls no
+        /// `land` and does not count as a barrier read.
         fn exists_committed(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<bool> {
             if name == MANIFEST_CURRENT && self.is_queued(addr, hashin) {
                 return Ok(false);
@@ -1545,16 +1488,15 @@ mod tests {
         .expect("engine");
         let barrier_reads = Arc::new(AtomicUsize::new(0));
         let manifest_reads = Arc::new(AtomicUsize::new(0));
-        // Counts the two cache round-trips the post-write trim must not make
-        // when the target is already inside its history budget: the write
-        // barrier (`exists` on the manifest key) and the per-revision recency
-        // reads (`reader` on the manifest key, one per revision). Everything
-        // else is forwarded verbatim to the real backend, so the target under
-        // test is a genuine sqlite cache rather than a stub.
+        // Counts the two kinds of cache round-trip that the post-write trim must
+        // not make for a target within its history budget. One is the write
+        // barrier (`exists` on the manifest key). The other is the read of each
+        // revision's age (`reader` on the manifest key). Everything else is
+        // forwarded to the real sqlite cache.
         //
         // Reads count every manifest name, misses included: a probe of a v1
         // manifest that is not there is still a round-trip. The barrier is on
-        // `MANIFEST_CURRENT`, the name of the revision this version just wrote.
+        // `MANIFEST_CURRENT`, the manifest name that this version writes.
         engine.local_cache = Arc::new(
             ForwardingCache::new(Arc::clone(&engine.local_cache))
                 .on_reader({
@@ -1645,10 +1587,9 @@ mod tests {
         assert!(present(&engine, &a, "old"), "protected revision survives");
     }
 
-    /// A revision something is still reading — another command riding its
-    /// artifacts — is not garbage yet: the trim keeps it and takes the rest,
-    /// instead of either deleting it from under the reader or giving up on the
-    /// whole target.
+    /// The trim keeps a revision that another command is still reading, and
+    /// deletes the others. It must neither delete it under the reader nor give up
+    /// on the whole target.
     #[tokio::test]
     async fn trim_keeps_a_revision_that_is_being_read() {
         let (engine, _dir) = test_engine();
@@ -1725,10 +1666,9 @@ mod tests {
         assert!(present(&engine, &a, "h2"));
     }
 
-    /// The no-op case — a target rebuilt while still inside its history budget —
-    /// must cost exactly one unlocked enumeration. No write barrier, no manifest
-    /// recency reads: those only exist to decide *what* to delete, and there is
-    /// nothing to delete.
+    /// A target within its history budget must cost exactly one listing without
+    /// the lock. The write barrier and the manifest reads only help to decide
+    /// *what* to delete, and here there is nothing to delete.
     #[tokio::test]
     async fn try_trim_after_write_skips_reads_when_within_budget() {
         let (engine, barrier_reads, manifest_reads, _dir) = test_engine_counting();
@@ -1739,9 +1679,9 @@ mod tests {
         barrier_reads.store(0, Ordering::SeqCst);
         manifest_reads.store(0, Ordering::SeqCst);
 
-        // 2 revisions, history 2 → within budget, nothing to trim. `Settled`,
-        // not `Contended`: the lock was never asked for, so a retry has nothing
-        // to win and must not be charged the delay for it.
+        // 2 revisions, history 2: within budget. `Settled`, not `Contended`,
+        // because nothing asked for the lock, and the batch must not wait to
+        // retry this target.
         assert_eq!(
             engine.try_trim_after_write(&a, 2, "h2"),
             TrimOutcome::SETTLED_NOTHING,
@@ -1761,13 +1701,11 @@ mod tests {
         assert!(present(&engine, &a, "h2"));
     }
 
-    /// The mirror of the above: over budget, the trim *does* pay for the
-    /// per-revision recency reads. Without this the skip assertion could pass on a
-    /// trim that had stopped working entirely.
+    /// Over budget, the trim *does* read the manifest of each revision. Without
+    /// this test, the one above would also pass on a trim that never works.
     ///
-    /// Still no barrier read: setup barriered its own writes, so the pre-count
-    /// already contains `h2` and there is nothing to order against. The case that
-    /// *does* barrier is the test below.
+    /// The setup waited for its own writes, so the count already contains `h2`.
+    /// The test below covers a write that is still queued.
     #[tokio::test]
     async fn try_trim_after_write_reads_manifests_when_over_budget() {
         let (engine, barrier_reads, manifest_reads, _dir) = test_engine_counting();
@@ -1794,37 +1732,31 @@ mod tests {
         assert!(!present(&engine, &a, "h1"), "stale revision trimmed");
     }
 
-    /// **A pre-count that cannot see its own revision must not be believed.**
+    /// The count must include the revision this request wrote, even while its
+    /// write is queued.
     ///
-    /// `list_target_entries` is a plain `SELECT DISTINCT` with no
-    /// `wait_if_pending` — unlike `exists`, which waits — so the revision this
-    /// trim was handed can still be queued in the sqlite writer and absent from
-    /// the count. Then `pre.len() <= keep` fires on a target that is genuinely
-    /// over budget and the trim returns having never asked for the lock: not
-    /// `Contended`, so #222's retry deliberately never revisits it ("the lock was
-    /// never asked for, so there is nothing for a retry to win" — true for a
-    /// within-budget target, false for a stale count). `cache.history` silently
-    /// goes unenforced for the run, and the log is identical to the legitimate
-    /// case.
+    /// `list_target_entries` does not wait for queued writes, so it can miss that
+    /// revision. Without the `existence` correction, a target over its budget then
+    /// looks like one within it. The trim returns without asking for the lock, so
+    /// the outcome is not `Contended` and no retry follows. `cache.history` is not
+    /// enforced for the run, and nothing in the log shows it.
     ///
-    /// Constructed, not raced: [`QueuedWriteCache`] hides `h2` from every
-    /// enumeration until the manifest barrier runs, which is exactly what the real
-    /// backend does while a write sits in the queue. Drop the `existence`
-    /// correction and this fails every time rather than one run in N.
+    /// The test does not depend on timing: [`QueuedWriteCache`] hides `h2` from
+    /// every listing until an `exists` on its manifest, as the real backend does
+    /// while a write is queued.
     #[tokio::test]
     async fn try_trim_after_write_counts_a_revision_its_pre_count_cannot_see() {
         let (engine, cache, _dir) = test_engine_queued();
         let a = addr("t");
         write_revision(&engine, &a, "h1", 100, &["o.tar"]);
         write_revision(&engine, &a, "h2", 200, &["o.tar"]);
-        // `h2` is this run's write and its commit is not yet observable to an
-        // unbarriered enumeration. Queued *after* the setup writes, whose own
-        // `exists` barriers would consume it.
+        // `h2` is this run's write, and a listing does not see it yet. Queued
+        // *after* the setup writes, whose own `exists` would clear it.
         cache.queue(&a, "h2");
         cache.barrier_reads.store(0, Ordering::SeqCst);
 
-        // Uncorrected the count is `["h1"]`, `1 <= keep`, and the answer is
-        // SETTLED_NOTHING with `h1` still on disk.
+        // Without the correction the list is `["h1"]`, so `1 <= keep`, and the
+        // answer is SETTLED_NOTHING with `h1` still on disk.
         assert_eq!(
             engine.try_trim_after_write(&a, 1, "h2"),
             TrimOutcome::Settled {
@@ -1843,13 +1775,12 @@ mod tests {
         assert!(present(&engine, &a, "h2"), "the just-written one is kept");
     }
 
-    /// A revision that is queued but *within* budget must not be trimmed, and
-    /// must not park the cleaner thread finding that out.
+    /// A target that is within budget with its queued revision is not trimmed, and
+    /// the budget decision does not park the cleaner thread.
     ///
-    /// This is the case the earlier shape of this fix mispriced: barriering
-    /// before the budget decision made every within-budget target wait on the
-    /// sqlite writer's whole backlog, on the thread that gates process exit.
-    /// `existence` reports the queue instead of blocking on it.
+    /// With `exists` instead of `existence`, every such target would wait for the
+    /// whole backlog of the sqlite writer, on the thread that process exit waits
+    /// for.
     #[tokio::test]
     async fn try_trim_after_write_counts_a_queued_revision_without_barriering() {
         let (engine, cache, _dir) = test_engine_queued();
@@ -1859,7 +1790,7 @@ mod tests {
         cache.queue(&a, "h2");
         cache.barrier_reads.store(0, Ordering::SeqCst);
 
-        // 2 revisions (one of them invisible to the enumeration), history 2.
+        // 2 revisions, one of them missing from the listing, and history 2.
         assert_eq!(
             engine.try_trim_after_write(&a, 2, "h2"),
             TrimOutcome::SETTLED_NOTHING,
@@ -1873,10 +1804,9 @@ mod tests {
         assert!(present(&engine, &a, "h1"), "nothing trimmed");
     }
 
-    /// Only *our* revision is corrected for. Another writer's in-flight write
-    /// stays uncounted — that undercount is the pre-existing, non-systematic one
-    /// the unlocked count has always tolerated, and correcting it would mean
-    /// waiting on a writer this call knows nothing about.
+    /// The count is corrected only for *our* revision. A queued write of another
+    /// writer stays uncounted. That is safe, because a later trim deletes what
+    /// this one misses, and this call does not know about that write.
     #[tokio::test]
     async fn try_trim_after_write_corrects_only_for_its_own_write() {
         let (engine, cache, _dir) = test_engine_queued();
@@ -1884,12 +1814,13 @@ mod tests {
         write_revision(&engine, &a, "h1", 100, &["o.tar"]);
         write_revision(&engine, &a, "h2", 200, &["o.tar"]);
         write_revision(&engine, &a, "h3", 300, &["o.tar"]);
-        // Ours, and a foreign writer's.
+        // `h3` is ours, `h1` is another writer's.
         cache.queue(&a, "h3");
         cache.queue(&a, "h1");
         cache.barrier_reads.store(0, Ordering::SeqCst);
 
-        // Visible: ["h2"]. Ours (h3) is corrected in, h1 is not → count 2 > 1.
+        // The listing has only h2. The correction adds h3 and not h1, so the
+        // count is 2, over the budget of 1.
         assert_eq!(
             engine.try_trim_after_write(&a, 1, "h3"),
             TrimOutcome::Settled {
@@ -1901,17 +1832,15 @@ mod tests {
         assert!(present(&engine, &a, "h3"), "the written revision is kept");
     }
 
-    /// A write we were handed that never landed is *said out loud* in the count,
-    /// not silently trimmed around. `existence` answering `Committed(false)`
-    /// means the writer thread dropped it; the count then genuinely has one fewer
-    /// revision, and the trim must behave as though it does.
+    /// The count must not include a written revision that never landed. `existence`
+    /// answers `Committed(false)` when the writer thread dropped the write, so
+    /// that revision does not exist.
     #[tokio::test]
     async fn try_trim_after_write_does_not_invent_a_revision_that_never_landed() {
         let (engine, cache, _dir) = test_engine_queued();
         let a = addr("t");
         write_revision(&engine, &a, "h1", 100, &["o.tar"]);
-        // "h2" was never written at all: not in the enumeration, not queued,
-        // not committed.
+        // "h2" was never written: not listed, not queued, not committed.
         cache.barrier_reads.store(0, Ordering::SeqCst);
 
         assert_eq!(
@@ -1927,9 +1856,8 @@ mod tests {
         assert!(present(&engine, &a, "h1"));
     }
 
-    /// Take `addr`'s target lock synchronously, the way the trim itself asks for
-    /// it. Synchronous on purpose: these tests model the cleaner thread, which
-    /// has no tokio runtime.
+    /// Take `addr`'s target lock synchronously, as the trim does. These tests
+    /// model the cleaner thread, which has no tokio runtime.
     fn hold_write(engine: &Engine, addr: &Addr) -> TargetGuard {
         engine
             .result_lock()
@@ -1946,22 +1874,19 @@ mod tests {
         a
     }
 
-    /// **The point of the retry.** A target whose write lock is held when the
-    /// batch first reaches it must still be trimmed once the guard lands.
+    /// A target whose lock is held when the batch first reaches it must still be
+    /// trimmed once the lock is released.
     ///
-    /// Constructed, not raced. Batch order is load-bearing: `busy` is probed
-    /// first and `sentinel` second, so `sentinel`'s stale revision disappearing
-    /// *proves* the first pass already asked for `busy`'s lock and lost it. Only
-    /// then is the guard released, inside the (deliberately wide) delay. With no
-    /// retry there is no later attempt and `busy` keeps its stale revision.
+    /// The order of the batch matters. It tries `busy` first and `sentinel`
+    /// second, so once `sentinel`'s stale revision is gone, the first pass has
+    /// already failed to lock `busy`. Only then does the test release the guard,
+    /// inside a long delay. Without a retry, `busy` keeps its stale revision.
     ///
-    /// That ordering is a property of the `Vec` this test passes, not of
-    /// production — `DeferredTrims` hands over an `FxHashMap` whose iteration
-    /// order is arbitrary.
+    /// The order comes from the `Vec` that this test passes. In production,
+    /// `DeferredTrims` passes an `FxHashMap`, whose iteration order is arbitrary.
     ///
-    /// `thread::scope` rather than a detached `spawn`: on an assertion failure
-    /// the scope still joins the worker, so it cannot outlive the `TempDir` it is
-    /// deleting out of.
+    /// `thread::scope` joins the worker even when an assertion fails, so the
+    /// worker cannot outlive the `TempDir` that it deletes from.
     #[test]
     fn trim_batch_retries_the_contended_subset_and_reclaims() {
         let (engine, _dir) = test_engine();
@@ -1976,9 +1901,8 @@ mod tests {
 
         let report = std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
-                // Wide enough that releasing the guard below is never a race
-                // against the clock; the production constant is banded
-                // separately.
+                // Long enough that the guard is always released in time. Another
+                // test checks the range of the production constant.
                 engine.run_trim_batch_with_delay(batch, Duration::from_secs(2))
             });
 
@@ -2018,22 +1942,19 @@ mod tests {
         );
     }
 
-    /// The batch lane, with a revision the enumeration cannot see — the shape
-    /// `e2e::cache_history_is_enforced_by_the_end_of_the_run` actually runs.
-    ///
-    /// Every other assertion about the invisible-revision case calls
-    /// `try_trim_after_write` directly. This one goes through
-    /// `run_trim_batch_with_delay`, which is what `DeferredTrims::drop` submits
-    /// and what the flaking test exercises: without the `existence` correction the
-    /// batch reports `removed: 0` and the run ends with `cache.history`
-    /// unenforced, exactly as CI sees it.
+    /// A whole batch, with a revision that the listing does not see. The other
+    /// tests of a queued revision call `try_trim_after_write` directly. This one
+    /// calls `run_trim_batch_with_delay`, which `DeferredTrims::drop` submits and
+    /// which the e2e test `cache_history_is_enforced_by_the_end_of_the_run` runs.
+    /// Without the `existence` correction the batch reports `removed: 0`, and the
+    /// run ends with `cache.history` not enforced.
     #[test]
     fn trim_batch_reclaims_a_target_whose_revision_is_still_queued() {
         let (engine, cache, _dir) = test_engine_queued();
         let a = addr("t");
         write_revision(&engine, &a, "h1", 100, &["o.tar"]);
         write_revision(&engine, &a, "h2", 200, &["o.tar"]);
-        // Queued after the setup writes, whose `exists` barriers would consume it.
+        // Queued after the setup writes, whose own `exists` would clear it.
         cache.queue(&a, "h2");
         cache.barrier_reads.store(0, Ordering::SeqCst);
 
@@ -2066,15 +1987,13 @@ mod tests {
         assert!(present(&engine, &a, "h2"), "the just-written one is kept");
     }
 
-    /// The retry re-enumerates under the lock it newly acquired rather than
-    /// reusing anything decided before the delay, and it still protects the
-    /// revision the request wrote.
+    /// The retry lists the revisions again under its own lock, and does not reuse
+    /// what was decided before the delay. It still protects the revision the
+    /// request wrote.
     ///
-    /// `keep = 1` is what makes that second half load-bearing: a revision written
-    /// during the delay sorts newest and takes the only budgeted slot, so the
-    /// recorded `written_hashin` survives *only* because it is passed as
-    /// `protect`. Dropping `protect` deletes a revision the request is still
-    /// handing out.
+    /// With `keep = 1`, a revision written during the delay is the newest and
+    /// takes the only place in the budget. So `written_hashin` survives *only*
+    /// because it is passed as `protect`.
     #[test]
     fn trim_batch_retry_sees_revisions_written_during_the_delay() {
         let (engine, _dir) = test_engine();
@@ -2091,9 +2010,9 @@ mod tests {
             let worker =
                 scope.spawn(|| engine.run_trim_batch_with_delay(batch, Duration::from_secs(2)));
 
-            // Same ordered-batch signal as above. Watched through the cache
-            // rather than through the lock — asking for the sentinel's lock here
-            // would contend the pass under test for it.
+            // As above, the sentinel shows that the first pass is done. Look at
+            // the cache and not at the sentinel's lock: taking that lock here
+            // could make the batch lose it.
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
             while present(&engine, &sentinel, "h1") {
                 assert!(
@@ -2103,7 +2022,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
 
-            // A third party lands a newer revision while the batch waits.
+            // Another writer stores a newer revision while the batch waits.
             write_revision(&engine, &busy, "h3", 300, &["o.tar"]);
             drop(held.take());
             worker.join().expect("trim batch thread")
@@ -2125,15 +2044,15 @@ mod tests {
         );
     }
 
-    /// A batch that loses nothing must not pay the delay. This is the common
-    /// case — every clean run — so the cost has to be zero, not small.
+    /// A batch with nothing contended must not sleep at all. This is the common
+    /// case.
     #[test]
     fn trim_batch_pays_nothing_when_nothing_is_contended() {
         let (engine, _dir) = test_engine();
         let a = two_revisions(&engine, "a");
         let b = two_revisions(&engine, "b");
 
-        // A delay this long is never survivable if the delayed pass is entered.
+        // So long that the time check fails if the batch sleeps.
         let delay = Duration::from_secs(30);
         let started = std::time::Instant::now();
         let report = engine.run_trim_batch_with_delay(
@@ -2158,9 +2077,8 @@ mod tests {
         assert!(!present(&engine, &b, "h1"));
     }
 
-    /// An empty batch costs nothing at all. Pinned here rather than relying on
-    /// `DeferredTrims::drop`'s own early return, which is a different guard in a
-    /// different file.
+    /// An empty batch does nothing. `DeferredTrims::drop` also returns early for
+    /// one, but this function must not depend on that.
     #[test]
     fn trim_batch_is_free_when_empty() {
         let (engine, _dir) = test_engine();
@@ -2175,10 +2093,9 @@ mod tests {
         );
     }
 
-    /// One delayed attempt, not a loop. A target whose lock is held for the whole
-    /// batch is given up on — and the elapsed time proves it was given up after
-    /// exactly one wait, which the counts alone cannot: a three-attempt loop
-    /// reports identical counts.
+    /// The batch gives up on a target whose lock is held the whole time, after
+    /// exactly one wait. The elapsed time proves that. The counts cannot, because
+    /// a loop of three delayed attempts reports the same counts.
     #[test]
     fn trim_batch_gives_up_after_a_single_delay() {
         let (engine, _dir) = test_engine();
@@ -2225,14 +2142,13 @@ mod tests {
         assert_eq!(report.removed, 0, "{report:?}");
     }
 
-    /// A trim that fails while *holding* the lock is not contention: waiting
-    /// cannot help, and charging the batch a delay for it would turn a permanent
-    /// fault into a per-run cost that reads as flakiness.
+    /// A trim that fails while *holding* the lock is not contended, so waiting
+    /// cannot help. With a retry, a permanent fault would delay every run.
     #[test]
     fn trim_batch_does_not_retry_a_failure() {
         let a = addr("t");
         // A blob that cannot be deleted makes `trim_addr_history` fail with the
-        // lock held — `Failed`, not `Contended`.
+        // lock held, which is `Failed` and not `Contended`.
         let (engine, _dir) = test_engine_over(|c| c.fails_delete(|_, hashin, _| hashin == "h1"));
         write_revision(&engine, &a, "h1", 100, &["o.tar"]);
         write_revision(&engine, &a, "h2", 200, &["o.tar"]);
@@ -2253,15 +2169,14 @@ mod tests {
         );
     }
 
-    /// The same for a lock that cannot be *asked for* at all. An `Err` from
-    /// `try_write` is not evidence that a holder exists, so there is nothing for
-    /// a wait to win — the batch must charge no delay and report `failed`, not
-    /// `still_contended`, so an operator is not sent looking for a concurrent
-    /// `heph` that is not there.
+    /// The same for an `Err` from `try_lock_target`, which does not show that a
+    /// holder exists. The batch must not sleep, and must report `failed` and not
+    /// `still_contended`. Otherwise the user would look for a concurrent `heph`
+    /// that does not exist.
     ///
-    /// Provoked by replacing the lock directory with a regular file, so creating
-    /// the per-addr lock file fails with `ENOTDIR` — which, unlike a permission
-    /// bit, also holds when the suite runs as root.
+    /// The test replaces the lock directory with a regular file, so creating the
+    /// per-addr lock file fails with `ENOTDIR`. Unlike a permission bit, that also
+    /// fails when the tests run as root.
     #[test]
     fn trim_batch_does_not_retry_an_unaskable_lock() {
         let (engine, _dir) = test_engine();
@@ -2292,10 +2207,8 @@ mod tests {
         );
     }
 
-    /// An uncontended batch settles on its first pass: no retry, no delay,
-    /// and the revision is reclaimed. This is the overwhelmingly common case,
-    /// and the timing bound is what keeps the delay from ever being charged
-    /// to a run that lost nothing.
+    /// A batch with nothing contended deletes the old revision in its first pass,
+    /// with no retry and no sleep. The time check proves that it did not sleep.
     #[test]
     fn trim_batch_settles_without_delay_when_nothing_is_contended() {
         let (engine, _dir) = test_engine();
@@ -2318,23 +2231,15 @@ mod tests {
         assert!(!present(&engine, &a, "h1"));
     }
 
-    /// A guard released while the batch sleeps is recovered by the final
-    /// attempt — the case the delay exists to buy.
+    /// When a guard is released while the batch sleeps, the last attempt deletes
+    /// the revision. The delay exists for this case.
     ///
-    /// **Timed, because nothing else is left to drive.** The batch used to be
-    /// steppable: each phase flushed the blocking pool's backstop, so a waker
-    /// that released on its Nth wake named exactly which flush recovered the
-    /// guard. With the flushes gone the batch has no in-process hook at all —
-    /// it probes, re-probes and sleeps behind a single synchronous call — so
-    /// the release edge can only be placed in time.
-    ///
-    /// The margins are therefore wide rather than tight, in both directions:
-    /// the two probes before the sleep are a pair of `flock` attempts plus a
-    /// revision count (tens of microseconds, unloaded), and they get 500ms;
-    /// the release then has 1.5s of the sleep left to land in. An earlier
-    /// 50ms/3s version of this test failed once under a concurrent `lint`,
-    /// where the probes lost their scheduling slice and the guard was already
-    /// free by the first one — the failure this widening is sized against.
+    /// The test depends on time, because the batch is one synchronous call with no
+    /// hook between its attempts. So the margins are wide. The two attempts before
+    /// the sleep take tens of microseconds on an idle machine, and they get 500ms.
+    /// The release then has 1.5s of the sleep left. With only 50ms for the two
+    /// attempts, the test can fail on a loaded machine: the guard is then free
+    /// before the first attempt.
     #[test]
     fn trim_batch_recovers_a_guard_released_during_the_delay() {
         let (engine, _dir) = test_engine();
@@ -2364,11 +2269,10 @@ mod tests {
         assert!(!present(&engine, &a, "h1"));
     }
 
-    /// The delay is exit latency paid by every run whose contention outlives
-    /// the re-probe, so it is held to a band rather than left to drift. Below ~10ms it
-    /// cannot cover a scheduler hop on a loaded runner and the wait is theatre;
-    /// above ~50ms it is a visible stall after the user already has their output,
-    /// on the thread that also owes every queued sandbox rmdir.
+    /// A run that is still contended after the second attempt exits later by this
+    /// delay, so the test keeps it in a range. Below ~10ms, a loaded machine may
+    /// not run the task that releases the lock in time, and the wait is useless.
+    /// Above ~50ms, the user sees heph stall after it has printed its output.
     #[test]
     fn trim_retry_delay_stays_in_its_band() {
         assert!(
@@ -2380,7 +2284,7 @@ mod tests {
     #[tokio::test]
     async fn gc_all_drops_orphan_target_entries() {
         let (engine, _dir) = test_engine();
-        // No provider knows this addr → get_spec yields TargetNotFoundError.
+        // No provider knows this addr, so get_spec returns TargetNotFoundError.
         let a = addr("ghost");
         write_revision(&engine, &a, "h1", 100, &["o.tar"]);
         write_revision(&engine, &a, "h2", 200, &["o.tar"]);
@@ -2397,9 +2301,9 @@ mod tests {
         assert!(!present(&engine, &a, "h2"));
     }
 
-    /// An orphan revision something is still reading survives the sweep — `heph
-    /// gc` neither deletes it from under the reader nor waits on it — and the
-    /// target is not counted as removed until a later sweep takes the rest.
+    /// The sweep neither deletes an orphan revision that is still being read, nor
+    /// waits for its reader. The target counts as removed only when a later sweep
+    /// deletes the rest.
     #[tokio::test]
     async fn gc_all_keeps_a_read_orphan_revision_until_released() {
         let (engine, _dir) = test_engine();
@@ -2460,7 +2364,7 @@ mod tests {
         write_revision(&engine, &good, "h1", 100, &["o.tar"]);
 
         // Broken orphan: its deletion fails. The sweep must record the error
-        // and carry on, not abort.
+        // and continue.
         write_revision(&engine, &bad, "h1", 100, &["o.tar"]);
 
         let rs = engine.new_state();
@@ -2479,14 +2383,14 @@ mod tests {
         );
     }
 
-    /// End-to-end: a revision whose artifact spilled to the FS blob store is
-    /// fully reclaimed by an orphan sweep — the large blob is no longer readable
-    /// through the cache after GC, proving `delete` reached the FS backend.
+    /// An orphan sweep also deletes an artifact that spilled to the FS blob store.
+    /// The cache cannot read the large blob after GC, which proves that `delete`
+    /// reached the FS backend.
     #[tokio::test]
     async fn gc_reclaims_fs_spilled_blob() {
         // Threshold 16B; the artifact below is well over it, so it spills to FS.
         let (engine, _dir) = test_engine_spill(16);
-        let a = addr("ghost"); // unknown to any provider → orphan on sweep
+        let a = addr("ghost"); // no provider knows it, so it is an orphan
         let big = vec![0xABu8; 4096];
 
         let name = "out_big.tar";
@@ -2518,11 +2422,10 @@ mod tests {
             borsh::to_writer(&mut w, &manifest).expect("write manifest");
             w.commit().expect("commit manifest");
         }
-        // Barrier + precondition: both the spilled blob and the manifest must
-        // have landed before GC. `gc_all` enumerates targets via `list_targets`
-        // on a fresh read connection that does *not* wait on in-flight writes, so
-        // without barriering the manifest write the sweep can observe zero
-        // targets and reclaim nothing (raced on linux).
+        // Wait until both the spilled blob and the manifest have landed.
+        // `gc_all` lists the targets with `list_targets`, on a new read
+        // connection that does *not* wait for queued writes. Without this wait
+        // the sweep can see no target and delete nothing.
         assert!(engine.local_cache.exists(&a, "h1", name).expect("exists"));
         assert!(present(&engine, &a, "h1"), "manifest landed before GC");
 
@@ -2566,8 +2469,8 @@ mod tests {
         let a = addr("t");
         write_revision(&engine, &a, "h1", 100, &["o.tar"]);
 
-        // 1 revision, history 2 → nothing to trim. The lock is never taken; the
-        // revision is retained.
+        // 1 revision, history 2: nothing to trim. The lock is never taken, and
+        // the revision is kept.
         let rs = engine.new_state();
         let out = Arc::clone(&engine)
             .gc_apply(rs, &a, Decision::Trim(2))
@@ -2586,7 +2489,8 @@ mod tests {
         write_revision(&engine, &a, "h2", 200, &["o.tar"]);
         write_revision(&engine, &a, "h3", 300, &["o.tar"]);
 
-        // 3 revisions, history 1 → over budget, lock taken, trims to newest.
+        // 3 revisions, history 1: over budget, so it takes the lock and keeps
+        // only the newest.
         let rs = engine.new_state();
         let out = Arc::clone(&engine)
             .gc_apply(rs, &a, Decision::Trim(1))
@@ -2728,9 +2632,10 @@ mod tests {
         }
     }
 
-    /// An uncacheable run's spilled blobs are in the durable cache while its
-    /// manifest is in that run's memory: no other process can tell them from an
-    /// orphan's, so they are kept. Persisted, it is a revision like any other.
+    /// The spilled blobs of an uncacheable run are in the durable cache, but its
+    /// manifest is in that run's memory. No other process can tell them from the
+    /// blobs of an orphan, so they are kept. With a persisted manifest, it is a
+    /// revision like any other.
     #[test]
     fn an_uncacheable_revision_without_a_manifest_is_left_alone() {
         let (engine, _dir) = test_engine();
@@ -2750,9 +2655,9 @@ mod tests {
         assert!(names(&engine, &a, "h1_123").is_empty());
     }
 
-    /// Everything stored under a revision goes with it, named or not and in
-    /// either backend; and a revision of large blobs alone, cut short before
-    /// its manifest, is found and collected.
+    /// Deleting a revision deletes every blob stored under it, in either backend,
+    /// whether a manifest names it or not. GC also finds and deletes a revision
+    /// that has only large blobs, because its write stopped before the manifest.
     #[tokio::test]
     async fn blobs_no_manifest_names_are_collected() {
         let (engine, _dir) = test_engine_spill(16);
@@ -2820,9 +2725,9 @@ mod tests {
         assert!(!engine.local_cache.exists(&a, "h1", name).expect("exists"));
     }
 
-    /// A revision both an older heph and this one wrote has two manifests, each
-    /// naming its own blobs. Reads prefer v2; GC removes both manifests and both
-    /// sets of blobs.
+    /// A revision that both an older heph and a newer one wrote has two manifests,
+    /// each naming its own blobs. Reads prefer v2. GC removes both manifests and
+    /// both sets of blobs.
     #[test]
     fn revision_with_both_manifests_reads_v2_and_gc_removes_both() {
         let (engine, _dir) = test_engine();
@@ -2960,10 +2865,13 @@ mod tests {
         }
     }
 
-    /// GC knows v3: a key holding a v1, a v2 and a v3 manifest, each naming its
-    /// own blob, loses all six; the post-write barrier waits on the v3 manifest,
-    /// the one this version writes; and a v3 write that left only its blob
-    /// still has its manifest key deleted by the hedge.
+    /// GC handles v3 manifests:
+    ///
+    /// - A key with a v1, a v2 and a v3 manifest, each naming its own blob, loses
+    ///   all six entries.
+    /// - The post-write barrier waits for the v3 manifest, which this version
+    ///   writes.
+    /// - When a v3 write left only its blob, GC deletes that blob.
     #[test]
     fn gc_handles_v3_and_barrier() {
         let (engine, _dir) = test_engine();
@@ -3033,8 +2941,8 @@ mod tests {
         assert_eq!(barrier_reads.load(Ordering::SeqCst), 1);
         assert!(!present(&counting, &a, "h1"), "stale revision trimmed");
 
-        // A v3 write cut short after its blob: no manifest names it, and it is
-        // deleted all the same.
+        // A v3 write that stopped after its blob: no manifest names the blob, and
+        // GC deletes it anyway.
         let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let hdir = tempfile::tempdir().expect("tempdir");
         let mut hedged = {
@@ -3091,10 +2999,10 @@ mod tests {
             + std::fs::metadata(&wal).map_or(0, |m| m.len())
     }
 
-    /// An engine over a `cache.db` written by hand before it opens: schema
-    /// version 1, `auto_vacuum` as `mode` (`NONE` is every database from before
-    /// the switch), and ~1.3 MiB of rows inserted then deleted, so its pages
-    /// are free. `free_space` overrides what the conversion's space check sees.
+    /// An engine over a `cache.db` written by hand before it opens. The database
+    /// has schema version 1, `auto_vacuum` as `mode` (older hephs created it with
+    /// `NONE`), and ~1.3 MiB of rows inserted then deleted, so its pages are free.
+    /// `free_space` overrides what the conversion's space check sees.
     fn engine_over_db(
         mode: &str,
         free_space: Option<u64>,
@@ -3152,8 +3060,8 @@ mod tests {
         detail
     }
 
-    /// Another process holding the migration lock past gc's wait skips the
-    /// conversion, and the skip carries the lock's own error, not a guess.
+    /// When another process holds the migration lock for longer than gc waits, gc
+    /// skips the conversion and reports the lock's own error.
     #[tokio::test]
     async fn gc_all_skips_the_conversion_while_the_migration_lock_is_held() {
         let (engine, _dir, db) = engine_over_db("NONE", Some(u64::MAX));
@@ -3184,9 +3092,9 @@ mod tests {
         assert!(detail.contains(reason.as_str()), "{detail}");
     }
 
-    /// A gc cancelled before its vacuum is done stops at a chunk boundary:
-    /// the pass reports `complete: false` and the event says so, free pages
-    /// remain, nothing is recorded — and the next gc finishes the job.
+    /// A gc that is cancelled during its vacuum stops at a chunk boundary. The
+    /// pass reports `complete: false`, the event says so, free pages remain, and
+    /// nothing is recorded. The next gc finishes the vacuum.
     #[tokio::test]
     async fn a_cancelled_gc_vacuum_stops_early_and_the_next_one_finishes() {
         let (engine, _dir, db) = engine_over_db("INCREMENTAL", Some(0));
@@ -3235,8 +3143,8 @@ mod tests {
         assert_eq!(event_detail(&report), None);
     }
 
-    /// A step that failed after the pages moved rides along in the event's
-    /// detail, next to the action's own.
+    /// The event's detail includes a step that failed after the pages moved, next
+    /// to the action's own detail.
     #[test]
     fn notes_ride_along_in_the_event_detail() {
         let report = CompactReport {
@@ -3312,8 +3220,8 @@ mod tests {
         drop(riding);
     }
 
-    /// Without room for the copies `VACUUM` writes, the conversion is skipped
-    /// — the database stays `NONE` — and the event says how much it needs.
+    /// Without room for the copies that `VACUUM` writes, the conversion is
+    /// skipped and the database stays `NONE`. The event says how much it needs.
     #[tokio::test]
     async fn gc_all_skips_the_conversion_without_space() {
         let (engine, _dir, db) = engine_over_db("NONE", Some(0));

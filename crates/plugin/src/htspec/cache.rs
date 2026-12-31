@@ -4,8 +4,8 @@
 //! field of type [`TargetSpecCache`]. It accepts either a bare bool (`cache =
 //! True/False`, toggling local **and** remote) or a
 //! `{enabled, remote, key_on, history, max_age_local}` dict, and lowers into
-//! the engine's [`CacheConfig`]. Defined once here so `exec`, `http_fetch`, and
-//! every future driver parse the knob identically.
+//! the engine's [`CacheConfig`]. Defined once here so that `exec`, `http_fetch`
+//! and every other driver parse the attribute identically.
 
 use anyhow::Context as _;
 use hcore::htvalue::Value;
@@ -43,12 +43,12 @@ impl FromSpecValue for DependentsKey {
 /// A parsed `cache` attribute. `local`/`remote` gate the two cache tiers;
 /// `history` is how many cache revisions to retain; `max_age_local` bounds
 /// how old a local entry may be and still hit. Defaults to both tiers on with
-/// history 1 and no max age — the same as an absent `cache`.
+/// history 1 and no max age, the same as an absent `cache`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetSpecCache {
     pub local: bool,
-    /// Always `false` when `max_age_local` is set: the parse turns it off
-    /// (D17), and refuses `"remote": True` beside it.
+    /// Always `false` when `max_age_local` is set: the parse turns it off,
+    /// and refuses `"remote": True` beside it.
     pub remote: bool,
     /// How many cache revisions to retain for this target. Default 1.
     pub history: u32,
@@ -149,10 +149,10 @@ impl TryFrom<CacheDict> for TargetSpecCache {
 }
 
 /// The `cache` attribute accepts either a bare bool (`cache = True/False`
-/// toggles both local and remote, history 1) or the [`CacheDict`] form. This is
-/// shape-dispatch (not `SpecUnion`): a map *commits* to the dict arm so its
-/// specific parse errors (unknown key, bad `history`) surface, rather than being
-/// masked by a generic "expected bool | map" union error.
+/// toggles both local and remote, history 1) or the [`CacheDict`] form. The impl
+/// matches on the shape instead of deriving `SpecUnion`: a map always takes the
+/// dict arm, so its specific parse errors (unknown key, bad `history`) surface.
+/// A union would hide them behind a generic "expected bool | map" error.
 impl FromSpecValue for TargetSpecCache {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
         match v {
@@ -317,7 +317,7 @@ mod tests {
         }
     }
 
-    /// D17: `max_age_local` parses as a duration, turns the remote cache off
+    /// `max_age_local` parses as a duration, turns the remote cache off
     /// for the target (read and write: `CacheConfig::remote`), and lowers into
     /// the engine's config. `"remote": False` beside it is allowed.
     #[test]
@@ -344,7 +344,7 @@ mod tests {
         );
     }
 
-    /// D17: `"remote": True` beside `max_age_local` is refused at parse, and
+    /// `"remote": True` beside `max_age_local` is refused at parse, and
     /// the message says why and what to do.
     #[test]
     fn max_age_local_with_remote_is_refused() {

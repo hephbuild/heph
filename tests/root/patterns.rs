@@ -1,5 +1,5 @@
-//! What a pattern means, wherever heph reads one from a plugin or a BUILD file:
-//! see `pattern_table`, which has the globs.
+//! What a pattern means, wherever heph reads one from a plugin or a BUILD file.
+//! The table of globs is in `pattern_table`.
 
 use crate::pattern_table::{GLOBS, NO_GLOBS};
 use hattach::{AttachDecl, AttachEntry, AttachGlob, AttachPattern, EntryGlobs, Scanner};
@@ -7,7 +7,7 @@ use hcore::hartifactcontent::PathFilter;
 use std::path::Path;
 
 /// `fs.skip`, the filters of a dependency and the `files` of an `attach` read
-/// one language, and it stays what it is.
+/// the same pattern language, and the meaning of a pattern never changes.
 #[test]
 fn patterns_keep_their_meaning() {
     let mut wrong = Vec::new();
@@ -20,11 +20,11 @@ fn patterns_keep_their_meaning() {
         let owned = [(*pattern).to_owned()];
         let skip = hwalk::Ignore::new(&[], &owned).expect(pattern);
         skip.ensure_compiled().expect(pattern);
-        // Without one of these it is a path as it is written (`FILTERS`).
+        // A filter without one of these characters is a literal path (`FILTERS`).
         let filter = pattern
             .contains(['*', '?', '[', ']', '{', '}', '<', '>', '\\', ','])
             .then(|| PathFilter::new(&owned));
-        // An `attach` has no `\`.
+        // An `attach` does not accept `\`.
         let attach = (!pattern.contains('\\')).then(|| {
             let entry = AttachEntry::new(&AttachDecl::file(*pattern)).expect(pattern);
             let one = AttachGlob::new(pattern).expect(pattern);
@@ -51,7 +51,7 @@ fn patterns_keep_their_meaning() {
             refused,
             "{pattern:?} is accepted now: give it a row in GLOBS"
         );
-        // A filter fails for nothing: it is the path as written.
+        // A filter never fails to parse: a bad pattern is a literal path.
         let filter = PathFilter::new(&owned);
         check(
             "a filter",
@@ -77,8 +77,8 @@ fn patterns_keep_their_meaning() {
     assert!(wrong.is_empty(), "{:#?}", wrong);
 }
 
-/// A filter is a path as it is written unless it has one of `*?[]{}<>\,`, so
-/// these are not what [`GLOBS`] says.
+/// A filter is a literal path unless it has one of `*?[]{}<>\,`, so these rows
+/// differ from [`GLOBS`].
 #[rustfmt::skip]
 const FILTERS: &[crate::pattern_table::Row] = &[
     ("$.go", &["$.go"], &["a.go"]),
@@ -92,18 +92,18 @@ type Symbols = &'static [(&'static str, &'static str)];
 /// The promise of [`GLOBS`], for the `pattern` of an `attach`: a regular
 /// expression, lines with the symbol that its first match gives, and lines
 /// without a match. A row is never changed or removed. A character that Unicode
-/// adds may join a class that knows every script (`\w`, `\p{L}`), and an old one
-/// stays where it is.
+/// adds may join a class that covers every script (`\w`, `\p{L}`). A character
+/// that is already in a class stays in it.
 ///
-/// Red after an upgrade of `regex`: the upgrade does not go in as it is.
+/// If an upgrade of `regex` makes this fail, do not merge the upgrade as it is.
 #[rustfmt::skip]
 const REGEXES: &[(&str, Symbols, &[&str])] = &[
-    // What stands for itself.
+    // Characters that match themselves.
     ("main", &[("func main", "main")], &["Main", "mai n"]),
     ("é愛", &[("xé愛", "é愛")], &["e\u{301}愛"]),
     ("a]b}c-d,e&f~g#h i/j<k>:=!@%_'\"`;", &[("a]b}c-d,e&f~g#h i/j<k>:=!@%_'\"`;", "a]b}c-d,e&f~g#h i/j<k>:=!@%_'\"`;")], &["ab"]),
     ("", &[("", ""), ("a", "")], &[]),
-    // `\` before what has a meaning, and before other punctuation.
+    // `\` before a special character, and before other punctuation.
     (r"\\\.\+\*\?\(\)\|\[\]\{\}\^\$", &[(r"\.+*?()|[]{}^$", r"\.+*?()|[]{}^$")], &["a"]),
     (r##"\#\&\-\~\/\"\'\!\%\,\:\;\=\@\_\`\ "##, &[(r##"#&-~/"'!%,:;=@_` "##, r##"#&-~/"'!%,:;=@_` "##)], &["a"]),
     (r"a\tb", &[("a\tb", "a\tb")], &["a b", "atb"]),
@@ -131,10 +131,10 @@ const REGEXES: &[(&str, Symbols, &[&str])] = &[
     ("[a-c~~b-d]+", &[("bad", "ad")], &["bc"]),
     ("[[:alpha:]]+[[:digit:][:^ascii:]]", &[("ab1", "ab1"), ("abé", "abé")], &["1", "ab"]),
     ("[[:word:]]+[[:punct:]][[:space:]][[:upper:]][[:lower:]][[:xdigit:]][[:alnum:]][[:blank:]]", &[("a_! Abfz ", "a_! Abfz ")], &["a"]),
-    // No name of a class: a class in a class.
+    // An unknown class name is read as a class inside a class.
     ("[[:bogus:]]", &[("xb", "b"), (":", ":")], &["x"]),
     ("[[.a.]][[=a=]]", &[(".=", ".="), ("aa", "aa")], &["=."]),
-    // Kinds of character, of every script.
+    // Classes that cover every script.
     (r"\d+", &[("a12", "12"), ("٣", "٣")], &["a", "½"]),
     (r"\w+", &[("-aé_1愛-", "aé_1愛"), ("e\u{301}", "e\u{301}")], &["-", " "]),
     (r"a\sb", &[("a b", "a b"), ("a\tb", "a\tb"), ("a\u{a0}b", "a\u{a0}b")], &["ab", "a_b"]),
@@ -144,7 +144,7 @@ const REGEXES: &[(&str, Symbols, &[&str])] = &[
     (r"\p{Greek}+\p{Script=Cyrillic}\p{sc=Latin}", &[("xλжa", "λжa")], &["aaa"]),
     (r"\p{Lu}\p{Lowercase}\p{gc:Nd}\p{gc!=L}", &[("Ab1-", "Ab1-")], &["ab1-", "Ab1a"]),
     (r"\p{Uppercase_Letter}\p{Alphabetic}\p{White_Space}", &[("Aé ", "Aé ")], &["aé "]),
-    // Places in the line.
+    // Anchors and word boundaries.
     ("^ab", &[("abab", "ab")], &["xab", " ab"]),
     ("ab$", &[("abab", "ab")], &["abx", "ab "]),
     (r"\Aab\z", &[("ab", "ab")], &["abx", "xab"]),
@@ -153,7 +153,7 @@ const REGEXES: &[(&str, Symbols, &[&str])] = &[
     (r"\b{start}a+\b{end}", &[("b aa-", "aa")], &["ba", "ab"]),
     (r"\<a+\>", &[("b aa-", "aa")], &["ba", "ab"]),
     (r"\b{start-half}a+\b{end-half}", &[("-aa-", "aa")], &["ba", "ab"]),
-    // How often, and as often or as seldom as possible.
+    // Repetition, greedy and lazy.
     ("ba*", &[("baa", "baa"), ("b", "b")], &["a"]),
     ("ba+", &[("baa", "baa")], &["b"]),
     ("ba?", &[("baa", "ba"), ("b", "b")], &["a"]),
@@ -167,11 +167,11 @@ const REGEXES: &[(&str, Symbols, &[&str])] = &[
     ("ba{2}?a{1,2}?a{1,}?", &[("baaaaaa", "baaaa")], &["baaa"]),
     ("a**", &[("aa", "aa")], &[]),
     ("[a-z]{1000}", &[], &["a"]),
-    // The first that fits, not the longest.
+    // The first alternative that matches wins, not the longest.
     ("a|ab", &[("ab", "a")], &["b"]),
     ("(?:a|b)c", &[("abc", "bc")], &["ab"]),
     ("x(?:a||b)", &[("xb", "x"), ("xa", "xa")], &["a"]),
-    // The group: its last round, and empty when it took no part.
+    // The group gives its last repetition, or nothing when it did not take part.
     (r"^func (Test\w*)\(", &[("func TestA(t", "TestA")], &["func Test A(", " func TestA("]),
     ("(?P<name>a+)b", &[("caab", "aa")], &["b"]),
     ("(?<name>a+)b", &[("caab", "aa")], &["b"]),
@@ -196,8 +196,8 @@ const REGEXES: &[(&str, Symbols, &[&str])] = &[
     (r"(?-u)\xff", &[], &["ÿ"]),
 ];
 
-/// What `pattern` refuses today. A later heph may accept one: its row then goes
-/// into [`REGEXES`].
+/// What `pattern` refuses. If heph starts to accept one, move its row to
+/// [`REGEXES`].
 #[rustfmt::skip]
 const NO_REGEXES: &[&str] = &[
     "(?=a)", "(?!a)", "(?<=a)", "(?<!a)", "(?>a)", r"(a)\1", r"\k<a>",

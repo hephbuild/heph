@@ -1,47 +1,48 @@
 [build]
-# Unlocks `tokio::task::try_id()` and `tokio::task::Id` for the memoizer's
-# cross-task wait-for cycle detection (see `src/hmemoizer/mod.rs`), and the
-# runtime metrics in the stall report (`crates/engine/src/engine/runtime_load.rs`,
-# which builds without it, reporting less).
+# `--cfg tokio_unstable` enables most of the runtime metrics in the stall report
+# (`crates/engine/src/engine/runtime_load.rs`). That file also builds without the
+# flag, and then reports less.
 #
-# `-Cforce-frame-pointers=yes` keeps a frame record in every function so a stack
+# `-Cforce-frame-pointers=yes` keeps a frame record in every function, so a stack
 # can be walked without the unwinder. Two things depend on it:
 #
 #   - `--pprof-cpu` walks the frame chain from its `SIGPROF` handler
-#     (`src/pprof_dump.rs`). The DWARF unwinder is not async-signal-safe and
-#     segfaulted the process it was profiling; a frame walk is the fix, and it
-#     produces garbage without frame pointers.
-#   - `samply` (the `perf-test` skill) unwinds by frame pointer first and only
-#     falls back to DWARF, which is slower and drops frames under a deep async
-#     stack.
+#     (`src/pprof_dump.rs`). It cannot use the DWARF unwinder, which is not
+#     async-signal-safe and can segfault the process being profiled. Without
+#     frame pointers the walk produces garbage.
+#   - `samply` (the `perf-test` skill) unwinds by frame pointer first. It falls
+#     back to DWARF, which is slower and drops frames under a deep async stack.
 #
-# rustc omits frame pointers on both Linux targets at `opt-level > 0`;
-# aarch64-apple-darwin already forces them (the platform ABI requires it), so
-# this only changes the Linux builds. It costs one register and a
-# push/pop per call — the profilers stop lying in exchange.
+# rustc omits frame pointers on both Linux targets at `opt-level > 0`.
+# aarch64-apple-darwin always has them, because the platform ABI requires it, so
+# the flag changes only the Linux builds. It costs one register and a push/pop
+# per call.
 rustflags = ["--cfg", "tokio_unstable", "-Cforce-frame-pointers=yes"]
 
 # Link with ld-prime or lld on macOS, never Apple's old ld64.
 #
 # Each function's entry in a Mach-O `__unwind_info` either encodes its unwind
-# compactly or points at its FDE in `__eh_frame` — through a 24-bit offset, so
-# only the first 16 MiB are reachable. rustc emits epilogue CFI on
+# compactly or points at its FDE in `__eh_frame`. The pointer is a 24-bit offset,
+# so it reaches only the first 16 MiB. rustc emits epilogue CFI on
 # aarch64-apple-darwin, which compact unwind cannot express, so nearly every
-# function takes the `__eh_frame` route, and a debug test binary's `__eh_frame`
-# is past 16 MiB. ld64 954.16 — nix's, the last open-source release — writes
-# the offset truncated to 24 bits without a word. libunwind trusts it, parses whatever
-# lies at the wrapped offset as an FDE, and depending on the bytes there either
-# falls back to a full scan or dies with
+# function needs `__eh_frame`. In a debug test binary that section is larger than
+# 16 MiB.
+#
+# nix's ld64 is 954.16, the last open-source release. It truncates the offset to
+# 24 bits and gives no warning. libunwind then parses whatever lies at the wrapped
+# offset as an FDE. Depending on the bytes there, it either falls back to a full
+# scan or dies with
 # `libunwind: malformed DW_CFA_def_cfa_register DWARF unwind, reg too big` and
-# a SIGSEGV — on a panic, or on every anyhow error under `RUST_BACKTRACE=1`.
-# Which binary it hits moves with layout, so it read as a flake.
+# a SIGSEGV. That happens on a panic, or on every anyhow error under
+# `RUST_BACKTRACE=1`. The layout decides which binary crashes, so the crash looks
+# like a flake.
 #
 # Xcode's ld-prime (ld-1000 and later) and lld both mark an entry they cannot
 # address as "no hint", and libunwind scans the section for it.
-# `-fuse-ld=heph` runs `ld64.heph` from the devenv shell, which picks ld-prime
-# when Xcode or the Command Line Tools provide it — it links in about half
-# lld's time — and nix's lld otherwise. `tests/root/darwin_linker.rs` fails if a
-# darwin test binary is linked by ld64.
+# `-fuse-ld=heph` runs `ld64.heph` from the devenv shell. That picks ld-prime when
+# Xcode or the Command Line Tools provide it, because ld-prime links in about half
+# lld's time. Otherwise it picks nix's lld. `tests/root/darwin_linker.rs` fails if
+# a darwin test binary is linked by ld64.
 #
 # `target.<triple>.rustflags` replaces `build.rustflags` rather than adding to
 # it, so the flags above are repeated.
@@ -50,17 +51,15 @@ rustflags = ["--cfg", "tokio_unstable", "-Cforce-frame-pointers=yes", "-Clink-ar
 
 # Link aarch64 Linux builds with lld, not GNU ld.
 #
-# rustc already links x86_64-unknown-linux-gnu with its bundled lld (the default
-# since Rust 1.90), but aarch64-unknown-linux-gnu still goes through the C
-# compiler's default, GNU ld (bfd). The test job on the linux/arm64 runner
-# links ~130 debug test binaries, and its compile phase took 15 minutes against
-# 9 on linux/amd64 for the same work. `heph-aarch64-linux-cc` is the devenv
-# shell's C compiler with `-fuse-ld=lld` and nix's lld on its search path
-# (`devenv.nix`).
+# rustc links x86_64-unknown-linux-gnu with its bundled lld (the default since
+# Rust 1.90), but it links aarch64-unknown-linux-gnu with the C compiler's
+# default, GNU ld (bfd). The test job on the linux/arm64 runner links ~130 debug
+# test binaries. With GNU ld its compile phase takes 15 minutes, against 9 on
+# linux/amd64 for the same work. `heph-aarch64-linux-cc` is the devenv shell's C
+# compiler with `-fuse-ld=lld` and nix's lld on its search path (`devenv.nix`).
 #
-# This is a `linker`, not a rustflag, so it does not reach the release build:
-# `cargo zigbuild` sets
-# `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` to its own zig wrapper, and
-# the environment wins over this file.
+# This is a `linker`, not a rustflag, so it does not reach the release build.
+# `cargo zigbuild` sets `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` to its own
+# zig wrapper, and the environment wins over this file.
 [target.aarch64-unknown-linux-gnu]
 linker = "heph-aarch64-linux-cc"

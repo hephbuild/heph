@@ -1,7 +1,7 @@
 //! What an author does with heph's types beyond [`Greet`](super::Greet): builds
 //! them, takes them apart, and matches them. It stands for every plugin that is
-//! already written, so if a change in heph means editing this file, it is that
-//! change that is wrong: a new field or variant must not break it.
+//! already written. If a change in heph means editing this file, that change is
+//! wrong: a new field or variant must not break it.
 
 use plugin_sdk::credential::source::{Acquired, ProbeOutcome};
 use plugin_sdk::driver::targetdef::path::{CodegenMode, Content, Path};

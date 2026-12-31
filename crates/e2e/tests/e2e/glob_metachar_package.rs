@@ -1,12 +1,12 @@
-//! Outputs of a target whose package path holds glob metacharacters — the
-//! Next.js-style `app/[slug]`.
+//! Outputs of a target whose package path holds glob metacharacters, such as
+//! `app/[slug]` in a Next.js project.
 //!
 //! An output path is the package joined with the user's `out`, and a glob
-//! output is a pattern string. When the package went into that string
-//! unescaped, `[slug]` was a character class matching one of `s l u g`, so the
-//! pattern matched nothing in the real `app/[slug]` directory — and a plain
-//! `out = "a.txt"` was classified as a glob on the strength of the package's
-//! `[` alone. Only the user's part of an output is pattern text.
+//! output is a pattern string. Only the user's part of an output is pattern
+//! text, so the package must be escaped in that string. Without the escape,
+//! `[slug]` is a character class that matches one of `s l u g`, and the pattern
+//! matches nothing in the real `app/[slug]` directory. A plain `out = "a.txt"`
+//! would also count as a glob, only because of the `[` in the package.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -54,7 +54,7 @@ target(
 }
 
 /// `out = "*.txt"` matches the files the target wrote in its own package
-/// directory: the package prefix is literal, only `*.txt` is a pattern.
+/// directory. The package prefix is literal, and only `*.txt` is a pattern.
 #[tokio::test]
 async fn glob_output_matches_inside_the_package() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -144,11 +144,12 @@ target(
 }
 
 /// BUILD `glob("*.txt")` reads its own package `app/[slug]`, not the sibling
-/// `app/s` its unescaped `[slug]` would read as a class.
+/// `app/s`, which an unescaped `[slug]` would match as a class.
 ///
 /// `glob()` returns its fs addr as a dep string
-/// (`//@heph/fs:glob@p=app/\[slug\]/*.txt`), which `TargetAddr::parse` used to
-/// split at the last `[` as a `[filter,…]` suffix and refuse as unclosed.
+/// (`//@heph/fs:glob@p=app/\[slug\]/*.txt`). `TargetAddr::parse` must not take
+/// the last `[` as the start of a `[filter,…]` suffix. If it did, it would
+/// refuse the addr because the suffix is not closed.
 #[tokio::test]
 async fn build_glob_reads_its_own_package() -> anyhow::Result<()> {
     for (pkg, near_miss) in [(PKG, "app/s/a.txt"), ("a[b", "ab/a.txt")] {
@@ -198,9 +199,10 @@ target(name = "txt", driver = "bash", deps = {{"d": "//{PKG}:d[**/*.txt]"}},
     Ok(())
 }
 
-/// The same for packages holding other glob or wax metacharacters: the
-/// Next.js route group `app/(g)`, whose unescaped `(g)` is a wax group
-/// matching the sibling `app/g`, and an unbalanced `]`.
+/// `glob()` also reads its own package when the path holds other glob or wax
+/// metacharacters. One is the Next.js route group `app/(g)`: an unescaped `(g)`
+/// is a wax group that matches the sibling `app/g`. The other is an unbalanced
+/// `]`.
 #[tokio::test]
 async fn build_glob_reads_packages_with_other_metachars() -> anyhow::Result<()> {
     for pkg in ["app/(g)", "a]b"] {
@@ -233,8 +235,9 @@ async fn build_glob_exclude_in_a_comma_package() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `heph.fs.glob("*.txt")` in `app/[slug]` lists its own package's files,
-/// package-relative; the near-miss `app/s` would come back root-relative.
+/// `heph.fs.glob("*.txt")` in `app/[slug]` lists the files of its own package,
+/// relative to the package. Files of the sibling `app/s` would come back
+/// relative to the root.
 #[tokio::test]
 async fn heph_fs_glob_reads_its_own_package() -> anyhow::Result<()> {
     let ws = Workspace::new();

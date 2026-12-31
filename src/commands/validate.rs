@@ -242,7 +242,7 @@ struct Validate {
     /// True when the user passed a matcher; the gitignore check is then skipped.
     scoped: bool,
     root: PathBuf,
-    /// The buildfile provider's record of shadowed check targets (I2).
+    /// The buildfile provider's record of shadowed check targets.
     shadowed: ShadowedChecks,
 }
 
@@ -270,14 +270,14 @@ impl App for ValidateApp {
             .engine
             .new_state_with_events(fail_fast, ctx.event_sender());
         // One sink for the link and overlap walks: a candidate both skip counts
-        // once. The `.gitignore` check stays complete — a short set would report
-        // a correct file as out of date.
+        // once. The `.gitignore` check stays complete, because an incomplete set
+        // would report a correct file as out of date.
         let gaps = Gaps::new(crate::htquery::format(&validate.matcher));
         let discovery = Discovery::keep_going_unless(fail_fast, &gaps);
 
         let root = validate.root.clone();
         if json.enabled() {
-            // Stdout is the document's (I1): the warnings go into it.
+            // Stdout holds only the document, so the warnings go into it.
             let warnings = std::sync::Mutex::new(Vec::new());
             let res = validate
                 .check(&rs, discovery, &|line: &str| {
@@ -309,10 +309,10 @@ impl App for ValidateApp {
     }
 }
 
-/// The problem an engine that refused to start over `.hephconfig` is, when
-/// `e` is a refusal `--json` reports typed: a remote cache whose scheme no
-/// configured plugin provides (D23), with its remedy as an `add_cache_plugin`
-/// hint. `None` for any other failure, which stays a failure of the command.
+/// The problem to show when the engine refused `.hephconfig` with `e`. Only one
+/// refusal is a problem that `--json` reports: a remote cache whose scheme no
+/// configured plugin provides. Its remedy is an `add_cache_plugin` hint.
+/// `None` for any other failure, which stays a failure of the command.
 fn config_refused(e: &anyhow::Error) -> Option<Shown> {
     let missing = e
         .chain()
@@ -355,8 +355,9 @@ impl Validate {
         } = self;
         let scoped = *scoped;
 
-        // Overlap detection scopes to the user matcher when scoped, else uses the
-        // codegen-tree selector (same one the gitignore enumeration uses).
+        // A scoped validation looks for overlaps in the user's matcher. Otherwise
+        // the selector is the one the `.gitignore` check uses: every target with
+        // an output in the tree.
         let overlap_matcher = if scoped {
             matcher.clone()
         } else {
@@ -364,40 +365,41 @@ impl Validate {
         };
 
         async {
-            // Each check runs to completion before the next begins, and that is
-            // a correctness requirement rather than a style choice.
+            // Each check must run to completion before the next begins.
             //
-            // Each drives its own `Engine::query` walk, and a walk's
-            // `MatchShrug` arm resolves candidates on a *speculative*
-            // `RequestState` whose cycle check walks per-chain breadcrumbs
-            // instead of the shared `DepDag`. That is sound only while one such
-            // chain exists at a time — a guarantee `Engine::query` makes *per
-            // walk* (its arm sits in the consumer of its own fan-out) and
-            // therefore cannot make across walks. `Engine::query`'s own comment
-            // names this command as the way the guarantee gets broken.
+            // Each one drives its own `Engine::query` walk. The `MatchShrug` arm
+            // of a walk resolves candidates on a *speculative* `RequestState`,
+            // whose cycle check walks the breadcrumbs of one chain instead of
+            // the shared `DepDag`. That is sound only while one such chain
+            // exists at a time. `Engine::query` guarantees this within one walk,
+            // because the arm sits in the consumer of the walk's own fan-out. It
+            // cannot guarantee it across walks.
             //
-            // Two chains at once are mutually invisible, and both consequences
-            // reach a build definition: `mem_spec`/`mem_def` are shared and keyed
-            // by addr, so whichever chain creates the cell decides which provider
-            // resolved the addr — and `hashin` folds `def.driver`, so the race
-            // picks the cache key. And two chains that resolve each other close a
-            // cycle neither can see, which hangs where the serial path reported an
-            // error. Both are reachable here: unscoped, checks 2 and 3 run the
-            // *same* `TreeOutputTo("")` matcher, which shrugs at the addr *and*
-            // the spec level, so both walks drive `get_spec` and `get_def`
+            // Two chains at once cannot see each other, which has two results:
+            //
+            // - `mem_spec` and `mem_def` are shared and keyed by addr, so the
+            //   chain that creates the cell decides which provider resolved the
+            //   addr. `hashin` folds `def.driver`, so the race picks the cache
+            //   key.
+            // - Two chains that resolve each other close a cycle that neither
+            //   can see. The engine then gives up one look (`look_at`), and the
+            //   matches can depend on timing.
+            //
+            // Both can happen here. In an unscoped validation, checks 2 and 3 run
+            // the *same* `TreeOutputTo("")` matcher, which shrugs at the addr
+            // *and* the spec level. So both walks drive `get_spec` and `get_def`
             // speculatively over the whole workspace.
             //
-            // Serialising costs much less than three times one walk: the three
-            // share this request's memoizers, so the second and third walk hit
-            // cells the first already filled. It is the *speculative chains* that
-            // must not overlap, not the work they memoize.
+            // Running them in series costs much less than one full walk each:
+            // they share this request's memoizers, so a later walk hits the cells
+            // that the first one filled.
             //
-            // Every result is bound rather than `?`-propagated, so a failing
-            // check never short-circuits the others and every problem is
-            // reported at once.
+            // Every result is bound instead of propagated with `?`, so a failing
+            // check does not stop the others and every problem is reported at
+            // once.
 
             // 1. Link every in-scope target: parse + resolve its runtime inputs.
-            //    No execution — proves the graph is well-formed.
+            //    Nothing is executed: this proves that the graph is well-formed.
             //    Each failure keeps the target it was met at.
             let link_res: Vec<Problem> = async {
                 let addrs: Vec<Addr> = match Arc::clone(engine)
@@ -414,14 +416,17 @@ impl Validate {
                 }
                 let futs = addrs.iter().map(|addr| {
                     enclose!((engine, rs, addr) async move {
-                        // A listed candidate that doesn't resolve standalone —
-                        // e.g. go per-platform variants that only resolve as
-                        // in-context deps — has no graph of its own to link. The
-                        // helper rather than a `query_*` stream: the fan-out below
-                        // reports *every* failure, and a stream stops at the
-                        // first. A family (I2) has no def to link: validate
-                        // binds no params, so it skips one rather than report
-                        // its `FamilyUnbound`.
+                        // `None` is a listed candidate that has no graph of its
+                        // own to link, because it does not resolve standalone.
+                        // Go's per-platform variants, for example, resolve only
+                        // as deps in a context. A family, a target with a
+                        // required param, has no def to link either: validate
+                        // binds no params, so it skips the family instead of
+                        // reporting its `FamilyUnbound`.
+                        //
+                        // This does not use a `query_*` stream, because a stream
+                        // stops at the first failure and the fan-out below
+                        // reports *every* one.
                         let Some(def) = Arc::clone(&engine).walk_def(rs.clone(), &addr).await?
                         else {
                             return Ok(());
@@ -433,9 +438,9 @@ impl Validate {
                     })
                 });
                 // Always aggregate: validate reports every broken target, not
-                // just the first one to fail. This fan-out is genuinely
-                // concurrent and stays so — it resolves real deps on `rs`, not
-                // speculative candidates, so it starts no chain.
+                // just the first one to fail. This fan-out can be concurrent: it
+                // resolves real deps on `rs`, not speculative candidates, so it
+                // starts no speculative chain.
                 let results = futures::future::join_all(futs).await;
                 addrs
                     .iter()
@@ -453,10 +458,11 @@ impl Validate {
 
             // 1b. Every Starlark plugin evaluates. Evaluation is lazy (a
             //    broken plugin fails at its first call), so the link walk
-            //    met only the plugins its BUILD files call; this forces the
-            //    rest. Run after it, so a plugin a BUILD file called keeps
-            //    the module the provider evaluated, and its failure the
-            //    walk already met is one problem (same culprit module).
+            //    met only the plugins its BUILD files call. This check forces
+            //    the rest. It runs after the link walk, so a plugin that a
+            //    BUILD file called keeps the module the provider evaluated. A
+            //    failure that the walk already met is then one problem, with
+            //    the same culprit module.
             let plugin_res = plugin_problems(engine, rs).await;
 
             // 2. Detect overlapping `codegen = copy` outputs.
@@ -465,8 +471,8 @@ impl Validate {
                 .await;
 
             // 3. The codegen checks (whole-workspace runs only). Their walk
-            //    is never short, and so fails on every package the other
-            //    walks skip: each one is a problem of its own, unless
+            //    skips nothing, so it fails on every package that the other
+            //    walks skip. Each one is a problem of its own, unless
             //    `--fail-fast` (the walks run complete) stops at the first.
             let codegen = if scoped {
                 CodegenFindings::default()
@@ -493,7 +499,7 @@ impl Validate {
                         .collect()
                 });
 
-            // 5. No target shadows a BUILD-file check target (I2). The provider
+            // 5. No target shadows a BUILD-file check target. The provider
             //    records each as it lists a package, and check 1's walk listed
             //    every package in scope. Run and query never read the record.
             let shadowed_res = Ok(shadowed_check_problems(shadowed, matcher));
@@ -548,8 +554,8 @@ impl Validate {
     }
 
     /// `problems` as they are shown: a walked failure as the record `heph
-    /// run` would box, blamed from the target it was met at. A stop is no
-    /// problem (U39); `Err` when stops were all there was.
+    /// run` would box, blamed from the target it was met at. A cancellation is
+    /// not a problem. `Err` when there were only cancellations.
     async fn show(
         &self,
         rs: &Arc<RequestState>,
@@ -568,10 +574,9 @@ impl Validate {
                     stopped = true;
                 }
                 Problem::Walked(w) => {
-                    // Without a target it was entered through, the culprit
-                    // its chain names: a file that did not evaluate while a
-                    // complete walk scanned a package (EVAL-11), which no
-                    // target led into.
+                    // An error that was entered through no target is blamed on
+                    // the culprit its chain names. That is a file that did not
+                    // evaluate while a complete walk scanned a package.
                     let rec = match w.entry() {
                         Some(at) => Some(
                             crate::engine::failure_record_of(&self.engine, rs, at, &w.error).await,
@@ -717,8 +722,8 @@ pub async fn codegen_findings(
             .await?;
         let existing = crate::commands::tool::codegen::read_gitignore(root)?;
         // No codegen target and no section to keep fresh: a workspace that
-        // never used codegen passes without a `.gitignore` (CLI-17). A section
-        // left behind by targets that are gone is still checked.
+        // never used codegen passes without a `.gitignore`. A section left
+        // behind by targets that are gone is still checked.
         if entries.is_empty() && !gitignore::has_markers(&existing) {
             return Ok(Vec::new());
         }
@@ -738,12 +743,12 @@ pub async fn codegen_findings(
     CodegenFindings { failures, warnings }
 }
 
-/// The warnings `validate` prints for findings local to this checkout: every
-/// item `codegen status` lists except a stale section, which fails instead,
-/// and a target or package that did not resolve, which the link check
-/// already fails on (CLI-17/STAGE-21: each cause once, and not as a codegen
-/// finding). One line per item, then one pointing at `heph tool codegen
-/// status`.
+/// The warnings `validate` prints for findings local to this checkout: one line
+/// per item, then one that points at `heph tool codegen status`. Two kinds of
+/// item that `codegen status` lists are left out:
+/// - a stale section, which fails instead;
+/// - a target or package that did not resolve. The link check already fails on
+///   it, and each cause is reported once.
 fn local_findings_warnings(report: &StatusReport) -> Vec<String> {
     let mut out: Vec<String> = report
         .items
@@ -768,7 +773,7 @@ fn local_findings_warnings(report: &StatusReport) -> Vec<String> {
     out
 }
 
-/// One problem per check target a target in `matcher`'s scope shadows (I2),
+/// One problem per check target that a target in `matcher`'s scope shadows,
 /// in package order. Empty without the buildfile plugin, which is the only
 /// writer of `shadowed`.
 fn shadowed_check_problems(shadowed: &ShadowedChecks, matcher: &Matcher) -> Vec<Problem> {
@@ -807,13 +812,14 @@ struct Walked {
 
 impl Walked {
     /// The target the walk entered its error through: the one it met it at,
-    /// else the innermost target the error's stage frames name. An error
-    /// with one is drawn with how the request reached its culprit
-    /// ([`failure_record_of`](crate::engine::failure_record_of): the
+    /// else the innermost target the error's stage frames name.
+    ///
+    /// An error with such a target is drawn with how the request reached its
+    /// culprit ([`failure_record_of`](crate::engine::failure_record_of)): the
     /// record's path, and for a file that did not evaluate, the "evaluated
-    /// while looking up …" row); one with none is a package scan's
-    /// ([`walk_failure_record`](crate::engine::walk_failure_record)), drawn
-    /// with neither.
+    /// while looking up …" row. An error without one comes from a package scan
+    /// ([`walk_failure_record`](crate::engine::walk_failure_record)) and is
+    /// drawn with neither.
     fn entry(&self) -> Option<&Addr> {
         self.at
             .as_ref()
@@ -876,8 +882,8 @@ fn innermost_cause_is<T: std::error::Error + 'static>(e: &anyhow::Error) -> bool
         .is_some_and(|f| f.error().is::<T>())
 }
 
-/// What makes two walked errors one problem, all of it typed: never an
-/// error's text (U44).
+/// What makes two walked errors one problem. All of it is typed, never an
+/// error's text: two different problems can have the same text.
 #[derive(PartialEq, Eq, Hash)]
 enum ProblemKey {
     /// An error the engine blames on a culprit
@@ -919,10 +925,10 @@ enum ProblemKind {
     },
     UnknownOptions(Vec<String>),
     /// A Starlark plugin whose modules did not evaluate, by the plugin and
-    /// the module it failed in. Its evaluation is not kept, so the plugin
-    /// check evaluating it again raises it as a new object from the one a
-    /// BUILD file's call raised; and its diagnostic has no location to key
-    /// on, since a plugin module is no workspace file.
+    /// the module it failed in. A failed evaluation is not kept, so the plugin
+    /// check evaluates it again and raises another object than a BUILD file's
+    /// call did. Its diagnostic has no location to key on, since a plugin
+    /// module is no workspace file.
     PluginEval {
         plugin: String,
         module: String,
@@ -996,18 +1002,18 @@ fn problem_key(e: &anyhow::Error, at: usize) -> ProblemKey {
     }
 }
 
-/// One error per problem (error-reporting D8, CLI-17/STAGE-21), keyed by
-/// [`ProblemKey`]. The link walk reaches a broken target from each target
-/// that depends on it, and the other checks walk the workspace again, so one
-/// cause arrives once per path. Each problem keeps the place of its first
-/// arrival in `arrivals`, and the arrival that says most about it:
-/// - one entered through a target (each arrival's `bool`,
-///   [`Walked::entry`]) over one entered through none, whatever their
-///   order: only it draws how the request reached the culprit. A package
-///   scan reaches a file that did not evaluate through no target, with a
-///   shorter chain than the link walk's arrival through the target that
-///   looked it up;
-/// - among those equal on that, the shortest chain, which is the culprit's
+/// One error per problem, keyed by [`ProblemKey`]. The link walk reaches a
+/// broken target from each target that depends on it, and the other checks
+/// walk the workspace again, so one cause arrives once per path. Each problem
+/// keeps the place of its first arrival in `arrivals`, and the arrival that
+/// says most about it:
+/// - One entered through a target (each arrival's `bool`,
+///   [`Walked::entry`]) wins over one entered through none, whatever their
+///   order: only it draws how the request reached the culprit. The length of
+///   the chain cannot decide this. A package scan reaches a file that did not
+///   evaluate through no target, and its chain is shorter than that of the
+///   link walk, which came through the target that looked the file up.
+/// - Among those equal on that, the shortest chain wins. It is the culprit's
 ///   own error when the walk reached it.
 ///
 /// One `(first, chosen)` pair of indexes into `arrivals` per problem, in
@@ -1016,8 +1022,9 @@ fn dedupe_by_cause(arrivals: &[(&anyhow::Error, bool)]) -> Vec<(usize, usize)> {
     // Every key is made while all of `arrivals` is alive (borrowed), so two
     // errors' causes have one address only when they are one object:
     // comparing an `Object` cause compares objects, never freed memory.
-    // An arrival's rank, lowest kept: entered through a target first, then
-    // the shortest chain.
+    //
+    // Beside each key is the arrival's rank. The lowest is kept: entered
+    // through a target first, then the shortest chain.
     let keys: Vec<(ProblemKey, (bool, usize))> = arrivals
         .iter()
         .enumerate()
@@ -1145,9 +1152,10 @@ async fn execute_async(
     let matcher = package_matcher_or_all(args.matcher.as_deref())?;
     let (engine, shutdown, shadowed) = match bootstrap::new_validate_engine(&global, session) {
         Ok(built) => built,
-        // A refusal of `.hephconfig` `--json` reports typed is a problem
-        // like the checks' (exit 1, its box on stderr), and the document
-        // lists it; no check ran. Any other failure stays the command's.
+        // A refusal of `.hephconfig` that `config_refused` knows is a problem
+        // like those of the checks (exit 1, its box on stderr), and the
+        // document lists it. No check ran. Any other failure stays a failure
+        // of the command.
         Err(e) => {
             let problem = config_refused(&e).ok_or(e)?;
             let problems = vec![problem];
@@ -1169,7 +1177,7 @@ async fn execute_async(
         fail_fast: global.fail_fast,
         out: args.out.clone(),
     };
-    // Under the output flags stdout carries the record alone (I1).
+    // Under the output flags stdout carries only the record.
     let interactive = tui::should_use_tui(global.no_tui) && !args.out.enabled();
     tui::run_app_with(
         app,
@@ -1243,8 +1251,8 @@ pub(crate) mod tests {
         kept(errs).len()
     }
 
-    /// U44: two problems of one culprit whose innermost text happens to be
-    /// the same are two problems, not one.
+    /// Two problems of one culprit whose innermost text happens to be the
+    /// same are two problems, not one.
     #[test]
     fn dedupe_keeps_two_problems_whose_text_matches() {
         let a = staged(anyhow::anyhow!("boom"), Boundary::GetDef, "//c:t");
@@ -1455,11 +1463,12 @@ pub(crate) mod tests {
     }
 
     /// One file that did not evaluate, reached by the link walk through a
-    /// target and by a package scan through none, is one problem, and the
-    /// arrival kept is the one entered through a target, whichever came
-    /// first and however much shorter the scan's chain is: only it draws
-    /// how the request reached the file ("evaluated while looking up …",
-    /// V1's `validate::validate_box_is_runs_box_less_its_took_down_row`).
+    /// target and by a package scan through none, is one problem. The arrival
+    /// kept is the one entered through a target, whichever came first and
+    /// however much shorter the scan's chain is. Only that arrival draws how
+    /// the request reached the file ("evaluated while looking up …"). The e2e
+    /// test `validate::validate_box_is_runs_box_less_its_took_down_row` checks
+    /// the box.
     #[test]
     fn dedupe_keeps_the_arrival_entered_through_a_target() {
         use hplugin::diagnostic::{Diagnostic, SourceLoc, Stage};
@@ -1575,7 +1584,7 @@ pub(crate) mod tests {
 
     #[test]
     fn local_findings_skip_the_stale_section_and_point_at_status() {
-        // An unresolved target is the link check's to report (CLI-17).
+        // The link check reports an unresolved target, so it is not here.
         let report = StatusReport {
             check: false,
             items: vec![
@@ -1602,9 +1611,9 @@ pub(crate) mod tests {
         assert!(local_findings_warnings(&clean).is_empty());
     }
 
-    /// `--json`: one object per problem, a finding's facts from its record
-    /// and its stage null; an error no target is blamed for, its frames on
-    /// one line and nothing else.
+    /// `--json` has one object per problem. A finding has the facts of its
+    /// record and a null stage. An error no target is blamed for has its
+    /// frames on one line and nothing else.
     #[test]
     fn json_view_lists_every_problem_as_an_object() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1647,7 +1656,7 @@ pub(crate) mod tests {
         output::check_keys(&view)
     }
 
-    // ---- shadowed check targets (I2) ---------------------------------------
+    // ---- shadowed check targets --------------------------------------------
 
     use super::shadowed_check_problems;
     use crate::engine::{Config, Discovery, Engine, PluginParts};
@@ -1820,9 +1829,9 @@ pub(crate) mod tests {
         assert!(!text.contains("//p:text"), "{text}");
     }
 
-    /// The wiring, end to end in-process: the engine `heph validate` builds
-    /// hands validate the same record the buildfile provider writes to, and
-    /// validate's own check sequence turns a shadow into its failure.
+    /// The engine that `heph validate` builds hands validate the same record
+    /// that the buildfile provider writes to, and validate's own check sequence
+    /// turns a shadow into its failure.
     #[tokio::test]
     async fn validate_engine_reports_shadow() {
         use crate::engine::gitignore::{BEGIN_MARKER, END_MARKER};
@@ -1845,7 +1854,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(abs.parent().expect("parent")).expect("mkdir");
             std::fs::write(&abs, content).expect("write");
         }
-        // Fresh, so the shadow is the only problem.
+        // An up-to-date section, so the shadow is the only problem.
         std::fs::write(
             dir.path().join(".gitignore"),
             format!("{BEGIN_MARKER}\n{END_MARKER}\n"),

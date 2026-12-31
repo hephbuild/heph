@@ -1,26 +1,27 @@
 //! Runs that rebuild targets other runs are reading, on one home, at once.
 //!
-//! The rule under test: a rebuild never waits for a reader. When it did, a run
-//! that held what it had read while waiting for another run's rebuild could
-//! wait forever, because that rebuild waited for it. Each `cN_…` test sets up
-//! one such cycle (`N` as numbered in #852's design), asserts that both runs
-//! finish **while the other's results are still held**, and then that the held
-//! results read the bytes their own run resolved.
+//! The rule under test: a rebuild never waits for a reader. Without the rule,
+//! a run that holds what it read while it waits for another run's rebuild could
+//! wait forever, because that rebuild waits for it. Most tests here set up one
+//! such cycle. They assert that both runs finish **while the other's results
+//! are still held**, and then that the held results read the bytes their own
+//! run resolved. The cycles are described in
+//! https://github.com/hephbuild/heph/issues/852.
 //!
-//! Each run is an engine of its own, sharing the lock files and the local cache
-//! with the other and nothing in memory, as two processes do.
+//! Each run is an engine of its own. It shares the lock files and the local
+//! cache with the other, and nothing in memory, as two processes do.
 //!
-//! **Bytes.** Unless a test says otherwise a target is not reproducible: its
-//! output names the engine that built it (`x by one`), so a result that reads
+//! **Bytes.** Unless a test says otherwise, a target is not reproducible: its
+//! output names the engine that built it (`x by one`). So a result that reads
 //! another run's rebuild shows it.
 //!
 //! **Interleaving.** Nothing here sleeps for a race to happen. A [`Gate`] stops
-//! an engine as it parses or runs one target, both without holding a thread or
-//! a process; a held result is a reader; and a gateway the test holds itself
-//! stands for a third run building that target.
+//! an engine as it parses or runs one target, without holding a thread or a
+//! process. A held result is a reader. A gateway that the test itself holds
+//! stands for a third run that builds that target.
 //!
 //! **Hangs.** Every wait has a deadline, and dropping [`Home`] cancels every
-//! request, so a run that is stuck fails its test and is gone.
+//! request. So a run that is stuck fails its test and does not stay alive.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -102,8 +103,8 @@ struct Stub {
     parse: HashMap<&'static str, Gate>,
     /// Gates on running a target, under every lock a run of it holds.
     run: HashMap<&'static str, Gate>,
-    /// Who writes the output of the targets in `stamped`; `None` leaves what
-    /// the script wrote, the same whoever runs it.
+    /// Who writes the output of the targets in `stamped`. `None` leaves what
+    /// the script wrote, which is the same for every engine.
     label: Option<&'static str>,
     stamped: Vec<String>,
     /// Write each output as a script a credential can run as its tool.
@@ -216,7 +217,8 @@ fn edited(addr: &str, runtime_deps: &[&str]) -> Target {
     }
 }
 
-/// A target every run runs: a place for a [`Gate`] inside another's build.
+/// A target that runs in every run, so that a test can put a [`Gate`] inside
+/// the build of another target.
 fn uncached(addr: &str) -> Target {
     Target {
         cache: Some(Value::Bool(false)),
@@ -265,8 +267,8 @@ impl Drop for Home {
         for e in engines.iter() {
             e.cancel_all_requests();
         }
-        // Let what was cancelled unwind on the other workers before the
-        // directory goes, or it would write the directory back.
+        // Let the cancelled work end on the other workers before the directory
+        // is deleted. Otherwise that work would create the directory again.
         let since = std::time::Instant::now();
         while engines.iter().any(|e| Arc::strong_count(e) > 1)
             && since.elapsed() < Duration::from_secs(5)
@@ -276,7 +278,7 @@ impl Drop for Home {
     }
 }
 
-/// What sets one engine of a [`Home`] apart.
+/// How one engine of a [`Home`] differs from the others.
 #[derive(Default)]
 struct Setup<'a> {
     parse: &'a [(&'static str, &'a Gate)],
@@ -294,7 +296,8 @@ impl Home {
         })
     }
 
-    /// An engine on this home over `targets`, signing what it builds `label`.
+    /// An engine on this home over `targets`. It writes `label` in what it
+    /// builds.
     fn engine(
         &self,
         label: &'static str,
@@ -348,10 +351,10 @@ impl Home {
         Ok(())
     }
 
-    /// Whether the run whose inputs stop at `inputs` comes to hold `rev` among
-    /// them. The caller holds its target's gateway, without which nothing writes
-    /// it: what uses it is a reader. And that run's key, which reads `rev` in
-    /// passing, was settled before its inputs.
+    /// Whether the run whose inputs stop at `inputs` gets to hold `rev` among
+    /// them. The caller holds the gateway of `rev`'s target, and nothing writes
+    /// `rev` without that gateway, so whatever uses it is a reader. The run's
+    /// key also reads `rev` for a moment, but it is settled before the inputs.
     async fn staged(engine: &Engine, rev: &Revision, inputs: &Gate) -> anyhow::Result<bool> {
         let addr = parse_addr(rev.addr)?;
         if tokio::time::timeout(STAGE, inputs.reached("a run's inputs"))
@@ -403,8 +406,8 @@ fn forced() -> ResultOptions {
     }
 }
 
-/// The selection naming `addrs`: named, so the walk resolves none of them and
-/// a gated one holds up only itself.
+/// The selection that names `addrs`. Because they are named, the walk resolves
+/// none of them, and a gated one delays only itself.
 fn named(addrs: &[&str]) -> anyhow::Result<Matcher> {
     Ok(Matcher::Or(
         addrs
@@ -414,8 +417,8 @@ fn named(addrs: &[&str]) -> anyhow::Result<Matcher> {
     ))
 }
 
-/// A run in progress. What it returns stays in `run`, and so held, until the
-/// test takes it.
+/// A run in progress. What it returns stays in `run`, and so stays held, until
+/// the test takes it.
 struct Running<T> {
     run: JoinHandle<anyhow::Result<T>>,
     events: UnboundedReceiver<BuildEvent>,
@@ -528,9 +531,9 @@ async fn finish<T>(run: JoinHandle<anyhow::Result<T>>) -> anyhow::Result<T> {
         .context("the run never finished")??
 }
 
-/// `heph run --force <addr>`, to the end of its process: its result let go of
-/// and its background jobs, the cleanup of what it superseded among them, over.
-/// Returns who built what it read.
+/// `heph run --force <addr>`, to the end of its process. Its result is dropped
+/// and its background jobs are over, including the cleanup of what it
+/// superseded. Returns who built what it read.
 async fn force_to_the_end(engine: &Arc<Engine>, addr: &'static str) -> anyhow::Result<Vec<String>> {
     let rs = engine.new_state();
     let run = {
@@ -546,9 +549,9 @@ async fn force_to_the_end(engine: &Arc<Engine>, addr: &'static str) -> anyhow::R
     Ok(read)
 }
 
-/// Both runs' results, each finished while the other's were still held: a
-/// result is only let go of by the caller. A failure adds what each run said it
-/// waits for, which no assertion depends on.
+/// The results of both runs. Each run finishes while the other's results are
+/// still held, because only the caller drops a result. A failure adds what each
+/// run said it waits for. No assertion depends on that text.
 async fn both<A, B>(mut a: Running<A>, mut b: Running<B>) -> anyhow::Result<(A, B)> {
     let (one, two) = tokio::join!(
         tokio::time::timeout(HANG, &mut a.run),
@@ -593,10 +596,10 @@ fn is_revision_changed(e: &anyhow::Error) -> bool {
     })
 }
 
-// ---- C1, C2: finished targets held while others are still to be forced ----
+// ---- Finished targets held while others are still to be forced ----
 
-/// Two engines over `x`, `y` and `g`; the first cannot resolve `y`, the second
-/// `x`, until the returned gates open.
+/// Two engines over `x`, `y` and `g`. Until the returned gates open, the first
+/// cannot resolve `y` and the second cannot resolve `x`.
 fn x_first_and_y_first(
     home: &Home,
     reproducible: bool,
@@ -615,8 +618,9 @@ fn x_first_and_y_first(
     Ok(([one, two], gates))
 }
 
-/// Let two runs over [`x_first_and_y_first`] engines meet: the first is done
-/// with `x` and still has `y` to build, the second the other way round.
+/// Let two runs over [`x_first_and_y_first`] engines meet. The first is done
+/// with `x` and still has `y` to build. The second is done with `y` and still
+/// has `x` to build.
 async fn cross<A, B>(
     one: &mut Running<A>,
     two: &mut Running<B>,
@@ -628,8 +632,9 @@ async fn cross<A, B>(
     Ok(())
 }
 
-/// C1 and C2 as a selection: `addrs` in both runs. With `reproducible` only
-/// the locks are in play.
+/// Both runs select `addrs`. Each holds the target it finished while it has the
+/// other one still to force. With `reproducible`, only the locks can go wrong,
+/// because both runs build the same bytes.
 async fn selections_cross(addrs: &[&str], reproducible: bool) -> anyhow::Result<()> {
     let no_scratch = ResultOptions {
         no_scratch: true,
@@ -662,26 +667,27 @@ async fn selections_cross(addrs: &[&str], reproducible: bool) -> anyhow::Result<
     Ok(())
 }
 
-/// C1 over reproducible targets: only the locks are in play.
+/// The targets are reproducible, so this tests only the locks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c1_two_forced_selections_both_finish() -> anyhow::Result<()> {
+async fn two_forced_selections_both_finish() -> anyhow::Result<()> {
     selections_cross(&["//p:x", "//p:y"], true).await
 }
 
-/// C1: and each run hands out what it built itself.
+/// Each run hands out what it built itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c1_two_forced_selections_keep_their_own_bytes() -> anyhow::Result<()> {
+async fn two_forced_selections_keep_their_own_bytes() -> anyhow::Result<()> {
     selections_cross(&["//p:x", "//p:y"], false).await
 }
 
-/// C2: the same members, through a transparent group a selection names.
+/// The same targets, through a transparent group that the selection names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c2_two_forced_selections_of_a_group_both_finish() -> anyhow::Result<()> {
+async fn two_forced_selections_of_a_group_both_finish() -> anyhow::Result<()> {
     selections_cross(&["//p:g"], true).await
 }
 
-/// C2, `--force //p:g`: one address is enough, and so is asking for no output,
-/// for which a group still hands out every member's.
+/// `--force //p:g`: one address is enough to form the cycle. A request for no
+/// output is enough too, because a group still hands out the outputs of every
+/// member.
 async fn single_groups_cross(reproducible: bool) -> anyhow::Result<()> {
     for outputs in [OutputMatcher::All, OutputMatcher::None] {
         let home = Home::new()?;
@@ -703,19 +709,19 @@ async fn single_groups_cross(reproducible: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C2 on a single address, over reproducible targets.
+/// The targets are reproducible, so this tests only the locks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c2_two_forced_group_addresses_both_finish() -> anyhow::Result<()> {
+async fn two_forced_group_addresses_both_finish() -> anyhow::Result<()> {
     single_groups_cross(true).await
 }
 
-/// C2 on a single address: and each run hands out what it built itself.
+/// Each run hands out what it built itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c2_two_forced_group_addresses_keep_their_own_bytes() -> anyhow::Result<()> {
+async fn two_forced_group_addresses_keep_their_own_bytes() -> anyhow::Result<()> {
     single_groups_cross(false).await
 }
 
-// ---- C2 with runtime deps, C3, C5: staged inputs held during a build ----
+// ---- Staged inputs held during a build ----
 
 /// How a run names the two targets it forces.
 #[derive(Clone, Copy)]
@@ -726,14 +732,14 @@ enum Named {
 }
 
 /// One run forces `a` and `q`, the other `b` and `p`. `a` stages `p`, and
-/// before it runs needs `q`, which its own run forces; `b` stages `q` and needs
-/// `p`. `a_and_b` says through what, and has `a` also need `wa`, and `b` `wb`,
-/// through something their keys leave out: a run of one of these means the key
-/// is settled and the inputs are being taken.
+/// before it runs it needs `q`, which its own run forces. `b` stages `q` and
+/// needs `p`. `a_and_b` defines how they need them. It also makes `a` need `wa`
+/// and `b` need `wb`, through something that their keys leave out. So when `wa`
+/// or `wb` runs, the key is settled and the run is taking its inputs.
 ///
-/// The test holds the gateways of `p` and `q`, as a third run building them
-/// would, until `a` is seen reading `p` and `b` reading `q`. From there each
-/// run's rebuild is of a target the other one reads.
+/// The test holds the gateways of `p` and `q`, as a third run that builds them
+/// would, until it sees `a` read `p` and `b` read `q`. From there, each run
+/// rebuilds a target that the other one reads.
 async fn staged_inputs_cross(a_and_b: fn() -> Vec<Target>, by: Named) -> anyhow::Result<()> {
     let targets = || {
         let mut all = vec![
@@ -760,7 +766,7 @@ async fn staged_inputs_cross(a_and_b: fn() -> Vec<Target>, by: Named) -> anyhow:
     let q_gateway = locks.lock_target(&parse_addr("//p:q")?, &ctoken).await?;
 
     // Each run starts on the target it forces before the one that reaches it as
-    // a dep: the first to ask is the one that decides it is forced.
+    // a dep, because the first request decides that the target is forced.
     let (gate_a, gate_b) = (Gate::new(), Gate::new());
     let (inputs_a, inputs_b) = (Gate::new(), Gate::new());
     let engine = |label, parse, run| {
@@ -822,8 +828,8 @@ async fn staged_inputs_cross(a_and_b: fn() -> Vec<Target>, by: Named) -> anyhow:
         read.sort();
         assert_eq!(read, want);
     }
-    // Last, so that a run which never holds the two at once still shows whether
-    // it finishes.
+    // This check is last. If the race never forms, the test still shows whether
+    // the runs finish.
     assert!(
         p_staged? && q_staged?,
         "both runs finished, but the race never formed: they were not both seen holding a \
@@ -839,23 +845,24 @@ fn through_runtime_deps() -> Vec<Target> {
     ]
 }
 
-/// C2 on a single address whose members reach each other's targets through
-/// `runtime_deps`: no selection says what is forced, only the group does.
+/// Each run forces the address of one group, whose members reach the targets of
+/// the other through `runtime_deps`. No selection says what is forced, only the
+/// group does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c2_forced_group_addresses_crossing_through_runtime_deps_both_finish() -> anyhow::Result<()>
-{
+async fn forced_group_addresses_crossing_through_runtime_deps_both_finish() -> anyhow::Result<()> {
     staged_inputs_cross(through_runtime_deps, Named::Group).await
 }
 
-/// C3: forced targets first reached through `runtime_deps`.
+/// The forced targets are reached through `runtime_deps`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c3_two_forced_runs_crossing_through_runtime_deps_both_finish() -> anyhow::Result<()> {
+async fn two_forced_runs_crossing_through_runtime_deps_both_finish() -> anyhow::Result<()> {
     staged_inputs_cross(through_runtime_deps, Named::Selection).await
 }
 
-/// C3 through a value read at run, which is unhashed and not staged.
+/// The forced targets are reached through a value read at run, which is
+/// unhashed and not staged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c3_two_forced_runs_crossing_through_runtime_reads_both_finish() -> anyhow::Result<()> {
+async fn two_forced_runs_crossing_through_runtime_reads_both_finish() -> anyhow::Result<()> {
     fn reading(addr: &str, staged: &str, read: &str, inputs: &str) -> Target {
         Target {
             run: Some(format!(
@@ -886,7 +893,7 @@ fn map(entries: &[(&str, Value)]) -> Value {
     )
 }
 
-/// The credential `addr`, presenting the field `t` of its one `source`.
+/// The credential `addr`, which presents the field `t` of its one `source`.
 fn credential_from(addr: &str, source: Value) -> Target {
     let present = map(&[("env", map(&[("T", Value::String("${t}".into()))]))]);
     Target {
@@ -900,7 +907,7 @@ fn credential_from(addr: &str, source: Value) -> Target {
     }
 }
 
-/// `addr`, staging `staged` and holding `credential`.
+/// `addr`, which stages `staged` and holds `credential`.
 fn holding(addr: &str, staged: &str, credential: &str) -> Target {
     let mut t = target(addr, &[staged], &[]);
     t.raw_config
@@ -908,11 +915,11 @@ fn holding(addr: &str, staged: &str, credential: &str) -> Target {
     t
 }
 
-/// C5 through a producer: the staged input is held while the target a
-/// credential is read from runs, which needs what the other run reads.
+/// Each run holds its staged input while the producer of a credential runs. The
+/// producer is the target the credential is read from, and it needs what the
+/// other run reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c5_two_forced_runs_crossing_through_credential_producers_both_finish() -> anyhow::Result<()>
-{
+async fn two_forced_runs_crossing_through_credential_producers_both_finish() -> anyhow::Result<()> {
     fn producer(addr: &str, needs: &str, inputs: &str) -> Target {
         Target {
             run: Some(r#"echo '{"t":"material"}' > cred.json"#.to_string()),
@@ -937,9 +944,9 @@ async fn c5_two_forced_runs_crossing_through_credential_producers_both_finish() 
     .await
 }
 
-/// C5: the staged input is held while a credential's tool builds.
+/// Each run holds its staged input while a credential's tool builds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c5_two_forced_runs_crossing_through_credential_tools_both_finish() -> anyhow::Result<()> {
+async fn two_forced_runs_crossing_through_credential_tools_both_finish() -> anyhow::Result<()> {
     /// A credential whose one source runs `tool`, the output of `//p:<name>`,
     /// with `other` as a second tool.
     fn credential(addr: &str, tool: &str, other: &str) -> Target {
@@ -966,10 +973,10 @@ async fn c5_two_forced_runs_crossing_through_credential_tools_both_finish() -> a
     .await
 }
 
-// ---- C4, C6, C7: a rebuild that reaches what its reader holds ----
+// ---- A rebuild that reaches what its reader holds ----
 
-/// A reader's `y`: what it was, or the rebuild if that landed first. Its `x`,
-/// read before the rebuild began, has only one right answer.
+/// A reader's `y` is either the old one, or the rebuild if that finished first.
+/// Its `x` was read before the rebuild began, so it has only one right answer.
 fn assert_read_x_then_either_y(read: &[String], rebuilt_by: &str) {
     assert_eq!(read.first().map(String::as_str), Some("x by seed"));
     let y = read.get(1).map(String::as_str);
@@ -980,11 +987,10 @@ fn assert_read_x_then_either_y(read: &[String], rebuilt_by: &str) {
     );
 }
 
-/// C4: a run reading a group holds `x` and goes on to `y`, which a forced run
-/// is rebuilding; that rebuild reaches `x`, forced too.
+/// A run that reads a group holds `x` and goes on to `y`, which a forced run is
+/// rebuilding. That rebuild reaches `x`, which is forced too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c4_a_group_reader_and_a_rebuild_reaching_what_it_holds_both_finish() -> anyhow::Result<()>
-{
+async fn a_group_reader_and_a_rebuild_reaching_what_it_holds_both_finish() -> anyhow::Result<()> {
     let home = Home::new()?;
     home.seed("seed", y_reaching_x(), &["//p:g"]).await?;
     let (y, w) = (Gate::new(), Gate::new());
@@ -1029,11 +1035,11 @@ fn expiring(t: Target, hours: u32) -> Target {
     }
 }
 
-/// C6: neither run is forced. The first started while both entries were fresh;
-/// for the second, a day later, both have expired, and its rebuild of `y`
-/// reaches `x`.
+/// Neither run is forced. The first starts while both entries are fresh. For
+/// the second, which starts a day later, both have expired, and its rebuild of
+/// `y` reaches `x`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c6_a_plain_run_and_one_rebuilding_expired_entries_both_finish() -> anyhow::Result<()> {
+async fn a_plain_run_and_one_rebuilding_expired_entries_both_finish() -> anyhow::Result<()> {
     let targets = || {
         vec![
             expiring(target("//p:x", &[], &[]), 24),
@@ -1076,13 +1082,13 @@ async fn c6_a_plain_run_and_one_rebuilding_expired_entries_both_finish() -> anyh
     Ok(())
 }
 
-/// C6 the symmetric way: each run holds the entry the other one finds expired.
-/// One definition cannot do that to two runs (an entry written after a run
-/// started is fresh for it), but `max_age_local` reaches no hash, so runs from
-/// before and after an edit of it can.
+/// Each run holds the entry that the other one finds expired. Two runs with one
+/// definition cannot get there, because an entry written after a run started is
+/// fresh for that run. But `max_age_local` reaches no hash, so a run from
+/// before an edit of it and a run from after can.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c6_two_plain_runs_each_holding_what_expired_for_the_other_both_finish()
--> anyhow::Result<()> {
+async fn two_plain_runs_each_holding_what_expired_for_the_other_both_finish() -> anyhow::Result<()>
+{
     let targets = |x_hours, y_hours| {
         vec![
             expiring(target("//p:x", &[], &[]), x_hours),
@@ -1115,10 +1121,10 @@ async fn c6_two_plain_runs_each_holding_what_expired_for_the_other_both_finish()
     Ok(())
 }
 
-/// C7: the plain run holds `x` and has a new `y` to build, so it waits for the
-/// forced run, which is building the old one; that build reaches `x`.
+/// The plain run holds `x` and has a new `y` to build, so it waits for the
+/// forced run, which is building the old `y`. That build reaches `x`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c7_a_forced_run_and_a_plain_run_waiting_to_build_both_finish() -> anyhow::Result<()> {
+async fn a_forced_run_and_a_plain_run_waiting_to_build_both_finish() -> anyhow::Result<()> {
     let home = Home::new()?;
     home.seed("seed", y_reaching_x(), &["//p:x"]).await?;
     let (y, w) = (Gate::new(), Gate::new());
@@ -1153,9 +1159,9 @@ async fn c7_a_forced_run_and_a_plain_run_waiting_to_build_both_finish() -> anyho
     Ok(())
 }
 
-// ---- C8 and clean ----
+// ---- Runs and a clean ----
 
-/// `x` and `y`, keeping several revisions of each.
+/// `x` and `y`, with several revisions of each kept.
 fn with_history(ts: [Target; 2]) -> Vec<Target> {
     ts.into_iter()
         .map(|t| Target {
@@ -1182,8 +1188,9 @@ fn start_clean(engine: &Arc<Engine>) -> anyhow::Result<JoinHandle<anyhow::Result
     }))
 }
 
-/// Wait until a clean has come to `idle`'s target: either it is still in its
-/// gateway, or it is past it and took the revision nobody reads.
+/// Wait until a clean has reached the target of `idle`. Either the clean still
+/// holds the target's gateway, or it is done there and deleted the revision
+/// that nobody reads.
 async fn clean_reached(engine: &Engine, idle: &Revision) -> anyhow::Result<()> {
     let addr = parse_addr(idle.addr)?;
     let since = std::time::Instant::now();
@@ -1200,8 +1207,8 @@ async fn clean_reached(engine: &Engine, idle: &Revision) -> anyhow::Result<()> {
     }
 }
 
-/// Seed `x` and `y`, each beside a revision from before an edit. The engine
-/// that runs next, the read revisions, and the idle ones.
+/// Seed `x` and `y`, each beside a revision from before an edit. Returns the
+/// engine that runs next, the revisions that are read, and the idle ones.
 async fn x_and_y_beside_idle(
     home: &Home,
     backend: LockBackend,
@@ -1237,13 +1244,13 @@ fn current() -> Vec<Target> {
     with_history([target("//p:x", &[], &[]), target("//p:y", &[], &[])])
 }
 
-/// C8: each run holds one target, a clean of both is under way, and each run
+/// Each run holds one target while a clean of both is in progress. Each run
 /// then builds the other target, whose gateway that clean takes.
 async fn runs_cross_a_clean(backend: LockBackend) -> anyhow::Result<()> {
     let home = Home::new()?;
     let (one, read, idle) = x_and_y_beside_idle(&home, backend).await?;
-    // The in-memory locks are one engine's own, so there the three requests are
-    // one process's, as an embedder's are.
+    // The in-memory locks belong to one engine. So with them the three requests
+    // come from one process, as they do for an embedder.
     let engine = |label| match backend {
         LockBackend::Mem => Ok(Arc::clone(&one)),
         LockBackend::Fs => home.engine(label, current(), Setup::default()),
@@ -1296,20 +1303,20 @@ async fn runs_cross_a_clean(backend: LockBackend) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C8 across processes.
+/// Across processes, under the file locks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c8_two_runs_and_a_clean_of_what_they_hold_all_finish() -> anyhow::Result<()> {
+async fn two_runs_and_a_clean_of_what_they_hold_all_finish() -> anyhow::Result<()> {
     runs_cross_a_clean(LockBackend::Fs).await
 }
 
-/// C8 inside one process, under the in-memory locks.
+/// Inside one process, under the in-memory locks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c8_two_requests_and_a_clean_under_memory_locks_all_finish() -> anyhow::Result<()> {
+async fn two_requests_and_a_clean_under_memory_locks_all_finish() -> anyhow::Result<()> {
     runs_cross_a_clean(LockBackend::Mem).await
 }
 
-/// A clean waits for a reader, deletes nothing under it, and deletes the
-/// revision once it is let go of.
+/// A clean waits for a reader and deletes nothing that the reader still holds.
+/// Once the reader releases the revision, the clean deletes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clean_deletes_a_read_revision_once_it_is_released() -> anyhow::Result<()> {
     for backend in [LockBackend::Fs, LockBackend::Mem] {
@@ -1334,9 +1341,9 @@ async fn a_clean_deletes_a_read_revision_once_it_is_released() -> anyhow::Result
 
 // ---- A run keeps the bytes it resolved ----
 
-/// `p` is rebuilt, to other bytes, after another run folded its hashout into a
-/// key and before that run stages it. Both succeed, and what the consumer read
-/// is what its key names: whether it found `p` cached or built it.
+/// `p` is rebuilt, to other bytes, after another run put its hashout into a key
+/// and before that run stages it. Both runs succeed, and the consumer reads
+/// what its key names, whether its run found `p` cached or built it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_target_forced_between_a_hashout_and_its_staging_stages_the_keyed_bytes()
 -> anyhow::Result<()> {
@@ -1370,7 +1377,7 @@ async fn a_target_forced_between_a_hashout_and_its_staging_stages_the_keyed_byte
         one.finished("//p:p").await?;
         slow.reached("the key of c, waiting for slow").await?;
         assert_eq!(force_to_the_end(&two, "//p:p").await?, ["p by two"]);
-        // Its cleanup is over, and left what `one` resolved.
+        // Its cleanup is over, and it did not delete what `one` resolved.
         let p = revision(&two, "//p:p").await?;
         assert!(
             two.stores_superseded(&parse_addr(p.addr)?, &p.hashin)?,
@@ -1392,7 +1399,8 @@ async fn a_target_forced_between_a_hashout_and_its_staging_stages_the_keyed_byte
     Ok(())
 }
 
-/// Another run rebuilds a target this one finished and still has to hand out.
+/// Another run rebuilds a target that this run finished and has not handed out
+/// yet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forced_run_hands_out_what_it_built_after_another_replaced_it() -> anyhow::Result<()> {
     for fail_fast in [false, true] {
@@ -1421,9 +1429,9 @@ async fn a_forced_run_hands_out_what_it_built_after_another_replaced_it() -> any
     Ok(())
 }
 
-/// A request that let go of `x` and asks for it again after another run replaced
-/// it, and cleaned up what it replaced, is told so: it is not served the bytes
-/// written since.
+/// A request releases `x`. Another run then replaces `x` and cleans up what it
+/// replaced. When the request asks for `x` again, it gets an error that says so,
+/// not the new bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_released_output_replaced_since_is_a_changed_revision() -> anyhow::Result<()> {
     let home = Home::new()?;
@@ -1441,7 +1449,7 @@ async fn a_released_output_replaced_since_is_a_changed_revision() -> anyhow::Res
     };
     assert_eq!(builders(&*read().await?), ["x by seed"]);
     assert_eq!(force_to_the_end(&two, "//p:x").await?, ["x by two"]);
-    // Nothing was resolving, so the old bytes are gone.
+    // No run was resolving `x`, so the old bytes are gone.
     let x = revision(&two, "//p:x").await?;
     assert!(!two.stores_superseded(&parse_addr(x.addr)?, &x.hashin)?);
 
@@ -1452,9 +1460,9 @@ async fn a_released_output_replaced_since_is_a_changed_revision() -> anyhow::Res
     Ok(())
 }
 
-/// A plain run keeps a target it finished, though another build of it, from
-/// edited sources, trims the revision before this run hands it out: a target
-/// keeps one by default.
+/// A plain run keeps a target it finished until it hands it out. A build of the
+/// same target from edited sources would otherwise trim that revision, because
+/// a target keeps one revision by default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plain_run_keeps_a_finished_target_another_build_would_trim() -> anyhow::Result<()> {
     let home = Home::new()?;
@@ -1471,7 +1479,7 @@ async fn a_plain_run_keeps_a_finished_target_another_build_would_trim() -> anyho
 
     let mut one = select(&one, &["//p:x", "//p:y"], plain())?;
     one.finished("//p:x").await?;
-    // Its trim runs in the background: drained, so it is over.
+    // Its trim runs in the background. The drain waits until it is over.
     let new_x = tokio::time::timeout(HANG, common::run_drain(&two, "//p:x"))
         .await
         .context("the edited build")?;

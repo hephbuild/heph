@@ -8,27 +8,27 @@ use std::sync::Arc;
 use crate::tui::log_sink::{LogSink, MakeLogSink};
 use crate::tui::session::SessionSlot;
 
-// fuser is chatty at info!/warn! during mount lifecycle. Cap it at
-// error! by default so genuine failures surface but lifecycle noise
-// is silenced. object_store emits an info! ("fetching token from
-// metadata server") on every cloud token fetch — cap it at warn! so the
-// noise is silenced but real credential failures surface. oci_client's
-// warn!s all report a registry quirk it has already worked around (no
-// manifest `Location` header, chunked push falling back to monolithic),
-// once per push: nothing a user can act on, so cap it at error!. Users
-// raise any of them via `HEPH_LOG=fuser=debug` / `HEPH_LOG=object_store=info`
-// / `HEPH_LOG=oci_client=warn`.
+// Three dependencies are capped, so that their real failures still show:
+// - fuser logs a lot at info! and warn! when it mounts and unmounts: error!.
+// - object_store logs an info! ("fetching token from metadata server") on every
+//   cloud token fetch: warn!.
+// - oci_client logs a warn! once per push for a registry problem that it has
+//   already worked around (no manifest `Location` header, chunked push falling
+//   back to monolithic). A user can do nothing about it: error!.
 //
-// `HEPH_LOG`, not `RUST_LOG`: heph's own variable, so a `RUST_LOG` set for
-// some other Rust tool in the same shell does not reconfigure heph.
+// Users raise any of them with `HEPH_LOG=fuser=debug`,
+// `HEPH_LOG=object_store=info` or `HEPH_LOG=oci_client=warn`.
+//
+// `HEPH_LOG`, not `RUST_LOG`: a `RUST_LOG` set for another Rust tool in the same
+// shell must not change what heph logs.
 const LOG_ENV: &str = "HEPH_LOG";
 const DEFAULT_FILTER: &str = "info,fuser=error,object_store=warn,oci_client=error";
 const QUIET_FILTER: &str = "warn,fuser=error,oci_client=error";
 
 /// Install the subscriber. `quiet` is `heph run --raw`, whose stderr carries only
-/// failures: it lowers the default to `warn`, and `HEPH_LOG` still has the last
-/// word. The filter is fixed here, so the views need no quiet form of their own:
-/// `info!` is all they print on a healthy run.
+/// failures: it changes the default to `warn`, and `HEPH_LOG` still overrides it.
+/// The views need no quiet form of their own, because on a healthy run they print
+/// only `info!`.
 ///
 /// The returned sink records into `session` once a run opens it.
 pub fn init(quiet: bool, session: Arc<SessionSlot>) -> LogSink {
@@ -39,13 +39,13 @@ pub fn init(quiet: bool, session: Arc<SessionSlot>) -> LogSink {
         Ok(filter) => (filter, std::env::var(LOG_ENV).unwrap_or_default()),
         Err(_) => (EnvFilter::new(default_filter), default_filter.to_string()),
     };
-    // Plugins get the same filter, so they drop what this subscriber would before
-    // paying to forward it across the seam.
+    // Plugins get the same filter, so they do not send heph the events that this
+    // subscriber would drop.
     hplugin_runtime::logs::set_plugin_log_filter(&directives, filter.max_level_hint());
 
-    // tracing_subscriber defaults ANSI on regardless of where the writer points.
-    // Our writer is stderr, so gate color on stderr's capability — otherwise a
-    // redirected/piped stderr gets raw escape codes like `^[[32m INFO^[[0m`.
+    // tracing_subscriber turns ANSI on whatever the writer is. This writer is
+    // stderr, so use color only when stderr supports it. Otherwise a redirected
+    // or piped stderr gets raw escape codes like `^[[32m INFO^[[0m`.
     let fmt_layer = fmt::layer()
         .with_target(false)
         .without_time()
@@ -81,10 +81,10 @@ mod tests {
         }
     }
 
-    /// oci_client's warn!s (e.g. "Registry is not respecting the OCI
-    /// Distribution Specification … Working around this issue...") are
-    /// workarounds it already applied, once per push: the default and quiet
-    /// filters drop them, and still show its errors.
+    /// oci_client logs a warn! once per push for a workaround it already applied
+    /// ("Registry is not respecting the OCI Distribution Specification … Working
+    /// around this issue..."). The default and quiet filters drop these, and still
+    /// show its errors.
     #[test]
     fn default_filters_drop_oci_client_workaround_warnings() {
         for filter in [DEFAULT_FILTER, QUIET_FILTER] {

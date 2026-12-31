@@ -1,21 +1,18 @@
-//! Guards the native-library chokepoint.
+//! Only `core.native`, the engine's own host, loads a plugin's library.
 //!
-//! A plugin's library is `dlopen`ed by `core.native`, the engine's own host,
-//! and nowhere else: it is the one place that checks the manifest's
-//! `requires` against this heph's ABI, loads only the variant the store
-//! verified, and holds that store entry for as long as the library is mapped.
-//! A second caller of a loader would load a library none of that applies to,
-//! and keep working.
+//! It is the one place that checks the manifest's `requires` against this
+//! heph's plugin protocol, loads only the variant that the store verified, and
+//! holds that store entry for as long as the library is mapped. A second caller
+//! of the loader would work, but none of this would apply to its library.
 //!
 //! Scoped to the root `src/` and the `src/` of each workspace member except
-//! the one that defines the loader. Test code, which builds fixtures through
-//! the decode helpers, is not a production load site.
+//! those in [`BESIDES`]. Test code is not a production load site.
 
 use super::execrunner_gate::{repo_root, rust_files, with_the_engine, workspace_members};
 
-/// The members that this says nothing of: the one that defines the loader and
+/// The members that are not scanned: the one that defines the loader, which
 /// refers to it unqualified, and one that only tests depend on
-/// (`plugin_library_gate` holds that).
+/// (`plugin_library_gate` checks that).
 const BESIDES: &[&str] = &["crates/plugin-runtime", "crates/plugin-testkit"];
 
 /// The one file allowed to use the loader.
@@ -90,7 +87,8 @@ fn loads_matches_calls_and_imports_only() {
     assert!(loads("use hplugin_runtime::{logs, load};"));
     assert!(loads("use hplugin_runtime::{load as open};"));
     assert!(loads("use hplugin_runtime::*;"));
-    // Of a plugin that is linked in: for tests, which have `plugin-testkit`.
+    // The load of a plugin that is linked in is only for tests, and those use
+    // `plugin-testkit`.
     assert!(loads("hplugin_runtime::load::linked::<P>(&load, runtime)"));
     assert!(!loads("use hplugin_runtime::{logs, loaded};"));
     assert!(!loads(

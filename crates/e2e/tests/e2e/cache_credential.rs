@@ -1,11 +1,11 @@
-//! A remote cache that names a credential (`credential:` on a cache, stage 3).
+//! A remote cache that names a credential (`credential:` on a cache).
 //!
 //! The cache is an `http://` store served by [`KvServer`], a key-value server
-//! speaking just enough HTTP/1.1 and WebDAV for object_store's `HttpStore`. It
-//! records every request with its `Authorization` header and can refuse any
-//! request that does not carry the credential's bearer, so a test reads off it
-//! both what the client sent and whether anything reached the cache before the
-//! credential was acquired.
+//! with only the HTTP/1.1 and WebDAV that object_store's `HttpStore` needs. It
+//! records every request with its `Authorization` header, and can refuse any
+//! request without the credential's bearer. So a test sees what the client
+//! sent, and whether anything reached the cache before the credential was
+//! acquired.
 //!
 //! The credential, `//auth:cache`, is an `exec` source that appends a line to
 //! `cred-ran` each time it runs, so a test counts fetches by that file's lines.
@@ -81,8 +81,8 @@ impl KvServer {
             for stream in listener.incoming().flatten() {
                 let state = Arc::clone(&accept_state);
                 std::thread::spawn(move || {
-                    // A connection the client dropped mid-request is its
-                    // business; the server only answers whole requests.
+                    // The client may drop a connection in the middle of a
+                    // request. The server answers only whole requests.
                     let _unanswered: std::io::Result<()> = handle(stream, &state);
                 });
             }
@@ -455,7 +455,7 @@ pub(crate) async fn capture_warnings<F: std::future::Future>(fut: F) -> (F::Outp
 /// The warning a disabled cache logs, once per run.
 const DISABLED: &str = "builds continue without it for the rest of this run";
 
-/// D9, D11: every request the cache client makes carries the acquired bearer,
+/// Every request the cache client makes carries the acquired bearer,
 /// and a second invocation that misses locally is served from the cache.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cache_naming_a_credential_reads_with_its_material() -> anyhow::Result<()> {
@@ -508,11 +508,11 @@ fn stored(ws: &Workspace) -> anyhow::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// D22 on the cache path: a cache credential read from the host environment
-/// authenticates the cache, but its material is never written to the disk
-/// tier, though the credential has a `ttl`. The next invocation acquires it
-/// again rather than reading it back. `$HOME` is the variable, so no test sets
-/// one; the cache requires it as the bearer.
+/// A cache credential read from the host environment authenticates the cache,
+/// but its material is never written to the disk tier, even though the
+/// credential has a `ttl`. The next invocation acquires it again and does not
+/// read it back. The variable is `$HOME`, so that no test has to set one, and
+/// the cache requires its value as the bearer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_env_derived_cache_credential_is_never_persisted() -> anyhow::Result<()> {
     let home = std::env::var("HOME").context("HOME is set in every test process")?;
@@ -554,8 +554,8 @@ async fn an_env_derived_cache_credential_is_never_persisted() -> anyhow::Result<
     Ok(())
 }
 
-/// I12: a credential that cannot be acquired disables the cache, not the
-/// build; the warning names the sign-in command.
+/// A credential that cannot be acquired disables the cache and does not fail
+/// the build. The warning names the sign-in command.
 #[tokio::test]
 async fn a_cache_whose_credential_fails_is_disabled_with_the_login_remedy() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -582,9 +582,9 @@ async fn a_cache_whose_credential_fails_is_disabled_with_the_login_remedy() -> a
     Ok(())
 }
 
-/// D18: a credentialed cache is never latency-probed, neither by the read
-/// order nor by `measure_latency`, so nothing reaches it before the credential
-/// is acquired, and a refusal of an anonymous probe never disables it early.
+/// Neither the read order nor `measure_latency` probes the latency of a
+/// credentialed cache. So nothing reaches it before the credential is acquired,
+/// and the refusal of an anonymous probe cannot disable it early.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_credentialed_cache_is_not_probed_before_it_is_enabled() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(403)?;
@@ -636,7 +636,7 @@ async fn a_credentialed_cache_is_not_probed_before_it_is_enabled() -> anyhow::Re
     Ok(())
 }
 
-/// D10: every target a local hit; nothing is acquired and the server sees no
+/// Every target is a local hit, so nothing is acquired and the server sees no
 /// request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fully_local_run_acquires_nothing() -> anyhow::Result<()> {
@@ -655,7 +655,7 @@ async fn a_fully_local_run_acquires_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D18: a target that never looks in the remote cache (`cache = False`, or
+/// A target that never looks in the remote cache (`cache = False`, or
 /// `remote` off) takes its write lock directly and never fetches the cache's
 /// credential.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -686,14 +686,14 @@ target(name = "local", driver = "bash", out = "o.txt", cache = {"remote": False}
     Ok(())
 }
 
-/// I5: a tool the credential's source runs, present only in the cache that
-/// credential unlocks, is built locally; the server sees no request before
-/// the credential was acquired.
+/// The credential's source runs a tool that is present only in the cache that
+/// the credential unlocks. The tool is built locally, and the server sees no
+/// request before the credential is acquired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step_one_never_reads_an_authenticated_cache() -> anyhow::Result<()> {
     const CLI: &str = "heph-e2e-cache-cred-cli";
     let server = KvServer::open()?;
-    // Populate the cache with the tool, through the same server unlocked.
+    // Put the tool in the cache while the server requires no bearer.
     let ws = Workspace::with_remote_caches(vec![server.cache(false)]);
     let built = ws.dir.path().join("tool-built");
     let ran = ws.dir.path().join("cred-ran");
@@ -757,11 +757,11 @@ async fn step_one_never_reads_an_authenticated_cache() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D10, D34, D36: many targets miss locally at once, none of them in the
-/// credential's closure. A lookup that lands while the closure walk runs
-/// skips the cache; every later one waits for the request's one fetch rather
-/// than start its own. The credential's command runs once, every target
-/// finishes, and the cache sees nothing unsigned.
+/// Many targets miss locally at once, none of them in the credential's closure.
+/// A lookup that comes while the closure walk runs skips the cache. Every later
+/// one waits for the request's one fetch and does not start its own. The
+/// credential's command runs once, every target finishes, and the cache sees
+/// nothing unsigned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_first_lookups_fetch_once() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -788,9 +788,8 @@ async fn concurrent_first_lookups_fetch_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D37, I12: a failed first fetch disables the cache once: one warning, and
-/// later lookups, in the same request or the next, skip it with no command
-/// run.
+/// A failed first fetch disables the cache once, with one warning. Later
+/// lookups, in the same request or the next, skip the cache and run no command.
 #[tokio::test]
 async fn a_failed_first_fetch_disables_once() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -819,7 +818,7 @@ async fn a_failed_first_fetch_disables_once() -> anyhow::Result<()> {
     assert_eq!(
         disabled_events(&events).len(),
         1,
-        "one D28 event over both requests: {:?}",
+        "one `RemoteCacheDisabled` event over both requests: {:?}",
         disabled_events(&events)
     );
     assert!(
@@ -834,15 +833,15 @@ async fn a_failed_first_fetch_disables_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D10: material that does not fit the cache's scheme is reported once per
-/// run, whatever the number of targets that missed; the targets build.
+/// Material that does not fit the cache's scheme is reported once per run,
+/// whatever the number of targets that missed. The targets still build.
 #[tokio::test]
 async fn a_cache_kind_mismatch_is_reported_once() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
     let ws = Workspace::with_remote_caches(vec![server.cache(true)]);
-    // An `id_token` passes the presenter's check at parse (it reads
-    // `${id_token}`), but is neither a token nor a username and password: no
-    // fit for http, found only at the first fetch.
+    // An `id_token` passes the presenter's check at parse, because the
+    // presentation reads `${id_token}`. But it is neither a token nor a username
+    // and password, so it does not fit http. Only the first fetch finds that.
     let ran = write_credential_presenting(
         &ws,
         r#"printf '{\"id_token\":\"kind-mismatch-material\"}'"#,
@@ -899,11 +898,11 @@ fn disabled_events(
         .collect()
 }
 
-/// D28: on the batch path (what `heph run` drives), a turned-off cache is
-/// one typed event naming the cache, the credential, the phase and the
-/// sign-in argv; the batch ends with the cache's skips by reason; and the
-/// end-of-run summary, built from those events, names the cache and the
-/// remedy.
+/// On the batch path, which `heph run` uses, a cache that is turned off is one
+/// typed event. It names the cache, the credential, the phase and the sign-in
+/// argv. The batch ends with the number of times the cache was skipped, by
+/// reason. The end-of-run summary is built from those events, and names the
+/// cache and the remedy.
 #[tokio::test]
 async fn a_disabled_cache_is_a_typed_event_and_in_the_summary() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -939,9 +938,9 @@ async fn a_disabled_cache_is_a_typed_event_and_in_the_summary() -> anyhow::Resul
     let last = skips
         .last()
         .context("the batch reports the cache's skips")?;
-    // Every target skipped it, while the walk ran (`closure_pending`) or
-    // after the turn-off (`disabled`), the one whose fetch turned it off
-    // included; which reason, depends on timing.
+    // Every target skipped it, the one whose fetch turned it off included. The
+    // reason depends on timing: `closure_pending` while the walk ran, or
+    // `disabled` after the cache was turned off.
     assert!(
         last.values().sum::<u64>() >= 1,
         "the other targets skipped it: {last:?}"

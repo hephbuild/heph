@@ -1,5 +1,5 @@
-//! Several plugins out of one library: what each says when it is opened, and whom it speaks to.
-//! `load` shows neither, so heph is only its root object here.
+//! Several plugins out of one library: what each says when it is opened, and which heph it speaks to.
+//! `load` shows neither, so these tests open the library by hand, and heph is only its root object.
 
 use super::features::{saying, without};
 use super::*;
@@ -11,8 +11,8 @@ use plugin_abi::protocol::{PluginProtocol, features, heph_hello, pb};
 use plugin_abi::session::{self, Cx, Handshake, Limits, Open, Protocol as _, Refs};
 use std::collections::BTreeSet;
 
-/// The heph of one plugin, with the lines that it is sent, and one for each time that it is told of a
-/// process: `tracks` or `untracks`.
+/// The heph of one plugin. It records the log lines that it gets, and `tracks` or `untracks` each time that
+/// the plugin tells it of a process.
 #[derive(Default)]
 pub(super) struct Hears(Mutex<Vec<String>>);
 
@@ -52,7 +52,7 @@ impl heph::Heph for Hears {
     }
 }
 
-/// Opens the library once more, and what it said then, by the bytes.
+/// Opens the library once more. Also returns the bytes of its hello.
 fn opened(heard: &Arc<Hears>, switches: &Switches) -> (Handshake, Vec<u8>) {
     opened_at(&library(), heard, switches)
 }
@@ -84,7 +84,7 @@ pub(super) fn opened_at(
     (shaken.expect("a handshake"), said)
 }
 
-/// Makes the plugin `name` of it, and lets it go again.
+/// Creates the plugin `name`, and drops it again.
 fn created(shaken: Handshake, name: &str) -> anyhow::Result<()> {
     created_with(shaken, config(name))
 }
@@ -108,7 +108,7 @@ fn replied(shaken: Handshake, config: pb::CreateConfig) -> anyhow::Result<(Open,
     futures::executor::block_on(answers(shaken, config, |(reply, _)| Ok(reply)))
 }
 
-/// What the plugin answers to `create`, as `check` takes it. Dropping this drops the plugin.
+/// What `check` makes of the plugin's answer to `create`. Dropping the returned [`Open`] drops the plugin.
 pub(super) async fn answers<T>(
     shaken: Handshake,
     config: pb::CreateConfig,
@@ -123,9 +123,9 @@ pub(super) async fn answers<T>(
     created.await
 }
 
-/// `load` sends none: heph's filter is the one that it started with. A filter is of the whole library,
-/// so this has one to itself: the plugin that logs is not the one that is told. One that the plugin
-/// refuses, as of a later heph, leaves the one before it.
+/// `load` sends no new filter, because heph's filter does not change after its start. All plugins of a
+/// library share one filter, so this test has its own copy of the library. One plugin gets the filter, and
+/// another one logs. A filter that the plugin refuses, such as one of a later heph, changes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_goes_by_the_newest_log_filter() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -135,7 +135,7 @@ async fn a_plugin_goes_by_the_newest_log_filter() {
     let told = open(opened_at(&own, &Arc::default(), &all).0, config("drives"));
     let told = told.expect("a plugin");
     let told_to = plugin::Handle::new(told.root());
-    // It has a directive that says not what it is of.
+    // The plugin refuses this filter, because its directive does not say what it applies to.
     let refused = |level| pb::LogFilter {
         directives: vec![pb::log_filter::Directive::default()],
         ..pb::LogFilter::default().with_default_level(level)
@@ -155,14 +155,14 @@ async fn a_plugin_goes_by_the_newest_log_filter() {
         };
         told_to.set_log_filter(request).expect("it is sent");
         let heard = Arc::default();
-        // It logs, and then fails.
+        // This plugin logs a line, and then fails.
         created(opened_at(&own, &heard, &all).0, "fails").expect_err("no plugin");
         let heard = heard.0.lock().expect("the lines");
         assert_eq!(*heard, hears, "{level:?}");
     }
 }
 
-/// Without them a plugin would write its state into the directory that heph was started in.
+/// Without the directories a plugin would write its state into the directory that heph was started in.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_is_made_of_a_name_and_two_directories() {
     for (field, takes) in [
@@ -179,8 +179,8 @@ async fn a_plugin_is_made_of_a_name_and_two_directories() {
     }
 }
 
-/// Whoever opens it, for whichever plugin, and whatever became of the one before. The hello is what
-/// heph may remember of a build, so nothing of one load may be in it.
+/// The hello of a library is the same for every heph and every plugin, whatever happened to the plugin
+/// before. heph may remember the hello for a build of the library, so nothing of one load may be in it.
 #[tokio::test(flavor = "multi_thread")]
 async fn hello_is_constant() {
     let heard = Arc::default();
@@ -203,7 +203,7 @@ async fn hello_is_constant() {
         assert_eq!(created(shaken, name).is_ok(), starts, "{name}");
     }
 
-    // One that a test has changed is constant too, and leaves nothing to the next.
+    // A hello that a test has changed is constant too, and does not change the next one.
     let edits = "newer,+toaster,-hook,!run.attached";
     let edited = || saying(edits, || opened(&heard, &all).1).expect("the fixture");
     let changed = edited();
@@ -211,7 +211,7 @@ async fn hello_is_constant() {
     assert_eq!(edited(), changed);
     assert_eq!(opened(&heard, &all).1, first);
 
-    // A refusal says no less of the plugin, and why.
+    // A refusal has the whole hello of the plugin, and the reason.
     let library = plugin_link_native::load(&library()).expect("the library");
     let refused = library.connect(b"no hello", Arc::new(Nobody), |text| text.into());
     let Err(ConnectError::Refused { hello: said }) = refused else {
@@ -222,9 +222,9 @@ async fn hello_is_constant() {
     assert_eq!(said, hello);
 }
 
-/// heph takes a component at its word, so one whose author has not opted into an ability has to leave it
-/// out: heph would ask for it and get what no author wrote. An ability or a kind that is new fails here
-/// until a plugin of the fixture has it.
+/// heph believes a component that lists an ability. So a component whose author has not opted into an
+/// ability must not list it, or heph would use an ability that no author wrote. A new ability or kind fails
+/// here until a plugin of the fixture has it.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_ability_is_opted_into_by_its_author() {
     let listed = |plugin: &str| {
@@ -251,8 +251,8 @@ struct Nobody;
 
 impl plugin_abi::link::Object for Nobody {}
 
-/// Each of the two hooks logs as it is asked for its name, when both plugins are open. One of them is
-/// not the newest, which is who hears of what nobody has asked for.
+/// Each of the two hooks logs as heph asks for its name, when both plugins are open. Log lines that belong
+/// to no call go to the heph of the newest plugin, and one of the two is not the newest.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_component_logs_to_the_heph_that_asked_what_it_is() {
     let hears = |name: &'static str| {

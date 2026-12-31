@@ -15,9 +15,9 @@ use std::sync::Arc;
 // Router: picks Os or Fuse per target based on FuseConfig + input walk
 // ---------------------------------------------------------------------
 
-/// Hardcoded auto-mode threshold. Below this total input byte size, the
-/// cost of FUSE mount setup outweighs unpack-copy. Tuned to roughly the
-/// observed macFUSE per-mount cost amortized across small targets.
+/// The threshold of the auto mode, in total input bytes. Below it, setting up a
+/// FUSE mount costs more than unpacking a copy. The value is roughly the
+/// measured cost of one macFUSE mount, spread over small targets.
 const AUTO_FUSE_BYTE_THRESHOLD: u64 = 1024 * 1024;
 
 pub struct ManagedDriverBridge {
@@ -26,9 +26,9 @@ pub struct ManagedDriverBridge {
     fuse: Option<ManagedDriverFuse>,
 }
 
-/// FUSE wiring the engine hands the bridge when a `LayeredFs` is available.
-/// Keeps the bridge's FUSE fields private to this crate while letting the
-/// engine supply the engine-owned bits (home dir, shared fs, lower/upper).
+/// What the engine gives the bridge when a `LayeredFs` is available: the home
+/// dir, the shared fs, and its lower and upper sides. With this type, the FUSE
+/// fields of the bridge stay private to this crate.
 pub struct FuseSlot {
     pub home: PathBuf,
     pub fs: Arc<hsandboxfuse::LayeredFs>,
@@ -147,8 +147,8 @@ impl Driver for ManagedDriverBridge {
     ) -> anyhow::Result<RunResponse> {
         let pick = self.pick(&req)?;
         htelemetry::telemetry::record_sandbox(matches!(pick, Pick::Fuse));
-        // An interactive sandbox shell was actually entered (not just `--shell`
-        // requested then errored upstream).
+        // Counted here and not where `--shell` is parsed, so that a request that
+        // fails earlier is not counted.
         htelemetry::telemetry::record_shell_session();
         match pick {
             Pick::Os => self.os.run_inner(req, ctoken, true).await,
@@ -166,15 +166,16 @@ enum Pick {
 }
 
 impl ManagedDriverBridge {
-    /// Decides os vs fuse based on `FuseConfig` and (auto only) input
-    /// walk. Errors when `enabled=true` but no FUSE mount available.
+    /// Picks the OS or the FUSE runner from `FuseConfig` and, in auto mode
+    /// only, from a walk of the inputs. Fails when `enabled=true` but there is
+    /// no FUSE mount.
     ///
-    /// An entrypoint's run is always the OS copy, whatever the config (Open
-    /// 8): its sandbox is a unique per-invocation directory the engine
-    /// creates, owns through a lock file inside it and removes itself, while
-    /// the FUSE runner redirects `sandbox_dir` into its upper side and owns
-    /// that teardown. Its read-only inputs are linked from the stage exactly
-    /// as a build's are (R29).
+    /// An entrypoint's run is always the OS copy, whatever the config. The
+    /// engine creates a unique sandbox directory for each invocation, owns it
+    /// through a lock file inside it, and removes it. The FUSE runner instead
+    /// redirects `sandbox_dir` into its upper side and does that teardown
+    /// itself. The read-only inputs of an entrypoint are linked from the stage,
+    /// as those of a build are.
     fn pick(&self, req: &RunRequest<'_, '_>) -> anyhow::Result<Pick> {
         if req.target.entrypoint.is_some() {
             return Ok(Pick::Os);
@@ -253,8 +254,8 @@ mod shell_fallback_tests {
         ) -> anyhow::Result<ManagedRunResponse> {
             unimplemented!("run not exercised by shell fallback test")
         }
-        // supports_shell + run_shell inherit defaults — the bridge must
-        // never invoke this driver's run_shell.
+        // supports_shell and run_shell keep their defaults: the bridge must
+        // never call this driver's run_shell.
     }
 
     struct RecordingShellDriver {
@@ -368,8 +369,8 @@ mod pick_tests {
     use hplugin::driver::targetdef::{Entrypoint, TargetDef, Workdir};
 
     /// An entrypoint's run never goes through FUSE, even with `fuse.enabled`
-    /// forced on: its sandbox is the engine's own per-invocation directory
-    /// (Open 8). A build with the same config still asks for FUSE.
+    /// forced on: the engine creates and removes the sandbox of each
+    /// invocation. A build with the same config still asks for FUSE.
     #[test]
     fn entrypoint_always_picks_the_os_runner() {
         let fallback = Arc::new(ShellFallback {
@@ -406,7 +407,7 @@ mod forwards_tests {
     use shell_fallback_tests::NoShellDriver;
 
     /// A managed driver that does not stream its log, and forwards its deps'
-    /// `transitive`; everything else is `NoShellDriver`'s.
+    /// `transitive`. The rest is the same as `NoShellDriver`.
     struct Silent;
 
     #[async_trait]
@@ -454,15 +455,15 @@ mod forwards_tests {
         ManagedDriverBridge::new_os_for_test_with_shell_fallback(driver, fallback)
     }
 
-    /// The bridge answers `streams_log` with its managed driver's answer: the
-    /// engine reads it off the bridge, never off the managed driver.
+    /// The bridge gives its managed driver's answer to `streams_log`, because
+    /// the engine asks the bridge, never the managed driver.
     #[test]
     fn the_bridge_forwards_streams_log() {
         assert!(!bridge(Box::new(Silent)).streams_log());
         assert!(bridge(Box::new(NoShellDriver)).streams_log());
     }
 
-    /// The same of `forwards_transitive`.
+    /// The same holds for `forwards_transitive`.
     #[test]
     fn the_bridge_forwards_forwards_transitive() {
         assert!(bridge(Box::new(Silent)).forwards_transitive());

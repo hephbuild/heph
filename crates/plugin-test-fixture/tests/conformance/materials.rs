@@ -1,6 +1,6 @@
-//! A credential's material, in each of its forms, everywhere it crosses: into a
-//! presenter's questions, into a cache backend's calls, and out of a source.
-//! Every secret here is made up and says so.
+//! A credential's material, in each of its forms, everywhere it crosses the
+//! interface: into a presenter's questions, into a cache backend's calls, and
+//! out of a source. Every secret here is made up, and its text says so.
 
 use crate::backend::{self, CALLS, backends_of};
 use crate::driver::with;
@@ -11,8 +11,9 @@ use crate::source::{self, Ctx, Op, source};
 use anyhow::Context as _;
 use serde_json::{Map, Value as Json, json};
 
-/// By name: nothing, every part empty, and each thing its expiry is read from,
-/// which a source says to heph and heph to nobody.
+/// The forms of a material, by name: with nothing, with every part empty, and
+/// with each `expiry_note`. A source gives that note to heph, and heph passes it
+/// to no plugin.
 fn forms() -> Vec<(String, Json)> {
     let whys = [
         "NotAString",
@@ -41,8 +42,9 @@ fn forms() -> Vec<(String, Json)> {
     all
 }
 
-/// Each form wherever a material crosses. The sources are named as a component
-/// may be, and there is no `admit`, which is asked before there is a material.
+/// Sends each form everywhere a material crosses. The names are in lower case,
+/// because each is also the name of a source, which must be in lower case. The
+/// question `admit` is left out, because heph asks it before it has a material.
 pub async fn materials(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("materials")?;
     let mut materials = forms();
@@ -66,7 +68,7 @@ pub async fn materials(link: &dyn Link) -> anyhow::Result<()> {
     let ctx = Ctx::new(&s, Json::Null);
     for (name, m) in &materials {
         for op in ["present", "respond", "serve"] {
-            // The answer is not what varies here.
+            // The answer is not recorded, because only the question varies here.
             let asked = with(
                 &presenter::crossing_request("", op),
                 &json!({"material": m}),

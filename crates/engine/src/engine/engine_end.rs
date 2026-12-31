@@ -1,20 +1,21 @@
-//! How an engine ends: its exec runners shut down, all at once and within one
-//! limit, and then what its plugins hold is dropped, which ends the processes
-//! they started.
+//! How an engine ends. First its exec runners shut down, all at once and within
+//! one limit. Then the engine drops what its plugins hold, which ends the
+//! processes they started.
 //!
 //! A runner's [`shutdown`](hexecrunner::registry::ExecRunner::shutdown) may be
-//! a plugin's code, so it may never return. Each one but heph's own runs on a
-//! plain thread of its own. Not `spawn_blocking`: dropping a tokio runtime waits for its
-//! blocking threads, so a shutdown that never returns would hang heph's exit
-//! there instead. A thread that is out of time is left behind; the code it
-//! runs stays mapped, because a plugin's library is never unloaded.
+//! a plugin's code, so it may never return. Each one, except those of heph's
+//! own runners, runs on a plain thread of its own. `spawn_blocking` would not
+//! do: dropping a tokio runtime waits for its blocking threads, so a shutdown
+//! that never returns would hang heph's exit. A thread that is out of time is
+//! left behind. The code it runs stays mapped, because a plugin's library is
+//! never unloaded.
 //!
 //! [`Engine::close`] waits on the runtime, and `Drop` blocks. Whichever comes
 //! first starts the shutdowns, and they start once.
 //!
-//! Who keeps the engine's [`EngineEnding`] waits in `Drop`'s place, which then
-//! only starts the shutdowns. The CLI does: its engines are dropped while the
-//! TUI is still up.
+//! A caller that keeps the engine's [`EngineEnding`] does the waiting, and
+//! `Drop` then only starts the shutdowns. The CLI keeps it, because its engines
+//! are dropped while the TUI is still up.
 
 use crate::engine::{Engine, EngineFuse};
 use hcore::hasync::StdCancellationToken;
@@ -48,7 +49,7 @@ struct Kept {
 
 impl Kept {
     /// Whether dropping it may take a while: a process has to end, or a FUSE
-    /// mount to go, which may take 5 seconds.
+    /// mount has to be removed, which may take 5 seconds.
     fn is_slow_to_drop(&self) -> bool {
         !self.holds.is_empty() || self.fuse.as_ref().is_some_and(|f| f.mount.is_some())
     }
@@ -57,7 +58,7 @@ impl Kept {
 impl EngineEnd {
     /// Keeps `holds` until the engine has ended.
     pub(crate) fn hold(&self, holds: Vec<Hold>) {
-        // An engine that has ended keeps nothing: they are dropped here.
+        // An engine that has ended keeps nothing: `holds` is dropped here.
         if let Some(kept) = self.kept().as_mut() {
             kept.holds.extend(holds);
         }
@@ -72,7 +73,7 @@ impl EngineEnd {
         if !self.kept().as_ref().is_some_and(Kept::is_slow_to_drop) {
             return self.finish();
         }
-        // Off the runtime, which still has the rest of heph to run.
+        // Not on a runtime worker: the rest of heph still needs the workers.
         let end = Arc::clone(self);
         if let Err(error) = tokio::task::spawn_blocking(move || end.finish()).await {
             tracing::warn!(%error, "letting go of what the plugins hold failed");
@@ -86,8 +87,8 @@ impl EngineEnd {
 
     fn start(&self, runners: &RunnerRegistry, flights: &StdCancellationToken) -> &Arc<Shutdowns> {
         self.shutdowns.get_or_init(|| {
-            // Before the runners' sessions go: a detached credential flight's
-            // command may be running in one.
+            // Before the runners' sessions end: the command of a detached
+            // credential flight may be running in one.
             flights.cancel();
             let shutdowns = Arc::new(Shutdowns {
                 deadline: Instant::now() + self.limit,
@@ -102,7 +103,8 @@ impl EngineEnd {
                 returned_async: tokio::sync::Notify::new(),
             });
             for runner in runners.runners() {
-                // A thread costs more than all of an idle engine's shutdowns.
+                // Starting a thread costs more than all the shutdowns of an
+                // idle engine.
                 if runner.shutdown_is_prompt() {
                     runner.shutdown();
                     continue;
@@ -115,13 +117,14 @@ impl EngineEnd {
                 let spawned = std::thread::Builder::new()
                     .name("heph-runner-shutdown".to_owned())
                     .spawn(move || {
-                        // Dropped last: this thread holds nothing of the
-                        // runner's by the time it is reported.
+                        // Dropped last, so that this thread has already
+                        // dropped the runner when it reports the return.
                         let _returned = returned;
                         let runner = runner;
                         runner.shutdown();
                     });
-                // Not run on this thread instead: it may never return.
+                // The shutdown does not run on this thread instead, because it
+                // may never return.
                 if let Err(error) = spawned {
                     tracing::warn!(%error, "an exec runner was not shut down: starting its thread failed");
                 }
@@ -132,7 +135,8 @@ impl EngineEnd {
 
     /// What follows the shutdowns, once they returned or their time is up.
     fn finish(&self) {
-        // Locked to the end, so a second close returns only when all is done.
+        // Locked until this returns, so a second close returns only when all is
+        // done.
         let mut slot = self.kept();
         let Some(kept) = slot.take() else {
             return;
@@ -148,9 +152,9 @@ impl EngineEnd {
                 );
             }
         }
-        // After the shutdowns, which may need what a plugin started to end the
-        // rest of it properly. Also when one never returned: what it still
-        // starts is ended as it is reported.
+        // After the shutdowns, because a shutdown may need a process that its
+        // plugin started. Also when a shutdown never returned: a process that
+        // it still starts is ended when it is reported.
         drop(kept);
     }
 }
@@ -170,8 +174,8 @@ struct Shutdowns {
     deadline: Instant,
     /// The runners whose shutdown has not returned.
     running: Mutex<Vec<String>>,
-    /// Told when the last one returns: [`Self::wait_blocking`] waits on the
-    /// first, [`Self::wait`] on the second.
+    /// This and `returned_async` are notified when the last shutdown returns.
+    /// [`Self::wait_blocking`] waits on this one, [`Self::wait`] on the other.
     returned: Condvar,
     returned_async: tokio::sync::Notify,
 }
@@ -192,7 +196,7 @@ impl Shutdowns {
 
     fn wait_blocking(&self) {
         let left = self.deadline.saturating_duration_since(Instant::now());
-        // Whether it timed out is read from `running`, by `EngineEnd::finish`.
+        // `EngineEnd::finish` reads from `running` whether it timed out.
         let _waited = self
             .returned
             .wait_timeout_while(self.running(), left, |running| !running.is_empty());
@@ -200,18 +204,19 @@ impl Shutdowns {
 
     async fn wait(&self) {
         let mut returned = std::pin::pin!(self.returned_async.notified());
-        // Listening before the look at `running`, so that a return between the
-        // two is not missed.
+        // Listen before reading `running`, so that a return between the two is
+        // not missed.
         returned.as_mut().enable();
         if self.running().is_empty() {
             return;
         }
-        // An elapsed deadline is read from `running`, by `EngineEnd::finish`.
+        // `EngineEnd::finish` reads from `running` whether the deadline passed.
         let _elapsed = tokio::time::timeout_at(self.deadline.into(), returned).await;
     }
 }
 
-/// Reports one shutdown as returned when dropped, so one that panics is too.
+/// Reports one shutdown as returned when dropped, so a shutdown that panics is
+/// reported too.
 struct Returned {
     shutdowns: Arc<Shutdowns>,
     runner: String,
@@ -224,33 +229,33 @@ impl Drop for Returned {
 }
 
 impl Engine {
-    /// End this engine: shut its exec runners down, then let its plugins go.
-    /// Waits for the runners for 10 seconds at most, all together; one that is
-    /// not done by then is left behind, and named in a warning.
+    /// End this engine: shut its exec runners down, then drop what its plugins
+    /// hold. Waits at most 10 seconds for all the runners together. A runner
+    /// that is not done by then is left behind, and a warning names it.
     ///
-    /// A native plugin's processes are killed with the last engine that loaded
-    /// its library. A hook of it that was not closed counts as one until it has
-    /// handled its events, and an engine keeps its hooks until it is dropped:
-    /// closing one whose request never ended leaves those processes to its
-    /// drop.
+    /// The processes of a native plugin are killed with the last engine that
+    /// loaded its library. A hook of the plugin that was not closed counts as
+    /// such an engine until it has handled its events. An engine keeps its hooks
+    /// until it is dropped, so closing an engine whose request never ended
+    /// leaves those processes to the engine's drop.
     ///
-    /// The engine must run nothing afterwards: an environment a runner starts
-    /// later is not shut down by it. Dropping the engine does the same as this,
-    /// blocking the thread it is dropped on, unless its [`ending`](Self::ending)
-    /// is kept. Both do it once, whichever comes first, and a second call waits
-    /// for the first.
+    /// The engine must run nothing afterwards: this does not shut down an
+    /// environment that a runner starts later. Dropping the engine does the same
+    /// as this and blocks the thread it is dropped on, unless its
+    /// [`ending`](Self::ending) is kept. The engine ends once, whichever comes
+    /// first, and a second call waits for the first.
     pub async fn close(&self) {
         self.end
             .close(&self.exec_runners, &self.credential_flights)
             .await;
     }
 
-    /// This engine's end, to wait for apart from the engine. For as long as it
-    /// is kept, dropping the engine starts the runners' shutdowns and waits for
-    /// nothing: whoever keeps it calls [`EngineEnding::close`], or what a
-    /// runner started may outlive heph.
+    /// This engine's end, which a caller can wait for without the engine. While
+    /// it is kept, dropping the engine starts the runners' shutdowns and waits
+    /// for nothing. The caller that keeps it must call [`EngineEnding::close`],
+    /// or what a runner started may outlive heph.
     ///
-    /// Taken once every plugin is registered: no exec runner can be added
+    /// Take it after every plugin is registered: no exec runner can be added
     /// while it is kept.
     pub fn ending(&self) -> EngineEnding {
         EngineEnding {
@@ -263,15 +268,15 @@ impl Engine {
     /// What `Drop` does: the whole end, or its start when an [`EngineEnding`]
     /// is kept for the rest.
     pub(crate) fn end_on_drop(&self) {
-        // The count, not a flag: an ending let go without being closed leaves
-        // the wait to the engine again.
+        // The count, not a flag: when an ending is dropped without being
+        // closed, the engine has to wait again.
         if Arc::strong_count(&self.end) == 1 {
             self.end
                 .close_blocking(&self.exec_runners, &self.credential_flights);
             return;
         }
-        // The engine's fields go next, and a runner's shutdown may still need
-        // the mount.
+        // The engine's fields are dropped next, and a runner's shutdown may
+        // still need the mount.
         if let Some(kept) = self.end.kept().as_mut() {
             kept.fuse = Some(Arc::clone(&self.fuse));
         }
@@ -279,7 +284,7 @@ impl Engine {
     }
 }
 
-/// An engine's end, for who waits for it in the engine's place; see
+/// An engine's end, for a caller that waits for it in the engine's place; see
 /// [`Engine::ending`].
 #[derive(Clone)]
 pub struct EngineEnding {
@@ -297,14 +302,14 @@ impl std::fmt::Debug for EngineEnding {
 }
 
 impl EngineEnding {
-    /// [`Engine::close`], also once the engine is gone. The runners' time runs
-    /// from the start of their shutdowns, so what has passed since the engine
-    /// was dropped counts.
+    /// Does what [`Engine::close`] does, also after the engine was dropped. The
+    /// runners' time limit runs from the start of their shutdowns, so the time
+    /// since the engine was dropped counts.
     pub async fn close(&self) {
         self.end.close(&self.runners, &self.flights).await;
     }
 
-    /// [`Self::close`] where nothing can be awaited.
+    /// [`Self::close`] for a caller that cannot await.
     pub fn close_blocking(&self) {
         self.end.close_blocking(&self.runners, &self.flights);
     }
@@ -380,8 +385,8 @@ mod tests {
         })
     }
 
-    /// Dropping an engine returns although a runner's shutdown never does,
-    /// and every other runner is still shut down, whatever the order.
+    /// Dropping an engine returns even when a runner's shutdown never does.
+    /// Every other runner is still shut down, whatever the order.
     #[tokio::test]
     async fn a_shutdown_that_never_returns_costs_the_limit_and_no_other_runner_its_own() {
         let (mut engine, _dir) = engine();
@@ -400,8 +405,8 @@ mod tests {
         drop(release);
     }
 
-    /// The same for an awaited close, on a runtime of one thread: nothing of
-    /// it blocks the runtime.
+    /// An awaited close returns too, on a runtime of one thread: no part of it
+    /// blocks the runtime.
     #[tokio::test]
     async fn close_returns_although_a_shutdown_never_does() {
         let (mut engine, _dir) = engine();
@@ -409,12 +414,13 @@ mod tests {
         let (release, never) = stuck();
         register(&mut engine, "stuck", never);
         engine.close().await;
-        // Its shutdown was started, and is not waited for a second time.
+        // The shutdown was started, and the drop does not wait for it again.
         drop(engine);
         drop(release);
     }
 
-    /// A shutdown that takes time is waited for, awaited or dropped.
+    /// The engine waits for a slow shutdown, both when its close is awaited and
+    /// when it is dropped.
     #[tokio::test]
     async fn close_waits_for_runners() {
         for awaited in [true, false] {
@@ -478,7 +484,7 @@ mod tests {
         drop(engine);
     }
 
-    /// Says so when it is dropped.
+    /// Sends a message when it is dropped.
     struct Held(mpsc::Sender<&'static str>);
 
     impl Drop for Held {
@@ -487,7 +493,8 @@ mod tests {
         }
     }
 
-    /// What a plugin holds goes once, after the shutdowns, awaited or dropped.
+    /// What a plugin holds is dropped once, after the shutdowns, both when the
+    /// close is awaited and when the engine is dropped.
     #[tokio::test]
     async fn what_a_plugin_holds_goes_after_the_shutdowns() {
         for awaited in [true, false] {
@@ -511,8 +518,8 @@ mod tests {
         }
     }
 
-    /// Also when a shutdown never returns: its plugin's processes do not
-    /// outlive the engine by that.
+    /// Without this, the processes of a plugin whose shutdown never returns
+    /// would outlive the engine.
     #[tokio::test]
     async fn what_a_plugin_holds_goes_although_a_shutdown_never_returns() {
         let (mut engine, _dir) = engine();
@@ -527,13 +534,13 @@ mod tests {
     }
 
     /// While its ending is kept, an engine's drop starts the shutdowns and
-    /// waits for none; the ending does, and then lets go of what the plugins
-    /// hold and of the sandbox mount.
+    /// waits for none. The ending waits for them, and then drops what the
+    /// plugins hold and the sandbox mount.
     #[tokio::test]
     async fn a_dropped_engine_leaves_the_wait_to_its_ending() {
         let (mut engine, _dir) = engine();
         // Far more than the test takes: a drop that waited would only return
-        // then, with everything let go.
+        // after it, with everything already dropped.
         set_limit(&mut engine, Duration::from_secs(60));
         let (release, slow) = stuck();
         let (seen, order) = mpsc::channel();
@@ -592,8 +599,8 @@ mod tests {
         drop(release);
     }
 
-    /// An ending that was let go leaves the wait to the engine's drop, and one
-    /// that is closed while the engine lives ends it.
+    /// When an ending is dropped without being closed, the engine's drop waits.
+    /// An ending that is closed while the engine lives ends the engine.
     #[tokio::test]
     async fn an_engine_ends_once_with_or_without_its_ending() {
         let (mut engine, _dir) = engine();
@@ -618,8 +625,8 @@ mod tests {
         assert_eq!(order.try_iter().count(), 0, "and only once");
     }
 
-    /// What ending an engine costs when nothing has anything to end. An
-    /// instrument: it asserts nothing.
+    /// Measures what ending an engine costs when there is nothing to end. It
+    /// asserts nothing.
     ///
     /// `cargo test -p engine --lib engine_end::tests::cost -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread")]
@@ -663,8 +670,8 @@ mod tests {
         }
     }
 
-    /// The credential commands are told to stop before any runner is: one may
-    /// run in a runner's session.
+    /// The credential commands are told to stop before any runner is, because
+    /// such a command may run in a runner's session.
     #[tokio::test]
     async fn credential_flights_are_cancelled_before_the_runners_go() {
         let (mut engine, _dir) = engine();

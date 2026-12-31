@@ -9,9 +9,9 @@
 //!   ([`SourceContext::state_read`](super::source::SourceContext::state_read)
 //!   and its siblings), and never touches the filesystem itself;
 //! - signs in only inside `heph auth login`, through a [`LoginContext`] the
-//!   host builds for that call alone: a command with the terminal handed
-//!   over ([`LoginContext::run_interactive`]) and a choice among options the
-//!   host's policy answers ([`LoginContext::choose`]).
+//!   host builds for that call alone. It offers a command that owns the
+//!   terminal ([`LoginContext::run_interactive`]) and a choice among options,
+//!   which the host's policy answers ([`LoginContext::choose`]).
 //!
 //! The host owns the state directory, its lock, its generation and the choice
 //! policy (precedence, prompts, refusals). A refusal is typed
@@ -33,10 +33,10 @@ pub struct SignInDecl {
     ///
     /// Their values reach no key: not the store's resolution key, not a
     /// target's. Material acquired with them is persisted and served to the
-    /// next run whatever they are then. So a variable that selects an
+    /// next run whatever their values are then. So a variable that selects an
     /// identity (`CLOUD_PROFILE`, `CLOUD_ACCESS_KEY_ID`) must never be named
-    /// here: on a reused runner, the next job would be served the last
-    /// job's identity, which a source's own `env_digest` exists to prevent.
+    /// here. On a reused runner, the next job would be served the last job's
+    /// identity. A source's own `env_digest` exists to prevent that.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pass_env: Vec<String>,
     /// The choice scopes this declaration's material depends on (e.g. the
@@ -47,10 +47,11 @@ pub struct SignInDecl {
     ///
     /// The host keeps a generation per scope beside the session's, and
     /// keys this declaration's material on the session's and these. So a
-    /// login re-keys only the credentials whose scopes it signed in, unless
-    /// it may have changed whose session it is (it re-authenticated, ran an
-    /// interactive command, or did not finish), which re-keys every
-    /// credential on the state. An opaque string to the host.
+    /// login re-keys only the credentials whose scopes it signed in. The
+    /// exception is a login that may have changed whose session it is: it
+    /// re-authenticated, ran an interactive command, or did not finish. That
+    /// re-keys every credential on the state. A scope is an opaque string to
+    /// the host.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
 }
@@ -141,8 +142,8 @@ pub enum ChoiceFrom {
     Only,
     /// Asked at the terminal.
     Prompt,
-    /// Somebody that this version has no word for: a plugin or a heph that is
-    /// newer named them. It is shown, and nothing decides on it.
+    /// An origin that this version has no word for: a newer plugin or a newer
+    /// heph named it. It is shown, and nothing decides on it.
     ///
     /// A sign-in state's files read every unknown word as this, and hold
     /// `stored` for it: a heph from before this variant refuses a file with a
@@ -240,8 +241,9 @@ impl SignInReport {
 /// its state without running anything: what `heph auth status` shows.
 ///
 /// A state is shared by every declaration naming the same parts, so the
-/// status has two halves: this credential's own (its subject, its choices),
-/// from its config, and the [`SessionStatus`] of the state it shares.
+/// status has two halves. One is this credential's own (its subject, its
+/// choices), from its config. The other is the [`SessionStatus`] of the state
+/// it shares.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct SignInStatus {
@@ -373,9 +375,9 @@ impl CommandExit {
     }
 }
 
-/// A choice heph cannot ask: no terminal, and neither a declared value, the
-/// variable, a stored answer nor a single option decided it. Its fields reach
-/// `heph auth login --json` as fields.
+/// A choice heph cannot ask, because there is no terminal. No declared value,
+/// variable, stored answer or single option decided it either. Its fields
+/// reach `heph auth login --json` as fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ChoiceUnavailable {
@@ -455,7 +457,8 @@ pub enum HostRefusal {
     OutsideLogin { what: String },
 }
 
-/// For the [`LoginContext`] of an author's own tests: a build's is heph's.
+/// For the [`LoginContext`] of an author's own tests. In a build, heph
+/// provides that context.
 impl HostRefusal {
     pub fn choice(reason: impl Into<String>) -> Self {
         Self::Choice {
@@ -489,8 +492,9 @@ impl std::fmt::Display for HostRefusal {
 
 impl std::error::Error for HostRefusal {}
 
-/// `s` with C0, C1 and DEL escaped, so a list a remote sent cannot drive the
-/// terminal it is printed to. Everything else, non-ASCII included, is kept.
+/// `s` with every control character (`C0`, `C1` and DEL) escaped, so a list a
+/// remote sent cannot control the terminal it is printed to. Everything else,
+/// non-ASCII included, is kept.
 pub fn escape_control(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -550,19 +554,19 @@ pub trait SignIn: Send + Sync {
 ///
 /// A [`HostRefusal`] from any of its calls ends the login with that refusal,
 /// on either transport. Across the cdylib seam the call ends at once (the
-/// source's future is dropped); in process the host ends the login with it
-/// when the source returns, whatever the source made of it. A source
+/// source's future is dropped). In process, the host ends the login with the
+/// refusal when the source returns, whatever the source returned. A source
 /// propagates it (`?`) and does nothing after it.
 #[async_trait::async_trait]
 pub trait LoginContext: SourceContext {
-    /// A command with the terminal handed over. Its env is the acquire
-    /// allowlist, the display variables and the source's pass-through set,
-    /// then `req.env`; its cwd is the state directory; its program resolves
-    /// through the source's tools as acquire's does. With no terminal, its
-    /// stdin is empty and its output goes to heph's stderr. A non-zero exit
-    /// is returned, not failed: the source says what it means. The user's
-    /// Ctrl-C ending it (SIGINT, or its own exit 130) is the login
-    /// cancelled: a [`CancelledError`](crate::error::CancelledError).
+    /// Run a command that owns the terminal. Its env is the acquire allowlist,
+    /// the display variables and the source's pass-through set, then
+    /// `req.env`. Its cwd is the state directory. Its program resolves through
+    /// the source's tools as acquire's does. With no terminal, its stdin is
+    /// empty and its output goes to heph's stderr. A non-zero exit is
+    /// returned, not failed: the source says what it means. When the user's
+    /// Ctrl-C ends it (SIGINT, or its own exit 130), the login is cancelled: a
+    /// [`CancelledError`](crate::error::CancelledError).
     async fn run_interactive(&self, req: CommandRequest) -> anyhow::Result<CommandExit>;
     /// A choice, answered by the host's policy and stored.
     async fn choose(&self, req: ChoiceRequest) -> anyhow::Result<Chosen>;

@@ -1,11 +1,17 @@
-//! `agree.vectors`: the file is what is frozen, and this is where its records
-//! come from.
+//! The records of `agree.vectors` come from here. The file is what is frozen.
 //!
-//! Every answer here is worked out by hand from the four rules ("Handshake and
-//! features" in the design) and written out as the agreed text or the number of
-//! the rule. None is taken from [`agree`], which is what they are there to
-//! check. Once merged, a record and a line of the table stay as they are for
-//! good. To add some, append them here and run
+//! Every answer here is worked out by hand from the four rules, and written as
+//! the agreed text or as the number of the rule that refuses:
+//!
+//! 1. Both hellos are well formed.
+//! 2. The number is the highest one that both sides speak with equal digests.
+//! 3. A feature is on if its side lists it and it was there at that number.
+//!    This rule never refuses.
+//! 4. Every feature that a side needs is one of the other side's that is on.
+//!
+//! No answer is taken from [`agree`], because the records check it. A merged
+//! record or line of the table never changes. To add some, append them here and
+//! run
 //!
 //! ```text
 //! cargo test -p plugin-abi --lib write_agree_vectors -- --ignored
@@ -44,7 +50,7 @@ const fn of(
 
 /// Made-up features: each class, on each side that can have it, and names that
 /// sort by their bytes in an order of their own (`.`, digits, `_`, letters).
-/// The order of the lines is none, so that sorting is somebody's work.
+/// The lines are not sorted, so that a missing sort shows.
 const TABLE: &[&Feature] = &[
     &of(1, Side::Plugin, "source", Class::Kind, Fallback::Refuse),
     &of(1, Side::Plugin, "driver", Class::Kind, Fallback::Drop),
@@ -178,8 +184,8 @@ const ALL_AT_3: Expected = On(concat!(
 /// plugin at 5 with everything agrees on with it.
 struct Held {
     what: &'static str,
-    /// For a relay in between, which this heph has no code for. A later one does,
-    /// and the plugins of today have to agree with it.
+    /// For a relay in between, which this heph has no code for. A later heph may
+    /// have it, and plugins that are already built have to agree with that heph.
     relay: bool,
     max: Option<&'static str>,
     without: Option<&'static str>,
@@ -295,7 +301,7 @@ fn held_back() -> Vec<Held> {
     ]
 }
 
-/// Hellos that break one clause of rule 1 each, and hold the others.
+/// Malformed hellos. Each has one thing wrong with it and nothing else.
 fn malformed() -> Vec<(&'static str, Vec<u8>)> {
     let digests = |min, max, digests: Vec<u8>| {
         let hello = Hello {

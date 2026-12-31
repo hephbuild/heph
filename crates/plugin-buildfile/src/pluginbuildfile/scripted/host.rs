@@ -1,6 +1,6 @@
-//! `buildfile.starlark` as a host of plugins, written as any author's host
-//! is ([`Adapter`]): what is asked of it, answered by [`scripted`](super),
-//! and a guest's files as the ones `scripted` reads.
+//! `buildfile.starlark` as a host of plugins. It implements [`Adapter`], as the
+//! host of any other author does. [`scripted`](super) does the work, and reads
+//! the files of the guest.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -110,8 +110,9 @@ mod tests {
         assert!(!err.contains(&dir.path().display().to_string()), "{err}");
     }
 
-    /// Something in the author's directory that no script loads stops nobody, a file that breaks the
-    /// rules is named without its path on disk, and one that cannot be read too.
+    /// A bad file in the author's directory is no error while no script loads it. When a script
+    /// loads a file that breaks the rules or cannot be read, the error names the file without its
+    /// path on disk.
     #[test]
     fn only_what_is_loaded_is_checked() {
         use std::os::unix::fs::symlink;

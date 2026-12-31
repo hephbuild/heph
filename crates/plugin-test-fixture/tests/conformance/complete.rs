@@ -1,11 +1,11 @@
-//! Whether the recordings are complete: they stand for the interface, so what no
-//! scenario has must be known. Every table is checked both ways: what is missing
-//! fails unless [`missing`] has it with a reason, and so does an entry there that
-//! has come to be recorded.
+//! Checks that the recordings are complete. They describe the interface, so
+//! anything that no scenario covers must be known. Every table is checked in both
+//! directions: something missing fails unless [`missing`] has it with a reason,
+//! and an entry of [`missing`] that is recorded fails too.
 //!
 //! What a type can hold comes from the fixture's own conversions
-//! (`plugin_test_fixture::shape`). By hand are only [`places`]: which call has
-//! which types, since a request is recorded field by field.
+//! (`plugin_test_fixture::shape`). Only [`places`] is written by hand. It says
+//! which call has which types, because a request is recorded field by field.
 
 mod missing;
 mod places;
@@ -19,10 +19,10 @@ use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// What was found, or could be: a place, and what it has there.
+/// What was found, or what is possible: pairs of a place and what it has there.
 type Found = BTreeSet<(String, String)>;
 
-/// Each recording, by its scenario, as it is at the newest number.
+/// Each recording, by its scenario, at the newest protocol number.
 fn recorded() -> anyhow::Result<BTreeMap<String, Json>> {
     let recordings = Recordings::here()?;
     let mut all = BTreeMap::new();
@@ -34,8 +34,8 @@ fn recorded() -> anyhow::Result<BTreeMap<String, Json>> {
     Ok(all)
 }
 
-/// The lines of one side of every recording, with the scenario's name. None
-/// while the recordings are being rewritten: the next run looks at them.
+/// The lines of one side of every recording, with the scenario's name. There are
+/// none while the recordings are being rewritten: the next run checks them.
 fn lines(side: &str) -> anyhow::Result<Vec<(String, Json)>> {
     if std::env::var_os(UPDATE).is_some() {
         return Ok(vec![]);
@@ -47,7 +47,7 @@ fn lines(side: &str) -> anyhow::Result<Vec<(String, Json)>> {
         };
         lines.extend(side.into_iter().map(|line| (name.clone(), line)));
     }
-    // The tests take no line for the case above, and pass.
+    // The tests pass when they get no line, because of the case above.
     ensure!(!lines.is_empty(), "no recording has a line of {side:?}");
     Ok(lines)
 }
@@ -56,7 +56,7 @@ fn text<'a>(line: &'a Json, key: &str) -> Option<&'a str> {
     line.get(key).and_then(Json::as_str)
 }
 
-/// Whether `text` is `pattern`, which may begin or end with `*`.
+/// Whether `text` matches `pattern`, which may begin or end with `*`.
 fn fits(pattern: &str, text: &str) -> bool {
     if let Some(start) = pattern.strip_suffix('*') {
         return text.starts_with(start);
@@ -67,8 +67,8 @@ fn fits(pattern: &str, text: &str) -> bool {
     }
 }
 
-/// Holds what is missing against the exceptions: each a place, what it lacks,
-/// and why.
+/// Compares what is missing with the exceptions. Each exception is a place, what
+/// it lacks, and why.
 fn settle(all: &Found, seen: &Found, excepted: &[(&str, &str, &str)]) -> anyhow::Result<()> {
     if seen.is_empty() {
         return Ok(());
@@ -96,8 +96,8 @@ fn settle(all: &Found, seen: &Found, excepted: &[(&str, &str, &str)]) -> anyhow:
     Ok(())
 }
 
-/// The tables' own check: a hole, a hole with a reason, and a reason that no
-/// longer holds.
+/// Tests [`settle`] itself: something missing, something missing with a reason,
+/// and a reason for something that is recorded or does not exist.
 #[test]
 fn an_exception_holds_only_while_something_is_missing() {
     let found = |whats: &[&str]| -> Found {
@@ -132,7 +132,7 @@ fn every_recording_has_a_scenario_and_the_other_way_round() -> anyhow::Result<()
     Ok(())
 }
 
-/// How a field was seen, where that matters: absent, empty, and full stay apart.
+/// How a field was seen. Absent, empty and full are different.
 fn state(j: &Json) -> &'static str {
     match j {
         Json::Null => "null",
@@ -146,7 +146,7 @@ fn state(j: &Json) -> &'static str {
     }
 }
 
-/// How a field of this shape must have been seen.
+/// Every state in which a field of this shape must have been seen.
 fn states(shape: &Shape) -> Vec<&'static str> {
     match shape {
         Shape::Nothing => vec!["null"],
@@ -169,7 +169,7 @@ fn dotted(owner: &str, name: &str, state: &str) -> String {
     format!("{owner}.{name} {state}")
 }
 
-/// Everything a value of `shape` can hold, a type once.
+/// Everything that a value of `shape` can hold. Each named type is visited once.
 fn holds(shape: &Shape, owner: &str, types: &mut BTreeSet<&'static str>, all: &mut Vec<String>) {
     match shape {
         Shape::Nothing | Shape::Leaf | Shape::Solid | Shape::Bool => {}
@@ -212,12 +212,12 @@ fn holds(shape: &Shape, owner: &str, types: &mut BTreeSet<&'static str>, all: &m
     }
 }
 
-/// `htvalue::Value`'s kinds.
+/// The kinds of `htvalue::Value`.
 const VALUES: [&str; 8] = [
     "null", "bool", "text", "list", "map", "int", "uint", "float",
 ];
 
-/// Notes in `seen` what `j` holds; fails where it is not of `shape`, so that no
+/// Notes in `seen` what `j` holds. Fails where `j` is not of `shape`, so that no
 /// table is older than the recordings.
 fn walk(j: &Json, shape: &Shape, owner: &str, seen: &mut Vec<String>) -> anyhow::Result<()> {
     let array = || j.as_array().with_context(|| format!("not a list: {j}"));
@@ -229,7 +229,7 @@ fn walk(j: &Json, shape: &Shape, owner: &str, seen: &mut Vec<String>) -> anyhow:
         Shape::Opt(_) if j.is_null() => {}
         Shape::Opt(of) if *j == json!({"some": null}) => walk(&Json::Null, of, owner, seen)?,
         Shape::Opt(of) => walk(j, of, owner, seen)?,
-        // A long one: both its ends.
+        // Of a long list, only the first and the last item are recorded.
         Shape::List(of) if j.get("count").is_some() => {
             for end in ["first", "last"] {
                 walk(j.get(end).context("an end")?, of, owner, seen)?;
@@ -275,7 +275,8 @@ fn walk(j: &Json, shape: &Shape, owner: &str, seen: &mut Vec<String>) -> anyhow:
         }
         Shape::Named(name, of, again) => {
             walk(j, &of(), name, seen)?;
-            // A checksum stands for what it was made of, and is no script's.
+            // A checksum replaces a long text, so the type cannot be read back
+            // from it. A script never writes one.
             let summed = j.to_string().contains("\"sum\":\"");
             if let Some(again) = again.filter(|_| !summed) {
                 let read = again(j).with_context(|| format!("reading {name} again"))?;
@@ -327,10 +328,13 @@ fn value(j: &Json, seen: &mut Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What crossed, and where: a request at the plugin (`driver.run`), heph's
-/// answer there (`driver.run stdout`), the plugin's answer at heph (`heph
-/// driver.run`), what a callback asks (`heph asked note_dep`), and the errors
-/// at each side.
+/// What crossed the interface, and at which place:
+///
+/// - a request at the plugin: `driver.run`
+/// - heph's answer at the plugin: `driver.run stdout`
+/// - the plugin's answer at heph: `heph driver.run`
+/// - what a callback asks: `heph asked note_dep`
+/// - the errors at each side
 fn crossed() -> anyhow::Result<Vec<(String, Json, String)>> {
     let mut all = Vec::new();
     for (name, line) in lines("sent")? {
@@ -363,7 +367,7 @@ fn crossed() -> anyhow::Result<Vec<(String, Json, String)>> {
             let of = line.get("of").cloned().unwrap_or_default();
             all.push((format!("heph asked {op}"), of, from));
         } else if let Some(items) = line.get("ok").filter(|_| name == "lists") {
-            // Each item is a target, a package, or the error the list yields.
+            // Each item is a target, a package, or the error that the list yields.
             let ends = || {
                 Some(vec![
                     items.get("first")?.clone(),
@@ -393,9 +397,10 @@ fn crossed() -> anyhow::Result<Vec<(String, Json, String)>> {
     Ok(all)
 }
 
-/// Every type is recorded whole at every place it crosses: each field absent,
-/// empty and full where those differ, each arm of each enum. What was recorded
-/// reads back as itself, so a script can say all that is recorded.
+/// Every type is recorded whole at every place where it crosses: each arm of each
+/// enum, and each field absent, empty and full where those differ. What was
+/// recorded reads back as itself, so a script can write everything that is
+/// recorded.
 #[test]
 fn every_field_is_recorded() -> anyhow::Result<()> {
     let mut places = places::places();
@@ -425,7 +430,7 @@ fn every_field_is_recorded() -> anyhow::Result<()> {
 }
 
 /// The names in the body of `pub trait` or `pub struct` `name`, read from its
-/// source as rustfmt leaves it.
+/// source. This relies on the format that rustfmt gives the source.
 fn members(source: &str, what: &str, name: &str) -> anyhow::Result<Vec<String>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -455,16 +460,16 @@ fn members(source: &str, what: &str, name: &str) -> anyhow::Result<Vec<String>> 
     Ok(members)
 }
 
-/// Every method of every component and of every way back into heph has a line in
-/// the recordings, and every field of the structs that may grow without this
-/// crate noticing is recorded.
+/// Every method of every component, and of every trait that calls back into heph,
+/// has a line in the recordings. Some structs can get a new field and this crate
+/// still compiles. Every field of those is recorded too.
 #[test]
 fn every_call_is_recorded() -> anyhow::Result<()> {
     let mut seen_at: BTreeSet<String> = crossed()?.into_iter().map(|(at, ..)| at).collect();
     if seen_at.is_empty() {
         return Ok(());
     }
-    // A callback that never succeeds still crosses.
+    // A callback that never succeeds still crosses the interface.
     for (_, line) in lines("sent")? {
         let call = text(&line, "at").and_then(|at| at.split(' ').next());
         let steps = line.as_object().into_iter().flatten().map(|(k, _)| k);
@@ -492,8 +497,8 @@ fn every_call_is_recorded() -> anyhow::Result<()> {
     settle(&all, &seen, missing::MEMBERS)
 }
 
-/// Every call that can fail has failed in every way: at the plugin as its
-/// script says, at heph as the test's side of a callback does.
+/// Every call that can fail has failed in every way. At the plugin, the script
+/// makes it fail. At heph, the test's side of a callback does.
 #[test]
 fn every_call_fails_in_every_way() -> anyhow::Result<()> {
     let mut seen = Found::new();

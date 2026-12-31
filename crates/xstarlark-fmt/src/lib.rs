@@ -1,10 +1,11 @@
 //! A formatter for Starlark `BUILD` files.
 //!
-//! Ported from the heph v0 (Go) `utils/xstarlark/fmt` package. The Go reference
-//! relies on go.starlark.net's `RetainComments`, which attaches comments to AST
-//! nodes; the Rust `starlark` parser instead exposes comments only as a flat
-//! list of spans (`AstModule::comments()`), so this crate re-associates them to
-//! nodes by source position (see [`comments`]).
+//! A port of the `utils/xstarlark/fmt` package of heph v0, which is written in Go
+//! ("the Go reference" in this crate). The Go reference relies on
+//! go.starlark.net's `RetainComments`, which attaches comments to AST nodes. The
+//! Rust `starlark` parser exposes comments only as a flat list of spans
+//! (`AstModule::comments()`), so this crate matches them to nodes by source
+//! position (see [`comments`]).
 
 mod comments;
 mod format;
@@ -26,9 +27,9 @@ use starlark_syntax::syntax::module::AstModuleFields;
 /// plus f-strings (`f"{name}-{version}"`).
 ///
 /// Every parse of a BUILD file goes through this one constant: evaluation, the
-/// load walk, the lint and format checks, `heph tool build-fmt` and the LSP. A
-/// second copy is how one of them comes to refuse a file another accepts. It
-/// lives here because this crate is the one every other parser depends on.
+/// load walk, the lint and format checks, `heph tool build-fmt` and the LSP. With
+/// a second copy, one of them could refuse a file that another accepts. It lives
+/// here because every other parser depends on this crate.
 pub const DIALECT: Dialect = Dialect {
     enable_f_strings: true,
     ..Dialect::Extended

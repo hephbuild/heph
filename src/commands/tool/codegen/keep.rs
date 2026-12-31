@@ -1,7 +1,7 @@
 //! `heph tool codegen keep <path>...` and `discard <path>... | --all`: make
 //! generated files source, or delete the ones heph wrote and no target
-//! produces any more. Both drop the rows and the section lines a full
-//! `codegen gitignore` would drop for those paths (J8).
+//! produces any more. Both drop the rows of those paths, and the section lines
+//! covering them that a full `codegen gitignore` would drop.
 
 use crate::tui::session::SessionSlot;
 use std::collections::{BTreeMap, BTreeSet};
@@ -351,7 +351,7 @@ async fn drop_covering_lines(
     .await
 }
 
-/// The defs `keep` and `discard` need, resolved before any lock (J9).
+/// The defs `keep` and `discard` need. Call it before taking any codegen lock.
 async fn current_targets(
     engine: &Arc<Engine>,
     rs: &Arc<RequestState>,
@@ -370,9 +370,11 @@ async fn current_targets(
 
 /// `codegen keep`: make each path source from now on, recorded or not. A
 /// path a current target declares as a `copy` output is refused, naming the
-/// output and its BUILD file. Otherwise its xattr is stripped (Decision 24)
-/// and its row dropped, each target under its own lock, then the section
-/// lines that covered it are dropped under the section lock.
+/// output and its BUILD file. Otherwise its xattr is stripped and its row
+/// dropped, each target under its own lock, then the section lines that
+/// covered it are dropped under the section lock. With the xattr left on, an
+/// older heph, or an import after the db is lost, would read the file as
+/// generated again.
 pub async fn keep(
     engine: &Arc<Engine>,
     rs: &Arc<RequestState>,
@@ -472,10 +474,10 @@ pub async fn keep(
 }
 
 /// `codegen discard`: delete files heph wrote that no target produces any
-/// more, after a fresh hash equals the record (J5); `force` lifts that for an
-/// edited or imported file. A path a current target declares is refused
-/// (rebuild instead), and so is a file heph never wrote. `--all` covers every
-/// file no longer generated and every dangling row.
+/// more. A file is deleted only when a fresh hash equals the record; `force`
+/// lifts that for an edited or imported file. A path a current target declares
+/// is refused (rebuild instead), and so is a file heph never wrote. `--all`
+/// covers every file no longer generated and every dangling row.
 pub async fn discard(
     engine: &Arc<Engine>,
     rs: &Arc<RequestState>,

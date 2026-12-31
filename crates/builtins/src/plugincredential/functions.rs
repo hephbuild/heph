@@ -1,31 +1,33 @@
-//! `heph.auth.*` — the ergonomic layer over the credential vocabulary.
+//! `heph.auth.*`: functions that write the credential dicts for a BUILD file.
 //!
-//! Every function here is a plain function returning a plain dict a BUILD file
-//! could have written by hand. None of them is privileged, and that is the
-//! property that keeps this from becoming a place behaviour hides: there is
-//! nothing a preset can express that the primitives cannot.
+//! Every function returns a plain dict that a BUILD file could have written by
+//! hand. None of them is privileged: a preset can express nothing that the
+//! primitives cannot, so no behaviour hides here.
 //!
-//! What they buy is real all the same. A wrong argument fails at BUILD
-//! evaluation instead of at run time, which a magic string like
-//! `present = "cloud"` can never do; the LSP completes and documents them; and
-//! `heph inspect functions` lists them. Above all, the *presentation* presets
-//! encode wire formats with exactly one correct spelling — a netrc entry — and
-//! hand-rolling those is how you get a subtly wrong one. A format a vendor
-//! fixes (e.g. a cloud SDK's variables) is that vendor's plugin's function,
-//! `heph.<plugin>.*`, never one of these.
+//! What they add:
+//!
+//! - A wrong argument fails at BUILD evaluation and not at run time. A magic
+//!   string like `present = "cloud"` cannot do that.
+//! - The LSP completes and documents them, and `heph inspect functions` lists
+//!   them.
+//! - The *presentation* presets write formats that have exactly one correct
+//!   spelling, such as a netrc entry. One written by hand is easily wrong.
+//!
+//! A format that a vendor fixes (e.g. the variables of a cloud SDK) is a
+//! function of that vendor's plugin, `heph.<plugin>.*`, never one of these.
 //!
 //! # Why there are no source presets
 //!
-//! There is no `heph.auth.<secret manager>()`, no `heph.auth.<cloud CLI>()`,
-//! and this is a rule rather than a gap. That list has no end — every secret
-//! manager, every cloud CLI, every internal tool at every company — and each entry
-//! would be a workflow frozen into a plugin, ageing badly, for no gain over four
-//! lines of [`exec`](super::source::SourceKind::Exec) with a field map. A source is
-//! `exec` with a field map, or it is a target.
+//! There is no `heph.auth.<secret manager>()` and no `heph.auth.<cloud CLI>()`,
+//! on purpose. That list has no end: every secret manager, every cloud CLI,
+//! every internal tool of every company. Each entry would freeze a workflow
+//! that changes outside heph, and would save only four lines of
+//! [`exec`](super::source::SourceKind::Exec) with a field map. A product's
+//! source is `exec` with a field map, or it is a target.
 //!
-//! A *presentation* preset is the opposite case: the format is fixed by a vendor,
-//! the set is small and known, and a hand-typed one fails silently inside somebody
-//! else's SDK. That asymmetry is the whole rule.
+//! A *presentation* preset is the opposite case. The format is fixed, the set
+//! is small and known, and a wrong one written by hand fails silently inside
+//! the tool that reads it.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -44,8 +46,8 @@ use hplugin::function::component_name;
 // Signature helpers
 // ---------------------------------------------------------------------------
 
-/// One string or a list of them — what the parser's `Vec<String>` decoding
-/// accepts, so the two cannot disagree.
+/// One string or a list of them. The type comes from the parser's own
+/// `Vec<String>` decoding, so the two cannot disagree.
 pub(crate) fn strs() -> ParamType {
     <Vec<String> as FromSpecValue>::spec_param_type()
 }
@@ -59,7 +61,7 @@ fn literal_ty() -> ParamType {
     ParamType::strukt(vec![(LITERAL_KEY, ParamType::String)])
 }
 
-/// A source's `fields`: material field → a JSON path, or a literal (D21).
+/// A source's `fields`: each material field maps to a JSON path or a literal.
 fn field_map_ty() -> ParamType {
     ParamType::map(ParamType::union(vec![ParamType::String, literal_ty()]))
 }
@@ -68,8 +70,8 @@ fn field_map_ty() -> ParamType {
 pub(crate) const OIDC_FN: &str = "oidc";
 
 /// The auth plugin's one identity-token provider: the builtin `oidc`
-/// source, a token named by variable or file. Referenced as every component
-/// is, `auth.generic`.
+/// source, a token named by variable or file. Its reference is
+/// `auth.generic`, formed like that of every component.
 pub(crate) const GENERIC_PROVIDER: &str = "generic";
 
 /// How a BUILD file names [`GENERIC_PROVIDER`]: `auth.generic`.
@@ -78,9 +80,9 @@ pub(crate) fn generic_oidc_reference() -> String {
 }
 
 /// What the auth plugin declares as a whole: its identity-token provider,
-/// [`GENERIC_PROVIDER`], answered by [`OIDC_FN`], declared like any
-/// plugin's (`heph.auth.oidc` answers it itself and never calls back into
-/// the registry for it).
+/// [`GENERIC_PROVIDER`], answered by [`OIDC_FN`]. The declaration is like that
+/// of any plugin, but `heph.auth.oidc` answers this provider itself and does
+/// not look it up in the registry.
 pub fn credential_decl() -> hplugin::credential::PluginCredentialDecl {
     hplugin::credential::PluginCredentialDecl {
         id_token_providers: vec![hplugin::credential::IdTokenProvider::new(
@@ -92,21 +94,23 @@ pub fn credential_decl() -> hplugin::credential::PluginCredentialDecl {
 }
 
 /// `present.helper`: a presenter component, or a dict naming one under
-/// `presenter` beside that presenter's settings — the two shapes
-/// `parse_helper` dispatches on. Typed by the engine from every registered
-/// presenter's declared settings ([`hplugin::credential::helper_union`]), so
-/// a key no presenter takes, or a value of the wrong type, is refused before
-/// the presenter's own check at parse.
+/// `presenter` beside that presenter's settings. `parse_helper` takes the same
+/// two shapes.
+///
+/// The engine builds the type from the settings every registered presenter
+/// declares ([`hplugin::credential::helper_union`]). So a key no presenter
+/// takes, or a value of the wrong type, is refused before the presenter's own
+/// check at parse.
 pub(crate) fn helper_ty() -> ParamType {
     hplugin::credential::helper_ty()
 }
 
 /// The shape a presentation preset returns.
 ///
-/// Written out rather than left as "some map", because the return value **is**
-/// checked: a preset returning something a `present =` cannot accept would
-/// otherwise fail one layer down, in the credential driver's parser, with no
-/// mention of the preset that produced it.
+/// The type lists every field, because the return value of a function is
+/// checked against it. With a plain map, a preset that returns something
+/// `present =` cannot accept would fail later, in the credential driver's
+/// parser, and the error would not name the preset.
 pub(crate) fn presentation_ty() -> ParamType {
     ParamType::strukt(vec![
         ("env", str_map()),
@@ -124,7 +128,7 @@ pub(crate) fn presentation_ty() -> ParamType {
 }
 
 /// An `http` source's `expires`: a JSON path, or `{"jwt_exp": <path>}`
-/// naming a JWT whose `exp` is the expiry (R-D11).
+/// naming a JWT whose `exp` is the expiry.
 pub(crate) fn http_expires_ty() -> ParamType {
     ParamType::union(vec![
         ParamType::String,
@@ -132,8 +136,8 @@ pub(crate) fn http_expires_ty() -> ParamType {
     ])
 }
 
-/// The shape a source constructor returns: one struct covering every inline
-/// kind's fields, which is what the driver's own schema says too.
+/// The shape a source constructor returns: one struct with the fields of every
+/// inline kind, as in the driver's own schema.
 pub(crate) fn source_ty() -> ParamType {
     ParamType::strukt(vec![
         (
@@ -149,8 +153,8 @@ pub(crate) fn source_ty() -> ParamType {
         ("run", strs()),
         ("fields", field_map_ty()),
         ("expires", http_expires_ty()),
-        // One argv, or a list of argvs each of which may be a bare string —
-        // `parse_login`'s two shapes.
+        // One argv, or a list of argvs each of which may be a bare string:
+        // the two shapes `parse_login` takes.
         ("login", ParamType::list(strs())),
         ("runner", ParamType::String),
         ("tools", strs()),
@@ -195,15 +199,15 @@ fn copy_named(out: &mut HashMap<String, Value>, args: &FnArgs, keys: &[&str]) {
     }
 }
 
-/// The material kind a text source declares (D4), by name. Which kinds exist
-/// is the registry's, which plugins fill: the host refuses a name no
-/// registered kind has when it checks the credential, not here.
+/// The material kind a text source declares, by name. Plugins register the
+/// kinds, so an unknown name is not refused here. The host refuses it when it
+/// checks the credential.
 fn material_kind_ty() -> ParamType {
     ParamType::String
 }
 
-/// A source constructor's `kind` (D4) and, where `with_ttl`, its `ttl`, put
-/// into the source dict: `kind` travels as `yields`, since the dict's own
+/// Copy a source constructor's `kind` and, if `with_ttl`, its `ttl` into the
+/// source dict. The material `kind` goes under `yields`, because the dict's own
 /// `kind` names the source kind.
 fn apply_declared(out: &mut HashMap<String, Value>, args: &FnArgs, with_ttl: bool) {
     if let Some(k) = args.named.get("kind")
@@ -219,16 +223,15 @@ fn apply_declared(out: &mut HashMap<String, Value>, args: &FnArgs, with_ttl: boo
     }
 }
 
-/// One entry of a credential's `sources`: a target address, or an inline
-/// source — the two shapes [`SourceDecl::parse`] dispatches on.
+/// One entry of a credential's `sources`: a target address or an inline
+/// source, the two shapes [`SourceDecl::parse`] takes.
 ///
 /// [`SourceDecl::parse`]: super::source::SourceDecl::parse
 pub(crate) fn source_entry_ty() -> ParamType {
     ParamType::union(vec![ParamType::String, source_ty()])
 }
 
-/// The four fields every source constructor accepts, appended to its own named
-/// params so they are not repeated per row.
+/// The fields every source constructor accepts beside its own named params.
 fn common_source_params() -> Vec<Param> {
     vec![
         Param::optional("when", ParamType::String, Value::Null()),
@@ -278,11 +281,10 @@ fn positional_strings(args: &FnArgs, func: &str, what: &str) -> anyhow::Result<V
 
 /// A `PluginFn` implemented by a plain closure over `FnArgs`.
 ///
-/// Every function here is pure — it reads no filesystem, resolves no target, and
-/// never touches the network. That is deliberate and load-bearing: a preset that
-/// could *look something up* would be a place where a credential's behaviour
-/// depends on where the BUILD file was evaluated, which is precisely what the
-/// chain exists to make explicit.
+/// Every function here is pure: it reads no file, resolves no target and does
+/// not use the network. If a preset could look something up, a credential would
+/// depend on where its BUILD file was evaluated. Such a dependency belongs in
+/// the chain of sources, where it is explicit.
 struct PureFn(fn(&FnArgs) -> anyhow::Result<Value>);
 
 #[async_trait]
@@ -342,14 +344,17 @@ fn present_def(
 // ---------------------------------------------------------------------------
 
 /// `heph.auth.oidc("<provider>", …)`. The provider is a reference, named the
-/// way every plugin component is: `<plugin>.<local>` (or `<plugin>`). The
-/// auth plugin's own, `auth.generic`, is the builtin `oidc` source. Any
-/// other is the function the plugin declares for it
-/// ([`IdTokenProvider`](hplugin::credential::IdTokenProvider)), called
-/// through the engine's function registry with the same arguments (G8): the
-/// `auth` plugin names no provider's endpoint itself (I16). There is no
-/// default: a call naming no provider, or one no configured plugin declares,
-/// is refused at BUILD evaluation, listing the providers there are.
+/// way every plugin component is: `<plugin>.<local>` (or `<plugin>`).
+///
+/// The auth plugin's own provider, `auth.generic`, is the builtin `oidc`
+/// source. For any other, the plugin declares a function
+/// ([`IdTokenProvider`](hplugin::credential::IdTokenProvider)), which this
+/// calls through the engine's function registry with the same arguments. The
+/// `auth` plugin itself knows no provider's endpoint.
+///
+/// There is no default. A call that names no provider, or one that no
+/// configured plugin declares, is refused at BUILD evaluation with the list of
+/// providers.
 struct Oidc {
     functions: Arc<FunctionSlot>,
 }
@@ -372,8 +377,8 @@ impl PluginFn for Oidc {
     }
 }
 
-/// The registered identity-token providers, for an error: the auth
-/// plugin's own first, then every plugin's, by reference.
+/// The references of the registered identity-token providers, for an error: the
+/// auth plugin's own first, then those of the other plugins.
 fn providers(registry: &hplugin::function::FunctionRegistry) -> String {
     let generic = generic_oidc_reference();
     std::iter::once(generic.as_str())
@@ -403,7 +408,8 @@ impl Oidc {
             let why = if registry.has_plugin(owner) {
                 format!("plugin `{owner}` declares no identity-token provider `{reference}`")
             } else if let Some(why) = registry.why_left_out(owner) {
-                // Its function mints the tokens.
+                // The plugin is loaded without its functions, and a function
+                // mints the tokens.
                 why.to_owned()
             } else {
                 format!(
@@ -454,10 +460,10 @@ fn oidc_def(functions: Arc<FunctionSlot>) -> PluginFnDef {
     PluginFnDef {
         name: OIDC_FN.to_string(),
         signature: FnSignature {
-            // Which providers exist is known only once every plugin has
-            // registered, so the schema says string and the body checks. It
-            // is optional here only so that a call naming none reaches the
-            // body, which refuses it listing the providers there are.
+            // The providers are known only once every plugin has registered, so
+            // the schema says string and the body checks. The param is optional
+            // here only so that a call that names none reaches the body, which
+            // refuses it with the list of providers.
             positional: vec![Param::optional(
                 "provider",
                 ParamType::String,
@@ -506,7 +512,7 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
         source_def(
             "env",
             // Optional here only so that a call with `fields` alone reaches
-            // the body, which wants exactly one of the two.
+            // the body, which requires exactly one of the two.
             vec![Param::optional("names", strs(), Value::Null())],
             vec![
                 Param::optional("fields", str_map(), Value::Null()),
@@ -710,7 +716,7 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
                     out.insert("login".to_string(), v.clone());
                 }
                 apply_common(&mut out, args);
-                // `env =` folds into the presentation, and must not silently
+                // `env =` is written as a `present`, and must not silently
                 // overwrite an explicit `present =`.
                 if let Some(env) = args
                     .named
@@ -846,12 +852,13 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
 }
 
 /// `heph.auth.netrc`'s `login` or `password` template, with each material
-/// field `${name}` written as `${netrc:name}`, which the host refuses at render
-/// when the value is not one netrc token (empty, whitespace, a leading `"`).
+/// field `${name}` written as `${netrc:name}`. The host refuses such a field at
+/// render when its value is not one netrc token (empty, whitespace, a leading
+/// `"`).
 ///
-/// The literal text around the fields is known here, so it is checked here:
-/// whitespace in it would split the token whatever the material is. Every
-/// other reference is kept as written.
+/// The literal text around the fields is checked here: whitespace in it would
+/// split the token whatever the material is. Every other reference is kept as
+/// written.
 fn as_netrc_tokens(param: &str, tmpl: &str) -> anyhow::Result<String> {
     use anyhow::Context as _;
     use hcore::template::Piece;
@@ -887,8 +894,8 @@ mod tests {
     /// One case: the function name, its positionals, and its named arguments.
     type Case = (&'static str, Vec<Value>, Vec<(&'static str, Value)>);
 
-    /// The fixture plugin declaring an identity-token provider, the
-    /// provider's name and the function minting it.
+    /// The fixture plugin that declares an identity-token provider, the
+    /// provider's name and the function that mints its tokens.
     const IDP_PLUGIN: &str = "idp";
     const IDP_PROVIDER: &str = "fixture_ci";
     /// How a source names it: `<plugin>.<local>`.
@@ -897,9 +904,9 @@ mod tests {
     /// How a source names the builtin `generic` provider.
     const GENERIC_REF: &str = "auth.generic";
 
-    /// Stands in for a plugin's minting function: an http source whose URL
-    /// carries the named arguments it was given, sorted, so a test sees what
-    /// `oidc(IDP_PROVIDER)` forwarded.
+    /// Stands in for a plugin's function that mints tokens. It returns an http
+    /// source whose URL holds the named arguments it was given, sorted, so a
+    /// test sees what `oidc(IDP_REF)` forwarded.
     struct StubIdToken;
 
     #[async_trait]
@@ -924,17 +931,15 @@ mod tests {
         }
     }
 
-    /// `auth`'s functions in a sealed registry, with the stub as
-    /// `heph.idp.mint`, declared the provider `fixture_ci`, when `with_idp`.
-    /// The identity-token providers the auth plugin declares, as the engine
-    /// registers them: its plugin declaration.
+    /// The identity-token providers the auth plugin declares, taken from its
+    /// plugin declaration as the engine does.
     fn auth_providers() -> Vec<hplugin::credential::IdTokenProvider> {
         credential_decl().id_token_providers
     }
 
     /// The auth plugin's builtin providers are named as every component is,
-    /// `auth.<name>`: another plugin's same local name is its own reference
-    /// and can never stand for one.
+    /// `auth.<name>`. The same local name in another plugin is a different
+    /// reference, so it can never replace a builtin one.
     #[test]
     fn the_builtin_oidc_providers_are_referenced_from_the_auth_plugin() {
         let (reg, _slot) = registry(true, None);
@@ -946,6 +951,8 @@ mod tests {
         );
     }
 
+    /// `auth`'s functions in a sealed registry. When `with_idp`, the stub is
+    /// there too, as `heph.idp.mint`, declared for the provider `fixture_ci`.
     /// `left_out` is why the plugin `idp` is loaded without its functions, if
     /// it is.
     fn registry(
@@ -1026,8 +1033,8 @@ mod tests {
                 args,
             )
             .await
-            // These functions are pure and never declare; `into_value_only`
-            // says so, and fails the test rather than hiding it if one does.
+            // These functions never declare a target. `into_value_only` fails
+            // the test if one does.
             .and_then(FnOutcome::into_value_only)
         })
     }
@@ -1039,8 +1046,8 @@ mod tests {
         Value::List(vs.iter().map(|v| s(v)).collect())
     }
 
-    /// `heph.auth.env` takes `names` or `fields`: both, or neither, is
-    /// refused at the call; `fields` alone parses as the source it maps.
+    /// `heph.auth.env` takes `names` or `fields`. A call with both, or with
+    /// neither, is refused. `fields` alone parses as the source it maps.
     /// `heph.auth.exec`'s `pass_env` reaches the source sorted.
     #[test]
     fn env_takes_names_or_fields_and_exec_takes_pass_env() {
@@ -1091,9 +1098,8 @@ mod tests {
         assert!(err.contains("may not pass `PATH`"), "{err}");
     }
 
-    /// The claim worth being able to check: a preset returns a dict the author
-    /// could have written, so every one of them must parse as the primitive it
-    /// stands for.
+    /// A preset returns a dict the author could have written, so every one of
+    /// them must parse as the primitive it stands for.
     #[test]
     fn every_source_preset_parses_as_a_source() {
         let cases: Vec<Case> = vec![
@@ -1225,7 +1231,7 @@ mod tests {
             .clone()
     }
 
-    /// The closed sets are typed as such, from the lists the parsers check, so
+    /// A closed set is typed as literals, from the list its parser checks. So
     /// the LSP flags a typo and never a value the parser takes.
     #[test]
     fn closed_string_sets_are_the_literals_the_parsers_accept() {
@@ -1242,8 +1248,8 @@ mod tests {
                 "socket"
             ])
         );
-        // An `oidc` source selects nothing, so a source dict has no
-        // `provider` for the schema to offer.
+        // A source dict has no `provider`: `heph.auth.oidc` selects the
+        // provider, and an `oidc` source is always the generic one.
         let ParamType::Struct(fields) = &source else {
             panic!("not a struct: {}", source.render());
         };
@@ -1258,8 +1264,9 @@ mod tests {
         assert!(helper.literals().is_empty(), "{}", helper.render());
 
         // `oidc`'s provider is an open set (what plugins declare), so the
-        // schema says string and the body checks it. Optional in the schema
-        // only so the body can refuse a call naming none with the list.
+        // schema says string and the body checks it. It is optional in the
+        // schema only so that the body can refuse a call that names none, with
+        // the list of providers.
         let defs = definitions(FunctionSlot::new());
         let oidc = defs.iter().find(|d| d.name == "oidc").expect("oidc");
         let provider = &oidc.signature.positional[0];
@@ -1274,9 +1281,9 @@ mod tests {
         }
     }
 
-    /// G8: `oidc("<provider>")` is the function the plugin declaring that
-    /// provider registered, called with every non-null named argument and no
-    /// positional. `generic` stays the builtin `oidc` source.
+    /// `oidc("<provider>")` calls the function that the provider's plugin
+    /// declares for it, with every non-null named argument and no positional.
+    /// `auth.generic` is the builtin `oidc` source.
     #[test]
     fn oidc_calls_the_declared_provider_function_with_its_arguments() {
         let want = s("$U&audience=fixture-audience&hint=h&when=ci");
@@ -1306,12 +1313,11 @@ mod tests {
         );
     }
 
-    /// G8: a provider no configured plugin declares fails at BUILD
-    /// evaluation, listing the providers there are by reference. A reference
-    /// whose plugin is not configured points at `plugins:`; one whose plugin
-    /// is configured says that plugin declares no such provider. A bare local
-    /// name (the old spelling) is a reference to a plugin of that name.
-    /// `auth.generic` needs no plugin.
+    /// A provider that no configured plugin declares fails at BUILD evaluation,
+    /// and the error lists the references of the providers. If the plugin is
+    /// not configured, the error points at `plugins:`. If it is, the error says
+    /// that the plugin declares no such provider. A bare local name is a
+    /// reference to a plugin of that name. `auth.generic` needs no plugin.
     #[test]
     fn oidc_without_a_declaring_plugin_lists_the_providers() {
         let refused = |with_idp: bool, reference: &str| {
@@ -1344,9 +1350,9 @@ mod tests {
         call_in(false, "oidc", vec![s(GENERIC_REF)], &[]).expect("auth.generic needs no plugin");
     }
 
-    /// A plugin that is loaded without its functions, which mint the tokens,
-    /// is configured: the error is why it has none, and not that its entry is
-    /// missing or that it declares no such provider.
+    /// A plugin can be configured but loaded without its functions, which mint
+    /// the tokens. The error then says why it has none. It must not say that
+    /// the plugin's entry is missing, or that it declares no such provider.
     #[test]
     fn oidc_of_a_plugin_without_its_functions_says_why() {
         let (reg, _slot) = registry(false, Some("the reason"));
@@ -1356,7 +1362,7 @@ mod tests {
             "heph.auth.oidc(\"idp.fixture_ci\"): the reason. The providers are auth.generic; \
              `heph tool plugin list` lists the configured plugins"
         );
-        // And nobody else's provider is missing for that reason.
+        // The error for another plugin's provider does not give that reason.
         let other = call_of(&reg, "oidc", vec![s("other.ci")], &[]).expect_err("refused");
         let other = format!("{other:#}");
         assert!(
@@ -1366,7 +1372,7 @@ mod tests {
     }
 
     /// A bare `oidc(...)` names no provider and is refused at BUILD
-    /// evaluation, pointing at the named form and listing the providers.
+    /// evaluation. The error shows the named form and lists the providers.
     #[test]
     fn a_bare_oidc_is_refused_listing_the_providers() {
         let named = [("audience", s("fixture-audience"))];
@@ -1455,8 +1461,8 @@ mod tests {
             SourceDecl::parse(&v).unwrap_or_else(|e| panic!("{v:?} does not parse: {e:#}"));
             assert!(entry.matches(&v), "{v:?} parses but the schema refuses it");
         }
-        // The closed sets of the request kinds: a near-miss is refused by
-        // both the parser and the schema.
+        // The closed sets of the request kinds: both the parser and the schema
+        // refuse a near-miss.
         for near_miss in [
             m(vec![
                 ("kind", s("http")),
@@ -1472,7 +1478,7 @@ mod tests {
             SourceDecl::parse(&near_miss).expect_err("near miss");
             assert!(!entry.matches(&near_miss), "{near_miss:?}");
         }
-        // And the other direction, for the enums: a near-miss is refused by both.
+        // Both refuse a near-miss of a source kind too.
         let typo = m(vec![("kind", s("execs")), ("run", s("x"))]);
         SourceDecl::parse(&typo).expect_err("unknown kind");
         assert!(!entry.matches(&typo));
@@ -1482,8 +1488,8 @@ mod tests {
     }
 
     /// `Presentation`'s own schema takes every helper shape `parse_helper`
-    /// does — the shorthand and a dict of any presenter's config — so the
-    /// LSP never flags a helper the parser accepts.
+    /// does: the shorthand, and a dict of any presenter's config. So the LSP
+    /// never flags a helper the parser accepts.
     #[test]
     fn the_helper_schema_takes_every_shape_parse_helper_does() {
         let m = |pairs: Vec<(&str, Value)>| {
@@ -1541,9 +1547,9 @@ mod tests {
         );
     }
 
-    /// A hand-written `netrc` presentation is checked on the declaration: a
-    /// machine that is not one token, none at all, or `NETRC` / a `netrc`
-    /// file of its own beside it.
+    /// A hand-written `netrc` presentation is checked where it is declared. It
+    /// is refused if a machine is not one token, if it has no machine, or if it
+    /// sets `NETRC` or a `netrc` file of its own beside it.
     #[test]
     fn a_typed_netrc_is_checked_where_it_is_declared() {
         let netrc = |machines: &[&str]| {
@@ -1583,9 +1589,9 @@ mod tests {
         Presentation::parse(&map(vec![("netrc", netrc(&["a.corp"]))])).expect("well-formed");
     }
 
-    /// 3d: each material field in `login`/`password` becomes a netrc token the
-    /// host checks at render; literal text that cannot be one token is
-    /// refused here, naming the argument.
+    /// Each material field in `login`/`password` becomes a netrc token that the
+    /// host checks at render. Literal text that cannot be one token is refused
+    /// at the call, and the error names the argument.
     #[test]
     fn netrc_fields_are_written_as_netrc_tokens() {
         let v = call(
@@ -1652,11 +1658,10 @@ mod tests {
         assert!(format!("{err:#}").contains("not both"), "{err:#}");
     }
 
-    /// O4: core (`heph.auth.*`) has no source preset for a product. This
-    /// guards `auth` only: a vendor's convenience functions live in its own
-    /// plugin (`heph.<plugin>.*`), as pure expansions to these generic
-    /// sources. So `heph.auth` is exactly the generic kinds and formats, and
-    /// a new function is a reviewed change to this list.
+    /// `heph.auth` has exactly the generic kinds and formats, and no source
+    /// preset for a product. A vendor's functions live in its own plugin
+    /// (`heph.<plugin>.*`) and return these generic sources. Without this list,
+    /// a product's preset could be added without a decision.
     #[test]
     fn there_is_no_source_preset_for_any_product() {
         let mut names: Vec<String> = definitions(FunctionSlot::new())

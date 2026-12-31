@@ -2,9 +2,9 @@
 //!
 //! A message names a reference by its position, counted from 0, in a field that the schema marks
 //! `(heph.ref)`. On both sides, at every protocol number, a message and its references have to fit
-//! each other exactly: a position past the end, one that two fields name, and a reference that no
-//! field names each fail the call. Every reference is ended all the same, since whoever finds the
-//! fault owns them.
+//! each other exactly. A position past the end, one that two fields name, and a reference that no
+//! field names each fail the call. Every reference is still ended, since whoever finds the fault
+//! owns them.
 
 use crate::codec::{Bad, What};
 use std::collections::BTreeSet;
@@ -65,7 +65,7 @@ impl Positions {
     /// Fails unless each of a message's `length` references is named, and once.
     pub(crate) fn check(&self, length: usize) -> Result<(), Bad> {
         self.check_named(length)?;
-        // They are all different and all there, so that many are named.
+        // The named positions are all different and all there, so `count` references are named.
         if self.count == length {
             return Ok(());
         }

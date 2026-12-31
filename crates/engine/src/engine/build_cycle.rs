@@ -4,10 +4,10 @@
 //! (`runtime_deps`, a `${runtime_read://…}` producer, what a credential is
 //! fetched with), so it waits for those targets' gateways in turn. That ends
 //! only if the graph has no cycle. A cycle of hashed edges is met while the key
-//! is computed, before any lock. One that needs an unhashed edge is not: each
-//! run would meet it only once it had walked all the way round, and two runs
-//! that entered it at different targets would each hold what the other waits
-//! for, in two processes that cannot see each other's graph.
+//! is computed, before any lock. One that needs an unhashed edge is not: a run
+//! would meet it only once it had walked the whole cycle. Two processes that
+//! entered it at different targets would each hold what the other waits for, and
+//! neither can see the other's graph.
 //!
 //! **Credentials.** Which of its sources a credential uses is known only once
 //! they are probed, and a cycle through one that is not used is no error. So

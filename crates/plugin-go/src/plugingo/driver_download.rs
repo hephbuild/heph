@@ -2,17 +2,17 @@
 //! the module's source tree as this target's output.
 //!
 //! Consumers (`build_lib`, the embed driver) reference individual files through
-//! `TargetAddr` filters; the engine unpacks only the requested entries into the
-//! consumer's sandbox at their package-relative paths.
+//! `TargetAddr` filters. The engine unpacks only the requested entries into the
+//! consumer's sandbox, at their package-relative paths.
 //!
-//! `go` is the only subprocess this driver starts. `go` starts `git` itself for a
-//! module it fetches directly (`GOPRIVATE`, `GOPROXY=direct`), which is the one
-//! reason a fetch sees the host's `PATH`, whichever toolchain it uses. See
+//! `go` is the only subprocess this driver starts. For a module it fetches
+//! directly (`GOPRIVATE`, `GOPROXY=direct`), `go` itself starts `git`. That is the
+//! only reason a fetch sees the host's `PATH`, whichever toolchain it uses. See
 //! `docs/GO_MODULES.md`.
 //!
-//! The module directory `go` reports sits under `GOMODCACHE`, heph's scratch slot,
-//! and is read from this process. That holds under a runner too: a runner must
-//! share heph's home at the same path, or no scratch would work under it
+//! The module directory `go` reports is under `GOMODCACHE`, heph's scratch slot,
+//! and this process reads it. That also works under a runner: a runner must share
+//! heph's home at the same path, or no scratch would work under it
 //! (`docs/EXEC_RUNNERS.md`, "Containers").
 
 use crate::plugingo::deps::DepShape;
@@ -88,15 +88,15 @@ struct GoDownloadSpec {
     /// toolchain target staged as the tool `go`.
     #[spec(required)]
     go_version: String,
-    /// A launcher toolchain's probe record, `${runtime_read://<probe>}` (D27).
+    /// A launcher toolchain's probe record, `${runtime_read://<probe>}`.
     /// Absent for the pinned SDK, which is a tree.
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
     toolchain_probe: Option<Deferred<String>>,
-    /// Dependencies, grouped by name → list of target addresses.
+    /// Dependencies: the target addresses of each named group.
     deps: HashMap<String, Vec<String>>,
     /// Exec runner `go` runs under: a target address producing a `runner.json`.
-    /// Absent, or the literal `"local"`, spawns here. A hashed dependency, so
-    /// changing the environment re-keys this target.
+    /// Absent, or the literal `"local"`, spawns on the host. It is a hashed
+    /// dependency, so changing the environment re-keys this target.
     runner: String,
     /// What the target reserves from the resource pools while it runs, e.g.
     /// `{"cpu": 2}`. IO-bound: an undeclared `cpu` costs 0.1. Never hashed.
@@ -109,17 +109,18 @@ struct GoDownloadDef {
     version: String,
     go_version: String,
     /// See [`GoDownloadSpec::toolchain_probe`]. Only whether it is set reaches
-    /// the hash (D35).
+    /// the hash.
     toolchain_probe: Option<Deferred<String>>,
     /// Absent from `Hash`: it reaches the cache key through the hashout of the
     /// input `parse` emits. See [`crate::plugingo::runner`].
     runner: Option<TargetAddr>,
 }
 
-/// Bump to invalidate every cached module tree when what this driver copies out
-/// of a module changes, or what the def hash covers does. 2: the toolchain is a
-/// tool input, and the probe reference's presence is hashed. 3: no address of
-/// the toolchain in the hash.
+/// Bump to invalidate every cached module tree, when this driver copies other
+/// files out of a module or the def hash covers something else.
+/// v2: the toolchain is a tool input, and the presence of the probe reference is
+/// hashed.
+/// v3: no address of the toolchain in the hash.
 const GO_DOWNLOAD_FORMAT_VERSION: u32 = 3;
 
 impl Hash for GoDownloadDef {
@@ -138,8 +139,8 @@ impl Hash for GoDownloadDef {
         version.hash(state);
         crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
         // The toolchain's content reaches the key through its tool input's
-        // hashout. Never the probe reference's text: it names the runner,
-        // whose address is in no def hash (D35). The engine adds the
+        // hashout. Never hash the text of the probe reference: it names the
+        // runner, whose address is in no def hash. The engine adds the
         // runtime-read marker.
         toolchain_probe.is_some().hash(state);
     }
@@ -147,13 +148,13 @@ impl Hash for GoDownloadDef {
 
 /// Host environment `go mod download` may see: [`FETCH_ACCESS_ENV`] and this.
 ///
-/// **Accepted exemption: `module@version` is a name, not a content identity.** The
+/// **Known limitation: `module@version` is a name, not a content identity.** The
 /// stub go.mod has no go.sum, so the checksum database is the only check on the
-/// bytes, and `GOPRIVATE`, `GONOSUMDB` or `GOSUMDB=off` turn it off for the modules
-/// they cover: two sources serving different bytes for one version then share a
-/// key, and a tampered tree in a warm module cache is returned as is. The bash
-/// recipe had the same hole. Closing it means carrying go.sum's `h1:` into the def
-/// hash and checking the tree against it.
+/// bytes. `GOPRIVATE`, `GONOSUMDB` or `GOSUMDB=off` turn it off for the modules
+/// they cover. Two sources that serve different bytes for one version then share a
+/// key, and a tampered tree in a warm module cache is returned as it is. To fix
+/// this, the def hash must hold go.sum's `h1:`, and the driver must check the tree
+/// against it.
 ///
 /// `GOMODCACHE` is deliberately absent: the module cache is heph's scratch.
 const DOWNLOAD_ONLY_PASS_ENV: &[&str] = &["GOCACHE"];
@@ -173,11 +174,12 @@ fn download_env(
             env.insert((*name).to_string(), v);
         }
     }
-    // Every toolchain: a hermetic `go` is found by path, but it finds `git`, and
-    // `git` finds `ssh` and credential helpers, here. The exemption above covers
-    // this: nothing checks a private module's bytes, so `git` and its config (an
-    // LFS filter, for one) decide them under the same key. A runner supplies its
-    // own `PATH`: the host's would bring host tools into its environment.
+    // Every toolchain needs `PATH`. A hermetic `go` is found by path, but `go`
+    // finds `git` on `PATH`, and `git` finds `ssh` and credential helpers there.
+    // This is part of the limitation on `DOWNLOAD_ONLY_PASS_ENV`: nothing checks a
+    // private module's bytes, so `git` and its config (an LFS filter, for example)
+    // decide them under the same key. A runner supplies its own `PATH`, because
+    // the host's would bring host tools into its environment.
     if !has_runner && let Some(v) = host("PATH") {
         env.insert("PATH".to_string(), v);
     }
@@ -188,18 +190,18 @@ fn download_env(
     );
     env.insert("GOTOOLCHAIN".to_string(), "local".to_string());
     env.insert("GOWORK".to_string(), "off".to_string());
-    // `HOME` is passed through for `git`; a `go env -w` file under it must not
-    // reach `go` (D20).
+    // `HOME` is passed through for `git`. A `go env -w` file under it must not
+    // reach `go`.
     env.insert("GOENV".to_string(), "off".to_string());
     env.insert("CGO_ENABLED".to_string(), "0".to_string());
     env
 }
 
-/// The module directory out of `go mod download -json`'s stdout, refusing an answer
-/// that is not the module the cache key names.
+/// The module directory from the stdout of `go mod download -json`. An answer that
+/// is not the module the cache key names is refused.
 ///
-/// `@latest` or a branch name resolves to whatever is newest today, which would be
-/// cached forever under the key of the name.
+/// `@latest` or a branch name resolves to the newest version of the moment, which
+/// would be cached forever under the key of the name.
 fn parse_module_dir(
     stdout: &[u8],
     module: &str,
@@ -298,27 +300,27 @@ async fn fetch_module(
         .iter()
         .map(OsString::from)
         .collect();
-    // Its own group: in direct mode `go` forks `git` and friends; the
-    // supervisor's killpg needs the whole group, or a cancel orphans them in the
-    // module cache.
+    // Its own group: in direct mode `go` forks `git`, which forks others. The
+    // supervisor's killpg needs the whole group. Otherwise a cancel leaves them
+    // running in the module cache.
     let output = run_captured(go_bin, args, env, cwd, ProcessGroup::Own, runner, ctoken)
         .await
         .with_context(|| format!("wait for go mod download {mod_at_ver}"))?;
     if !output.status.success() {
-        // What go said (the `-json` record's `Error` on stdout, `git`'s and the
-        // network's complaints on stderr) goes to the target's log, whose tail
-        // the failure box renders. The message keeps heph's own hint. A failed
-        // download has no record to parse, so its stdout is log here.
+        // Both streams go to the target's log, whose tail the failure box shows:
+        // stdout has the `Error` of the `-json` record, and stderr has the errors
+        // of `git` and the network. The message has only heph's own hint. A
+        // failed download has no record to parse, so its stdout is log here.
         return Err(log.failed(&output).await.context(format!(
             "go mod download {mod_at_ver} failed. {}",
             passed_env_note(env)
         )));
     }
 
-    // A successful download logs nothing: its stdout is the `-json` record
-    // parsed below (data), and its stderr ran under the fetch environment,
-    // whose values (a `GOPROXY` with userinfo, `GOAUTH`) are not scrubbed and
-    // would reach a cached, uploaded log. Only credential secrets are.
+    // A successful download logs nothing. Its stdout is data: the `-json` record
+    // parsed below. Its stderr can hold values of the fetch environment (a
+    // `GOPROXY` with userinfo, `GOAUTH`). Only credential secrets are scrubbed, so
+    // those values would reach a log that is cached and uploaded.
     parse_module_dir(&output.stdout, module, version, gomodcache)
 }
 
@@ -401,7 +403,7 @@ impl ManagedDriver for GoDownloadDriver {
         let (mut inputs, _) =
             crate::plugingo::deps::dep_inputs(&spec.deps, &pkg, &[], |_, _| DepShape::staged(&[]))?;
 
-        // The toolchain, as the tool `go`: read-only and staged per file (I3).
+        // The toolchain, as the tool `go`: read-only and staged per file.
         let toolchain =
             crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
         inputs.push(toolchain);
@@ -419,8 +421,8 @@ impl ManagedDriver for GoDownloadDriver {
             &pkg,
         )?;
 
-        // The shared module cache: unhashed, because a warm and a cold cache hand
-        // back the same bytes. See the exemption on `DOWNLOAD_ONLY_PASS_ENV`.
+        // The shared module cache is unhashed, because a warm and a cold cache
+        // give the same bytes. See the limitation on `DOWNLOAD_ONLY_PASS_ENV`.
         inputs.push(hdriver_support::scratch::input(
             TargetAddr {
                 r#ref: crate::plugingo::gocache::modcache_addr(),
@@ -534,8 +536,8 @@ impl GoDownloadDriver {
         )
         .await?;
 
-        // A cold build copies every module at once: the bounded pool, not bare
-        // `spawn_blocking`.
+        // A cold build copies every module at once, so this uses the bounded pool
+        // and not `spawn_blocking`.
         let cancel = ctoken.clone_arc();
         hcore::blocking::run(enclose!(
             (module_dir, req.sandbox_pkg_dir => pkg_dir) move || copy_module(&module_dir, &pkg_dir, &*cancel)
@@ -1020,10 +1022,10 @@ exit 1"#,
         );
     }
 
-    /// Under `log_capture`: a successful download writes nothing to the
-    /// writers (its `-json` record is data, its stderr ran under the
-    /// unscrubbed fetch environment and the log is cached); a failed one,
-    /// which is not cached, writes both streams there and names no log.
+    /// Under `log_capture`, a successful download writes nothing to the writers.
+    /// Its `-json` record is data, and its stderr can hold unscrubbed values of
+    /// the fetch environment, which must not reach a cached log. A failed
+    /// download is not cached: it writes both streams there and names no log.
     #[tokio::test]
     async fn fetch_module_under_log_capture() {
         use crate::plugingo::tool_log::test_support::Shared;

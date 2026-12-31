@@ -1,13 +1,13 @@
 //! The dashboard's list: one full-width table, TARGET / PHASE / TIME /
-//! LAST LINE, for the active tab. A frame reads the fold and the last-line
-//! cache, and does no IO: the cache is filled off the render task from the
+//! LAST LINE, for the active tab. A frame reads the model and the last-line
+//! cache, and does no IO. The cache is filled off the render task, for the
 //! rows the last frame showed.
 //!
 //! The tab counts do not sum to All's, by design. A pending approval request
-//! (`✦`) leads All and makes the Approvals tab, while its target also stays
-//! in its own state's tab (Pending or Running): it is counted once in All
-//! and twice across the other tabs. A stopped target (`○`) is the other way
-//! round, in All only.
+//! (`✦`) comes first in All and is a row of the Approvals tab. Its target
+//! also stays in the tab of its own state (Pending or Running). It is
+//! counted once in All and twice across the other tabs. A stopped target
+//! (`○`) is in All only.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -22,9 +22,9 @@ use crate::tui::text::{
     clean_inline, contains_ignore_ascii_case, cut_left, cut_right, expand_tabs, sanitize_log, width,
 };
 
-/// What a blocked row's PHASE and LAST LINE say, in the words of
-/// `hcore::events::admission_wait_text` for a pool and of the line's
-/// spotlight for a lock.
+/// What a blocked row's PHASE and LAST LINE say. The words for a pool are
+/// those of `hcore::events::admission_wait_text`. The words for a lock are
+/// those of the status line's spotlight.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitWords {
     /// `waits cpu 4`, `waits sandbox`, `locked: d1v9q`.
@@ -43,10 +43,11 @@ pub trait Waits {
     fn wait_words(&self, addr: &str, now_ms: u64) -> Option<WaitWords>;
 }
 
-/// Reads a target's log for the LAST LINE column. Called off the render
-/// task only ([`read_tails`]), never by a frame.
+/// Reads a target's log for the LAST LINE column. Only [`read_tails`] calls
+/// it, off the render task. A frame never does.
 pub trait LogReader: Send + Sync {
-    /// The log's current length; `None` when the target has none. A stat.
+    /// The log's current length, `None` when the target has no log. It costs
+    /// one `stat`.
     fn size(&self, addr: &str) -> Option<u64>;
     /// At most the last `max` bytes of the log.
     fn tail(&self, addr: &str, max: usize) -> Option<Vec<u8>>;
@@ -79,8 +80,8 @@ pub struct TailUpdate {
     pub line: Option<Box<str>>,
 }
 
-/// The background half: read what `requests` ask for. A running row's log
-/// is read again only when it grew.
+/// Read what `requests` ask for, off the render task. A log is read again
+/// only when its size changed.
 pub fn read_tails(reader: &dyn LogReader, requests: &[TailRequest]) -> Vec<TailUpdate> {
     requests
         .iter()
@@ -102,8 +103,8 @@ pub fn read_tails(reader: &dyn LogReader, requests: &[TailRequest]) -> Vec<TailU
         .collect()
 }
 
-/// The last non-blank line of a log's tail, sanitized (I13) and with its
-/// tabs expanded.
+/// The last non-blank line of a log's tail, with its tabs expanded. It is
+/// sanitized: a log's control bytes must never reach the terminal.
 pub fn last_line(tail: &[u8]) -> Box<str> {
     let text = sanitize_log(tail);
     let line = text
@@ -156,9 +157,9 @@ impl LastLines {
             .collect()
     }
 
-    /// Take the reader's results, each line with `redact`'s paths taken out
-    /// (I9) once here rather than on every frame; forget rows no longer on
-    /// screen.
+    /// Take the reader's results, and forget the rows that are not on screen.
+    /// `redact` takes heph's home out of each line here, once, rather than
+    /// on every frame.
     pub fn apply(
         &mut self,
         updates: Vec<TailUpdate>,
@@ -264,8 +265,8 @@ pub struct ListState {
     /// The pending approval requests, oldest first, as the view last set
     /// them: the Approvals tab's rows, and the rows that lead All.
     approvals: Vec<ApprovalRow>,
-    /// Where each of `approvals`' targets sits in the model's All, sorted:
-    /// All skips them there, since they lead it.
+    /// Where each of `approvals`' targets sits in the model's All, sorted.
+    /// All skips them there, because it already shows them first.
     skips: Vec<usize>,
     /// The approval glyph this frame (`✦`/`❖`).
     glyph: &'static str,
@@ -343,8 +344,8 @@ impl ListState {
 
     /// The pending approval requests, oldest first, and this frame's
     /// approval glyph. Set before every frame and key that reads the list:
-    /// the requests lead All and make the Approvals tab. With none left the
-    /// Approvals tab goes, back to All.
+    /// the requests come first in All and are the rows of the Approvals tab.
+    /// When none is left, an open Approvals tab switches to All.
     pub fn set_approvals(&mut self, model: &Model, rows: Vec<ApprovalRow>, glyph: &'static str) {
         self.glyph = glyph;
         self.approvals = rows;
@@ -528,9 +529,10 @@ impl ListState {
         self.visible.get(k).map(|&id| ListHit::Row(id))
     }
 
-    /// Thin the tab by the filter (cached per filter string) and settle the
-    /// selection and scroll for a `rows`-tall window. A selection the filter
-    /// or a state change took out of the tab moves to the first row.
+    /// Apply the filter to the tab (cached per filter string), then fix the
+    /// selection and scroll for a `rows`-tall window. When the filter or a
+    /// state change takes the selected row out of the tab, the selection
+    /// moves to the first row.
     fn settle(&mut self, model: &Model, rows: usize) -> usize {
         if !self.filter.is_empty() {
             self.cache.sync(&self.filter, model);
@@ -577,7 +579,7 @@ impl ListState {
 pub struct ListInputs<'a> {
     pub model: &'a Model,
     pub waits: &'a dyn Waits,
-    /// The LAST LINE column, heph's home already taken out (I9).
+    /// The LAST LINE column, with heph's home already redacted.
     pub lines: &'a LastLines,
     pub now_ms: u64,
 }
@@ -594,15 +596,15 @@ struct Columns {
 /// `▸ ▶ ` before the target.
 const LEAD: usize = 5;
 
-/// The narrowest LAST LINE column worth drawing: under it, the column goes
-/// and TARGET takes its room.
+/// The narrowest LAST LINE column worth drawing. When less room is left, the
+/// column is not drawn and TARGET takes the room.
 const MIN_LAST: usize = 12;
 
 impl Columns {
-    /// TARGET sized to `longest`, the widest address on screen, and LAST
-    /// LINE the remainder. Past 60% of the width an address is cut while
-    /// LAST LINE keeps [`MIN_LAST`]; short of that, LAST LINE shrinks and
-    /// goes before any address is cut.
+    /// TARGET is as wide as `longest`, the widest address on screen, and LAST
+    /// LINE gets the remainder. An address wider than 60% of the list is cut
+    /// to that when this leaves LAST LINE at least [`MIN_LAST`]. Otherwise
+    /// LAST LINE shrinks to nothing before any address is cut.
     fn fit(cols: usize, longest: usize) -> Self {
         let phase = 18;
         let time = 6;
@@ -899,8 +901,9 @@ mod tests {
             .collect()
     }
 
-    /// I13: the log-text table, as the last-line column keeps it. What
-    /// `last_line` returns is all the column draws (cut further to it).
+    /// Without this, a log's control bytes reach the terminal through the
+    /// LAST LINE column. The column draws what `last_line` returns, cut to
+    /// its width, so checking `last_line` is enough.
     #[test]
     fn control_bytes_never_reach_terminal_last_line() {
         let long = "z".repeat(1 << 20);
@@ -1009,7 +1012,7 @@ mod tests {
         );
 
         // TARGET has priority over LAST LINE: as the width narrows, LAST
-        // LINE shrinks, then goes, and only then is an address cut.
+        // LINE shrinks, then disappears, and only then is an address cut.
         let long = "//crates/plugin-buildfile/src/lsp:analysis_test";
         let m = model(&[long, "//a:b"]);
         let lines = LastLines::default();
@@ -1149,11 +1152,11 @@ mod tests {
         }
     }
 
-    /// A frame never reads a log: the tails come from the background half,
-    /// a finished row's once, a running row's again only when it grew.
-    /// That `frame` itself reads nothing is structural (it is handed no
-    /// reader); `last_line_column_reads_off_the_frame_thread` in
-    /// `progress.rs` proves it end to end, by the reading thread's id.
+    /// A frame never reads a log: [`read_tails`] reads the tails, a finished
+    /// row's once, a running row's again only when it grew. `frame` cannot
+    /// read a log, because it gets no reader.
+    /// `last_line_column_reads_off_the_frame_thread` in `progress.rs` proves
+    /// it end to end, by the reading thread's id.
     #[test]
     fn frame_does_no_io() {
         let mut m = model(&["//p:run", "//p:done"]);
@@ -1224,8 +1227,8 @@ mod tests {
             "{rows:#?}"
         );
 
-        // The finished row is never asked for again; the running one is
-        // stat'ed, and read only once its log grew.
+        // The finished row is never asked for again. The running row's log
+        // size is checked, and the log is read only once it grew.
         assert_eq!(background(&mut lines, &st), 1);
         assert_eq!(reader.calls(), (3, 2), "unchanged: not read");
         reader.write("//p:run", "Compiling b\n");

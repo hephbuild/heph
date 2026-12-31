@@ -85,7 +85,8 @@ fn every_line_of_the_record_is_read() {
     assert_eq!(read, RECORD.lines().count());
 }
 
-/// It keeps the rules it holds a plugin's to, and a plugin of the same build gets every feature.
+/// heph's own hello follows the rules that a plugin's has to follow, and a plugin of the same build
+/// gets every feature.
 #[test]
 fn heph_speaks_to_a_plugin_of_its_own_build() {
     use crate::protocol::features::ALL;

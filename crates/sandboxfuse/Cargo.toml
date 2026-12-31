@@ -14,27 +14,27 @@ tar = "0.4"
 parking_lot = "0.13"
 crossbeam-channel = "0.5"
 
-# Linux uses fuser's pure-Rust backend (no `libfuse` feature): mounting shells
-# out to `fusermount3` at runtime, so there is NO build-time/link-time libfuse
-# dependency. That lets the cross-compiled (zigbuild) arm64 release binary link
-# cleanly — there is no C library to find for the target arch.
+# Linux uses fuser's pure-Rust backend (no `libfuse` feature): a mount runs
+# `fusermount3` at runtime, and nothing needs libfuse at build or link time.
+# So the cross-compiled (zigbuild) arm64 release binary links without a C
+# library for the target arch.
 [target.'cfg(target_os = "linux")'.dependencies]
-# Held at 0.18: 0.19 changes teardown (dropping `BackgroundSession` now waits
-# for the session to end) and forwards macOS `renamex_np` flags to `rename`,
-# which must then refuse the ones it does not implement. Its own change.
+# Held at 0.18, because 0.19 needs code changes here. In 0.19, dropping a
+# `BackgroundSession` waits for the session to end. It also forwards macOS
+# `renamex_np` flags to `rename`, which must then refuse the ones it does not
+# implement.
 fuser = { version = "0.18", optional = true }
 
-# macOS has no pure-Rust mount path, so it must link libfuse (macFUSE). The
-# shipped macOS binary dynamically links libosxfuse and therefore requires
-# macFUSE installed at runtime to launch — unless the final binary is linked
-# with `-weak-lfuse` (see build.rs), which every binary-producing crate emits.
+# macOS has no pure-Rust mount path, so it must link libfuse (macFUSE). With a
+# normal link, the binary would not launch on a machine without macFUSE. So
+# every binary is linked with `-weak-lfuse` (see build.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
 fuser = { version = "0.18", optional = true, features = ["libfuse"] }
 
 [features]
-# FUSE sandbox is on by default. Linux links nothing (pure-Rust); macOS links
-# macFUSE. `support_check` probes at runtime and falls back to the copy path
-# when FUSE is unavailable, so a default build is safe on hosts without it.
+# The FUSE sandbox is on by default. `support_check` probes for FUSE at
+# runtime, and the bridge copies the inputs when it is unavailable, so a
+# default build is safe on hosts without FUSE.
 default = ["fuse-sandbox"]
 fuse-sandbox = ["dep:fuser"]
 

@@ -1,13 +1,13 @@
-//! Third-party drivers as a real cdylib — a test fixture for `crates/bin-e2e`
+//! Third-party drivers as a real cdylib: a test fixture for `crates/bin-e2e`
 //! (`cdylib_entrypoint.rs`, `plugin_dylib.rs`), never shipped.
 //!
-//! The second driver, `allot`, reports the run's allotment: its `parse` puts
-//! the target's `resources` on the def with the SDK helper, and its `run`
-//! writes what `RunRequest.allotment` carried into its one output,
-//! `allotment.txt` — every granted pool as `<pool>=<rendered amount>`, in
-//! name order and space-separated, or `told-nothing`. It is
-//! what lets `allotment_crosses_the_plugin_seam` see the field across a real
-//! `dlopen`, which the tests of plugin-abi's `convert` cannot.
+//! The second driver, `allot`, reports the run's allotment. Its `parse` puts
+//! the target's `resources` on the def with the SDK helper. Its `run` writes
+//! what `RunRequest.allotment` carried into its one output, `allotment.txt`:
+//! every granted pool as `<pool>=<rendered amount>`, in name order and
+//! space-separated, or `told-nothing`. With it,
+//! `allotment_crosses_the_plugin_seam` sees the field across a real `dlopen`,
+//! which the tests of plugin-abi's `convert` cannot.
 //!
 //! The third, `stream`, writes its log through the writers of a run handed
 //! `log_capture` in gated phases, for `run_log.rs`'s `log_capture_streams_live`.
@@ -16,10 +16,10 @@
 //! `plugin_dylib.rs`'s `cdylib_host_paths_reach_the_manifest`.
 //!
 //! The fifth, `fault`, panics in the call [`FAULT_ENV`] names, for
-//! `plugin_dylib.rs`'s seam-panic rows; the same knob makes the create
+//! `plugin_dylib.rs`'s seam-panic rows. The same variable makes the create
 //! itself panic or fail, and set to `get` or `probe` exports a provider
 //! that panics in that call. Given `credentials`, its run logs their material,
-//! for the host's scrub of plugin log lines (D14).
+//! to test that the host scrubs it from plugin log lines.
 //!
 //! It also exports a third-party credential presenter, `vault` ([`Vault`]),
 //! which [`VAULT_ENV`] makes declare a name the host reserves.
@@ -36,12 +36,12 @@
 //!
 //! The first driver, `tool`: its own `parse` declares the entrypoint (no exec
 //! underneath), and its `run` spawns `/bin/sh -c SCRIPT sh <args>` through the
-//! SDK's foreground spawn with everything the run's `RunOptions` carry. It is
-//! the cdylib twin of `ForegroundTool` in `crates/e2e/tests/entrypoint.rs`,
-//! which covers the same rows in-process over the plugin interface; this one
-//! adds what only a `dlopen` has — the entry's symbol, the cdylib's own SDK
-//! statics, `tracing`, supervisor sink and runtime — and, through the shipped
-//! binary, a terminal.
+//! SDK's foreground spawn with everything the run's `RunOptions` carry.
+//! `ForegroundTool` in `crates/e2e/tests/entrypoint.rs` covers the same rows
+//! in-process over the plugin interface. This one adds what only a `dlopen`
+//! has: the entry's symbol, and the cdylib's own SDK statics, `tracing`,
+//! supervisor sink and runtime. Through the shipped binary it also adds a
+//! terminal.
 //!
 //! The script reads its instructions from the caller's environment:
 //! - writes what it saw (cwd, `HEPH_TEST_CALLER`, `HEPH_ROOT`, whether fds 0–2
@@ -365,8 +365,8 @@ impl ManagedDriver for Stream {
     }
 }
 
-/// Wait until `gate` exists, polled on a thread of its own: the cdylib's
-/// runtime has no timer, and blocking the task would block a host worker.
+/// Wait until `gate` exists, polled on a thread of its own: this crate builds
+/// tokio without `time`, and blocking the task would block a runtime worker.
 async fn wait_for_gate(gate: std::path::PathBuf) -> anyhow::Result<()> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
@@ -383,7 +383,7 @@ async fn wait_for_gate(gate: std::path::PathBuf) -> anyhow::Result<()> {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        // The run gone means nobody is waiting any more.
+        // The send fails when the run has ended and nobody waits.
         drop(tx.send(found));
     });
     rx.await.context("stream: the gate thread ended")?
@@ -393,16 +393,17 @@ async fn wait_for_gate(gate: std::path::PathBuf) -> anyhow::Result<()> {
 /// `run`, the `fault` driver panics in that call, with the payload
 /// `fault: <call> exploded`: `plugin_dylib.rs`'s seam-panic rows. Set to
 /// `get` or `probe`, the cdylib also exports [`FaultProvider`], which panics
-/// in that call with the same payload. Set to
-/// `create_panic` or `create_error`, the cdylib's create panics (`fault:
-/// create_panic exploded`) or fails (`fault: create failed`); set to
+/// in that call with the same payload.
+///
+/// Set to `create_panic` or `create_error`, the cdylib's create panics (`fault:
+/// create_panic exploded`) or fails (`fault: create failed`). Set to
 /// `create_log`, the create logs `fault: create logged` at `warn` (target
-/// `plugin_entrypoint_test_cdylib`) and succeeds, which only reaches stderr
+/// `plugin_entrypoint_test_cdylib`) and succeeds. That line only reaches stderr
 /// if the host installed its log sink and filter before calling create.
 /// Unset, `fault` is a driver whose target builds nothing.
 ///
-/// A test fixture's knob, read from the process environment it shares with
-/// the host; a real plugin assumes nothing there.
+/// Only a test fixture may read the process environment it shares with the
+/// host. A real plugin assumes nothing there.
 const FAULT_ENV: &str = "HEPH_TEST_PLUGIN_FAULT";
 
 /// Panic when [`FAULT_ENV`] names `call`.
@@ -505,7 +506,7 @@ impl ManagedDriver for Fault {
 
     /// Logs, at `warn`, every env value of every credential it was handed,
     /// each on the second line of a two-line event: what a careless plugin
-    /// does, and what the host's scrub of forwarded lines must catch (D14).
+    /// does, and what the host's scrub of forwarded lines must catch.
     async fn run<'a, 'io>(
         &self,
         req: ManagedRunRequest<'a, 'io>,
@@ -523,11 +524,11 @@ impl ManagedDriver for Fault {
 
 /// Set in heph's environment to `reserved`, the [`Vault`] presenter also
 /// declares `PATH`, which the host reserves: its load is refused at
-/// registration, naming the presenter (D20). Read like [`FAULT_ENV`].
+/// registration, naming the presenter. Read like [`FAULT_ENV`].
 const VAULT_ENV: &str = "HEPH_TEST_PLUGIN_VAULT";
 
-/// A third-party credential presenter, `entrypoint_test.vault` (O2): it
-/// presents a token as `VAULT_TOKEN`, and declares just that.
+/// A third-party credential presenter, `entrypoint_test.vault`: it presents a
+/// token as `VAULT_TOKEN`, and declares just that.
 struct Vault;
 
 #[async_trait::async_trait]
@@ -563,10 +564,10 @@ impl hplugin::credential::CredentialPresenter for Vault {
     }
 }
 
-/// The provider [`FAULT_ENV`] makes panic, exported only while the knob is
+/// The provider [`FAULT_ENV`] makes panic, exported only while the variable is
 /// `get` or `probe` ([`provider_fault`]) so that no other workspace consults
 /// it. It provides nothing: every listing is empty, a `get` finds nothing,
-/// a `probe` reports no state, unless the knob names that call.
+/// a `probe` reports no state, unless the variable names that call.
 struct FaultProvider;
 
 /// The provider's fault, when [`FAULT_ENV`] names one of its calls.
@@ -626,10 +627,10 @@ impl Provider for FaultProvider {
 const HOSTPATHS_OUT: &str = "hostpaths.txt";
 
 /// The fourth driver, `hostpaths`: declares the host path its target names
-/// (`path = "/abs/path"`) on the run response, so `cdylib_host_paths_cross_abi`
-/// sees the list reach the manifest across a real `dlopen`. Its one output,
-/// `hostpaths.txt`, is `run=<nanoseconds>`: a value that differs on every
-/// run, so a test tells a hit from a re-run by the bytes.
+/// (`path = "/abs/path"`) on the run response, so
+/// `cdylib_host_paths_reach_the_manifest` sees the list arrive across a real
+/// `dlopen`. Its one output, `hostpaths.txt`, is `run=<nanoseconds>`: a value
+/// that differs on every run, so a test tells a hit from a re-run by the bytes.
 struct HostPaths;
 
 #[async_trait::async_trait]
@@ -681,7 +682,8 @@ impl ManagedDriver for HostPaths {
                         collect: true,
                     }],
                 }],
-                // A target declaring host paths keeps its remote cache off (I6).
+                // The remote cache is off: the engine fails a run that declares
+                // host paths with it on, since they are valid on one host only.
                 cache: CacheConfig::on(false),
                 raw_def: std::sync::Arc::new(path.clone()),
                 hash,
@@ -746,8 +748,8 @@ const TEMPLATE: &str = "greeting.txt";
 /// The sixth driver, `assets`: reads the plugin's own files through
 /// `ctx.asset`, for `plugin_dylib.rs`'s `native_plugin_reads_an_asset`. Its
 /// `parse` folds the digests of `templates/greeting.txt` and of the file asset
-/// `protoc` into the def hash (never a path: a store or plugin directory is
-/// host-specific); its `run` writes `template=<greeting.txt>` and
+/// `protoc` into the def hash. It never folds a path, because a store or plugin
+/// directory is host-specific. Its `run` writes `template=<greeting.txt>` and
 /// `protoc=<what protoc printed>` into `assets.txt`, running `protoc` from its
 /// asset through `execrunner`.
 struct Assets {

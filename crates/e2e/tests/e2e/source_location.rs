@@ -1,11 +1,11 @@
-//! Where a failure about a target's declaration points (error-reporting F3,
-//! D3): the option the error is about, found by re-parsing the declaring
-//! file on the error path, else the declaring call.
+//! Where a failure about a target's declaration points: at the option the
+//! error is about, or else at the declaring call. The engine finds the option
+//! by parsing the declaring file again, only when there is an error.
 //!
 //! Each test reads the recorded failure's `diagnostic.location`. The
-//! provider half (finding an option inside a call) is unit-tested next to
-//! the buildfile provider's `source_index`; these pin what the engine asks
-//! for, and that a report parses each file once.
+//! provider's part (finding an option inside a call) is unit-tested next to
+//! the buildfile provider's `source_index`. These tests pin what the engine
+//! asks for, and that a report parses each file once.
 #![expect(
     clippy::panic,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -35,7 +35,8 @@ pub(crate) fn t(name: &str, extra: &str) -> String {
 pub(crate) const D_PRESENT: &str =
     r#"target(name = "present", driver = "bash", run = "echo ok > $OUT", out = "o.txt")"#;
 
-/// `targets` in request `rs`, which must fail; the failures it recorded.
+/// Runs `targets` in request `rs`, which must fail, and returns the failures
+/// it recorded.
 pub(crate) async fn fail_in(
     ws: &Workspace,
     rs: &Arc<RequestState>,
@@ -58,7 +59,8 @@ pub(crate) async fn fail_in(
     rs.take_failures()
 }
 
-/// `a` in a fresh request: its one recorded failure, which must blame `a`.
+/// Runs `a` in a fresh request and returns its one recorded failure, which
+/// must blame `a`.
 pub(crate) async fn fail(ws: &Workspace, a: &str) -> Arc<TargetFailure> {
     let rs = ws.engine.new_state_with_events(false, None);
     one(fail_in(ws, &rs, &[a]).await, a)
@@ -235,8 +237,8 @@ async fn fail_after_edit(src: &str, edited: &str) -> Arc<TargetFailure> {
 }
 
 /// `f` points at `//c:y`'s call as evaluated, line 2 of `c/BUILD`, and says
-/// the file changed since, in the message the record and both renderers
-/// carry and in contract 2's `location.stale`.
+/// that the file changed since. The message says it in the record and in both
+/// renderers, and `location.stale` says it in contract 2 of the JSON output.
 fn at_call_changed(f: &Arc<TargetFailure>) {
     assert_eq!(triple(loc(f)), ("c/BUILD".to_owned(), 2, 1), "{}", text(f));
     assert!(loc(f).stale, "{:?}", loc(f));
@@ -258,16 +260,16 @@ async fn edited_file_falls_back_to_call_line() {
     at_call_changed(&fail_after_edit(&src, &format!("\n\n\n{src}")).await);
 }
 
-/// The call at the spec's span now declares another name: its options are
-/// not this target's, so the diagnostic points at the call.
+/// After the edit, the call at the spec's span declares another name. Its
+/// options are not this target's, so the diagnostic points at the call.
 #[tokio::test]
 async fn call_name_mismatch_falls_back_to_call_line() {
     let src = format!("# y\n{}\n", t("y", r#"deps = ["//d:missing"]"#));
     at_call_changed(&fail_after_edit(&src, &src.replace("name = \"y\"", "name = \"z\"")).await);
 }
 
-/// An edit that keeps the call where it starts and its `name=`: an option
-/// before `deps` on the same line got longer, so `deps` moved. The content
+/// The edit keeps the start of the call and its `name=`, but an option before
+/// `deps` on the same line gets longer, so `deps` moves. The content
 /// recorded at evaluation says the file changed, and the diagnostic points
 /// at the call as evaluated, never at where `deps` was.
 #[tokio::test]
@@ -278,18 +280,19 @@ async fn an_edit_that_keeps_the_call_and_its_name_is_changed() {
     at_call_changed(&fail_after_edit(&src, &edited).await);
 }
 
-/// The file no longer parses since it evaluated: nothing in it can be
-/// located, so the diagnostic points at the call as evaluated. A failure
-/// the engine locates (an unknown option), not one a `MissingDep` carries.
+/// An edit after evaluation leaves a file that does not parse. Nothing in it
+/// can be located, so the diagnostic points at the call as evaluated. The
+/// failure is one that the engine locates (an unknown option), not one whose
+/// location a `MissingDep` carries.
 #[tokio::test]
 async fn unparsable_file_falls_back_to_call_line() {
     let src = format!("# y\n{}\n", t("y", "bogus = 1"));
     at_call_changed(&fail_after_edit(&src, "target(").await);
 }
 
-/// The file was deleted since it evaluated: the `.bzl` whose macro declared
-/// the target (deleting the BUILD file would drop the package from the
-/// match instead).
+/// The declaring file is deleted after it evaluated. It is the `.bzl` whose
+/// macro declared the target, because deleting the BUILD file would drop the
+/// package from the match.
 #[tokio::test]
 async fn deleted_file_falls_back_to_call_line() {
     let bzl = "# m\ndef mk(name):\n    target(name = name, driver = \"bash\", run = \"echo ok > $OUT\", out = \"o.txt\", deps = [\"//d:missing\"])\n";
@@ -321,7 +324,6 @@ async fn deleted_file_falls_back_to_call_line() {
     );
 }
 
-/// An unchanged file says nothing of a change.
 #[tokio::test]
 async fn an_unchanged_file_is_not_called_changed() {
     let (ws, _) = ws_with("bogus = 1");
@@ -357,9 +359,9 @@ async fn a_matrix_cell_in_an_unchanged_file_is_not_called_changed() {
     );
 }
 
-/// Three failures in one file and two in another, each located at its own
-/// option: the provider is asked for each file's index once, and a second
-/// file is a second load, not a hit on the first one's.
+/// Three failures in one file and two in another are each located at their own
+/// option. The engine asks the provider for each file's index once, and the
+/// second file gets its own index, not the first one's.
 #[tokio::test]
 async fn one_reparse_per_file_per_report() {
     let src = format!(

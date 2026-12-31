@@ -1,8 +1,8 @@
 // Restriction lints in `[workspace.lints.clippy]` are production guards. Test
 // code legitimately uses panicking helpers, direct map access, and fixture
-// asserts, so exempt the test cfg from them here rather than rewriting every
-// test. `expect` (not `allow`) keeps these honest: if a listed lint stops
-// firing in tests, the unfulfilled expectation surfaces it.
+// asserts, so the test cfg is exempt from them. `expect` rather than `allow`:
+// when a listed lint stops firing in tests, the compiler reports the
+// unfulfilled expectation.
 #![cfg_attr(
     test,
     expect(
@@ -16,9 +16,8 @@
 
 extern crate core;
 
-// Foundational leaves now live in `heph-core`; re-export them at their original
-// module paths so `crate::hasync::…` etc. keep resolving unchanged across the
-// monolith.
+// Modules of other workspace crates, re-exported so that paths such as
+// `crate::hasync::…` resolve in this crate.
 pub use hbuiltins::{
     plugincredential, pluginfs, plugingroup, pluginhostbin, pluginscratch, pluginstatictarget,
     plugintemplate, plugintextfile,
@@ -46,9 +45,9 @@ pub use htui::tui;
 pub use hwalk as htwalk;
 
 pub mod commands;
-/// Lives in the library, not the binary, because `commands::bootstrap` points it
-/// at the engine's resolved home once that is known — and `bootstrap` is library
-/// code. The `SIGQUIT` handler is still installed from `main`.
+/// In the library, not the binary, because `commands::bootstrap` is library code
+/// and gives it the resolved home of the engine. `main` installs the `SIGQUIT`
+/// handler.
 pub mod diag;
 pub mod fdlimit;
 pub mod log;

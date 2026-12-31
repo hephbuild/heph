@@ -1,16 +1,15 @@
 //! `textDocument/documentSymbol`: the targets a document declares, read from
 //! the evaluation's [`DocIndex::declaring_calls`].
 //!
-//! A top-level call that declared one target is one symbol: its name is the
-//! address, its detail the target's doc title (the buffer's), else the call.
-//! A call that declared several (a macro, a loop) is a symbol named by the
-//! call, with one child per target, each detailed with its title. Every
-//! range is the declaring call's span, so a child always lies inside its
-//! parent.
+//! A top-level call that declared one target is one symbol. Its name is the
+//! address, and its detail is the target's doc title (the buffer's), else the
+//! call. A call that declared several (a macro, a loop) is a symbol named by
+//! the call, with one child per target, whose detail is its title. Every range
+//! is the declaring call's span, so a child always lies inside its parent.
 //!
-//! A document that did not evaluate has no declaring calls, and answers no
-//! call-site symbols rather than the last good evaluation's spans, which no
-//! longer match its text.
+//! A document that did not evaluate has no declaring calls, so it has no
+//! call-site symbols. The spans of the last good evaluation are not used,
+//! because they do not match the text.
 //!
 //! A BUILD file also gets [`listed_container`]: the targets the engine lists
 //! in its package that no call in it declared.

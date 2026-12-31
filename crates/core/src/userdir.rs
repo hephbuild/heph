@@ -1,13 +1,13 @@
 //! The per-user heph directory, `~/.heph`.
 //!
-//! Holds what belongs to the user rather than to any one workspace: the plugin
-//! download cache (`~/.heph/plugins/`) and the live session records
-//! (`~/.heph/sessions/`). One lookup, so the two can never disagree on where
-//! "the user's heph directory" is.
+//! It holds what belongs to the user and not to one workspace: the plugin
+//! download cache (`~/.heph/plugins/`) and the session records
+//! (`~/.heph/sessions/`). Both use this module, so they always agree on where the
+//! directory is.
 //!
-//! The caller decides *when* the environment is read: [`heph_user_dir`] reads
-//! `HOME` now, [`heph_user_dir_from`] takes a value the caller already read
-//! (a front end that reads its environment once, or a test).
+//! [`heph_user_dir`] reads `HOME` when it is called. [`heph_user_dir_from`] takes
+//! a value that the caller already read (a front end that reads its environment
+//! once, or a test).
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -20,9 +20,9 @@ pub fn heph_user_dir() -> anyhow::Result<PathBuf> {
     heph_user_dir_from(std::env::var_os("HOME").as_deref())
 }
 
-/// `<home>/.heph` for an already-read `HOME`. Unset and empty are the same
-/// error: an empty `HOME` would put the directory relative to the cwd, which is
-/// a different directory in every workspace.
+/// `<home>/.heph` for a `HOME` that the caller already read. Unset and empty are
+/// the same error. With an empty `HOME` the path would be relative to the cwd, so
+/// it would be a different directory in every workspace.
 pub fn heph_user_dir_from(home: Option<&OsStr>) -> anyhow::Result<PathBuf> {
     match home {
         Some(h) if !h.is_empty() => Ok(PathBuf::from(h).join(USER_DIR_NAME)),

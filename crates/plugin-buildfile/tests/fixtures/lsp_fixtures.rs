@@ -1,11 +1,12 @@
-// Every editor-shaped fixture the sweeps run over, cursor marked with `│`.
-// Shared by `tests/lsp.rs` (the variant and text-edit sweeps) and the lexer's
-// unit tests (the prefix sweep) through `include!`, so "every fixture" means
-// the same list in both. The workspace the harness opens them in has
-// `lib/BUILD` (target `util`) and `x/y.star` (defs `foo`, `fun`).
+// Every editor-shaped fixture the sweeps run over. `│` marks the cursor.
+// `tests/lsp.rs` (the variant and text-edit sweeps) and the lexer's unit tests
+// (the prefix sweep) both `include!` this file, so "every fixture" means the
+// same list in both. The workspace the harness opens them in has `lib/BUILD`
+// (target `util`) and `x/y.star` (defs `foo`, `fun`).
 //
-// `(name, fixture, excluded from variant (c))`: an open `"""` swallows the
-// rest of the file, so a line inserted above it is not a neutral edit.
+// Each entry is `(name, fixture, skip_c)`. `skip_c` leaves out variant "c" of
+// `variants` in `tests/lsp.rs`, which inserts a line above the statement. An
+// open `"""` swallows the rest of the file, so that line is not a neutral edit.
 const FIXTURES: &[(&str, &str, bool)] = &[
     // Per site kind.
     ("callee", "tar│get(name = \"x\", driver = \"exec\")\n", false),

@@ -45,7 +45,8 @@ record!(CredentialMount {
 });
 choice!(DeferredValue { ; Ready; NeedsSandbox { reads, srcs } });
 
-/// The text alone: which parts of it are values is heph's to know.
+/// Only the text is recorded. Which parts of it are substituted values is known
+/// to heph alone.
 impl Shaped for Substituted {
     fn shape() -> Shape {
         String::shape()
@@ -77,7 +78,8 @@ record!(ContentFile {
 });
 record!(ContentPath { path, owned });
 
-/// The contents that are data. The others hold objects of one process.
+/// Only the contents that are data. The others hold objects that exist in one
+/// process.
 impl Plain for Content {
     fn to_plain(&self) -> Json {
         match self {
@@ -107,7 +109,7 @@ record!(OutputArtifact {
     hashout
 });
 
-/// A run's reply: what it produced and the host paths it needs kept.
+/// A run's reply: what it produced, and the host paths that must stay.
 pub fn run_response_to_plain(r: &ManagedRunResponse) -> Json {
     let ManagedRunResponse {
         artifacts,
@@ -117,7 +119,7 @@ pub fn run_response_to_plain(r: &ManagedRunResponse) -> Json {
     json!({"artifacts": artifacts.to_plain(), "host_paths": host_paths})
 }
 
-/// One input as the run finds it, its list file read.
+/// One input as the run gets it, with the content of its list file.
 fn input(i: &ManagedRunInput) -> anyhow::Result<Json> {
     let ManagedRunInput {
         input:
@@ -128,7 +130,7 @@ fn input(i: &ManagedRunInput) -> anyhow::Result<Json> {
                         origin_id: artifact_origin_id,
                         content,
                     },
-                // What a driver learns by it: `has_hashout`.
+                // `has_hashout` below records what a driver learns from it.
                 hash: _,
                 origin_id,
                 source_addr,
@@ -137,7 +139,7 @@ fn input(i: &ManagedRunInput) -> anyhow::Result<Json> {
             },
         list_path,
         unpack_root,
-        // heph's own: no plugin gets it.
+        // Internal to heph: no plugin gets it.
         stage: _,
     } = i;
     let list = list_path
@@ -146,7 +148,7 @@ fn input(i: &ManagedRunInput) -> anyhow::Result<Json> {
             InputList::File(p) => {
                 std::fs::read(p).with_context(|| format!("reading {}", p.display()))
             }
-            // As the file has it: one path to a line.
+            // The same form as in the list file: one path on each line.
             InputList::Contents(_) => {
                 let lines = list.texts()?.into_iter().map(|path| path + "\n");
                 Ok(lines.collect::<String>().into_bytes())
@@ -159,7 +161,8 @@ fn input(i: &ManagedRunInput) -> anyhow::Result<Json> {
             inputartifact::Type::Support => "Support",
         },
         "artifact_origin_id": artifact_origin_id,
-        // Read from the files heph staged: no object of heph's reaches a plugin.
+        // Read from the files that heph staged, because no object of heph
+        // reaches a plugin.
         "content": content_to_plain(&**content).ok(),
         "has_hashout": run_input.hashout()?.is_some(),
         "origin_id": origin_id,
@@ -171,7 +174,7 @@ fn input(i: &ManagedRunInput) -> anyhow::Result<Json> {
     }))
 }
 
-/// What a run is shown of its def.
+/// The part of its def that a run can see.
 fn target(def: RunDef<'_>) -> Json {
     let paths = |paths: &mut dyn Iterator<Item = RunDefPath<'_>>| {
         let path =
@@ -347,13 +350,15 @@ impl Running<'_, '_> {
         Ok(Json::Null)
     }
 
-    /// Writes to `path` the named `fields` of the request, as the journal has
-    /// them. This machine's directories read `<sandbox>` and `<root>`. An
-    /// input's `content` is left out: only a linked-in plugin is handed one.
+    /// Writes the named `fields` of the request to `path`, in the form that the
+    /// journal has. `<sandbox>` and `<root>` replace this machine's directories.
+    /// An input's `content` is left out, because only a plugin that is linked in
+    /// gets one.
     ///
-    /// So is `has_hashout`, which the journal has: the file is an output whose
-    /// recording is older than that note of the fixture's own, and may change
-    /// only when what heph hands over does.
+    /// `has_hashout` is left out too, although the journal has it. The file is
+    /// a recorded output, and it may change only when what heph hands over
+    /// changes. The recordings do not have `has_hashout`, which is a note that
+    /// the fixture adds.
     fn write_request(&self, body: &Json) -> anyhow::Result<Json> {
         let o = object(body, "write_request", &["path", "fields"])?;
         let mut all = request(&self.req)?;
@@ -379,10 +384,10 @@ impl Running<'_, '_> {
         self.write_file(&json!({"path": field::<String>(o, "path")?, "text": text}))
     }
 
-    /// Runs a command in the environment the runner target describes, which
-    /// heph prepares: what it became is what the command printed. `path` is
-    /// what the driver says of `PATH`; without it, only that it falls back to
-    /// `/fallback`.
+    /// Runs a command in the environment that the runner target describes. heph
+    /// prepares that environment, and the output of the command shows it.
+    /// `path` is the driver's policy for `PATH`. Without it, the policy only has
+    /// the fallback `/fallback`.
     async fn prepare_exec(&self, body: &Json) -> anyhow::Result<Json> {
         let o = object(
             body,
@@ -467,7 +472,7 @@ impl ManagedDriver for Drives {
         })
     }
 
-    /// Without a scripted reply, the def as it came: what most drivers do.
+    /// Without a scripted reply, returns the def unchanged, as most drivers do.
     async fn apply_transitive(
         &self,
         req: ApplyTransitiveRequest,
@@ -599,7 +604,8 @@ impl ExecRunner for Runs {
         (!self.says("route_to_client").is_null()).then_some(self as _)
     }
 
-    /// Only a script's panic comes out of it.
+    /// Logs an error of the script. Only a panic of the script reaches the
+    /// caller.
     fn shutdown(&self) {
         let at = format!("runner.shutdown {}", self.1);
         self.0.note(&at, "req", Json::Null);
@@ -611,7 +617,8 @@ impl ExecRunner for Runs {
 
 #[async_trait::async_trait]
 impl HostRoute for Runs {
-    /// Its answer cannot be an error: a script's reads as no route.
+    /// This call cannot return an error, so an error of the script becomes an
+    /// unreachable route.
     async fn route_to_client(&self, ctx: &RunnerCtx<'_>, endpoint: &ClientEndpoint) -> ClientRoute {
         let of = match endpoint {
             ClientEndpoint::Loopback(at) => json!({"Loopback": at.to_string()}),

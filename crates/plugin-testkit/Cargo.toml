@@ -7,11 +7,12 @@ publish = false
 [lints]
 workspace = true
 
-# Of heph and the SDK only: a plugin whose tests use this may depend on no plugin through it.
+# Only crates of heph and the SDK, and never a plugin: a plugin whose tests use this crate must not
+# depend on another plugin through it.
 [dependencies]
 anyhow = "1.0.104"
 hcore = { package = "core", path = "../core" }
-# The path of an entry in its plugin.
+# For `PluginPath`, the path of an entry in its plugin.
 hmodel = { package = "model", path = "../model" }
 hengine = { package = "engine", path = "../engine", features = ["test-support"] }
 hplugin = { package = "plugin", path = "../plugin", features = ["in-tree", "test-support"] }
@@ -23,7 +24,7 @@ tempfile = "3"
 tokio = { version = "1.54", features = ["rt"] }
 
 [dev-dependencies]
-# A plugin as small as an author's can be.
+# The smallest plugin that an author can write.
 plugin-example = { path = "../plugin-example" }
 async-trait = "0.1.92"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros"] }

@@ -1,10 +1,10 @@
 //! The standard library, compiled and analyzed once for every lint test.
 //!
 //! A lint reads std's archives ([`STD_INSTALL`]) and std's facts
-//! ([`STD_FACTS`]). Each test has a workspace with an empty cache, so each used
-//! to build both, which took over ten times as long as the lint under test.
-//! Here the first test process that needs them builds them into a `file://`
-//! remote cache, and every other workspace reads that cache.
+//! ([`STD_FACTS`]). Each test has a workspace with an empty cache. Without this
+//! module each test would build both, which takes over ten times as long as the
+//! lint under test. Here the first test process that needs them builds them into
+//! a `file://` remote cache, and every other workspace reads that cache.
 //!
 //! A stale entry cannot be used by mistake: heph looks up its own cache keys,
 //! and a workspace whose std differs misses and builds.

@@ -268,8 +268,8 @@ pub(super) fn compile(
 }
 
 /// `path` with no `.` component and no repeated or trailing slash. Refuses one
-/// that is absolute, has a `..` or a NUL, or names nothing: joined to a
-/// sandbox's root, it would leave it, or be it.
+/// that is absolute, has a `..` or a NUL, or names nothing. Joined to the root
+/// of a sandbox, such a path could leave the sandbox, or be the root itself.
 fn one_spelling(path: &str) -> anyhow::Result<String> {
     if path.contains('\0') {
         anyhow::bail!("it has a NUL byte");

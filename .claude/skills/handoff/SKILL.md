@@ -55,6 +55,9 @@ A **PR description** says:
 
 When a spec test was dropped or changed, the description says so.
 
+Write it by `.claude/writing.md`: whole sentences that make sense without the spec. Spec IDs may appear
+here beside the rule they name, and never in the code.
+
 Publish or `gh pr edit` once, after all the edits are made.
 
 **Export a Docs spec to Markdown.** When the spec is a Claude Docs artifact, export it

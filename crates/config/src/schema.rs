@@ -2,17 +2,17 @@
 //! yaml-language-server) completes, hovers and validates against.
 //!
 //! Derived from the serde types in [`crate::config_yaml`], so a key added to
-//! the parser is in the schema with no second edit. The types whose
-//! `Deserialize` is hand-rolled (an untagged shorthand, a source key chosen at
-//! parse time) describe themselves here, by hand, next to nothing else: each
-//! `json_schema` below mirrors one `Deserialize` impl, and the schema's tests
-//! in this module check every example they offer against the real parser.
+//! the parser is in the schema with no second edit. A type with a handwritten
+//! `Deserialize` (an untagged shorthand, a source key chosen at parse time) has
+//! a handwritten schema here. Each `json_schema` below mirrors one
+//! `Deserialize` impl, and the tests in this module check every example the
+//! schemas offer against the real parser.
 //!
 //! The schema is advisory. The parser is the authority on what loads.
 //!
 //! The contract: the schema never rejects a config the parser loads, with one
 //! named exemption. serde_yaml reads a plain number or boolean into a string
-//! field (`version: 1`, `homeDir: 5`, `skip: [2024]`); the schema keeps
+//! field (`version: 1`, `homeDir: 5`, `skip: [2024]`). The schema keeps
 //! `type: string` there on purpose, because a number where heph expects text
 //! is almost always a mistake (`version: 1.10` loads as `1.1`). Everywhere
 //! else the schema may be looser than the parser, never stricter.
@@ -38,7 +38,7 @@ pub fn config_json_schema() -> serde_json::Value {
 }
 
 /// Remove every `"default": null`. yaml-language-server inserts a key's
-/// default on completion, so `homeDir: null` would be typed for the user; a
+/// default on completion, so it would insert `homeDir: null` for the user. A
 /// default that is not null (`telemetry.enabled: true`) stays.
 fn strip_null_defaults(value: &mut serde_json::Value) {
     match value {
@@ -137,11 +137,11 @@ impl JsonSchema for PluginSpec {
     }
 }
 
-// The amount grammars of `hcore::capacity`, as patterns over the text a YAML
-// string carries. Each is exact for the syntax `Unit::parse` and
-// `Capacity::parse` accept; what a pattern cannot say (a value past
-// `u64::MAX`, a `cpu` fraction below 0.000001) is left to the parser, so the
-// schema is looser there and never stricter.
+// The amount grammars of `hcore::capacity`, as patterns over the text of a YAML
+// string. Each is exact for the syntax that `Unit::parse` and `Capacity::parse`
+// accept. A pattern cannot refuse a value past `u64::MAX` or a `cpu` fraction
+// below 0.000001. The parser does that, so the schema is looser there and never
+// stricter.
 
 /// `count`: ASCII digits (`whole`).
 const COUNT_PATTERN: &str = "^[0-9]+$";
@@ -232,11 +232,11 @@ fn builtin_pool_description(pool: &str) -> &'static str {
 /// `{unit, value}`, or to the older `[unit, value]`. The builtin pools are
 /// listed so an editor offers them.
 ///
-/// A builtin pool's unit is fixed, and the parser checks its value while it
-/// reads the file; so does a custom pool that writes `unit:`. A custom pool
-/// written without one takes its unit from whichever file declares it (a
-/// profile may set only the value), so its value is any amount some unit
-/// accepts.
+/// The parser checks a value while it reads the file when the unit is known:
+/// for a builtin pool, whose unit is fixed, and for a custom pool that writes
+/// `unit:`. A custom pool written without one takes its unit from the file that
+/// declares it (a profile may set only the value). Its value is therefore any
+/// amount that some unit accepts.
 impl JsonSchema for ResourcesConfig {
     fn schema_name() -> Cow<'static, str> {
         "ResourcesConfig".into()
@@ -256,8 +256,8 @@ impl JsonSchema for ResourcesConfig {
         let value_description = "The pool's capacity. Omitted is unbounded; `0` is set per run \
                                  (`--resource <pool>=<n>`).";
 
-        // `[unit, value]`, each optional: what serde reads a `{unit, value}`
-        // struct from when the YAML is a sequence. Not offered, but it loads.
+        // `[unit, value]`, each optional: serde also reads a `{unit, value}`
+        // struct from a sequence. The schema does not offer it, but it loads.
         let sequence = |units: serde_json::Value, value: &serde_json::Value| {
             serde_json::json!({
                 "type": "array",
@@ -426,8 +426,8 @@ mod tests {
     /// The schema and the parser agree on every closed object: a key the
     /// schema does not list fails to parse, and the keys the parser then
     /// names as expected are exactly the schema's `properties`. A closed
-    /// object with no row in [`BOGUS_AT`] fails the test, so a new one cannot
-    /// drift unchecked.
+    /// object with no row in [`BOGUS_AT`] fails the test, so a new one is
+    /// always checked.
     #[test]
     fn closed_objects_match_the_parser() {
         let schema = config_json_schema();
@@ -598,13 +598,13 @@ mod tests {
 
     /// A YAML document as the JSON instance yaml-language-server validates.
     /// An empty (or comment-only) document has no root node, so the editor
-    /// checks nothing; it reads here as `{}`, which every schema of an
-    /// all-optional object accepts.
+    /// checks nothing. It reads here as `{}`, which every schema of an
+    /// object with only optional keys accepts.
     ///
-    /// These tests model the editor through serde_yaml's scalar resolution,
-    /// not YAML 1.2 core's, which yaml-language-server uses: for ordinary
-    /// scalars the two agree, but an exotic one (`0b101`, `0o17`, an `!fs`
-    /// enum tag) may read as another type in the editor than here.
+    /// These tests read scalars as serde_yaml does. yaml-language-server uses
+    /// the YAML 1.2 core rules. The two agree on ordinary scalars, but a rare
+    /// one (`0b101`, `0o17`, an `!fs` enum tag) may have another type in the
+    /// editor than here.
     fn instance(yaml: &str) -> serde_json::Value {
         let value: serde_yaml::Value = serde_yaml::from_str(yaml).expect("well-formed YAML");
         match serde_json::to_value(value).expect("YAML that JSON can hold") {
@@ -723,13 +723,13 @@ mod tests {
         "caches:\n  remote:\n",
         "fs:\n  skip:\n",
         "scratch:\n  restoreScopes:\n",
-        // The `[unit, value]` form the `untagged` pool parser accepted.
+        // The `[unit, value]` form, which older configs may hold.
         "resources: {gpu: [count, 2], vram: [bytes], cpu: [cpu, 50%], slots: []}\n",
     ];
 
-    /// Every config the parser accepts, the schema accepts: an editor never
-    /// marks a config that loads. The one exemption, a number or boolean
-    /// written into a string field, is [`STRICTER_ON_PURPOSE`]'s.
+    /// The schema accepts every config that the parser accepts, so an editor
+    /// never marks a config that loads. The one exemption, a number or boolean
+    /// written into a string field, is in [`STRICTER_ON_PURPOSE`].
     #[test]
     fn every_config_that_parses_validates() {
         let validator = validator();
@@ -871,9 +871,9 @@ mod tests {
         }
     }
 
-    /// Each amount, written for each kind of pool: whether it parses, and
-    /// whether the schema accepts it, agree. A custom pool without `unit:`
-    /// accepts what any unit does, since another file may give the unit.
+    /// For each amount and each kind of pool, the schema accepts the amount
+    /// exactly when it parses. A custom pool without `unit:` accepts what any
+    /// unit does, since another file may give the unit.
     #[test]
     fn amounts_agree_with_the_parser() {
         use hcore::capacity::{Capacity, Unit, Zero};
@@ -931,10 +931,10 @@ mod tests {
         assert!(disagree.is_empty(), "{disagree:#?}");
     }
 
-    /// Where the schema is looser than the parser, on purpose: a pattern
+    /// Where the schema is looser than the parser, on purpose. A pattern
     /// cannot bound a number's size or a fraction's smallest step, and JSON
-    /// has one `null` where YAML has `~` and an empty value. These load
-    /// nowhere, and the schema lets them through.
+    /// has one `null` where YAML has `~` and an empty value. The parser refuses
+    /// each of these and the schema accepts it.
     #[test]
     fn what_the_schema_leaves_to_the_parser() {
         let validator = validator();
@@ -1169,14 +1169,14 @@ mod tests {
         serde_yaml::from_str::<ConfigYaml>(yaml).is_ok_and(|c| c.resources.resolve().is_ok())
     }
 
-    /// The guard that keeps the contract as fields are added: at every
-    /// position the schema describes (`$ref`s followed, into nested objects,
-    /// map values and array items), each kind of YAML value the parser loads
-    /// the schema accepts. The only exceptions are the named exemption's: a
-    /// non-string scalar at a plain string position.
+    /// This test holds a new field to the contract too. It visits every
+    /// position the schema describes: it follows `$ref`s, and enters nested
+    /// objects, map values and array items. At each one, the schema accepts
+    /// every kind of YAML value that the parser loads. The only exception is
+    /// the named exemption: a non-string scalar at a plain string position.
     ///
-    /// Like the other tests here, it models the editor through serde_yaml's
-    /// scalar resolution (see [`instance`]).
+    /// Like the other tests here, it reads scalars as serde_yaml does (see
+    /// [`instance`]).
     #[test]
     fn at_every_position_what_loads_validates() {
         const SAMPLES: &[&str] = &["1", "1.5", "\"s\"", "true", "~", "[]", "{}", ""];
@@ -1185,9 +1185,9 @@ mod tests {
         let validator = validator();
         let mut positions = Vec::new();
         walk(&schema, &schema, &mut Vec::new(), &mut positions);
-        // Every key at the root, both caches, every pool shape, plugins and
-        // their fields: a walker that stops following a kind of node drops
-        // well under this.
+        // The walk covers every key at the root, both caches, every pool shape,
+        // and plugins with their fields. If it stops following a kind of node,
+        // it finds far fewer positions than this.
         assert!(
             positions.len() >= 40,
             "the walk found only {} positions: {:#?}",
@@ -1218,12 +1218,12 @@ mod tests {
             broken.is_empty(),
             "these load but the schema rejects them: {broken:#?}"
         );
-        // The exemption is in use; if it ever is not, drop it from the docs.
+        // If this fails, nothing uses the exemption: remove it from the docs.
         assert!(exempt > 0, "no position used the string exemption");
     }
 
-    /// The document writer, on each kind of step: what the walk feeds the
-    /// parser is the YAML it means.
+    /// [`document`] writes the right YAML for each kind of step, so the walk
+    /// gives the parser the document it means to.
     #[test]
     fn document_writes_each_kind_of_step() {
         let key = |k: &str| Hop {

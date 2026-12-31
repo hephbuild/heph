@@ -3,7 +3,8 @@
 //! A host runs other plugins, its guests: a guest's manifest names the host in `host`. An author
 //! implements [`Adapter`], which turns the files of a [`Guest`] into [`Components`].
 //!
-//! It goes into every plugin that is written with `plugin-sdk`, so it has nothing of heph's own side.
+//! This crate goes into every plugin that is written with `plugin-sdk`, so it must not depend on
+//! heph's own side of the plugin protocol.
 
 mod adapter;
 mod asset;
@@ -23,7 +24,7 @@ pub use kind::ComponentKind;
 pub use relay::{GuestEnd, HephEnd, Relay, RelayInfo};
 pub use tree::{FileDigest, NoSuchFile, PluginTree, VerifiedFile};
 
-/// For heph and the SDK alone.
+/// Only for heph and the SDK.
 #[doc(hidden)]
 pub use {
     adapter::AdapterHost, adapter::check_summary, asset::Directory, components::ComponentParts,

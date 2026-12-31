@@ -1,7 +1,7 @@
 //! Label selection from listed labels: a provider that reports a target's
 //! labels from `list` lets a label selector decide membership without
-//! resolving the candidates. The selection trusts the listing; `heph validate`
-//! is what holds it to the specs.
+//! resolving the candidates. The selection trusts the listing. `heph validate`
+//! checks the listing against the specs.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -147,9 +147,9 @@ async fn mismatches(ws: &htestkit::Workspace) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-/// The run trusts a provider's listing, wrong or not; `heph validate`'s check
-/// is what reports a listing that differs from its spec, naming the provider,
-/// the target and the labels that differ.
+/// The run trusts a provider's listing, wrong or not. `heph validate` reports a
+/// listing that differs from its spec, and names the provider, the target and
+/// the labels that differ.
 #[tokio::test]
 async fn label_lie_is_trusted_by_the_run_and_reported_by_validate() -> anyhow::Result<()> {
     let (ws, _) = workspace(
@@ -176,8 +176,8 @@ async fn label_lie_is_trusted_by_the_run_and_reported_by_validate() -> anyhow::R
     Ok(())
 }
 
-/// Honest listings, phantoms included, report nothing: a candidate that does
-/// not resolve has no labels to get wrong.
+/// Correct listings report nothing, even with a phantom: a target that is
+/// listed but does not resolve. It has no labels to compare.
 #[tokio::test]
 async fn honest_listings_report_no_mismatch() -> anyhow::Result<()> {
     let (ws, _) = workspace(
@@ -192,8 +192,8 @@ async fn honest_listings_report_no_mismatch() -> anyhow::Result<()> {
 }
 
 /// A provider may list a target it cannot resolve. `query` trusts the listing
-/// and yields it, like any candidate; `result` drops it before announcing it:
-/// not built, not an error, and not in the matched denominator.
+/// and yields it, like any candidate. `result` drops it before announcing it:
+/// it is not built, is not an error, and is not in the count of matched targets.
 #[tokio::test]
 async fn listed_match_not_found_is_dropped() -> anyhow::Result<()> {
     let (ws, _) = workspace(
@@ -252,10 +252,11 @@ async fn explicit_addr_not_found_still_errors() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// #731: a package selection drops a listed phantom like a label selection
-/// does — not built, not an error, not announced — with fail-fast on and off,
-/// and for `//a/...` and `//a:*` alike. Go lists `build` for every variant of
-/// a library package and declines the ones it will not build.
+/// A package selection drops a listed phantom like a label selection does: it
+/// is not built, not an error and not announced. This holds with fail-fast on
+/// and off, and for both `//a/...` and `//a:*`. The Go provider needs it: it
+/// lists `build` for every variant of a library package and declines the ones
+/// it will not build. <https://github.com/hephbuild/heph/issues/731>
 #[tokio::test]
 async fn package_selection_drops_phantoms() -> anyhow::Result<()> {
     use heph::htpkg::PkgBuf;
@@ -298,8 +299,8 @@ async fn package_selection_drops_phantoms() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A phantom named outright inside a larger selection is still an error: the
-/// package branch sweeping it in too does not make it optional.
+/// A phantom selected by its address inside a larger selection is still an
+/// error, even when the package part of the selection matches it too.
 #[tokio::test]
 async fn named_phantom_in_a_selection_still_errors() -> anyhow::Result<()> {
     use heph::htpkg::PkgBuf;
@@ -328,9 +329,9 @@ async fn named_phantom_in_a_selection_still_errors() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A package-selected match whose spec fails for another reason is still that
-/// target's own failure, reported per target, not the walk's: under
-/// `--no-fail-fast` the healthy match builds and the batch carries the error.
+/// When the spec of a package-selected match fails for another reason, the
+/// failure belongs to that target, not to the walk. Under `--no-fail-fast` the
+/// healthy match builds and the batch carries the error.
 #[tokio::test]
 async fn package_selected_spec_failure_stays_the_targets() -> anyhow::Result<()> {
     use heph::htpkg::PkgBuf;
@@ -382,10 +383,10 @@ fn keep_going(selector: &str) -> (Arc<Gaps>, ResultOptions) {
     (gaps, opts)
 }
 
-/// A listed match whose `get` fails is confirmed on the parallel path, and
-/// that path keeps the walk's rules: a recorded skip under keep-going, with
-/// the healthy match still built; a failed run without it. A phantom is never
-/// a skip.
+/// A listed match whose `get` fails is confirmed on the parallel path, which
+/// keeps the walk's rules. Under keep-going it is a recorded skip, and the
+/// healthy match is still built. Without keep-going the run fails. A phantom is
+/// never a skip.
 #[tokio::test]
 async fn listed_match_failures_follow_the_walk_rules() -> anyhow::Result<()> {
     let faults = || -> anyhow::Result<Faults> {

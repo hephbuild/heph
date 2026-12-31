@@ -15,44 +15,39 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-// Liveness for a cache transfer.
+// How a dead cache transfer is detected.
 //
-// object_store's cloud store clients are HTTP/1.1 (its `ClientOptions` default is
-// `http1_only`), so there is no HTTP/2 keep-alive ping to detect a dead or
-// trickling peer — the only liveness knob that actually applies is the
-// per-request timeout. A *disabled* timeout (a previous attempt at supporting
-// multi-GiB blobs) is therefore unsafe: a stalled or pathologically slow
-// connection is never reset and the transfer hangs indefinitely.
+// Nothing sends a keep-alive ping: object_store's own clients are HTTP/1.1 (its
+// `ClientOptions` default is `http1_only`), which has none, and the client built
+// here does not turn on HTTP/2's. So the per-request timeout is what ends a
+// request to a dead or very slow peer. It must never be disabled, not even for
+// multi-GiB blobs: a stalled connection would then never be reset, and the
+// transfer would hang forever.
 //
-// So we keep the timeout FINITE but generous — enough for a large blob on a
-// healthy link, while a genuinely stuck attempt is aborted and object_store
-// resumes from the current offset via a `Range` request on a fresh connection
-// (usually fast). During a transfer, [`InactivityReader`] adds a tighter bound:
-// if no bytes arrive for `INACTIVITY_TIMEOUT`, the read fails fast rather than
-// waiting out the whole request timeout.
+// The timeout is long enough for a large blob on a healthy link. When it ends a
+// stuck attempt, object_store resumes from the current offset with a `Range`
+// request on a new connection. During a transfer, [`InactivityReader`] adds a
+// tighter bound: the read fails when no bytes arrive for `INACTIVITY_TIMEOUT`.
 
-/// Per-request (per-attempt) timeout. Lifted well above object_store's 30s
-/// default so a large blob isn't chopped mid-body, but finite so a stalled or
-/// trickling connection is eventually reset and resumed.
+/// Timeout of one attempt of a request. Well above object_store's 30s default,
+/// so a large blob is not cut in the middle of its body. Finite, so a stalled or
+/// very slow connection is reset in the end, and the transfer resumed.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-/// Abort a transfer that delivers no bytes for this long — catches a stall
-/// without waiting out the full [`REQUEST_TIMEOUT`].
+/// Abort a transfer that delivers no bytes for this long, without waiting for the
+/// full [`REQUEST_TIMEOUT`].
 pub const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// HTTP connector that replaces object_store's HTTP/1.1-only client with a
-/// reqwest client that negotiates HTTP/2 via ALPN and gracefully falls back to
-/// HTTP/1.1 — matching the Go client, and honoring `HTTP(S)_PROXY`/`NO_PROXY`
-/// from the environment.
+/// reqwest client that negotiates HTTP/2 via ALPN and falls back to HTTP/1.1. It
+/// reads `HTTP(S)_PROXY`/`NO_PROXY` from the environment. A store takes it with
+/// `with_http_connector`.
 ///
-/// Why: object_store's `ClientOptions` defaults to `http1_only` and offers no
-/// ALPN-negotiate mode (only force-h1 or force-h2-prior-knowledge). Under a wide
-/// `//...` fan-out that opens a request per cache artifact, HTTP/1.1 needs a
-/// fresh TCP+TLS connection per concurrent request; they pile up (TIME_WAIT /
-/// ephemeral-port / conntrack exhaustion) until new connects time out ("error
-/// sending request"). HTTP/2 multiplexes every request onto a handful of
-/// connections. object_store lets us swap the client via `with_http_connector`.
-///
-/// "A handful" is [`HTTP2_CONNECTIONS`], not one: see there.
+/// object_store's `ClientOptions` can force HTTP/1.1 (its default) or force
+/// HTTP/2, but it cannot negotiate. A wide `//...` build opens a request per
+/// cache artifact, and HTTP/1.1 needs a new TCP and TLS connection for each
+/// concurrent request. These exhaust the ephemeral ports or the conntrack table
+/// (many stay in TIME_WAIT), until new connections time out with "error sending
+/// request". HTTP/2 puts every request on [`HTTP2_CONNECTIONS`] connections.
 #[derive(Debug)]
 pub struct NegotiatingConnector {
     cache: String,
@@ -74,13 +69,14 @@ impl NegotiatingConnector {
 /// A reqwest client keeps a single HTTP/2 connection per host, and a server
 /// bounds the requests in flight on a connection (`SETTINGS_MAX_CONCURRENT_STREAMS`,
 /// 100 on the large object stores). So one client caps a cache at 100 requests in
-/// flight whatever its `concurrency` says (256 by default): the rest hold a
+/// flight, whatever its `concurrency` is (256 by default). The rest hold a
 /// request slot while they queue inside the client.
 ///
 /// Three connections would hold 256 requests only if they were spread
 /// perfectly, and a large blob stays on its connection far longer than a
-/// manifest does. Ten leave about four times the room at 256. A `concurrency`
-/// near 1,000 uses them up, and the rest queue in the client again.
+/// manifest does. Ten connections have about four times the room that 256
+/// requests need. With a `concurrency` near 1,000 they are full, and the rest
+/// queue in the client again.
 ///
 /// Each connection's receive window may grow to 16 MiB, so the most a store
 /// buffers when the disk falls behind the network is ten times that.
@@ -122,14 +118,14 @@ pub(crate) fn spread_client(
 fn negotiating_client(builder: reqwest::ClientBuilder) -> object_store::Result<HttpClient> {
     // reqwest's rustls backend uses the process-default crypto provider.
     ensure_rustls_provider_installed();
-    // Default builder = ALPN offering h2 + http/1.1 (server picks), env
-    // proxies honored, no gzip/brotli features so blobs aren't decompressed.
+    // The default builder offers HTTP/2 and HTTP/1.1 via ALPN (the server
+    // picks) and uses the environment's proxies. The gzip and brotli features
+    // are off, so blobs are not decompressed.
     //
-    // `http2_adaptive_window` grows the HTTP/2 flow-control window under load
-    // (like Go's client). Without it, multiplexing many transfers over one
-    // connection would throttle aggregate throughput on a fixed 64 KiB
-    // window — the very reason object_store defaults to HTTP/1.1. With it, we
-    // get h2's few-connections benefit *and* full throughput.
+    // `http2_adaptive_window` grows the HTTP/2 flow-control window under load.
+    // Without it, the many transfers on one connection share a fixed 64 KiB
+    // window, which limits their total throughput. That limit is why
+    // object_store defaults to HTTP/1.1.
     let client = builder
         .timeout(REQUEST_TIMEOUT)
         .http2_adaptive_window(true)
@@ -174,9 +170,11 @@ impl SpreadClient {
     }
 
     /// Log the first answer on each connection: the HTTP version the server
-    /// picked, and how many connections have answered so far. A connection
-    /// dialed but never used is not counted: requests that start together each
-    /// dial until the first HTTP/2 handshake ends, and share that one after.
+    /// picked, and how many connections have answered so far.
+    ///
+    /// A connection that is opened but never used is not counted. Requests that
+    /// start together each open one until the first HTTP/2 handshake ends, and
+    /// then share that one.
     fn log_connection(&self, res: &HttpResponse) {
         if !tracing::enabled!(tracing::Level::DEBUG) {
             return;
@@ -223,8 +221,8 @@ tokio::task_local! {
 /// request; `None` when nothing was answered, or when the store's client is not
 /// under a [`StatusConnector`].
 ///
-/// For the operations whose failure object_store reports without the status (a
-/// listing): the status is otherwise in the message only.
+/// It is for an operation whose failure object_store reports without a typed
+/// status, such as a listing. There, only the message holds the status.
 pub(crate) async fn last_status<F: Future>(fut: F) -> (F::Output, Option<u16>) {
     LAST_STATUS
         .scope(Cell::new(None), async {
@@ -259,21 +257,19 @@ impl HttpService for StatusClient {
     }
 }
 
-/// Retry budget for the explicit store builders. The default (10 retries /
-/// 180s elapsed) is sized for small objects; a genuine reset deep into a
-/// multi-GiB transfer would hit the 180s elapsed cap and fail despite using a
-/// single retry. Widen it so resume-via-`Range` has room.
+/// Retry budget for the explicit store builders. object_store's default (10
+/// retries, 180s in all) is sized for small objects. A connection reset late in a
+/// multi-GiB transfer would be past the 180s, and fail after a single attempt.
 ///
-/// object_store's retry clock (`retry.rs`) starts once per logical GET and
-/// keeps running across every mid-stream `Range`-resume attempt — it is not
-/// reset per attempt. `retry_timeout` therefore has to cover a *whole*
-/// transfer's retry chain, not one [`REQUEST_TIMEOUT`] attempt: setting it
-/// equal to (or below) `REQUEST_TIMEOUT` means the very first attempt on a
-/// large/slow blob exhausts the retry clock at the same moment it hits the
-/// per-request timeout, leaving zero budget for the resume retries
-/// `max_retries` promises. Keep this several multiples of `REQUEST_TIMEOUT`
-/// (a guard test enforces the margin) — still comfortably under the ~1h
-/// lifetime of a cloud bearer token.
+/// object_store's retry clock (`retry.rs`) starts once per GET. It keeps running
+/// across every attempt that resumes the stream with a `Range` request.
+/// `retry_timeout` therefore has to cover all the attempts of a transfer, not one
+/// [`REQUEST_TIMEOUT`]. If the two were equal, the first attempt on a large or
+/// slow blob would use up the retry clock when it hits its own timeout, and no
+/// retry would be left.
+///
+/// Keep it several times `REQUEST_TIMEOUT` (a test holds the margin), and under
+/// the ~1h lifetime of a cloud bearer token.
 pub fn retry_config() -> RetryConfig {
     RetryConfig {
         max_retries: 20,
@@ -283,15 +279,18 @@ pub fn retry_config() -> RetryConfig {
 }
 
 /// Fold `opts` onto `$builder::new().with_url($url)` exactly as
-/// `object_store::parse_url_opts`'s internal `builder_opts!` macro does: each
+/// `object_store::parse_url_opts`'s internal `builder_opts!` macro does. Each
 /// `(key, value)` that parses as the builder's own `ConfigKey` is applied via
-/// `with_config`, everything else (most of the process environment) is
-/// silently skipped. `$url` is what the builder reads of the cache's URI (a
-/// [`bucket_uri`](crate::bucket_uri)) and never the whole: the builder's errors
-/// quote it. A macro rather than a generic fn because object_store's
-/// builders (`HttpBuilder` and each cloud store's) share no common
-/// trait for `with_config`/`ConfigKey` — `parse_url_opts` hits the same wall
-/// and works around it the same way.
+/// `with_config`. Everything else (most of the process environment) is skipped
+/// silently.
+///
+/// `$url` is only what the builder reads of the cache's URI (a
+/// [`bucket_uri`](crate::bucket_uri)), never the whole: the builder's errors
+/// quote it.
+///
+/// This is a macro and not a generic function because object_store's builders
+/// (`HttpBuilder` and each cloud store's) share no trait for
+/// `with_config`/`ConfigKey`.
 #[macro_export]
 macro_rules! build_with_opts {
     ($builder:ty, $url:expr, $opts:expr) => {
@@ -307,9 +306,9 @@ macro_rules! build_with_opts {
 
 /// Extra options fed to [`parse_url_opts`] for networked schemes (`http` and
 /// the cloud stores'): a finite request timeout above object_store's 30s
-/// default. A store built over [`NegotiatingConnector`] does not use this path. Local schemes (`file`,
-/// `memory`) have no HTTP client and reject client config keys, so they get
-/// nothing.
+/// default. A store built over [`NegotiatingConnector`] does not use this path.
+/// Local schemes (`file`, `memory`) have no HTTP client and reject client config
+/// keys, so they get nothing.
 pub fn transfer_opts(scheme: &str) -> Vec<(String, String)> {
     match scheme {
         "file" | "memory" => Vec::new(),
@@ -322,14 +321,14 @@ pub fn transfer_opts(scheme: &str) -> Vec<(String, String)> {
 
 /// Install the ring rustls crypto provider as the process-wide default, once.
 /// A reqwest built with `rustls-no-provider` (a cloud auth library's may be) panics
-/// on its first TLS handshake unless a default provider is installed. "Process"
-/// is a binary's own statics: a cache backend cdylib installs its own.
-/// Idempotent: `install_default` errors if one is already set, which we ignore.
+/// on its first TLS handshake unless a default provider is installed. The default
+/// is a static of the binary, so a cache backend cdylib installs its own.
 pub fn ensure_rustls_provider_installed() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        // Err means another provider was already installed — equally fine.
+        // An error means that another provider is already installed, which is
+        // fine too.
         let _already_installed = rustls::crypto::ring::default_provider().install_default();
     });
 }

@@ -1,5 +1,5 @@
-//! What a session refuses of a message that comes in, and what it takes, at every number. The other
-//! side is a raw one here: it writes bytes that no session would send.
+//! What a session refuses in an incoming message, and what it takes, at every protocol number. The
+//! other side is not a session here: it writes bytes that no session would send.
 
 use super::error_message::{Cancelled, Failed};
 use super::features::{self, NEWEST};
@@ -20,13 +20,12 @@ use plugin_abi::op::{Arrived as _, Op, Remote as _, RequestOut, Starts as _};
 use std::ops::Range;
 use std::sync::Arc;
 
-/// Brings bytes to a session. Gives the text of what the session says to them, if it does not take
-/// them.
+/// Brings bytes to a session. Returns the error of the session, or `None` if it takes them.
 type Way = fn(&Line, &[u8]) -> Option<String>;
 
 const SERVED: &str = "it was served";
 
-/// As the request of an op that this side serves, and that the other side starts.
+/// Brings the bytes as the request of an op that this side serves and the other side starts.
 fn request<O: Op<Session>>(line: &Line, data: &[u8]) -> Option<String> {
     let root = line.serve(|arrived| {
         arrived.start::<O>(|_, _, reply| reply.with(async { Err(anyhow!(SERVED)) }))
@@ -36,7 +35,7 @@ fn request<O: Op<Session>>(line: &Line, data: &[u8]) -> Option<String> {
     refusal::<O>(told(block_on(answer)))
 }
 
-/// The same for an op that it calls.
+/// The same for an op that the other side calls.
 fn called<O: Op<Session>>(line: &Line, data: &[u8]) -> Option<String> {
     let root = line.serve(|arrived| arrived.call::<O>(|_, _| Err(anyhow!(SERVED))));
     let connection = connect(root.into_object(), Arc::new(Nothing));
@@ -51,8 +50,8 @@ fn refusal<O: Op<Session>>(answer: Result<Message, String>) -> Option<String> {
     (error != SERVED).then_some(error)
 }
 
-/// The same for a one-way op. It is sent as one that is waited for, or nobody would be told; the
-/// count is the same.
+/// The same for a one-way op. It is sent as a call, because the sender of a one-way message is not
+/// told of a refusal. The session counts the refusal in both cases.
 fn one_way<O: Op<Session>>(line: &Line, data: &[u8]) -> Option<String> {
     let root = line.serve(|arrived| arrived.notify::<O>(|_, _| ()));
     let connection = connect(root.into_object(), Arc::new(Nothing));
@@ -75,7 +74,7 @@ impl Object for Answers {
     }
 }
 
-/// As the reply to an op that this side starts.
+/// Brings the bytes as the reply to an op that this side starts.
 fn reply<O: Op<Session>>(line: &Line, data: &[u8]) -> Option<String>
 where
     RequestOut<'static, O, Session>: Default,
@@ -92,7 +91,7 @@ where
     Some(error)
 }
 
-/// `why` is `None` for what has to be taken.
+/// `why` is `None` when the session has to take the bytes.
 #[track_caller]
 fn says(way: Way, line: &Line, data: &[u8], why: Option<&str>, number: u32) {
     let got = way(line, data);
@@ -177,7 +176,7 @@ fn log(part: wire::LogPart) -> wire::LogRequest {
     }
 }
 
-/// Of a connection where the other side has a feature on that is off here.
+/// The line of a connection where the feature `off` is on at the other side, but off on this side.
 fn lacking(number: u32, off: &Feature) -> Line {
     let receiving = Features::new(features::ALL, |f| {
         (f == off || f.since > number).then_some(Why::Predates)
@@ -186,8 +185,9 @@ fn lacking(number: u32, off: &Feature) -> Line {
     Line::new(&SCHEMA, number, sending, receiving, &Limits::default())
 }
 
-/// A message that no converter reads is refused for the feature below its number, too. In the others
-/// the number comes first, and `not_live_is_refused` has those.
+/// The error names the feature. For a message that no converter reads, it does so below the number
+/// of the feature, too. For the other messages, the number is checked first there, and
+/// `not_live_is_refused` covers that.
 #[test]
 fn off_element_is_refused() {
     let target = wire::log_part::Part::from(wire::Addr::default());
@@ -278,7 +278,8 @@ fn unknown_field_is_refused() {
         __buffa_unknown_fields,
         ..Default::default()
     });
-    // Each kind of payload, and with a converter and without: a message or a view, there and back.
+    // Each kind of payload: a message or a view, in a request or a reply, with a converter or
+    // without.
     #[rustfmt::skip]
     let rows: [(Way, Vec<u8>, &str); 8] = [
         (request::<Events>, events.encode_to_vec(), "Event"),
@@ -318,7 +319,7 @@ fn unknown_enum_value_is_refused() {
         (9..NEWEST + 1, request::<Events>, event(Some(finished.into())).encode_to_vec(), "Finished.colours"),
         (1..NEWEST + 1, one_way::<Log>, palette.encode_to_vec(), "LogRequest.palette"),
         (1..NEWEST + 1, reply::<Create>, colour.encode_to_vec(), "Shape.colour"),
-        // Before its converter, which would have an answer of its own.
+        // Refused before its converter runs, which would give an answer of its own.
         (5..12, reply::<Parse>, with_terminal(kind).encode_to_vec(), "Terminal.kind"),
     ];
     for (numbers, way, data, at) in rows {
@@ -345,8 +346,8 @@ fn missing_arm_is_refused() {
     }
 }
 
-/// An element that a number added or took away, with the numbers that have it. The last text is what
-/// the newest one says to it, which does not know what is gone.
+/// An element that a protocol number added or removed, with the numbers that have it. The last text
+/// is the error from number 12 on, where a removed element is an unknown field.
 type Changed = (Way, Vec<u8>, &'static str, Range<u32>, &'static str);
 
 fn changed() -> [Changed; 7] {
@@ -393,7 +394,7 @@ fn changed() -> [Changed; 7] {
     rows
 }
 
-/// Of the numbers whose messages are converted, below 12.
+/// Covers the numbers below 12, whose messages go through a converter.
 #[test]
 fn not_live_is_refused() {
     for (way, data, at, live, _) in changed() {
@@ -405,7 +406,7 @@ fn not_live_is_refused() {
     }
 }
 
-/// No converter reads these messages, and the check does not go with it.
+/// From number 12 on, no converter reads these messages. The session must check them all the same.
 #[test]
 fn newest_is_still_checked() {
     let mut refused = 0;
@@ -420,8 +421,8 @@ fn newest_is_still_checked() {
     assert_eq!(refused, 3 * (NEWEST - 11));
 }
 
-/// Whichever way a reply is read, and from whichever number: an op whose empty reply is a good one
-/// would succeed with nothing.
+/// Such a reply fails however it is read, and at every number. Otherwise an op whose empty reply is
+/// valid would succeed with nothing.
 #[test]
 fn a_reply_that_is_no_message_is_a_failure() {
     let ways: [(&str, Way); 2] = [("owned", reply::<Parse>), ("a view", reply::<Results>)];
@@ -437,7 +438,7 @@ fn texts(error: &anyhow::Error) -> Vec<String> {
     error.chain().map(ToString::to_string).collect()
 }
 
-/// An error says what it can: whatever this side does not know of it is left out.
+/// This side reads what it can of an error, and leaves out what it does not know.
 #[test]
 fn error_is_never_refused() {
     let error = |typed| wire::Error {
@@ -446,7 +447,7 @@ fn error_is_never_refused() {
         typed,
         ..Default::default()
     };
-    // Of an arm that was added since, too: it is a field like any other.
+    // An arm that a newer protocol adds is an unknown field here, like any other.
     let added = wire::Error {
         __buffa_unknown_fields: unknown(),
         ..error(None)
@@ -467,7 +468,7 @@ fn error_is_never_refused() {
     let rows: [(Vec<u8>, Range<u32>, &[&str]); 5] = [
         (added.encode_to_vec(), 1..NEWEST + 1, &["a", "c"]),
         (error(Some(newer.into())).encode_to_vec(), 1..NEWEST + 1, &["a", not_known, "c"]),
-        // Of a feature that number 11 added.
+        // This arm belongs to a feature that number 11 added.
         (error(Some(addr.clone().into())).encode_to_vec(), 1..11, &["a", "c"]),
         (error(Some(addr.into())).encode_to_vec(), 11..NEWEST + 1, &["a", "//x:y failed", "c"]),
         (vec![0xff; 12], 1..NEWEST + 1, &[unreadable]),
@@ -482,7 +483,7 @@ fn error_is_never_refused() {
             let errors = [started.map(drop), called.map(drop)];
             for error in errors.map(|failed| failed.expect_err("an error")) {
                 let mut texts = texts(&error);
-                // What is wrong with the bytes comes below.
+                // The rest of the chain says what is wrong with the bytes.
                 texts.truncate(says.len());
                 assert_eq!(texts, says, "at {number}");
             }
@@ -490,7 +491,8 @@ fn error_is_never_refused() {
     }
 }
 
-/// It is an ordinary error, whose frames are the whole chain, and a message may hold one.
+/// An error without `typed` is an ordinary error, and its frames are the whole chain. A message may
+/// hold one.
 #[test]
 fn error_without_typed() {
     for number in 1..=NEWEST {
@@ -535,7 +537,8 @@ fn pb_shape(kind: impl Into<Kind>) -> pb::Shape {
     }
 }
 
-/// What a peer at `number` gets of a shape: as a field, and the same in a map. Neither is left out.
+/// What a peer at `number` gets of a shape. The shape is sent as a field and in a map. Both must
+/// arrive, and be the same.
 #[track_caller]
 fn arrives(number: u32, shape: pb::Shape) -> pb::Shape {
     let line = line_at(number);
@@ -572,17 +575,19 @@ fn arrives(number: u32, shape: pb::Shape) -> pb::Shape {
     shape
 }
 
-/// `ParamType` in the protocol, `Shape` here: one without an arm is any.
+/// The toy's `Shape` stands for the `ParamType` of heph's protocol. One without an arm means any
+/// type.
 #[test]
 fn unknown_param_type_is_any() {
     let any = pb::Shape::default;
     assert_eq!(arrives(7, pb_shape(Kind::Size(3))), any());
     assert_eq!(arrives(8, pb_shape(Kind::Size(3))), pb_shape(Kind::Size(3)));
-    // A plugin may say so itself.
+    // A plugin may send "any type" itself.
     assert_eq!(arrives(NEWEST, any()), any());
 }
 
-/// A union of what the peer does not know is not one of nothing, which no value would fit.
+/// An entry of a union that the peer does not know becomes "any type". If it were left out, the
+/// union could end up empty, and no value would fit it.
 #[test]
 fn union_entries_stay() {
     let union = |shapes| {
@@ -600,7 +605,7 @@ fn union_entries_stay() {
     assert_eq!(arrives(7, mixed), union(vec![any(), name(), blue()]));
 }
 
-/// A value that the peer does not know takes its arm along.
+/// When the peer does not know the value of an arm, the whole arm is left out.
 #[test]
 fn new_scalar_is_any() {
     let colour = |colour: pb::Colour| pb_shape(Kind::Colour(colour.into()));

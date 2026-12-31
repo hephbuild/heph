@@ -1,12 +1,12 @@
-//! The codegen file index's write side, end to end: what a `codegen = "copy"`
-//! write-back records, deletes, keeps and refuses, through the real engine
-//! (spec: codegen file index — Write protocol, Lifecycle rows 1–4, 8, 9, 12,
-//! 22, 23, 25, the write-back hints, `seen_in_section`, locking).
+//! The write side of the codegen file index, end to end: what a
+//! `codegen = "copy"` write-back records, deletes, keeps and refuses, through
+//! the real engine. It also covers the write-back hints, `seen_in_section` and
+//! the locks.
 //!
-//! Assertions read the index (its db rows, `generation`, a snapshot's
-//! `status`) and the filesystem; glob behaviour is another file's. A new
-//! engine over the same root (`Workspace::reopen`) is the next `heph`
-//! invocation: it re-reads the BUILD files and shares the on-disk cache, the
+//! Assertions read the index (its db rows, `generation`, the `status` of a
+//! snapshot) and the filesystem. `codegen_index_read.rs` tests globs. A new
+//! engine over the same root (`Workspace::reopen`) stands for the next `heph`
+//! invocation. It reads the BUILD files again and shares the on-disk cache, the
 //! db and the lock files.
 #![expect(
     clippy::panic_in_result_fn,
@@ -51,9 +51,9 @@ target(
     )
 }
 
-/// A `copy` target writing one file per word of its package's `n.txt` under
-/// `gen/`, declared as the glob `gen/*.txt`: a glob output that can produce
-/// fewer files than last time (Lifecycle row 4).
+/// A `copy` target that writes one file under `gen/` for each word of the
+/// `n.txt` of its package. Its output is the glob `gen/*.txt`, so a run can
+/// produce fewer files than the run before it.
 const GLOB_GEN: &str = r#"
 target(
     name = "gen",
@@ -234,10 +234,9 @@ impl Captured {
     }
 }
 
-/// Run `fut` with a thread-local `warn` subscriber capturing into the
-/// returned buffer. The callers run on a current-thread runtime, so every
-/// engine task — where the write-back's messages are logged — is polled on
-/// this thread.
+/// Run `fut` with a thread-local `warn` subscriber that captures into the
+/// returned buffer. The engine tasks log the messages of the write-back. The
+/// callers use a current-thread runtime, so this thread polls all those tasks.
 pub(crate) async fn capture_warnings<F: std::future::Future>(fut: F) -> (F::Output, String) {
     capture_logs(tracing_subscriber::filter::LevelFilter::WARN, fut).await
 }
@@ -283,11 +282,11 @@ fn engine_with_home(root: &Path, home: &Path) -> anyhow::Result<Arc<Engine>> {
 }
 
 // ---------------------------------------------------------------------------
-// Lifecycle rows 1–3
+// First builds and added outputs
 // ---------------------------------------------------------------------------
 
-/// Row 1: a first build records the file it wrote, settled, and readers
-/// exclude it.
+/// A first build records the file that it wrote, as a settled row, and readers
+/// exclude the file.
 #[tokio::test]
 async fn first_build_records_and_excludes() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -309,8 +308,8 @@ async fn first_build_records_and_excludes() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Row 3: an output added to the target gets its own row on the next build;
-/// the existing one is left as it was.
+/// An output added to the target gets its own row on the next build. The
+/// existing row does not change.
 #[tokio::test]
 async fn added_output_recorded() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -345,7 +344,7 @@ target(
 }
 
 // ---------------------------------------------------------------------------
-// Row 2: a rebuild that changes nothing writes nothing
+// A rebuild that changes nothing writes nothing
 // ---------------------------------------------------------------------------
 
 /// A rebuilt target (new hashin) whose bytes are unchanged commits nothing
@@ -432,7 +431,7 @@ target(
     );
     run_on(&ws.engine, "//p:gen").await?;
 
-    // Output `b.txt` removed: its row is dropped and the file kept (row 5).
+    // Removing the output `b.txt` drops its row and keeps the file.
     ws.write_build_file("p", &copy_target("gen", "a.txt", "a"));
     let e2 = ws.reopen()?;
     run_on(&e2, "//p:gen").await?;
@@ -450,15 +449,16 @@ target(
     Ok(())
 }
 
-/// A pending row (a crashed write-back) is settled by the next run, even a
-/// warm one.
+/// A crashed write-back leaves a pending row. The next run settles it, even a
+/// warm run.
 #[tokio::test]
 async fn warm_rerun_with_pending_row_settles_it() -> anyhow::Result<()> {
     let ws = Workspace::new();
     ws.write_build_file("p", &copy_target("gen", "gen.txt", "v1"));
     run_on(&ws.engine, "//p:gen").await?;
 
-    // Another process crashed between steps 2 and 4.
+    // Another process crashed after it marked the row pending and before it
+    // settled the row.
     let s = store(&ws.engine)?.context("db")?;
     s.write(|txn| {
         let mut r = txn.row(b"p/gen.txt")?.context("row")?;
@@ -479,12 +479,15 @@ async fn warm_rerun_with_pending_row_settles_it() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Step 3 fails for real when the tree cannot take the bytes: `break_tree`
-/// puts something in the way of `p/<out>`, `fix_tree` removes it. The
-/// failure reaches the caller, the target's codegen lock is released (the
-/// next run takes it and fails the same way, rather than hanging), the
-/// row step 2 marked pending keeps the path excluded, and the first run
-/// after the tree is fixed writes and settles it.
+/// The write-back marks the row pending, then moves the bytes into the tree.
+/// Here the move fails: `break_tree` puts something in the way of `p/<out>`,
+/// and `fix_tree` removes it.
+///
+/// - The failure reaches the caller.
+/// - The failed run releases the codegen lock of the target. The next run takes
+///   the lock and fails the same way, and does not hang.
+/// - The pending row keeps the path excluded.
+/// - The first run after `fix_tree` writes the file and settles the row.
 async fn byte_move_failure(
     out: &str,
     break_tree: impl Fn(&Path),
@@ -506,14 +509,14 @@ async fn byte_move_failure(
     assert_eq!(
         r.pending_hash,
         Some(hashout("v1")),
-        "step 2 committed: {r:?}"
+        "the pending mark is committed: {r:?}"
     );
     assert!(r.record.is_none(), "nothing was recorded: {r:?}");
     let (kind, reason) = status(&ws.engine, &rel)?;
     assert_eq!(reason, Some(StatusReason::Pending));
     assert!(kind.is_excluded(), "a pending path stays out of readers");
 
-    // The lock went with the failed job: a second run takes it.
+    // The failed run released the lock, so a second run takes it.
     let again = tokio::time::timeout(Duration::from_secs(60), run_on(&ws.engine, "//p:gen"))
         .await
         .context("the second run waited on the failed run's codegen lock")?;
@@ -558,10 +561,9 @@ async fn byte_move_failure_parent_is_a_file() -> anyhow::Result<()> {
     .await
 }
 
-/// A write-back that fails after a run that streamed (D6.1c, "a later step
-/// failed"): it runs outside the memoized execute, and the failure still
-/// records that the run streamed. The same failure after a run that did not
-/// stream records that it did not.
+/// The write-back runs outside the memoized execute. When it fails after a run
+/// that streamed, the failure still records that the run streamed. The same
+/// failure after a run that did not stream records that it did not.
 #[tokio::test]
 async fn codegen_write_back_failure_after_a_streamed_run_records_streamed() -> anyhow::Result<()> {
     for streamed in [true, false] {
@@ -603,7 +605,7 @@ async fn codegen_write_back_failure_after_a_streamed_run_records_streamed() -> a
 }
 
 // ---------------------------------------------------------------------------
-// Row 4: a glob output that produces fewer files
+// A glob output that produces fewer files
 // ---------------------------------------------------------------------------
 
 /// Builds `GLOB_GEN` with `words`, then again with `next` on a new engine.
@@ -635,8 +637,9 @@ async fn gen_twice(
     Ok(e2)
 }
 
-/// A file heph wrote, unchanged, inside a current output and no longer
-/// produced, is deleted with its row.
+/// heph wrote a file, nobody changed it, and it lies inside a current output.
+/// When the target does not produce it any more, the write-back deletes the
+/// file and its row.
 #[tokio::test]
 async fn leftover_in_live_output_is_deleted() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -648,8 +651,8 @@ async fn leftover_in_live_output_is_deleted() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A leftover the user edited is kept; its row is dropped and, under a
-/// section line, it reads as `Modified`.
+/// The write-back keeps a leftover file that the user edited, and drops its
+/// row. Under a section line, the file reads as `Modified`.
 #[tokio::test]
 async fn edited_leftover_is_kept_and_modified() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -675,8 +678,8 @@ async fn edited_leftover_is_kept_and_modified() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The delete decision hashes the file fresh: bytes that changed behind an
-/// unchanged stat (same size, inode and mtime) are kept.
+/// Before it deletes a file, the write-back hashes the file again. So it keeps
+/// a file whose bytes changed while its stat (size, inode and mtime) did not.
 #[tokio::test]
 async fn leftover_deleted_only_after_fresh_hash() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -718,8 +721,8 @@ async fn leftover_deleted_only_after_fresh_hash() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An `imported` leftover is never deleted on its record (J5): the row is
-/// dropped and the file kept.
+/// The record of an `imported` leftover file is never a reason to delete the
+/// file: the row is dropped and the file kept.
 #[tokio::test]
 async fn imported_leftover_is_dropped_not_deleted() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -776,9 +779,9 @@ fn exists(ws: &Workspace, rel: &str) -> bool {
     ws.dir.path().join(rel).symlink_metadata().is_ok()
 }
 
-/// A package dropped from the install goes whole: its files, then the
-/// directories their deletion emptied, as `rsync --delete` did. The
-/// packages still produced are untouched.
+/// When the install drops a package, the write-back deletes the files of the
+/// package, then the directories that this emptied, like `rsync --delete`. It
+/// does not touch the packages that the target still produces.
 #[tokio::test]
 async fn dropped_package_dir_is_removed() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -795,9 +798,9 @@ async fn dropped_package_dir_is_removed() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Only a directory the deletion emptied goes: one still holding a file heph
-/// never wrote stays (with it), and an empty directory nothing was deleted
-/// from (a tool's cache) is never touched.
+/// The write-back removes a directory only when its own deletions emptied it. A
+/// directory that holds a file heph never wrote stays, with that file. An empty
+/// directory that lost no file, such as the cache of a tool, stays too.
 #[tokio::test]
 async fn emptied_dir_holding_a_foreign_file_is_kept() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -862,10 +865,10 @@ async fn glob_output_prunes_below_its_prefix_only() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Row 8, 9: renamed targets and the in-place guard
+// Renamed targets and the in-place guard
 // ---------------------------------------------------------------------------
 
-/// Row 8: a renamed target writing the same path takes the row over.
+/// A renamed target that writes the same path takes the row over.
 #[tokio::test]
 async fn renamed_target_takes_over_rows() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -898,7 +901,7 @@ target(
     )
 }
 
-/// Row 9: a target switched from `copy` to `in_place` refuses to rewrite a
+/// A target switched from `copy` to `in_place` refuses to rewrite a
 /// path recorded as its own `copy` output, and names `codegen keep`.
 #[tokio::test]
 async fn in_place_guard_refuses_own_recorded_path() -> anyhow::Result<()> {
@@ -920,8 +923,8 @@ async fn in_place_guard_refuses_own_recorded_path() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An `in_place` target leaves a path recorded for another target to its
-/// owner: skipped, not refused, not written.
+/// An `in_place` target skips a path recorded for another target. It does not
+/// write the path, and it does not fail.
 #[tokio::test]
 async fn in_place_guard_skips_other_targets_path() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -944,8 +947,9 @@ async fn in_place_guard_skips_other_targets_path() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The frozen check, symmetric with the guard, does not flag a copy-owned
-/// file an `in_place` target would have skipped.
+/// The frozen check follows the same rule as the in-place guard. It does not
+/// flag a file that a `copy` target owns, because an `in_place` target would
+/// skip that file.
 #[tokio::test]
 async fn frozen_check_skips_copy_owned_in_place() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -972,10 +976,10 @@ async fn frozen_check_skips_copy_owned_in_place() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Rows 12, 23, 25
+// Files that already exist, and the xattr
 // ---------------------------------------------------------------------------
 
-/// Row 12: the next write-back overwrites a hand edit and says so.
+/// The next write-back overwrites a hand edit and says so.
 #[tokio::test]
 async fn write_back_reports_overwritten_hand_edits() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1000,8 +1004,8 @@ async fn write_back_reports_overwritten_hand_edits() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Row 23: a `copy` output over a file that was already there (tracked
-/// source) overwrites it and records it.
+/// A `copy` output over a file that already exists (tracked source) overwrites
+/// the file and records it.
 #[tokio::test]
 async fn copy_over_tracked_file_recorded() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1014,7 +1018,8 @@ async fn copy_over_tracked_file_recorded() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Row 25: the write-back still sets the provenance xattr, for N-1.
+/// The write-back sets the provenance xattr, although no lookup reads it. An
+/// older heph does read it, so after a rollback it still excludes the file.
 #[tokio::test]
 async fn write_back_still_sets_xattr() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1040,7 +1045,7 @@ async fn write_back_still_sets_xattr() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Row 22: the db's creation
+// The creation of the db
 // ---------------------------------------------------------------------------
 
 /// A checkout that builds nothing `copy` has no db and no codegen dir; the
@@ -1111,8 +1116,8 @@ async fn first_write_back_creates_db_under_import_lock() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Two first commits racing on a checkout with no db: both find none, one
-/// creates it under the import lock, the other commits into it.
+/// Two first commits race on a checkout with no db. Both find no db, one
+/// creates it under the import lock, and the other commits into it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn write_back_and_import_create_db_once() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1207,8 +1212,9 @@ async fn shared_absolute_home_keys_db_by_root() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Checkout B creating its db in a shared `codegen/` that already holds A's
-/// renames onto B's own file: A's file and the directory are untouched.
+/// Checkout B creates its db in a shared `codegen/` that already holds the db of
+/// A. The rename targets B's own file, so A's file and the directory stay as
+/// they are.
 #[tokio::test]
 async fn shared_home_rename_never_replaces_codegen_dir() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
@@ -1250,8 +1256,9 @@ async fn shared_home_rename_never_replaces_codegen_dir() -> anyhow::Result<()> {
 // Concurrency
 // ---------------------------------------------------------------------------
 
-/// One path, two targets: B taking the row over means A's next write-back
-/// (which no longer produces the path) neither deletes B's file nor its row.
+/// Two targets write one path, and `//p:b` takes the row over from `//p:gen`.
+/// The next write-back of `//p:gen` does not produce the path. It deletes
+/// neither the file of `//p:b` nor its row.
 #[tokio::test]
 async fn two_targets_same_output_path() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1319,9 +1326,9 @@ async fn concurrent_write_backs_of_one_target_are_serialised() -> anyhow::Result
     Ok(())
 }
 
-/// Another process's write-back of `addr`, landed: `files` written and
-/// recorded, settled, as its step 4 leaves them. The caller holds the
-/// target's lock.
+/// The state after another process finished a write-back of `addr`: `files` are
+/// written, and their rows are recorded and settled. The caller holds the lock
+/// of the target.
 fn other_process_write_back(
     ws: &Workspace,
     engine: &Engine,
@@ -1365,11 +1372,13 @@ fn other_process_write_back(
     Ok(())
 }
 
-/// Write protocol step 2 reselects under the lock. P2 compares against a
-/// tree holding its own `a.txt` (skip) and no `b.txt` (write), then waits
-/// on the lock while P1 lands a whole other revision. Acting on its stale
-/// selection would write only `b.txt` and leave P1's `a.txt`: a mix of two
-/// revisions. Reselecting, it writes both.
+/// A write-back selects the files to write again once it holds the lock.
+///
+/// The run here first compares with a tree that has its own `a.txt` (skip) and
+/// no `b.txt` (write). Then it waits for the lock while another process writes
+/// a whole other revision. With the first selection it would write only
+/// `b.txt` and leave the other `a.txt`, which mixes two revisions. It selects
+/// again, so it writes both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interleaved_write_backs_write_one_complete_revision() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1392,7 +1401,7 @@ target(
     let e2 = ws.reopen()?;
     let p2 = tokio::spawn(async move { run_on(&e2, "//p:gen").await });
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(!p2.is_finished(), "P2 waits on the lock");
+    assert!(!p2.is_finished(), "the run waits on the lock");
     other_process_write_back(
         &ws,
         &ws.engine,
@@ -1417,9 +1426,9 @@ target(
     Ok(())
 }
 
-/// Two real processes, each with its own revision of the target, both
-/// planned against an empty tree: whichever goes second rewrites what the
-/// first landed, so the tree ends as one complete revision.
+/// Two engines each have their own revision of the target, and both select the
+/// files to write against an empty tree. The second one to take the lock
+/// rewrites what the first wrote, so the tree ends as one complete revision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interleaved_write_backs_of_two_revisions_end_complete() -> anyhow::Result<()> {
     let rev = |tag: &str| {
@@ -1588,7 +1597,7 @@ async fn settle_never_clears_seen_flag() -> anyhow::Result<()> {
 // Errors
 // ---------------------------------------------------------------------------
 
-/// A corrupt db is a loud error naming the file, never an empty index.
+/// A corrupt db is an error that names the file, never an empty index.
 #[tokio::test]
 async fn corrupt_index_errors_naming_file() -> anyhow::Result<()> {
     let ws = Workspace::new();

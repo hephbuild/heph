@@ -1,9 +1,10 @@
-//! The rows a failure ends with — where its log is, what became of its
-//! sandbox, what it kept and wrote back, and how to read its log — rendered
-//! once for both places that print them: the CI end-of-run box
-//! (`src/commands/errors.rs`) and the line backend's live failure block
-//! ([`CiProgressView`](crate::tui::CiProgressView)), so the two cannot word
-//! them differently.
+//! The rows a failure ends with: where its log is, what became of its
+//! sandbox, what it kept and wrote back, and how to read its log.
+//!
+//! Two places print them: the CI end-of-run box (`src/commands/errors.rs`)
+//! and the line backend's live failure block
+//! ([`CiProgressView`](crate::tui::CiProgressView)). Both render them here,
+//! so the two cannot word them differently.
 
 use hcore::events::{FixesData, LeftBehindData};
 
@@ -21,34 +22,34 @@ pub fn shell_quote(s: &str) -> std::borrow::Cow<'_, str> {
 /// What the rows end with ([`left_behind_rows_in`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogRow<'a> {
-    /// No `log:` row: a failure before the run has no log to name, or to say
-    /// none of.
+    /// No `log:` row. A failure before the run never had a log, so there is
+    /// nothing to name and nothing to call missing.
     Omit,
-    /// `log: heph log <addr>`, or `log: none kept` followed by why in
-    /// parentheses when the caller knows (PV-2).
+    /// `log: heph log <addr>`, or `log: none kept`, followed by why in
+    /// parentheses when the caller knows.
     Show(Option<&'a str>),
 }
 
 /// The rows, each indented two spaces and ending in a newline, in the box's
-/// order: `full log:`, an out-of-the-ordinary `sandbox:`, `outputs:`, a
-/// `failure_out not kept:`, the write-back, then `log:` last — the command
-/// that reads the log without its path, which an agent can run as-is
-/// (two-mode TUI I8), whenever the engine can open one; "none kept" when it
-/// cannot. A failure nobody asked the engine about points at `heph log` only
-/// beside `full log:`.
+/// order: `full log:`, an unusual `sandbox:`, `outputs:`,
+/// `failure_out not kept:`, the write-back, then `log:`.
 ///
-/// For a screen that may not show the paths into heph's home (the report
-/// after the TUI, I9) `paths` is false: no `full log:` row (the `log:` row
-/// names the command), and `outputs:` points at `heph inspect failure`
-/// instead of the slot's `out/`. A kept sandbox is named in both: the user
-/// asked for it. `log_row` says whether a `log:` row ends them, and why none
-/// was kept when that is known.
+/// The `log:` row gives the command that reads the log without its path, so
+/// an agent can run it as it is. It says "none kept" when the engine cannot
+/// open a log. When nobody asked the engine, the row appears only if a log
+/// was kept on disk.
+///
+/// `paths` is false for a screen that must not show the paths into heph's
+/// home, such as the report after the TUI. Then there is no `full log:` row
+/// (the `log:` row names the command), and `outputs:` points at
+/// `heph inspect failure` instead of the slot's `out/`. A kept sandbox is
+/// named either way, because the user asked for it. `log_row` says whether a
+/// `log:` row ends them, and why none was kept when that is known.
 ///
 /// What failed after the exit is read from `left` itself, so no caller can
-/// leave it out (U43): a row for why the `failure_out` was not kept, before
-/// the write-back's, and the write's error with it. A record's message never
-/// says them. `word` words each of those texts as the caller words error
-/// text (redacted, relative, escaped).
+/// leave it out: why the `failure_out` was not kept, and the error of the
+/// write-back. A record's message never says them. `word` words each of
+/// those texts as the caller words error text (redacted, relative, escaped).
 pub fn left_behind_rows_in(
     addr: &str,
     left: &LeftBehindData,
@@ -81,8 +82,8 @@ pub fn left_behind_rows_in(
     match (&left.fixes, fixes_detail.as_deref()) {
         (None, _) => {}
         // The write's error says why on the row itself, as the streamed
-        // line words it. Matched on the typed cause, never the reason's
-        // words (U44).
+        // line words it. This matches the typed cause, never the words of
+        // the reason, which can change.
         (
             Some(FixesData::NotWritten {
                 cause: Some(hcore::events::NotWrittenCause::WriteFailed),
@@ -118,8 +119,8 @@ pub fn left_behind_rows_in(
 }
 
 /// The kept `failure_out` matches, as the box's `outputs:` row and a
-/// streamed failure's `kept:` line name them: what was kept, then where —
-/// the slot's `out/` when `paths`, else the command that lists them
+/// streamed failure's `kept:` line name them: what was kept, then where.
+/// That is the slot's `out/` when `paths`, else the command that lists them
 /// (`report/ (1 file) · heph inspect failure //t`). `None` when the run kept
 /// none ([`LeftBehindData::outputs`]).
 pub fn kept_outputs(addr: &str, left: &LeftBehindData, paths: bool) -> Option<String> {
@@ -194,8 +195,8 @@ pub fn took_down_row(td: &hcore::events::TookDownData) -> Option<String> {
     Some(format!("took down: {named}"))
 }
 
-/// A path of more targets than this is elided in text (error-reporting U3,
-/// E3): eliding fewer would hide a single hop.
+/// A path of more targets than this is elided in text. Eliding a shorter one
+/// would hide a single hop at most.
 const PATH_SHOWN_WHOLE: usize = 5;
 
 /// A culprit's path in text: whole up to [`PATH_SHOWN_WHOLE`] targets, else
@@ -220,11 +221,11 @@ fn elide_path<S: AsRef<str>>(path: &[S]) -> String {
     }
 }
 
-/// The one elision rule, for text and for `--json`'s skipped records
-/// (U23): `(head, hidden, tail)`, where a path of more than
-/// [`PATH_SHOWN_WHOLE`] targets keeps the requested target and the first hop
-/// in `head` and the last two in `tail`, `hidden` counting the targets
-/// between. A shorter path is `(path, 0, [])`.
+/// The one elision rule, for text and for `--json`'s skipped records. It
+/// returns `(head, hidden, tail)`. A path of more than [`PATH_SHOWN_WHOLE`]
+/// targets keeps the requested target and the first hop in `head` and the
+/// last two in `tail`; `hidden` counts the targets between. A shorter path is
+/// `(path, 0, [])`.
 pub fn path_elision<T>(path: &[T]) -> (&[T], usize, &[T]) {
     if path.len() > PATH_SHOWN_WHOLE
         && let (Some(head), Some(tail)) = (path.get(..2), path.get(path.len().saturating_sub(2)..))
@@ -234,10 +235,10 @@ pub fn path_elision<T>(path: &[T]) -> (&[T], usize, &[T]) {
     (path, 0, &[])
 }
 
-/// The rows a culprit's box prints for how the request reached it, from its
-/// `path` (from a requested target to the culprit, inclusive; for a source
-/// file that did not evaluate, to the address that led into it), each
-/// ending in a newline and without indentation:
+/// The rows a culprit's box prints for how the request reached it, each
+/// ending in a newline and without indentation. `path` goes from a requested
+/// target to the culprit, inclusive. For a source file that did not
+/// evaluate, it ends at the address that led into the file.
 /// - `reached by: //a:root → //b:x → //c:y`, elided as [`elide_path`] does;
 ///   none when the culprit was itself requested (a path of one);
 /// - for a `file` culprit, the edge into it: `evaluated while looking up
@@ -273,10 +274,9 @@ pub fn log_readable(left: &LeftBehindData) -> bool {
     left.log_readable.unwrap_or(left.log_path.is_some())
 }
 
-/// What a failure box prints of a log tail (error-reporting D6.1, D6.1b),
-/// decided here once for the three boxes (the report after the TUI, the line
-/// backend's live block, the CI end-of-run box), so they cannot word it, or
-/// count it, differently.
+/// What a failure box prints of a log tail. It is decided here once for the
+/// three boxes (the report after the TUI, the line backend's live block, the
+/// CI end-of-run box), so they cannot word it or count it differently.
 #[derive(Debug, PartialEq, Eq)]
 pub struct TailRows<'a> {
     /// The row printed before the tail's lines, or in their place: the
@@ -301,20 +301,17 @@ pub fn log_line_count(text: &str, start_line: usize) -> usize {
 /// What a box shows of the tail `text` of `addr`'s log, whose first line is
 /// line `start_line` of the log, showing at most `max_lines` of it.
 ///
-/// The log has N lines: those before the tail (`start_line - 1`) plus the
-/// tail's own (no total is carried; the tail's start says the rest). A run
-/// that wrote nothing has no tail to pass (its log is 0 bytes long, and no
-/// reader hands one out: RUN-19), so nothing here says so.
+/// A run that wrote nothing has no tail to pass: its log is 0 bytes long, and
+/// no reader returns a tail for it. So nothing here handles that case.
 /// - `streamed` (its output reached a terminal while it ran, so the user saw
 ///   it there) and `readable` (`heph log` can open the log): the pointer
 ///   `(output not shown here: N lines · heph log //t)` and no line of the
-///   tail (U5).
-/// - Otherwise, a streamed tail whose log cannot be opened included (U26: a
-///   pointer with no command to follow would leave nothing to read), the
-///   tail's last `max_lines` lines, after an
+///   tail. N is [`log_line_count`].
+/// - Otherwise: the tail's last `max_lines` lines, after an
 ///   `… N earlier lines` row when the log has lines before them. The row
 ///   names no command: the box's own `log:` / `full log:` row does, and
-///   says when there is none.
+///   says when there is none. A streamed tail whose log cannot be opened is
+///   shown too, because a pointer to it would leave nothing to read.
 pub fn tail_rows<'a>(
     addr: &str,
     text: &'a str,
@@ -374,22 +371,21 @@ fn push_full_list(out: &mut String, more: usize, where_: &str) {
     }
 }
 
-/// A failed `in_place` run's write-back (D20): the files it changed and how
-/// to undo that, or why it changed nothing. A write-back that matched the
+/// The rows of a failed `in_place` run's write-back: the files it changed and
+/// how to undo that, or why it changed nothing. A write-back that matched the
 /// tree already says nothing.
 ///
 /// The restore hint runs git in the root the fixes were written under (`-C`),
-/// since the paths are workspace-relative and the user's cwd may be anywhere,
-/// and with `--literal-pathspecs`, since git reads a pathspec as a glob:
+/// since the paths are workspace-relative and the user's cwd may be anywhere.
+/// It passes `--literal-pathspecs`, since git reads a pathspec as a glob:
 /// `web/[id].ts` would also revert `web/i.ts`. It restores the index version,
-/// so it says that uncommitted edits to those files go with it.
+/// so it says that uncommitted edits to those files are lost.
 ///
-/// The write-back's rows. `inspect` is the failure's address on a screen
-/// that names no path into heph's home (I9): the slot's fixes list is then
-/// named by the command that prints it, never by its path. `head_indent`
-/// starts the first row: the box's two spaces, or nothing when the rows
-/// follow a streamed failure's `✗ <addr> · ` (U43). The rows under it keep
-/// their indent.
+/// `inspect` is the failure's address on a screen that names no path into
+/// heph's home. The slot's fixes list is then named by the command that
+/// prints it, never by its path. `head_indent` starts the first row: the
+/// box's two spaces, or nothing when the rows follow a streamed failure's
+/// `✗ <addr> · `. The rows under it keep their indent.
 pub fn fixes_rows(out: &mut String, head_indent: &str, fixes: &FixesData, inspect: Option<&str>) {
     const RESTORE: &str =
         "  restore with (takes the index version; uncommitted edits to these files are lost):\n";
@@ -410,7 +406,7 @@ pub fn fixes_rows(out: &mut String, head_indent: &str, fixes: &FixesData, inspec
             for p in paths.iter().take(FIXES_SHOWN) {
                 out.push_str(&format!("    {}\n", crate::tui::text::clean_inline(p)));
             }
-            // A record names the first paths and counts the rest (I8).
+            // A record names the first paths and counts the rest.
             let more = paths.len().saturating_sub(FIXES_SHOWN)
                 + usize::try_from(*paths_more).unwrap_or(usize::MAX);
             // A path a terminal cannot show as typed goes through the list
@@ -495,7 +491,7 @@ mod tests {
         reached_by_rows(&path, false)
     }
 
-    /// U3: a culprit that was itself requested has no `reached by:` row.
+    /// A culprit that was itself requested has no `reached by:` row.
     #[test]
     fn elide_path_1_targets() {
         assert!(reached(1).is_empty());
@@ -540,8 +536,9 @@ mod tests {
         );
     }
 
-    /// U2: a file culprit's path ends at the address that led into it; the
-    /// row names that edge, and `reached by:` stops at its declarer.
+    /// A file culprit's path ends at the address that led into it. The
+    /// `evaluated while` row names that edge, and `reached by:` stops at the
+    /// target that declares the dependency.
     #[test]
     fn file_culprit_rows_name_the_edge_into_the_file() {
         let path = ["//a:root", "//b:x", "//c:y", "//d:t"];
@@ -589,18 +586,18 @@ mod tests {
         );
     }
 
-    /// D6.1's tail rows, each case: the pointer of a streamed tail, with N
-    /// counted from the tail's start and its own lines; the earlier-lines
-    /// row for a tail that starts past line 1 and for lines `max_lines`
-    /// leaves out; none for a whole log; the address quoted as a shell word;
-    /// a streamed tail whose log `heph log` cannot open shown, not pointed
-    /// at (U26).
+    /// Each case of the tail's rows:
+    /// - a streamed tail gets the pointer, with N counted from the tail's
+    ///   start and its own lines, and the address quoted as a shell word;
+    /// - a tail that starts past line 1, or that `max_lines` cuts, gets the
+    ///   earlier-lines row; a whole log gets none;
+    /// - a streamed tail whose log `heph log` cannot open is shown.
     #[test]
     fn tail_rows_pointer_and_earlier_lines() {
         let rows =
             |text, start, streamed, max| tail_rows("//p:t", text, start, streamed, true, max);
 
-        // U26: no log to read, so no pointer: the streamed tail is shown.
+        // No log to read, so no pointer: the streamed tail is shown.
         let r = tail_rows("//p:t", "a\nb\n", 999, true, false, 1000);
         assert_eq!(r.note.as_deref(), Some("… 998 earlier lines"));
         assert_eq!((r.shown, r.first_line), ("a\nb\n", 999));

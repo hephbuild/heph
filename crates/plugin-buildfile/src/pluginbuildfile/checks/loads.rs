@@ -1,14 +1,15 @@
-//! The parse-only `load()` walk behind `build-lint-check` (invariant I8).
+//! The parse-only `load()` walk behind `build-lint-check`.
 //!
 //! It parses a package's BUILD files and everything they `load()`,
 //! transitively, without evaluating any of them, and resolves every edge
 //! through evaluation's own resolver ([`resolve_load`]). The provider runs it
-//! once per check target `get` (so three times per package when all three
-//! checks resolve) and hands the edges to the lint driver in its def, so the
-//! driver never resolves a load: the sandbox stages read-only inputs as
-//! symlinked subtrees, which [`find_build_files`](super::super::run_file::find_build_files)
-//! skips, so resolving again there would give a different answer from the
-//! same code.
+//! once per check target `get`, so three times per package when all three
+//! checks resolve.
+//!
+//! The provider gives the edges to the lint driver in its def, and the driver
+//! never resolves a load. The sandbox stages read-only inputs as symlinked
+//! subtrees, which [`find_build_files`](super::super::run_file::find_build_files)
+//! skips. The same resolver would give a different answer there.
 //!
 //! A walk is not cached: each one stats its files and resolves its edges
 //! again. Only what a parse gave is shared between walks ([`ParsedLoads`]).
@@ -73,10 +74,10 @@ pub(crate) struct WalkedFile {
     /// Each distinct `load()` string in the file, literally as written, and
     /// what it resolved to.
     pub loads: BTreeMap<String, LoadEdge>,
-    /// The path is a symbolic link. A linked file is never owned (I1): its
-    /// target may be outside the workspace, or the same physical file as
-    /// another package's, so neither formatting it nor reporting it is any
-    /// one package's. It is still read, and its interface still used.
+    /// The path is a symbolic link. No package owns a linked file, so none
+    /// formats it or reports it: its target may be outside the workspace, or
+    /// be a file of another package. It is still read, and its interface is
+    /// still used.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub symlink: bool,
 }
@@ -99,12 +100,14 @@ impl LoadWalk {
         self.files.keys().map(String::as_str)
     }
 
-    /// The files the package owns (I1): those evaluated in the package itself,
-    /// i.e. held by its directory. That is its BUILD files (`*.BUILD` helpers
-    /// included) and any file of its own directory it loads, never a file it
-    /// only loads from another package. A file of this directory the package
-    /// does not load is not reached, so not owned by anyone (E1); nor is a
-    /// symlinked file ([`WalkedFile::symlink`]).
+    /// The files the package owns: those evaluated in the package itself,
+    /// because its directory holds them. They are its BUILD files (`*.BUILD`
+    /// helpers included) and any file of its own directory that it loads. A
+    /// file it loads from another package is not one of them.
+    ///
+    /// The walk does not reach a file of this directory that the package does
+    /// not load, so no package owns that file. No package owns a symlinked file
+    /// either ([`WalkedFile::symlink`]).
     pub(crate) fn owned(&self) -> impl Iterator<Item = &str> {
         self.files
             .iter()
@@ -121,9 +124,9 @@ impl LoadWalk {
     /// interfaces exist before it is checked. Deterministic: roots are taken
     /// in path order and each file's loads in load-string order.
     ///
-    /// Fails on an edge naming a file the walk did not record, and on a
-    /// cycle, neither of which [`walk_package`] produces; a walk read back from
-    /// a def is checked rather than trusted.
+    /// Fails on an edge naming a file the walk did not record, and on a cycle.
+    /// [`walk_package`] produces neither, but a walk read back from a def is
+    /// not trusted.
     pub(crate) fn dependency_order(&self) -> anyhow::Result<Vec<&str>> {
         fn visit<'a>(
             walk: &'a LoadWalk,
@@ -164,7 +167,7 @@ impl LoadWalk {
     }
 }
 
-/// The ownership rule (I1): `pkg` owns `file` exactly when the file is
+/// The ownership rule: `pkg` owns `file` exactly when the file is
 /// evaluated in `pkg`, which [`resolve_load`] decides from the directory
 /// holding it, and is not a symlink.
 pub(crate) fn owns(pkg: &str, file: &WalkedFile) -> bool {
@@ -175,14 +178,14 @@ pub(crate) fn owns(pkg: &str, file: &WalkedFile) -> bool {
 /// file that many packages load is parsed once and not once per walk.
 ///
 /// Every walk still stats the file, and an entry counts only while its stamp
-/// is the file's ([`hwalk::settled_stamp`]), so an edit is seen by the next
-/// walk; a file changed in the last two seconds is parsed by every walk. One
+/// is the file's ([`hwalk::settled_stamp`]), so the next walk sees an edit.
+/// Every walk parses a file that changed in the last two seconds. There is one
 /// entry per path, replaced when the file changes. A file that does not parse
-/// leaves none, so its error is raised every time.
+/// leaves no entry, so its error is raised every time.
 ///
-/// Reading the file and comparing its bytes instead would trust no timestamp,
-/// but opening one file from every core at once costs macOS more than the
-/// small files' parses do.
+/// A comparison of the file's bytes would not depend on a timestamp. But on
+/// macOS, opening one file from every core at once costs more than parsing
+/// these small files.
 #[derive(Debug, Default)]
 pub(crate) struct ParsedLoads {
     files: Mutex<HashMap<PathBuf, FileLoads>>,
@@ -199,8 +202,9 @@ pub(crate) struct ParsedLoads {
 type FileLoads = (FileStamp, Arc<[String]>);
 
 impl ParsedLoads {
-    /// Shared parses an hour from now, when every file a test wrote is
-    /// settled and so is shared: the harder case for seeing an edit.
+    /// Shared parses with the clock one hour ahead, so every file a test wrote
+    /// is settled and its parse is shared. That is the harder case for seeing
+    /// an edit.
     #[cfg(test)]
     pub(crate) fn settled() -> Self {
         Self {
@@ -249,10 +253,10 @@ impl ParsedLoads {
 /// `parsed` only saves parsing a text again; the walk is the same without it.
 ///
 /// A package directory with no BUILD file, or a `pkg` escaping the workspace,
-/// walks to nothing, as evaluation finds no targets there. Every error
-/// evaluation would raise on a load, the walk raises with the same text:
-/// the resolver's, a parse error, or a `load() cycle`. Symbols are not
-/// checked; nothing is evaluated.
+/// walks to nothing, as evaluation finds no targets there. The walk raises
+/// every error that evaluation would raise on a load, with the same text: the
+/// resolver's error, a parse error, or a `load() cycle`. Symbols are not
+/// checked, because nothing is evaluated.
 pub(crate) fn walk_package(
     root: &Path,
     walker: &CachedWalker,
@@ -284,8 +288,8 @@ pub(crate) fn walk_package(
         done_dirs: HashSet::new(),
         in_flight: HashSet::new(),
     };
-    // Seeded as evaluation seeds it: the package directory itself is on the
-    // chain, so a load back into it is the same cycle evaluation reports.
+    // As in evaluation, the package directory itself is on the chain. A load
+    // back into it is then the same cycle that evaluation reports.
     walker_state.visit_dir(&dir, pkg, &files)?;
     Ok(walk)
 }

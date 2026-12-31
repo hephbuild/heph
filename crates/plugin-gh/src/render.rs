@@ -1,62 +1,59 @@
 //! Markdown renderers for the GitHub Actions hook.
 //!
-//! Two renderers, not one, because the live comment and the final step summary
-//! are different products (see `docs/GHA_REPORTING.md` §2):
+//! There are two renderers because the live comment and the final step summary
+//! answer different questions (further reading: `docs/GHA_REPORTING.md`):
 //!
 //! - [`render_live`] answers *pass? stuck? how long? is it mine?* for someone
-//!   glancing at a PR comment on a phone. ≤8 lines, failures first, no wide
-//!   tables, and it self-dates so a stale comment is distinguishable from a slow
-//!   build.
+//!   who reads a PR comment on a phone. It is short, puts failures first and has
+//!   no wide tables. It shows its own update time, so a reader can tell a stale
+//!   comment from a slow build.
 //! - [`render_final`] answers *what broke and why, how long, what did cache do*
 //!   for someone debugging a red build, and for an agent deciding what to do
 //!   next.
 //!
-//! Reusing one renderer for both is what made the old summary ship a
-//! "slow targets" table that was structurally near-empty: it reported
-//! *currently-running* targets at the moment everything had finished.
+//! One renderer for both would list the *currently running* targets in the final
+//! summary, when almost nothing is running.
 //!
 //! # Byte budgets
 //!
 //! Every render takes a **byte budget** and is guaranteed not to exceed it.
-//! This is a correctness requirement, not tidiness: GitHub caps an issue comment
-//! at 65,536 characters, and over that it answers 422 — which the old code
-//! turned into a `tracing::warn!` nobody reads, leaving the comment frozen at its
-//! last good body for the rest of the job. It broke exactly when the report
-//! mattered most, because the thing that blew the budget was having many
-//! failures.
+//! GitHub caps an issue comment at 65,536 characters and answers 422 to a longer
+//! one. The comment would then keep its last good body for the rest of the job.
+//! That would happen when the report matters most, because many failures make
+//! the body long.
 //!
-//! Row *counts* are not a budget: a failure message is
-//! `format!("{e:#}")` over an anyhow chain, which is the whole cause chain on one
-//! line, unbounded in width. So every variable-length field is capped in
-//! characters, sections are emitted in priority order, and anything dropped says
-//! so.
+//! A limit on the number of rows is not enough. A failure message is
+//! `format!("{e:#}")` over an anyhow chain: the whole cause chain on one line,
+//! with no limit on its width. So every variable-length field is capped in
+//! characters, sections are emitted in priority order, and the output says when
+//! something was dropped.
 
 use crate::tally::{Counters, RootFailure, Tally};
 
 /// GitHub's hard cap on an issue-comment body.
 pub(crate) const COMMENT_LIMIT: usize = 65_536;
 
-/// GitHub's hard cap on `$GITHUB_STEP_SUMMARY`. Rendered with headroom.
+/// Budget for `$GITHUB_STEP_SUMMARY`, a little below GitHub's hard cap of 1 MiB.
 pub(crate) const SUMMARY_BUDGET: usize = 900 * 1024;
 
 /// Budget for **one step's section** of the shared comment.
 ///
-/// A job's comment holds two blocks — the PR's CI and its merge-queue run —
-/// each with a section per heph step, all concatenated by `assemble_body`,
-/// plus the headings and hidden markers. Budgeting a single section at the full
-/// comment limit would let one step consume the whole body and 422 the next; an
-/// eighth leaves room for three steps in each block and the markers.
+/// A job's comment holds two blocks: the PR's CI and its merge-queue run. Each
+/// has a section per heph step. `assemble_body` concatenates them all, plus the
+/// headings and hidden markers. If one section could use the full comment limit,
+/// the next step's section would make GitHub answer 422. An eighth leaves room
+/// for three steps in each block and the markers.
 pub(crate) const LIVE_SECTION_BUDGET: usize = COMMENT_LIMIT / 8;
 
 /// Longest single failure message rendered. The full text is in the job log and
-/// the JSON document; the report is an index, not a transcript.
+/// the JSON document.
 const MAX_MSG_CHARS: usize = 200;
 
 /// `99.9%`, or `n/a` when there is no rate.
 ///
-/// Never `100.0%` while anything missed, nor `0.0%` while anything hit: 26,921
-/// hits and 3 misses round to `100.0%`, which reads as "nothing to look at"
-/// next to a misses count that says otherwise. Those clamp to `99.9%` / `0.1%`.
+/// Never `100.0%` while anything missed, nor `0.0%` while anything hit. For
+/// example, 26,921 hits and 3 misses round to `100.0%`, which contradicts the
+/// misses count beside it. Those clamp to `99.9%` / `0.1%`.
 fn fmt_rate(rate: Option<f64>) -> String {
     rate.map_or_else(
         || "n/a".to_string(),
@@ -74,9 +71,9 @@ fn fmt_rate(rate: Option<f64>) -> String {
     )
 }
 
-/// `N hits (L local, R remote) · X% hit rate` — the one spelling of the hit
-/// summary, shared by the all-cached line and the summary table's cache row
-/// so a single pattern reads both.
+/// The hit summary: `N hits (L local, R remote) · X% hit rate`. The all-cached
+/// line and the summary table's cache row share it, so a single pattern reads
+/// both.
 fn fmt_hits(c: &Counters) -> String {
     format!(
         "{} hits ({} local, {} remote) · {} hit rate",
@@ -90,24 +87,24 @@ fn fmt_hits(c: &Counters) -> String {
 /// Longest addr rendered inline.
 const MAX_ADDR_CHARS: usize = 128;
 
-/// Live view: sample sizes. Small on purpose — on a phone the count is the
-/// signal and the rows are the illustration.
+/// Live view: sample sizes. They are small because the comment is read on a
+/// phone. The count beside the rows gives the total.
 const LIVE_RUNNING_ROWS: usize = 6;
 const LIVE_LOCK_ROWS: usize = 3;
 const LIVE_ROOT_ROWS: usize = 5;
-/// Log-tail bytes shown live, per listed root. No line cap: the engine already
-/// applied `--log-lines`, and a second, smaller cap here is what left the comment
-/// showing five lines that rarely reached the error. Five roots at this cap
-/// would take 10 KiB, more than the 8 KiB [`LIVE_SECTION_BUDGET`]; a root whose
-/// tail does not fit is still listed, without it.
+/// Log-tail bytes shown live, per listed root. There is no line cap: the engine
+/// already applied `--log-lines`, and a second, smaller cap here would often cut
+/// off the error. Five roots at this cap would take 10 KiB, more than the 8 KiB
+/// [`LIVE_SECTION_BUDGET`]. A root whose tail does not fit is still listed,
+/// without it.
 const LIVE_LOG_BYTES: usize = 2 * 1024;
 
 /// Final view: table sizes.
 const FINAL_SLOWEST_ROWS: usize = 20;
 const FINAL_PKG_ROWS: usize = 15;
-/// Log-tail budget in the final report: generous, since the summary has ~900 KiB
-/// and this is what the reader came for — but still bounded, because the tail is
-/// attacker-shaped data (it is whatever the target printed).
+/// Log-tail budget in the final report. It is larger than the live one, since
+/// the summary has ~900 KiB and the log is what the reader needs. It is still
+/// bounded, because the tail is untrusted: it is whatever the target printed.
 const FINAL_LOG_BYTES: usize = 8 * 1024;
 
 /// A `String` that will not grow past a byte budget.
@@ -159,10 +156,9 @@ impl Budgeted {
 /// Truncate to at most `max` characters, on a character boundary, with an
 /// ellipsis when anything was dropped.
 ///
-/// Character-counting rather than byte-slicing is required, not stylistic: an
-/// addr or an error message can contain multi-byte UTF-8, and a byte-index slice
-/// through one is a panic. The workspace also denies raw string slicing for
-/// exactly this reason.
+/// It counts characters and does not slice by bytes: an addr or an error message
+/// can contain multi-byte UTF-8, and a byte-index slice through a character
+/// panics.
 pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -186,15 +182,14 @@ pub(crate) fn addr_cell(addr: &str) -> String {
     truncate_chars(addr, MAX_ADDR_CHARS)
 }
 
-/// `58s`, `4m12s`, `1h04m`, `2d03h` — heph's one duration format
-/// ([`hcore::units::human_duration`]), so the job summary reads like the TUI.
+/// A duration as `58s`, `4m12s`, `1h04m` or `2d03h`. This is
+/// [`hcore::units::human_duration`], the format the TUI uses.
 pub(crate) fn fmt_duration(ms: u64) -> String {
     hcore::units::human_duration(std::time::Duration::from_millis(ms))
 }
 
-/// `1,412` — thousands separators ([`hcore::units::thousands`]), because the
-/// difference between 4117 and 41171 is not scannable at a glance and these
-/// numbers are read at a glance.
+/// A count with thousands separators ([`hcore::units::thousands`]), as `1,412`.
+/// Without them, 4117 and 41171 are easy to confuse.
 fn fmt_count(n: usize) -> String {
     hcore::units::thousands(n)
 }
@@ -205,8 +200,8 @@ const PROGRESS_CELLS: usize = 20;
 /// secondary.
 const UPLOAD_CELLS: usize = 10;
 
-/// A progress bar of `cells` cells. Unicode blocks rather than an image: a
-/// badge would be an external HTTP dependency inside a build report.
+/// A progress bar of `cells` cells. It uses Unicode blocks because an image
+/// would make the build report depend on an external HTTP server.
 fn progress_bar(done: usize, total: usize, cells: usize) -> String {
     if total == 0 {
         return "░".repeat(cells);
@@ -223,9 +218,9 @@ fn progress_bar(done: usize, total: usize, cells: usize) -> String {
 
 /// `updated 14:02:11Z`, quantized to 5-second granularity.
 ///
-/// Quantization is what makes unchanged-body suppression possible at all: an
-/// unquantized clock changes every render, so every timer tick would PATCH even
-/// when nothing about the build changed.
+/// An unchanged body is not sent again. An exact clock would change on every
+/// render, so every timer tick would PATCH even when nothing about the build
+/// changed.
 pub(crate) fn fmt_clock(unix_ms: u64) -> String {
     let secs = (unix_ms / 1000) / 5 * 5;
     let h = (secs / 3600) % 24;
@@ -260,13 +255,12 @@ fn counts_line(t: &Tally, c: &Counters) -> String {
     )
 }
 
-/// Render the **live** view — the sticky PR comment while the build runs.
+/// Render the **live** view: the sticky PR comment while the build runs.
 ///
-/// Ordering is most-alarming-first: failures come above the counts, because they
-/// are the reason anyone opens the comment. Only *root* failures are listed;
-/// collateral is a number. At 20k targets one broken leaf can block thousands of
-/// targets, and rendering a row each would push the actual cause off the bottom
-/// of a phone screen.
+/// Failures come above the counts, because they are why people open the comment.
+/// Only *root* failures are listed; collateral is a number. At 20k targets one
+/// broken leaf can block thousands of targets, and a row for each would push the
+/// actual cause off a phone screen.
 pub(crate) fn render_live(t: &Tally, ctx: &RenderCtx<'_>, budget: usize) -> String {
     let mut b = Budgeted::new(budget);
     let c = t.counters();
@@ -300,14 +294,13 @@ pub(crate) fn render_live(t: &Tally, ctx: &RenderCtx<'_>, budget: usize) -> Stri
     };
     b.push(&status);
 
-    // Failures first.
     if c.roots_total > 0 {
         push_live_failures(&mut b, t, &c);
     }
 
-    // The general tracking first: the counts and, while the build runs, the
-    // bar under them. What lets a reader dig in (scratch contention, waits,
-    // what is running) comes after.
+    // The overall progress comes before the details: the counts and, while the
+    // build runs, the bar under them. Scratch contention, waits and what is
+    // running come after.
     b.push(&counts_line(t, &c));
 
     // The comment's last write renders the closed tally. The bar, the
@@ -397,9 +390,9 @@ fn push_live_failures(b: &mut Budgeted, t: &Tally, c: &Counters) {
             one_line(&r.message, MAX_MSG_CHARS)
         );
         let mut tail_md = String::new();
-        // Every listed root carries its log tail: the message is an index, the
-        // log is what lets a reader start diagnosing from the PR. The first is
-        // open; the rest are collapsed so the comment still reads on a phone.
+        // Every listed root carries its log tail, so a reader can start to
+        // diagnose from the PR. The first is open. The rest are collapsed so the
+        // comment stays readable on a phone.
         if let Some(tail) = live_log_tail(r) {
             let block = code_block(&tail);
             if i == 0 {
@@ -465,14 +458,14 @@ fn final_log_tail(r: &RootFailure) -> Option<String> {
 
 /// The last whole lines of `text`, in order, stopping before `max_bytes`.
 ///
-/// The byte cap is load-bearing: the engine caps the tail in lines, and one line
+/// The byte cap is necessary: the engine caps the tail in lines, and one line
 /// of a minified bundle, a base64 blob, or a stack trace with a huge inline value
-/// can be megabytes by itself. Whole lines only, so nothing is cut mid-line.
+/// can be megabytes by itself.
 fn bounded_tail(text: &str, max_bytes: usize) -> Option<String> {
     let mut kept: Vec<&str> = Vec::new();
     let mut bytes = 0usize;
-    // Walk backwards so the *end* of the log survives — that is where the error
-    // is — then restore order.
+    // Walk backwards to keep the *end* of the log, where the error is. Then
+    // restore the order.
     for line in text.lines().rev() {
         let cost = line.len().saturating_add(1);
         if bytes.saturating_add(cost) > max_bytes {
@@ -514,18 +507,17 @@ fn pkg_rollup(r: &crate::tally::RootFailure, limit: usize) -> String {
     s
 }
 
-/// Most scratch caches named in any one report section. A workspace with more
-/// than a handful of distinct caches is unusual; the worst offenders sort first.
+/// Most scratch caches named in any one report section. Few workspaces have more
+/// distinct caches than this, and the caches with the longest waits sort first.
 const SCRATCH_ROWS: usize = 5;
 
 /// Which caches cost this run time.
 ///
-/// Otherwise invisible in a report: a per-cache wait total is what tells someone
-/// their `access = "exclusive"` is the bottleneck, and it is not derivable from
-/// anything else in the summary.
+/// The wait total per cache tells a reader that `access = "exclusive"` is the
+/// bottleneck. Nothing else in the summary shows it.
 ///
-/// Capped like every other list here — `Budgeted` is a fixed budget shared with
-/// the failure and lock-wait sections.
+/// The list is capped because the failure and lock-wait sections share the same
+/// fixed budget.
 fn push_scratch(b: &mut Budgeted, t: &Tally) {
     if t.scratch_disabled() {
         b.push(
@@ -553,8 +545,8 @@ fn push_scratch(b: &mut Budgeted, t: &Tally) {
     if waits.is_empty() {
         return;
     }
-    // Collapsed: something to dig into, not to read at first glance. The
-    // summary carries the totals over every cache, the rows only the worst.
+    // Collapsed, because it is a detail. The summary line carries the totals over
+    // every cache, the rows only the worst.
     let total_ms = waits
         .iter()
         .fold(0u64, |acc, (_, _, ms)| acc.saturating_add(*ms));
@@ -631,8 +623,8 @@ fn push_running_longest(b: &mut Budgeted, t: &Tally, ctx: &RenderCtx<'_>) {
     if rows.is_empty() {
         return;
     }
-    // The count is the honest signal; the rows are a sample. At 20k targets
-    // "218 over 30s" is the fact — listing 218 is not an option.
+    // The rows are a sample, so the summary line gives the full count. At 20k
+    // targets there can be hundreds of them.
     b.push(&format!(
         "\n<details><summary>Running longest ({} of {} over {})</summary>\n\n\
          | target | phase | for |\n| --- | --- | --- |\n",
@@ -654,11 +646,11 @@ fn push_running_longest(b: &mut Budgeted, t: &Tally, ctx: &RenderCtx<'_>) {
     b.push("\n</details>\n");
 }
 
-/// Render the **final** view — written once to `$GITHUB_STEP_SUMMARY`.
+/// Render the **final** view, written once to `$GITHUB_STEP_SUMMARY`.
 ///
-/// Not the live view at `t = end`: it reports what *happened* (durations, cache
-/// outcome, what broke) rather than what is *happening* (currently-running
-/// targets, which at close is by definition almost nothing).
+/// It reports what *happened*: durations, cache outcome, what broke. It does not
+/// list the running targets as the live view does, because almost nothing runs
+/// when the build closes.
 pub(crate) fn render_final(t: &Tally, ctx: &RenderCtx<'_>, budget: usize) -> String {
     let mut b = Budgeted::new(budget);
     let c = t.counters();
@@ -688,7 +680,7 @@ pub(crate) fn render_final(t: &Tally, ctx: &RenderCtx<'_>, budget: usize) -> Str
         b.push(&alert);
         push_final_failures(&mut b, t, &c);
     } else if c.executed == 0 && c.cached() > 0 {
-        // All-cached: one line earns the whole report.
+        // All cached: the heading and one line are the whole report.
         b.push(&format!(
             "## ✅ {} — {} · {}/{} targets, nothing executed\n\n",
             ctx.heading,
@@ -709,9 +701,8 @@ pub(crate) fn render_final(t: &Tally, ctx: &RenderCtx<'_>, budget: usize) -> Str
 
     push_summary_table(&mut b, t, &c);
     push_zero_hit_diagnosis(&mut b, t, &c);
-    // On the final summary as well as the live comment: the job summary is what
-    // people actually read after the fact, and "why was this slow?" is a
-    // question asked at the end, not during.
+    // On the final summary as well as the live comment: people read the job
+    // summary when they ask why a finished build was slow.
     push_scratch(&mut b, t);
     push_slowest(&mut b, t);
     push_miss_rollup(&mut b, t, &c);
@@ -764,17 +755,16 @@ fn push_summary_table(b: &mut Budgeted, t: &Tally, c: &Counters) {
 
 /// The "why did I get no cache hits" sentence.
 ///
-/// Deliberately prose naming the dominant cause rather than a number: `0 cached`
-/// sends someone to Slack. The precise reason needs `MissReason` on the miss
-/// events (`docs/GHA_REPORTING.md` §7.2); until then this says what *is* known
-/// and points at the command that answers the rest.
+/// It is a sentence because the number `0 cached` alone does not tell the reader
+/// what to do next. The miss events carry no reason for the miss, so this says
+/// what *is* known and points at the command that answers the rest.
 fn push_zero_hit_diagnosis(b: &mut Budgeted, t: &Tally, c: &Counters) {
     if c.cached() > 0 || c.misses() == 0 {
         return;
     }
     // Under `--no-scratch` a total miss is the *requested* outcome, not a
-    // symptom. Sending someone to `inspect hashin` for it would be a wild goose
-    // chase — the flag implies a rebuild, so nothing consulted the cache.
+    // symptom. The flag implies a rebuild, so nothing consulted the cache and
+    // `inspect hashin` would show nothing useful.
     if t.scratch_disabled() {
         b.push(&format!(
             "\n> [!NOTE]\n> **0 of {} targets hit cache** — this run used \
@@ -809,9 +799,9 @@ fn push_final_failures(b: &mut Budgeted, t: &Tally, c: &Counters) {
             s.push_str(&format!("{}\n\n", meta.join(" · ")));
         }
         s.push_str(&format!("{}\n\n", one_line(&r.message, MAX_MSG_CHARS)));
-        // The log tail is the whole product of a failure report — the message is
-        // an index, this is what actually says what went wrong. Bounded in bytes:
-        // one line of a minified bundle can be megabytes on its own.
+        // The log tail is the part of a failure report that says what went wrong.
+        // Bounded in bytes: one line of a minified bundle can be megabytes on
+        // its own.
         if let Some(tail) = final_log_tail(r) {
             s.push_str(&code_block(&tail));
             s.push('\n');
@@ -867,9 +857,8 @@ fn push_miss_rollup(b: &mut Budgeted, t: &Tally, c: &Counters) {
     if rows.is_empty() {
         return;
     }
-    // At 20k targets a per-target miss list is unreadable, and the interesting
-    // fact — that the misses are concentrated in a couple of packages — only
-    // exists at the package level.
+    // At 20k targets a per-target miss list is unreadable. It would also hide
+    // the useful fact: which few packages have most of the misses.
     b.push(&format!(
         "<details><summary>Cache misses by package ({} across {} packages)</summary>\n\n\
          | package | misses |\n| --- | --- |\n",
@@ -990,8 +979,8 @@ mod tests {
 
     #[test]
     fn live_view_at_20k_targets_stays_small() {
-        // The whole point of the live view: it must be readable on a phone
-        // regardless of graph size.
+        // The live view must be readable on a phone whatever the size of the
+        // graph.
         let mut t = build(20_000, 0, 0);
         for i in 0..500 {
             t.apply(&ev(
@@ -1039,8 +1028,8 @@ mod tests {
 
     #[test]
     fn a_huge_collateral_cone_renders_no_per_target_rows() {
-        // One broken leaf under 4,117 dependents. The old renderer produced a row
-        // per failure; this must produce two root sections and a count.
+        // Two broken leaves, one of them under 4,117 dependents, must produce two
+        // root sections and a count, not a row per failure.
         let t = build(20_000, 2, 4_117);
         let md = render_live(&t, &ctx("heph run //...", 120_000), COMMENT_LIMIT);
         assert!(
@@ -1060,8 +1049,8 @@ mod tests {
 
     #[test]
     fn budget_is_never_exceeded_by_pathological_failures() {
-        // 200 roots, each with a 4 KB single-line message — the case that froze
-        // the old comment at a silent 422.
+        // 200 roots, each with a 4 KB single-line message. Over the budget, GitHub
+        // answers 422 and the comment keeps its last good body.
         let mut t = Tally::default();
         t.apply(&ev(
             0,
@@ -1222,8 +1211,8 @@ mod tests {
 
     #[test]
     fn final_view_reports_what_happened_not_what_is_running() {
-        // The old renderer showed *currently running* targets in the final
-        // summary, which at close is by definition almost empty.
+        // A list of *currently running* targets is almost empty when the build
+        // closes, so the final summary must not show one.
         let mut t = Tally::default();
         t.apply(&ev(
             0,
@@ -1488,7 +1477,7 @@ mod tests {
         assert_eq!(fmt_duration(8_200), "8s");
         assert_eq!(fmt_duration(252_000), "4m12s");
         assert_eq!(fmt_duration(3_930_000), "1h05m");
-        // Past a day it rolls into days, as everywhere else in heph — not `25h00m`.
+        // Past a day the format uses days, not `25h00m`.
         assert_eq!(fmt_duration(90_000_000), "1d01h");
         assert_eq!(fmt_count(4_117), "4,117");
         assert_eq!(fmt_count(20_140), "20,140");
@@ -1497,12 +1486,11 @@ mod tests {
 
     #[test]
     fn fail_fast_mode_is_disclosed() {
-        // Otherwise a one-failure report reads as "one thing is broken" when the
-        // truth is "we stopped looking".
+        // Without this, a report with one failure reads as "one thing is broken",
+        // although the build stopped before it tried the rest.
         //
-        // The mode comes off the event stream, not from argv: the hook is handed
-        // what it needs rather than discovering it, and an argv scan would
-        // false-positive on a flag *value* like `--define X=--ff`.
+        // The mode comes from the event stream, not from argv. A search of argv
+        // would also match a flag *value* like `--define X=--ff`.
         let mut t = build(20_000, 1, 0);
         t.apply(&ev(
             0,
@@ -1560,9 +1548,8 @@ mod tests {
 
     #[test]
     fn live_comment_shows_every_listed_roots_log() {
-        // The comment is where a reviewer starts diagnosing. Before, only the
-        // first root carried a tail, and only its last five lines: the second
-        // root's error was a click into the job log away.
+        // A reviewer starts to diagnose from the comment. Without a tail for
+        // every root, the second root's error is only in the job log.
         let t = roots_with_tails(3, |i| {
             (0..10)
                 .map(|l| format!("root{i} line{l}"))
@@ -1575,7 +1562,8 @@ mod tests {
             assert!(md.contains(&format!("root{i} line0")), "root{i} head: {md}");
             assert!(md.contains(&format!("root{i} line9")), "root{i} end: {md}");
         }
-        // The first is open; the others collapse, so the comment reads on a phone.
+        // The first is open and the others are collapsed, so the comment stays
+        // readable on a phone.
         let first = md.find("root0 line0").expect("first tail");
         assert!(
             !md.get(..first).unwrap_or_default().contains("<details>"),
@@ -1619,8 +1607,8 @@ mod tests {
 
     #[test]
     fn a_root_whose_log_does_not_fit_is_still_listed() {
-        // Five roots at the live byte cap fill most of a section; under a tight
-        // budget the logs give way, never the failures themselves.
+        // Five logs at the live byte cap do not fit in this budget. The logs that
+        // do not fit are dropped, never the failures themselves.
         let t = roots_with_tails(5, |i| {
             (0..400)
                 .map(|l| format!("root{i} {l:>40}"))
@@ -1641,8 +1629,8 @@ mod tests {
 
     #[test]
     fn the_closed_comment_keeps_the_logs() {
-        // The comment is re-rendered once more when the build ends; that last
-        // body is the one people read, and it must still carry the logs.
+        // The comment is rendered once more when the build ends. People read that
+        // last body, so it must still carry the logs.
         let mut t = roots_with_tails(2, |i| format!("error in root{i}"));
         t.set_closed();
         let md = render_live(&t, &ctx("heph run //...", 9_000), LIVE_SECTION_BUDGET);
@@ -1654,10 +1642,10 @@ mod tests {
 
     #[test]
     fn a_closed_build_drops_everything_that_describes_work_in_progress() {
-        // The comment's last write renders the live view of a closed tally. A
-        // failure used to keep "still running" in it forever, and the progress
-        // bar, the freshness clock, the upload backlog and the running rows
-        // stayed whether the build failed or not.
+        // The comment's last write renders the live view of a closed tally, and
+        // nothing corrects it afterwards. Anything about work in progress that
+        // it shows, such as "still running" or the progress bar, stays in the
+        // comment forever.
         let in_progress = [
             "still running",
             "Build continues",
@@ -1709,9 +1697,8 @@ mod tests {
         }
     }
 
-    /// Prints the rendered views for eyeballing against the mockups in
-    /// `docs/GHA_REPORTING.md`. Ignored: it asserts nothing, it is a way to look
-    /// at the output.
+    /// Prints the rendered views, to compare by eye with the mockups in
+    /// `docs/GHA_REPORTING.md`. Ignored because it asserts nothing.
     ///
     /// `cargo test -p plugin-gh preview -- --ignored --nocapture`
     #[test]
@@ -1843,8 +1830,8 @@ mod tests {
     }
 
     /// The contention table reaches the **final** summary, not just the live
-    /// comment. The job summary is what people read after the job is over, and
-    /// "why was this slow?" is an after-the-fact question.
+    /// comment. People read the job summary when they ask why a finished build
+    /// was slow.
     #[test]
     fn the_final_summary_reports_scratch_contention() {
         let mut t = build(2, 0, 0);
@@ -1886,9 +1873,9 @@ mod tests {
         }
     }
 
-    /// The general tracking reads first: the progress bar sits right under
-    /// the counts, and scratch contention, something to dig into, comes after
-    /// it, collapsed. No line after its table renders as a row of it.
+    /// The progress bar is right under the counts. Scratch contention is a
+    /// detail, so it comes after the bar, collapsed. No line after its table
+    /// renders as a row of it.
     #[test]
     fn scratch_contention_is_collapsed_below_the_progress_bar() {
         let mut t = build(2, 0, 0);
@@ -1979,8 +1966,8 @@ mod tests {
     }
 
     /// A total cache miss under `--no-scratch` is the requested outcome, not a
-    /// symptom. Sending someone to `inspect hashin` for it is a wild goose
-    /// chase: the flag implies a rebuild, so nothing consulted the cache.
+    /// symptom. The flag implies a rebuild, so nothing consulted the cache and
+    /// `inspect hashin` would show nothing useful.
     #[test]
     fn a_zero_hit_audit_run_is_explained_rather_than_flagged() {
         let mut t = build(1, 0, 0);
@@ -2007,8 +1994,8 @@ mod tests {
         );
     }
 
-    /// Without the flag the ordinary zero-hit warning still fires — the arm
-    /// above must not swallow a genuine total miss.
+    /// Without `--no-scratch`, a total miss still gets the ordinary zero-hit
+    /// warning.
     #[test]
     fn a_zero_hit_ordinary_run_still_warns() {
         let mut t = build(1, 0, 0);
@@ -2017,8 +2004,9 @@ mod tests {
         assert!(out.contains("inspect hashin"), "{out}");
     }
 
-    /// The CI run this fixed: 26,921 remote hits and 3 misses, each remote hit
-    /// a local tier miss first. It rendered `50.0% hit rate · 26,924 misses`.
+    /// A remote hit is a miss of the local tier first. If that miss counted,
+    /// 26,921 remote hits and 3 misses would render as
+    /// `50.0% hit rate · 26,924 misses`.
     #[test]
     fn remote_hits_render_as_hits_not_misses() {
         let mut t = build(26_924, 3, 0);

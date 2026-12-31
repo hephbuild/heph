@@ -19,8 +19,8 @@ pub const PACKAGE: &str = "@heph/query";
 pub const EXPR_ARG: &str = "expr";
 
 /// Addr arg holding the package an `expr` query's relative patterns
-/// (`./x`, `..`, `.`) resolve against. `_`-prefixed so it is treated as an
-/// addr-identity-only field, never a matcher arg.
+/// (`./x`, `..`, `.`) resolve against. The `_` prefix makes it part of the
+/// address's identity only, never a matcher arg.
 pub const BASE_ARG: &str = "_base";
 
 /// Addr arg naming providers to skip when resolving the query (`;`-separated).
@@ -31,19 +31,18 @@ pub const EXCLUDE_PROVIDER_ARG: &str = "exclude_provider";
 /// reads it.
 pub const ORIGIN_ARG: &str = "_origin";
 
-/// `exclude_provider` sentinel that opts OUT of the engine's automatic
-/// exclusion of the requesting target's own provider, letting a query enumerate
-/// sibling targets from that same provider — e.g. a BUILD-file `query()` that
-/// must see other BUILD-file targets. No real provider is named this, so it
-/// excludes nothing.
+/// `exclude_provider` value that turns off the engine's automatic exclusion of
+/// the requesting target's own provider. A query can then list other targets of
+/// that provider, e.g. a BUILD-file `query()` that must see other BUILD-file
+/// targets. No real provider has this name, so it excludes nothing.
 pub const NO_PROVIDER_EXCLUSION: &str = "__none__";
 
-/// Compose the `@heph/query` address for a query-language expression, mirroring
-/// [`hbuiltins::pluginfs::file_addr`]/`glob_addr`. `base` is the package that
-/// relative patterns in `expr` resolve against (pass `""` for root).
-/// `exclude_providers` names providers the resolution skips (pass `&[]` for the
-/// engine's default behaviour, or `&[NO_PROVIDER_EXCLUSION]` to opt out of the
-/// auto-exclusion). Resolves to a group of every matching target.
+/// Compose the `@heph/query` address for a query-language expression, as
+/// [`hbuiltins::pluginfs::file_addr`]/`glob_addr` do for files. `base` is the
+/// package that relative patterns in `expr` resolve against (pass `""` for
+/// root). `exclude_providers` names providers the resolution skips (pass `&[]`
+/// for the engine's default behaviour, or `&[NO_PROVIDER_EXCLUSION]` to turn off
+/// the automatic exclusion). Resolves to a group of every matching target.
 pub fn query_addr(expr: &str, base: &str, exclude_providers: &[&str]) -> Addr {
     let mut args = BTreeMap::from([(EXPR_ARG.to_string(), expr.to_string())]);
     if !base.is_empty() {
@@ -66,11 +65,10 @@ pub fn is_query_addr(addr: &Addr) -> bool {
 pub struct Provider;
 
 /// Args that don't contribute to matching but are still valid on a query addr.
-/// `_origin` and `exclude_provider` are both stamped by the engine's
-/// `rewrite_query_inputs` (the former gives each dest its own mem_spec cell;
-/// the latter is consumed below to limit which providers the engine iterates).
-/// `_`-prefixed keys are also ignored as a convention for addr-identity-only
-/// fields.
+/// The engine's `rewrite_query_inputs` stamps both `_origin` and
+/// `exclude_provider`. `_origin` gives each dependent its own `mem_spec` cell.
+/// `exclude_provider` limits which providers the engine iterates. Keys with a
+/// `_` prefix are only part of the address's identity, so they are valid too.
 const RESERVED_ARG_KEYS: &[&str] = &[EXCLUDE_PROVIDER_ARG];
 
 fn is_reserved_key(k: &str) -> bool {
@@ -79,8 +77,8 @@ fn is_reserved_key(k: &str) -> bool {
 
 pub fn build_matcher(args: &std::collections::BTreeMap<String, String>) -> anyhow::Result<Matcher> {
     let Some(expr) = args.get(EXPR_ARG) else {
-        // Sanity-check the args: an arg with no recognised key + no reserved
-        // key is a typo we should surface, not silently match everything.
+        // A key that is neither known nor reserved is probably a typo, so the
+        // error names it.
         let unknown: Vec<&String> = args.keys().filter(|k| !is_reserved_key(k)).collect();
         if !unknown.is_empty() {
             anyhow::bail!("query target has unknown args: {:?}", unknown);
@@ -264,7 +262,8 @@ mod tests {
 
     #[test]
     fn build_matcher_rejects_legacy_keys() {
-        // Legacy discrete keys are gone — they read as unknown args now.
+        // A key per matcher, such as `label`, is an unknown arg: only `expr`
+        // holds a query.
         let args = std::collections::BTreeMap::from([("label".to_string(), "x".to_string())]);
         let err = build_matcher(&args).err().expect("expected error");
         assert!(format!("{err:#}").contains("unknown args"));

@@ -1,16 +1,17 @@
 //! The delve `test_debug`/`xtest_debug` run their test binary under.
 //!
 //! heph ships no delve. The go plugin's `dlv` option names a target whose
-//! single output is the `dlv` executable, built however the workspace likes
-//! (a Go `tool` module, Nix, a devenv runner, …), and the debug families run
-//! it as `${src:<that target>}`: the edge is declared inline, so delve is
+//! single output is the `dlv` executable, built in any way the workspace
+//! chooses (a Go `tool` module, Nix, a devenv runner, …). The debug families run
+//! it as `${src:<that target>}`. That declares the edge inline, so delve is
 //! built when someone debugs, never by `test`, `test_run`, a listing or a
 //! query.
 //!
-//! Unset, the debug families are still listed and still resolve, so their
-//! lens, `heph query` and `heph inspect file` all show them. Only running one
-//! fails, with [`UNSET_MESSAGE`]: failing `get` instead would drop the row
-//! from every file listing, and the user would not learn the option exists.
+//! When the option is unset, the debug families are still listed and still
+//! resolve, so their lens, `heph query` and `heph inspect file` all show them.
+//! Only running one fails, with [`UNSET_MESSAGE`]. If `get` failed instead,
+//! every file listing would drop the row, and the user would not learn that the
+//! option exists.
 //!
 //! On darwin delve debugs through Xcode's `debugserver` at run time, which
 //! [`DEBUGSERVER_LAUNCHER`] finds.
@@ -18,13 +19,13 @@
 use anyhow::Context as _;
 
 /// The OS a debug entrypoint runs delve on: the host this plugin was built
-/// for, since an entrypoint runs in the caller's world.
+/// for, because an entrypoint runs on the caller's machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DebugHost {
     /// The configured delve is enough.
     Linux,
-    /// delve needs Apple's signed `debugserver`, a host tool heph does not
-    /// pin (D18): [`DEBUGSERVER_LAUNCHER`] finds it.
+    /// delve needs Apple's signed `debugserver`, a host tool that heph does
+    /// not pin. [`DEBUGSERVER_LAUNCHER`] finds it.
     MacOs,
 }
 
@@ -50,16 +51,19 @@ impl DebugHost {
 /// set to the host's Apple `debugserver`, resolved when the entrypoint runs.
 ///
 /// Only Apple's signed `debugserver` may attach to a process. delve looks for
-/// one under `xcode-select -p`, which honours `DEVELOPER_DIR`; a devenv (nix)
+/// one under `xcode-select -p`, which reads `DEVELOPER_DIR`. A devenv (nix)
 /// shell sets that to its Apple SDK, so delve falls back to nix's
-/// `lldb-server`, which crashes ("trace/BPT trap"). An entrypoint's `env` can
-/// set a variable but not remove one, so the launcher asks `xcode-select`
-/// with `DEVELOPER_DIR` removed (the selected Xcode or Command Line Tools),
-/// then tries the Command Line Tools' fixed path, and hands delve the first
-/// `debugserver` it finds. `DEVELOPER_DIR` itself stays as it was, for delve
-/// and the test binary alike. A `DELVE_DEBUGSERVER_PATH` the caller already
-/// set wins, as it does in delve. With no `debugserver`, the run fails with
-/// D18's message instead of reaching `lldb-server`.
+/// `lldb-server`, which crashes ("trace/BPT trap").
+///
+/// An entrypoint's `env` can set a variable but not remove one, so the launcher
+/// asks `xcode-select` with `DEVELOPER_DIR` removed (the selected Xcode or
+/// Command Line Tools). Then it tries the Command Line Tools' fixed path, and
+/// gives delve the first `debugserver` it finds. delve and the test binary
+/// still see `DEVELOPER_DIR` unchanged.
+///
+/// A `DELVE_DEBUGSERVER_PATH` that the caller set wins, as it does in delve.
+/// With no `debugserver`, the run fails with a message that says how to install
+/// one, before delve can fall back to `lldb-server`.
 ///
 /// POSIX sh, absolute paths only, no `${`: the engine reads `${…}` in a
 /// deferrable field as a reference.
@@ -99,8 +103,8 @@ pub(crate) fn read_dlv_option(
 }
 
 /// `raw` as the absolute target address the debug families name in
-/// `${src:…}`, or an error saying what the option takes. Refused here, at
-/// config load, so a typo does not wait for the first debug run to surface.
+/// `${src:…}`, or an error saying what the option takes. This runs at config
+/// load, so a typo fails there and not at the first debug run.
 pub(crate) fn check_dlv_addr(raw: &str) -> anyhow::Result<String> {
     let addr = hmodel::htaddr::parse_addr(raw).with_context(|| {
         format!(
@@ -112,8 +116,8 @@ pub(crate) fn check_dlv_addr(raw: &str) -> anyhow::Result<String> {
 }
 
 /// What running a debug family prints when the `dlv` option is unset, before
-/// it exits 1. Carried to the command in [`UNSET_MESSAGE_VAR`], so no shell
-/// quotes it; no `${`, which the engine would read as a reference.
+/// it exits 1. The command gets it in [`UNSET_MESSAGE_VAR`], so no shell has to
+/// quote it. It must not hold `${`, which the engine would read as a reference.
 pub(crate) const UNSET_MESSAGE: &str = "heph: debugging a Go test needs delve, and the go \
 plugin's `dlv` option is not set.
 Set it to a target whose single output is the dlv executable, built however you like \
@@ -128,8 +132,9 @@ Set it to a target whose single output is the dlv executable, built however you 
 pub(crate) const UNSET_MESSAGE_VAR: &str = "HEPH_GO_DLV_UNSET";
 
 /// The command a debug family runs with the `dlv` option unset: print
-/// [`UNSET_MESSAGE_VAR`] to stderr and exit 1. POSIX sh, so the same text is
-/// the bash driver's one line and `/bin/sh -c`'s script under exec.
+/// [`UNSET_MESSAGE_VAR`] to stderr and exit 1. It is POSIX sh, so the same text
+/// serves as the bash driver's one line and as `/bin/sh -c`'s script under
+/// exec.
 pub(crate) const UNSET_SCRIPT: &str = r#"printf '%s\n' "$HEPH_GO_DLV_UNSET" >&2; exit 1"#;
 
 #[cfg(test)]
@@ -267,8 +272,8 @@ mod tests {
     }
 
     /// With no Xcode and no Command Line Tools (every Linux host), the run
-    /// fails with D18's hint before delve starts, rather than letting delve
-    /// fall back to an `lldb-server` that cannot attach.
+    /// fails with the install hint before delve starts. Otherwise delve falls
+    /// back to an `lldb-server` that cannot attach.
     #[cfg(target_os = "linux")]
     #[test]
     fn launcher_without_a_debugserver_fails_with_the_install_hint() {

@@ -1,4 +1,4 @@
-//! A cache backend, as heph asks it.
+//! Serves a plugin's cache backends to heph.
 
 use super::components::Components;
 use super::drops::Held;
@@ -57,7 +57,7 @@ impl backend::Backend for Served {
         let (factory, of) = (self.factory.clone(), self.of.clone());
         let body = async move {
             let opened = factory.open(context, request).await?;
-            // Closed also if heph has let go of the call meanwhile.
+            // `Held` closes the cache even if heph has dropped the call in the meantime.
             let cache = Arc::new(Held::new(&of, "close", opened.backend));
             Ok((Instance { cache, of }, opened.remedy))
         };
@@ -74,7 +74,7 @@ impl backend::Backend for Served {
     }
 }
 
-/// What heph lends for an open cache.
+/// What heph gives to an open cache, to use while it is open.
 struct Context {
     heph: backend_cx::Handle,
     plugin: Arc<str>,
@@ -83,7 +83,7 @@ struct Context {
 
 #[async_trait::async_trait]
 impl BackendContext for Context {
-    /// heph is asked each time, and nothing of the answer stays here.
+    /// Asks heph each time, and keeps nothing of the answer.
     async fn material(&self) -> anyhow::Result<Material> {
         let reply = self.heph.material(Default::default()).await;
         let reply = reply.map_err(|why| callback_error("material", Some(&self.plugin), why))?;
@@ -91,8 +91,8 @@ impl BackendContext for Context {
     }
 }
 
-/// An open cache, served, until heph has let go of it and its last call has ended. A call that heph lets
-/// go of ends at its next await.
+/// An open cache, served. It stays open until heph has dropped it and its last call has ended. A call
+/// that heph drops ends at its next await.
 struct Instance {
     cache: Arc<Held<Arc<dyn CacheBackend>>>,
     of: Component,

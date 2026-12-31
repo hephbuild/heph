@@ -1,38 +1,44 @@
 //! Drag to select on a full screen; the selection goes to the clipboard when
 //! the button is released.
 //!
-//! A full screen captures the mouse (its clicks and wheel are the
-//! dashboard's), which turns the terminal's own selection off there. This
-//! puts it back. A left press freezes the frame on screen; a drag highlights
-//! the cells from the press to the pointer in reading order, the way a
-//! terminal selects; the release copies their text (the backend writes it
-//! as an OSC 52). A press released without the pointer ever going further
-//! than the next cell on its row is a click, so a click's jitter neither
-//! swallows the click nor overwrites the clipboard.
+//! A full screen captures the mouse for the dashboard's clicks and wheel,
+//! which turns off the terminal's own selection. This module replaces it:
 //!
-//! The frame stays frozen until the release, so what is copied is what was
-//! highlighted: the view keeps folding events, but nothing it draws reaches
-//! the screen while the button is down. Both come from one walk over the
-//! same cells ([`cells`]), so they cannot disagree at a wide character.
+//! - A left press freezes the frame on screen.
+//! - A drag highlights the cells from the press to the pointer in reading
+//!   order, as a terminal does.
+//! - The release copies their text. The backend writes it as an OSC 52.
 //!
-//! A press in a scrolling pane (the approval view's notice, a target
-//! screen's tab body) selects in that pane's whole text, the [`SelectDoc`]
-//! the view hands over at the press, rather than in the rows on screen. The
-//! ends of the selection are rows of the doc, so the drag scrolls the pane:
-//! a wheel step scrolls it under the held button, and the pointer held past
-//! its top or bottom edge scrolls it, faster the further past: a step on
-//! each render tick while the pointer is still, and on each motion report
-//! at most every [`AUTOSCROLL`]. Rows selected and scrolled away stay selected and are
-//! copied. A selection's rows keep to the pane, from its text column (past
-//! line numbers or an indent) to its right edge; a selection that runs to
-//! the right edge takes the rest of a row the pane cut short, and a wrapped
-//! line is copied as one line. The release leaves the pane where the drag
-//! scrolled it.
+//! When the pointer never goes further than the next cell on the row of the
+//! press, the release is a click. Without this, a small hand movement would
+//! lose the click and overwrite the clipboard.
 //!
-//! Every way a drag ends without a release — a key, a resize, a new press,
-//! or [`IDLE`] with no mouse report (a release the terminal never sent) —
-//! copies nothing and gives the screen back to the view, scrolled as it
-//! was. So does a wheel step on a screen with no pane under the press.
+//! The frame stays frozen until the release, so the copied text is the
+//! highlighted text. The view keeps folding events, but nothing it draws
+//! reaches the screen while the button is down. The highlight and the copy
+//! walk the same cells ([`cells`]), so they agree at a wide character.
+//!
+//! Some presses land in a scrolling pane: the approval view's notice, or the
+//! tab body of a target screen. Such a press selects in the pane's whole
+//! text, not only in the rows on screen. The view hands that text over at the
+//! press, as a [`SelectDoc`]. The ends of the selection are rows of the doc,
+//! so the drag can scroll the pane:
+//!
+//! - A wheel step scrolls it while the button is down.
+//! - A pointer held past its top or bottom edge scrolls it, faster when it is
+//!   further past. A step runs on a render tick or a motion report, at most
+//!   once every [`AUTOSCROLL`].
+//! - Selected rows that scroll away stay selected and are copied.
+//! - The selection stays between the pane's text column (past line numbers or
+//!   an indent) and its right edge. A selection that reaches the right edge
+//!   also takes the rest of a row that the pane cut short.
+//! - A wrapped line is copied as one line.
+//! - The release leaves the pane where the drag scrolled it.
+//!
+//! A drag can also end without a release: on a key, a resize, a new press, or
+//! after [`IDLE`] with no mouse report (the terminal never sent the release).
+//! A wheel step ends it too when the press was not in a pane. Then nothing is
+//! copied, and the view gets the screen back, scrolled as it was.
 
 use std::time::{Duration, Instant};
 
@@ -42,17 +48,17 @@ use ratatui::style::Modifier;
 
 use crate::tui::app::SelectDoc;
 
-/// How long a drag may go without a mouse report (or a scroll step) before
-/// it is taken for a release the terminal never sent: the frame is live
-/// again, nothing copied.
+/// How long a drag may go without a mouse report or a scroll step. After
+/// that, the terminal is assumed to have lost the release: the frame is live
+/// again and nothing is copied.
 pub(super) const IDLE: Duration = Duration::from_secs(10);
 
-/// The least time between two steps of the scroll a pointer held past a
-/// pane's edge drives. A step moves one row per row the pointer is past it.
+/// The least time between two scroll steps while the pointer is held past a
+/// pane's edge. A step moves one row for each row the pointer is past it.
 pub(super) const AUTOSCROLL: Duration = Duration::from_millis(50);
 
-/// A selection's last column on a row: to the row's end, past the screen
-/// edge when the pane cut it there.
+/// The last column of a selection that takes the rest of its row, also the
+/// part that the pane cut off at the screen edge.
 const END: u16 = u16::MAX;
 
 /// The mouse state of a full screen: at most one press held.
@@ -70,8 +76,8 @@ pub(super) enum Action {
     Repaint,
     /// A click where the button went down, delivered at the release.
     Click(Position),
-    /// The selected text, one line per row (a wrapped line one line), each
-    /// without its trailing blanks.
+    /// The selected text, one line per row, without trailing blanks. The rows
+    /// of a wrapped line are one line.
     Copy(String),
 }
 
@@ -79,16 +85,16 @@ pub(super) enum Action {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Released {
     pub action: Action,
-    /// The row of the doc the drag left at the top of its pane, when it
-    /// scrolled it: the view scrolls there (see
+    /// The doc row at the top of the pane, when the drag scrolled the pane.
+    /// The view scrolls there (see
     /// [`TUIAppView::selection_scrolled`](crate::tui::app::TUIAppView::selection_scrolled)).
     pub scrolled: Option<usize>,
 }
 
 impl Selection {
-    /// A left press at `at` on the frame `frozen`. In `doc`'s pane when the
-    /// press is in its text, else on the frame as drawn. Replaces a press
-    /// still held (its release was lost).
+    /// A left press at `at` on the frame `frozen`. It selects in `doc`'s pane
+    /// when it lands in the pane's text, otherwise on the frame as drawn. It
+    /// replaces a press that is still held, whose release was lost.
     pub(super) fn press(
         &mut self,
         frozen: Buffer,
@@ -126,7 +132,7 @@ impl Selection {
         d.seen = now;
         let changed = d.point(at);
         let scrolled = d.step(now);
-        // A jitter moves the head but shows no selection.
+        // A move to the next cell moves the head but shows no selection.
         if (changed || scrolled) && d.moved {
             Action::Repaint
         } else {
@@ -134,16 +140,17 @@ impl Selection {
         }
     }
 
-    /// A render tick: a pointer held past its pane's edge scrolls it on.
-    /// Whether it did, and the frame wants drawing.
+    /// A render tick: a pointer held past its pane's edge scrolls the pane.
+    /// Returns whether it scrolled, so that the frame must be drawn again.
     pub(super) fn tick(&mut self, now: Instant) -> bool {
         self.drag.as_mut().is_some_and(|d| d.step(now))
     }
 
-    /// A wheel step of `rows` (negative up) while the button is down. In a
-    /// pane it scrolls the pane and the selection follows the pointer
-    /// through it. `None` when the step is not the drag's: no press held,
-    /// or one on a screen with no pane, which it ends. The view takes it.
+    /// A wheel step of `rows` (negative is up) while the button is down. In a
+    /// pane it scrolls the pane, and the selection follows the pointer.
+    ///
+    /// `None` leaves the step to the view: no press is held, or the press was
+    /// not in a pane. In the second case the step also ends the drag.
     pub(super) fn wheel(&mut self, rows: isize, now: Instant) -> Option<Action> {
         let d = self.drag.as_mut()?;
         if d.pane.is_none() {
@@ -158,8 +165,9 @@ impl Selection {
         })
     }
 
-    /// The button came up at `at`. Nothing when no press is held: it went
-    /// down before the screen was up, or something ended the drag.
+    /// The button came up at `at`. The action is `Nothing` when no press is
+    /// held: the button went down before the screen was up, or something
+    /// ended the drag.
     pub(super) fn release(&mut self, at: Position) -> Released {
         let Some(mut d) = self.drag.take() else {
             return Released {
@@ -186,14 +194,14 @@ impl Selection {
         Released { action, scrolled }
     }
 
-    /// A key or a resize: the drag ends, nothing copied, the pane back where
-    /// it was. Whether one was held.
+    /// A key or a resize ends the drag. Nothing is copied, and the pane goes
+    /// back to where it was. Returns whether a press was held.
     pub(super) fn cancel(&mut self) -> bool {
         self.drag.take().is_some()
     }
 
-    /// End a drag that has had no mouse report nor scroll step for
-    /// [`IDLE`]. Whether one ended.
+    /// End a drag that has had no mouse report and no scroll step for
+    /// [`IDLE`]. Returns whether a drag ended.
     pub(super) fn expire(&mut self, now: Instant) -> bool {
         let stale = self
             .drag
@@ -208,8 +216,8 @@ impl Selection {
     }
 }
 
-/// A place in what a drag selects in: a row (of the frame, or of the pane's
-/// doc) and a screen column.
+/// One end of a selection: a row (of the frame, or of the pane's doc) and a
+/// screen column.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Spot {
     row: usize,
@@ -219,9 +227,9 @@ struct Spot {
 /// The pane a press landed in: its doc, scrolled to `doc.top`.
 #[derive(Debug)]
 struct Pane {
-    /// Its area cut to the frame, and its top kept in its rows.
+    /// Its area is cut to the frame, and its top is one of its rows.
     doc: SelectDoc,
-    /// The top the view drew it at.
+    /// The top row when the view drew it, before the drag scrolled it.
     top0: usize,
     /// The cells a selection takes: the area from the text column on.
     bounds: Rect,
@@ -250,7 +258,8 @@ impl Pane {
         Some(pane)
     }
 
-    /// The furthest down the pane scrolls: its last row at the bottom.
+    /// The top row when the pane is scrolled as far down as it goes, with its
+    /// last row at the bottom.
     fn max_top(&self) -> usize {
         self.doc
             .rows
@@ -265,8 +274,8 @@ impl Pane {
     }
 }
 
-/// A left press held on a full screen: the frame it froze and what it
-/// spans so far.
+/// A left press held on a full screen: the frame it froze and the selection
+/// so far.
 #[derive(Debug)]
 pub(super) struct Drag {
     frozen: Buffer,
@@ -276,13 +285,13 @@ pub(super) struct Drag {
     bounds: Rect,
     /// Where the button went down, on the frame.
     press: Position,
-    /// Where the pointer was last reported, past the edges or not.
+    /// Where the pointer was last reported, which may be past the edges.
     pointer: Position,
     anchor: Spot,
     head: Spot,
-    /// The pointer went further than the next cell on the press's row at
-    /// some point, or the pane scrolled: the release copies rather than
-    /// clicks, even back there.
+    /// The pointer once went further than the next cell on the row of the
+    /// press, or the pane scrolled. The release then copies and does not
+    /// click, even when the pointer is back at the press.
     moved: bool,
     /// The last mouse report or scroll step, for [`IDLE`].
     seen: Instant,
@@ -291,16 +300,16 @@ pub(super) struct Drag {
 }
 
 impl Drag {
-    /// Whether the frozen frame is the size of `area`: after a resize it is
+    /// Whether the frozen frame has the size of `area`. After a resize it does
     /// not, and the drag is over.
     pub(super) fn fits(&self, area: Rect) -> bool {
         self.frozen.area == area
     }
 
-    /// Draw the frozen frame into `buf` (the same size, see [`Self::fits`]),
-    /// the pane redrawn from its doc once the drag has scrolled it, with the
-    /// selected cells in reverse video: toggled, as a terminal inverts, so
-    /// a cell the view drew reversed shows plain.
+    /// Draw the frozen frame into `buf`, which has the same size (see
+    /// [`Self::fits`]). Once the drag has scrolled the pane, the pane is drawn
+    /// again from its doc. Reverse video is toggled on the selected cells, as
+    /// in a terminal, so a cell that the view drew reversed shows plain.
     pub(super) fn paint(&self, buf: &mut Buffer) {
         // `clone_from` on the cells reuses `buf`'s allocation.
         buf.content.clone_from(&self.frozen.content);
@@ -342,9 +351,9 @@ impl Drag {
         }
     }
 
-    /// Where the pointer at `at` puts the selection's head. In a pane, past
-    /// its top is the start of the top row, past its bottom (or past the
-    /// doc's last row) the end of the row there.
+    /// Where the pointer at `at` puts the selection's head. In a pane, a
+    /// pointer past the top gives the start of the top row. A pointer past the
+    /// bottom, or past the doc's last row, gives the end of the row there.
     fn locate(&self, at: Position) -> Spot {
         let b = self.bounds;
         let right = b.right().saturating_sub(1).max(b.left());
@@ -382,7 +391,7 @@ impl Drag {
         }
     }
 
-    /// The pointer is at `at`. Whether the head moved.
+    /// The pointer is at `at`. Returns whether the head moved.
     fn point(&mut self, at: Position) -> bool {
         self.pointer = at;
         let on_frame = clamp(self.frozen.area, at);
@@ -395,9 +404,9 @@ impl Drag {
         true
     }
 
-    /// One step of the scroll a pointer past the pane's top or bottom
-    /// drives, when [`AUTOSCROLL`] has passed since the last. Whether the
-    /// pane moved.
+    /// Scroll one step when the pointer is past the pane's top or bottom and
+    /// [`AUTOSCROLL`] has passed since the last step. Returns whether the pane
+    /// moved.
     fn step(&mut self, now: Instant) -> bool {
         let Some(p) = &self.pane else {
             return false;
@@ -424,8 +433,8 @@ impl Drag {
         moved
     }
 
-    /// Scroll the pane `rows` (negative up), within its doc, the head kept
-    /// under the pointer. Whether it moved.
+    /// Scroll the pane by `rows` (negative is up) within its doc, and keep the
+    /// head under the pointer. Returns whether the pane moved.
     fn scroll(&mut self, rows: isize) -> bool {
         let Some(p) = self.pane.as_mut() else {
             return false;
@@ -440,16 +449,16 @@ impl Drag {
         true
     }
 
-    /// The selected text: each row's cells, rows joined by `\n` (a wrapped
-    /// row by nothing), each line without its trailing blanks (a wrapped
-    /// line's, across all its rows).
+    /// The selected text: the cells of each row, joined by `\n`. The rows of a
+    /// wrapped line are joined by nothing. Trailing blanks are removed from
+    /// each whole line, not from each row of a wrapped one.
     fn text(&self) -> String {
         let mut out = String::new();
         let mut joined = false;
         let mut first = true;
         let right = self.bounds.right().saturating_sub(1);
         let end_row = self.ends().1.row;
-        // Where the line being copied starts: a wrapped line's rows are one.
+        // Where the line being copied starts. A wrapped line has several rows.
         let mut start = 0;
         for (row, from, to) in self.rows() {
             if !joined {
@@ -473,8 +482,8 @@ impl Drag {
                         continue;
                     };
                     let line = r.whole.as_ref().unwrap_or(&r.line);
-                    // The row alone, at least the pane's width: a whole row
-                    // runs past the screen's edge.
+                    // A buffer for this row alone, at least as wide as the
+                    // pane: a whole row can run past the screen's edge.
                     let x = p.doc.area.x;
                     let width = u16::try_from(line.width())
                         .unwrap_or(u16::MAX)
@@ -482,8 +491,8 @@ impl Drag {
                         .min(u16::MAX - x);
                     let mut buf = Buffer::empty(Rect::new(x, 0, width, 1));
                     let (drawn_to, _) = buf.set_line(x, 0, line, width);
-                    // Only the row's own cells: a wrapped row's blanks at
-                    // its end are text, the padding past it is not.
+                    // Only the row's own cells: the blanks at the end of a
+                    // wrapped row are text, but the padding after them is not.
                     let to = to.min(drawn_to.saturating_sub(1));
                     if drawn_to > from {
                         for (_, _, symbol) in cells(&buf, 0, from, to) {
@@ -513,9 +522,9 @@ impl Drag {
     }
 
     /// Each selected row with its first and last selected column, top to
-    /// bottom: from the earlier end to the later one in reading order, every
-    /// row in between across the whole of [`Self::bounds`]. In a pane, an
-    /// end at its right edge is [`END`]: the rest of the row.
+    /// bottom. The rows between the two ends span the whole of
+    /// [`Self::bounds`]. In a pane, an end at the right edge is [`END`], which
+    /// takes the rest of the row.
     fn rows(&self) -> impl Iterator<Item = (usize, u16, u16)> + '_ {
         let (start, end) = self.ends();
         let left = self.bounds.left();
@@ -534,9 +543,9 @@ impl Drag {
 }
 
 /// The cells of `buf`'s row `y` that meet columns `from..=to`, as (first
-/// column, width, symbol). A wide character half inside is there whole.
-/// Widths are ratatui's own ([`CellWidth`]), the ones the frame was laid
-/// out with.
+/// column, width, symbol). A wide character that is half inside is included
+/// whole. The widths are ratatui's own ([`CellWidth`]), because the frame was
+/// laid out with them.
 fn cells(buf: &Buffer, y: u16, from: u16, to: u16) -> impl Iterator<Item = (u16, u16, &str)> + '_ {
     let mut col = buf.area.left();
     std::iter::from_fn(move || {
@@ -554,8 +563,8 @@ fn cells(buf: &Buffer, y: u16, from: u16, to: u16) -> impl Iterator<Item = (u16,
     })
 }
 
-/// `at` moved inside `area`: a report from past the edge (a drag out of the
-/// window) selects up to it.
+/// `at` moved inside `area`, so that a drag out of the window selects up to
+/// the edge.
 fn clamp(area: Rect, at: Position) -> Position {
     Position::new(
         at.x.clamp(area.left(), area.right().saturating_sub(1).max(area.left())),
@@ -609,8 +618,8 @@ mod tests {
             .collect()
     }
 
-    /// The selection held after a press at `from` and a move to `to`,
-    /// painted onto a frame the view drew since.
+    /// The selection after a press at `from` and a move to `to`, painted onto
+    /// a frame that the view drew after the press.
     fn painted(frozen: Buffer, from: Position, to: Position) -> Buffer {
         let now = Instant::now();
         let mut s = Selection::default();
@@ -735,8 +744,8 @@ mod tests {
 
     #[test]
     fn widths_are_the_ones_the_frame_was_laid_out_with() {
-        // A halfwidth katakana with its sound mark is one grapheme ratatui
-        // lays out three cells wide, where `unicode-width` says two.
+        // A halfwidth katakana with its sound mark is one grapheme. ratatui
+        // lays it out three cells wide, but `unicode-width` says two.
         let buf = frame(10, &["\u{ff76}\u{ff9e}X"]);
         assert_eq!(
             drag(buf, p(0, 0), p(5, 0)),
@@ -832,7 +841,7 @@ mod tests {
     fn copied(r: Released) -> String {
         match r.action {
             Action::Copy(text) => text,
-            // Fails the comparison it is in, saying what it was.
+            // The caller's comparison fails and shows this text.
             other => format!("not a copy: {other:?}"),
         }
     }

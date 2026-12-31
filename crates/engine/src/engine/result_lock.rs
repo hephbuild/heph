@@ -1,11 +1,11 @@
 //! The locks guarding a target's cache entries and its runs.
 //!
-//! - the **gateway** ([`TargetGuard`], exclusive) is per *target* — one per
+//! - the **gateway** ([`TargetGuard`], exclusive) is per *target*: one per
 //!   [`Addr`]. A build holds it from before it runs until its outputs are
-//!   stored, and a delete while it deletes, so at most one request in any
+//!   stored. A delete holds it while it deletes. So at most one request in any
 //!   process builds a given target or removes its revisions, whichever
 //!   revision that is. Readers never touch it.
-//! - the **revision** lock is per *revision* — `(addr, hashin)`, the key the
+//! - the **revision** lock is per *revision*: `(addr, hashin)`, the key the
 //!   cache stores an entry under. A request holds a read ([`ResultReadGuard`])
 //!   on every revision whose artifacts it is using, and all it means is "do not
 //!   delete". Only a delete takes the write side ([`RevisionWriteGuard`]),
@@ -18,14 +18,13 @@
 //! the rest, so two forced runs would each hold what the other waits for. And a
 //! long-running command (`heph run //app:serve`) reads for as long as it runs.
 //!
-//! What a request blocks on is thus another build of the same target, and, to
-//! read, a delete in progress.
+//! So a request blocks only on another build of the same target and, to read,
+//! on a delete in progress.
 //!
-//! Exclusion holds in-process as well as across
-//! processes. The default filesystem backend serializes across *processes* via
-//! `flock(2)` lock files under `<home>/lock/` — `<addr>.outer.lock` and
-//! `<addr>.<revision>.inner.lock`; the in-memory backend serializes only within
-//! this process.
+//! The default filesystem backend excludes within this process and across
+//! processes. It uses `flock(2)` lock files under `<home>/lock/`:
+//! `<addr>.outer.lock` and `<addr>.<revision>.inner.lock`. The in-memory
+//! backend excludes only within this process.
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -56,21 +55,20 @@ pub struct RevisionKey {
     hashin: String,
 }
 
-/// The per-addr gateway lock: an [`FLock`] plus one policy — **acquiring it
-/// empties the lock file.**
+/// The per-addr gateway lock: an [`FLock`] that **empties the lock file when it
+/// is acquired.**
 ///
-/// The gateway file's contents are the holder's pid stamp, and they describe
-/// *the current holder*. They only ever outlive their writer when a holder is
-/// killed without running `Drop`: nothing unlinks the gateway file then, and
-/// nothing sweeps `<home>/lock/`. The next exclusive acquire is the first moment
-/// anyone can clear that, so it is where the clearing belongs.
+/// The gateway file holds the pid stamp of *the current holder*. The stamp
+/// outlives its writer only when the holder is killed without running `Drop`:
+/// nothing unlinks the gateway file then, and nothing sweeps `<home>/lock/`. The
+/// next exclusive acquire is the first moment anyone can clear it.
 ///
-/// A waiter in another process reading the file between the acquire and
-/// [`stamp_pid`] sees an empty one ("holder unknown") rather than the name of
-/// the previous, dead holder.
+/// So a waiter in another process that reads the file between the acquire and
+/// [`stamp_pid`] sees an empty one ("holder unknown"), not the pid of the
+/// previous, dead holder.
 ///
-/// Deliberately here and not in [`FLock`]: `FLock` is also `driver-support`'s
-/// staging lock, which keeps nothing in its file and should not pay a syscall
+/// [`FLock`] itself does not do this, because it is also `driver-support`'s
+/// staging lock. That one keeps nothing in its file and should not pay a syscall
 /// per acquire for a stamp it never writes.
 #[derive(Clone, Debug)]
 pub struct GatewayLock(FLock);
@@ -81,14 +79,13 @@ impl GatewayLock {
     }
 }
 
-/// Empty a freshly-acquired gateway file. Best-effort for the same reason
-/// [`stamp_pid`] is: the contents are a diagnostic, and failing a build lock
-/// because a pid could not be *erased* would trade a stale pid for a dead build.
-/// A failure leaves exactly the behaviour that shipped before this existed.
+/// Empty a freshly-acquired gateway file. Best-effort, like [`stamp_pid`]: the
+/// contents are a diagnostic, and a pid that could not be erased must not fail
+/// a build. After a failure the old stamp stays until the next write.
 ///
-/// One `ftruncate` — `write_all_at` on an empty slice issues no syscall — on the
-/// gateway acquire, which is the cold path (a warm cache hit takes only the
-/// inner read lock and never reaches here).
+/// This costs one `ftruncate`, because `write_all_at` on an empty slice issues
+/// no syscall. A warm cache hit takes only the inner read lock and does not pay
+/// it.
 fn blank_stamp(gateway: &FWriteGuard) {
     if let Err(err) = gateway.write_contents(b"") {
         tracing::debug!(error = %err, "blanking the gateway pid stamp on acquire");
@@ -121,7 +118,7 @@ type MemRevReadGuard = KeyedGuard<RevisionKey, MemRWLock, MemReadGuard>;
 /// the artifacts are in use; the lock releases on drop. `Send + Sync` so it can
 /// ride inside an `Arc<dyn Content>` shared across tasks.
 ///
-/// Holds the revision lock only — never the target's gateway — so it keeps
+/// Holds the revision lock only, never the target's gateway. So it keeps
 /// *this* revision from being deleted and does nothing else.
 #[derive(Debug)]
 pub enum ResultReadGuard {
@@ -159,11 +156,11 @@ pub enum RevisionWriteGuard {
 pub struct Registries<G, R, E> {
     gateways: KeyedLock<Addr, G>,
     revisions: KeyedRWLock<RevisionKey, R>,
-    /// One per target, held across a run of it — see
+    /// One per target, held across a run of it. See
     /// [`ResultLock::lock_execute`].
     executes: KeyedLock<Addr, E>,
     /// One per target, held across a run of it that shares nothing with
-    /// another process — see [`ResultLock::lock_execute_in_process`].
+    /// another process. See [`ResultLock::lock_execute_in_process`].
     in_process: KeyedLock<Addr, MemLock>,
 }
 
@@ -195,10 +192,10 @@ fn revision_key(addr: &Addr, hashin: &str) -> RevisionKey {
 }
 
 /// A gateway per target and a reader/writer lock per revision (see the module
-/// doc). The filesystem backend names its
-/// lock files after content hashes (filesystem-safe), the in-memory backend
-/// keys async locks directly. The same key maps to the same lock across
-/// requests and — for the filesystem backend — across processes.
+/// doc). The filesystem backend names its lock files after hashes of the key,
+/// which are safe file names. The in-memory backend keys async locks directly.
+/// The same key maps to the same lock across requests and, for the filesystem
+/// backend, across processes.
 pub enum ResultLock {
     Fs {
         /// Directory holding the per-key lock files. Kept so [`holder_pid`] can
@@ -245,9 +242,9 @@ impl ResultLock {
     ///
     /// Separate from the gateway, which a build holds while its deps resolve and
     /// which not every run takes. It is taken after every result lock a run needs
-    /// and after the run's deps have resolved. Only admission is waited for while
-    /// it is held, and every run takes the two in that order — so it cannot take
-    /// part in a cycle.
+    /// and after the run's deps have resolved. While a run holds it, the run
+    /// waits only for admission, and every run takes the two in that order. So
+    /// it cannot take part in a cycle.
     pub async fn lock_execute(
         &self,
         addr: &Addr,
@@ -297,9 +294,9 @@ impl ResultLock {
     }
 
     /// Acquire a plain shared read guard on revision `(addr, hashin)`. Cheap and
-    /// fully concurrent — the hot-path guard taken optimistically before a cache
-    /// lookup and attached to the returned artifacts. Takes the revision lock
-    /// only, never the target's gateway.
+    /// fully concurrent: the hot path takes it before a cache lookup and attaches
+    /// it to the returned artifacts. Takes the revision lock only, never the
+    /// target's gateway.
     pub async fn read(
         &self,
         addr: &Addr,
@@ -333,10 +330,11 @@ impl ResultLock {
         Ok(revision.map(|revision| (revision, target)))
     }
 
-    /// Acquire the target's gateway — exclusive against every build of `addr`
-    /// and every delete of its revisions, in any process, and against no
-    /// reader. On the filesystem backend the holder stamps its pid into the
-    /// lock file, so another process blocked on the same target can name it
+    /// Acquire the target's gateway. It excludes every build of `addr` and
+    /// every delete of its revisions, in any process, and no reader.
+    ///
+    /// On the filesystem backend the holder stamps its pid into the lock file,
+    /// so another process blocked on the same target can name it
     /// ([`holder_pid`](ResultLock::holder_pid)). Best-effort: a failed stamp
     /// never fails the acquire.
     pub async fn lock_target(
@@ -374,7 +372,7 @@ impl ResultLock {
     }
 
     /// Non-blocking exclusive hold on revision `(addr, hashin)`, for deleting it.
-    /// `Ok(None)` while anything reads it — a request riding its artifacts.
+    /// `Ok(None)` while a request reads its artifacts.
     ///
     /// `_target` is the proof that the caller holds `addr`'s gateway, which is
     /// what rules out a build re-creating the revision mid-delete.
@@ -395,14 +393,14 @@ impl ResultLock {
         }
     }
 
-    /// Who a waiter on `addr` — on revision `hashin`, when the wait is for one —
-    /// is waiting for, as `(holder_pid, in_use_by_readers)`. Best-effort, for the
-    /// lock-wait notice.
+    /// Who a waiter on `addr` is waiting for, as `(holder_pid,
+    /// in_use_by_readers)`. `hashin` is the revision, when the wait is for one.
+    /// Best-effort, for the lock-wait notice.
     ///
-    /// This process's own stamp never names the holder (on the filesystem
-    /// backend, where a pid means another process): a waiter that stamped the
-    /// gateway and then waits for one revision would be named itself. With no other
-    /// pid to name, the revision's readers are reported when they hold it.
+    /// On the filesystem backend this process's own stamp never names the
+    /// holder. Otherwise a waiter that stamped the gateway and then waits for one
+    /// revision would name itself. With no other pid to name, the revision's
+    /// readers are reported when they hold it.
     pub fn wait_holder(&self, addr: &Addr, hashin: Option<&str>) -> (Option<u32>, bool) {
         let pid = self
             .holder_pid(addr)
@@ -413,10 +411,10 @@ impl ResultLock {
         (pid, false)
     }
 
-    /// Whether some guard — typically a riding read in another process — holds
-    /// revision `(addr, hashin)` right now. A snapshot for diagnostics, like
-    /// [`holder_pid`](ResultLock::holder_pid): it names *why* a writer waits when
-    /// the gateway cannot name a pid, and is never an admission decision.
+    /// Whether some guard holds revision `(addr, hashin)` right now, typically a
+    /// read in another process. A snapshot for diagnostics, like
+    /// [`holder_pid`](ResultLock::holder_pid): it says *why* a writer waits when
+    /// the gateway cannot name a pid. Never decide on it whether to take a lock.
     pub fn revision_in_use(&self, addr: &Addr, hashin: &str) -> bool {
         match self {
             ResultLock::Fs { dir, .. } => {
@@ -442,45 +440,39 @@ impl ResultLock {
     ///
     /// For the filesystem backend this is two questions, asked **in this order**:
     ///
-    /// 1. *Is the gateway held at all?* — [`FLock::is_path_held`] probes the
-    ///    `flock` itself. A stamp with nobody holding the lock is a stamp its
-    ///    writer left behind when it was killed; the kernel dropped that
-    ///    process's lock at exit, but nothing unlinked the file and nothing
-    ///    sweeps `<home>/lock/`, so the pid would otherwise be readable forever.
-    /// 2. *Who stamped it?* — [`read_pid`] on the gateway file, which
-    ///    [`GatewayLock`] empties at acquire, so a holder that has not stamped
-    ///    yet reads as unknown rather than as its predecessor.
+    /// 1. *Is the gateway held at all?* [`FLock::is_path_held`] probes the
+    ///    `flock` itself. When nobody holds the lock, the stamp is one that a
+    ///    killed writer left. The kernel drops that process's lock at exit, but
+    ///    nothing unlinks the file and nothing sweeps `<home>/lock/`. Without
+    ///    the probe its pid would be readable forever.
+    /// 2. *Who stamped it?* [`read_pid`] reads the gateway file.
+    ///    [`GatewayLock`] empties it at acquire, so a holder that has not
+    ///    stamped yet reads as unknown, not as the previous holder.
     ///
-    /// **Probe first, then read.** Reading first leaves a window: the pid is
-    /// captured, the holder releases (and unlinks), a new holder takes the
-    /// gateway, and the probe then reports "held" — naming a process that holds
-    /// nothing and whose pid may already have been recycled. That is the exact
-    /// failure this function exists to prevent, so the order is load-bearing
-    /// rather than incidental. Probe-first has no such window: after a
-    /// confirmed "held", the read yields the confirmed holder's stamp, a newer
-    /// holder's stamp, or nothing — never a released holder's.
+    /// **Probe first, then read.** Reading first leaves a window. The pid is
+    /// read, the holder releases (and unlinks), a new holder takes the gateway,
+    /// and the probe then reports "held". The answer names a process that holds
+    /// nothing and whose pid may already be reused. Probing first has no such
+    /// window: after a confirmed "held", the read yields the confirmed holder's
+    /// stamp, a newer holder's stamp, or nothing, never a released holder's.
     ///
-    /// For the same reason the read is *not* fused into the probe by reusing
-    /// its fd, which would save an `open`: that fd names the inode that was
-    /// held, and if the holder releases in between, reading it returns the
-    /// stamp of a lock nobody holds. Re-resolving the path is what makes the
-    /// stale answer unreachable.
+    /// For the same reason the read does not reuse the probe's fd, although that
+    /// would save an `open`. That fd names the inode that was held. If the holder
+    /// releases in between, reading it returns the stamp of a lock nobody holds.
+    /// Resolving the path again avoids that.
     ///
-    /// Probing the lock is the liveness check, deliberately in place of
-    /// `kill(pid, 0)` on the stamped pid: `kill` answers for a *pid*, which is a
-    /// recycled name — a reused pid, or a zombie whose pid still answers,
-    /// reports a live process that never held anything. The lock is the thing we
-    /// actually want to know about, and it costs one `open` + one `flock` on a
-    /// path that has already spent `RESULT_LOCK_NOTICE` waiting.
+    /// The liveness check probes the lock, not the stamped pid with
+    /// `kill(pid, 0)`. A reused pid, or a zombie whose pid still answers, would
+    /// report a live process that never held anything. The probe costs one
+    /// `open` and one `flock`, on a path that has already waited for
+    /// `RESULT_LOCK_NOTICE`.
     ///
-    /// It stays best-effort by nature. The probe is a snapshot — the holder may
-    /// release the instant after — and a pid is only a hint for the user, never
-    /// something the engine acts on.
+    /// The answer is best-effort: the holder may release right after the probe.
+    /// The pid is only a hint for the user, and the engine never acts on it.
     ///
-    /// What this still cannot report: a wait on the *inner* lock. Plain read
-    /// guards are not stamped at all, so "who is reading the revision I want to
-    /// clean" reads as unknown. See
-    /// [`GatewayLock`].
+    /// This cannot report a wait on the *inner* lock. Plain read guards are not
+    /// stamped, so "who is reading the revision I want to clean" reads as
+    /// unknown.
     pub fn holder_pid(&self, addr: &Addr) -> Option<u32> {
         match self {
             ResultLock::Fs { dir, .. } => {
@@ -489,8 +481,8 @@ impl ResultLock {
                     Ok(true) => read_pid(&path),
                     Ok(false) => None,
                     Err(err) => {
-                        // The probe is the only caller of those contexts; without
-                        // this the diagnostic path is itself undiagnosable.
+                        // The only report of a failed probe: the caller just sees
+                        // an unknown holder.
                         tracing::debug!(error = %err, "probing gateway lock liveness");
                         None
                     }
@@ -513,13 +505,14 @@ fn execute_lock_path(dir: &Path, addr: &Addr) -> PathBuf {
 
 /// Path of the per-revision inner reader/writer lock file.
 ///
-/// The `hashin` is hashed rather than spliced in: it is opaque to this module,
-/// and only a fixed-width hex digest is known to be a safe, bounded file-name
+/// The `hashin` is hashed, not used as it is: it is opaque to this module, and
+/// only a fixed-width hex digest is known to be a safe, bounded file-name
 /// component. Prefixed by the addr's hash so a target's files sort together.
 ///
-/// A revision's file is unlinked by its last *write* release — which a GC delete
-/// is — and survives plain read releases (see `hlock::flock`). So the directory
-/// holds about one file per retained revision, not one per revision ever read.
+/// A revision's file is unlinked by its last *write* release, such as that of a
+/// GC delete. It survives plain read releases (see `hlock::flock`). So the
+/// directory holds about one file per retained revision, not one per revision
+/// ever read.
 fn inner_lock_path(dir: &Path, addr: &Addr, hashin: &str) -> PathBuf {
     dir.join(format!(
         "{}.{:x}.inner.lock",
@@ -531,34 +524,27 @@ fn inner_lock_path(dir: &Path, addr: &Addr, hashin: &str) -> PathBuf {
 /// Best-effort stamp of this process's pid into the gateway lock file, for
 /// cross-process contention diagnostics. A failure is logged, not fatal.
 ///
-/// Writes through the gateway guard's *already-open* file description rather
-/// than re-opening the lock file by path: it drops the `open`/`close` pair (and
-/// the path resolution that comes with them) from every gateway acquire, and it
-/// makes the stamp structurally incapable of landing on a file this process does
-/// not hold. That last part is robustness, not a bug fixed — at the instant this
-/// runs we hold the gateway exclusively and are the only party that unlinks it,
-/// so path and locked inode cannot yet diverge here. They are *allowed* to in
-/// this design (`release_write` unlinks while still holding the lock), so the
-/// stronger form is worth having before some future caller opens that window.
+/// Writes through the gateway guard's *already-open* file description and does
+/// not open the lock file by path again. That saves an `open` and a `close` on
+/// every gateway acquire, and the stamp cannot land on a file this process does
+/// not hold. Here the path and the locked inode cannot differ, because this
+/// process holds the gateway exclusively and only the holder unlinks it. They
+/// can differ elsewhere: `release_write` unlinks while it still holds the lock.
 ///
-/// The payload is newline-framed, and `write_contents` empties the file before
-/// writing. Together those two make every state a concurrent reader can observe
-/// either a complete stamp or an unterminated prefix — never a *blend* that
-/// parses. Without the frame, a shorter pid written over a longer stale one left
-/// `<new><stale tail>`, all digits and perfectly parseable, naming a pid that
-/// belongs to nobody; without the truncate-first order, a partially visible
-/// write could still land inside the old frame. See [`read_pid`].
+/// The payload ends with a newline, and `write_contents` empties the file before
+/// writing. Together they make every state a concurrent reader can observe
+/// either a complete stamp or an unterminated prefix, never a mix that parses.
+/// Without the newline, a shorter pid written over a longer stale one could read
+/// as `<new><stale tail>`: all digits, and the pid of nobody. Without the
+/// truncation first, a partly visible write could end at the old newline. See
+/// [`read_pid`].
 ///
-/// That bounds what a *torn* read can report. Freshness is a separate question,
-/// and neither half of it is answered here: this runs only after the gateway
-/// is acquired, so between that and this line the
-/// file holds whatever the last holder left; and a stamp outlives its writer
-/// whenever that writer is killed without running `Drop`. Both are handled at
-/// the other end — [`GatewayLock`] empties the file the moment the gateway is
-/// acquired, and [`holder_pid`] reports a pid only while the lock is genuinely
-/// held. Both of those are best-effort too: a blank that fails re-opens the
-/// window for this addr until the next acquire, which is why the liveness probe
-/// is a second, independent check rather than a belt on the first.
+/// This does not make a stamp *fresh*. A stamp outlives its writer when that
+/// writer is killed without running `Drop`, and the next holder stamps only
+/// after it has acquired the gateway. Two other checks cover that:
+/// [`GatewayLock`] empties the file as soon as the gateway is acquired, and
+/// [`holder_pid`] reports a pid only while the lock is held. The emptying is
+/// best-effort and can fail, so the liveness probe is an independent check.
 ///
 /// [`holder_pid`]: ResultLock::holder_pid
 fn stamp_pid(gateway: &FWriteGuard) {
@@ -573,14 +559,13 @@ fn stamp_pid(gateway: &FWriteGuard) {
 /// torn read.
 ///
 /// Only the bytes before the first newline are a pid; an unterminated payload is
-/// not one. That covers a half-visible write, and also a stamp left by a binary
-/// from before the frame existed — the two are indistinguishable from here, so
-/// both read as "holder unknown". That costs a correct pid in the second case,
-/// during a rollout, on a file that is transient anyway; naming a pid the user
-/// might `kill` in the first case costs more.
+/// not one. It is either a half-visible write or the stamp of an older heph,
+/// which wrote no newline. The two look the same here, so both read as "holder
+/// unknown". That loses the correct pid of an older heph, but a wrong pid would
+/// be worse, because the user might `kill` it.
 ///
-/// The read is capped: the payload is a pid and a newline, while the directory
-/// it sits in could hold a stray or corrupted file of any size.
+/// The read is capped: the payload is a pid and a newline, but the file could be
+/// a stray or corrupted one of any size.
 pub(crate) fn read_pid(path: &Path) -> Option<u32> {
     const MAX_STAMP: u64 = 64;
     let mut s = String::new();
@@ -627,9 +612,9 @@ mod tests {
 
     /// Hold the gateway for `addr` the way another *process* would: a raw
     /// [`FLock`] on the outer path, bypassing both [`GatewayLock`]'s blank and
-    /// [`stamp_pid`]. That lets a test plant exact bytes in the gateway file and
-    /// still have [`ResultLock::holder_pid`]'s liveness probe see a held lock, so
-    /// the assertion is about the *parsing* and nothing else.
+    /// [`stamp_pid`]. A test can then plant exact bytes in the gateway file while
+    /// [`ResultLock::holder_pid`]'s liveness probe still sees a held lock. So the
+    /// assertion is about the *parsing* and nothing else.
     async fn hold_raw_gateway(dir: &tempfile::TempDir, a: &Addr) -> FWriteGuard {
         FLock::new(outer_lock_path(dir.path(), a))
             .lock(&ct())
@@ -637,7 +622,7 @@ mod tests {
             .expect("raw gateway")
     }
 
-    // ResultReadGuard must be Send + Sync — it lives inside Arc<dyn Content>
+    // ResultReadGuard must be Send + Sync: it lives inside an Arc<dyn Content>
     // shared across tasks.
     #[test]
     fn read_guard_is_send_sync() {
@@ -758,14 +743,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let lock = fs(&dir);
         let _a = lock.try_write(&addr("a"), "h").expect("a").expect("free");
-        // A different addr is independent — it acquires without blocking on `a`.
+        // A different addr is independent: it acquires without blocking on `a`.
         let _b = lock.try_write(&addr("b"), "h").expect("b").expect("free");
     }
 
-    /// An acquire that must not wait. Not a cancelled token: the filesystem
-    /// backend checks cancellation before its first attempt, so that would fail
-    /// even an uncontended acquire. Generous, since the failure it catches is a
-    /// wait that never ends.
+    /// An acquire that must not wait. A cancelled token would not do: the
+    /// filesystem backend checks cancellation before its first attempt, so even
+    /// an uncontended acquire would fail. The timeout is long, because the
+    /// failure it catches is a wait that never ends.
     async fn promptly<T>(fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
         tokio::time::timeout(Duration::from_secs(5), fut)
             .await
@@ -773,8 +758,8 @@ mod tests {
     }
 
     /// Both backends, so every revision-scope test below runs against the
-    /// in-process one too: it is the backend where sharing the gateway instance
-    /// across revisions is the *only* thing providing exclusion.
+    /// in-process one too. In that one, only the gateway instance that all
+    /// revisions share provides exclusion.
     fn both(dir: &tempfile::TempDir) -> [ResultLock; 2] {
         [
             fs(dir),
@@ -802,9 +787,9 @@ mod tests {
         }
     }
 
-    /// GC's shape: the target lock, then each revision without waiting. A read
-    /// revision is refused; an unread one is granted; and the target lock
-    /// itself shuts out builds but not readers.
+    /// GC takes the target lock, then each revision without waiting. A read
+    /// revision is refused and an unread one is granted. The target lock itself
+    /// keeps out builds but not readers.
     #[tokio::test]
     async fn revision_writes_under_the_target_lock_skip_only_read_revisions() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -834,9 +819,9 @@ mod tests {
 
     #[tokio::test]
     async fn wait_holder_does_not_name_the_waiter_itself() {
-        // `heph clean`'s shape: it holds (and stamped) the target lock, then
-        // waits on one revision's readers. Two `ResultLock`s over one dir are
-        // two processes as far as `flock` is concerned.
+        // While `heph clean` waits for one revision's readers, it takes (and
+        // stamps) the target lock again for each retry. Two `ResultLock`s over
+        // one dir are two processes to `flock`.
         let dir = tempfile::tempdir().expect("tempdir");
         let (cleaner, other) = (fs(&dir), fs(&dir));
         let _target = cleaner
@@ -869,9 +854,9 @@ mod tests {
         assert_eq!(lock.wait_holder(&a, None), (None, false));
     }
 
-    /// The execute lock is the leaf every run takes: one run per target, and
-    /// independent of the result locks — taken while holding a riding read (the
-    /// rebuild path) or the target lock (a build) without waiting on either.
+    /// The execute lock is the last lock a run takes: one run per target, and
+    /// independent of the result locks. It is taken while holding a read (a
+    /// rebuild) or the target lock (a build), without waiting on either.
     #[tokio::test]
     async fn the_execute_lock_serializes_runs_and_nothing_else() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -929,8 +914,8 @@ mod tests {
         }
     }
 
-    /// What turns "holder unknown" into "in use by another command": the probe
-    /// sees shared holders, which [`FLock::is_path_held`] cannot.
+    /// The probe sees shared holders, which [`FLock::is_path_held`] cannot. So a
+    /// notice can say "in use by another command" and not "holder unknown".
     #[tokio::test]
     async fn revision_in_use_sees_a_reader_and_only_that_revision() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -957,7 +942,7 @@ mod tests {
         assert_eq!(lock.holder_pid(&addr("a")), Some(std::process::id()));
 
         // Releasing it unlinks the gateway file, so the holder is unknown
-        // again rather than stale.
+        // again, not stale.
         drop(held);
         assert_eq!(lock.holder_pid(&addr("a")), None, "unknown after release");
     }
@@ -979,15 +964,15 @@ mod tests {
         assert_eq!(lock.holder_pid(&addr("a")), None, "unknown after release");
     }
 
-    // `write_contents` writes positionally, so a reader in another process can
-    // catch the gateway file mid-stamp. A killed holder leaves a 7-digit pid
-    // behind (Linux `pid_max` defaults to 4194304); the next holder stamps a
-    // 3-digit one over it, and this is what a third process sees before the
-    // truncate lands. Unframed, `4214304` parses cleanly and the TUI names a pid
-    // the user might kill.
+    // The planted bytes are a 3-digit pid stamped over the longer pid of a
+    // killed holder, with the old tail still there (Linux `pid_max` can be
+    // 4194304, so 7 digits). `write_contents` truncates first and so never
+    // leaves this state, but the reader must be safe on its own. Without the
+    // newline, the file would hold `4214304`, which parses, and the TUI would
+    // name a pid the user might kill.
     //
-    // The gateway is genuinely held throughout, so the liveness probe passes and
-    // the framing is the only thing that can decide the answer.
+    // The gateway is held throughout, so the liveness probe passes and only the
+    // newline can decide the answer.
     #[tokio::test]
     async fn holder_pid_ignores_a_torn_stamp_rather_than_reporting_a_wrong_pid() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1010,9 +995,9 @@ mod tests {
         // A write only half visible has no terminator. Naming `42` while the
         // holder is really `4211592` is worse than naming nobody.
         //
-        // The planted pid is this process's own and the gateway is held, so
-        // neither the liveness probe nor a dead pid can account for the `None` —
-        // only the missing frame can.
+        // The planted pid is this process's own and the gateway is held. So
+        // neither the liveness probe nor a dead pid can explain the `None`, only
+        // the missing newline can.
         let dir = tempfile::tempdir().expect("tempdir");
         let lock = fs(&dir);
         let a = addr("a");
@@ -1036,13 +1021,13 @@ mod tests {
     fn holder_pid_is_unknown_when_the_stamp_outlives_its_holder() {
         // A holder killed mid-build leaves the gateway file behind: no `Drop`
         // runs, so nothing unlinks it, and nothing sweeps `<home>/lock/`. The
-        // kernel does drop its `flock` at exit — so the lock is free while the
-        // stamp is not, and without a liveness check that pid stays readable
+        // kernel does drop its `flock` at exit, so the lock is free while the
+        // stamp remains. Without a liveness check that pid stays readable
         // forever.
         //
-        // The stamp planted here is *this* process's pid: live, well-framed, and
-        // exactly what a `kill(pid, 0)` check would happily report. Only probing
-        // the lock itself gets this right.
+        // The stamp planted here is *this* process's pid: live, complete, and
+        // one that a `kill(pid, 0)` check would report. Only a probe of the lock
+        // itself gets this right.
         let dir = tempfile::tempdir().expect("tempdir");
         let lock = fs(&dir);
         let a = addr("a");
@@ -1060,13 +1045,12 @@ mod tests {
         );
     }
 
-    // The gateway's contents describe its *current* holder. `TBridge` acquires
-    // the gateway, then parks on the inner lock for as long as a build takes,
-    // and only then stamps — so whatever the previous holder left must be gone
-    // at the *first* of those three, not the last.
+    // The gateway's contents describe its *current* holder. The holder stamps
+    // only after the acquire, so the acquire itself must remove what the
+    // previous holder left. Otherwise a reader in between sees a dead pid.
     //
-    // The seeded pid is this process's own, and the lock is held once we
-    // acquire, so nothing but the blank itself can make it unreadable.
+    // The planted pid is this process's own, and the lock is held after the
+    // acquire, so only the blank itself can make it unreadable.
     #[tokio::test]
     async fn gateway_lock_blanks_a_stale_stamp_at_acquire() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1085,9 +1069,9 @@ mod tests {
         drop(held);
     }
 
-    // `try_lock_target` is a live production stamp site (the GC trim), and it
-    // reaches the gateway through `try_lock`, not `lock`. Without this the blank could
-    // be dropped from that arm and ship green.
+    // `try_lock_target` (used by the GC trim) stamps too, and it reaches the
+    // gateway through `try_lock`, not `lock`. Without this test, `try_lock` could
+    // lose its blank unnoticed.
     #[test]
     fn gateway_try_lock_blanks_a_stale_stamp_at_acquire() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1108,9 +1092,8 @@ mod tests {
         drop(held);
     }
 
-    // Everything `read_pid` documents as `None`, in one place. The interesting
-    // half is that a malformed payload must not become a pid: `holder_pid` feeds
-    // a number the user may act on.
+    // Everything `read_pid` documents as `None`. A malformed payload must not
+    // become a pid, because the user may act on the number `holder_pid` reports.
     #[test]
     fn read_pid_accepts_only_a_framed_pid() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1139,10 +1122,10 @@ mod tests {
     }
 
     // The stamp must go through the gateway guard's open fd, never a second
-    // `open` of the path. Proven by swapping a decoy inode in at the path while
-    // the guard holds the original: a path-based stamp would land on the decoy.
-    // Asserted in both directions — the pid reached the held inode, and the
-    // decoy was untouched — so a `stamp_pid` that wrote nothing cannot pass.
+    // `open` of the path. The test puts a decoy inode at the path while the guard
+    // holds the original: a path-based stamp would land on the decoy. It asserts
+    // that the pid reached the held inode and that the decoy is untouched, so a
+    // `stamp_pid` that wrote nothing cannot pass.
     #[tokio::test]
     async fn stamp_pid_writes_through_the_held_fd_not_the_path() {
         use std::os::unix::fs::FileExt as _;

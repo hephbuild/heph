@@ -68,7 +68,7 @@ pub struct WithoutChecksum {
     pub profile: Option<String>,
 }
 
-/// Installing a plugin trusts its author with code execution (I12).
+/// The trust statement that `add` prints.
 pub const TRUST: &str = "installing a plugin trusts its author with code execution: \
                          the targets it declares run commands on this machine";
 
@@ -582,7 +582,7 @@ async fn execute_async(
     let root = bootstrap::workspace_root()?;
     // Reads and writes no remote cache, and may be adding the very plugin
     // that serves a configured cache's scheme: a missing backend must not
-    // stop it (D23). Nor may a refused plugin, this one or another.
+    // stop it. Nor may a refused plugin, this one or another.
     let (engine, _shutdown) =
         bootstrap::new_engine_without_refused(&global, session, MissingBackend::Skip)?;
     let added = add(&engine, &root, &args.url).await?;

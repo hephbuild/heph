@@ -9,8 +9,8 @@ import (
 )
 
 // The committed THIRD_PARTY_NOTICES is exactly what the generator writes from
-// the modules heph-govet links today: a new or bumped dependency, or one that
-// left, fails here until `go generate` is re-run. It reads the module cache
+// the modules heph-govet links: a new, bumped or removed dependency fails here
+// until `go generate` is run again. The generator reads the module cache
 // only, as building heph-govet does.
 func TestThirdPartyNoticesMatchLinkedModules(t *testing.T) {
 	dir := filepath.Join("..", "..")

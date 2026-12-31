@@ -16,14 +16,13 @@ pub enum Value {
     Null(),
     Map(HashMap<String, Value>),
     List(Vec<Value>),
-    /// An option string in which heph found a reference, split. heph's walk
-    /// puts it in place of the [`Value::String`] before a driver parses its
-    /// config, and nothing else makes one.
+    /// An option string in which heph found a reference, split. heph puts it in
+    /// place of the [`Value::String`] before a driver parses its config. Nothing
+    /// else makes one.
     ///
-    /// Every encoding of it is that of its text: it hashes, prints and
-    /// serializes as the string it stands for. It is a shape of its own only
-    /// for the option decoder, which refuses it in a field that takes no
-    /// reference. It reads back from its encoding as a string.
+    /// It hashes, prints and serializes as its text, and its encoding reads back
+    /// as a string. It is a separate variant only for the option decoder, which
+    /// refuses it in a field that takes no reference.
     #[serde(rename(serialize = "String"), skip_deserializing)]
     Template(#[serde(serialize_with = "template_as_text")] Box<Template>),
 }
@@ -36,14 +35,16 @@ fn template_as_text<S: serde::Serializer>(t: &Template, s: S) -> Result<S::Ok, S
 pub const RENDER_CAP: usize = 256;
 
 impl Value {
-    /// The value in JSON notation — `3`, `["X"]`, `{"X": 1}`, `true`, `null`
-    /// — for an error message, never Rust's `Debug` (`Int(3)`). Map keys are
-    /// sorted, so the text is stable; a string is escaped as JSON escapes it,
-    /// plus every other control character, so it never moves a terminal's
-    /// cursor. A float JSON cannot write is `NaN`, `Infinity` or `-Infinity`,
-    /// as JavaScript and JSON5 write it. A value whose text would pass
-    /// [`RENDER_CAP`] chars is cut there with `…`, so the text is JSON only
-    /// when it is short enough.
+    /// The value in JSON notation, for an error message: `3`, `["X"]`, `{"X": 1}`,
+    /// `true`, `null`. An error message never shows Rust's `Debug` (`Int(3)`).
+    ///
+    /// - Map keys are sorted, so the text is stable.
+    /// - A string is escaped as in JSON. Every other control character is escaped
+    ///   too, so the text never moves a terminal's cursor.
+    /// - A float that JSON cannot write is `NaN`, `Infinity` or `-Infinity`, as in
+    ///   JavaScript and JSON5.
+    /// - A text longer than [`RENDER_CAP`] chars is cut there and ends with `…`. It
+    ///   is then not valid JSON.
     pub fn render(&self) -> String {
         let mut out = String::new();
         // `Err` only means the cap was reached, and `…` already says so.
@@ -53,9 +54,9 @@ impl Value {
         out
     }
 
-    /// Structural equality, order-free for maps, with floats compared by
-    /// their bits: `==` calls `-0.0` and `0.0` equal and a `NaN` unequal to
-    /// itself, and both would misjudge whether two values are the same.
+    /// Structural equality. The order of map entries does not matter. Floats are
+    /// compared by their bits, because `==` says that `-0.0` equals `0.0` and that
+    /// a `NaN` does not equal itself.
     pub fn same(&self, other: &Self) -> bool {
         use Value as V;
         match (self, other) {
@@ -146,9 +147,9 @@ fn write_value(v: &Value, out: &mut String) -> Result<(), Capped> {
 }
 
 /// `s` as a JSON string: double-quoted, with `"`, `\` and every control
-/// character escaped (`\n`, `\t`, `\u001b`), so it reads as written and never
-/// moves a terminal's cursor. JSON requires the escape below U+0020 only;
-/// DEL and the C1 controls get it too, in the same `\uXXXX` form.
+/// character escaped (`\n`, `\t`, `\u001b`). So it never moves a terminal's
+/// cursor. JSON requires the escape only below U+0020. DEL and the control
+/// characters U+0080 to U+009F are escaped too, in the same `\uXXXX` form.
 pub fn quote_str(s: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len() + 2);
@@ -173,10 +174,10 @@ pub fn quote_str(s: &str) -> String {
     out
 }
 
-/// A float in JSON notation, always with a `.` or an exponent so it does not
-/// read as an int. JSON has no NaN or infinity; they are written as
-/// JavaScript and JSON5 write them, `NaN`, `Infinity` and `-Infinity`, not as
-/// `null`, which would say the value was absent.
+/// A float in JSON notation, always with a `.` or an exponent, so it does not
+/// read as an int. JSON has no NaN or infinity. They are written as in JavaScript
+/// and JSON5: `NaN`, `Infinity` and `-Infinity`. A `null` would say that the value
+/// is absent.
 fn render_float(f: f64) -> String {
     if f.is_nan() {
         "NaN".to_owned()
@@ -188,9 +189,9 @@ fn render_float(f: f64) -> String {
     }
 }
 
-/// A [`Value::Template`] is its text here, and in the parsers below: whether
-/// a field takes a reference is for the option decoder to say
-/// (`hplugin::htspec`), which sees the reference in the text.
+/// This parser and the ones below read a [`Value::Template`] as its text. The
+/// option decoder (`hplugin::htspec`) sees the reference in the text, and decides
+/// whether the field takes one.
 pub fn parse_string(v: &Value) -> anyhow::Result<Option<String>> {
     match v {
         Value::Null() => Ok(None),
@@ -250,11 +251,12 @@ pub fn parse_map_string_strings(v: &Value) -> anyhow::Result<HashMap<String, Vec
     }
 }
 
-/// A map whose values are themselves `{string: [string]}` maps — the shape of an
-/// attribute that keys a grouped dep map by something else, e.g. an image build's
-/// `context_by_platform`. Strict: unlike [`parse_map_string_strings`], there is
-/// no bare-string or bare-list shorthand, because the outer key carries meaning
-/// (which platform) that cannot be defaulted.
+/// A map whose values are themselves `{string: [string]}` maps. An attribute has
+/// this shape when it keys a grouped dep map by something else, such as
+/// `context_by_platform` of an image build.
+///
+/// Unlike [`parse_map_string_strings`], it accepts no bare string and no bare list.
+/// The outer key has a meaning (which platform), so it can have no default.
 pub fn parse_map_string_map_string_strings(
     v: &Value,
 ) -> anyhow::Result<HashMap<String, HashMap<String, Vec<String>>>> {
@@ -347,8 +349,8 @@ mod tests {
         );
     }
 
-    /// Finite floats are JSON numbers; NaN and the infinities, which JSON
-    /// cannot write, read as JavaScript writes them rather than as `null`.
+    /// Finite floats are JSON numbers. JSON cannot write NaN and the infinities, so
+    /// they are written as in JavaScript, and not as `null`.
     #[test]
     fn render_floats() {
         for (f, want) in [
@@ -382,7 +384,8 @@ mod tests {
         assert!(long.starts_with("\"é") && long.ends_with('…'));
     }
 
-    /// F2: no `Int(`/`String(`/`List(` in what a parser says about a value.
+    /// A parser's error never shows a value as Rust's `Debug` does, such as `Int(`,
+    /// `String(` or `List(`.
     #[test]
     fn parse_errors_name_values_in_json_notation() {
         let errs = [
@@ -420,7 +423,8 @@ mod tests {
         Value::Template(Box::new(Template::of(REF).expect("holds a reference")))
     }
 
-    /// The arm is boxed: every config of every target would grow otherwise.
+    /// [`Value::Template`] is boxed. Otherwise every config value of every target
+    /// would take more memory.
     #[test]
     fn value_size_is_unchanged() {
         #[expect(dead_code, reason = "only its size is asked for")]
@@ -437,8 +441,8 @@ mod tests {
         assert_eq!(size_of::<Value>(), size_of::<Before>());
     }
 
-    /// What encodes a value encodes a template as the string it stands for:
-    /// its JSON, which reads back as a string, and what `render` prints.
+    /// A template encodes as its text, both in its JSON, which reads back as a
+    /// string, and in what `render` prints.
     #[test]
     fn a_template_encodes_as_its_text() {
         for wrap in [

@@ -1,8 +1,8 @@
 //! `serialize_with` helpers for record fields.
 //!
 //! serde serializes a non-UTF-8 `Path` as an error that does not name it.
-//! These fail naming the path (lossily, in the message only), so the command
-//! fails instead of printing a lossy path a script would then act on.
+//! The error of these helpers names the path (lossily, in the message only).
+//! The command fails, because a script could act on a lossy path in the output.
 //!
 //! ```
 //! # use std::path::PathBuf;

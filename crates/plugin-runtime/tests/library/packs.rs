@@ -1,5 +1,5 @@
-//! `heph tool plugin pack` of a plugin whose library is there: its manifest says what the library
-//! requires.
+//! `heph tool plugin pack` of a plugin whose library is built: the published manifest says what the
+//! library requires.
 
 use super::*;
 use hengine::engine::PluginLoad;
@@ -89,21 +89,21 @@ fn the_manifest_says_what_the_library_does() {
     let plugin = Plugin::of(&library());
     assert_eq!(plugin.packed(None).expect("packs"), own());
 
-    // Also what this heph has not.
+    // The manifest also lists a feature that this heph does not have.
     let packed = || plugin.packed(None);
     let needs = features::saying_in(&plugin.library, "!later.thing", packed);
     let mut more = own();
     more["needs"] = json!(["later.thing"]);
     assert_eq!(needs.expect("the fixture").expect("packs"), more);
 
-    // Said already, in other words and with a key of a later heph.
+    // The manifest already says the same in another form, with a key of a later heph. `pack` keeps it.
     let mut said = own();
     said["needs"] = json!([]);
     said["later"] = json!(1);
     assert_eq!(plugin.packed(Some(said.clone())).expect("packs"), said);
 }
 
-/// Each entry that names the host itself gets it, and the other host keeps its own.
+/// Each entry that names the native host itself gets the library's `requires`. The other host keeps its own.
 #[test]
 fn an_entrys_own_host_says_it_too() {
     let plugin = Plugin::of(&library());
@@ -140,7 +140,7 @@ fn a_manifest_that_says_otherwise_is_refused() {
     }
 }
 
-/// No heph loads it, whatever is written.
+/// No heph with the plugin protocol loads such a library, whatever `requires` the manifest has.
 #[test]
 fn a_library_built_before_is_refused() {
     let plugin = Plugin::in_c("int heph_plugin_create(void) { return 0; }");
@@ -153,7 +153,7 @@ fn a_library_built_before_is_refused() {
     }
 }
 
-/// What no manifest helps: it is not published, whatever is written.
+/// `pack` does not publish such a file, whatever `requires` the manifest has.
 #[test]
 fn what_is_no_plugin_is_refused() {
     let not_a_plugin = Plugin::in_c("int zlib_version(void) { return 1; }");
@@ -172,7 +172,8 @@ fn what_is_no_plugin_is_refused() {
     }
 }
 
-/// This machine may lack what the library is linked with, and another has it.
+/// This machine may lack what the library is linked with, while another machine has it. So a manifest that
+/// has `requires` is packed with a warning.
 #[test]
 fn a_library_that_the_system_cannot_load_is_not_checked() {
     let source = "int nowhere(void); int heph_plugin_create(void) { return nowhere(); }";
@@ -212,8 +213,8 @@ fn configured(root: &Path, manifest: &Path) -> (Engine, anyhow::Result<()>) {
     (engine, loaded)
 }
 
-/// The manifest that `pack` publishes is also what a `path:` entry names: heph reads what the
-/// library requires as `pack` does, and lists it.
+/// A `path:` entry can name the same manifest that `pack` takes. heph then reads what the library
+/// requires, as `pack` does, and lists it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_development_manifest_is_loaded_without_requires() {
     let plugin = Plugin::of(&library());
@@ -242,12 +243,12 @@ async fn a_development_manifest_is_loaded_without_requires() {
     assert_eq!(listed.hosts[0].requires, own());
     drop(engine);
 
-    // One that is written is held to the library as ever.
+    // heph checks a `requires` that the manifest has against the library.
     let other = json!({"name": "core.native", "requires": {"protocol": [1, 1], "needs": ["x"]}});
     let said = refused(of(other, local.clone()));
     assert!(said.contains("x"), "{said}");
 
-    // Only the library itself can be asked, not what is yet to be downloaded.
+    // heph can read `requires` only from a local library, not from one that it has yet to download.
     let checksum = format!("sha256:{}", "0".repeat(64));
     let url = json!({"url": "https://h.invalid/lib", "checksum": checksum});
     let said = refused(of(native.clone(), url));
@@ -259,7 +260,7 @@ async fn a_development_manifest_is_loaded_without_requires() {
         "{said}"
     );
 
-    // What cannot be read is refused as any library is, not for its `requires`.
+    // A library that cannot be read gets the usual error for that, not one about `requires`.
     std::fs::remove_file(&plugin.library).expect("the library goes");
     let said = refused(of(native.clone(), local.clone()));
     assert!(
@@ -267,7 +268,8 @@ async fn a_development_manifest_is_loaded_without_requires() {
         "{said}"
     );
     let before = Plugin::in_c("int heph_plugin_create(void) { return 0; }");
-    // At a path of its own: Linux gives a process the library that it has already loaded from a path.
+    // It needs a path of its own: for a path that a process has already loaded, Linux returns the library
+    // in memory.
     let old = plugin.dir.path().join("old.so");
     std::fs::copy(&before.library, old).expect("another library");
     let said = refused(of(native, json!({"local": "old.so"})));
@@ -277,8 +279,8 @@ async fn a_development_manifest_is_loaded_without_requires() {
     );
 }
 
-/// A release, from the built library to a plugin that heph has loaded: `pack` is given a crate's
-/// `plugin.json`, with a library for each platform, and heph loads what it publishes.
+/// A whole release, from the built library to the loaded plugin. `pack` gets a crate's `plugin.json`, with a
+/// library for each platform, and heph loads what `pack` publishes.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_crate_declares_is_released_and_loaded() {
     let plugin = Plugin::of(&library());

@@ -12,17 +12,21 @@
 //!   sha256-<key>.staging/   the download and the decode, only while building
 //! ```
 //!
-//! The protocol is `driver-support`'s stage store's (`stage.rs`), run
-//! synchronously: `.ready` is written last and removed first; a hold takes
-//! the shared lock and then re-checks `.ready` and the directory; removal
-//! takes the exclusive lock without waiting and skips a held key. No tokio:
-//! the callers include rayon workers with no runtime, so every wait is a
-//! `try_*` retried with backoff, polling `cancelled`.
+//! The protocol is the same as the stage store's in `driver-support`
+//! (`stage.rs`), but synchronous:
 //!
-//! `.ready` holds across a power cut too, since nothing reads an entry again
-//! to check it: what it vouches for is flushed before it is written, and its
-//! own removal before anything else of the entry goes. `.ready` itself is not
-//! flushed: losing it costs a rebuild. Using an entry flushes nothing.
+//! - `.ready` is written last and removed first.
+//! - A hold takes the shared lock, then checks `.ready` and the directory again.
+//! - A removal takes the exclusive lock without waiting, and skips a held key.
+//!
+//! There is no tokio here, because some callers are rayon workers with no
+//! runtime. Every wait is a `try_*` retried with backoff, polling `cancelled`.
+//!
+//! `.ready` must be true after a power cut too, because nothing checks the
+//! content of an entry again. So everything it stands for is flushed before it
+//! is written. Its removal is flushed before the rest of the entry is removed.
+//! `.ready` itself is not flushed when written: losing it only costs a rebuild.
+//! Using an entry flushes nothing.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -41,14 +45,15 @@ use crate::files::{self, FILE_TOKEN};
 use crate::key::{Checksum, StoreKey, Variant};
 use crate::source::{DownloadGate, Source};
 
-/// The on-disk layout's version, a path component (`v1/`): a layout change
-/// (`.ready`, `.files`, modes) starts a fresh directory and moves no key.
+/// The version of the on-disk layout, a path component (`v1/`). A change to
+/// the layout (`.ready`, `.files`, modes) starts a new directory and changes
+/// no key.
 pub const STORE_LAYOUT_VERSION: u32 = 1;
 
-/// The most bytes one asset variant may download, and decode to (D28).
+/// The most bytes one asset variant may download, and the most it may decode to.
 pub const MAX_ASSET_BYTES: u64 = 2 << 30;
 
-/// The most entries one archive asset may hold (D28).
+/// The most entries one archive asset may hold.
 pub const MAX_ASSET_ENTRIES: u64 = 10_000;
 
 /// An unreferenced entry is removed by `gc` once unused this long.
@@ -95,16 +100,17 @@ pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 /// How far a [`flush`] goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Flush {
-    /// To the disk, which on macOS may still hold it in its cache.
+    /// To the disk. On macOS the disk may still hold it in its own cache.
     ToDisk,
-    /// The same, and all the disk's cache with it.
+    /// To the disk, and everything in the disk's cache is written too.
     WholeCache,
 }
 
 /// [`flush`], injected so tests see what is flushed when.
 type Flusher = Arc<dyn Fn(&Path, Flush) -> std::io::Result<()> + Send + Sync>;
 
-/// The asset variant's bytes did not hash to its pinned checksum (I4).
+/// The asset variant's bytes did not hash to its pinned checksum. This is
+/// checked before anything is decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChecksumMismatch {
     pub expected: Checksum,
@@ -202,8 +208,8 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
-    /// The store under `root` (`~/.heph/plugins/store`), sharing the
-    /// process-wide download gate, with D28's limits and the system clock.
+    /// The store under `root` (`~/.heph/plugins/store`), with the process-wide
+    /// download gate, the default [`StoreLimits`] and the system clock.
     /// Nothing is created until an asset is built.
     pub fn new(root: impl AsRef<Path>) -> Self {
         Self {
@@ -245,11 +251,13 @@ impl Store {
     }
 
     /// Hold `variant`'s entry, building it from `source` first unless it is
-    /// ready. Blocks the calling thread: waiting on another builder, and
-    /// downloading. Fails with [`CancelledError`] on the chain once
-    /// `cancelled` is set; with [`ChecksumMismatch`], [`DownloadTooLarge`],
-    /// [`archive::LimitExceeded`] or [`archive::TreeViolation`] on the chain
-    /// for those failures. Every error reads `asset <source> (<encoding>): …`.
+    /// ready. Blocks the calling thread while it waits for another builder and
+    /// while it downloads.
+    ///
+    /// The error chain holds [`CancelledError`] once `cancelled` is set, and
+    /// [`ChecksumMismatch`], [`DownloadTooLarge`], [`archive::LimitExceeded`]
+    /// or [`archive::TreeViolation`] for those failures. Every error reads
+    /// `asset <source> (<encoding>): …`.
     pub fn ensure(
         &self,
         variant: &Variant,
@@ -274,8 +282,9 @@ impl Store {
                 return Ok(held);
             }
             let lock = FRWLock::new(self.sidecar(&key, LOCK));
-            // Whoever builds it meanwhile then holds it shared until its
-            // process ends, so the wait is over once it is ready.
+            // Another process that builds the entry then holds it shared, maybe
+            // until that process ends. The exclusive lock may never be free, so
+            // stop waiting for it once the entry is ready.
             let ready = self.sidecar(&key, READY);
             let build_or_hold = || match lock.try_write()? {
                 Some(guard) => Ok(Some(Some(guard))),
@@ -347,7 +356,7 @@ impl Store {
     }
 
     /// Refresh `.ready`'s mtime when it is over [`TOUCH_AFTER`] old.
-    /// Best-effort: a failure costs the entry an early `gc`, nothing else.
+    /// Best-effort: after a failure, `gc` may remove the entry too early.
     fn touch(&self, key: &StoreKey) {
         let ready = self.sidecar(key, READY);
         let now = (self.clock)();
@@ -456,11 +465,12 @@ impl Store {
         self.publish_ready(key)
     }
 
-    /// Flush all that `key`'s `.ready` will vouch for: each file with its
-    /// mode, the directories naming them, `.files`, and the layout directory
-    /// naming the entry. Only the last flush empties the disk's cache, for all
-    /// of them: on a Mac's SSD 10,000 small files take 0.2 s this way, and 1
-    /// to 15 s with [`Flush::WholeCache`] for each. One library takes 10 ms.
+    /// Flush everything that `key`'s `.ready` stands for: each file with its
+    /// mode, the directories that name the files, `.files`, and the layout
+    /// directory that names the entry. Only the last flush empties the disk's
+    /// cache, and it does so for all of them. On a Mac's SSD, 10,000 small files
+    /// take 0.2 s this way, and 1 to 15 s with [`Flush::WholeCache`] for each.
+    /// One library takes 10 ms.
     fn flush_entry(
         &self,
         key: &StoreKey,
@@ -495,7 +505,7 @@ impl Store {
     }
 
     /// Stream `source` into `dest` through the download gate, capped and
-    /// hashed as it is written; the digest of what landed.
+    /// hashed as it is written. Returns the digest of the written bytes.
     fn download(
         &self,
         source: &dyn Source,
@@ -534,9 +544,9 @@ impl Store {
         Ok(Checksum::from_digest(out.hasher.finalize().into()))
     }
 
-    /// Remove everything of `key`: `.ready` first, and on disk too, so an
-    /// interrupted sweep leaves an entry that is not ready, never a `.ready`
-    /// over half a tree. Only under the key's exclusive lock.
+    /// Remove everything of `key`. `.ready` goes first, and its removal is
+    /// flushed, so an interrupted sweep leaves an entry that is not ready,
+    /// never a `.ready` for half a tree. Only under the key's exclusive lock.
     fn sweep(&self, key: &StoreKey) -> anyhow::Result<()> {
         for suffix in [READY, FILES] {
             let path = self.sidecar(key, suffix);
@@ -593,10 +603,10 @@ impl Store {
             || self.entry_dir(key).exists()
     }
 
-    /// Remove every entry `referenced` does not name that is unused for
-    /// [`GC_UNUSED_AFTER`] before `now` (its `.ready`'s mtime), and every
-    /// incomplete one (no `.ready`) nobody is building. A held or building
-    /// key is skipped and reported with its holder.
+    /// Remove two kinds of entry that `referenced` does not name: one unused for
+    /// [`GC_UNUSED_AFTER`] before `now` (by its `.ready`'s mtime), and an
+    /// incomplete one (no `.ready`) that nobody is building. A key that is held
+    /// or being built is skipped and reported with its holder.
     pub fn gc(&self, referenced: &HashSet<StoreKey>, now: SystemTime) -> anyhow::Result<Removal> {
         let unused = |store: &Self, key: &StoreKey| {
             match std::fs::metadata(store.sidecar(key, READY)).and_then(|m| m.modified()) {
@@ -618,8 +628,8 @@ impl Store {
         Ok(report)
     }
 
-    /// Remove `keys`' entries whatever their age (`resolve-plugins --force`);
-    /// a held or building key is skipped and reported with its holder.
+    /// Remove `keys`' entries whatever their age (`resolve-plugins --force`). A
+    /// key that is held or being built is skipped and reported with its holder.
     pub fn force(&self, keys: impl IntoIterator<Item = StoreKey>) -> anyhow::Result<Removal> {
         let mut report = Removal::default();
         for key in keys {
@@ -675,8 +685,8 @@ impl Store {
     }
 }
 
-/// A stored asset held for use: while it lives, no `gc` or `force` removes
-/// it (I5). Holds one lock fd open.
+/// A stored asset held for use. While this value lives, no `gc` or `force`
+/// removes the asset. Holds one lock fd open.
 #[derive(Debug)]
 pub struct HeldAsset {
     key: StoreKey,
@@ -785,8 +795,9 @@ fn acquire<G>(
     }
 }
 
-/// Flush `path`, a file or a directory. A filesystem that has no such flush (a
-/// network home, some for a directory) is left to its own guarantees.
+/// Flush `path`, a file or a directory. Some filesystems have no such flush,
+/// for example a network home, or have none for a directory. That is not an
+/// error: the entry then has only the guarantees of the filesystem.
 fn flush(path: &Path, how: Flush) -> std::io::Result<()> {
     use rustix::io::Errno;
     let file = std::fs::File::open(path)?;
@@ -845,8 +856,8 @@ fn set_mode(path: &Path, mode: u32) -> anyhow::Result<()> {
         .with_context(|| format!("chmod {mode:o} {}", path.display()))
 }
 
-/// The download's writer: refuses bytes past `cap` and any write once
-/// `cancelled` is set, hashing what lands.
+/// The download's writer. It hashes what it writes, and refuses bytes past
+/// `cap` and any write once `cancelled` is set.
 struct Capped<'c, W> {
     inner: W,
     cap: u64,

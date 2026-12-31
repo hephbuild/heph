@@ -1,11 +1,11 @@
-//! The host's half of a presentation (D20): what a presenter renders is
-//! checked against what it declared before a byte is written, and the helper
-//! shims a presentation puts on `PATH` come after the target's own tools.
+//! What the host does for a presentation. It checks what a presenter renders
+//! against what the presenter declared, before a byte is written. It puts the
+//! helper shims of a presentation on `PATH` after the target's own tools.
 //!
-//! The first test takes a run's steps (`Engine::presenter`, then `render`
-//! against `Engine::presenter_reservations`, then `write_rendered`) with a
-//! presenter the test registers under a plugin of its own, so it can render anything
-//! at all — exactly what a third-party plugin could. The other two go through
+//! The first test takes the steps of a run: `Engine::presenter`, then `render`
+//! against `Engine::presenter_reservations`, then `write_rendered`. Its
+//! presenter is registered under a plugin of its own, so it can render
+//! anything, as a third-party plugin could. The tests of the shims go through
 //! a real run with the builtin Docker presenter, whose shim is the one name a
 //! presentation puts on `PATH`.
 #![expect(
@@ -28,9 +28,9 @@ use std::sync::Arc;
 const PLUGIN: &str = "presenter_e2e";
 const COMPONENT: &str = "presenter_e2e.echo";
 
-/// Renders whatever the request's config says, verbatim: `config` is a
-/// [`Rendered`]. Its declaration is fixed, so every row is a presenter
-/// rendering something it did or did not declare.
+/// Renders what the request's config says, verbatim: `config` is a
+/// [`Rendered`]. Its declaration is fixed, so each test row renders something
+/// that the presenter did or did not declare.
 struct Echo;
 
 #[async_trait::async_trait]
@@ -111,10 +111,10 @@ fn entries(dir: &Path) -> Vec<String> {
     out
 }
 
-/// A presenter may render only what it declared — an environment variable,
-/// a file (one plain component, no path), a config key, a shim — and the
-/// host refuses anything else before writing a byte (D20, E3). The declared
-/// render is the control: it is written, at `0600`.
+/// A presenter may render only what it declared: an environment variable,
+/// a file (one plain component, no path), a config key or a shim. The host
+/// refuses anything else before it writes a byte. The declared render is the
+/// control: it is written, with mode `0600`.
 #[tokio::test]
 async fn a_presenter_writing_an_undeclared_key_or_path_is_refused() -> anyhow::Result<()> {
     let ws = htestkit::WorkspaceBuilder::new()?
@@ -252,7 +252,7 @@ target(name = "t", driver = "auth.credential",
 "#;
 
 /// The target's tools lead `PATH`, the presentation's shim directory comes
-/// right after them, and both come before anything else (D20).
+/// right after them, and both come before anything else.
 #[tokio::test]
 async fn presentation_shims_come_after_the_targets_tools() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -296,8 +296,8 @@ target(name = "a", driver = "bash", out = "o.txt", cache = False,
     Ok(())
 }
 
-/// A tool named like the presentation's helper shim is what the target
-/// asked for: it runs, not the shim — asserted by what it prints.
+/// The target declares a tool with the same name as the presentation's helper
+/// shim. The tool runs, not the shim, which the test tells by what it prints.
 #[tokio::test]
 async fn a_shim_named_like_a_declared_tool_loses_to_the_tool() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -323,10 +323,11 @@ target(name = "a", driver = "bash", out = "o.txt", cache = False,
     Ok(())
 }
 
-/// D7: a vendor presentation is its plugin's. A workspace that does not
-/// configure that plugin is refused when the consumer's def is resolved,
-/// before anything is acquired, naming the plugin and where its entry goes.
-/// A helper names its presenter component, whose plugin is the one refused.
+/// A vendor presentation belongs to its plugin. In a workspace that does not
+/// configure that plugin, the presentation is refused when the consumer's def
+/// is resolved, before anything is acquired. The refusal names the plugin and
+/// where its entry goes. For a helper, that is the plugin of the presenter
+/// component it names.
 #[tokio::test]
 async fn a_presentation_whose_plugin_is_not_configured_is_refused_naming_it() -> anyhow::Result<()>
 {
@@ -338,8 +339,9 @@ async fn a_presentation_whose_plugin_is_not_configured_is_refused_naming_it() ->
         .build()?;
     let marker = ws.dir.path().join("acquired");
     // Each presentation is the dict its plugin's function returns
-    // (`heph.aws.process()`, `heph.oci.docker([...])`): without the plugin
-    // the function is unknown at evaluation, and the dict reaches the check.
+    // (`heph.aws.process()`, `heph.oci.docker([...])`). Without the plugin
+    // the function is unknown at evaluation, so only a dict written by hand
+    // reaches the check.
     let rows = [
         ("aws", r#"{"helper": {"presenter": "aws"}}"#, "aws", "aws"),
         (
@@ -404,9 +406,9 @@ target(name = "{name}", driver = "bash", out = "o.txt", cache = False,
     Ok(())
 }
 
-/// D7's other half: a configured plugin that lacks the named component is
-/// the registry's typed [`UnknownPresenter`], naming the component, refused
-/// at the consumer's def before anything is acquired.
+/// When a configured plugin lacks the named component, the registry returns a
+/// typed [`UnknownPresenter`] that names the component. The refusal comes when
+/// the consumer's def is resolved, before anything is acquired.
 ///
 /// [`UnknownPresenter`]: heph::engine::credential_presenter::UnknownPresenter
 #[tokio::test]
@@ -455,8 +457,8 @@ target(name = "a", driver = "bash", out = "o.txt", cache = False,
     Ok(())
 }
 
-/// A presenter declaring a listener that fails to present, quoting the
-/// listener's secret in its error, and keeps the secret for the test.
+/// A presenter that declares a listener and fails to present. Its error quotes
+/// the listener's secret, and it keeps the secret for the test.
 struct Leaky {
     secret: Arc<std::sync::OnceLock<String>>,
 }
@@ -486,10 +488,10 @@ impl CredentialPresenter for Leaky {
     }
 }
 
-/// The listener's secret is scrubbed out of the consumer's failure like the
-/// material (I7), from the moment the listener is opened: a presenter that
-/// fails quoting it leaves it in neither `run --json` nor `inspect failure
-/// --json`.
+/// The host removes the listener's secret from the consumer's failure, as it
+/// does for the material, from the moment the listener is opened. A presenter
+/// that fails and quotes the secret leaves it in neither `run --json` nor
+/// `inspect failure --json`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_listeners_secret_is_scrubbed_from_the_consumers_failure() -> anyhow::Result<()> {
     let secret = Arc::new(std::sync::OnceLock::new());
@@ -574,8 +576,8 @@ impl CredentialPresenter for Handing {
     }
 }
 
-/// `secret` in base64, alone and behind a user as in a `Basic` header, where it begins elsewhere in a
-/// group of three bytes.
+/// `secret` in base64, alone and after a user as in a `Basic` header. After a user, it begins at another
+/// position in a group of three bytes.
 fn in_base64(secret: &str) -> [String; 2] {
     use base64::Engine as _;
     [secret.to_owned(), format!("user:{secret}")]
@@ -639,8 +641,8 @@ impl ManagedDriver for Quoting {
     }
 }
 
-/// What a driver quotes of the listener's secret, which its presenter handed the target, is nowhere that a
-/// failed run is told of: not as it is, and not in base64.
+/// The presenter hands the target the listener's secret, and the driver quotes it. No report of the failed
+/// run holds the secret, neither as it is nor in base64.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_run_says_its_listeners_secret_in_no_form() -> anyhow::Result<()> {
     let secret = Arc::new(std::sync::OnceLock::new());
@@ -715,7 +717,8 @@ async fn a_failed_run_says_its_listeners_secret_in_no_form() -> anyhow::Result<(
         ("the kept record", read("diagnostic.json")?),
         ("what the provider hears", format!("{heard:?}")),
     ];
-    // Of base64 the last characters may stay, which have a bit or two of the secret: a piece is 16.
+    // The last characters of the base64 may stay, since they hold only a bit or two of the secret. So the
+    // test looks for pieces of 16 characters.
     let encoded = in_base64(&secret);
     let pieces = encoded.iter().flat_map(|e| {
         let ends = 16..=e.len();
@@ -733,7 +736,7 @@ async fn a_failed_run_says_its_listeners_secret_in_no_form() -> anyhow::Result<(
     }
     assert!(leaks.is_empty(), "the secret is in: {leaks:#?}");
 
-    // The texts are there, and say the rest.
+    // The texts are not empty: they hold the rest of the message.
     for text in [&events, &entries, &inspected] {
         assert!(
             text.contains(
@@ -779,10 +782,10 @@ impl CredentialPresenter for Listening {
     }
 }
 
-/// A helper presenter: it answers on the helper socket, and hands the target
-/// the helper's argv in `HEPH_E2E_HELPER` when its config says `"hand":
-/// true` — as a kubeconfig's `exec` does — and nothing otherwise, as an AWS
-/// web identity registers a helper it never names.
+/// A helper presenter, which answers on the helper socket. When its config
+/// says `"hand": true`, it hands the target the helper's argv in
+/// `HEPH_E2E_HELPER`, as a kubeconfig's `exec` does. Otherwise it hands over
+/// nothing, as an AWS web identity registers a helper it never names.
 struct Calling;
 
 #[async_trait::async_trait]
@@ -888,14 +891,20 @@ esac
     Ok(docker)
 }
 
-/// A workspace whose credentials present through a listener ([`Listening`],
-/// `//auth:listen`), a helper the rendering hands the target
-/// (`//auth:helper`) and a helper it does not (`//auth:silent`). Runner
-/// targets: `//xr:wrap` (builtin, here), `//xr:switched` ([`Switched`],
-/// crossing the plugin seam, on when `on` is), and oci runners on the
-/// container's own network (`//xr:oci`) and the host's (`//xr:oci_host`),
-/// whose `docker` stub names its daemon `daemon`. A consumer
-/// `//app:<credential>_<runner>` per pair used below, and one with no runner.
+/// A workspace with three credentials. They present through:
+/// - a listener ([`Listening`], `//auth:listen`);
+/// - a helper that the rendering hands the target (`//auth:helper`);
+/// - a helper that it does not hand over (`//auth:silent`).
+///
+/// Its runner targets are:
+/// - `//xr:wrap`: builtin, runs here;
+/// - `//xr:switched`: [`Switched`], over the plugin protocol, on when `on` is;
+/// - `//xr:oci`: an oci runner on the container's own network;
+/// - `//xr:oci_host`: an oci runner on the host's network.
+///
+/// The `docker` stub of the oci runners names its daemon `daemon`. There is a
+/// consumer `//app:<credential>_<runner>` for each pair used below, and one
+/// with no runner.
 fn listener_workspace(
     daemon: &str,
     on: Arc<std::sync::atomic::AtomicBool>,
@@ -910,14 +919,15 @@ fn listener_workspace(
             heph::pluginexec::Driver::new_bash().with_host_path(),
         ))
         .with_plugin(PLUGIN, move |init| {
-            // As heph holds a library's runner, so its answer crosses the seam.
-            // The presenters are heph's own calls.
+            // The runner is held as heph holds a library's runner, so its
+            // answer crosses the plugin protocol. heph calls the presenters
+            // directly.
             let parts = plugin_testkit::parts(PLUGIN, &init.root, &init.home, |_| {
                 Ok(plugin_testkit::Plugin::new().runner(Arc::new(Switched(on))))
             })?;
             Ok(parts.with_presenters(vec![Arc::new(Listening), Arc::new(Calling)]))
         })
-        // The runner is what the oci cdylib hands the host; in process it
+        // The oci cdylib hands this runner to the host. In process, the runner
         // joins the plugin's parts.
         .with_plugin("oci", move |_| {
             let mut parts = heph::engine::PluginParts::default().with_managed_driver(Box::new(
@@ -1001,8 +1011,8 @@ target(name = "oci_host", driver = "oci.runner", image = "img", run_args = ["--n
     Ok((ws, bin))
 }
 
-/// The refusal a run through a runner with no route to the client ends in,
-/// as its failure record carries it, and the record's message.
+/// The refusal of a run whose runner has no route to the client, as the
+/// failure record carries it, and the record itself.
 async fn refused(
     ws: &htestkit::Workspace,
     addr: &str,
@@ -1058,15 +1068,20 @@ async fn refusal_json(
     Ok((entry, serde_json::to_value(&view)?))
 }
 
-/// A run whose process has to reach the client (a listener, a helper its
-/// rendering hands it) runs here, and through a runner that says the target
-/// reaches this host (`wrap`; an oci container on the host network of a
-/// daemon on this host). Through an oci container on its own network, or on
-/// the host network of a daemon elsewhere (`docker-desktop`), it is refused
-/// before its command starts, naming the target, the credential, the
-/// presenter, the runner, the runner's reason and the presenter's remedy.
-/// The helper socket is never reachable from a container; a helper the
-/// rendering never names asks nothing.
+/// The process of a run may have to reach the client: a listener, or a helper
+/// that the rendering hands it.
+///
+/// Such a run works here, and through a runner that says the target reaches
+/// this host. `wrap` does, and so does an oci container on the host network of
+/// a daemon on this host.
+///
+/// It is refused through an oci container on its own network, or on the host
+/// network of a daemon elsewhere (`docker-desktop`). The refusal comes before
+/// the command starts. It names the target, the credential, the presenter, the
+/// runner, the runner's reason and the presenter's remedy.
+///
+/// The helper socket is never reachable from a container. A helper that the
+/// rendering never names needs no route.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_run_with_no_route_to_the_client_is_refused() -> anyhow::Result<()> {
     let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1136,7 +1151,7 @@ async fn a_run_with_no_route_to_the_client_is_refused() -> anyhow::Result<()> {
     );
     assert!(r.reason.contains("helper socket"), "{}", r.reason);
 
-    // Across the plugin seam, the runner's own words.
+    // The runner's own words arrive over the plugin protocol.
     on.store(false, std::sync::atomic::Ordering::SeqCst);
     let (r, _) = refused(&ws, "//app:listen_switched").await?;
     assert_eq!(r.reason, "switched off");
@@ -1144,8 +1159,8 @@ async fn a_run_with_no_route_to_the_client_is_refused() -> anyhow::Result<()> {
 }
 
 /// A daemon that does not run on this host (Docker Desktop's VM) gives a
-/// host-network container the VM's loopback: the run is refused, naming
-/// the daemon.
+/// host-network container the VM's loopback. The run is refused, and the
+/// refusal names the daemon.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_host_network_container_on_a_daemon_elsewhere_is_refused() -> anyhow::Result<()> {
     let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1156,10 +1171,10 @@ async fn a_host_network_container_on_a_daemon_elsewhere_is_refused() -> anyhow::
     Ok(())
 }
 
-/// The route is the runner's answer at run time, and reaches no key: the
-/// runner's and the consumer's `hashin` are the same whichever way it is
-/// answered, and a refused run cached nothing, so the next run, answered
-/// the other way, runs.
+/// The route is the runner's answer at run time, and reaches no key. The
+/// `hashin` of the runner and of the consumer are the same for both answers.
+/// A refused run caches nothing, so the next run, which gets the other answer,
+/// runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_route_moves_no_cache_key() -> anyhow::Result<()> {
     let on = Arc::new(std::sync::atomic::AtomicBool::new(false));

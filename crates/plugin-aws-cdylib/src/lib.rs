@@ -8,11 +8,11 @@
 //! hook. The host registers them exactly as a builtin's, under the same
 //! declaration and render checks.
 //!
-//! None of them reads anything of the configuration but the plugin's name,
-//! spawns anything or reads the environment at create, so this create cannot
-//! fail on the host: the functions are pure, and the backend builds a cache's
-//! client only when the host opens it, from the environment the host hands
-//! it, and runs its requests on this library's own runtime.
+//! At create, none of them spawns anything, reads the environment, or reads
+//! anything of the configuration but the plugin's name. So this create cannot
+//! fail on the host. The functions are pure. The backend builds a cache's
+//! client only when the host opens the cache, from the environment that the
+//! host hands it. Its requests run on this library's own runtime.
 
 use plugin_sdk::{CreateCx, Plugin, PluginDef};
 

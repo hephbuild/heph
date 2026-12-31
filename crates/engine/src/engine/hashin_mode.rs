@@ -1,6 +1,6 @@
-//! What a target with `cache.key_on = "inputs"` may not have (H7). Its
-//! dependents are keyed on its `hashin`, so a value its run reads and no
-//! `hashin` holds could change its output with nothing telling them.
+//! What a target with `cache.key_on = "inputs"` may not have: a value its run
+//! reads and no `hashin` holds. Its dependents are keyed on its `hashin`, so
+//! such a value could change its output without changing their keys.
 //!
 //! The engine asks this of every driver's final def. What only the driver can
 //! see (exec's own `runtime_env` and `runtime_pass_env`) the driver refuses.
@@ -99,11 +99,11 @@ fn runtime_read(refs: &[DeferredRef]) -> Option<Unhashed> {
 
 /// The first unhashed input of `def` that is staged for its run.
 ///
-/// Except the driver's own ([`InputOrigin::Driver`]), as the nix a pinned
-/// `nix` target is built with: nobody declared it, so there is nothing to
-/// change, and by leaving it unhashed the driver states that the output does
-/// not depend on it. An origin that is not said is refused, so that a driver
-/// has to say so.
+/// The driver's own inputs ([`InputOrigin::Driver`]) are accepted, for example
+/// the nix a pinned `nix` target is built with. Nobody declared such an input,
+/// so there is nothing to change, and by leaving it unhashed the driver states
+/// that the output does not depend on it. An input whose driver does not state
+/// an origin is refused, so that a driver has to state it.
 fn unhashed_input(def: &TargetDef) -> Option<Unhashed> {
     let input = def
         .inputs
@@ -171,9 +171,10 @@ mod tests {
         def
     }
 
-    /// Every list a `transitive` can hold, reached through a group: refused
-    /// unhashed, naming the entry and the member that declares it, accepted
-    /// hashed, and accepted unhashed in the default mode.
+    /// Covers every list a `transitive` can hold, reached through a group. An
+    /// unhashed entry is refused, and the error names the entry and the member
+    /// that declares it. A hashed entry is accepted, and so is an unhashed one
+    /// in the default mode.
     #[test]
     fn an_unhashed_transitive_value_is_refused() {
         type Fill = fn(&mut Sandbox, bool);
@@ -229,8 +230,9 @@ mod tests {
     }
 
     /// A target's own unhashed input is refused whoever declared it, and also
-    /// when its driver does not say; only one the driver says is its own is
-    /// not. One that is not staged (a scratch, a credential) is no concern.
+    /// when its driver does not state the origin. Only one that the driver
+    /// states is its own is accepted. One that is not staged (a scratch, a
+    /// credential) is not checked.
     #[test]
     fn only_a_drivers_own_unhashed_input_is_accepted() {
         let input = |origin, hashed, runtime| Input {

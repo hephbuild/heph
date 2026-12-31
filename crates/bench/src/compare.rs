@@ -1,7 +1,6 @@
-//! Regression decision: baseline (N-1) vs candidate (N) results, per
-//! scenario, matched against a noise floor derived from the baseline's own
-//! rep spread — the `perf-measurement` agent's doctrine ("any delta inside
-//! noise band is noise") applied mechanically instead of by eyeballing.
+//! Regression decision: baseline (N-1) against candidate (N) results, per
+//! scenario. The noise floor comes from the spread of the baseline's own
+//! reps, and a delta inside it is noise, not a regression.
 
 use crate::timing::RunResults;
 use anyhow::{Context, Result};
@@ -28,18 +27,20 @@ pub enum Stat {
     /// The mean: every scenario that does not say otherwise.
     #[default]
     Mean,
-    /// The median, which one slow rep cannot move: the codegen bars' (spec:
-    /// "the median of 5 interleaved runs").
+    /// The median, which one slow rep cannot move. The codegen bars use it.
     Median,
 }
 
-/// A scenario's entry in the thresholds file: a bare number is the pct floor
-/// (`{"cold": 20.0}`); an object can change how noise applies and which
-/// statistic is compared; a list holds several bars for one scenario, one
-/// row each, e.g. a gating bar and a reported one. A bar always compares a
-/// scenario with the same scenario of the baseline build: comparing it with
-/// another scenario holds a fixed cost to a bar the baseline moves, and
-/// fails on commits that changed neither.
+/// A scenario's entry in the thresholds file.
+///
+/// - A bare number is the pct floor (`{"cold": 20.0}`).
+/// - An object can change how noise applies and which statistic is compared.
+/// - A list holds several bars for one scenario, one row each, e.g. a gating
+///   bar and a reported one.
+///
+/// A bar always compares a scenario with the same scenario of the baseline
+/// build. Comparing it with another scenario would hold a fixed cost to a bar
+/// the baseline moves, and would fail on commits that changed neither.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Threshold {
     Pct(f64),
@@ -125,8 +126,8 @@ pub struct ScenarioVerdict {
     /// (`noise_k * stdev/mean * 100`).
     pub noise_band_pct: f64,
     /// `max(configured threshold, noise_band_pct)`, or their sum under
-    /// [`NoiseRule::Add`] — the delta actually has to clear this to count as
-    /// a regression.
+    /// [`NoiseRule::Add`]. A delta counts as a regression only when it is
+    /// over this.
     pub effective_threshold_pct: f64,
     /// `false` for a reported row: `regression` is then always `false`, and
     /// `over_bar` says whether it would have been one.
@@ -171,13 +172,14 @@ impl Stat {
     }
 }
 
-/// Pure decision function — the thing under test. `bar.pct` is the
-/// configured floor for this scenario; the actual bar a regression must
-/// clear is `max(pct, noise_k * baseline stdev-as-pct-of-mean)`, so a noisy
-/// scenario never trips on run-to-run variance alone. Under
-/// [`NoiseRule::Add`] the bar is their sum instead. The delta is between
-/// each side's `bar.stat`; the noise band is the baseline's spread whatever
-/// the stat. A bar with `gate: false` is never a regression.
+/// Decides one bar of one scenario. Pure.
+///
+/// `bar.pct` is the configured floor for this scenario. A regression must be
+/// over `max(pct, noise_k * baseline stdev-as-pct-of-mean)`, so run-to-run
+/// variance alone does not fail a noisy scenario. Under [`NoiseRule::Add`]
+/// the bar is their sum instead. The delta is between each side's `bar.stat`;
+/// the noise band is the baseline's spread whatever the stat. A bar with
+/// `gate: false` is never a regression.
 pub fn decide_bar(
     scenario: &str,
     baseline: &[f64],
@@ -230,9 +232,9 @@ pub fn load(path: &Path) -> Result<RunResults> {
     serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
 }
 
-/// Per-scenario threshold overrides, e.g. `{"scale": 12.0, "cold": 15.0}` —
-/// scenarios with different natural variance get different floors (see
-/// [`Threshold`] for the object form). Missing entries fall back to
+/// Per-scenario threshold overrides, e.g. `{"scale": 12.0, "cold": 15.0}`:
+/// scenarios with different natural variance get different floors. See
+/// [`Threshold`] for the other forms. Missing entries fall back to
 /// `default_threshold_pct`.
 pub fn load_thresholds(path: Option<&Path>) -> Result<HashMap<String, Threshold>> {
     let Some(path) = path else {
@@ -514,9 +516,9 @@ mod tests {
         assert!(median(&[]).abs() < f64::EPSILON);
     }
 
-    /// A scenario with a gating bar and a reported one gets a row for each;
-    /// the reported row over its bar says so and is never a regression, so
-    /// the workflow's grep for REGRESSION never fails on it.
+    /// A scenario with a gating bar and a reported one gets a row for each. A
+    /// reported row over its bar says so and is never a regression, so the
+    /// workflow's grep for REGRESSION never fails on it.
     #[test]
     fn a_reported_bar_is_a_row_but_never_a_regression() {
         let baseline = results(&[("codegen-glob-cold", &[100.0, 100.0, 100.0, 100.0, 100.0])]);

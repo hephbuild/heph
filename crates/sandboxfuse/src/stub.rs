@@ -1,6 +1,6 @@
-//! Compile-time stub used when FUSE support is unavailable (non-linux or
-//! the `fuse-sandbox` feature is off). All entry points return errors so
-//! the bridge transparently takes the copy path.
+//! Compile-time stub for a build without FUSE support (not unix, or the
+//! `fuse-sandbox` feature is off). `Mount::mount` returns an error, so the
+//! bridge copies the inputs instead.
 
 use hcore::hartifactcontent::ReadSeek;
 use hcore::hartifactcontent::tar_index::TarIndex;

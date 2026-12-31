@@ -1,18 +1,17 @@
 //! macOS kqueue backend for `process_watcher`.
 //!
-//! Single dedicated thread owns one kqueue fd. Each registered pid is
+//! One dedicated thread owns one kqueue fd. Each registered pid is
 //! added as an `EVFILT_PROC` filter with `NOTE_EXIT | EV_ONESHOT`. New
-//! registrations arrive over an `mpsc` channel; the loop drains them
+//! registrations arrive over an `mpsc` channel. The loop drains them
 //! once per iteration (unconditionally, before each `kevent` call) and
-//! again whenever an `EVFILT_USER` wake-up arrives. The wake-up is a
-//! latency optimisation only — a dropped user-event delays a
-//! registration by at most the 1s `kevent` timeout, never strands it.
+//! again whenever an `EVFILT_USER` wake-up arrives. The wake-up only
+//! lowers latency: a dropped user event delays a registration by at most
+//! the 1s `kevent` timeout, and never loses it.
 //!
-//! `EV_RECEIPT` is used on `EV_ADD` so we synchronously detect `ESRCH`
-//! (child already exited before we could register). In that case we reap
-//! inline with `waitpid(WNOHANG)` and resolve the caller's oneshot
-//! immediately — the kernel guarantees the zombie is collectable until
-//! someone reaps it.
+//! `EV_ADD` uses `EV_RECEIPT` to detect `ESRCH` synchronously: the child
+//! exited before it could be registered. In that case the thread reaps it
+//! inline with `waitpid(WNOHANG)` and answers the caller immediately. The
+//! kernel keeps the zombie until someone reaps it.
 
 use std::collections::HashMap;
 use std::io;
@@ -48,8 +47,8 @@ pub(super) fn start(rx: mpsc::Receiver<Registration>) -> io::Result<super::WakeF
 
     let wake: super::WakeFn = Box::new(move || {
         let trigger = make_kevent(WAKE_IDENT, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER, 0);
-        // Best-effort: a failed trigger is harmless because the next
-        // process-exit event will wake the loop and drain the mpsc.
+        // A failed trigger is harmless: the loop drains the channel at its
+        // next iteration, at most 1s later.
         drop(submit_kevents(kq, &[trigger]));
     });
     Ok(wake)
@@ -60,24 +59,22 @@ fn run_loop(kq: i32, rx: mpsc::Receiver<Registration>) {
     // SAFETY: kevent is plain-data; zero-init is a valid representation.
     let mut events: [libc::kevent; EVENT_BATCH] = unsafe { std::mem::zeroed() };
 
-    // 1 second poll backstop. macOS `EVFILT_PROC NOTE_EXIT` is observed
-    // to silently drop events under heavy concurrent spawn load (see
-    // `crate::proc_exec`). Every second we iterate `pending` and probe
-    // each pid with `waitpid(WNOHANG)`; any pid that has actually exited
-    // is resolved even if the kernel never delivered NOTE_EXIT.
+    // macOS can drop `EVFILT_PROC NOTE_EXIT` events without an error when
+    // many processes are spawned at once (see `crate::proc_exec`). So the
+    // loop wakes at least every second and probes each pid in `pending` with
+    // `waitpid(WNOHANG)`. A pid that has exited is resolved even if the
+    // kernel never delivered NOTE_EXIT.
     let timeout = libc::timespec {
         tv_sec: 1,
         tv_nsec: 0,
     };
 
     loop {
-        // Drain pending registrations unconditionally each iteration. The
-        // EVFILT_USER trigger from `wake()` is a latency optimisation only —
-        // macOS occasionally drops user-events under load, and a dropped
-        // trigger must not strand a registration in the mpsc forever (no
-        // NOTE_EXIT filter armed → no exit notification → `Handle::wait`
-        // blocks forever). The 1s `kevent` timeout caps the worst-case
-        // registration latency.
+        // Drain the registrations in every iteration, whatever woke the loop.
+        // macOS sometimes drops the EVFILT_USER trigger of `wake()` under
+        // load. Without this drain, that registration would stay in the
+        // channel with no NOTE_EXIT filter, and `Handle::wait` would block
+        // forever. The 1s `kevent` timeout limits the delay.
         drain_registrations(kq, &rx, &mut pending);
 
         // SAFETY: kq is a live fd we own; events buffer is owned and sized
@@ -103,8 +100,8 @@ fn run_loop(kq: i32, rx: mpsc::Receiver<Registration>) {
         let count = usize::try_from(n).unwrap_or(0).min(EVENT_BATCH);
         for ev in events.iter().take(count) {
             if ev.filter == libc::EVFILT_USER {
-                // Low-latency path for the common case. Idempotent with the
-                // pre-kevent drain above.
+                // Registers a new pid without waiting for the next iteration.
+                // Draining twice is harmless.
                 drain_registrations(kq, &rx, &mut pending);
             } else if ev.filter == libc::EVFILT_PROC {
                 let pid = ev.ident as i32;
@@ -117,9 +114,9 @@ fn run_loop(kq: i32, rx: mpsc::Receiver<Registration>) {
     }
 }
 
-/// Backstop poll: probe every pending pid with `waitpid(WNOHANG)` and
-/// resolve those that have already exited. Catches `NOTE_EXIT` events
-/// that the kernel silently dropped under load.
+/// Probes every pending pid with `waitpid(WNOHANG)` and resolves those that
+/// have already exited. This catches the exits whose `NOTE_EXIT` event the
+/// kernel dropped under load.
 fn poll_pending(pending: &mut HashMap<i32, mpsc::Sender<io::Result<ExitStatus>>>) {
     if pending.is_empty() {
         return;
@@ -139,8 +136,8 @@ fn poll_pending(pending: &mut HashMap<i32, mpsc::Sender<io::Result<ExitStatus>>>
         } else if r < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ECHILD) {
-                // Status lost — surface as error rather than fabricating
-                // success. Pid stays in `pending` until removed below.
+                // The status is lost. Report an error instead of inventing a
+                // success. The pid stays in `pending` until removed below.
                 tracing::debug!(
                     pid,
                     "process_watcher: backstop poll hit ECHILD; another reaper got it — status lost"
@@ -212,12 +209,11 @@ fn drain_registrations(
 }
 
 fn reap(pid: i32) -> io::Result<ExitStatus> {
-    // NOTE_EXIT (or ESRCH on EV_ADD) guarantees the child exited, but under
-    // load the zombie sometimes isn't reapable on the very next syscall.
-    // Poll briefly before giving up — synthesizing a 0 status here would
-    // silently corrupt the caller's exit code (real bug surfaced by the
-    // stress test). Total wait is bounded so a truly missing zombie
-    // surfaces as an error rather than parking the watcher.
+    // NOTE_EXIT (or ESRCH on EV_ADD) guarantees that the child exited, but
+    // under load the zombie is sometimes not reapable on the next syscall.
+    // So poll for a short time. An invented status of 0 would give the caller
+    // a wrong exit code. The total wait is bounded, so a zombie that never
+    // appears is an error and does not block the watcher.
     const ATTEMPTS: u32 = 50;
     const SLEEP: std::time::Duration = std::time::Duration::from_millis(2);
     let mut attempt = 0;

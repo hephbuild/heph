@@ -46,10 +46,9 @@ pub fn go_available() -> bool {
 
 /// Skipping is fine on a dev machine without Go; in CI it is a broken job.
 ///
-/// Every test in this crate needs `go` on PATH, so a runner without it turns the
-/// whole suite green in a quarter of a second — indistinguishable from a suite
-/// that passed, and exactly how the macOS leg went untested for as long as it
-/// did. Under `CI` this is a hard failure instead.
+/// Every test in this crate needs `go` on PATH. If they all skipped on a runner
+/// without it, the suite would test nothing and look like one that passed. So
+/// under `CI` this panics.
 pub fn no_go_or_panic() {
     assert!(
         std::env::var_os("CI").is_none(),
@@ -60,14 +59,13 @@ pub fn no_go_or_panic() {
     eprintln!("skipping: go not in PATH");
 }
 
-/// Whether a linked ELF executable declares a `PT_INTERP` program header — i.e.
-/// needs a dynamic loader (`/lib/ld-linux-<arch>.so.1`) present at exec time.
+/// Whether a linked ELF executable declares a `PT_INTERP` program header, so
+/// that it needs a dynamic loader (`/lib/ld-linux-<arch>.so.1`) at exec time.
 ///
-/// This is the distinction `file(1)` reports as `dynamically linked, interpreter
-/// …` vs `statically linked`, and the one that decides whether the binary runs
-/// in a `FROM scratch` image. A pure-Go `-buildmode=pie` link has no `DT_NEEDED`
-/// entries yet still carries `PT_INTERP`, so "does it link against libc" is the
-/// wrong question — this is the right one.
+/// `file(1)` reports this as `dynamically linked, interpreter …` or `statically
+/// linked`. It decides whether the binary runs in a `FROM scratch` image.
+/// Looking for a libc dependency is not enough: a pure-Go `-buildmode=pie` link
+/// has no `DT_NEEDED` entries but still carries `PT_INTERP`.
 ///
 /// Mach-O has no equivalent (every darwin executable is dynamically linked
 /// against libSystem), so callers gate this on a Linux host.
@@ -144,8 +142,8 @@ pub async fn cache_outcomes(
 
 /// Absolute path to the host C compiler, or `None` if there isn't one.
 ///
-/// Only a race build that needs cgo (linux — see `plugingo::factors::cgo_required`)
-/// ever resolves the `cc` target this backs; on darwin nothing asks for it.
+/// Only a race build that needs cgo resolves the `cc` target this backs. That
+/// is the case on linux (see `plugingo::factors::cgo_required`), never on darwin.
 fn cc_bin_path() -> Option<String> {
     ["cc", "gcc", "clang"]
         .iter()
@@ -165,25 +163,23 @@ fn go_bin_path() -> String {
     format!("{goroot}/bin/go")
 }
 
-/// Pinned hermetic Go toolchain version the e2e suite builds against. Taken from
-/// the provider's own constant rather than spelled again: a second copy that
-/// drifted would key [`HERMETIC_GO_CHECKSUMS`] to a version nothing downloads,
-/// and a checksum entry that misses is not an error — the SDK is then fetched
-/// unverified (the driver only warns), so the suite would still pass while
-/// testing an unverified toolchain.
+/// Pinned hermetic Go toolchain version the e2e suite builds against. It is the
+/// provider's own constant, not a second copy. A copy that differed would key
+/// [`HERMETIC_GO_CHECKSUMS`] to a version nothing downloads. A missing checksum
+/// is only a warning in the driver, so the suite would pass with an unverified
+/// SDK.
 pub const HERMETIC_GO: &str = plugingo::DEFAULT_GO_VERSION;
 /// `gotool` sentinel selecting the host `go`, from the provider's own constant.
 pub const HOST_GO: &str = plugingo::HOST;
 
 /// SDK tarball SHA-256 for [`HERMETIC_GO`] on each `(goos, goarch)` CI builds
-/// on. The provider has no built-in table — hermetic builds must supply these
-/// via the `checksums` config option — so the suite injects them.
+/// on. The provider has no built-in table: a hermetic build supplies these in
+/// the `checksums` config option, so the suite injects them.
 ///
-/// Only the platform pair is spelled here; the `"<version>/<goos>/<goarch>"`
-/// key is rendered by `plugingo::checksum_key` from [`HERMETIC_GO`]
-/// (see [`sdk_checksums_for`]), so bumping the version cannot leave a stale key
-/// behind that silently matches nothing. Bumping it *does* leave stale hashes —
-/// but those fail the download closed, loudly, which is the point.
+/// Only the platform pair is written here. `plugingo::checksum_key` makes the
+/// `"<version>/<goos>/<goarch>"` key from [`HERMETIC_GO`] (see
+/// [`sdk_checksums_for`]), so a version bump cannot leave a stale key that
+/// matches nothing. A bump does leave stale hashes, and those fail the download.
 ///
 /// Sourced from <https://go.dev/dl/?mode=json>.
 const HERMETIC_GO_CHECKSUMS: &[(&str, &str, &str)] = &[
@@ -239,18 +235,19 @@ enum Variants {
 }
 
 /// A minimal provider that injects the Go build *variants* every e2e workspace
-/// needs, without editing each fixture's BUILD file. Its `probe` returns, for the
-/// root package, a `provider="go"` state declaring, of these, the ones its
-/// [`Variants`] names:
+/// needs, without editing each fixture's BUILD file. For the root package, its
+/// `probe` returns a `provider="go"` state. That state declares the variants
+/// that its [`Variants`] names, out of:
 ///   - `host`: the build host's own GOOS/GOARCH (the default the suite uses),
 ///   - `linux_amd64`: pinned linux/amd64 (for the build-tag cross-compile tests),
 ///   - `linux_amd64_pie`: as `linux_amd64`, but `buildmode = "pie"`.
 ///
 /// The buildmode tests use the pinned pair rather than `host` so they assert on
-/// an ELF whatever the build host is — the distinction they care about
-/// (`PT_INTERP` or not) has no Mach-O equivalent.
+/// an ELF whatever the build host is. They check for `PT_INTERP`, which has no
+/// Mach-O equivalent.
 ///
-/// Every other endpoint is empty — targets/packages come from the real providers.
+/// Every other endpoint is empty: targets and packages come from the real
+/// providers.
 struct VariantInjector(Variants);
 
 impl VariantInjector {
@@ -366,12 +363,11 @@ impl hplugin::provider::Provider for VariantInjector {
     }
 }
 
-/// Default workspace: builds with the **host** `go` (gotool = "host"). This is
-/// what almost every e2e test should use — it reuses the host toolchain's
-/// prebuilt std, so it stages no hermetic SDK and builds no std from source,
-/// which is dramatically less disk and time. (Staging a full hermetic SDK + std
-/// tree per isolated test workspace is what exhausted the CI runner disk.) Only
-/// the few tests that specifically exercise the hermetic toolchain use
+/// Default workspace: builds with the **host** `go` (gotool = "host"). Almost
+/// every e2e test should use it. It reuses the host toolchain's prebuilt std, so
+/// it stages no hermetic SDK and builds no std from source. A hermetic SDK and
+/// std tree in every test workspace exhausts the disk of a CI runner. Only the
+/// few tests that exercise the hermetic toolchain itself use
 /// [`make_workspace_hermetic`]. Requires `go` on PATH (guard with `require_go!`).
 pub fn make_workspace(dir: TempDir) -> anyhow::Result<Workspace> {
     make_workspace_ordered(dir, false, true, &[], HOST_GO)
@@ -415,10 +411,10 @@ pub fn make_workspace_tree_govet_all_variants(dir: TempDir) -> anyhow::Result<Wo
     make_workspace_ordered_runner(dir, false, true, &[], HOST_GO, None, tools)
 }
 
-/// Build the workspace against the pinned **hermetic** Go SDK ([`HERMETIC_GO`]) —
-/// downloaded and staged, with std compiled from source. Expensive (disk + time),
-/// so reserve it for the *select few* tests that must prove the hermetic
-/// toolchain path itself; everything else uses [`make_workspace`] (host `go`).
+/// Builds with the pinned **hermetic** Go SDK ([`HERMETIC_GO`]), downloaded and
+/// staged, with std compiled from source. This costs much disk and time, so use
+/// it only for the few tests that must prove the hermetic toolchain path itself.
+/// Everything else uses [`make_workspace`] (host `go`).
 pub fn make_workspace_hermetic(dir: TempDir) -> anyhow::Result<Workspace> {
     make_workspace_ordered(dir, false, true, &[], HERMETIC_GO)
 }
@@ -463,9 +459,9 @@ pub fn govet_addr() -> String {
 /// Names a `tools/heph-govet` already built from this tree, for the suite to
 /// use instead of building one. CI's `go_e2e_build` job builds it once, with
 /// the same command as [`build_tree_govet`], and every `go_e2e` shard sets
-/// this: heph-govet links golangci-lint (~220 modules), and a cold build of it
-/// in each test process that lints, several at once on one runner, cost a
-/// shard minutes.
+/// this. heph-govet links golangci-lint (~220 modules). Without the prebuilt
+/// one, each test process that lints would build it cold, several at once on
+/// one runner, which costs a shard minutes.
 const TREE_GOVET_ENV: &str = "HEPH_E2E_TREE_GOVET";
 
 /// `tools/heph-govet` built from this tree, once per test process, or the
@@ -517,12 +513,11 @@ fn lock_file(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
 /// Builds `tools/heph-govet` into the shared `CARGO_TARGET_TMPDIR`.
 ///
 /// Test processes running at once (nextest runs one per test) take a lock
-/// around the build, so on a cold Go build cache one of them compiles
-/// golangci-lint and the others find it cached, rather than all compiling it
-/// side by side. Each renames its binary into place, so a reader never sees a
-/// partial one. Always rebuilt rather than reused: a binary left by another
-/// tree would be the stale tool this exists to avoid, and with the cache warm
-/// the rebuild is a link step.
+/// around the build. On a cold Go build cache, one of them compiles
+/// golangci-lint and the others find it cached. Each renames its binary into
+/// place, so a reader never sees a partial one. The binary is always rebuilt,
+/// never reused, because one left by another tree would be stale. With the
+/// cache warm, the rebuild is only a link step.
 ///
 /// CI's `go_e2e_build` job runs the same `go build` (see [`TREE_GOVET_ENV`]).
 fn build_tree_govet() -> anyhow::Result<String> {
@@ -596,9 +591,9 @@ pub fn make_workspace_fs_skip_tree_govet(dir: TempDir, skip: &[&str]) -> anyhow:
 }
 
 /// Same as [`make_workspace`] but registers the **go provider before** the
-/// buildfile provider. Provider order = registration order, so with go first a
+/// buildfile provider. Provider order is registration order. With go first, a
 /// `get_spec` for a buildfile target in a Go package dir asks the go provider
-/// first — exercising the engine's cycle-containment path.
+/// first, which exercises the engine's cycle containment.
 ///
 /// `foreign_name_guard` toggles the go provider's
 /// [`plugingo::Config::foreign_name_guard`]: pass `false` to let the go provider
@@ -628,9 +623,9 @@ fn make_workspace_ordered(
     )
 }
 
-/// A workspace whose Go **tool** drivers default to `runner` — the plugin's
-/// `runner:` config-yaml option, which is the only way a generated Go target
-/// ever names one. `None` is the plain host, as every other fixture uses.
+/// A workspace whose Go **tool** drivers default to `runner`. This is the
+/// plugin's `runner:` config option, the only way a generated Go target names a
+/// runner. `None` is the plain host, as every other fixture uses.
 ///
 /// Registers the `devenv.runner` driver too, so a fixture can declare the
 /// runner target it points at.
@@ -692,11 +687,12 @@ impl Tools {
     };
 }
 
-/// What stands between heph and the go plugin: from what the plugin is made of
-/// to what the engine registers. [`linked`], or `plugin_testkit::over`, as a
-/// loaded library has it. `HEPH_GO_OVER=1` puts every workspace of this crate
-/// over the latter: a test that is red with it and green without it shows a
-/// value that the plugin interface refuses or changes.
+/// What stands between heph and the go plugin. It takes the plugin's parts and
+/// returns the parts that the engine registers. It is [`linked`], or
+/// `plugin_testkit::over`, which puts the plugin interface in between as for a
+/// loaded library. `HEPH_GO_OVER=1` selects the latter for every workspace of
+/// this crate. A test that fails only with it shows a value that the plugin
+/// interface refuses or changes.
 pub type Seam = fn(&heph::engine::PluginInit, PluginParts) -> anyhow::Result<PluginParts>;
 
 /// The plugin as it is, with no interface in between.
@@ -726,8 +722,9 @@ pub fn make_workspace_over(
         .context("build plugingo workspace")
 }
 
-/// The delve a debug workspace runs: as a real workspace would name the host's
-/// (`hostbin`), a shim that execs the `dlv` on `PATH`, which devenv provides.
+/// The delve a debug workspace runs: a shim that execs the `dlv` on `PATH`,
+/// which devenv provides. A real workspace names the host's `dlv` by the same
+/// address, through `hostbin`.
 pub const HOST_DLV: &str = "//@heph/bin:dlv";
 
 /// Absolute path to the host's `dlv`. Missing is an error, not a skip: a debug
@@ -753,7 +750,7 @@ pub fn make_workspace_with_dlv(dir: TempDir) -> anyhow::Result<Workspace> {
 }
 
 /// [`make_workspace`] on an engine `parallelism` wide, which is also its `cpu`
-/// pool's capacity — what `-j <parallelism>` gives a run.
+/// pool's capacity, as `-j <parallelism>` gives a run.
 pub fn make_workspace_with_parallelism(
     dir: TempDir,
     parallelism: usize,
@@ -808,7 +805,7 @@ fn workspace_builder(
     // resolve `@v=…` without each BUILD declaring them.
     b = b.with_provider(move |_| Box::new(VariantInjector(variants)));
 
-    // The `go` plugin: its provider and its nine drivers, named `go` and
+    // The `go` plugin: its provider and its drivers, named `go` and
     // `go.<local>` exactly as the cdylib's are.
     let r = runner.clone();
     let go_plugin = move |init: &heph::engine::PluginInit| -> anyhow::Result<PluginParts> {
@@ -824,10 +821,10 @@ fn workspace_builder(
                 sdk_checksums: sdk_checksums_for(&gotool),
                 go_version: gotool,
                 govet: govet_addr(),
-                // The bash half of the runner: the std install and the
-                // thirdparty download invoke `go` too, and a build whose
-                // compile drivers moved into the environment while these
-                // stayed on the host fails on mismatched object versions.
+                // The std install and the thirdparty download are bash targets
+                // that invoke `go` too, so they need the same runner as the
+                // compile drivers. If they ran on the host, the build would
+                // fail on mismatched object versions.
                 runner: provider_runner,
                 dlv,
                 ..Default::default()

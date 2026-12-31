@@ -1,9 +1,9 @@
 //! The managed section compiled into a matcher: which paths are generated
-//! territory (J1).
+//! territory.
 //!
-//! Territory is a path a section line covers, as git would read the line: it
+//! Territory is a path a section line covers, as git would read the line. It
 //! is where generated files are expected, not proof that the file on disk is
-//! one heph wrote (the index decides that). See the vocabulary in
+//! one heph wrote: the index decides that. See the vocabulary in
 //! [`super`].
 //!
 //! Lines get git's meaning, case-sensitive on every target: they compile into
@@ -14,22 +14,22 @@
 //!   literally. Unescaped braces outside a character class are escaped before
 //!   a line compiles.
 //! - `matched_path_or_any_parents` tests the path itself before its parents, so
-//!   a `!x` line could re-include a file under an excluded directory, which git
-//!   never does (it does not descend into one). A point lookup here walks the
-//!   ancestors top-down and stops at the first excluded directory, exactly as a
-//!   walk that carries "this directory is territory" down does, so the two
-//!   always agree.
+//!   a `!x` line could re-include a file under an excluded directory. Git never
+//!   does that, because it does not descend into one. A point lookup here walks
+//!   the ancestors top-down and stops at the first excluded directory. A walk
+//!   carries "this directory is territory" down, so the two always agree.
 //!
 //! Paths are normalised root-relative bytes ([`super::normalize_rel`]); one
 //! outside the root never reaches the matcher.
 //!
 //! A line that is a root-anchored path with no glob syntax (`/p/gen/a.go`,
 //! the only shape heph writes) skips `ignore`: it goes into a map keyed by the
-//! path it matches. Building a `Gitignore` costs ~1µs a line, which a process
-//! paid in full on its first lookup, for a section of one line per generated
-//! file. Git lets the last matching line decide, so a lookup takes whichever
-//! of the map's line and the matcher's line comes later in the section; a `!`
-//! line, which always goes to the matcher, still overrides a literal above it.
+//! path it matches. Building a `Gitignore` costs ~1µs a line. The section has
+//! one line per generated file, and without the map every process would pay
+//! for all of them on its first lookup. Git lets the last matching line decide,
+//! so a lookup takes whichever of the map's line and the matcher's line comes
+//! later in the section. A `!` line always goes to the matcher, so it still
+//! overrides a literal above it.
 
 use crate::gitignore_section::{ParsedSection, SectionLine, parse_section_bytes};
 use ignore::Match;
@@ -68,10 +68,11 @@ impl LiteralLines {
     }
 }
 
-/// The path a line matches and whether only as a directory, when it means
-/// exactly that path to git: `/` then plain components, an optional trailing
-/// `/`, and none of glob syntax, an escape, whitespace or a control byte
-/// (whose trimming rules stay `ignore`'s). Anything else is `None`.
+/// The path a line matches, and whether it matches only a directory. `Some`
+/// only when the line means exactly that path to git: `/`, then plain
+/// components, then an optional trailing `/`. Glob syntax, an escape,
+/// whitespace or a control byte gives `None`, so `ignore` applies its own
+/// trimming rules to those lines.
 fn literal_path(pattern: &str) -> Option<(&str, bool)> {
     let rest = pattern.strip_prefix('/')?;
     let (path, dir_only) = match rest.strip_suffix('/') {
@@ -533,9 +534,9 @@ mod tests {
         }
     }
 
-    /// The literal map answers every lookup exactly as `ignore` alone does,
-    /// over lines that mix it with globs, negations, duplicates and near-miss
-    /// names, for files and directories, walk and point lookups.
+    /// The literal map answers every lookup exactly as `ignore` alone does.
+    /// The lines mix literals with globs, negations, duplicates and near-miss
+    /// names. Files and directories, walk and point lookups are all covered.
     #[test]
     fn literal_map_agrees_with_ignore_alone() {
         let lines = [

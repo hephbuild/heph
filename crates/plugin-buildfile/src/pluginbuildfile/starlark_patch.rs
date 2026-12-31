@@ -1,7 +1,7 @@
-//! What heph's `[patch.crates-io]` of `starlark` (root `Cargo.toml`) adds to
-//! 0.14.2, held here so an upgrade that loses it fails a test instead of
-//! quietly typing every unannotated `def` as returning `Any` again, or every
-//! parameter with a literal default as `Any`.
+//! Tests of what heph's `[patch.crates-io]` of `starlark` (root `Cargo.toml`)
+//! adds to 0.14.2. An upgrade that loses the patch fails here. Without these
+//! tests, every unannotated `def` would silently have the return type `Any`, and
+//! every parameter with a literal default the type `Any`.
 
 use std::collections::HashMap;
 
@@ -92,9 +92,9 @@ def use():
     assert_eq!(errors, Vec::<String>::new());
 }
 
-/// The inference is the lint typechecker's only: a module that opts into
-/// evaluation-time typechecking still sees `Any` for the parameter, so
-/// evaluation is unchanged.
+/// Only the lint typechecker infers types. A module that opts into typechecking
+/// during evaluation still sees `Any` for the parameter, so evaluation is
+/// unchanged.
 #[test]
 fn evaluation_is_unchanged_by_the_inference() {
     use starlark::environment::Module;

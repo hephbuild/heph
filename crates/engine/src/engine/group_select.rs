@@ -1,4 +1,4 @@
-//! Which members a selection on a transparent group takes (D13).
+//! Which members a selection on a transparent group takes.
 //!
 //! On a transparent group `G`, `:G|x` names deps, not output groups: a group
 //! has no outputs of its own.
@@ -12,12 +12,12 @@
 //!   `x == y`.
 //! - Anything else fails, and says how to name the deps.
 //!
-//! [`select`] reads `G`'s def alone (K4), never what a member produced, and
-//! every caller goes through it: expansion (what a consumer's records key),
-//! the transparent merge (what `${read://p:G|x}` reads) and that read's memo
-//! key (what it builds), so they agree.
+//! [`select`] is pure: it reads `G`'s def alone, never what a member produced.
+//! Every caller goes through it, so they agree: expansion (what a consumer's
+//! records key), the transparent merge (what `${read://p:G|x}` reads) and that
+//! read's memo key (what it builds).
 //! A pass-through to a transparent `d` is applied again by the caller, which
-//! has `d`'s def; [`select`] is pure.
+//! has `d`'s def.
 
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::{Input, TargetDef};
@@ -89,10 +89,9 @@ pub(crate) struct GroupSelectError {
 
 /// Whether the transparent `def` names its deps: any input carries a dep
 /// name. The engine refuses a transparent def that names some deps and not
-/// others, right after `parse`; it appends unnamed deferred and credential
-/// edges after that check, so this asks for any, not all. On any other def a
-/// dep name is no name to select by, and its callers ask only of a
-/// transparent one.
+/// others, right after `parse`. It appends unnamed deferred and credential
+/// edges after that check, so this asks for any, not all. Call it only on a
+/// transparent def: on any other, a dep name is no name to select by.
 pub(crate) fn names_deps(def: &TargetDef) -> bool {
     def.inputs.iter().any(|input| !input.dep_name.is_empty())
 }
@@ -112,12 +111,12 @@ pub(crate) fn dep_names(def: &TargetDef) -> Vec<String> {
     names.into_iter().map(str::to_owned).collect()
 }
 
-/// The members of the transparent `group` that `outputs` selects (D13).
+/// The members of the transparent `group` that `outputs` selects.
 ///
-/// `None` and `All` take every member, borrowed. `Exact` takes, for each of
-/// its names sorted with duplicates removed, the members named so (named
-/// deps) or the one dep with the name passed through to it (an unnamed
-/// single dep); every name is checked.
+/// `None` and `All` take every member, borrowed. `Exact` sorts its names,
+/// removes duplicates and checks every one. On a group with named deps, a name
+/// takes the members under it. On a group with a single unnamed dep, the name
+/// passes through to that dep.
 pub(crate) fn select<'a>(
     group: &'a TargetDef,
     outputs: &OutputMatcher,
@@ -148,9 +147,9 @@ pub(crate) fn select<'a>(
                     .filter(|input| input.dep_name == name)
                     .map(Cow::Borrowed),
             );
-            // Every name has a dep, so one that took none is not a name;
-            // nor is `""`, which only an unnamed edge the engine appended
-            // could carry.
+            // Every name has a dep, so one that took none is not a name.
+            // `""` is not one either: only an unnamed edge the engine
+            // appended could carry it.
             if name.is_empty() || picked.len() == before {
                 return Err(refuse(name, SelectRefusal::UnknownName));
             }
@@ -317,7 +316,7 @@ mod tests {
         }
     }
 
-    /// The D13 contract, case by case (feature-quality r5).
+    /// The selection rules of the module header, case by case.
     #[test]
     fn select_cases() {
         let named = group(vec![
@@ -413,7 +412,7 @@ mod tests {
                 first: Some(r("//p:a").r#ref)
             }
         );
-        // Unnamed groups take everything without a selector, as today.
+        // Unnamed groups take everything without a selector.
         assert_eq!(select(&two, &OutputMatcher::All).expect("all").len(), 2);
     }
 
@@ -426,7 +425,7 @@ mod tests {
         .to_string()
     }
 
-    /// Each D13 text, pinned: agents match on them (product-vision r5).
+    /// The text of each refusal is pinned, because agents match on it.
     #[test]
     fn group_selection_error_texts() {
         let named = group(vec![member("//p:c", "data"), member("//p:a", "lib")]);
@@ -436,8 +435,8 @@ mod tests {
              \"libs\" is none of them (did you mean \"lib\"?). Use one of: //p:G|data, \
              //p:G|lib, or //p:G for all."
         );
-        // No hint when nothing is close: the spec's `tpyo` is four edits
-        // from `lib`, over `hcore::suggest`'s bound, which fails closed.
+        // No hint when nothing is close: `tpyo` is four edits from `lib`,
+        // over `hcore::suggest`'s bound.
         assert_eq!(
             text(&named, "//p:G|tpyo", &exact(&["tpyo"])),
             "//p:app: input \"//p:G|tpyo\": group //p:G declares named deps [data, lib]; \

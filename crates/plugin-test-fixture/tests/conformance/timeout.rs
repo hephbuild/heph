@@ -1,5 +1,5 @@
-//! A run that takes longer than its target allows, through the engine: the
-//! engine measures the time and says what became of the target, the plugin is
+//! A run, through the engine, that takes longer than its target allows. The
+//! engine measures the time and decides the result of the target. The plugin is
 //! only told to stop.
 
 use crate::driver::{def, with};
@@ -15,7 +15,7 @@ use serde_json::{Value as Json, json};
 use std::path::Path;
 use std::sync::Arc;
 
-/// An engine over the workspace in `root` with the fixture as its one plugin.
+/// An engine for the workspace in `root`, with the fixture as its only plugin.
 pub fn engine(root: &Path, loaded: Loaded) -> anyhow::Result<Arc<Engine>> {
     let mut e = Engine::new(Config::for_tests(root))?;
     e.register_plugin("fixture", |_| {
@@ -29,8 +29,8 @@ pub fn engine(root: &Path, loaded: Loaded) -> anyhow::Result<Arc<Engine>> {
     Ok(Arc::new(e))
 }
 
-/// Builds `addr` in a request of its own: what heph says of the failure, how
-/// many targets it counts as failed, and the typed fact that its time was up.
+/// Builds `addr` in its own request. Returns the error, the targets that heph
+/// counts as failed, and the typed `timed_out` of each result.
 async fn build(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<Json> {
     let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
     let rs = engine.new_state_with_events(false, Some(events));
@@ -56,9 +56,9 @@ async fn build(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<Json> {
     Ok(json!({"error": errors::to_plain(&error), "failed": failed, "timed_out": ended}))
 }
 
-/// The plugin hears that the time is up, and the target has failed, even where
-/// the plugin calls it a cancellation or an answer. Nothing of it is cached:
-/// the next build runs it again.
+/// When the time is up, heph tells the plugin to stop, and the target fails. It
+/// fails even if the plugin then returns a cancellation or a normal answer.
+/// Nothing is cached, so the next build runs the target again.
 pub async fn timeout(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("timeout")?;
     let told = json!({"await_cancel": null});

@@ -67,13 +67,14 @@ fn message<T>(result: anyhow::Result<T>) -> String {
     }
 }
 
-/// The digest of all files, as a driver makes it that hashes its own code.
+/// The digest of all files, as a driver that hashes its own code computes it.
 fn all(files: &GuestFiles) -> anyhow::Result<String> {
     let asset = files.assets().next().expect("the asset");
     asset.tree()?.digest_of("")
 }
 
-/// Something else in the directory stops nobody who only reads, and everybody who asks for all files.
+/// A file that breaks the rules does not stop a read of another file. It does stop a caller that asks
+/// for all files.
 #[test]
 fn a_directory_is_listed_when_all_files_are_asked_for() {
     let (root, dir, files) = guest();
@@ -91,7 +92,7 @@ fn a_directory_is_listed_when_all_files_are_asked_for() {
     assert_eq!(message(files.paths().map(drop)), listing);
     assert_eq!(message(asset.tree()), "link is a symlink");
 
-    // Nothing of a failure is kept.
+    // A failed listing is not kept: the next one starts again.
     dir.with(|it| it.bad.clear());
     let paths: Vec<_> = files.paths().expect("the list").collect();
     assert_eq!(paths, ["src/a", "src/b"]);
@@ -100,10 +101,10 @@ fn a_directory_is_listed_when_all_files_are_asked_for() {
     assert_eq!(dir.lists(), lists, "it is listed once");
 }
 
-/// What a driver hashes is what can be read, from then on and before it.
+/// The files that a driver hashes are the files that can be read, both before and after the digest.
 #[test]
 fn a_digest_fits_what_was_read() {
-    // After it: a file that is new is none of the guest's.
+    // After the digest: a new file is not one of the guest's files.
     let (_root, dir, files) = guest();
     all(&files).expect("a digest");
     dir.with(|it| it.has.push("c"));
@@ -114,7 +115,7 @@ fn a_digest_fits_what_was_read() {
     };
     assert_eq!(why.downcast_ref(), Some(&none));
 
-    // Before it: one that was read is gone, or one that was missed has come.
+    // Before the digest: a file that was read is removed, or a file that was missing is added.
     let changed = |change: fn(&mut Has), read: &str| {
         let (_root, dir, files) = guest();
         let _missed = files.read(read);
@@ -128,7 +129,7 @@ fn a_digest_fits_what_was_read() {
     assert!(added.contains("file \"c\" was added since"), "{added}");
 }
 
-/// A read pins the file, whether all are listed after it or not.
+/// A read pins the file, whether or not all files are listed after it.
 #[test]
 fn a_read_pins_the_file() {
     let (root, _, files) = guest();
@@ -142,7 +143,7 @@ fn a_read_pins_the_file() {
     assert!(why.contains(edited), "{why}");
 }
 
-/// A host tells a file that is not there from one that cannot be read.
+/// A host can tell a file that is not there from a file that cannot be read.
 #[test]
 fn a_file_that_is_not_there_has_an_error_of_its_own() {
     let (_root, dir, files) = guest();
@@ -150,7 +151,7 @@ fn a_file_that_is_not_there_has_an_error_of_its_own() {
         it.bad = vec!["link"];
         it.has.push("gone");
     });
-    // It goes between the look and the read. Where it was on disk is not said.
+    // The file disappears between the lookup and the read. The error does not say where it was on disk.
     let gone = message(files.read("src/gone"));
     let said = "reading \"src/gone\" of plugin greet: asset src file \"gone\": stat gone: ";
     assert!(gone.starts_with(said), "{gone}");
@@ -172,7 +173,7 @@ fn a_file_that_is_not_there_has_an_error_of_its_own() {
     assert_eq!(none("src/link"), None);
 }
 
-/// It says nothing of the file, so the list has nothing to agree with.
+/// A failed lookup does not say whether the file is there, so the list is not compared with it.
 #[test]
 fn a_look_that_fails_is_no_answer() {
     let (_root, dir, files) = guest();

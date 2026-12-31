@@ -1,24 +1,23 @@
-//! What a finished target wrote, file by file: the read behind a viewer's
-//! Outputs tab.
+//! What a finished target wrote, file by file. A viewer's Outputs tab shows it.
 //!
 //! The `ResultOutputs` event names a target's groups with their sizes and
-//! hashes; the files inside a group are not on any event, because an artifact
-//! is the group's packed tree and listing it reads the cache entry. A viewer
-//! asks for them here, off its render task, for the one target it shows.
+//! hashes. The files inside a group are not on any event: an artifact is the
+//! group's packed tree, and listing it reads the cache entry. A viewer asks for
+//! them here, outside its render task, for the one target it shows.
 //!
-//! - [`Engine::output_listing`]: a local cache entry's output groups, each
-//!   file's path, kind and size, read from the tar headers alone: no file's
-//!   bytes are read. A group carries its `hashout` from the manifest. A group
-//!   whose blob is not local (a remote hit that did not pull it) is listed
-//!   with why, never fetched.
+//! - [`Engine::output_listing`]: the output groups of a local cache entry, with
+//!   the path, kind and size of each file. It reads the tar headers alone, never
+//!   the bytes of a file. A group carries its `hashout` from the manifest. If
+//!   the blob of a group is not local (a remote hit that did not pull it), the
+//!   group is listed with the reason, and never fetched.
 //! - [`Engine::failure_outputs`]: what a failed run kept, from its failure
-//!   slot: the `failure_out` matches under `out/` and the fixes an `in_place`
-//!   run wrote back.
+//!   slot: the `failure_out` matches under `out/`, and the fixes that an
+//!   `in_place` run wrote back.
 //!
 //! **Reading never builds**: no resolve, no hash of any input or file, no
 //! lock of any target, no run.
 //!
-//! **Blocking.** Both read files; call them through `hcore::blocking`.
+//! **Blocking.** Both read files, so call them through `hcore::blocking`.
 
 use crate::engine::Engine;
 use crate::engine::cache_codec;
@@ -46,7 +45,7 @@ pub struct OutputListing {
     pub hashin: String,
     /// When the entry was written, in milliseconds since the Unix epoch.
     pub created_at_ms: u64,
-    /// The `Output` groups, in name order; log and support files are not
+    /// The `Output` groups, in name order. Log and support files are not
     /// outputs.
     pub groups: Vec<ListedGroup>,
 }
@@ -60,11 +59,12 @@ pub struct ListedGroup {
     pub size: u64,
     /// The group's `hashout`, when it is one artifact.
     pub hash: Option<String>,
-    /// Its files in path order. A directory with nothing under it is one
-    /// row; a directory that holds files is not a row of its own.
+    /// Its files in path order. An empty directory is one row. A directory that
+    /// holds files has no row.
     pub files: Vec<ListedFile>,
     /// Set when the group's files could not be read: its blob is not in the
-    /// local cache, or does not decode. `files` is then what was read before.
+    /// local cache, or does not decode. `files` then holds what was read before
+    /// the failure.
     pub unavailable: Option<String>,
 }
 
@@ -248,7 +248,7 @@ fn list_artifact(
     {
         Ok(Some(r)) => r,
         Ok(None) => {
-            // Held in rows: small, read whole.
+            // The blob is in database rows, so it is small. Read all of it.
             let sized = match cache.reader(addr, hashin, &artifact.name) {
                 Ok(s) => s,
                 Err(e) if e.is::<NotFoundError>() => return Err(not_local()),
@@ -291,8 +291,8 @@ fn list_artifact(
     Ok(rows(&index))
 }
 
-/// The rows of a tar index, in path order: every file and symlink, and each
-/// directory nothing is under.
+/// The rows of a tar index, in path order: every file, every symlink and every
+/// empty directory.
 fn rows(index: &TarIndex) -> Vec<ListedFile> {
     let mut out = Vec::new();
     let mut entries = index.entries.iter().peekable();
@@ -300,8 +300,8 @@ fn rows(index: &TarIndex) -> Vec<ListedFile> {
         let (kind, size) = match &entry.kind {
             IndexEntryKind::File => (ListedKind::File, entry.size),
             IndexEntryKind::Symlink(target) => (ListedKind::Symlink(target.clone()), 0),
-            // Paths sort by component, so whatever is under a directory
-            // follows it at once.
+            // Paths sort by component, so the entries under a directory come
+            // right after it.
             IndexEntryKind::Dir => {
                 if entries
                     .peek()
@@ -322,7 +322,7 @@ fn rows(index: &TarIndex) -> Vec<ListedFile> {
 }
 
 /// The files under a slot's `out/` (only regular files are unpacked there),
-/// as workspace-relative rows. A missing `out/` is no rows.
+/// as workspace-relative rows. If `out/` is missing, there are no rows.
 fn walk_kept(dir: &Path, rel: &Path, out: &mut Vec<ListedFile>) -> io::Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,

@@ -1,7 +1,7 @@
-//! A remote cache served by a plugin's backend (D16), registered in-process:
-//! the engine dispatches a scheme it does not serve itself to the plugin that
-//! declares it, builds its caches only once every plugin has registered, and
-//! refuses a scheme no plugin provides when it starts (D23).
+//! A remote cache served by a plugin's backend, registered in-process. The
+//! engine gives a scheme that it does not serve itself to the plugin that
+//! declares it. It builds its caches only once every plugin has registered, and
+//! then refuses a scheme that no plugin provides.
 
 use crate::common::{buildfile_provider, run_drain};
 use heph::engine::{Config, Engine, HomeDir, PluginParts, RemoteCacheDef};
@@ -201,10 +201,10 @@ target(name = "u", driver = "bash", run = "echo u > $OUT", out = "u.txt")"#,
     .expect("write BUILD");
 }
 
-/// The target prints a random value: an unchanged output proves a cache hit.
-/// The cold engine finishes its caches explicitly, as a command does; the warm
-/// one never does, and is built on first use. Both register the cache's
-/// plugin after `Engine::new`.
+/// The target prints a random value, so an unchanged output proves a cache hit.
+/// The cold engine finishes its caches explicitly, as a command does. The warm
+/// engine never does, so its caches are built on first use. Both register the
+/// cache's plugin after `Engine::new`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plugin_backend_serves_a_custom_scheme_end_to_end() {
     let root = tempfile::tempdir().expect("root");
@@ -237,9 +237,9 @@ async fn a_plugin_backend_serves_a_custom_scheme_end_to_end() {
     assert_eq!(*warm_opens.lock().expect("opened"), [URI]);
 }
 
-/// A loaded backend whose store refuses a manifest, an object or a listing: heph
-/// asks once, says so once, and builds on without the cache, which it asks
-/// nothing more, for the next target neither.
+/// The store of a loaded backend refuses a manifest, an object or a listing.
+/// heph asks once, warns once, and builds without the cache. It does not ask
+/// the cache again, not even for the next target.
 #[tokio::test]
 async fn a_loaded_backend_that_is_refused_is_asked_once_and_told_once() {
     use heph::engine::{OutputMatcher, ResultOptions};
@@ -304,12 +304,12 @@ async fn a_loaded_backend_that_is_refused_is_asked_once_and_told_once() {
     }
 }
 
-/// D23: the engine starts (`Engine::new` needs no plugin), and finishing its
-/// caches with no plugin for the scheme is a typed error naming the cache and
-/// the scheme, and both ways out: the plugin in `.hephconfig`'s `plugins:`,
-/// or the cache out of `caches:`. The host knows no plugin by its schemes, so
-/// no literal plugin entry is printed. Lenient, the cache is left out and the
-/// engine still runs.
+/// `Engine::new` needs no plugin, so the engine starts. Finishing its caches
+/// with no plugin for the scheme is a typed error that names the cache, the
+/// scheme and both solutions: add the plugin to `plugins:` in `.hephconfig`, or
+/// remove the cache from `caches:`. The host does not know which plugin serves
+/// a scheme, so it prints no literal plugin entry. A lenient engine leaves the
+/// cache out and still runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scheme_without_its_plugin_names_it_and_carries_a_typed_kind() {
     let root = tempfile::tempdir().expect("root");
@@ -348,12 +348,12 @@ async fn a_scheme_without_its_plugin_names_it_and_carries_a_typed_kind() {
 }
 
 /// A cache with `write: true` and no `credential:`, on a backend that signs
-/// with one, would send its uploads unsigned and turn itself off at the
-/// first: the strict engine refuses it before any target runs, typed, naming
-/// the cache, the kind the backend takes, and both ways out; and nothing
-/// reaches the backend. Lenient, the cache is left out and the engine runs;
-/// a strict finish after that still refuses. Read-only, the same cache is
-/// kept.
+/// with one, would send its uploads unsigned and turn itself off at the first.
+/// So the strict engine refuses it before any target runs. The typed error
+/// names the cache, the kind the backend takes and both solutions, and nothing
+/// reaches the backend. A lenient engine leaves the cache out and runs, and a
+/// strict finish after that still refuses. The same cache is kept when it is
+/// read-only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unsigned_writing_cache_is_refused_before_any_target_runs() {
     let root = tempfile::tempdir().expect("root");
@@ -424,12 +424,13 @@ fn workspace_with_a_missing_backend(remote: &Path) -> hcore::fsutil::TempDir {
     ws
 }
 
-/// D23, D13: the engine `heph auth` and `heph query` build (and the graph
-/// `inspect`s, `heph log`, `heph tool plugin list`) leaves the cache whose plugin
-/// is missing out with a warning naming it, and keeps the uncredentialed one,
-/// which still serves: a second workspace, with an empty local cache, reads
-/// the first's output from it, as login's step 1 fetches its tools. The strict
-/// engine every building command uses refuses the same config.
+/// `heph auth`, `heph query`, the graph `inspect`s, `heph log` and `heph tool
+/// plugin list` build a lenient engine. It leaves out the cache whose plugin is
+/// missing, with a warning that names it, and keeps the cache that needs no
+/// credential. That cache still serves: a second workspace, with an empty local
+/// cache, reads the first one's output from it. A sign-in gets its tools the
+/// same way. The strict engine of every building command refuses the same
+/// config.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auth_and_query_engines_keep_uncredentialed_caches_and_skip_a_missing_backend() {
     use heph::commands::{GlobalOptions, bootstrap};
@@ -477,10 +478,10 @@ async fn auth_and_query_engines_keep_uncredentialed_caches_and_skip_a_missing_ba
     );
 }
 
-/// D23: `heph validate --json` reports the refusal as a problem of its own,
-/// typed: `check` and `stage` `config`, about `.hephconfig`, with an
-/// `add_cache_plugin` hint whose text is the remedy. The text the command
-/// prints names the cache, the scheme and both ways out.
+/// `heph validate --json` reports the refusal as a typed problem of its own:
+/// `check` and `stage` are `config`, `file` is `.hephconfig`, and the text of an
+/// `add_cache_plugin` hint says what to do. The text the command prints names
+/// the cache, the scheme and both solutions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn validate_json_reports_a_scheme_without_its_plugin_typed() {
     let remote = hcore::fsutil::tempdir().expect("remote");
@@ -577,9 +578,10 @@ fn engine_with_cloud_plugins(root: &Path, uri: &str) -> Engine {
     e
 }
 
-/// G9: a cloud store's own host behind `https://` is claimed by the plugin
-/// that serves the store, and refused naming the URI that plugin writes it
-/// as. Core names none of these hosts; the plugins declare them.
+/// The plugin that serves a cloud store claims the store's own host behind
+/// `https://`. The cache is refused, and the error gives the URI in the
+/// plugin's own scheme. Core names none of these hosts: the plugins declare
+/// them.
 #[tokio::test]
 async fn a_cloud_store_host_behind_https_is_refused_by_its_plugin() {
     /// (uri, component, scheme, rewrite)
@@ -608,7 +610,7 @@ async fn a_cloud_store_host_behind_https_is_refused_by_its_plugin() {
             "s3",
             Some("s3://bucket/prefix"),
         ),
-        // An S3 host with no bucket: nothing to rewrite onto, still refused.
+        // An S3 host with no bucket: no URI to suggest, but still refused.
         ("https://s3.amazonaws.com/", "aws.s3", "s3", None),
         (
             "https://acct.blob.core.windows.net/container/repo",
@@ -652,9 +654,10 @@ async fn a_cloud_store_host_behind_https_is_refused_by_its_plugin() {
     }
 }
 
-/// GCS's own host behind `https://` was a plain HTTP cache before the cloud
-/// stores moved to plugins, and the gcp plugin claims no host: it still is.
-/// So is a cloud host whose plugin is not configured.
+/// GCS's own host behind `https://` is a plain HTTP cache, because the gcp
+/// plugin claims no host. Configs that are older than the cloud plugins use it
+/// that way. A cloud host whose plugin is not configured is a plain HTTP cache
+/// too.
 #[tokio::test]
 async fn the_gcs_host_behind_https_stays_an_http_cache() {
     let root = tempfile::tempdir().expect("root");

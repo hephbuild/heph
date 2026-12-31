@@ -1,9 +1,9 @@
-//! What a non-tty `heph run` prints for a failure, through the built binary:
-//! a target failure once, as it fails, with the rows the end-of-run box
-//! would have carried; and the full box at the end only for a failure that
-//! printed nothing live. The rendering rules are unit tests in
-//! `src/commands/errors.rs` and `crates/tui/src/tui/progress.rs`; this is
-//! the two halves agreeing on which failures went out live.
+//! What a non-tty `heph run` prints for a failure, through the built binary.
+//! It prints a target failure once, as it fails, with the rows that the box at
+//! the end of the run would have. It prints the full box at the end only for a
+//! failure that printed nothing live. The rendering rules are unit tests in
+//! `src/commands/errors.rs` and `crates/tui/src/tui/progress.rs`. These tests
+//! check that both sides agree on which failures were printed live.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -62,9 +62,8 @@ impl Ws {
 }
 
 /// A target failure is printed once, live, ending with `full log:` and
-/// `heph log`; the end of the run re-states none of it, and the run still
-/// exits non-zero. A target it took down adds no second copy of the root's
-/// block.
+/// `heph log`. The end of the run repeats none of it, and the run still exits
+/// non-zero. A target that fails because of it adds no second copy of the block.
 #[test]
 fn ci_run_prints_a_target_failure_once() {
     let ws = Ws::new();
@@ -79,8 +78,8 @@ fn ci_run_prints_a_target_failure_once() {
         ] {
             assert_eq!(err.matches(once).count(), 1, "{addr}: {once:?}\n{err}");
         }
-        // The end box is the same record's box, header and all: one
-        // header means it was left out.
+        // The box at the end has the same header as the live block, so one
+        // header means that the end box was left out.
         assert_eq!(
             err.matches("✗ //p:bad").count(),
             1,
@@ -94,17 +93,16 @@ fn ci_run_prints_a_target_failure_once() {
     }
 }
 
-/// A failure before the target ran — here a dep that does not exist, so its
-/// def never resolved — is printed live too, once, as the record's box: no
-/// `log:` row, since it never had a log to keep. The end of the run does not
-/// box it again. It used to print nothing live and reach only the end box: no
-/// event announced it.
+/// A failure before the target ran is printed live too, once, as the box of its
+/// failure record. Here a dep does not exist, so the target's def never resolves.
+/// The box has no `log:` row, because there is no log. The end of the run does not
+/// print the box again.
 #[test]
 fn ci_run_prints_a_failure_before_the_run_once_live() {
     let ws = Ws::new();
     let (out, err) = ws.run("//p:nodep");
     assert_eq!(out.status.code(), Some(1), "{err}");
-    // One header: the live block, and no end box re-stating it.
+    // One header: the live block, and no box at the end.
     assert_eq!(err.matches("✗ //p:nodep").count(), 1, "{err}");
     let live = err.find("✗ //p:nodep\n").expect("the live block");
     let rest = err.get(live..).unwrap_or_default();
@@ -118,14 +116,13 @@ fn ci_run_prints_a_failure_before_the_run_once_live() {
         1,
         "no end box: {err}"
     );
-    // Counted by the end line; no INFO summary after the box (D7).
+    // The last line of the run counts it, and no INFO summary follows the box.
     assert!(err.contains("1 failed: //p:nodep"), "counted: {err}");
     assert!(!err.contains("INFO matched"), "{err}");
 }
 
-/// A target taken down by another prints no block of its own: the root's
-/// block explains it, and the summary counts both. It used to print a
-/// `meta: dependency failed (root: …)` block as if it were a root.
+/// A target that fails because its dep failed prints no block of its own: the
+/// block of the dep explains it, and the summary counts both.
 #[test]
 fn ci_run_prints_no_block_for_a_target_taken_down() {
     let ws = Ws::new();

@@ -1,26 +1,28 @@
-//! What one call over the plugin interface allocates, on heph's side and on the
-//! plugin's: the budget of the interface. `DIRECT` is the same call with no
-//! plugin between, so what is over it is what the interface adds.
+//! Holds each call over the plugin interface to a budget: what it allocates on
+//! heph's side and on the plugin's side. [`DIRECT`] has the same calls made
+//! without the interface. The difference between the tables is what the
+//! interface adds.
 //!
-//! Another interface is held to a table of its own with one more `hold` in
-//! [`allocations`]. A call that calls back is a `get` with that in it: less the
-//! row `at_once`, it is what the callback costs, but not for the largest.
+//! To test another interface, give it a table of its own and add a call of
+//! [`over`] to [`allocations`]. A callback is measured inside a `get`. Subtract
+//! the row `at_once` to get the allocations and bytes of the callback. The
+//! largest allocation cannot be subtracted.
 //!
-//! A call does not allocate the same each time: a side that waits for the
-//! other's answer allocates to be woken, and does not if the answer is there
-//! first. That is the scheduler's choice, so a row has no slack for it, in
-//! which a real cost would hide. It has the numbers of a call that waits, as on
-//! a quiet machine, and `spared` has exactly what one that does not wait leaves
-//! out.
+//! The same call does not always allocate the same. A side that waits for the
+//! other's answer allocates to be woken. If the answer is there first, it does
+//! not. The scheduler decides which of the two happens. A row holds the numbers
+//! of a call that waits, as on a quiet machine. [`spared`] holds exactly what a
+//! call allocates less when it does not wait. A tolerance in the row instead
+//! would hide a real cost.
 //!
-//! The numbers are of a debug build on aarch64 macOS. A release build and
-//! Linux were not measured: they may leave out or add what the compiler and
-//! the standard library's threads allocate. There a row may be a tenth over.
+//! The numbers are from a debug build on aarch64 macOS. A release build and
+//! Linux are not measured. The compiler and the threads of the standard library
+//! may allocate more or less there, so a row may be exceeded by a tenth.
 //!
 //! To see the table: `cargo test -p plugin-test-fixture --test seam_cost -- --nocapture`.
 //!
-//! A test binary of its own because it sets a global allocator, and one test in
-//! it because the counters are the process's.
+//! This file is a test binary of its own because it sets a global allocator. It
+//! has one test that asserts, because the whole process shares the counters.
 
 #[path = "conformance/link.rs"]
 #[expect(dead_code, reason = "the scenarios use the rest of it")]
@@ -60,14 +62,15 @@ use tracing::{Event, Metadata, Subscriber, level_filters::LevelFilter, span};
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// How many rounds of calls go before the ones that are counted, and how often
-/// each is counted.
+/// How many rounds of calls run before the counted ones, and how many times each
+/// call is counted.
 const WARM: usize = 5;
 const TIMES: usize = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Call {
-    /// The `get` of a target by this name: see `cost::Provides`.
+    /// The `get` of the target with this name. The name selects what
+    /// `cost::Provides` does before it answers.
     Get(&'static str),
     Probe,
     /// The list of a package with this many targets, read to its end.
@@ -76,22 +79,22 @@ enum Call {
     Parse(usize),
     /// The run of a target with this many inputs, each a file.
     Run(usize),
-    /// The run of a target with one input of this many files, which heph linked
-    /// as one directory: a toolchain.
+    /// The run of a target with one input of this many files, which heph links as
+    /// one directory. A toolchain is such an input.
     RunFiles(usize),
     Function,
-    /// A small file of a remote cache.
+    /// Reads a small file from a remote cache.
     ReadSmall,
     WriteSmall,
-    /// A credential, as a command wants it.
+    /// Presents a credential to a command.
     Present,
 }
 
-/// How long the path of the directory is that the runs are staged in. Paths are
-/// in what is counted, so they have one length everywhere.
+/// The length of the path of the directory that the runs are staged in. The
+/// counted bytes include paths, so the length must be the same on each machine.
 const DIR: usize = 160;
 
-/// What heph staged for the runs, as `hdriver_support::stage` links it.
+/// The staged inputs of the runs, linked as `hdriver_support::stage` links them.
 struct Staged {
     _dir: hcore::fsutil::TempDir,
     root: PathBuf,
@@ -116,7 +119,8 @@ impl Staged {
         self.root.join(name)
     }
 
-    /// Links `below`, which the artifact `hashout` has at the top, into the sandbox.
+    /// Links `below`, a top-level path of the artifact `hashout`, into the sandbox.
+    /// Returns where the target of the link has to be written.
     fn link(&self, sandbox: &Path, hashout: &str, below: &str) -> anyhow::Result<PathBuf> {
         let staged = self.root.join("stage").join(hashout).join(below);
         let ws = sandbox.join("ws");
@@ -126,7 +130,7 @@ impl Staged {
         Ok(staged)
     }
 
-    /// The inputs of `call`, staged by the first that asks.
+    /// The inputs of `call`. The first use of `call` stages them.
     fn inputs(&self, call: Call) -> anyhow::Result<Vec<ManagedRunInput>> {
         let sandbox = self.sandbox(call);
         let there = sandbox.exists();
@@ -160,7 +164,7 @@ impl Staged {
         }
     }
 
-    /// The bytes that heph wrote for the plugin beside what it sent.
+    /// The bytes that heph wrote to disk for the plugin, in addition to the request.
     fn told(&self, call: Call) -> anyhow::Result<u64> {
         let Ok(files) = std::fs::read_dir(self.sandbox(call).join("entries")) else {
             return Ok(0);
@@ -171,7 +175,7 @@ impl Staged {
     }
 }
 
-/// An artifact in heph's cache, of which only the paths are read.
+/// An artifact in heph's cache. The test reads only its paths.
 struct Cached {
     hashout: String,
     paths: Arc<[PathBuf]>,
@@ -208,8 +212,8 @@ impl Content for Cached {
     }
 }
 
-/// heph's side of a provider's callbacks, which allocates what the trait makes
-/// it and no more.
+/// heph's side of a provider's callbacks. It allocates only what the trait
+/// requires.
 struct Answers {
     built: Arc<EResult>,
 }
@@ -247,7 +251,7 @@ impl ProviderExecutor for Answers {
     }
 }
 
-/// heph's log, which shows what is `info` or above by counting it.
+/// heph's log. It counts the plugin's lines at `info` or above and prints none.
 struct Shown;
 
 static SHOWN: AtomicUsize = AtomicUsize::new(0);
@@ -271,7 +275,7 @@ impl Subscriber for Shown {
     fn exit(&self, _: &span::Id) {}
 }
 
-/// A key as heph's remote cache has them.
+/// A key in the format of heph's remote cache.
 const KEY: &str = "some/package/target/0123456789abcdef/manifest";
 
 /// A cache without a credential.
@@ -284,7 +288,7 @@ impl BackendContext for Open {
     }
 }
 
-/// What is called, over an interface or straight.
+/// The components that the test calls, over an interface or directly.
 struct Called<'a> {
     provider: &'a dyn Provider,
     driver: &'a dyn ManagedDriver,
@@ -292,18 +296,19 @@ struct Called<'a> {
     presenter: &'a dyn CredentialPresenter,
     cache: Arc<dyn CacheBackend>,
     staged: &'a Staged,
-    /// The plugin's own counters. Without a plugin nobody counts in them.
+    /// The plugin's own counters. For direct calls they stay at zero.
     theirs: &'a Counters,
-    /// How many calls at once reach every thread the plugin answers on.
+    /// How many concurrent calls it takes to reach every thread that the plugin
+    /// answers on.
     workers: usize,
 }
 
-/// What one call allocated: heph's half, the plugin's half.
+/// What one call allocated: first on heph's side, then on the plugin's side.
 type Halves = [Cost; 2];
 
 impl Called<'_> {
-    /// Counts what `f` allocates, which may not have started: a provider can send
-    /// its question before anyone waits for the answer.
+    /// Counts what `f` allocates. `f` must not have started, because a provider can
+    /// send its request before anyone waits for the answer.
     async fn count<T>(&self, f: impl Future<Output = T>) -> (T, Halves) {
         COUNTERS.start();
         self.theirs.start();
@@ -451,7 +456,8 @@ impl Called<'_> {
         Ok(cost)
     }
 
-    /// Gets behind it what is allocated once in a process or in a thread.
+    /// Makes the call often enough that everything allocated only once in a process
+    /// or in a thread is allocated before the counted calls.
     async fn warm(&self, call: Call) -> anyhow::Result<()> {
         for _ in 0..WARM {
             try_join_all((0..self.workers).map(|_| self.call(call, true))).await?;
@@ -500,8 +506,9 @@ fn input(
     })
 }
 
-/// The plugin's counters, and how many workers its runtime has. An interface
-/// whose plugin is a process of its own needs another way to them.
+/// The plugin's counters, and how many workers its runtime has. This reads the
+/// counters by their address. An interface that runs the plugin in a process of
+/// its own needs another way.
 async fn plugins(loaded: &Loaded) -> anyhow::Result<(&'static Counters, usize)> {
     let mut functions = loaded.functions.iter();
     let f = functions
@@ -578,8 +585,8 @@ const DIRECT: &[Row] = &[
     (Call::RunFiles(15_000), [same(4, 179, 144), NONE]),
 ];
 
-/// Over the plugin interface, for a call that waits once for its answer: see
-/// [`spared`].
+/// The budget over the plugin interface, for a call that waits once for its
+/// answer. [`spared`] has what other calls allocate less.
 const PROTOCOL: &[Row] = &[
     (
         Call::Get("at_once"),
@@ -631,19 +638,24 @@ const PROTOCOL: &[Row] = &[
     (Call::RunFiles(15_000), PROTOCOL_FILES),
 ];
 
-/// The same for any number of files: each look at one, or word of it to the
-/// plugin, would be 15,000 for a toolchain, at every target that has it.
+/// The budget is the same for any number of files. If heph looked at each file, or
+/// told the plugin about each, it would do so 15,000 times for a toolchain, and
+/// again for every target that uses the toolchain.
 const PROTOCOL_FILES: Halves = [same(101, 18527, 2592), same(74, 19323, 5888)];
 
-/// What a call allocates less than its row says, by how it met its answers:
-/// allocations and bytes, heph's half and the plugin's.
+/// The amounts that a call may allocate less than its row says. They depend on
+/// when each answer arrives. An item holds allocations and bytes, first for heph's
+/// side, then for the plugin's side.
 ///
-/// Each poll that finds no answer boxes the waker twice, in 24 bytes on the side
-/// that asks and in 32 on the other. A call waits with two of them, and one that
-/// can be cancelled then also gets a mutex and a map there, of 64 and 108 bytes.
-/// It has none of that if the answer is there at the first poll, and only the
-/// first box if the answer comes during it. The same goes for each result that the
-/// plugin asks heph for, whose boxes are counted one by one.
+/// A poll that finds no answer boxes the waker twice. Each box takes 24 bytes on
+/// the side that asks and 32 on the other side. A call that can be cancelled then
+/// also allocates a mutex (64 bytes) and a map (108 bytes) on the side that asks.
+///
+/// - If the answer is there at the first poll, the call allocates none of this.
+/// - If the answer comes during the first poll, it allocates only the first box.
+///
+/// The same holds for each result that the plugin asks heph for. Those boxes are
+/// counted one by one.
 fn spared(call: Call) -> impl Iterator<Item = [(u64, u64); 2]> {
     let (heph, plugin) = match call {
         Call::Function | Call::ReadSmall | Call::WriteSmall | Call::Present => ((2, 48), (2, 64)),
@@ -665,8 +677,9 @@ fn spared(call: Call) -> impl Iterator<Item = [(u64, u64); 2]> {
     })
 }
 
-/// How many bytes heph writes at most for the plugin beside the request of a run.
-/// None: a file for each input was four fifths of what a run of many inputs took.
+/// How many bytes heph may write to disk for the plugin, in addition to the request
+/// of a run. The limit is zero, because a file for each input would be four fifths
+/// of the cost of a run with many inputs.
 const TOLD: &[(Call, u64)] = &[
     (Call::Run(0), 0),
     (Call::Run(10), 0),
@@ -676,23 +689,24 @@ const TOLD: &[(Call, u64)] = &[
     (Call::RunFiles(15_000), 0),
 ];
 
-/// How long the last call took, in nanoseconds: see [`times`].
+/// How long the last call took, in nanoseconds. [`times`] reads it.
 static TOOK: AtomicU64 = AtomicU64::new(0);
 
-/// What to do about a row that is no longer true.
+/// The advice in the error for a call that is not in its budget.
 const GREW: &str = "Every target of a build pays for a row that grew. Find what the call allocates \
      or writes now that it did not, and take it out. If the call needs it, or the row shrank, put the \
      new numbers into the table (`--nocapture` prints them) and say why in the commit.";
 
-/// Whether this is the build the tables were measured on.
+/// Whether this is the kind of build that the tables were measured on.
 const MEASURED: bool = cfg!(all(
     debug_assertions,
     target_os = "macos",
     target_arch = "aarch64"
 ));
 
-/// Whether a call that allocated `seen` is what its row says. Less is wrong too:
-/// then the table is out of date, and the next thing that grows fits into it.
+/// Whether a call that allocated `seen` matches its row. On the measured kind of
+/// build, less than the row is wrong too. The table is then out of date, and the
+/// next increase would fit into the difference unnoticed.
 fn holds((call, budget): &Row, seen: &Halves) -> bool {
     let mut halves = budget.iter().zip(seen);
     if !MEASURED {
@@ -703,7 +717,8 @@ fn holds((call, budget): &Row, seen: &Halves) -> bool {
                 && within(most.largest, seen.largest)
         });
     }
-    // Both halves met the same answers, so one alone that is off by a waker is wrong.
+    // Both sides are checked against the same item of `spared`, because they saw the
+    // same answers. A waker that is missing on one side only is an error.
     halves.all(|(most, seen)| most.largest == seen.largest)
         && spared(*call).any(|less| {
             let mut halves = budget.iter().zip(seen).zip(less);
@@ -714,16 +729,16 @@ fn holds((call, budget): &Row, seen: &Halves) -> bool {
         })
 }
 
-/// One call of a row, for a person to read.
+/// One line of the printed table.
 fn line(who: &str, call: Call, halves: &Halves) -> String {
     let [heph, plugin] =
         halves.map(|c| format!("{:>5} {:>7} {:>6}", c.allocations, c.bytes, c.largest));
     format!("{who:<8} {call:<16?} heph {heph}  plugin {plugin}")
 }
 
-/// Makes every call of `rows` and holds most of them to their row. Not each one:
-/// on a busy machine a call may be polled once more than it has to, or find a
-/// lock taken, and allocates for that.
+/// Makes each call of `rows` [`TIMES`] times. More than half of them must match the
+/// row. It does not ask for all, because a call allocates more on a busy machine if
+/// it is polled once more than necessary or finds a lock taken.
 async fn hold(who: &str, called: &Called<'_>, rows: &[Row]) -> anyhow::Result<()> {
     let mut wrong = Vec::new();
     for row in rows {
@@ -752,7 +767,7 @@ async fn hold(who: &str, called: &Called<'_>, rows: &[Row]) -> anyhow::Result<()
     Ok(())
 }
 
-/// Everything of `loaded` that is called.
+/// The components of `loaded` that the test calls.
 async fn called<'a>(loaded: &'a Loaded, staged: &'a Staged) -> anyhow::Result<Called<'a>> {
     let (theirs, workers) = plugins(loaded).await?;
     let mut functions = loaded.functions.iter();
@@ -782,8 +797,8 @@ fn request() -> OpenRequest {
     }
 }
 
-/// Loads the plugin over `link` and holds it to `rows`, and what heph writes for
-/// it beside a run to `told`.
+/// Loads the plugin over `link`. Checks its calls against `rows`, and the bytes that
+/// heph writes to disk for a run against `told`.
 async fn over(
     link: &dyn Link,
     who: &str,
@@ -807,7 +822,8 @@ async fn over(
         );
     }
     held?;
-    // One line for each `get` that logs at `info`, none for one at `debug`.
+    // heph's log gets one line for each `get` that logs at `info`, and none for a `get`
+    // that logs at `debug`.
     let shown = SHOWN.load(Ordering::Relaxed) - shown;
     ensure!(
         shown == WARM * (workers + 1) + TIMES,
@@ -816,12 +832,12 @@ async fn over(
     Ok(())
 }
 
-/// Waits until each worker of heph's runtime has started: a thread allocates
-/// as it starts, and the first rows would count that.
+/// Waits until each worker of heph's runtime has started. A thread allocates when
+/// it starts, and without this wait the first rows would count that.
 async fn started() -> anyhow::Result<()> {
     let workers = tokio::runtime::Handle::current().metrics().num_workers();
     let all = Arc::new(std::sync::Barrier::new(workers));
-    // Each holds its worker until all are here, so no worker takes two.
+    // Each task blocks its worker until all tasks run, so no worker takes two.
     let each = (0..workers).map(|_| {
         let all = Arc::clone(&all);
         tokio::spawn(async move { all.wait().is_leader() })
@@ -844,19 +860,20 @@ async fn allocations() -> anyhow::Result<()> {
         cache: cloud::Cache.open(Arc::new(Open), request()).await?.backend,
         staged: &Staged::new()?,
         theirs: &Counters::default(),
-        // It answers on the thread that asks.
+        // A direct call is answered on the thread that asks.
         workers: 0,
     };
-    // Each is printed, whichever fails.
+    // A failure here is returned last, so that the protocol's table is printed too.
     let direct = hold("direct", &direct, DIRECT).await;
     let number = newest()?;
     over(&Protocol { number }, "protocol", PROTOCOL, TOLD).await?;
     direct
 }
 
-/// How long each call takes, for a person to read. It holds nothing to a time.
+/// Prints how long each call takes, for a person to read. It asserts no time.
 ///
-/// The least of many short rounds, as a busy machine only ever adds. `HOME` and the counters are as in [`allocations`]:
+/// A time is the shortest of all calls in many short rounds, because a busy machine
+/// can only make a call slower. The counters are on, as in [`allocations`]. To run it:
 /// `cargo test --release -p plugin-test-fixture --test seam_cost -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "an instrument: it prints times, and asserts none"]
@@ -869,7 +886,7 @@ async fn times() -> anyhow::Result<()> {
     let number = newest()?;
     let mut least = Duration::MAX;
     let mut loaded = Vec::new();
-    // The first load of a process pays for the library itself.
+    // The first load in a process also maps the library, so it takes longer.
     for _ in 0..10 {
         let start = Instant::now();
         let one = load(&Protocol { number }, dir.path())?;

@@ -20,19 +20,19 @@ pub trait Adapter: Send + Sync {
     /// Whether the host can run `plugin`, whose manifest says `requires` in its `host`. It is asked
     /// before `plugin` is downloaded.
     ///
-    /// The form of `requires` is the host's own. A new release of the host has to go on taking what an
-    /// earlier one took. It is in no key: if what it selects can change an output, the guest's driver
-    /// has it in the def hash.
+    /// The host decides the form of `requires`. A new release of the host must still accept what an
+    /// earlier one accepted. heph puts `requires` in no key: if what it selects can change an output,
+    /// the guest's driver must put it in the def hash.
     fn check_requires(
         &self,
         plugin: &str,
         requires: &serde_json::Value,
     ) -> Result<(), RequiresError>;
 
-    /// Makes the components of one guest. An error is why the guest is not loaded, and touches no
-    /// other guest.
+    /// Makes the components of one guest. An error says why the guest is not loaded, and does not
+    /// affect any other guest.
     ///
-    /// It has a thread of its own and may wait there. There is no tokio runtime inside it.
+    /// The call has a thread of its own and may block it. There is no tokio runtime on that thread.
     fn start(&self, guest: Guest) -> anyhow::Result<Components>;
 }
 
@@ -85,7 +85,7 @@ impl std::fmt::Display for RequiresError {
 
 impl std::error::Error for RequiresError {}
 
-/// Fails if heph would refuse the host for the length of this. For heph's own crates.
+/// Fails if `requires_summary` is so long that heph would refuse the host. For heph's own crates.
 #[doc(hidden)]
 pub fn check_summary(requires_summary: &str) -> anyhow::Result<()> {
     let len = requires_summary.len();
@@ -97,7 +97,7 @@ pub fn check_summary(requires_summary: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What holds for every host.
+/// The checks that every host must pass, an adapter or a relay.
 pub(crate) fn check(name: &str, requires_summary: &str) -> anyhow::Result<()> {
     ensure!(
         is_valid_name_segment(name),
@@ -106,7 +106,7 @@ pub(crate) fn check(name: &str, requires_summary: &str) -> anyhow::Result<()> {
     check_summary(requires_summary).with_context(|| format!("the host `{name}`"))
 }
 
-/// An [`Adapter`] as heph and the SDK use it, so that both hold it to the same. For heph's own crates.
+/// An [`Adapter`] as heph and the SDK use it, so that both apply the same checks. For heph's own crates.
 #[doc(hidden)]
 pub struct AdapterHost {
     adapter: Arc<dyn Adapter>,
@@ -122,7 +122,7 @@ impl std::fmt::Debug for AdapterHost {
 }
 
 impl AdapterHost {
-    /// Fails if what the adapter says of itself cannot be.
+    /// Fails if the adapter's [`AdapterInfo`] is not valid.
     pub fn new(adapter: Arc<dyn Adapter>) -> anyhow::Result<Self> {
         let info = adapter.info();
         let AdapterInfo {
@@ -206,7 +206,8 @@ mod tests {
         }
     }
 
-    /// The author reads it, and not the user whose heph refuses the plugin for it.
+    /// The author of the host must see this error. Without the check, the first to see it is a user
+    /// whose heph refuses the plugin.
     #[test]
     fn a_host_says_no_more_than_heph_takes() {
         let host = |summary: usize| {

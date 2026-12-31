@@ -1,4 +1,4 @@
-//! The hosts, on which other plugins run.
+//! The plugin hosts, which run other plugins.
 
 use crate::plain::Plain;
 use crate::provider::function;
@@ -8,8 +8,8 @@ use host_api::{Adapter, AdapterInfo, ComponentKind, Components, Guest, RequiresE
 use serde_json::{Value as Json, json};
 use std::sync::Arc;
 
-/// The host of this name. The script has the steps of `check_requires` and of `start`, and in
-/// `functions` the names of those that a guest has. They are the script's own.
+/// The host of this name. The script has the steps of `check_requires` and of `start`. Its
+/// `functions` names the functions that every guest gets, which are functions of the script.
 pub struct Hosts(pub Arc<Core>, pub String);
 
 impl Hosts {
@@ -25,7 +25,7 @@ impl Adapter for Hosts {
         AdapterInfo::new(self.1.clone(), &kinds, "a level")
     }
 
-    /// Without a reply, or with one that says neither of the two, it fits.
+    /// A reply with `unmet` or `misshapen` refuses the guest. Any other reply, or none, accepts it.
     fn check_requires(&self, plugin: &str, requires: &Json) -> Result<(), RequiresError> {
         let (at, steps) = self.at("check_requires");
         let req = json!({"plugin": plugin, "requires": requires});

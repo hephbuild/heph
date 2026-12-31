@@ -1,8 +1,11 @@
-//! A source that signs in itself, host side: its declaration's sign-in
-//! (`SignInDecl`), the generation a run reads once per state, the context a
-//! source acquires and signs in with (its state, its terminal), and
-//! [`Engine::run_source_login`], the only place a [`LoginContext`] is made
-//! (I-S1).
+//! The host side of a source that signs in itself. It holds:
+//!
+//! - the sign-in that a declaration asks for (`SignInDecl`);
+//! - the generation, which a run reads once per state;
+//! - the context a source acquires and signs in with (its state, its
+//!   terminal);
+//! - [`Engine::run_source_login`], the only place that makes a
+//!   [`LoginContext`].
 //!
 //! The state itself (its directory, lock, files and choice policy) is
 //! [`crate::engine::credential_state`]'s. Nothing here logs a state file, a
@@ -49,8 +52,8 @@ impl SignInGenerations {
         Arc::clone(self.0.lock().entry(digest.to_owned()).or_default())
     }
 
-    /// Read `digest`'s generation afresh next time: a login in this request
-    /// just moved it.
+    /// Make the next read of `digest`'s generation go to disk. Called when
+    /// this request may have moved it.
     fn forget(&self, digest: &str) {
         self.0.lock().remove(digest);
     }
@@ -60,10 +63,9 @@ impl SignInGenerations {
 type SignInCell = Arc<tokio::sync::OnceCell<Option<SignInDecl>>>;
 
 /// What each source answered when asked for its sign-in, by component and
-/// config: the answer is a function of the two, so an engine asks once, and
-/// everybody who wants it meanwhile waits on that one question. An asker that
-/// is dropped hands the question to the next one waiting. An error is not an
-/// answer, and is asked for again.
+/// config. The answer is a function of the two, so an engine asks once, and
+/// concurrent askers wait on that one question. If the asker is dropped, the
+/// next one waiting asks. An error is not kept: the next asker asks again.
 #[derive(Debug, Default)]
 pub(crate) struct DeclaredSignIns(parking_lot::Mutex<HashMap<(String, String), SignInCell>>);
 
@@ -121,8 +123,8 @@ pub struct SourceSignIn {
 /// What [`Engine::run_source_login`] did.
 #[derive(Debug, Clone)]
 pub enum SourceLogin {
-    /// Re-checked under the lock, the source applies: no sign-in was needed
-    /// (another one landed while this one waited, or nothing was due).
+    /// The re-check found that the source applies, so no sign-in was needed:
+    /// another one finished while this one waited, or nothing was due.
     Applies,
     /// Signed in. The report is also in the state's `meta.json`.
     SignedIn {
@@ -131,9 +133,9 @@ pub enum SourceLogin {
     },
 }
 
-/// One credential's sign-in as [`Engine::sign_in_status`] reads it: the
-/// source's own part, each of its choices answered by the host, and the
-/// session of the state it shares with every declaration keyed to it.
+/// One credential's sign-in, as [`Engine::sign_in_status`] reads it. The host
+/// answers each choice. The session belongs to the state, which every
+/// declaration keyed to it shares.
 #[derive(Debug, Clone)]
 pub struct CredentialSignInStatus {
     /// What this credential signs in to.
@@ -148,10 +150,11 @@ pub struct CredentialSignInStatus {
     pub state_dir: PathBuf,
 }
 
-/// `heph auth login` signed in to `credential`'s chosen source and, judged
-/// again as a run would judge it, the source still fails or still hands
-/// back material no run is handed. The context on that failure: a sign-in
-/// hint for `credential` would send the user back to the same command, so
+/// `heph auth login` signed in to `credential`'s chosen source, but the source
+/// still fails, or still returns material that no run would be handed.
+///
+/// This is the context on that failure. A sign-in hint for `credential` would
+/// send the user back to the same command, so
 /// [`chain_hints`](crate::engine::chain_hints) drops those and offers
 /// [`hint`](Self::hint) instead. A sign-in hint for another credential (a
 /// parent the source needs) stays.
@@ -187,9 +190,9 @@ impl std::fmt::Display for SignedInAndStillFails {
 impl std::error::Error for SignedInAndStillFails {}
 
 /// Host variables a sign-in command needs to reach the user's display and
-/// browser, beside the acquire allowlist (I-S9). `XDG_CONFIG_HOME` and
+/// browser, beside the acquire allowlist. `XDG_CONFIG_HOME` and
 /// `XDG_DATA_HOME` default to the real home's, because the command's `HOME`
-/// may be the state: `xdg-open` then still finds the user's browser.
+/// may be the state. `xdg-open` then still finds the user's browser.
 const DISPLAY_VARS: &[&str] = &[
     "DISPLAY",
     "WAYLAND_DISPLAY",
@@ -215,11 +218,12 @@ pub(super) fn ended_by_ctrl_c(exit: CommandExit) -> bool {
     )
 }
 
-/// What a sign-in adds to a store resolution key, beside the parents' keys:
-/// prefixed, so it never reads as a parent's. The session's generation, then
-/// each scope the declaration lists with its generation (`-` for a scope no
-/// login has moved yet), in the declaration's order. A declaration with no
-/// scopes keys on the session's alone.
+/// What a sign-in adds to a store resolution key, beside the parents' keys.
+/// Its prefix keeps it from reading as a parent's key.
+///
+/// It holds the session's generation, then each scope the declaration lists
+/// with its generation, in the declaration's order. A scope that no login has
+/// moved yet has `-`.
 fn generation_key(generations: &Generations, scopes: &[String]) -> String {
     let mut key = format!("sign-in-generation:{}", generations.session);
     for scope in scopes {
@@ -258,8 +262,8 @@ fn check_decl(component: &str, decl: &SignInDecl) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `pass_env`'s host values under `own`: the source's own `env` wins.
-/// Unset and non-UTF-8 values are left out.
+/// Add the host's values of `pass_env` to `own`. A name that `own` already
+/// sets keeps its value. Unset and non-UTF-8 values are left out.
 pub(crate) fn add_pass_env(
     own: &mut Vec<(String, String)>,
     pass_env: &[String],
@@ -278,12 +282,17 @@ pub(crate) fn add_pass_env(
     }
 }
 
-/// A sign-in command's environment (I-S9): the acquire allowlist, the
-/// display set (the `XDG_*` homes defaulted to the real `HOME`'s), the
-/// tools' `transitive` env (the kept sandbox's, as acquire's `layer_env`
-/// sets it), the declaration's `pass_env`, then the command's own `env`
-/// over all of it. Nothing else of the host's: an ambient `TOOL_PROFILE`
-/// never reaches it.
+/// A sign-in command's environment. Each layer wins over the ones before it:
+///
+/// 1. the acquire allowlist;
+/// 2. the display set, with the `XDG_*` homes defaulted to the real `HOME`'s;
+/// 3. the tools' `transitive` env, from the kept sandbox, as acquire's
+///    `layer_env` sets it;
+/// 4. the declaration's `pass_env`;
+/// 5. the command's own `env`.
+///
+/// It gets nothing else of the host's: an ambient `TOOL_PROFILE` never
+/// reaches it.
 pub(crate) fn login_env(
     base: Vec<(OsString, OsString)>,
     transitive: &[(OsString, OsString)],
@@ -327,12 +336,14 @@ fn host_var(name: &str) -> Option<OsString> {
 }
 
 impl Engine {
-    /// The sign-in `src` declares, from its config alone (no state read):
+    /// The sign-in `src` declares, from its config alone (no state read).
     /// `None` for every source but a registered component whose kind signs
     /// in itself. An error is the declaration's, raised at parse by
-    /// [`check_declared_kinds`](Self::check_declared_kinds). The source is
-    /// asked once per config ([`DeclaredSignIns`]); a cancel of `rs` ends the
-    /// wait for it. An answer already known is `rs`'s even once cancelled.
+    /// [`check_declared_kinds`](Self::check_declared_kinds).
+    ///
+    /// The source is asked once per config ([`DeclaredSignIns`]). A cancel of
+    /// `rs` ends the wait for it, but a known answer is returned even when
+    /// `rs` is cancelled.
     pub async fn sign_in_decl(
         &self,
         rs: &RequestState,
@@ -380,11 +391,12 @@ impl Engine {
         }))
     }
 
-    /// [`has_sign_in`](Self::has_sign_in) as already answered, asking and
-    /// waiting for nothing: for a source of a declaration that the parse-time
-    /// check ([`check_declared_kinds`](Self::check_declared_kinds)) accepted,
-    /// or that a walk of its chain probed, both of which asked it. `false`
-    /// for a component source nobody asked.
+    /// The known answer of [`has_sign_in`](Self::has_sign_in). It asks and
+    /// waits for nothing, and is `false` for a component source nobody asked.
+    ///
+    /// Two things ask a source: the parse-time check
+    /// ([`check_declared_kinds`](Self::check_declared_kinds)) and a walk that
+    /// probes its chain. Call this only after one of them.
     pub fn known_sign_in(&self, src: &SourceDecl) -> bool {
         if !source_login(src).is_empty() {
             return true;
@@ -397,10 +409,10 @@ impl Engine {
     }
 
     /// Whether `heph auth login` can repair `src`: it declares `login`
-    /// commands, or it signs in itself. Every "does this source have a
-    /// sign-in" decision asks this, or
-    /// [`known_sign_in`](Self::known_sign_in) once it is answered. `Err` only
-    /// for a cancel of `rs`, which says nothing about the source.
+    /// commands, or it signs in itself. Every decision on whether a source
+    /// has a sign-in asks this, or [`known_sign_in`](Self::known_sign_in)
+    /// once it is answered. `Err` only for a cancel of `rs`, which says
+    /// nothing about the source.
     pub async fn has_sign_in(&self, rs: &RequestState, src: &SourceDecl) -> anyhow::Result<bool> {
         if !source_login(src).is_empty() {
             return Ok(true);
@@ -463,8 +475,8 @@ impl Engine {
     }
 
     /// `state`'s generations (the session's and its scopes') as `rs` reads
-    /// them: from disk the first time, the same answer every time after
-    /// (I-S7). `None` is signed out.
+    /// them: from disk the first time, and the same answer every time after,
+    /// until a login or logout in this request. `None` is signed out.
     pub(crate) async fn sign_in_generation(
         &self,
         rs: &RequestState,
@@ -488,14 +500,17 @@ impl Engine {
         Ok(generation.clone())
     }
 
-    /// What `src`'s state says now about `addr`'s sign-in, for `heph auth
-    /// status`; `None` for a source that does not sign in itself, or whose
-    /// state is signed out. The source reports its own part and its
-    /// session's, and names its choices; the host answers each choice from
-    /// the declaration or `choices.json`, so a credential reports its own
-    /// answer, never the one the last sign-in to the shared state made.
-    /// Bounded as a probe is, and dropped when `rs` is cancelled; it runs no
-    /// command.
+    /// What `src`'s state says about `addr`'s sign-in, for `heph auth
+    /// status`. `None` for a source that does not sign in itself, or whose
+    /// state is signed out.
+    ///
+    /// The source reports its own part and its session's, and names its
+    /// choices. The host answers each choice from the declaration or
+    /// `choices.json`. A credential thus reports its own answer, never the
+    /// one that the last sign-in to the shared state made.
+    ///
+    /// It has a probe's time limit, is dropped when `rs` is cancelled, and
+    /// runs no command.
     pub async fn sign_in_status(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -594,11 +609,10 @@ impl Engine {
         self.sign_in_generation_reads.load(Ordering::Relaxed)
     }
 
-    /// The store key's extra element for `source`: its state's session
-    /// generation and those of the scopes its declaration lists, for a
-    /// source that signs in itself; `None` for every other source, whose key
-    /// is then what it always was. Signed out is an [`AuthRequiredError`],
-    /// raised before any store lookup.
+    /// What a source that signs in itself adds to its store key: its state's
+    /// session generation, and those of the scopes its declaration lists.
+    /// `None` for every other source, whose key gets nothing extra. Signed
+    /// out is an [`AuthRequiredError`], raised before any store lookup.
     pub(super) async fn signed_in_generation(
         &self,
         rs: &RequestState,
@@ -622,8 +636,8 @@ impl Engine {
         }
     }
 
-    /// The probe's half of the generation: a signed-out state skips its
-    /// source, and a sign-in repairs it.
+    /// The generation check of a probe: a signed-out state skips its source,
+    /// and a sign-in repairs it.
     pub(super) async fn signed_out_skip(
         &self,
         rs: &RequestState,
@@ -653,11 +667,11 @@ impl Engine {
         credential_state::logout_states(&root, self.sign_in_locks()?, on_wait, rs.ctoken()).await
     }
 
-    /// Remove one sign-in state, under its lock (`heph auth logout <addr>`):
-    /// every credential that signs in through it is signed out, in every
-    /// checkout, since the state is the session and not the credential.
-    /// `on_wait` is told when a login in progress holds it. `false` when it
-    /// was signed out already.
+    /// Remove one sign-in state, under its lock (`heph auth logout <addr>`).
+    /// The state is the session, not the credential, so this signs out every
+    /// credential that signs in through it, in every checkout. `on_wait` is
+    /// told when a login in progress holds the lock. `false` when it was
+    /// signed out already.
     pub async fn logout_sign_in_state(
         &self,
         rs: &RequestState,
@@ -667,26 +681,35 @@ impl Engine {
         let removed =
             credential_state::logout_state(state, self.sign_in_locks()?, on_wait, rs.ctoken())
                 .await?;
-        // What this request read before is no longer the state's.
+        // The generation this request read earlier is stale.
         rs.data.sign_in_generations.forget(state.digest());
         Ok(removed)
     }
 
-    /// Sign the source at `index` of `addr`'s chain in, driving its own
-    /// sign-in (`heph auth login`): the one place a [`LoginContext`] is made.
+    /// Sign in the source at `index` of `addr`'s chain through its own
+    /// sign-in (`heph auth login`). This is the only place that makes a
+    /// [`LoginContext`].
     ///
-    /// Holds the state's lock for the whole call, the human's time included,
-    /// and says so to `terminal` while it waits. Without a flag in `req`,
-    /// re-checks the source under the lock and stops if it applies; if the
-    /// source's own command failed there, the source is asked to `reauth`. A
-    /// state with no generation is emptied first (I-S8). The generations are
-    /// bumped, and the credential forgotten, before the source's first state
-    /// change and again however the call ends, success, error or cancel
-    /// (I-S7): the declared scopes' always, the session's (which re-keys
-    /// every credential on the state) when the login may have changed whose
-    /// session it is: it re-authenticated, started from signed out, ran an
-    /// interactive command, or did not finish. `tmp/` is emptied before and
-    /// however the call ends. The report lands in `meta.json`.
+    /// **Re-check.** Without a flag in `req`, the source is checked again
+    /// first, and the call stops if it applies. If the source's own command
+    /// failed there, or its material had lapsed, the source is asked to
+    /// `reauth`.
+    ///
+    /// **Lock.** The sign-in itself holds the state's lock from start to end,
+    /// the human's time included. While the call waits for the lock, it says
+    /// so to `terminal`.
+    ///
+    /// **State.** A state with no generation is signed out, whatever else it
+    /// holds, so it is emptied first. `tmp/` is emptied before the sign-in
+    /// and however it ends. The report goes to `meta.json`.
+    ///
+    /// **Generations.** They are bumped, and the credential forgotten, before
+    /// the source's first state change. The same happens again however the
+    /// call ends: success, error or cancel. The declared scopes' generations
+    /// always move. The session's generation re-keys every credential on the
+    /// state, and moves when the login may have changed whose session it is:
+    /// it re-authenticated, started from signed out, ran an interactive
+    /// command, or did not finish.
     pub async fn run_source_login(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -712,7 +735,8 @@ impl Engine {
             )
         })?;
         let config = source.config()?;
-        // The tools build outside every lock (D19).
+        // Build the tools before any lock is taken, so that no lock is held
+        // during the build.
         let sandbox = if has_tools(source) {
             Some(
                 self.kept_fetch_sandbox(rs, addr, source)
@@ -724,9 +748,9 @@ impl Engine {
         };
 
         let def = Arc::new(def.clone());
-        // B for this source, and its own credentials taken, before the state's
-        // lock: a join on their flights happens with no lock held. Under the
-        // lock its commands run with these and nothing else.
+        // Resolve this source and take its own credentials before the state's
+        // lock, so that no lock is held while a flight of theirs is joined.
+        // Under the lock, its commands run with these and nothing else.
         let commands = self
             .prepare_sign_in_commands(rs, addr, &def, index)
             .await
@@ -741,13 +765,16 @@ impl Engine {
             ));
         };
 
-        // The sign-in spec's third decision: no "signed in meanwhile"
-        // shortcut; this source itself is
-        // checked again, with a fresh generation read. The re-check runs this
-        // source's flight, so it runs with the lock *not* held: the lock only
-        // waits out a sign-in in progress and reads the generation it left,
-        // and is taken again after. A generation that moved meanwhile (another
-        // sign-in finished) makes the answer stale: checked again, bounded.
+        // Another sign-in that finished meanwhile does not prove that this
+        // source applies, so the source itself is checked again, with a fresh
+        // generation read.
+        //
+        // The re-check runs this source's flight, so it runs with the lock
+        // *not* held. The lock is taken before it only to wait for a sign-in
+        // in progress and to read the generation that one left. It is taken
+        // again after the re-check. If the generation moved in between,
+        // another sign-in finished and the answer is stale: check again, at
+        // most `RECHECK_ROUNDS` times.
         let mut req = req;
         let locked = if req.reauth || req.rechoose {
             state.lock(locks, waiting, rs.ctoken()).await?
@@ -764,13 +791,12 @@ impl Engine {
                 if read_generation(state, &sign_in.decl.scopes).await? == before {
                     match checked {
                         Recheck::Applies => return Ok(SourceLogin::Applies),
-                        // The source's own command ran against what the state
-                        // holds and failed, or handed back material already
-                        // lapsed: the session a source would trust because it
-                        // looks fresh (a token revoked at the portal) is what
-                        // failed. A probe's skip ("no role chosen") keeps
-                        // `reauth` off: the session is fine, a choice is what
-                        // is missing.
+                        // The source's own command failed on what the state
+                        // holds, or returned material that had lapsed. So the
+                        // session failed, although it can look fresh to the
+                        // source (a token revoked at the portal). A probe's
+                        // skip ("no role chosen") keeps `reauth` off: the
+                        // session is fine, and a choice is missing.
                         Recheck::CommandFailed | Recheck::Lapsed => req.reauth = true,
                         Recheck::ProbeSkipped | Recheck::Failed => {}
                     }
@@ -787,15 +813,16 @@ impl Engine {
                 }
             }
         };
-        // From here every clone of the state carries the lock, and every
-        // blocking job that writes it moves a clone in (the steps below, the
-        // source's `state_write`, a stored choice): the lock is released
+        // From here every clone of the state carries the lock. Every blocking
+        // job that writes the state takes a clone: the steps below, the
+        // source's `state_write`, a stored choice. So the lock is released
         // when the last of them ends, not when this future is dropped. A
-        // cancelled login thus keeps it until its last write has ended, and
-        // no logout's rename or other login's wipe lands in between. Nothing
-        // that holds it waits on a flight or a permit: the re-check above
-        // ran with it dropped, and the commands below are answered from what
-        // was taken before it.
+        // cancelled login keeps the lock until its last write has ended, and
+        // no logout's rename or other login's wipe lands in between.
+        //
+        // Nothing that holds the lock waits on a flight or a permit. The
+        // re-check above ran without it, and the commands below use what was
+        // taken before it.
         let sign_in = SourceSignIn {
             state: sign_in.state.holding(locked),
             ..sign_in
@@ -813,11 +840,11 @@ impl Engine {
         };
         let sweep = TmpSweep(state.clone());
         let prepared = state.clone();
-        // The login's own scopes re-key now; every credential on the state
-        // re-keys too when the login may change whose session it is: it
-        // re-authenticates, or the state was signed out (a sign-in starts a
-        // session). An interactive command is the third way, known only at
-        // the end, and the end's bump covers it.
+        // The login's own scopes always re-key here. Every credential on the
+        // state re-keys too when the login may change whose session it is: it
+        // re-authenticates, or the state was signed out. An interactive
+        // command may also change it. That is not known yet, so the command's
+        // start and the end of the login bump the session for it.
         let scopes = sign_in.decl.scopes.clone();
         let reauth = req.reauth;
         let signed_out = hcore::blocking::run(move || -> anyhow::Result<bool> {
@@ -860,9 +887,9 @@ impl Engine {
             interactive: AtomicBool::new(false),
         };
         let outcome = guarded_source(component, || signer.login(&ctx, &config, req)).await;
-        // I-S10 on either transport: a refusal the source swallowed (in
-        // process; across the seam the call already ended with it) is still
-        // how the login ends.
+        // The login ends with the host's refusal, even when the source
+        // ignored it. Only an in-process source can ignore one: a loaded
+        // plugin's call has already ended with it.
         let outcome = match (outcome, ctx.refused.lock().take()) {
             (Err(e), _) if hcore::hmemoizer::find::<HostRefusal>(&e).is_some() => Err(e),
             (_, Some(refusal)) => Err(anyhow::Error::new(refusal)),
@@ -891,10 +918,11 @@ impl Engine {
         })
     }
 
-    /// Whether the source at `index` applies now, and if not, why: its probe,
-    /// then this source itself resolved (B, with the generation read afresh,
-    /// never the request's memoized walk) and run (C: the store, or its
-    /// flight). Called with the state's lock *not* held: C may join a flight.
+    /// Whether the source at `index` applies, and if not, why. It probes the
+    /// source, resolves it and runs it (from the store, or through its
+    /// flight). It resolves with the generation read afresh, and never uses
+    /// the request's memoized walk. Call it with the state's lock *not* held:
+    /// the run may join a flight.
     async fn recheck(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -926,8 +954,8 @@ impl Engine {
                 .await
         };
         match acquired.await {
-            // Judged as a run judges it: material a run would not be handed
-            // is the session failing, not the source applying.
+            // Judged as a run judges it: if a run would not be handed the
+            // material, the session failed and the source does not apply.
             Ok(acquired) => match self.judge_got(addr, def, acquired, self.wall_clock.now()) {
                 Ok(_) => Recheck::Applies,
                 Err(e) => {
@@ -937,8 +965,9 @@ impl Engine {
             },
             Err(e) => {
                 tracing::debug!(%addr, error = %format!("{e:#}"), "sign-in re-check: acquire failed");
-                // Typed: the host saw the source's command fail (either
-                // transport), not a network or IO error of heph's own.
+                // This type means that the host saw the source's command
+                // fail, in process or in a loaded plugin. A network or IO
+                // error of heph's own is not one.
                 if hcore::hmemoizer::find::<AcquireFailed>(&e).is_some_and(|f| f.sign_in) {
                     Recheck::CommandFailed
                 } else {
@@ -948,11 +977,11 @@ impl Engine {
         }
     }
 
-    /// What a sign-in's own non-interactive commands run with: B for the
-    /// source at `index` (its runner prepared, its own credentials resolved,
-    /// the generation neither read nor keyed) and those credentials taken
-    /// again. Called before the state's lock is taken, so every flight it
-    /// joins is joined with no lock held.
+    /// What a sign-in's own non-interactive commands run with. It resolves the
+    /// source at `index`: it prepares the runner and resolves the source's own
+    /// credentials, but neither reads nor keys the generation. Then it takes
+    /// those credentials again. Call it before the state's lock is taken, so
+    /// that it joins every flight with no lock held.
     async fn prepare_sign_in_commands(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1009,11 +1038,12 @@ impl Engine {
         finish_login(wait, program).await
     }
 
-    /// Spawn a sign-in command; the task that waits for it (and kills it
-    /// once `cancel` is), which outlives the caller if it is dropped.
+    /// Spawn a sign-in command, and return the task that waits for it. The
+    /// task kills the command when `cancel` is cancelled, and outlives a
+    /// caller that is dropped.
     ///
-    /// The runner is resolved on `rs` and prepared here: a sign-in belongs to
-    /// no target's run, so there is no run to ask for one by.
+    /// The runner is resolved on `rs` and prepared here, because a sign-in
+    /// belongs to no target's run.
     async fn start_login(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1055,10 +1085,10 @@ async fn finish_login(
         .with_context(|| format!("wait for {program}"))
 }
 
-/// An interactive command holding the terminal. Dropped before it ended
-/// (the call that ran it was dropped), it stops the command and gives the
-/// terminal back only once the command is gone, so the TUI never resumes
-/// over a command still reading the keyboard.
+/// An interactive command that holds the terminal. If this is dropped before
+/// the command ended, it stops the command, and gives the terminal back only
+/// once the command is gone. Otherwise the TUI would resume while the command
+/// still reads the keyboard.
 struct InteractiveRun {
     /// `None` once the command ended.
     wait: Option<LoginWait>,
@@ -1084,8 +1114,8 @@ impl Drop for InteractiveRun {
             return;
         };
         let held = self.held.take();
-        // The waiting task kills the command on `stop`; the terminal goes
-        // back once it has. Without a runtime there is nothing to wait on.
+        // The waiting task kills the command on `stop`, and the terminal goes
+        // back after that. Without a runtime there is nothing to wait on.
         self.stop.cancel();
         if wait.is_finished() {
             return;
@@ -1099,15 +1129,14 @@ impl Drop for InteractiveRun {
     }
 }
 
-/// How many times a sign-in re-checks its source when another sign-in moved
-/// the generation while it did.
+/// How many times a sign-in checks its source again, when each time another
+/// sign-in moves the generation during the check.
 const RECHECK_ROUNDS: usize = 3;
 
-/// What `state`'s generations add to the key of a source declaring
-/// `scopes` ([`generation_key`]), as it is on disk now: a plain file read,
-/// which takes no lock. `None` is signed out. A login to another scope of
-/// the same session leaves it unchanged, so it does not make a re-check
-/// stale.
+/// What `state`'s generations on disk add to the key of a source that
+/// declares `scopes` ([`generation_key`]). `None` is signed out. This is a
+/// plain file read, and takes no lock. A login to another scope of the same
+/// session leaves the result unchanged, so it does not make a re-check stale.
 async fn read_generation(state: &SignInState, scopes: &[String]) -> anyhow::Result<Option<String>> {
     let read = state.clone();
     let generations = hcore::blocking::run(move || read.generations())
@@ -1121,8 +1150,8 @@ async fn read_generation(state: &SignInState, scopes: &[String]) -> anyhow::Resu
     Ok(generations.map(|g| generation_key(&g, scopes)))
 }
 
-/// Every re-check of a sign-in's source was overtaken by another sign-in to
-/// the same state finishing meanwhile.
+/// During every re-check of a sign-in's source, another sign-in to the same
+/// state finished, so no answer was usable.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "credential {addr}: another sign-in to the same session finished during each of {rounds} \
@@ -1142,7 +1171,7 @@ struct SignInCommands {
     answers: Arc<NestedAnswers>,
 }
 
-/// Why a re-check under the lock found the source not applying.
+/// What a re-check found: the source applies, or why it does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Recheck {
     Applies,
@@ -1151,20 +1180,23 @@ enum Recheck {
     /// The acquire ran a command of the source's own, and it failed.
     CommandFailed,
     /// The acquire succeeded with material a run would not be handed
-    /// (`CredentialLapsed`): the session the source serves from is spent.
+    /// (`CredentialLapsed`): the session behind it has ended.
     Lapsed,
     /// Anything else: a probe or acquire error of heph's own, or a source
     /// that needs tools first.
     Failed,
 }
 
-/// Bumps the generation again however a login that bumped it ends, unless
-/// disarmed by its success (which bumps it itself, I-S7). Material a
-/// concurrent run minted under the interim generation, from the state as
-/// it was before the login (the person signed in before, the old role), is
-/// then never served after the login, failed or cancelled as it may be.
+/// Bumps the generation again when a login does not succeed. A successful
+/// login bumps it itself and disarms this.
+///
+/// During the login, a concurrent run can mint material under the interim
+/// generation from the state as it was before (the previous person, the old
+/// role). Without this second bump, that material would be served after the
+/// failed or cancelled login.
+///
 /// A state with no generation (preparing it failed before the bump) stays
-/// signed out. A SIGKILL skips this: an accepted exemption.
+/// signed out. A SIGKILL skips this bump, which is a known limitation.
 struct RekeyOnExit<'a> {
     engine: &'a Engine,
     rs: &'a RequestState,
@@ -1211,13 +1243,13 @@ impl Drop for TmpSweep {
 
 /// The context a source signs in with: everything its acquire has, plus the
 /// terminal and the choice policy. Made only by
-/// [`Engine::run_source_login`] (I-S1).
+/// [`Engine::run_source_login`].
 struct EngineLoginCtx<'a> {
     /// The source's root, environment, kinds and state.
     inner: EngineSourceCtx<'a>,
-    /// Its non-interactive commands: with what was resolved before the
-    /// lock, no flight entry and no permit, and a helper that refreshes
-    /// nothing.
+    /// Runs its non-interactive commands with what was resolved before the
+    /// lock. They have no flight entry and no permit, and their helper
+    /// refreshes nothing.
     commands: CommandRun<'a>,
     sandbox: Option<&'a KeptSandbox>,
     terminal: &'a dyn LoginTerminal,
@@ -1225,18 +1257,18 @@ struct EngineLoginCtx<'a> {
     /// choices of this login.
     turn: TerminalMutex,
     rechoose: bool,
-    /// The first refusal any call of this login returned: how the login
-    /// ends, whatever the source made of it.
+    /// The first refusal that any call of this login returned. The login ends
+    /// with it, even when the source ignores it.
     refused: parking_lot::Mutex<Option<HostRefusal>>,
-    /// Set, and the session's generation moved, before the first
-    /// interactive command starts: a human signed in to something, maybe as
-    /// someone else, so the login re-keys every credential on the state,
-    /// not only its own scopes'.
+    /// Set, and the session's generation moved, before the first interactive
+    /// command starts. The human may sign in as someone else, so the login
+    /// re-keys every credential on the state, not only its own scopes'.
     interactive: AtomicBool,
 }
 
-/// Refuse a choice in a scope `sign_in`'s declaration does not list: the
-/// material it answers would not re-key when that scope's choice moves.
+/// Refuse a choice in a scope that `sign_in`'s declaration does not list. The
+/// credential's key would not hold that scope, so a changed choice would not
+/// re-key its material.
 #[expect(clippy::result_large_err, reason = "a refusal is the cold path")]
 pub(crate) fn check_declared_scope(sign_in: &SourceSignIn, scope: &str) -> Result<(), HostRefusal> {
     if sign_in.decl.scopes.iter().any(|s| s == scope) {
@@ -1262,7 +1294,7 @@ impl EngineLoginCtx<'_> {
             .ok_or_else(|| anyhow::anyhow!("a sign-in context without a sign-in"))
     }
 
-    /// `out`, remembering a refusal in it.
+    /// Returns `out`, and records a refusal in it.
     fn noted<T>(&self, out: anyhow::Result<T>) -> anyhow::Result<T> {
         if let Err(e) = &out
             && let Some(refusal) = hcore::hmemoizer::find::<HostRefusal>(e)
@@ -1298,8 +1330,8 @@ impl SourceContext for EngineLoginCtx<'_> {
     }
 
     async fn run_command(&self, mut req: CommandRequest) -> anyhow::Result<CommandOutput> {
-        // Transport settings the declaration passes through, under the
-        // command's own `env`, as a flight's command gets them.
+        // The transport settings that the declaration passes through, as a
+        // flight's command gets them. The command's own `env` wins.
         add_pass_env(&mut req.env, &self.sign_in()?.decl.pass_env, |name| {
             std::env::var_os(name)
         });
@@ -1363,10 +1395,10 @@ impl LoginContext for EngineLoginCtx<'_> {
         // generation written before `login` made the directory.
         let cwd = sign_in.state.dir().to_path_buf();
         let tty = self.terminal.is_terminal();
-        // Always heph's stderr, never its stdout: `--json` stdout stays JSON
-        // (a terminal on stdin and stderr says nothing about stdout), and the
-        // device code reaches whoever reads stderr. With a terminal, stderr
-        // is it.
+        // Always heph's stderr, never its stdout, so that `--json` stdout stays
+        // JSON. A terminal on stdin and stderr says nothing about stdout. The
+        // device code reaches whoever reads stderr, which is the terminal
+        // when there is one.
         let stdout = {
             use std::os::fd::AsFd as _;
             hproc::proc_exec::StdioSpec::Fd(
@@ -1394,11 +1426,11 @@ impl LoginContext for EngineLoginCtx<'_> {
 
         let _turn = self.turn.turn().await;
         let held = self.terminal.hold(Hold::Input).await;
-        // Before the command can sign anyone in: every credential on the
-        // state re-keys now, as a re-authenticating login's does at its
-        // start, so a login killed outright mid-command leaves nothing
-        // minted from the session as it was before served under the
-        // current generation. The end of the login moves it again. This
+        // Re-key every credential on the state before the command can sign
+        // anyone in, as a login that re-authenticates does at its start.
+        // Without this, a login killed during the command would leave
+        // material of the previous session served under the current
+        // generation. The end of the login moves the generation again. This
         // login holds the state's lock, and the write takes no other.
         if !self.interactive.swap(true, Ordering::AcqRel) {
             let state = sign_in.state.clone();
@@ -1428,8 +1460,8 @@ impl LoginContext for EngineLoginCtx<'_> {
             .await
         {
             Ok(wait) => {
-                // Dropped mid-command, this stops the command before the
-                // terminal goes back.
+                // If this is dropped during the command, it stops the command
+                // before the terminal goes back.
                 let run = InteractiveRun {
                     wait: Some(wait),
                     held: Some(held),
@@ -1446,10 +1478,9 @@ impl LoginContext for EngineLoginCtx<'_> {
             return Err(anyhow::Error::new(CancelledError));
         }
         let exit = CommandExit::of(status?).unwrap_or(CommandExit::Code(0));
-        // The command owns Ctrl-C while it holds the terminal: the user's
-        // interrupt ends it, by the signal or by the shell's convention of
-        // exiting 128 + SIGINT. That is the login cancelled (exit 130), not a
-        // failed command.
+        // Ctrl-C goes to the command while it holds the terminal. It ends by
+        // the signal, or exits 128 + SIGINT as shells do. That is a cancelled
+        // login (exit 130), not a failed command.
         if ended_by_ctrl_c(exit) {
             return Err(anyhow::Error::new(CancelledError));
         }

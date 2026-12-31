@@ -1,9 +1,9 @@
 //! Keyed locks: a registry mapping a key to a lazily-created lock instance.
 //!
-//! Entries clean themselves up with no background GC: each lock lives in an
-//! `Arc<LockCell>` whose only strong references are the handles/guards in
-//! flight. When the last one drops, the cell removes its own (now-dead) entry
-//! from the registry. A live guard keeps its key resident.
+//! Entries clean themselves up, without a background GC. Each lock is in an
+//! `Arc<LockCell>`, and only the live handles and guards hold strong references
+//! to it. When the last one drops, the cell removes its own dead entry from the
+//! registry. A live guard keeps its key in the registry.
 
 use crate::hlock::traits::{
     Ctoken, Lock, RWLock, TLock, TReadGuard, TUpgradableReadGuard, TWriteGuard,
@@ -30,9 +30,8 @@ impl<K: Eq + Hash, L> Drop for LockCell<K, L> {
             return;
         };
         let mut m = cells.lock();
-        // Remove our entry only if it is still the (now-dead) weak pointing at
-        // us — a concurrent re-insert under the same lock leaves a live entry
-        // we must not clobber.
+        // Remove the entry only if its weak reference is dead. Another caller may
+        // have inserted a live entry for this key, which must stay.
         if m.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
             m.remove(&self.key);
         }
@@ -41,8 +40,8 @@ impl<K: Eq + Hash, L> Drop for LockCell<K, L> {
 
 /// Shared registry of keyed locks. Generic over the lock type `L`.
 ///
-/// The factory receives the key, so backends that need it — notably the
-/// filesystem [`FLock`](crate::hlock::FLock) — can derive a per-key lock file.
+/// The factory receives the key, so that a backend such as the filesystem
+/// [`FLock`](crate::hlock::FLock) can derive a lock file per key.
 struct Registry<K: Eq + Hash, L> {
     cells: Arc<Cells<K, L>>,
     make: Arc<dyn Fn(&K) -> L + Send + Sync>,
@@ -61,7 +60,8 @@ where
 
     /// Get the (shared) lock cell for `key`, creating it if absent.
     fn cell(&self, key: K) -> Arc<LockCell<K, L>> {
-        // Before every other key's caller is made to wait: most keys are asked for once.
+        // Built before the mutex is taken, so that callers of other keys do not wait
+        // for it. Most keys are asked for once, so the lock is rarely built in vain.
         let lock = (self.make)(&key);
         let mut m = self.cells.lock();
         if let Some(existing) = m.get(&key).and_then(Weak::upgrade) {
@@ -82,8 +82,8 @@ where
     }
 }
 
-/// A guard from a keyed lock. Holds the lock cell alive (so the key stays
-/// resident while held) plus the underlying guard.
+/// A guard from a keyed lock. It holds the underlying guard, and it keeps the
+/// lock cell alive, so the key stays in the registry.
 pub struct KeyedGuard<K: Eq + Hash, L, G> {
     _cell: Arc<LockCell<K, L>>,
     inner: G,
@@ -111,7 +111,6 @@ impl<K: Eq + Hash, L, G: std::fmt::Debug> std::fmt::Debug for KeyedGuard<K, L, G
     }
 }
 
-// Plain read guard: marker only (the cell keeps the key resident via `_cell`).
 impl<K, L, G> TReadGuard for KeyedGuard<K, L, G>
 where
     K: Eq + Hash + Send + Sync + 'static,
@@ -130,8 +129,8 @@ where
     type WriteGuard = KeyedGuard<K, L, G::WriteGuard>;
 
     async fn upgrade(self, ctoken: Ctoken<'_>) -> Result<Self::WriteGuard> {
-        // On inner error the bridge releases the lock; `self._cell` drops here,
-        // releasing the keyed cell ref (no leak).
+        // On an error the inner guard releases the lock, and `self._cell` drops
+        // here, so the key does not leak.
         let inner = self.inner.upgrade(ctoken).await?;
         Ok(KeyedGuard {
             _cell: self._cell,
@@ -158,19 +157,17 @@ where
     }
 }
 
-/// One key's lock, borrowed out of a keyed registry so it can be composed into
-/// another lock (e.g. as one half of a [`TBridge`](crate::hlock::TBridge)) while
-/// still being *the* registry's instance for that key.
+/// The registry's own lock instance for one key, which can be a part of another
+/// lock, e.g. one half of a [`TBridge`](crate::hlock::TBridge).
 ///
-/// Composition is why this exists. A bridge built over a fresh lock per call
-/// would get a fresh in-process lock state per call: correct across processes
-/// for `flock` (the kernel arbitrates between fds), but no exclusion at all for
-/// the in-memory backend. Going through the registry gives every composer of
-/// `key` the same instance.
+/// A bridge over a new lock per call would also have a new in-process state per
+/// call. That still works for `flock`, because the kernel excludes one fd from
+/// another. The in-memory backend would exclude nothing. Through the registry,
+/// every user of the key gets the same instance.
 ///
-/// A handle keeps its key resident while it lives, and so does every guard
-/// acquired through it — guards are [`KeyedGuard`]s carrying the cell, so a
-/// guard that outlives its handle still pins the instance it locked.
+/// A handle keeps its key in the registry, and so does every guard acquired
+/// through it. A guard is a [`KeyedGuard`] and holds the cell, so it keeps the
+/// instance it locked even after its handle is gone.
 pub struct KeyedHandle<K: Eq + Hash, L> {
     cell: Arc<LockCell<K, L>>,
 }
@@ -353,9 +350,9 @@ where
     }
 }
 
-/// Keyed transformable lock. Upgradable-read guards can be upgraded and write
-/// guards downgraded via the [`TUpgradableReadGuard`]/[`TWriteGuard`] impls on
-/// [`KeyedGuard`].
+/// Keyed transformable lock. [`KeyedGuard`] implements [`TUpgradableReadGuard`]
+/// to upgrade an upgradable read guard, and [`TWriteGuard`] to downgrade a write
+/// guard.
 pub struct KeyedTLock<K: Eq + Hash, L> {
     reg: Registry<K, L>,
 }
@@ -437,8 +434,9 @@ where
     }
 }
 
-/// Keyed transformable reader/writer lock. Same surface as [`KeyedTLock`]; the
-/// `L: TRWLock` bound documents that read guards are shared.
+/// Keyed transformable reader/writer lock. The same type as [`KeyedTLock`]: the
+/// name only says that `L` is a [`TRWLock`](crate::hlock::TRWLock), whose read
+/// guards are shared.
 pub type KeyedTRWLock<K, L> = KeyedTLock<K, L>;
 
 impl<K: Eq + Hash, L> std::fmt::Debug for KeyedLock<K, L> {
@@ -483,10 +481,9 @@ mod tests {
         assert!(kl.try_lock("a".to_string()).unwrap().is_some());
     }
 
-    /// A handle is the registry's own instance, not a copy: a bridge composed
-    /// over two handles of one key excludes a direct acquire of that key — the
-    /// in-memory backend has nothing else to provide that exclusion — and a
-    /// guard pins the instance after its handle is gone.
+    /// A handle is the registry's own instance, not a copy. So a bridge over two
+    /// handles excludes a direct acquire of their keys, and a guard keeps the
+    /// instance after its handle is gone.
     #[tokio::test]
     async fn a_handle_is_the_registrys_instance() {
         let kl: KeyedLock<String, MemLock> = KeyedLock::new(|_| MemLock::new());
@@ -521,14 +518,12 @@ mod tests {
 
     #[tokio::test]
     async fn keyed_fs_lock_derives_path_per_key() {
-        // The factory uses the key to build a distinct lock file per key.
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let kl: KeyedLock<String, FLock> =
             KeyedLock::new(move |key: &String| FLock::new(root.join(format!("{key}.lock"))));
 
         let g = kl.lock("a".to_string(), &ct()).await.unwrap();
-        // Same key contends; distinct key is independent (separate file).
         assert!(kl.try_lock("a".to_string()).unwrap().is_none());
         assert!(kl.try_lock("b".to_string()).unwrap().is_some());
         assert!(
@@ -547,7 +542,7 @@ mod tests {
             assert_eq!(kl.len(), 1, "key resident while held");
         }
         assert_eq!(kl.len(), 0, "key evicted after release");
-        // Re-acquiring recreates a fresh instance.
+        // A second acquire creates a new instance.
         let _g = kl.lock("a".to_string(), &ct()).await.unwrap();
         assert_eq!(kl.len(), 1);
     }

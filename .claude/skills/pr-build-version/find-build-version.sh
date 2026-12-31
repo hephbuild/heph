@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Find the "Build Version" annotation on the current PR's "CI" Actions run.
-# Prints: "<version>\n<run_url>" on success. Polls up to 5 min for the annotation.
+# Prints: "<version>\n<run_url>\n<pr_url>" on success. Polls up to 5 min for the
+# annotation.
 set -euo pipefail
 
 ANNOTATION_TITLE="Build Version"
@@ -30,7 +31,7 @@ while :; do
 
   if [ -n "$run_id" ]; then
     found_run_url="$run_url"
-    # Job ids are check-run ids; scan each job's annotations for the title.
+    # A job id is also a check-run id. Search each job's annotations for the title.
     job_ids=$(gh api --paginate "repos/$repo/actions/runs/$run_id/jobs" -q '.jobs[].id' 2>/dev/null || true)
     for jid in $job_ids; do
       version=$(gh api "repos/$repo/check-runs/$jid/annotations" \

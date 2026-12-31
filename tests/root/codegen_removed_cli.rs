@@ -1,6 +1,6 @@
-//! `heph tool gen-gitignore` was removed with no alias (Decision 7): a hidden
-//! stub keeps the name only to fail with exit 1 and name its replacement on
-//! stderr, swallowing an old `--json`.
+//! `heph tool gen-gitignore` is a hidden stub for a removed command, not an
+//! alias. It fails with exit 1 and names its replacement on stderr, also when
+//! an old invocation passes `--json`.
 //!
 //! Drives the built `heph` binary, because what is under test is the
 //! process's exit status and what it prints.
@@ -65,8 +65,8 @@ fn gen_gitignore_removed_fails_with_hint() {
     }
 }
 
-/// An old `--json` is swallowed like any other argument: the removal goes to
-/// stderr, stdout stays empty, so `--json | jq` reads nothing.
+/// The stub ignores an old `--json` like any other argument. The message goes
+/// to stderr and stdout stays empty, so `--json | jq` reads nothing.
 #[test]
 fn gen_gitignore_stub_swallows_json() {
     let (out, _ws) = run(&["tool", "gen-gitignore", "--json"]);

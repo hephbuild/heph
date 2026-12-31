@@ -1,6 +1,6 @@
-//! The host `buildfile.starlark`, which is written as a third party's is, in
-//! the engine that `heph` builds: what an author sees who edits a script, and
-//! what the host is not given to run.
+//! The host `buildfile.starlark`, in the engine that `heph` builds. It is
+//! written the way a third party writes a host. The tests cover what an author
+//! who edits a script sees, and which kinds of entry the host refuses.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -79,10 +79,10 @@ fn edited(e: &Engine) -> Arc<ScriptedPlugin> {
     Arc::clone(plugin)
 }
 
-/// An author edits a script while an engine lives, as an editor's does. That
-/// engine goes on with what it has parsed, the next one in the same process
-/// has the edit, and in both the editor finds the files. A symlink and a name
-/// that could not be published lie beside the scripts all along.
+/// An author edits a script while an engine lives, as an editor's engine does.
+/// That engine keeps what it has parsed, and the next one in the same process
+/// has the edit. The editor finds the files in both. Beside the scripts are a
+/// symlink and a file whose name could not be published.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_edited_script_is_read_again_in_the_same_process() {
     let ws = Ws::new(|_| {});
@@ -117,7 +117,7 @@ async fn an_edited_script_is_read_again_in_the_same_process() {
 
     ws.write("node/src/functions.star", &format!("\n{}", script("two")));
     ws.write("node/src/lib.star", "def suffix():\n    return \"?\"\n");
-    // It has not evaluated this package before.
+    // The first engine has not evaluated this package yet.
     assert_eq!(run(&first, "//b:t").await, "one!");
     finds(&first, 3);
 
@@ -126,8 +126,8 @@ async fn an_edited_script_is_read_again_in_the_same_process() {
     finds(&second, 4);
 }
 
-/// A kind that the host doesn't run is refused before anything is fetched:
-/// nobody serves the asset, and the message is not about that.
+/// A kind that the host does not run is refused before anything is fetched. No
+/// server has the asset, and the message does not mention a failed download.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn other_kinds_are_refused() {
     for kind in ["drivers", "providers", "hooks", "runners", "hosts"] {

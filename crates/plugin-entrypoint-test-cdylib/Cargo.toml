@@ -3,8 +3,8 @@ name = "plugin-entrypoint-test-cdylib"
 version = "0.1.0"
 edition = "2024"
 # Test fixture, never shipped: `crates/bin-e2e` loads it through a manifest to
-# put an entrypoint-declaring driver behind a REAL `dlopen`. The `e2e` script
-# stages it, the `build` job uploads it under a `test-` name that the release's
+# put an entrypoint-declaring driver behind a real `dlopen`. The `e2e` script
+# stages it. The `build` job uploads it under a `test-` name that the release's
 # `heph*` download pattern does not match.
 publish = false
 
@@ -27,7 +27,7 @@ anyhow = "1.0.104"
 async-trait = "0.1"
 tracing = "0.1"
 # `stream`: its writers are `AsyncWrite`s, and its gate waits on a thread whose
-# answer comes back through a oneshot — a cdylib has no reactor for a timer.
+# answer comes back through a oneshot, so it needs no `time` feature.
 tokio = { version = "1.54", features = ["sync", "io-util"] }
 
 [dev-dependencies]

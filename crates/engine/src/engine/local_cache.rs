@@ -122,27 +122,24 @@ impl From<&outputartifact::Type> for ManifestArtifactType {
 ///
 /// The per-blob probe in [`Engine::artifacts_from_manifest`] is not free: a pooled
 /// sqlite connection and one point lookup per needed artifact, on the hot path of
-/// every cache hit. On the remote path it also has nothing to learn — the pull
-/// just walked the same set.
+/// every cache hit. On the remote path it also learns nothing, because the pull
+/// has just walked the same set.
 ///
-/// Note this is a cost, not a hazard. Probing a key with a write still queued used
-/// to park the calling thread on the writer thread's next batch commit, and that
-/// probe runs on a tokio worker; [`Engine::exists_local`] now awaits the queue
-/// instead, so skipping the probe saves lookups rather than rescuing the runtime.
+/// Skipping the probe only saves lookups. The probe is safe on a tokio worker:
+/// [`Engine::exists_local`] awaits a queued write and does not block the thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BlobResidency {
-    /// Nothing has looked yet — probe each needed blob, and degrade the hit to a
-    /// miss if one is gone. The state of a read that did not go through
-    /// `Engine::materialize_blobs`, where the manifest may well outlive the blobs
-    /// a GC reclaimed.
+    /// Nothing has looked yet: probe each needed blob, and turn the hit into a
+    /// miss if one is gone. This is the state of a read that did not go through
+    /// `Engine::materialize_blobs`, where the manifest can outlive the blobs
+    /// that a GC deleted.
     Unknown,
-    /// Every needed blob was just confirmed present or pulled, by
-    /// `Engine::materialize_blobs` over exactly this artifact set
-    /// ([`Engine::needed_artifacts`] is shared by both paths). Re-probing has
-    /// nothing left to learn, and skipping it does not skip the wait so much as
-    /// move it to whoever actually reads the bytes — `reader` does its own
-    /// `wait_if_pending`. A caller that only needed the hashouts, the common case
-    /// in a fully-cached build, then never waits at all.
+    /// `Engine::materialize_blobs` has just found or pulled every needed blob,
+    /// over exactly this artifact set ([`Engine::needed_artifacts`] is shared by
+    /// both paths). A second probe learns nothing. Without it, the wait for a
+    /// queued write moves to whoever reads the bytes: `reader` does its own
+    /// `wait_if_pending`. A caller that needs only the hashouts, the common case
+    /// in a fully-cached build, then never waits.
     Established,
 }
 
@@ -226,10 +223,10 @@ pub(crate) fn decode_manifest(name: &str, bytes: &[u8]) -> anyhow::Result<Manife
 #[error("cannot decode {0}")]
 pub(crate) struct UndecodableManifest(String);
 
-/// A revision's manifest as it was resolved — read from the durable tier or
-/// written by this run — with what only its store entry says about it. Whoever
-/// holds one can name every blob of that revision without reading its key
-/// again, which another run may have replaced since.
+/// A revision's manifest, read from the durable tier or written by this run,
+/// with what only its store entry says about it. Whoever holds one can name
+/// every blob of that revision without reading its key again. Another run may
+/// have replaced the key since.
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedManifest {
     pub(crate) manifest: Manifest,
@@ -307,14 +304,13 @@ pub type TargetStream = Box<dyn Iterator<Item = anyhow::Result<String>> + Send>;
 /// Resolves once a queued-but-uncommitted cache write has landed.
 ///
 /// Only a backend with a write-behind queue produces one. The sqlite backend's
-/// `writer` *queues* onto a single writer thread rather than committing, so a key
-/// written moments ago is not yet readable, and `exists`/`reader` cover the gap by
-/// parking the calling thread on an untimed condvar. That is the right thing on an
-/// OS thread and ruinous on a tokio worker: `n` concurrent readers park `n`
-/// workers on one batch commit, and the reactor, the timer wheel, every in-flight
-/// remote transfer and the TUI stop with them — nothing deadlocked, the build
-/// merely looks hung. Awaiting this suspends the *task* and leaves the worker
-/// polling.
+/// `writer` *queues* onto a single writer thread and does not commit, so a key
+/// that was just written is not yet readable. `exists` and `reader` then block
+/// the calling thread on a condvar with no timeout. That is correct on an OS
+/// thread, but not on a tokio worker: `n` concurrent readers block `n` workers on
+/// one batch commit. The reactor, the timers, every remote transfer and the TUI
+/// stop with them, and the build looks hung. Awaiting this suspends only the
+/// *task*, and the worker keeps polling.
 pub struct PendingWrite(Pin<Box<dyn Future<Output = ()> + Send>>);
 
 impl PendingWrite {
@@ -343,8 +339,9 @@ impl fmt::Debug for PendingWrite {
 /// How many times [`Engine::exists_local`] will wait out a queued write for one
 /// key before answering from committed state.
 ///
-/// Enough for a key genuinely rewritten while it is being probed; far below what a
-/// misbehaving backend would need to burn a worker on a ready-`Queued` spin.
+/// Enough for a key that is rewritten while it is probed. The limit stops a faulty
+/// backend, whose `Queued` handles are always ready, from keeping a worker in a
+/// busy loop.
 const MAX_QUEUE_WAITS: usize = 8;
 
 /// The answer to a presence check that refuses to wait for anything.
@@ -353,8 +350,8 @@ pub enum Existence {
     /// Answered from the committed state of the cache.
     Committed(bool),
     /// A write to this key is queued but not committed, so there is no settled
-    /// answer yet. Wait on the handle — `.await` from a task, and see
-    /// [`PendingWrite`] for why that matters — then ask again.
+    /// answer yet. `.await` the handle from a task, then ask again.
+    /// [`PendingWrite`] says why a thread must not block on it.
     Queued(PendingWrite),
 }
 
@@ -399,11 +396,10 @@ pub(crate) fn read_unstamped<C: LocalCache + ?Sized>(
 }
 
 /// A cache-entry writer. The entry becomes durable only on [`commit`](Self::commit);
-/// dropping without commit discards everything written. This is what keeps a
-/// mid-stream failure or an abandoned attempt from ever surfacing as (or
-/// replacing!) a readable entry: `hcore::blocking` jobs run to completion even
-/// when their awaiting future is dropped, so "the caller stopped" must never
-/// imply "the bytes landed".
+/// dropping without commit discards everything written. So a write that fails
+/// midway, or that its caller abandoned, never becomes a readable entry and never
+/// replaces one. `hcore::blocking` jobs run to completion even when their awaiting
+/// future is dropped, so a job can finish writing after its caller stopped.
 pub trait EntryWriter: io::Write + Send {
     /// Make the entry durable. Consumes the writer; errors are the write's.
     fn commit(self: Box<Self>) -> anyhow::Result<()>;
@@ -421,9 +417,9 @@ pub trait LocalCache: Send + Sync {
     -> anyhow::Result<Box<dyn EntryWriter>>;
     /// [`writer`](Self::writer), recording `written_at` (unix milliseconds) as
     /// the entry's write time instead of the clock's now, or no write time at
-    /// all for `None`. [`writer`](Self::writer) stamps now: this is for an
-    /// entry whose content is older than its write — a copy keeps its
-    /// source's age (the in_place fixpoint), a remote fill has none (D27).
+    /// all for `None`. It is for an entry whose content is older than its write:
+    /// a copy keeps its source's age (the in_place fixpoint), and a remote fill
+    /// has none, because its age is not known here.
     ///
     /// The default is [`writer`](Self::writer), right for a backend that
     /// records no write time at all. A decorator forwards it.
@@ -438,18 +434,18 @@ pub trait LocalCache: Send + Sync {
     }
     /// The entry's bytes and when this heph wrote it (unix milliseconds),
     /// read together from the durable tier once any queued write of it has
-    /// landed: one read, so the pair always comes from one write. What
-    /// `max_age_local` judges a manifest by (D27). `Ok(None)` when absent; a
-    /// `written_at` of `None` when the entry has no write time (an older heph
-    /// or a remote fill wrote it).
+    /// landed: one read, so the pair always comes from one write.
+    /// `max_age_local` measures a manifest's age from this time. `Ok(None)` when
+    /// absent; a `written_at` of `None` when the entry has no write time (an
+    /// older heph or a remote fill wrote it).
     ///
     /// Meant for manifest-sized entries: the bytes are read whole. A memory
-    /// tier never answers it — its copy may be of another write than the
+    /// tier never answers it, because its copy may be of another write than the
     /// durable tier's stamp.
     ///
-    /// The default reads [`reader`](Self::reader) with no write time — expired,
-    /// the safe direction for a backend that records none. A decorator
-    /// forwards it to the layer that holds manifests.
+    /// The default reads [`reader`](Self::reader) with no write time, which
+    /// counts as expired: the safe answer for a backend that records none. A
+    /// decorator forwards it to the layer that holds manifests.
     fn read_stamped(
         &self,
         addr: &Addr,
@@ -468,18 +464,17 @@ pub trait LocalCache: Send + Sync {
     fn exists_durable(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<bool> {
         self.exists(addr, hashin, name)
     }
-    /// [`exists`](Self::exists), minus the wait on the backend's write-behind
-    /// queue — it reports the queue instead of blocking on it, so it is safe to
-    /// call from a tokio worker. [`Engine::exists_local`] is the async wrapper
-    /// that drives it to an answer.
+    /// [`exists`](Self::exists) without the wait on the backend's write-behind
+    /// queue. It reports a queued write and does not block on it, so it is safe
+    /// to call from a tokio worker. [`Engine::exists_local`] is the async wrapper
+    /// that repeats it until there is an answer.
     ///
     /// **Required, deliberately.** A default of
     /// `Ok(Existence::Committed(self.exists(..)?))` is correct only for a backend
-    /// that commits inline, and wrong in the worst way for one that queues: it
-    /// silently reinstates the worker-parking this method exists to remove, with
-    /// nothing to see. A decorator that forwards `exists` and forgets this would
-    /// inherit that default and re-park the runtime. Making it required means the
-    /// compiler asks every impl — including test doubles — which one it is.
+    /// that commits inline. For one that queues, it silently blocks the tokio
+    /// worker. A decorator that forwards `exists` and forgets this method would
+    /// inherit that default. Because the method is required, the compiler makes
+    /// every impl choose, test doubles included.
     ///
     /// An inline backend answers `Ok(Existence::Committed(self.exists(..)?))`
     /// explicitly; a decorator forwards to the layer that owns the queue.
@@ -487,20 +482,18 @@ pub trait LocalCache: Send + Sync {
     /// [`exists`](Self::exists) answered from the *committed* state alone, with
     /// no regard for the write-behind queue and no wait on it.
     ///
-    /// The answer [`existence`](Self::existence) gives as
-    /// `Existence::Committed`, available on its own. [`Engine::exists_local`]
-    /// needs it for the one case `existence` cannot serve: having spent its
-    /// retry budget on a key that keeps reporting `Queued`, it has to answer
-    /// *something*, and the only non-waiting answer is the committed one.
-    /// Falling back to `exists` there re-parked the caller on the very condvar
-    /// the loop exists to avoid.
+    /// [`Engine::exists_local`] needs it for the one case that
+    /// [`existence`](Self::existence) cannot serve: a key that still reports
+    /// `Queued` after the last retry. The committed state is then the only answer
+    /// that needs no wait. `exists` would block the caller on the condvar that
+    /// the retry loop avoids.
     ///
     /// **Required, for the same reason as `existence`.** A default of
-    /// `self.exists(..)` is right for a backend that commits inline and silently
-    /// reinstates the park for one that queues. A decorator must mirror its own
-    /// `exists` — including any tier-local short-circuit, since an entry this
-    /// layer can serve is committed as far as any caller is concerned — rather
-    /// than delegate blind.
+    /// `self.exists(..)` is right for a backend that commits inline, and silently
+    /// blocks the thread for one that queues. A decorator must do what its own
+    /// `exists` does, and not only delegate: if its own tier holds the entry, it
+    /// answers from there, because an entry that this layer can serve is
+    /// committed for any caller.
     fn exists_committed(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<bool>;
     /// The bytes the blob for `(addr, hashin, name)` occupies at rest, which for
     /// an encoded blob is the compressed size, not the manifest's decoded
@@ -561,8 +554,9 @@ pub trait LocalCache: Send + Sync {
         Ok(Vec::new())
     }
     /// Every entry `(addr, hashin)` holds, blobs and manifests alike, once
-    /// each, in no particular order: what gc deletes. It names what no manifest
-    /// does — the blobs of a rebuild that replaced or never wrote one.
+    /// each, in no particular order: what gc deletes. It includes blobs that no
+    /// manifest names: those of a replaced manifest, and those of a rebuild that
+    /// never wrote one.
     ///
     /// Writes of the revision this process queued are waited out first, so it
     /// may park the thread, like [`delete`](Self::delete).
@@ -591,19 +585,17 @@ pub trait LocalCache: Send + Sync {
     /// Take `src` whole as the blob for `(addr, hashin, name)`, by moving the
     /// file rather than reading it.
     ///
-    /// `Ok(true)`: the blob is committed and `src` no longer exists. `Ok(false)`:
-    /// the backend declined and `src` is untouched — the caller streams it
-    /// through [`writer`](Self::writer) as it always did. Only a caller that owns
-    /// `src` outright may offer it (see
+    /// `Ok(true)`: the blob is committed and `src` is gone. `Ok(false)`: the
+    /// backend declined and `src` is untouched, so the caller streams it through
+    /// [`writer`](Self::writer). Only a caller that owns `src` may offer it (see
     /// [`ContentPath::owned`](crate::engine::driver::outputartifact::ContentPath::owned)).
     ///
-    /// **Defaults to declining, deliberately** — the opposite of
-    /// [`existence`](Self::existence). Declining costs a copy and nothing else,
-    /// so a backend that never overrides this is correct, just as fast as before,
-    /// and a decorator that forwards `writer` without forwarding this is
-    /// pessimal rather than wrong. Only a backend storing blobs as plain files
-    /// has anything to accept with, and even then only when `src` is on the same
-    /// filesystem — a cross-device rename is precisely what it declines on.
+    /// **Defaults to declining, deliberately**, unlike
+    /// [`existence`](Self::existence), which has no default. Declining costs only
+    /// a copy. So a backend that never overrides this is correct, and a decorator
+    /// that forgets to forward it is slower but not wrong. Only a backend that
+    /// stores blobs as plain files can accept, and only when `src` is on the same
+    /// filesystem: it declines when the rename would cross devices.
     fn adopt_file(
         &self,
         _addr: &Addr,
@@ -621,13 +613,13 @@ pub struct NotFoundError;
 
 /// Name of a revision's manifest blob.
 ///
-/// The manifest records a revision's *identity* — its target, `hashin`, and every
-/// artifact's `hashout`/size/type — not which of its blobs are resident. A
-/// revision written by [`cache_locally`](Engine::cache_locally) does have all of
-/// them (blobs first, manifest last); one mirrored from a remote
-/// ([`probe_remote_revision`](Engine::probe_remote_revision)) may start with none
-/// of them, and materializes per caller. Read paths therefore check residency
-/// explicitly — see [`missing_local_blobs`](Engine::missing_local_blobs).
+/// The manifest records a revision's *identity*: its target, `hashin`, and every
+/// artifact's `hashout`/size/type. It does not say which of its blobs are in the
+/// local cache. A revision written by [`cache_locally`](Engine::cache_locally) has
+/// all of them (blobs first, manifest last). One mirrored from a remote
+/// ([`probe_remote_revision`](Engine::probe_remote_revision)) may start with none,
+/// and each caller pulls the ones it needs. Read paths therefore check for the
+/// blobs explicitly: see [`missing_local_blobs`](Engine::missing_local_blobs).
 ///
 /// Every revision this version writes uses [`MANIFEST_CURRENT`]. A v1 manifest
 /// was written by a heph that stores every blob raw, and a v2 one by a heph
@@ -810,7 +802,7 @@ impl hartifactcontent::Content for CacheArtifact {
                 }
                 None => self.walk()?.map(|r| r.map(|e| e.path)).collect(),
             },
-            // No index for cpio yet — fall back to the walk-based default.
+            // There is no index for cpio: walk the whole stream.
             hartifactcontent::Type::Cpio => self.walk()?.map(|r| r.map(|e| e.path)).collect(),
         }
     }
@@ -849,20 +841,19 @@ impl hartifactcontent::Content for CacheArtifact {
 
 /// Whether a caller asking for `outputs` reads this revision's support files.
 ///
-/// Support files materialize into a sandbox *alongside* an output group, so a
-/// caller that requested none opens none of them — that is the hashout-only path,
-/// which reads no bytes at all.
+/// Support files are staged into a sandbox *alongside* an output group. So a
+/// caller that requests no group opens none of them: it wants only the hashouts,
+/// and reads no bytes.
 ///
-/// The exception is a revision with no Output artifact whatsoever: there, an
-/// empty `outputs` is not "I want nothing", it is "there was nothing to ask
-/// for" (`OutputMatcher::All` over a target that declares no output group
-/// resolves to the same empty vec). Its support files are the only thing it
-/// has, so they stay needed — a runtime dep on such a target still gets them
-/// staged.
+/// The exception is a revision with no Output artifact. `OutputMatcher::All` over
+/// a target that declares no output group is also an empty `outputs`, so an empty
+/// `outputs` does not mean that the caller wants nothing. The support files are
+/// all that such a revision has, so they stay needed: a runtime dep on the target
+/// still gets them staged.
 ///
-/// The rule itself is [`support_files_needed_for`], so the cached read path and
-/// the freshly-executed path in `build_eresult` cannot drift apart — a caller
-/// must be handed the same support files whether the target hit or built.
+/// The rule itself is [`support_files_needed_for`], shared by the cached read path
+/// and the freshly-executed path in `build_eresult`: a caller must get the same
+/// support files whether the target hit or built.
 fn support_files_needed(manifest: &Manifest, outputs: &[String]) -> bool {
     let has_output = manifest
         .artifacts
@@ -871,16 +862,16 @@ fn support_files_needed(manifest: &Manifest, outputs: &[String]) -> bool {
     support_files_needed_for(has_output, outputs)
 }
 
-/// [`support_files_needed`] over an artifact set that is not a manifest —
-/// `has_output_artifact` is "does this revision have any Output at all".
+/// [`support_files_needed`] over an artifact set that is not a manifest.
+/// `has_output_artifact`: whether the revision has any Output.
 pub(crate) fn support_files_needed_for(has_output_artifact: bool, outputs: &[String]) -> bool {
     !outputs.is_empty() || !has_output_artifact
 }
 
-/// Whether one manifest artifact is a blob a caller asking for `outputs` will
-/// actually read — the single predicate behind [`Engine::needed_artifacts`] and
-/// the per-artifact gate in [`Engine::artifacts_from_manifest`], so residency is
-/// never decided against a different set than the one that gets read.
+/// Whether one manifest artifact is a blob that a caller asking for `outputs`
+/// reads. Both [`Engine::needed_artifacts`] and
+/// [`Engine::artifacts_from_manifest`] use it, so the set of blobs that is checked
+/// is always the set that is read.
 ///
 /// `support_needed` comes from [`support_files_needed`]; it is passed in rather
 /// than recomputed so a per-artifact loop stays linear.
@@ -895,13 +886,12 @@ fn artifact_is_needed(a: &ManifestArtifact, outputs: &[String], support_needed: 
 /// Concurrent local pack jobs (tar/copy of one artifact into the cache).
 ///
 /// Same convention as `CODEC_SLOTS` (remote transfer copies) and `PKG_EVAL_SLOTS`
-/// (Starlark eval): a class of hundreds-of-ms jobs on the shared, arrival-fair
-/// `hcore::blocking` run slots caps itself at the core count so it cannot fill
-/// every slot and put the sub-millisecond jobs (warm-hit manifest reads) behind
-/// a queue of long ones. Before `cache_locally` fanned artifacts out this class
-/// was implicitly bounded at one job per running target; the fan-out multiplies
-/// that by artifacts-per-target, so the bound has to be explicit. It also caps
-/// concurrent spool memory, which is allocated inside the job.
+/// (Starlark eval). These jobs take hundreds of milliseconds on the shared
+/// `hcore::blocking` run slots, which serve jobs in arrival order. The cap is the
+/// core count, so they cannot fill every slot and make the sub-millisecond jobs
+/// (warm-hit manifest reads) wait. `cache_locally` starts one job per artifact, so
+/// the number of running targets does not bound them. The cap also bounds the
+/// spool memory in use, which is allocated inside the job.
 static LOCAL_PACK_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(local_pack_slots()));
 
@@ -912,9 +902,8 @@ fn local_pack_slots() -> usize {
 }
 
 /// The base of the cache entry name an artifact's blob is stored under, before
-/// its encoding's suffix and its write's generation. One place, used by both
-/// the write arms and `cache_locally`'s duplicate check, so the two cannot
-/// drift.
+/// its encoding's suffix and its write's generation. The write arms and
+/// `cache_locally`'s duplicate check both use it, so they always agree.
 fn cache_entry_name(artifact: &outputartifact::OutputArtifact) -> String {
     let type_prefix = match artifact.r#type {
         outputartifact::Type::Output => "out",
@@ -959,18 +948,16 @@ fn write_packed(
 /// Store a container (tar/cpio) the driver already wrote to disk, returning its
 /// size.
 ///
-/// Packing an output wrote every collected byte once, into a file that is
-/// byte-for-byte the blob the cache is about to hold; streaming it in writes them
-/// all a second time, on the same filesystem, for the same content. When the
-/// producer hands the file over ([`ContentPath::owned`]) and the backend can take
-/// it whole, the file *becomes* the blob — one `rename(2)`, no bytes read, and
-/// nothing left for the sandbox teardown to delete.
+/// The packed file is already, byte for byte, the blob the cache will hold, and
+/// streaming it in would write every byte a second time. When the producer hands
+/// the file over ([`ContentPath::owned`]) and the backend can take it whole, the
+/// file *becomes* the blob: one `rename(2)`, no bytes read, and nothing left for
+/// the sandbox teardown to delete.
 ///
-/// Both halves are conditional on purpose: a container the producer still owns is
-/// copied (it must survive this call), and a backend that declines — sqlite,
-/// mem, or an FS store on the other side of an `EXDEV` — is copied into exactly
-/// as before. The size is read before either, so it is the file's own size on
-/// both paths.
+/// Otherwise the file is copied. A container the producer still owns must survive
+/// this call. A backend can decline: sqlite, mem, or an FS store on another
+/// device (`EXDEV`). The size is read before either, so it is the file's own size
+/// on both paths.
 ///
 /// Which of the two is decided by [`cache_codec::container_encoding`]: a
 /// container whose payload is already compressed is stored verbatim (and so
@@ -1038,19 +1025,18 @@ impl Engine {
         compress: bool,
     ) -> anyhow::Result<(CacheArtifact, ManifestArtifact)> {
         let hashin = hashin.to_string();
-        // Waited for in async-land, before queueing — parking a run slot to
-        // wait for a run slot is the deadlock. The permit rides *into* the
-        // job (released as the job ends) so a caller that stops being polled
-        // cannot strand it; same discipline as `PKG_EVAL_SLOTS`.
+        // Acquired in async code, before the job is queued: a job that waits for
+        // a permit while it holds a run slot can deadlock. The permit moves
+        // *into* the job and is released when the job ends, so a caller that
+        // stops being polled cannot keep it. `PKG_EVAL_SLOTS` does the same.
         let slot = LOCAL_PACK_SLOTS
             .acquire()
             .await
             .context("acquiring a local pack slot")?;
-        // Writing a revision tars and copies every output — the heaviest
-        // synchronous work in a build, once per target. It goes through
-        // `hcore::blocking::run`, never inline: inline parks a runtime worker
-        // with the runtime unaware, and enough concurrent writes stop the
-        // reactor entirely.
+        // Writing a revision tars and copies every output, once per target: the
+        // heaviest synchronous work in a build. It goes through
+        // `hcore::blocking::run`, never inline. Inline, it blocks a runtime
+        // worker, and enough concurrent writes stop the reactor.
         // The artifact moves into the job: a Raw artifact's bytes go to the
         // packer as they are, never copied.
         hcore::blocking::run(enclose!((cache => local_cache, addr) move || {
@@ -1097,13 +1083,11 @@ impl Engine {
                     })?;
                     (size, ManifestArtifactContentType::Tar, packed_encoding.clone(), packed_name.clone())
                 }
-                // A view normally never arrives here: `is_passthrough` diverts it
-                // before the cache write, because its whole point is to own no
-                // bytes. It reaches this arm only if a driver returns one from a
-                // *cacheable* target, and then the honest thing is to pack it —
-                // a cached revision must own durable bytes, and a view's source
-                // is free to change or be reclaimed underneath it. That costs a
-                // full copy, which is the cost of having asked to cache it.
+                // A view owns no bytes, and `is_passthrough` normally diverts it
+                // before the cache write. It reaches this arm only when a driver
+                // returns one from a *cacheable* target. It is then packed, at
+                // the cost of a full copy: a cached revision must own durable
+                // bytes, and a view's source can change or be deleted.
                 outputartifact::Content::View(v) => {
                     let size = write_packed(open_writer(name)?, "view", &addr, name, |w| {
                         let mut r = hartifactcontent::Content::reader(v.view.as_ref())
@@ -1202,12 +1186,10 @@ impl Engine {
         host_paths: &[hplugin::driver::HostPath],
         tmp: bool,
     ) -> anyhow::Result<StoredRevision> {
-        // Two artifacts mapping to one cache entry name used to resolve
-        // deterministically (sequential loop — last one won); under the
-        // concurrent fan-out the winner would be pool scheduling, i.e. the
-        // committed bytes would vary run to run under a manifest that lists
-        // both. A colliding name is a driver bug either way — reject it before
-        // writing anything.
+        // Two artifacts with one cache entry name are a driver bug: refuse them
+        // before writing anything. The artifacts are written concurrently, so the
+        // order of the jobs would decide which one is kept. The committed bytes
+        // would vary from run to run, under a manifest that lists both.
         {
             let mut seen = std::collections::HashSet::with_capacity(artifacts.len());
             for artifact in &artifacts {
@@ -1244,8 +1226,8 @@ impl Engine {
         let generation = cache_codec::Generation::fresh();
 
         // `tmp` (uncacheable/shell) revisions get a unique `{hashin}_{nanos}` key
-        // and are never read back across runs, so route them to the mem-only
-        // `local_cache_tmp` — small entries stay in memory and skip the SQLite
+        // and are never read back across runs, so they go to the mem-only
+        // `local_cache_tmp`: small entries stay in memory and skip the SQLite
         // WAL write. `CacheArtifact` carries the cache it was written to, so
         // reads resolve against the same store.
         let tmp_cache: Arc<dyn LocalCache>;
@@ -1256,25 +1238,22 @@ impl Engine {
             &self.local_cache
         };
 
-        // All artifacts in flight at once, not one at a time: each write is a
-        // whole tar/copy in a blocking job, so a multi-output target was
-        // paying its writes back to back while its run slots sat idle. Order is
-        // preserved (join over an ordered iterator), so the manifest's artifact
-        // list stays equal to the input order regardless of which write finishes
-        // first — the manifest must not become a function of pool scheduling.
+        // All artifacts are written at once: each write is a whole tar/copy in a
+        // blocking job. The join keeps the input order, so the manifest's
+        // artifact list does not depend on which write finishes first.
         //
-        // Wait-all, **never fail-fast**: a `hcore::blocking` job runs to
-        // completion even when its awaiting future is dropped, so a fail-fast
-        // join would return an error while sibling tar jobs are still *reading
-        // the sandbox* — racing the sandbox cleanup that execute runs right
-        // after cache_locally errors. Driving every write to completion keeps
-        // "no artifact job outlives this call" for every *polled-to-completion*
-        // call, and reports every failure rather than the first. Dropping this
-        // future mid-join still detaches up to a pack-slot's worth of submitted
-        // jobs — that is inherent to the pool's run-to-completion contract, and
-        // it is safe because an uncommitted `EntryWriter` discards on drop: a
-        // detached straggler can neither surface a partial blob nor replace a
-        // retry's good one.
+        // The join waits for all, and **never fails fast**. A `hcore::blocking`
+        // job runs to completion even when its awaiting future is dropped. A
+        // join that failed fast would return an error while other tar jobs still
+        // *read the sandbox*, and execute cleans the sandbox right after
+        // cache_locally errors. Waiting for all means that no artifact job
+        // outlives a call that is polled to completion, and it reports every
+        // failure.
+        //
+        // Dropping this future during the join still leaves submitted jobs
+        // running, at most as many as there are pack slots. That is safe: an
+        // uncommitted `EntryWriter` discards on drop, so such a job can neither
+        // publish a partial blob nor replace a good one of a retry.
         let key_ref = &key;
         let written = crate::engine::fanout::join_all_failable(
             artifacts.into_iter().map(|artifact| async move {
@@ -1318,27 +1297,27 @@ impl Engine {
             }
         }
 
-        // Manifest strictly last — it is the revision's commit record, so a
-        // reader that finds it finds every artifact it names (same invariant as
-        // the remote cache's manifest-last upload). Written inline: it lands in
-        // the sqlite cache's spooled writer (a memcpy plus a channel send to the
-        // writer thread), so queueing it behind the blocking pool's tar jobs
-        // would only delay the moment dependents can read this result.
+        // The manifest is always last. It is the revision's commit record, so a
+        // reader that finds it finds every artifact it names (the remote cache's
+        // upload has the same rule). It is written inline, because the write is
+        // only a memcpy and a channel send to the sqlite writer thread. Queued
+        // behind the blocking pool's tar jobs, it would only delay the moment
+        // dependents can read this result.
         let bytes = Self::queue_manifest(&**cache, addr, &key, &manifest, WriteTime::Now)?;
 
         // Durable before returning: the caller holds this target's locks and
         // releases them right after, and another `heph` cannot see this
-        // process's queue. Once the locks are gone it reads the committed state,
-        // which would be the revision as it was *before* this write: a second
-        // process probes, finds nothing, and rebuilds a revision this one
-        // already handed out. The same rule `LocalCache::delete` keeps by
-        // parking until its batch commits.
+        // process's queue. Without the wait, a second process that takes the
+        // locks reads the state from *before* this write, finds nothing, and
+        // rebuilds a revision this one already handed out. `LocalCache::delete`
+        // blocks until its batch commits for the same reason.
         //
-        // Exemption: if this future is dropped mid-wait (cancellation), the
-        // caller's locks go with it while the manifest is still queued, and it
-        // lands later when the cache flushes on drop. It names only blobs that
-        // had landed. A cleanup in between may have deleted them, as no manifest
-        // named them yet: whoever reads it then pulls or rebuilds them.
+        // Exception: if this future is dropped during the wait (cancellation),
+        // the caller's locks go with it while the manifest is still queued. The
+        // manifest lands later, when the cache flushes on drop. It names only
+        // blobs that had landed. A cleanup in between may have deleted them, as
+        // no manifest named them yet: whoever reads it then pulls or rebuilds
+        // them.
         let landed = if tmp {
             Landed {
                 written_at: None,
@@ -1348,9 +1327,9 @@ impl Engine {
             self.manifest_landed(addr, &key, bytes, &manifest).await?
         };
 
-        // Remote push happens on a background task driven from the execute path
-        // (see `Engine::spawn_remote_upload`), not here — it must not block the
-        // build's critical path on the network.
+        // The remote push is not done here: it runs on a background task that the
+        // execute path starts (`Engine::spawn_remote_upload`), so the build does
+        // not wait for the network.
         Ok(StoredRevision {
             artifacts: res_artifacts,
             manifest: Arc::new(ResolvedManifest {
@@ -1391,8 +1370,8 @@ impl Engine {
     /// Store a manifest mirrored from a remote cache, and say whether it
     /// landed. Call it under `addr`'s gateway.
     ///
-    /// Unstamped: the entry was not built here, so it has no local age
-    /// (`max_age_local` reads it as expired, D27).
+    /// It gets no write time: the entry was not built here, so it has no local
+    /// age, and `max_age_local` reads it as expired.
     pub(crate) async fn commit_mirrored_manifest(
         &self,
         addr: &Addr,
@@ -1447,7 +1426,7 @@ impl Engine {
         bytes: Vec<u8>,
         manifest: &Manifest,
     ) -> anyhow::Result<Landed> {
-        // Suspends on the write queue, so the blocking read below does not park
+        // Awaits the write queue, so that the blocking read below does not block
         // a pool thread on it.
         self.exists_local(addr, key, MANIFEST_CURRENT)
             .await
@@ -1458,7 +1437,7 @@ impl Engine {
             .await
     }
 
-    /// [`manifest_landed`](Self::manifest_landed) for a blocking job: parks the
+    /// [`manifest_landed`](Self::manifest_landed) for a blocking job: blocks the
     /// thread on the cache's write queue. `blobs` is how many the manifest names.
     fn manifest_landed_blocking(
         cache: &dyn LocalCache,
@@ -1523,8 +1502,8 @@ impl Engine {
     }
 
     /// [`read_manifest`](Self::read_manifest) against a cache handle rather than
-    /// `&self`, so it can be moved into a blocking job (which must be `'static`
-    /// — see [`read_resolved_manifest_blocking`](Self::read_resolved_manifest_blocking)).
+    /// `&self`, so it can be moved into a blocking job, which must be `'static`
+    /// (see [`read_resolved_manifest_blocking`](Self::read_resolved_manifest_blocking)).
     pub(crate) fn read_manifest_from(
         cache: &Arc<dyn LocalCache>,
         addr: &Addr,
@@ -1563,10 +1542,10 @@ impl Engine {
         Ok(out)
     }
 
-    /// The one read behind every manifest read. Through
-    /// [`LocalCache::read_stamped`], so always from the durable tier — another
-    /// process may have replaced the manifest since this one last read it —
-    /// and with the write time of the very bytes it returns.
+    /// The one read behind every manifest read. It uses
+    /// [`LocalCache::read_stamped`], so it always reads the durable tier: another
+    /// process may have replaced the manifest since this one last read it. The
+    /// write time it returns is the one of the bytes it returns.
     fn read_named_manifest(
         cache: &Arc<dyn LocalCache>,
         addr: &Addr,
@@ -1640,11 +1619,11 @@ impl Engine {
     ///
     /// The duplicate keeps the source's `written_at` (none if it has none): it
     /// is the same content, so `max_age_local` ages it from when that content
-    /// was written, not from the copy (D27).
+    /// was written, not from the copy.
     ///
     /// Callers must hold `addr`'s gateway, like every write of a durable
-    /// revision, and a read of `src_key`. Parks the thread on the cache's write
-    /// queue: call it from a blocking job.
+    /// revision, and a read lock on `src_key`. It blocks the thread on the
+    /// cache's write queue: call it from a blocking job.
     pub(crate) fn duplicate_cache_entry(
         &self,
         addr: &Addr,
@@ -1710,12 +1689,12 @@ impl Engine {
             );
         }
 
-        // Stamp the duplicate with a freshly-sampled, strictly-newer timestamp.
-        // The fixpoint key is the most useful revision for a *subsequent* run
-        // (it makes the already-transformed tree hit cache), so it must not be
-        // the first thing the post-write history trim (`keep` newest) reclaims:
-        // it has to outrank the primary on `created_at_nanos`. The primary is
-        // independently protected by the trim, so both survive even at
+        // The duplicate gets a fresh `created_at_nanos`, strictly newer than the
+        // primary's. The fixpoint key is the most useful revision for the *next*
+        // run, because it makes the already-transformed tree hit the cache. The
+        // history trim after a write keeps the newest revisions, so an older
+        // timestamp would make the duplicate the first one deleted. The trim
+        // protects the primary separately, so both survive even at
         // `history = 1`.
         let dup_created = Utc::now()
             .timestamp_nanos_opt()
@@ -1757,13 +1736,13 @@ impl Engine {
 
     /// The manifest of `(addr, hashin)`, with what the store entry says about
     /// it, for the result hot path. The backend `reader` + `borsh::from_slice`
-    /// is the expensive half of a cache lookup, so its result is stashed and
-    /// reused across the presence-probe and the per-caller output read (see
+    /// is the expensive half of a cache lookup, so its result is kept and
+    /// reused by the presence probe and each caller's output read (see
     /// `GuardSlot`).
     ///
-    /// Through `hcore::blocking::run` (see `hcore::blocking` for why not
-    /// inline): this runs once per target on the hot path, and a backend read
-    /// plus a borsh parse is more than a runtime worker should disappear into.
+    /// It goes through `hcore::blocking::run`, because a backend read and a borsh
+    /// parse, once per target, block a runtime worker for too long (see
+    /// `hcore::blocking`).
     pub(crate) async fn read_resolved_manifest_blocking(
         &self,
         addr: &Addr,
@@ -1775,11 +1754,11 @@ impl Engine {
     }
 
     /// [`read_resolved_manifest_blocking`](Self::read_resolved_manifest_blocking), plus why the
-    /// entry may not be served, in the same blocking job (I4): the read that
-    /// decides a local hit. A host path it declares is gone; or, for a target
-    /// with `max_age`, the manifest's `written_at` is too old for it (D27). An
-    /// empty host-path list and no max age cost nothing past the read; host
-    /// paths that all exist cost a second read.
+    /// entry may not be served, in the same blocking job: this read decides a
+    /// local hit. The entry is refused when a host path it declares is gone, or
+    /// when its `written_at` is too old for the target's `max_age`. An empty
+    /// host-path list and no max age cost nothing past the read; host paths that
+    /// all exist cost a second read.
     ///
     /// The manifest and its `written_at` come from one durable read, so the age
     /// judged is the one of the manifest served.
@@ -1810,8 +1789,9 @@ impl Engine {
                     break;
                 }
                 // The paths may be there because a rebuild brought them back
-                // since the read. It deleted this manifest before it did, so
-                // one still in place was live all along.
+                // since the read. A rebuild deletes this manifest before it
+                // restores them, so if the manifest is still in place, the paths
+                // were there at the first read.
                 match read()? {
                     None => return Ok(None),
                     Some(now) if now.is_same_write(&manifest) => break,
@@ -1839,36 +1819,33 @@ impl Engine {
         .await
     }
 
-    /// The blobs a caller asking for `outputs` will actually read: its Output
-    /// groups plus — **when it asked for at least one group** — every SupportFile
-    /// (which travels with the target wherever its outputs are referenced), and
-    /// never a Log — logs are written to the cache but no read path surfaces them.
+    /// The blobs a caller asking for `outputs` reads: its Output groups and, **when
+    /// it asked for at least one group**, every SupportFile, which goes wherever
+    /// the target's outputs go. Never a Log: no read path hands one to a caller.
     ///
-    /// A caller that requested **no** output group reads nothing at all. It wants
-    /// the revision's `hashout`s (to fold into its own `hashin`), which the
-    /// manifest already carries; the bytes behind them are never opened. Support
-    /// files only ever materialize into a sandbox alongside an output group, so
-    /// with no group requested there is no reader for them either. That is the
-    /// whole hashout-only path of a cached build — and the reason it moves no
-    /// bytes and, on a manifest mirrored from a remote, makes no network call.
-    /// Their `ArtifactMeta` is still reported: see
+    /// A caller that requested **no** output group reads nothing. It wants the
+    /// revision's `hashout`s, to fold into its own `hashin`, and the manifest
+    /// already has them. Support files are only staged into a sandbox alongside an
+    /// output group, so nothing reads them either. So this path of a cached build
+    /// opens no blob and, on a manifest mirrored from a remote, makes no network
+    /// call. The `ArtifactMeta`s are still reported: see
     /// [`artifacts_from_manifest`](Self::artifacts_from_manifest).
     ///
     /// **One exception, and it costs the network call.** An empty `outputs` is
     /// ambiguous: `OutputMatcher::None` and `OutputMatcher::All` over a target
-    /// that declares no output group both arrive here as an empty vec, and only
-    /// the second still wants its support files staged. [`support_files_needed`]
-    /// resolves it from the manifest, erring towards staging — so a hashout-only
-    /// resolve of an **output-less target that carries support files** (the
-    /// `go_lint_gate` / `go_format_check` shape) still needs those blobs, and
-    /// still pays a lookup for them. Threading the caller's intent down here
-    /// instead of inferring it would close that; see the PR that introduced this.
+    /// that declares no output group are both an empty vec here, and only the
+    /// second wants its support files staged. [`support_files_needed`] decides
+    /// from the manifest, and stages them when in doubt. So a caller that wants
+    /// only the hashouts of an **output-less target that carries support files**
+    /// (such as `go_lint_gate` or `go_format_check`) still needs those blobs and
+    /// pays a lookup for them. Only the caller's `OutputMatcher`, which is not
+    /// passed down here, could tell the two apart.
     ///
-    /// The single definition of "needed", shared by the read path
-    /// ([`artifacts_from_manifest`](Self::artifacts_from_manifest)), the residency
+    /// This is the single definition of "needed". The read path
+    /// ([`artifacts_from_manifest`](Self::artifacts_from_manifest)), the local
     /// check ([`missing_local_blobs`](Self::missing_local_blobs)) and the remote
-    /// presence check — so a lazy pull can never be decided against a different
-    /// set than the one that will be read.
+    /// presence check share it, so a lazy pull always fetches the set that is
+    /// read.
     pub(crate) fn needed_artifacts<'a>(
         manifest: &'a Manifest,
         outputs: &'a [String],
@@ -1881,13 +1858,13 @@ impl Engine {
     }
 
     /// Names of the blobs a caller asking for `outputs` needs that are not in the
-    /// local cache yet — exactly what has to be pulled from a remote before
+    /// local cache: what must be pulled from a remote before
     /// [`artifacts_from_manifest`](Self::artifacts_from_manifest) can serve the
     /// read.
     ///
-    /// A non-empty result is the normal state of a revision whose manifest came
-    /// from a remote: the manifest records the revision's identity and hashouts,
-    /// not which of its blobs happen to be resident.
+    /// A non-empty result is normal for a revision whose manifest came from a
+    /// remote: the manifest records the revision's identity and hashouts, not
+    /// which of its blobs are in the local cache.
     pub(crate) async fn missing_local_blobs(
         &self,
         _ctoken: &dyn Cancellable,
@@ -1896,13 +1873,12 @@ impl Engine {
         manifest: &Manifest,
         outputs: &[String],
     ) -> anyhow::Result<Vec<String>> {
-        // Stays on the calling worker rather than going to `hcore::blocking`: this
-        // is a walk of an already-parsed manifest plus one indexed point lookup per
-        // needed artifact — no bytes read, no compression — and a `'static` job
-        // would force `manifest` and `outputs` to be cloned or re-plumbed as `Arc`s
-        // through the whole read path to offload work that barely occupies the
-        // worker. That is only defensible because `exists_local` never blocks; the
-        // plain `exists` it replaced could park here for a whole batch commit.
+        // Runs on the calling worker, not in `hcore::blocking`. It walks a parsed
+        // manifest and does one indexed point lookup per needed artifact, and
+        // reads no blob. A `'static` job would need clones or `Arc`s of
+        // `manifest` and `outputs` through the whole read path, for very little
+        // work. This holds only because `exists_local` never waits on the write
+        // queue: the plain `exists` can block here for a whole batch commit.
         let mut missing = Vec::new();
         for artifact in Self::needed_artifacts(manifest, outputs) {
             if !self
@@ -1918,36 +1894,32 @@ impl Engine {
         Ok(missing)
     }
 
-    /// [`LocalCache::exists`] for an async caller: the same answer, without ever
-    /// waiting on the backend's write-behind queue.
+    /// [`LocalCache::exists`] for an async caller: the same answer, but the thread
+    /// never blocks on the backend's write-behind queue.
     ///
-    /// `exists` covers a queued-but-uncommitted write by blocking until the batch
-    /// commits, which is right on an OS thread and wrong on every caller in this
-    /// module — see [`PendingWrite`]. Awaiting the slot suspends the task instead.
+    /// For a queued write, `exists` blocks until the batch commits. That is wrong
+    /// for every caller in this module (see [`PendingWrite`]). This awaits the
+    /// write, which suspends only the task.
     ///
-    /// "Never waits on the queue" is the exact claim, not "never blocks": the
-    /// probe underneath still checks a connection out of the sqlite read pool, and
-    /// `r2d2::Pool::get` waits on a condvar when the pool is exhausted. That is
-    /// reachable — the pipe-read path and every open `OwnedBlob` (FUSE) hold a
-    /// connection — and it is the remaining bound on this call.
+    /// It can still block on something else: the probe takes a connection from the
+    /// sqlite read pool, and `r2d2::Pool::get` waits on a condvar when the pool is
+    /// empty. That can happen, because the pipe-read path and every open
+    /// `OwnedBlob` (FUSE) hold a connection.
     ///
-    /// It re-probes rather than answering after one wait because a *new* write to
-    /// the key can be queued between the await and the next check. The retries are
-    /// capped: an unbounded loop here would spin a worker at full tilt against a
-    /// backend that kept handing back a ready [`Existence::Queued`], which is a
-    /// worse failure than the park it replaced because nothing would show it. On
-    /// exhaustion the committed answer is the right one to return — a reader has no
-    /// happens-before against a write still in flight, so "absent" was always a
-    /// legitimate answer, and the `warn!` says the backend is behaving oddly.
+    /// It probes again after each wait, because a *new* write to the key can be
+    /// queued between the await and the next check. The retries are capped: with a
+    /// backend that always returns a ready [`Existence::Queued`], an unbounded
+    /// loop would keep a worker busy, and nothing would show it. After the last
+    /// retry it returns the committed answer and logs a `warn!`. That answer is
+    /// correct: nothing orders a reader after a write that is still in flight, so
+    /// "absent" is a valid answer.
     ///
-    /// That exhaustion answer comes from [`LocalCache::exists_committed`], not
-    /// from `exists`. `exists` waits out the queue, so using it here re-parked
-    /// the worker in precisely the case the cap exists to prevent, while the
-    /// `warn!` claimed the opposite. The case is reachable rather than
-    /// hypothetical: every write or delete queued for the key re-arms its
-    /// pending slot, so writers of one key that keep queueing (a rewrite that
-    /// spills and drops a stale primary copy queues a delete after the earlier
-    /// write) can outlast any fixed number of waits.
+    /// The last answer comes from [`LocalCache::exists_committed`], not from
+    /// `exists`, which would block the worker on the queue. The cap can be reached
+    /// in practice: every write or delete queued for the key makes it pending
+    /// again. Writers that keep queueing for one key can outlast any fixed number
+    /// of waits. For example, a rewrite that spills queues a delete of the stale
+    /// primary copy after the earlier write.
     pub(crate) async fn exists_local(
         &self,
         addr: &Addr,
@@ -1972,20 +1944,19 @@ impl Engine {
 
     /// Build this caller's artifact set from an already-parsed `manifest`, gating
     /// the blobs to [`needed_artifacts`](Self::needed_artifacts). Returns `None`
-    /// when a required blob is missing — treat as a miss. Splitting this from
-    /// [`read_manifest`](Self::read_manifest) lets a confirmed hit reuse the parsed
-    /// manifest instead of re-reading + re-deserializing it for each caller.
+    /// when a required blob is missing, which the caller treats as a miss. It is
+    /// separate from [`read_manifest`](Self::read_manifest) so that a confirmed hit
+    /// reuses the parsed manifest and does not read it again for each caller.
     ///
-    /// The artifacts are only the needed ones — what this caller reads. The
-    /// metas, which are *every* Output and SupportFile of the revision, are
-    /// not built here but once per revision by [`Manifest::artifacts_meta`]:
-    /// they are the target's contribution to its dependents' `hashin`, so they
-    /// must depend on the revision alone. Were they narrowed to the requested
-    /// groups, what a caller asked for would leak into the cache key — two
-    /// dependents of the same revision would compute different keys, and the
-    /// hit/miss decision would become an input to itself.
+    /// The artifacts are only the ones this caller reads. The metas cover *every*
+    /// Output and SupportFile of the revision, and [`Manifest::artifacts_meta`]
+    /// builds them once per revision. They are the target's contribution to its
+    /// dependents' `hashin`, so they must depend on the revision alone. If they
+    /// held only the requested groups, what a caller asked for would reach the
+    /// cache key, and two dependents of the same revision would compute different
+    /// keys.
     ///
-    /// `residency` says whether the per-blob probe is still needed — see
+    /// `residency` says whether the per-blob probe is still needed: see
     /// [`BlobResidency`].
     pub(crate) async fn artifacts_from_manifest(
         &self,
@@ -1997,24 +1968,21 @@ impl Engine {
         residency: BlobResidency,
     ) -> anyhow::Result<Option<Vec<CacheArtifact>>> {
         let local_cache = &self.local_cache;
-        // Stays on the calling worker for the same reason as `missing_local_blobs`:
-        // point lookups and struct building over a manifest already in memory, with
-        // `exists_local` keeping the probe non-blocking.
+        // Runs on the calling worker for the same reason as `missing_local_blobs`:
+        // point lookups over a manifest already in memory, and `exists_local` does
+        // not block on the write queue.
         let mut results: Vec<CacheArtifact> = Vec::with_capacity(manifest.artifacts.len());
         let support_needed = support_files_needed(manifest, outputs);
 
         for artifact in &manifest.artifacts {
-            // Outputs and SupportFiles both flow back to dependents — Output
-            // populates SRC/list, SupportFile only materializes into the
-            // sandbox. Logs and other types are kept in the cache but not
-            // surfaced to callers here.
+            // Outputs and SupportFiles both reach dependents: an Output is in
+            // SRC and the listings, a SupportFile is only staged into the
+            // sandbox. Other types, such as logs, are not handed to callers
+            // here.
             if !artifact.r#type.reaches_dependents() {
                 continue;
             }
 
-            // Only what this caller actually reads is probed and handed back —
-            // Outputs gated on the requested groups, SupportFiles gated on
-            // there being a requested group at all.
             if !artifact_is_needed(artifact, outputs, support_needed) {
                 continue;
             }
@@ -2064,8 +2032,8 @@ impl Engine {
                 hashin,
                 &manifest,
                 &outputs,
-                // Nothing has established residency for this manifest: it may
-                // name blobs a GC has since reclaimed.
+                // Nothing has checked the blobs of this manifest: a GC may have
+                // deleted some.
                 BlobResidency::Unknown,
             )
             .await?;
@@ -2131,10 +2099,9 @@ mod tests {
         (Arc::new(engine), dir)
     }
 
-    /// End-to-end: a revision cached by one engine (with its own local cache) is
-    /// pushed to a shared remote, then pulled into a *second* engine's local
-    /// cache on a miss — proving upload-on-write and download-on-miss, with the
-    /// whole revision (manifest + blob) coming from the one remote.
+    /// A revision cached by one engine (with its own local cache) is pushed to a
+    /// shared remote. A *second* engine then pulls the whole revision, manifest
+    /// and blob, into its local cache on a miss.
     #[tokio::test]
     async fn remote_cache_round_trips_between_engines() {
         let remote = tempfile::tempdir().expect("remote dir");
@@ -2169,7 +2136,7 @@ mod tests {
             "engine B local cache must start cold"
         );
 
-        // Probing the remote mirrors the manifest — and only the manifest.
+        // Probing the remote mirrors only the manifest.
         let needed = vec!["out".to_string()];
         let (manifest, rev) = engine_b
             .probe_remote_revision(&ctoken, &addr, "HASHIN1", &needed, &[])
@@ -2213,16 +2180,14 @@ mod tests {
         assert!(!bytes.is_empty());
     }
 
-    /// After a remote materialization, the per-blob probe in
-    /// `artifacts_from_manifest` has nothing left to learn — the same artifact set
-    /// was just probed and pulled, `needed_artifacts` being shared by both paths.
-    /// Skipping it saves a pooled connection and a point lookup per needed blob on
-    /// the hot path of every remote hit.
+    /// After a remote pull, the per-blob probe in `artifacts_from_manifest` learns
+    /// nothing: `needed_artifacts` gives both paths the same artifact set, which
+    /// was just probed and pulled. Skipping the probe saves a pooled connection
+    /// and a point lookup per needed blob on every remote hit.
     ///
-    /// Asserted by the shape that separates the two answers: a manifest whose
-    /// blob is *not* in the local cache. `Unknown` has to probe and therefore
-    /// reports a miss; `Established` cannot be probing, because it serves the
-    /// read.
+    /// The manifest here names a blob that is *not* in the local cache. `Unknown`
+    /// probes, so it reports a miss. `Established` serves the read, which shows
+    /// that it does not probe.
     #[tokio::test]
     async fn established_residency_does_not_re_probe_the_local_cache() {
         let ctoken = StdCancellationToken::new();
@@ -2281,9 +2246,8 @@ mod tests {
     }
 
     /// Every blob of a pushed revision is gzipped into its own temp file first.
-    /// A real upload therefore creates N of them, and the only thing that
-    /// reclaims them is the `TempBlob` guards travelling in `prepared` — there is
-    /// no explicit cleanup left to notice if one of them stops being a guard.
+    /// Only the `TempBlob` guards in `prepared` delete those files. There is no
+    /// other cleanup, so without a guard the file stays on disk.
     #[tokio::test]
     async fn a_completed_upload_leaves_no_temp_blobs_behind() {
         let remote = tempfile::tempdir().expect("remote dir");
@@ -2321,10 +2285,10 @@ mod tests {
         );
     }
 
-    /// The background upload bumps the request's `bg_pending` counter and drops
-    /// it back to zero once the push finishes — the signal the CLI/TUI shutdown
-    /// path waits on so it never exits with an upload in flight. The pushed
-    /// revision is then visible to a fresh engine.
+    /// The background upload raises the request's `bg_pending` counter, and the
+    /// counter is zero again once the push finishes. The CLI/TUI shutdown waits
+    /// for that, so it never exits with an upload in flight. The pushed revision
+    /// is then visible to a fresh engine.
     #[tokio::test]
     async fn spawn_remote_upload_tracks_bg_pending_and_lands() {
         use std::sync::atomic::Ordering;
@@ -2373,11 +2337,11 @@ mod tests {
         );
     }
 
-    /// The background upload reads the revision under its own read lock: the
-    /// build's read lasts only as long as the build's artifacts, so without one
-    /// a `clean` or `--force` rebuild elsewhere could delete or replace the
-    /// bytes mid-push. Observed as the upload waiting out a held write on the
-    /// revision, and landing once it is released.
+    /// The background upload reads the revision under its own read lock. The
+    /// build's read lock lasts only as long as the build's artifacts, so without
+    /// one a `clean` or `--force` rebuild elsewhere could delete or replace the
+    /// bytes during the push. The test holds a write lock on the revision: the
+    /// upload waits for it, and lands once it is released.
     #[tokio::test]
     async fn spawn_remote_upload_reads_under_a_read_lock() {
         use std::sync::atomic::Ordering;
@@ -2462,9 +2426,9 @@ mod tests {
 
     /// A revision whose manifest is on the remote but whose blob has been expired
     /// (an independent object-store lifecycle rule can do exactly that) must read
-    /// as a **miss**, so the target executes. Accepting the hit on the manifest
-    /// alone would strand the build: the pull would fail after the engine already
-    /// decided "already built".
+    /// as a **miss**, so the target executes. If the manifest alone were a hit, the
+    /// pull would fail after the engine decided that there is nothing to
+    /// build.
     #[tokio::test]
     async fn remote_probe_rejects_a_revision_whose_blob_is_gone() {
         let remote = tempfile::tempdir().expect("remote dir");
@@ -2534,11 +2498,9 @@ mod tests {
         removed
     }
 
-    /// The artifact writes fan out concurrently, so two properties that were
-    /// implicit in the old sequential loop have to be pinned: the manifest's
-    /// artifact list keeps the *input* order (not completion order — the
-    /// manifest must not become a function of pool scheduling), and every
-    /// artifact a manifest names is readable once the manifest is.
+    /// The artifacts are written concurrently. The manifest's artifact list still
+    /// keeps the *input* order, not the order in which the writes finish, and
+    /// every artifact a manifest names is readable once the manifest is.
     #[tokio::test]
     async fn multi_artifact_revision_keeps_input_order() {
         let (engine, _dir) = test_engine();
@@ -2575,10 +2537,9 @@ mod tests {
         );
     }
 
-    /// Manifest-last, the strong form: the manifest writer must not even be
-    /// *opened* until every artifact's writer has been dropped (write complete).
-    /// This is the test that reddens if the manifest write is ever folded into
-    /// the artifact fan-out.
+    /// The manifest writer must not even be *opened* until every artifact's writer
+    /// has been dropped (write complete). This test fails if the manifest is
+    /// written concurrently with the artifacts.
     #[tokio::test]
     async fn manifest_opens_only_after_every_artifact_write_completes() {
         let (mut engine, _dir) = test_engine();
@@ -2628,9 +2589,8 @@ mod tests {
         );
     }
 
-    /// Wait-all fan-out: when several artifact writes fail, every failure is
-    /// reported — not just the first. The behavior change from the old
-    /// stop-at-first loop is deliberate and user-visible, so freeze it.
+    /// When several artifact writes fail, the user sees every failure, not only
+    /// the first.
     #[tokio::test]
     async fn all_failing_artifacts_are_reported() {
         let (engine, _dir) = test_engine();
@@ -2677,11 +2637,10 @@ mod tests {
         let ctoken = StdCancellationToken::new();
         let addr = test_addr();
 
-        // The full capacity, not `available_permits()`: a snapshot of what is
-        // free right now races other tests' in-flight writes — one of them
-        // returning its permit after the snapshot hands this test's gated write
-        // a free slot and flakes the assertion. `acquire_many(capacity)` instead
-        // waits for every straggler and then genuinely holds the whole class.
+        // The full capacity, not `available_permits()`. Another test's write can
+        // return its permit after that count is read, which gives this test's
+        // write a free slot and makes the assertion flaky.
+        // `acquire_many(capacity)` waits for those writes, then holds every slot.
         let held = LOCAL_PACK_SLOTS
             .acquire_many(u32::try_from(local_pack_slots()).unwrap())
             .await
@@ -2711,11 +2670,11 @@ mod tests {
 
     /// A durable write returns only once its revision is committed. The caller
     /// releases the revision's write lock right after, and another `heph`
-    /// cannot see this process's write-behind queue — so returning while the
-    /// manifest is still queued hands that process the revision as it was
-    /// before this write. `crates/e2e`'s
-    /// `a_revision_rebuilt_differently_while_unused_is_not_served` is the wrong
-    /// build that follows.
+    /// cannot see this process's write-behind queue. If the call returned while
+    /// the manifest is still queued, that process would read the revision as it
+    /// was before this write. `crates/e2e`'s
+    /// `a_revision_rebuilt_differently_while_unused_is_not_served` tests the
+    /// wrong build that follows.
     #[tokio::test]
     async fn a_durable_write_returns_only_once_committed() {
         let (engine, _dir) = test_engine();
@@ -2755,9 +2714,9 @@ mod tests {
         );
     }
 
-    /// Two artifacts that map to the same cache entry name must be rejected up
-    /// front: under the concurrent fan-out the committed bytes would otherwise
-    /// depend on pool scheduling.
+    /// Two artifacts that map to the same cache entry name must be rejected
+    /// first. The artifacts are written concurrently, so the committed bytes
+    /// would otherwise depend on which write finishes last.
     #[tokio::test]
     async fn duplicate_entry_names_are_rejected_before_any_write() {
         let (engine, _dir) = test_engine();
@@ -2786,8 +2745,8 @@ mod tests {
         );
     }
 
-    /// An empty artifact set still commits a manifest (an empty revision is a
-    /// valid, readable result), unchanged by the fan-out.
+    /// An empty artifact set still commits a manifest: an empty revision is a
+    /// valid, readable result.
     #[tokio::test]
     async fn empty_artifact_set_still_commits_a_manifest() {
         let (engine, _dir) = test_engine();
@@ -2804,9 +2763,9 @@ mod tests {
         assert!(manifest.artifacts.is_empty());
     }
 
-    /// Dropping `cache_locally` mid-fan-out must not wedge anything: already
-    /// submitted pool jobs finish on their own, and a subsequent write of the
-    /// same revision succeeds.
+    /// Dropping `cache_locally` while it writes artifacts must not block
+    /// anything: jobs already submitted finish on their own, and a later write of
+    /// the same revision succeeds.
     #[tokio::test]
     async fn dropping_cache_locally_mid_write_leaves_the_engine_usable() {
         let (engine, _dir) = test_engine();
@@ -2820,7 +2779,7 @@ mod tests {
             let write =
                 engine.cache_locally(&ctoken, &addr, "HASHIN_DROP", artifacts.clone(), false);
             tokio::pin!(write);
-            // Poll it exactly once to start the fan-out, then drop it.
+            // Poll it exactly once to start the writes, then drop it.
             let _ = futures::poll!(&mut write);
         }
 
@@ -2836,9 +2795,9 @@ mod tests {
         );
     }
 
-    /// Manifest-last: a failed artifact write must error out of `cache_locally`
-    /// with *no* manifest committed — a reader that finds a manifest must find
-    /// every artifact it names, so an incomplete revision has to stay invisible.
+    /// When an artifact write fails, `cache_locally` must return an error and
+    /// commit *no* manifest. A reader that finds a manifest must find every
+    /// artifact it names, so an incomplete revision has to stay invisible.
     #[tokio::test]
     async fn failed_artifact_write_commits_no_manifest() {
         let (engine, _dir) = test_engine();
@@ -2943,11 +2902,10 @@ mod tests {
         (path, bytes)
     }
 
-    /// Collecting a target's outputs already wrote every byte once, into a tar
-    /// whose only purpose is this write — so the cache takes the file instead of
-    /// reading it back and writing a second, byte-identical copy. The revision
-    /// must be indistinguishable from the copied one: same bytes, same recorded
-    /// size, and no leftover in the sandbox for the teardown to sweep.
+    /// Collecting a target's outputs already wrote every byte into a tar that
+    /// only this write uses, so the cache takes the file and does not write a
+    /// second copy. The revision must be the same as a copied one: same bytes,
+    /// same recorded size. No file is left in the sandbox for the teardown.
     ///
     /// Only a container stored verbatim can be adopted (a compressed one is a
     /// copy through the encoder by construction), so the fixture is one the
@@ -3119,8 +3077,8 @@ mod tests {
     }
 
     /// A `tmp` revision (uncacheable, `--shell`) is read back once, in this
-    /// process, so it is stored verbatim — packed and container artifacts
-    /// alike — and still reads back. A durable revision of the same artifact is
+    /// process, so its packed and container artifacts are both stored verbatim,
+    /// and still read back. A durable revision of the same artifact is
     /// compressed.
     #[tokio::test]
     async fn a_tmp_revision_is_stored_verbatim() {
@@ -3206,9 +3164,9 @@ mod tests {
         }
     }
 
-    /// The other side of the scan: an owned container of ordinary content is
-    /// compressed — written through the encoder, so not adopted — and still
-    /// reads back as the original bytes, with the decoded size recorded.
+    /// An owned container of ordinary content is compressed: it is written
+    /// through the encoder, so it is not adopted. It still reads back as the
+    /// original bytes, with the decoded size recorded.
     #[tokio::test]
     async fn an_owned_plain_container_is_compressed_not_adopted() {
         let (engine, dir) = test_engine_spilling_at(64);
@@ -3254,12 +3212,13 @@ mod tests {
         );
     }
 
-    /// The move is gated on the producer handing the file over. A container it
-    /// still owns — anything reaching the engine across the plugin ABI, where
-    /// ownership does not travel — is copied and left exactly where it was.
+    /// The file is moved only when the producer hands it over. A container that
+    /// the producer still owns is copied and left where it was. That includes
+    /// every container from a loaded plugin, because the plugin protocol does not
+    /// carry ownership.
     ///
-    /// The fixture is stored verbatim, so ownership is the only thing standing
-    /// between it and an adopt.
+    /// The fixture is stored verbatim, so only ownership prevents its
+    /// adoption.
     #[tokio::test]
     async fn a_borrowed_container_is_copied_and_left_alone() {
         let (engine, dir) = test_engine_spilling_at(64);
@@ -3297,13 +3256,12 @@ mod tests {
         );
     }
 
-    /// A container small enough to belong in sqlite is copied even when it is
-    /// offered: the backend declines, and declining must cost a copy rather than
-    /// the write. Same revision either way.
+    /// A container small enough for sqlite is copied even when it is offered: the
+    /// backend declines, and the write must still succeed, with the same revision.
     ///
     /// "Small" is relative to the spill threshold, which is set above the
-    /// fixture: the fixture has to clear the scan's size gate to be stored
-    /// verbatim, which is the only way the adopt is offered at all.
+    /// fixture. The fixture must be larger than the scan's minimum size: only
+    /// then is it stored verbatim, and only then is the adoption offered.
     #[tokio::test]
     async fn an_owned_container_below_the_spill_threshold_still_lands() {
         let (engine, dir) = test_engine_spilling_at(16 * 1024 * 1024);
@@ -3474,7 +3432,7 @@ mod tests {
         assert!(other.exists(&addr, "H", MANIFEST_CURRENT).expect("exists"));
 
         // Every manifest read is durable: this process read the old one above,
-        // and does not keep it (I6).
+        // and does not keep it.
         assert_eq!(
             engine
                 .read_manifest(&addr, "H")
@@ -3689,7 +3647,7 @@ mod tests {
     }
 
     /// Duplicating a revision this version wrote keeps each blob's encoding and
-    /// name, and the copy decodes to the original.
+    /// logical entry name, and the copy decodes to the original.
     #[tokio::test]
     async fn duplicating_a_v3_revision_keeps_its_encoding() {
         let (engine, _dir) = test_engine();
@@ -3723,7 +3681,7 @@ mod tests {
         };
         assert_eq!(dup.name, MANIFEST_V3);
         assert_eq!(dup.version, MANIFEST_V3_VERSION);
-        // A generation of its own, in place of the source's rather than on it.
+        // The duplicate's generation replaces the source's in the name.
         let (dup_blob, src_blob) = (&dup.artifacts[0].name, &src.artifacts[0].name);
         assert_ne!(dup_blob, src_blob);
         assert_eq!(cache_codec::logical_entry_name(dup_blob), "out_a.tar.zst");
@@ -3810,11 +3768,11 @@ mod tests {
         }
     }
 
-    /// A write that did not land — here lost without an error, as in a batch
-    /// the sqlite writer failed to commit — leaves the old revision whole. A
-    /// lost blob fails the write before any manifest is queued, and what did
-    /// land is collected with the revision; a lost manifest is not taken for
-    /// the one already there.
+    /// A write that did not land leaves the old revision whole. Here it is lost
+    /// without an error, as in a batch the sqlite writer failed to commit. A
+    /// lost blob fails the write before any manifest is queued, and the blobs
+    /// that did land are collected with the revision. When the manifest is lost,
+    /// the one already there is not taken for it.
     #[tokio::test]
     async fn a_lost_write_leaves_the_old_revision_whole() {
         for lost in ["out_b", MANIFEST_CURRENT] {
@@ -3948,8 +3906,9 @@ mod tests {
         assert_ne!(decoded_output(&engine, &def, "P").await, want);
     }
 
-    /// A revision under yesterday's `v3.<entry>` names is a hit, and a rebuild
-    /// writes beside its blobs rather than over them.
+    /// A revision whose blobs have the `v3.<entry>` names of an older heph, with
+    /// no generation, is a hit. A rebuild writes beside its blobs, not over
+    /// them.
     #[tokio::test]
     async fn a_revision_with_plain_v3_names_hits_and_rebuilds() {
         let (engine, _dir) = test_engine();
@@ -3960,7 +3919,7 @@ mod tests {
             .cache_locally(&ctoken, &addr, "H", vec![raw_artifact("a", b"old")], false)
             .await
             .expect("store");
-        // Rename the blob to what the previous heph called it.
+        // Rename the blob to what an older heph calls it.
         let mut manifest = engine.read_manifest(&addr, "H").expect("read").expect("m");
         let want = decoded_output(&engine, &def, "H").await;
         let plain = "v3.out_a.tar.zst";
@@ -4063,10 +4022,11 @@ mod tests {
     /// `a.txt`) was written from.
     const V2_FIXTURE_DATA: &[u8] = b"v2 fixture bytes";
 
-    /// Plant what the previous heph wrote for `test_addr()` under
+    /// Plant what a heph that writes v2 stored for `test_addr()` under
     /// [`V2_FIXTURE_HASHIN`]: its `manifest-v2.borsh` and its one zstd blob
-    /// `out_a.tar.zst`, byte for byte as captured from it. Not rebuilt from
-    /// today's types, so a change to the v2 layout fails the tests that read it.
+    /// `out_a.tar.zst`, byte for byte as captured from it. They are not rebuilt
+    /// from this version's types, so a change to the v2 layout fails the tests
+    /// that read them.
     fn plant_v2_fixture(engine: &Engine) {
         let addr = test_addr();
         for (name, bytes) in [
@@ -4093,7 +4053,7 @@ mod tests {
         hplugin::driver::HostPath::from_path(&dir.join(name)).expect("host path")
     }
 
-    /// An upgrade keeps a v2 cache warm: the bytes the previous heph wrote
+    /// An upgrade keeps a v2 cache warm: the bytes a heph that writes v2 stored
     /// still decode, as a hit, to what its run produced.
     #[tokio::test]
     async fn v2_manifest_still_hits() {
@@ -4122,7 +4082,7 @@ mod tests {
         assert_eq!(art.name, "out_a.tar.zst");
         assert_eq!(art.hashout, "hashout-a");
 
-        // The same artifact written today decodes to the same bytes.
+        // The same artifact written by this version decodes to the same bytes.
         engine
             .cache_locally(
                 &ctoken,
@@ -4142,9 +4102,9 @@ mod tests {
         );
     }
 
-    /// A key both the previous heph and this one wrote is read through its v3
-    /// manifest, whose blobs are its own: the v2 blob stays the previous heph's
-    /// bytes (I7).
+    /// A key that both a heph that writes v2 and this one wrote is read through
+    /// its v3 manifest. The v3 blobs have their own names, so the v2 blob keeps
+    /// the bytes of the older heph.
     #[tokio::test]
     async fn v3_and_v2_both_present_reads_v3() {
         let (engine, dir) = test_engine();
@@ -4251,8 +4211,8 @@ mod tests {
     }
 
     /// A duplicate (an `in_place` fixpoint key) and a tmp revision persisted to
-    /// the durable cache both keep the source's host paths: the list lives and
-    /// dies with its entry (I7).
+    /// the durable cache both keep the source's host paths: every entry carries
+    /// the list for its own outputs.
     #[tokio::test]
     async fn duplicate_and_persist_carry_host_paths() {
         let (engine, dir) = test_engine();
@@ -4312,7 +4272,7 @@ mod tests {
     }
 
     /// Duplicating a v2 revision writes a v3 one under v3 names, leaving the v2
-    /// blobs as the previous heph wrote them.
+    /// blobs as the older heph wrote them.
     #[tokio::test]
     async fn duplicating_a_v2_revision_writes_v3_names() {
         let (engine, _dir) = test_engine();
@@ -4342,8 +4302,8 @@ mod tests {
         );
     }
 
-    /// The upload backstop (I6): an entry that declares host paths never
-    /// reaches the remote, whatever the target's `cache.remote` said.
+    /// The upload itself refuses an entry that declares host paths: it never
+    /// reaches the remote, whatever the target's `cache.remote` says.
     #[tokio::test]
     async fn an_entry_with_host_paths_is_never_uploaded() {
         let remote = tempfile::tempdir().expect("remote dir");
@@ -4394,13 +4354,12 @@ mod tests {
         out
     }
 
-    /// A backend that reports the write queue a fixed number of times before
-    /// settling — a key rewritten while it is being probed, or a backend that has
-    /// gone wrong and keeps claiming a queue forever.
+    /// A backend that reports a queued write a fixed number of times, then gives
+    /// the committed answer. It stands for a key rewritten while it is probed, or
+    /// for a faulty backend that always reports a queued write.
     ///
-    /// `exists` **blocks**, standing in for the real backend's
-    /// `wait_if_pending`: `exists_local` must never reach it, and a double that
-    /// answered instantly would let a regression through unnoticed.
+    /// `exists` **blocks**, like the real backend's `wait_if_pending`.
+    /// `exists_local` must never call it.
     struct QueuedTimes {
         queued_answers: std::sync::Mutex<usize>,
         committed: bool,
@@ -4419,12 +4378,11 @@ mod tests {
         fn exists(&self, _: &Addr, _: &str, _: &str) -> anyhow::Result<bool> {
             self.exists_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // The waiting variant: `LocalCacheSQLite::exists` parks on the
-            // pending slot's untimed condvar. Sleeping rather than blocking
-            // forever so a regression ends with the counters intact instead of
-            // hanging the suite — comfortably past the caller's 5s timeout, but
-            // not so long that a failing run is painful. Never reached while the
-            // fallback goes through `exists_committed`, so it costs nothing.
+            // `LocalCacheSQLite::exists` blocks on the pending slot's condvar,
+            // which has no timeout. This sleeps for a limited time, so that a
+            // regression fails on the counters and does not hang the suite. The
+            // sleep is longer than the caller's 5s timeout. It is never reached
+            // while the last answer comes from `exists_committed`.
             std::thread::sleep(std::time::Duration::from_secs(10));
             Ok(self.committed)
         }
@@ -4439,9 +4397,8 @@ mod tests {
             let mut left = self.queued_answers.lock().expect("queued answers");
             if *left > 0 {
                 *left -= 1;
-                // Ready on the first poll: the point is the loop's control flow,
-                // not the waiting, and a ready future is also the shape that would
-                // spin a worker without the cap.
+                // Ready on the first poll: without the cap on retries, a ready
+                // future keeps a worker in a busy loop.
                 return Ok(Existence::Queued(PendingWrite::new(std::future::ready(()))));
             }
             Ok(Existence::Committed(self.committed))
@@ -4460,8 +4417,8 @@ mod tests {
         (engine, dir)
     }
 
-    /// The invariant the whole probe path rests on: a write that is queued but not
-    /// yet committed must be reported *present*. If `exists_local` answered from
+    /// A write that is queued but not yet committed must be reported *present*:
+    /// the whole probe path relies on it. If `exists_local` answered from
     /// committed state while a write was in flight, every freshly-written blob
     /// would look absent and a cache hit would silently become a rebuild.
     #[tokio::test]
@@ -4489,20 +4446,19 @@ mod tests {
         );
     }
 
-    /// A backend that never settles must not spin a worker. The loop gives up
-    /// after a bounded number of waits and answers from committed state, which is
-    /// a legitimate answer for a reader with no happens-before against the write.
+    /// A backend that always reports a queued write must not keep a worker in a
+    /// busy loop. The loop stops after a bounded number of waits and answers from
+    /// committed state, which is a valid answer for a reader that nothing orders
+    /// after the write.
     ///
-    /// And it must reach that answer **without waiting**. `exists` is the
-    /// backend's waiting probe — on sqlite it parks on `PendingSlot`'s untimed
-    /// condvar — so falling back to it here re-parks the worker in exactly the
-    /// case the cap exists to prevent, while the `warn!` claims the opposite.
-    /// The double's `exists` therefore blocks: swap `exists_committed` back to
-    /// `exists` in `exists_local` and this test fails on the call counters
-    /// below. Not on the `timeout` — `#[tokio::test]` is current-thread, so the
-    /// double's `sleep` blocks the runtime and the timer never fires; the sleep
-    /// is there to make the park *real* rather than to trip a deadline, and the
-    /// counters are what catch it.
+    /// It must reach that answer **without blocking**. `exists` is the backend's
+    /// waiting probe: on sqlite it blocks the worker on `PendingSlot`'s condvar,
+    /// which has no timeout.
+    ///
+    /// If `exists_local` calls `exists` in place of `exists_committed`, this test
+    /// fails on the call counters below, not on the `timeout`. `#[tokio::test]` is
+    /// current-thread, so the double's `sleep` blocks the runtime and the timer
+    /// never fires.
     #[tokio::test]
     async fn exists_local_gives_up_without_ever_waiting_on_the_queue() {
         let existence_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4545,8 +4501,8 @@ mod tests {
     /// Fails while `fail` is set, carrying everything a failed run can: its
     /// log and a diagnostic on `FailureArtifacts`, and a fix on
     /// `FailureWriteBack`. The diagnostic and the fix are typed `Output`, in
-    /// the target's own output group under the name a pass uses — the
-    /// shape most likely to be mistaken for a run's outputs. Passes otherwise.
+    /// the target's own output group, under the name a pass uses, so they are
+    /// easy to mistake for a run's outputs. Passes otherwise.
     struct FailingDriver {
         fail: Arc<std::sync::atomic::AtomicBool>,
     }
@@ -4656,12 +4612,13 @@ mod tests {
         }
     }
 
-    /// D6: what a failed run carries — diagnostics on `FailureArtifacts`, fixes
-    /// on `FailureWriteBack` — never lands in a cache manifest, nor as a blob.
+    /// What a failed run carries never lands in a cache manifest, nor as a blob:
+    /// neither its diagnostics on `FailureArtifacts` nor its fixes on
+    /// `FailureWriteBack`.
     ///
-    /// Drives the real path: `result_addr` → execute → the failure arm. The
-    /// key is the one the failure slot recorded, and the control is the same
-    /// target passing at that key, which does file a manifest, holding only
+    /// The test runs the real path: `result_addr`, execute, then the failure
+    /// arm. The key is the one the failure slot recorded. As a control, the same
+    /// target passes at that key and does store a manifest, which holds only
     /// what the pass returned.
     #[tokio::test]
     async fn failure_artifacts_never_reach_a_manifest() -> anyhow::Result<()> {
@@ -4717,8 +4674,8 @@ mod tests {
             "a failed run stored blobs"
         );
 
-        // Control: the same target passing files its manifest at that key, so
-        // the absence above was looked for in the right place.
+        // Control: the same target, when it passes, stores its manifest at that
+        // key, so the check above looked in the right place.
         fail.store(false, std::sync::atomic::Ordering::SeqCst);
         Arc::clone(&engine)
             .result_addr(

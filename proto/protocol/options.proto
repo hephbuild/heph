@@ -29,7 +29,7 @@ enum OpKind {
   CALL = 1;
   // Answered now or later.
   START = 2;
-  // A call with no reply; its sender learns nothing about its fate.
+  // A call with no reply. Its sender is not told what happens to it.
   ONEWAY = 3;
 }
 

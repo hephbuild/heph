@@ -1,9 +1,8 @@
 //! The upgrade from the xattr: `heph tool codegen import` records the files an
-//! older heph stamped with `user.heph.codegen` (spec "Upgrade from the xattr",
-//! Decision 23).
+//! older heph stamped with `user.heph.codegen`.
 //!
 //! Only that command runs it, on the blocking pool, under the import lock. It
-//! is split so no lock is ever waited on inside a blocking job (J9):
+//! is split so that a blocking job never waits for a lock:
 //!
 //! 1. [`scan`]: one walk of the tree with the xattr probe, honouring the fs
 //!    walk's skip rules (`.heph*` dirs, `fs.skip`). Nothing is written.
@@ -13,10 +12,11 @@
 //! 3. A db: [`CodegenIndex::import_merge`], one transaction per target, each
 //!    under that target's lock, which the engine takes on the async side.
 //!
-//! What it records: an `imported` row per stamped file whose path has no row,
-//! or whose row's bytes no longer verify; a pending row is never touched. An
-//! empty, non-UTF-8 or unparseable value is skipped (counted). A filesystem
-//! without xattrs records nothing. A second run records nothing new.
+//! It records an `imported` row for each stamped file whose path has no row,
+//! or whose bytes differ from its row. It never touches a pending row, or a
+//! `written` row of another target. It skips and counts an empty, non-UTF-8 or
+//! unparseable value. On a filesystem without xattrs it records nothing. A
+//! second run records nothing new.
 
 use super::fs::{FileStat, IndexFs, StatKind, lstat_opt};
 use super::section::Section;
@@ -51,10 +51,10 @@ impl XattrProbe for RealXattr {
     }
 }
 
-/// Remove [`CODEGEN_XATTR`] from `path` (never following a symlink), so a
-/// file `codegen keep` made source never comes back as generated after a lost
-/// db and an import, or under an older heph (Decision 24). Absent, an absent
-/// attribute, or a filesystem without xattrs: nothing to do.
+/// Remove [`CODEGEN_XATTR`] from `path` (never following a symlink). Without
+/// this, a file that `codegen keep` made source becomes generated again under
+/// an older heph, or when the db is lost and an import runs. It does nothing
+/// when the file or the attribute is absent, or the filesystem has no xattrs.
 pub fn strip_xattr(path: &Path) -> Result<()> {
     match xattr::get(path, CODEGEN_XATTR) {
         Ok(Some(_)) => {}
@@ -222,9 +222,9 @@ pub fn scan(
 }
 
 /// How many files and symlinks under `root` a line of `section` covers,
-/// skipping what `ignore` prunes. Probes no xattr. Only the `codegen status` /
-/// `why` hint asks, and only when the index has no rows and the section has
-/// lines, so a workspace past the upgrade never walks for it.
+/// skipping what `ignore` prunes. Probes no xattr. Only the hint of `codegen
+/// status` and `codegen why` asks, and only when the index has no rows and the
+/// section has lines. So a workspace that has been upgraded never walks for it.
 pub fn count_section_matches(
     root: &Path,
     ignore: &Ignore,
@@ -342,15 +342,15 @@ impl CodegenIndex {
 
     /// Merge one target's stamped files into the existing db, under that
     /// target's lock: one transaction, committed only when something changes.
-    /// A pending row is never touched; a row that verifies only gains
-    /// `seen_in_section` (ORed, E10).
+    /// A pending row is never touched. A row that verifies can only gain
+    /// `seen_in_section`: the merge never clears that flag.
     ///
-    /// Only the stamped addr's lock is held, so a row another target owns
-    /// and still claims (`written`, or pending) is left alone and counted
-    /// unchanged: its owner's write-back may be between steps 2 and 4, and
-    /// an xattr an older heph left is weaker evidence than its record. A
-    /// row another target merely remembers (`imported`, `dropped`) is
-    /// taken over: the stamp on the file is the newer word.
+    /// Only the lock of the stamped addr is held. So a row that another target
+    /// owns and still claims (`written`, or pending) is left alone and counted
+    /// unchanged. The write-back of its owner may be in progress, and an xattr
+    /// that an older heph left is weaker evidence than the record. A row that
+    /// another target only remembers (`imported`, `dropped`) is taken over,
+    /// because the stamp on the file is newer.
     pub fn import_merge(&self, guard: &TargetLockGuard, files: &[Stamped]) -> Result<ImportCounts> {
         let store = self.require_store()?;
         let addr = guard.addr();

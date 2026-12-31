@@ -1,16 +1,16 @@
 //! `build-lint-check`'s checker: Starlark's static typechecker over a
-//! package's files, without executing any of them (I4), plus the
+//! package's files, without executing any of them, plus the
 //! `requireTypeAnnotations` rule ([`annotations`](super::annotations)).
 //!
 //! Every file of the package's [`LoadWalk`] is parsed by its workspace-relative
-//! name and typechecked after the files it loads, each fed the `Interface`s of
-//! what it loads, keyed by the literal `load()` string of *that* file
-//! (`./defs.star` in two packages names two files). The checker never resolves
-//! a load: the walk's edges are the only answer (I8), and a load string they do
-//! not name fails rather than typechecking against an empty interface.
+//! name and typechecked after the files it loads. The checker gives each file
+//! the `Interface`s of what it loads, keyed by the literal `load()` string of
+//! *that* file, because `./defs.star` in two packages names two files. The
+//! checker never resolves a load: it uses only the walk's edges. A load string
+//! they do not name fails the check, and is not given an empty interface.
 //!
-//! Findings in a file the package does not own are discarded (I1); its
-//! interface is still used by the files that load it.
+//! Findings in a file the package does not own are discarded. The files that
+//! load it still use its interface.
 
 use super::annotations;
 use super::loads::{LoadEdge, LoadWalk, owns};
@@ -31,13 +31,14 @@ use std::path::Path;
 /// Check `walk`'s package: typecheck every file in dependency order and, when
 /// `require_annotations`, apply the annotation rule to the owned ones.
 ///
-/// - `read` returns a file's content by workspace-relative path; the driver
+/// - `read` returns a file's content by workspace-relative path. The driver
 ///   reads its sandbox inputs ([`read_under`]). A file it cannot read fails
-///   the check, naming the file: there is no empty-interface fallback.
+///   the check with an error that names the file. It does not get an empty
+///   interface.
 /// - `plugin_fns` are the `(plugin, fn)` names callable as
-///   `heph.<plugin>.<fn>`. The checker sees each as an opaque callable taking
-///   anything and returning anything, so a plugin function's signature cannot
-///   move the verdict, and only the names reach the def hash.
+///   `heph.<plugin>.<fn>`. The checker sees each as an opaque callable that
+///   takes and returns anything. The signature of a plugin function cannot move
+///   the verdict, so only the names reach the def hash.
 /// - `kwargs` are every driver's `heph.types.<driver>.Kwargs`, typed per key
 ///   as evaluation types them; their digest is in the def hash.
 ///
@@ -78,11 +79,10 @@ pub(crate) fn lint(
         if owned && require_annotations {
             findings.extend(annotations::check(&ast));
         }
-        // The fork's `Interface` has `new` and `get` but no way to list its
-        // names (adding `iter` upstream was blocked), so a directory load's
-        // merge enumerates each file's exported names from its syntax tree:
-        // every top-level binding, looked up in the interface. Names bound
-        // only inside a def are not in the interface and drop out there.
+        // The `Interface` of heph's Starlark fork cannot list its names. The
+        // merge for a directory load needs them, so they come from the syntax
+        // tree and are looked up in the interface. Names bound only inside a
+        // def are not in the interface, so that lookup drops them.
         let exported: BTreeSet<String> = bound_names(&ast)
             .into_iter()
             .filter(|n| is_exported(n))
@@ -91,8 +91,8 @@ pub(crate) fn lint(
 
         // Approximations mark where the checker gave up, not wrong code.
         let (errors, _types, iface, _approximations) = ast.typecheck(&globals, &loads);
-        // An internal error is the checker failing, not the code: the check
-        // could not run, whichever file it is in.
+        // An internal error is a failure of the checker, not a fault in the
+        // code. The check could not run, whichever file the error is in.
         if let Some(e) = errors
             .iter()
             .find(|e| matches!(e.kind(), starlark::ErrorKind::Internal(_)))
@@ -125,10 +125,10 @@ struct Checked {
     exported: BTreeSet<String>,
 }
 
-/// The interface one `load()` sees. A file load is the file's own; a
-/// directory load merges its files' interfaces as evaluation merges their
-/// modules (`merge_pkg_results`): in order, a later file's name wins, and only
-/// exported names ([`is_exported`]) are re-exported.
+/// The interface one `load()` sees. A file load sees the file's own interface.
+/// A directory load merges the interfaces of its files as evaluation merges
+/// their modules (`merge_pkg_results`): in order, a later file's name wins, and
+/// only exported names ([`is_exported`]) are exported again.
 fn interface_of(edge: &LoadEdge, checked: &HashMap<&str, Checked>) -> anyhow::Result<Interface> {
     let get = |path: &str| {
         checked
@@ -338,8 +338,8 @@ pub(super) mod tests {
 
     #[test]
     fn approximation_ignored() {
-        // Assigning through an indexed expression is beyond the checker: it
-        // records an approximation, which must not fail the check.
+        // The checker cannot type an assignment through an indexed expression.
+        // It records an approximation, which must not fail the check.
         let src = "def f(d: dict[str, list[int]]) -> None:\n    d[\"k\"][0] = 1\n";
         let ast = parse_build_source("pkg/BUILD", src.to_string()).expect("parses");
         let (errors, _, _, approximations) =
@@ -353,11 +353,11 @@ pub(super) mod tests {
 
     #[test]
     fn unresolved_load_fails() {
-        // The walk itself refuses a load it cannot resolve...
+        // The walk itself refuses a load it cannot resolve.
         let tmp = ws(&[("pkg/BUILD", "load(\"//lib/nope.star\", \"X\")\n")]);
         assert!(walk(tmp.path(), "pkg").is_err());
-        // ...and an edge naming a file the walk does not hold fails the check
-        // rather than typechecking against an empty interface.
+        // An edge that names a file the walk does not hold fails the check. The
+        // file does not get an empty interface.
         let tmp = ws(&[
             ("pkg/BUILD", "load(\"//lib/defs.star\", \"X\")\n"),
             ("lib/defs.star", "X = 1\n"),
@@ -408,7 +408,6 @@ TOP = heph.core.os()
         );
     }
 
-    /// T10: `heph.core.matrix` has a typed signature.
     #[test]
     fn matrix_signature_is_typed() {
         let src = "\
@@ -433,8 +432,8 @@ def f() -> None:
         }
     }
 
-    /// `endpoint_builder_typed`, the lint half: `heph.core.endpoint` has a
-    /// typed signature.
+    /// The test `endpoint_builder_typed` checks the same signature at
+    /// evaluation.
     #[test]
     fn endpoint_signature_is_typed() {
         let src = "\
@@ -469,8 +468,8 @@ def f() -> None:
             ),
         ]);
         let found = lint_pkg(tmp.path(), "pkg", true);
-        // The helper's own type error and missing annotation are not pkg's;
-        // its interface still types the call.
+        // The helper's own type error and missing annotation do not belong to
+        // `pkg`. Its interface still types the call.
         assert!(found.iter().all(|f| f.file == "pkg/BUILD"), "{found:#?}");
         let kinds: Vec<Kind> = found.iter().map(|f| f.kind).collect();
         assert_eq!(kinds, [Kind::Annotation, Kind::TypeError], "{found:#?}");
@@ -538,8 +537,8 @@ def f() -> None:
         );
         assert_eq!(lint_pkg(tmp.path(), "pkg", true), []);
 
-        // Swap the signatures: both calls are now wrong, each reported where
-        // its own map sends it (the lib's is not owned, so only pkg's shows).
+        // A change to `pkg/defs.star` breaks only the call in `pkg/BUILD`. The
+        // call in `lib` still uses `lib/defs.star`.
         std::fs::write(
             tmp.path().join("pkg/defs.star"),
             "def f(x: str) -> None:\n    pass\n",
@@ -578,7 +577,7 @@ def f() -> None:
         };
         assert_eq!(files, &["lib/BUILD", "lib/more.BUILD"]);
 
-        // The interface the checker builds for `load("//lib")`...
+        // The interface the checker builds for `load("//lib")`.
         let mut read = read_under(tmp.path());
         let globals = check_globals(&[], &none());
         let mut checked = HashMap::new();
@@ -596,8 +595,9 @@ def f() -> None:
         }
         let merged = interface_of(edge, &checked).expect("merge");
 
-        // ...exports exactly the names evaluation's merged module does, over
-        // every name either file binds (private and def-local ones included).
+        // It exports exactly the names that evaluation's merged module exports.
+        // The comparison covers every name either file binds, private and
+        // def-local ones included.
         let evaluated = crate::pluginbuildfile::checks::test_ws::eval_pkg(tmp.path(), "lib")
             .expect("evaluates");
         let eval_names: BTreeSet<String> = evaluated
@@ -617,12 +617,12 @@ def f() -> None:
             );
         }
 
-        // The later file's `B` wins in both: a `str` call passes evaluation
-        // (top level, runtime-checked) and the checker (in the def)...
+        // The later file's `B` wins in both. A `str` call passes evaluation
+        // (at the top level, checked at runtime) and the checker (in the def).
         crate::pluginbuildfile::checks::test_ws::eval_pkg(tmp.path(), "pkg")
             .expect("evaluation took more.BUILD's B");
         assert_eq!(lint_pkg(tmp.path(), "pkg", true), []);
-        // ...and an `int` call fails both.
+        // An `int` call fails both.
         std::fs::write(tmp.path().join("pkg/BUILD"), pkg("1")).expect("write");
         assert!(crate::pluginbuildfile::checks::test_ws::eval_pkg(tmp.path(), "pkg").is_err());
         let found = lint_pkg(tmp.path(), "pkg", true);
@@ -661,9 +661,9 @@ def f() -> None:
 
     #[test]
     fn plugin_fns_hashed_by_name_only() {
-        // The verdict half (the def-hash half is the driver's): a plugin
-        // function is an opaque callable known by name, so no call to it, with
-        // any arguments, used as any type, can be judged against a signature.
+        // The verdict: a plugin function is an opaque callable known by name.
+        // Any arguments and any use of the result pass, because there is no
+        // signature to check them against.
         let src = "\
 def f() -> None:
     a: int = heph.p.make(\"s\")
@@ -679,8 +679,8 @@ def f() -> None:
         let found = lint(&graph, &mut read_under(tmp.path()), &[], &none(), true).expect("checks");
         assert!(!found.is_empty(), "heph.p is unknown without its name");
 
-        // The hash half: only the names reach the def hash, sorted and
-        // deduplicated, so nothing about a function but its name can move it.
+        // The def hash: only the names reach it, sorted and deduplicated, so
+        // nothing about a function but its name can move it.
         let hash = |fns: &[(&str, &str)]| lint_hash(&graph, false, "v1", fns, &patterns());
         let base = hash(&[("p", "make"), ("q", "other")]);
         assert_eq!(base, hash(&[("q", "other"), ("p", "make"), ("p", "make")]));
@@ -806,7 +806,7 @@ def f() -> None:
             "patterns"
         );
 
-        // The edges: the same files, a load resolved elsewhere.
+        // The edges: the same files, but one load resolves to another place.
         let mut moved = graph.clone();
         let edge = moved
             .files
@@ -851,8 +851,7 @@ def f() -> None:
         );
     }
 
-    /// The spec's Goal example: a known key passes, a wrong value and an
-    /// unknown key are each a finding.
+    /// A known key passes. A wrong value and an unknown key are each a finding.
     #[test]
     fn driver_kwargs_typed() {
         let src = "\
@@ -980,10 +979,10 @@ def f(k: heph.types.bash.Kwargs):
         assert_eq!(lint_pkg(tmp.path(), "pkg", true), []);
     }
 
-    /// The lint key covers the derived kwargs: a key's type change moves it,
-    /// a doc or `required` change does not, and the run refuses kwargs whose
-    /// digest is not the def's. An ordinary target's spec, and so its def
-    /// hash, is the same whatever the drivers' kwargs (I2).
+    /// The lint key covers the derived kwargs: a change to the type of a key
+    /// moves it, a doc or `required` change does not. The run refuses kwargs
+    /// whose digest is not the def's. The spec of an ordinary target, and so its
+    /// def hash, is the same whatever the drivers' kwargs are.
     #[test]
     fn driver_kwargs_digest_in_lint_key() {
         use crate::pluginbuildfile::types::tests::test_schemas;

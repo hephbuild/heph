@@ -1,28 +1,30 @@
-//! GKE and EKS through their vendors' exec plugins (option B), as processes.
+//! GKE and EKS through their vendors' exec plugins, as processes.
 //!
-//! Option B gives a credential no function of its own: the vendor's kubeconfig
-//! names an exec plugin (`gke-gcloud-auth-plugin`, `aws eks get-token`), the
-//! consumer carries it as a tool, and the plugin reads the gcp or aws
-//! credential heph presents. Both presentations are helpers, so the plugin
-//! reaches the material through `heph __auth-helper` and the run's socket, and
-//! a target that outlives its material gets fresh material there, from the CLI
-//! re-run in the credential's kept sandbox (D6, D29). That last part is the
-//! spec's `a_mid_run_helper_refresh_works` row ("the GKE and EKS step 6
-//! case"): each test below makes two calls, the second after the first
-//! material has lapsed. The last test is GKE on a laptop through
-//! `heph.gcp.token_env(adc = False)`, which calls nothing back: one call, inside the
-//! token's life. That file's refresh ahead is
-//! `crates/e2e/tests/e2e/credential_refresh_ahead.rs`'s.
+//! No heph function makes the cluster's token here. The vendor's kubeconfig
+//! names an exec plugin (`gke-gcloud-auth-plugin`, `aws eks get-token`), and the
+//! consumer has it as a tool. The plugin reads the gcp or aws credential that
+//! heph presents.
 //!
-//! Here rather than in `crates/e2e` because the helper is a process: the
+//! In the first two tests the presentation is a helper: the plugin gets the
+//! material through `heph __auth-helper` and the run's socket. A target that
+//! outlives its material gets new material there, because heph runs the CLI again
+//! in the credential's kept sandbox. So each of these tests makes two calls, the
+//! second after the first material has expired.
+//!
+//! The last test is GKE on a laptop through `heph.gcp.token_env(adc = False)`,
+//! which never calls heph back. It makes one call, before the token expires.
+//! `crates/e2e/tests/e2e/credential_refresh_ahead.rs` tests how heph refreshes
+//! that token file ahead of its expiry.
+//!
+//! These tests are not in `crates/e2e` because the helper is a process. The
 //! presentation names `std::env::current_exe()`, which in-process is the test
-//! harness, not `heph` (see `auth_helper.rs`). The vendor functions and
+//! harness and not `heph` (see `auth_helper.rs`). The vendor functions and
 //! presenters come from the shipped `gcp` and `aws` cdylibs, by manifest.
 //!
-//! Every CLI is a fake tool target: no network, no vendor binary. A fake CLI
-//! appends one file per run naming the `HOME` it saw and where it ran from; the
-//! first run's material lapses a few seconds after it is minted, and it writes
-//! that expiry, in Unix seconds, where the consumer waits for it.
+//! Every CLI is a fake tool target, so there is no network and no vendor binary.
+//! A fake CLI writes one file per run, with the `HOME` it saw and the path it ran
+//! from. The first run's material expires a few seconds after it is minted. That
+//! run writes the expiry, in Unix seconds, to a file that the consumer reads.
 
 mod common;
 
@@ -30,14 +32,14 @@ use common::{BASE_CONFIG, Dist, Workspace, describe, sha256_file, write_manifest
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-/// The first run's material lives this long. The skew margin is
-/// `min(60s, lifetime/2)`, so it stays usable for six seconds after it is
-/// minted: long enough for the consumer's first call to be served from it.
+/// The lifetime of the first run's material. The skew margin is
+/// `min(60s, lifetime/2)`, so the material stays usable for six seconds after it
+/// is minted. That is long enough for the consumer's first call to get it.
 const FIRST_LIFETIME_SECS: u32 = 12;
 
 /// The consumer: run the plugin (`$1`, its arguments after it) once, wait until
 /// the first material's expiry has passed, then run it again. Each call's
-/// stdout, stderr and exit status land in `$out`.
+/// stdout, stderr and exit status go to files in `$out`.
 const CONSUMER_SH: &str = r#"
 call() {
     n="$1"; shift
@@ -51,8 +53,8 @@ while [ "$(date +%s)" -le "$e" ]; do sleep 0.2; done
 call 2 "$@"
 "#;
 
-/// The part of every fake CLI that mints material: number this run, record
-/// where it ran, and set `$e`, the expiry, short for the first run only.
+/// The part of every fake CLI that mints material. It numbers this run, records
+/// where it ran, and sets `$e`, the expiry. Only the first run's expiry is short.
 fn mint_prelude(runs: &Path, expiry: &Path) -> String {
     format!(
         r#"n=1; while [ -e '{runs}/'"$n" ]; do n=$((n+1)); done
@@ -153,8 +155,8 @@ impl Fixture {
         let run = self.ws.run(dist, &["run", "//app:deploy"]).expect("run");
         assert!(run.status.success(), "{}", describe(&run));
         [1, 2].map(|n| {
-            // A missing file reads as empty: the exit-status check then fails,
-            // naming the call.
+            // A missing file reads as empty. The exit-status check then fails
+            // and names the call.
             let read = |ext: &str| {
                 std::fs::read_to_string(self.out.join(format!("call{n}.{ext}"))).unwrap_or_default()
             };
@@ -181,9 +183,9 @@ impl Fixture {
         runs.into_iter().map(|(_, r)| r).collect()
     }
 
-    /// The consumer's two calls were served by the first and the second run
-    /// of the minting CLI, and the second ran where the first did, in the
-    /// credential's kept sandbox, with `HOME` (D29).
+    /// Check that the consumer's first call got the material of the minting CLI's
+    /// first run, and the second call that of its second run. The second run must
+    /// use the credential's kept sandbox, as the first did, and both get `HOME`.
     fn assert_refreshed_in_the_kept_sandbox(
         &self,
         calls: &[String; 2],
@@ -212,18 +214,22 @@ impl Fixture {
     }
 }
 
-/// O12, option B for GKE, presented through the `gcp` helper presenter: an
-/// executable-sourced external account whose executable is the heph helper
-/// (`heph.gcp.workload_identity(...)` is the same document over a token file,
-/// which calls nothing back: heph rewrites the file ahead of the token's
-/// expiry instead). That presentation takes a subject token (`id_token`; a bearer access token is refused by
-/// kind, I14), so the source is a fake `gcloud auth print-identity-token`,
-/// a raw token with a source `ttl`. The fake `gke-gcloud-auth-plugin`, a tool
-/// of the consumer, reads the document as Google's auth library does (through
-/// `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, which gcloud, the real plugin's
-/// default token provider, honours), runs the executable for the subject
-/// token and prints an `ExecCredential`. Its second call comes after the first
-/// token lapsed, and gets the token of gcloud's second run.
+/// GKE's exec plugin with the `gcp` helper presenter. The presentation is an
+/// external account document whose executable is the heph helper.
+/// `heph.gcp.workload_identity(...)` presents the same document over a token
+/// file. That one never calls heph back: heph rewrites the file ahead of the
+/// token's expiry.
+///
+/// The presentation takes a subject token (`id_token`) and refuses a bearer
+/// access token because of its kind. So the source is a fake `gcloud auth
+/// print-identity-token`: a raw token with a source `ttl`.
+///
+/// The fake `gke-gcloud-auth-plugin` is a tool of the consumer. It reads the
+/// document as Google's auth library does, through
+/// `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`. gcloud, the real plugin's default
+/// token provider, reads that variable too. The fake then runs the executable
+/// for the subject token and prints an `ExecCredential`. Its second call comes
+/// after the first token expired, and gets the token of gcloud's second run.
 #[test]
 fn gke_option_b_with_fake_gcloud_and_plugin() {
     let dist = Dist::locate();
@@ -277,13 +283,14 @@ printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredent
     f.assert_refreshed_in_the_kept_sandbox(&calls, |n| format!("\"token\":\"gcp-{n}\""));
 }
 
-/// Option B for EKS. `heph.aws.sso_profile` over a fake `aws` (`configure
-/// export-credentials`), presented as its default `heph.aws.process`
-/// profile: an `AWS_CONFIG_FILE` whose `credential_process` is the heph
-/// helper. The consumer runs the same fake `aws` as `aws eks get-token`, which
-/// reads that config as the SDK does, runs the process and signs with the
-/// access key it returns. Its second call comes after the first keys lapsed,
-/// and signs with the keys of the second export.
+/// EKS's exec plugin with `heph.aws.sso_profile` over a fake `aws` (`configure
+/// export-credentials`). The presentation is the default `heph.aws.process`
+/// profile: an `AWS_CONFIG_FILE` whose `credential_process` is the heph helper.
+///
+/// The consumer runs the same fake `aws` as `aws eks get-token`. It reads that
+/// config as the SDK does, runs the process and signs with the access key it
+/// returns. Its second call comes after the first keys expired, and signs with
+/// the keys of the second export.
 #[test]
 fn eks_option_b_with_fake_aws_and_plugin() {
     let dist = Dist::locate();
@@ -323,22 +330,21 @@ esac
     f.assert_refreshed_in_the_kept_sandbox(&calls, |n| format!("k8s-aws-v1.AKIA{n}\""));
 }
 
-/// O12, option B for GKE on a laptop: `heph.gcp.access_token` over a fake
-/// gcloud (`config config-helper`), presented with
-/// `heph.gcp.token_env(adc = False)`, which serves nothing. The
-/// consumer carries gcloud and `gke-gcloud-auth-plugin` as tools; the fake
-/// plugin asks gcloud for the token, as the real one does by default, and the
-/// fake gcloud honours `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` as the real one's
-/// `auth/access_token_file` does: the token is the file's, and the login is
-/// not consulted. So the plugin's `ExecCredential` carries the token the
-/// credential's fetch minted, and so does `GOOGLE_OAUTH_ACCESS_TOKEN`.
+/// GKE's exec plugin on a laptop: `heph.gcp.access_token` over a fake gcloud
+/// (`config config-helper`). `heph.gcp.token_env(adc = False)` presents it, and
+/// has no helper that calls heph back.
 ///
-/// Nothing calls back, and the token outlives the run, so no refresh ahead
-/// comes due: the token is the one presented when the target started, and
-/// gcloud ran once, at the fetch, with `HOME`. (A run that nears the token's
-/// expiry gets the file rewritten: `crates/e2e`'s
-/// `token_env_file_is_refreshed_ahead_during_a_long_run`.) The token file is
-/// gone once the run ends.
+/// The consumer has gcloud and `gke-gcloud-auth-plugin` as tools. The fake plugin
+/// asks gcloud for the token, as the real one does by default. The fake gcloud
+/// takes the token from `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` and ignores the login,
+/// as the real one's `auth/access_token_file` property does. So the plugin's
+/// `ExecCredential` has the token that the credential's fetch minted, and so does
+/// `GOOGLE_OAUTH_ACCESS_TOKEN`.
+///
+/// The token outlives the run, so heph never refreshes it. gcloud runs once, at
+/// the fetch, with `HOME`. For a run that comes near the token's expiry, see
+/// `token_env_file_is_refreshed_ahead_during_a_long_run` in `crates/e2e`. The
+/// token file is gone once the run ends.
 #[test]
 fn gke_option_b_with_access_token_and_token_env() {
     let dist = Dist::locate();

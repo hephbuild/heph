@@ -1,6 +1,6 @@
-//! The "not on this target's PATH" hint (error-reporting D8, RUN-07): a
-//! target whose program heph could not spawn (`ENOENT`) gets a hint naming
-//! it. The wording is unit-tested in `plugin-exec`'s `not_found`.
+//! The "not on this target's PATH" hint: when heph cannot spawn a target's
+//! program (`ENOENT`), the failure gets a hint that names the program. The unit
+//! tests of `not_found` in `plugin-exec` cover the wording.
 
 use crate::common::Workspace;
 use crate::source_location::{fail_in, text};
@@ -25,9 +25,10 @@ async fn fails(build: &str) -> (Vec<(HintKind, String)>, String) {
     (hints, text(f))
 }
 
-/// RUN-07: the exec driver's spawn `ENOENT` for its program gets the hint,
-/// and no longer tells the reader to check a working directory that exists.
-/// The program is named `heph-e2e-jq` so that no host's `/usr/bin` has it.
+/// When the exec driver's spawn of its program fails with `ENOENT`, the failure
+/// gets the hint. It must not tell the reader to check the working directory,
+/// which exists. The program is named `heph-e2e-jq` so that no host's
+/// `/usr/bin` has it.
 #[tokio::test]
 async fn exec_spawn_not_found_hint_has_no_cwd_clause() {
     let (hints, msg) =

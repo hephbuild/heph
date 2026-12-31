@@ -15,8 +15,8 @@ use super::intern::{Id, Interner};
 use crate::tui::progress::{Boundary, CountScope, Op, event_op_boundary, failure_reason};
 use crate::tui::text::Redact;
 
-/// What a target is doing, as its row's glyph says. Approval (`✦ ❖`) is the
-/// approvals unit's: it adds a state and its tab.
+/// What a target is doing, as its row's glyph says. A pending approval
+/// (`✦ ❖`) is not a state: see [`Tab::Approvals`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum RowState {
@@ -99,8 +99,8 @@ impl RowState {
 }
 
 /// A list tab. `Approvals` is shown, right after All, only while a request
-/// is pending; the model holds no row of it (the view lays the pending
-/// requests over the list, see `ListState::set_approvals`).
+/// is pending. The model holds no row of it: the view gives the pending
+/// requests to the list, see `ListState::set_approvals`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
     All,
@@ -250,9 +250,9 @@ const WAIT_DOWNLOAD: u8 = 1 << 4;
 /// No root named.
 const NO_ROOT: Id = Id::MAX;
 
-/// One target. Fixed size: the address lives in the interner, the wait's
-/// words in the view's wait maps (bounded by what waits), a root failure's
-/// reason in a map bounded by the roots.
+/// One target, at a fixed size. The address is in the interner. The words of
+/// a wait are in the view's wait maps, which hold only what waits. A root
+/// failure's reason is in a map that holds only the roots.
 #[derive(Debug, Clone, Copy)]
 pub struct Record {
     /// When the current op started; with no op open, when the last began.
@@ -433,8 +433,8 @@ fn pick_mut(buckets: &mut [Bucket; STATES], s: RowState) -> &mut Bucket {
     }
 }
 
-/// The most of one root failure's error the model keeps: a Starlark trace or
-/// an aggregate of every broken input fits; a runaway message is cut.
+/// The most bytes the model keeps of one root failure's error. A Starlark
+/// trace or a list of every broken input fits. A longer message is cut.
 const ERROR_MAX: usize = 16 * 1024;
 
 /// `error`, cut at a character boundary to [`ERROR_MAX`] bytes, with an
@@ -459,26 +459,27 @@ pub struct Model {
     recent: Bucket,
     /// A root failure's PHASE text, by root.
     reasons: HashMap<Id, Box<str>>,
-    /// A root failure's whole error, redacted, by root: kept when no exit
-    /// status or timeout says it all, so the Log tab can show what the
-    /// reason cuts short. At most [`ERROR_MAX`] bytes each.
+    /// A root failure's whole error, redacted, by root. Kept only for a
+    /// failure with no exit status and no timeout, so the Log tab can show
+    /// what the reason cuts. At most [`ERROR_MAX`] bytes each.
     errors: HashMap<Id, Box<str>>,
     /// The latest report of each bounded pool.
     pools: BTreeMap<String, Gauge>,
-    /// The pools in play this build: one an `ExecuteStart` declared or
-    /// reserved, or whose `PoolUsage` showed some held or waiting. Only
-    /// these get a gauge, and a pool never leaves.
+    /// The pools this build uses: those an `ExecuteStart` declared or
+    /// reserved, and those whose `PoolUsage` showed some held or waiting.
+    /// Only these get a gauge, and a pool is never removed.
     in_play: BTreeSet<String>,
     units: BTreeMap<String, String>,
-    /// The targets with an op open: what the slow rows, the busy-worker
-    /// count and a session's running list walk, bounded by what runs rather
-    /// than by the build. Follows `OP_OPEN` at its every change.
+    /// The targets with an op open. The slow rows, the busy-worker count and
+    /// a session's running list walk this set, so their cost depends on what
+    /// runs, not on the size of the build. Every change of `OP_OPEN` must
+    /// update it.
     open: HashSet<Id>,
     /// How many records carry `IN_FLIGHT`.
     in_flight: usize,
-    /// Each source file that did not evaluate, and the row its failure is on
-    /// (its `FileFailed` entry): the root a target in that file names. One
-    /// per broken file.
+    /// Each source file that did not evaluate, and the row that shows its
+    /// failure (its `FileFailed` entry). That row is the root of the targets
+    /// the file took down. One per broken file.
     file_rows: HashMap<Box<str>, Id>,
     matched_seen: bool,
     matched_complete: bool,
@@ -506,7 +507,8 @@ impl Model {
             }
             self.fold_op(id, op, boundary, at);
         }
-        // A target can wait for several downloads: it waits until the last.
+        // A target can wait for several downloads: it waits until the last
+        // one ends.
         for addr in self.downloads.apply(&ev.kind, at) {
             let waits = self.downloads.is_waiting(&addr);
             let id = self.touch(&addr);
@@ -624,9 +626,9 @@ impl Model {
                 duplicate,
                 ..
             } => {
-                // A target in a broken file whose failure is another row's
-                // (its `FileFailed` entry): taken down by that file, not a
-                // second failure of it.
+                // The target is in a broken file, and another row (the file's
+                // `FileFailed` entry) shows that failure. The file took this
+                // target down: it is not a second failure.
                 let file_root = match (duplicate, upstream_of, upstream_file) {
                     (true, None, Some(file)) => Some(
                         self.file_rows
@@ -638,9 +640,10 @@ impl Model {
                 };
                 // `routed` is this end's row key (`Details::addr_of`).
                 let id = self.touch(routed.as_deref().unwrap_or_default());
-                // A culprit blamed after its own scope ended ok: the blame's
-                // end makes the row the failure it is. Any other second end
-                // (a duplicate's, a stop's) leaves the row as it ended.
+                // A target can be blamed after its own scope ended ok. The
+                // failing end then turns its row into a failure. Any other
+                // second end (a duplicate's, a stop's) leaves the row as it
+                // is.
                 let reopen = error.is_some() && !duplicate && !cancelled && self.ended_ok(id);
                 let Some(r) = self.rec_mut(id) else {
                     return;
@@ -649,9 +652,9 @@ impl Model {
                     return;
                 }
                 let was_in_flight = r.flags & IN_FLIGHT != 0;
-                // Started only for a query to look at what needs it, and never
-                // built: no stop, nor any other end. The row is back to what
-                // it was before that start, as one nobody built.
+                // The target started only so that a query could look at what
+                // needs it, and was never built. This is not a stop, nor any
+                // other end: the row goes back to its state before the start.
                 if error.is_some() && *cancelled && *duplicate {
                     r.flags &= !(STARTED | OP_OPEN | IN_FLIGHT);
                     r.waits = 0;
@@ -702,9 +705,10 @@ impl Model {
                 };
                 self.set_state(id, state);
             }
-            // A source file that did not evaluate: its failure is shown on the
-            // row of the address that led into it (the root its collateral
-            // names), which never had a scope of its own.
+            // A source file that did not evaluate. The row of the address that
+            // led into the file shows the failure, and is the root of the
+            // targets the file took down. That address never had a scope of
+            // its own.
             BuildEventKind::FileFailed {
                 file, entry, error, ..
             } => {
@@ -849,9 +853,9 @@ impl Model {
         })
     }
 
-    /// `Some` when `addr` ended ok, so a culprit's failing end would reopen
-    /// it as failed (see the `ResultEnd` fold); `true` when that ok end
-    /// closed an in-flight scope, the end a progress line counted as done.
+    /// `Some` when `addr` ended ok, so a later failing end would turn it into
+    /// a failure (see `ResultEnd` in [`Self::apply`]). `true` when that ok
+    /// end closed an in-flight scope, which a progress line counted as done.
     pub fn ok_end(&self, addr: &str) -> Option<bool> {
         let id = self.names.get(addr)?;
         self.ended_ok(id).then(|| {
@@ -865,7 +869,7 @@ impl Model {
         self.in_flight
     }
 
-    /// The failures, roots and the ones they took down alike, in the order
+    /// The failures, both the roots and what they took down, in the order
     /// they ended. Walks the two failed buckets: `O(failed)`.
     pub fn failures(&self) -> impl Iterator<Item = Id> + '_ {
         let end = |id: &Id| self.record(*id).map_or(u64::MAX, |r| r.end_ms);
@@ -892,8 +896,8 @@ impl Model {
         self.reasons.get(&id).map(|r| &**r)
     }
 
-    /// A root failure's whole error, redacted: `None` when its exit status
-    /// or timeout is the whole story.
+    /// A root failure's whole error, redacted. `None` when the failure has an
+    /// exit status or a timeout, which explains it.
     pub fn error(&self, id: Id) -> Option<&str> {
         self.errors.get(&id).map(|e| &**e)
     }
@@ -1177,10 +1181,9 @@ impl Model {
             .filter(move |&id| !m || self.record(id).is_some_and(Record::matched))
     }
 
-    /// One gauge per pool in play that reported, cpu, memory and sandbox
-    /// first, then declared pools by name. None before any report or before
-    /// anything ran or waited; a pool this build never
-    /// touched has none.
+    /// One gauge per pool that this build uses and that reported: cpu, memory
+    /// and sandbox first, then declared pools by name. Empty before any
+    /// report, and before anything ran or waited.
     pub fn gauges(&self) -> Vec<&Gauge> {
         let mut gauges: Vec<&Gauge> = self
             .pools
@@ -1226,8 +1229,8 @@ mod tests {
 
     #[test]
     fn record_size_budget() {
-        // The spec's budget is 100 bytes a target beside its address, with
-        // the buckets and the table counted; the record is most of it.
+        // A target may cost at most 100 bytes beside its address, with the
+        // buckets and the table counted. The record is most of that.
         assert!(
             std::mem::size_of::<Record>() <= 64,
             "Record is {} bytes",
@@ -1235,9 +1238,9 @@ mod tests {
         );
     }
 
-    /// A culprit blamed after its scope ended ok, as the engine sends it
-    /// since CQ-M2: the ok end, then the failing end, with no second start.
-    /// Its Done row reopens as a failed root.
+    /// When a target is blamed after its scope ended ok, the engine sends the
+    /// ok end, then the failing end, with no second start. Without this, the
+    /// row stays Done and the failure is not shown.
     #[test]
     fn culprit_end_after_ok_without_a_second_start_reopens_row_as_failed() {
         let redact = Redact::default();
@@ -1302,9 +1305,9 @@ mod tests {
         }
     }
 
-    /// An end that is cancelled and a duplicate closes the row and is no end
-    /// of the target: it reads as not started, is counted as ended nowhere,
-    /// and a build of it after that is shown as any other.
+    /// An end that is both cancelled and a duplicate is not an end of the
+    /// target. Its row shows as not started, no count takes it as ended, and
+    /// a later build of it is shown like any other.
     #[test]
     fn an_end_that_is_neither_success_nor_failure_leaves_the_row_as_not_started() {
         let redact = Redact::default();
@@ -1355,8 +1358,8 @@ mod tests {
     }
 
     /// The tabs as plain lists: each state's targets in the order they
-    /// entered it, and the recent ones, maintained from nothing but each
-    /// record's state after every event — no slot, no count.
+    /// entered it, and the recent ones. It is built only from each record's
+    /// state after every event, and uses no slot and no count.
     #[derive(Default)]
     struct Naive {
         states: HashMap<RowState, Vec<Id>>,
@@ -1478,13 +1481,14 @@ mod tests {
         }
     }
 
-    /// Seeded churn over 300 targets: after every event, each tab in both
-    /// scopes has the naive list's length, its `k`-th row is the list's
-    /// `k`-th, every target's `index_of` is its place in the list (or none),
-    /// and `rows` walks the list. Buckets compact many times on the way (the
-    /// queued one alone fills to 300 and drains), so a slot left stale by a
-    /// compaction shows up as a wrong row or index. (Not the recent bucket:
-    /// a finished target never leaves it, so no event vacates a slot there.)
+    /// Random events, from a seed, over 300 targets. After every event, each
+    /// tab in both scopes must agree with the naive list: its length, its
+    /// `k`-th row, every target's `index_of` (or none), and `rows`.
+    ///
+    /// Buckets compact many times on the way, because the queued one alone
+    /// fills to 300 and drains. A slot left stale by a compaction shows up as
+    /// a wrong row or index. The recent bucket is the exception: a finished
+    /// target never leaves it, so no event frees a slot there.
     #[test]
     fn churn_keeps_rows_and_indexes_in_step_with_a_naive_list() {
         use crate::tui::progress::CountScope;

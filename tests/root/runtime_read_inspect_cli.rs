@@ -1,8 +1,7 @@
-//! I8 of `${runtime_read://…}` at the process boundary: `query`, `inspect
-//! def` and `inspect deps` never build the producer, and `inspect deps
-//! --json` marks each input's `origin` and whether it is `hashed`, with the
-//! text output unchanged. The engine side is in
-//! `crates/e2e/tests/e2e/runtime_read.rs`.
+//! `${runtime_read://…}` at the process boundary. `query`, `inspect def` and
+//! `inspect deps` never build the producer. `inspect deps --json` gives each
+//! input's `origin` and whether it is `hashed`; the text output has only the
+//! refs. The engine side is in `crates/e2e/tests/e2e/runtime_read.rs`.
 //!
 //! Drives the built `heph` binary: these are commands, each building its own
 //! engine.
@@ -62,9 +61,9 @@ fn describe(out: &Output) -> String {
     )
 }
 
-/// I8: with a producer that would leave a mark and fail, every read-only
-/// command over the consumer succeeds and leaves none; `run` is the control,
-/// proving the producer does mark and fail when built.
+/// The producer leaves a mark and fails when it is built. Every read-only
+/// command over the consumer succeeds and leaves no mark. The final `run` is the
+/// control: it shows that a build of the producer does leave the mark and fail.
 #[test]
 fn inspect_queries_never_build_a_runtime_read_producer() {
     let marks = tempfile::tempdir().expect("marks");
@@ -87,8 +86,8 @@ fn inspect_queries_never_build_a_runtime_read_producer() {
     assert!(mark.exists(), "the producer builds when the consumer runs");
 }
 
-/// I8: `--json` gains `origin` and `hashed` on each input; the text output is
-/// one ref per line, as before.
+/// `--json` gives `origin` and `hashed` for each input. The text output is one
+/// ref per line.
 #[test]
 fn inspect_deps_json_marks_origin_and_hashed() {
     let ws = workspace("printf one > $OUT");

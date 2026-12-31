@@ -1,5 +1,5 @@
-//! What the store builds of an asset and what it refuses, builds at the same time, and what is
-//! removed when.
+//! What the store builds from an asset, what it refuses, how it handles builds that run at the
+//! same time, and when it removes an entry.
 
 use super::*;
 use crate::files::FILES_HEADER;
@@ -218,8 +218,8 @@ const TREE: &[Entry<'_>] = &[
 ];
 
 /// `identity`, `zstd` and `gzip` give one file; `tar`, `tar+zstd`,
-/// `tar+gzip` and `zip` give a directory. An unknown encoding has no
-/// `Encoding` at all (the "upgrade heph" at load is the manifest's).
+/// `tar+gzip` and `zip` give a directory. An unknown encoding cannot reach the
+/// store: the manifest parser refuses it with "upgrade heph".
 #[test]
 fn every_encoding_materializes() {
     let tmp = hcore::fsutil::tempdir().unwrap();
@@ -263,7 +263,8 @@ fn every_encoding_materializes() {
     assert_eq!(Encoding::parse("tar+br"), None);
 }
 
-/// An `identity` asset holding zstd magic is stored byte for byte (I17).
+/// An `identity` asset that starts with the zstd magic is stored byte for byte.
+/// The store decodes by the declared encoding, never by the content.
 #[test]
 fn identity_is_not_sniffed() {
     let tmp = hcore::fsutil::tempdir().unwrap();
@@ -277,8 +278,8 @@ fn identity_is_not_sniffed() {
     assert_eq!(std::fs::read(held.path_of(f)).unwrap(), bytes);
 }
 
-/// An asset declared `zstd` whose bytes are plain fails naming the asset's
-/// url and encoding.
+/// An asset declared `zstd` whose bytes are plain fails, and the error names
+/// the asset's url and encoding.
 #[test]
 fn encoding_mismatch_is_clear() {
     let tmp = hcore::fsutil::tempdir().unwrap();
@@ -295,8 +296,8 @@ fn encoding_mismatch_is_clear() {
     assert!(on_disk(&store, &variant(Encoding::Zstd, &bytes).key()).is_empty());
 }
 
-/// `executable: true` gives 0555, the default 0444; directories are 0555;
-/// flipping it changes the store key.
+/// `executable: true` gives mode 0555, and the default gives 0444. Directories
+/// are 0555. A change of `executable` changes the store key.
 #[test]
 fn executable_asset_mode() {
     let tmp = hcore::fsutil::tempdir().unwrap();
@@ -333,7 +334,7 @@ fn executable_asset_mode() {
 }
 
 /// A zstd size bomb with a wrong checksum fails on the checksum, before the
-/// decoder runs (I4); with the right one, the decoder's limit trips.
+/// decoder runs. With the right checksum, it fails on the decoder's limit.
 #[test]
 fn checksum_before_decode() {
     let tmp = hcore::fsutil::tempdir().unwrap();
@@ -368,8 +369,8 @@ fn checksum_before_decode() {
     );
 }
 
-/// Writes one chunk, then sets the cancel flag as a user's ctrl-c would,
-/// then tries to write more.
+/// Writes one chunk, sets the cancel flag as a user's ctrl-c would, then tries
+/// to write more.
 struct CancelsMidway<'f> {
     flag: &'f AtomicBool,
 }
@@ -434,8 +435,8 @@ fn failed_build_leaves_nothing() {
     assert_failures_leave_nothing();
 }
 
-/// The failures leave no entry and no `.ready`, and no code path but the
-/// verified build's end writes a `.ready` (I21 d).
+/// The failures leave no entry and no `.ready`. Only the end of a verified
+/// build writes a `.ready`.
 #[test]
 fn only_verified_build_writes_store() {
     assert_failures_leave_nothing();
@@ -534,10 +535,10 @@ impl Source for Overlap<'_> {
     }
 }
 
-/// 10,001 entries in one asset, or more bytes than the limit, are refused;
-/// no more than 8 downloads run at once, start-up and lazy fetches (two
-/// stores, one gate) together. The manifest's 1,001-asset cap is the
-/// manifest parser's.
+/// 10,001 entries in one asset, or more bytes than the limit, are refused.
+/// At most 8 downloads run at once, counted over the fetches at start-up and
+/// the lazy ones (here two stores with one gate). The limit on the number of
+/// assets in a manifest is in the manifest parser, not here.
 #[test]
 fn asset_count_and_concurrency() {
     assert_eq!(DownloadGate::global().capacity(), 8);
@@ -661,8 +662,9 @@ fn with_blocked_build(store: &Store, body: impl FnOnce(&StoreKey)) {
     });
 }
 
-/// Resolving key 1 does not touch key 2's staging directory while key 2 is
-/// being built, nor does a `gc` that would otherwise remove it.
+/// A second caller of an entry that is being built stops waiting once the entry
+/// is ready, although the builder then holds it and the exclusive lock stays
+/// taken.
 #[test]
 fn waiting_for_a_build_ends_while_its_builder_holds_it() {
     let tmp = hcore::fsutil::tempdir().unwrap();
@@ -671,7 +673,7 @@ fn waiting_for_a_build_ends_while_its_builder_holds_it() {
     let v = variant(Encoding::Identity, &data);
     let src = Gated::new(data);
     let (waits, tries) = (std::sync::Once::new(), AtomicUsize::new(0));
-    // Asked after each try for the lock: the build goes on after the first.
+    // Called after each try for the lock. The first call lets the build go on.
     let give_up = || {
         waits.call_once(|| {
             src.release.wait();
@@ -687,6 +689,8 @@ fn waiting_for_a_build_ends_while_its_builder_holds_it() {
     });
 }
 
+/// Resolving key 1 does not touch key 2's staging directory while key 2 is
+/// being built. Neither does a `gc` that would remove it otherwise.
 #[test]
 fn temps_swept_only_under_lock() {
     let tmp = hcore::fsutil::tempdir().unwrap();
@@ -718,9 +722,8 @@ fn temps_swept_only_under_lock() {
     );
 }
 
-/// A start-up asset held for the plugin's life and a lazy asset held after
-/// its first fetch are both skipped by `gc` and `force`; released, they are
-/// removed (I5).
+/// `gc` and `force` skip a start-up asset held for the plugin's life, and a
+/// lazy asset held after its first fetch. Once released, both are removed.
 #[test]
 fn held_assets_survive_gc_and_force() {
     let tmp = hcore::fsutil::tempdir().unwrap();
@@ -775,9 +778,9 @@ fn held_assets_survive_gc_and_force() {
     assert!(on_disk(&store, &vs.key()).is_empty());
 }
 
-/// Referenced assets kept, recently used kept, old unreferenced removed,
-/// incomplete removed; a use within a day writes nothing, an older one
-/// refreshes the use time.
+/// `gc` keeps referenced assets and recently used ones. It removes old
+/// unreferenced assets and incomplete ones. A second use within a day writes
+/// nothing, and a later one refreshes the use time.
 #[test]
 fn gc_policy() {
     let tmp = hcore::fsutil::tempdir().unwrap();
@@ -852,8 +855,8 @@ fn incomplete_asset_ignored() {
     assert!(!junk.exists());
 }
 
-/// What a power cut leaves of a build it stopped, a file that is short or
-/// empty with no `.ready`, is built again and not used.
+/// A power cut during a build can leave a file that is short or empty, with no
+/// `.ready`. Such an entry is not used: it is built again.
 #[test]
 fn entry_cut_short_is_built_again() {
     let tmp = hcore::fsutil::tempdir().unwrap();
@@ -874,8 +877,8 @@ fn entry_cut_short_is_built_again() {
     }
 }
 
-/// Each flush: its path in the layout directory, how far it went, and what of
-/// the entry was there then.
+/// Each flush: its path in the layout directory, how far it went, and which
+/// parts of the entry were on disk at that moment.
 type Flushes = Arc<Mutex<Vec<(String, Flush, Vec<String>)>>>;
 
 /// `store` with a flusher that also records what it flushes, `key` as `K`.
@@ -957,7 +960,7 @@ fn ready_is_removed_on_disk_first() {
     );
 }
 
-/// An entry the disk did not take is no entry.
+/// When a flush fails, the build fails and leaves nothing of the entry.
 #[test]
 fn failed_flush_fails_the_build() {
     let tmp = hcore::fsutil::tempdir().unwrap();
@@ -1023,7 +1026,7 @@ fn force_reports_held_assets() {
 }
 
 /// A `<key>.files` with an unknown format version, or a store under another
-/// `STORE_LAYOUT_VERSION`, is not ready and is rebuilt; no key moves.
+/// `STORE_LAYOUT_VERSION`, is not ready and is rebuilt. No key changes.
 #[test]
 fn files_list_versioned() {
     let tmp = hcore::fsutil::tempdir().unwrap();
@@ -1095,11 +1098,11 @@ fn asset_file_list_recorded() {
     );
 }
 
-/// The materialized bytes of a fixture per decoder family, as `<key>.files`
-/// records them (every path, digest and exec bit), match a golden digest
-/// taken under that family's unpack version (I5, D41). A failure here means
-/// a change moved what stored assets hold: bump that family's
-/// `*_UNPACK_VERSION`, then update the digest and the version below.
+/// For each decoder family, `<key>.files` of a fixture (every path, digest and
+/// exec bit) matches a golden digest recorded under that family's unpack
+/// version. A failure here means that a change altered what stored assets hold:
+/// bump that family's `*_UNPACK_VERSION`, then update the digest and the
+/// version below.
 #[test]
 fn unpack_version_golden() {
     let payload = b"golden payload\n".repeat(64);
@@ -1112,8 +1115,9 @@ fn unpack_version_golden() {
     ];
     let golden: [(Decoder, Encoding, u32, &str); 4] = [
         // The two file decoders give the same one-file list, and the two
-        // archive decoders the same tree: modes normalized, `0o4755` to an
-        // exec bit, the empty-of-files `lib/` dir entry not recorded.
+        // archive decoders the same tree. Modes are normalized: `0o4755`
+        // becomes an exec bit. The entry of the `lib/` directory is not
+        // recorded, because only files are.
         (
             Decoder::Zstd,
             Encoding::Zstd,
@@ -1163,8 +1167,8 @@ fn unpack_version_golden() {
     );
 }
 
-/// Collisions within one archive asset, each refused through the store with
-/// the same typed violation on Linux and macOS (I13).
+/// The store refuses each kind of path collision within one archive asset, with
+/// the same typed violation on Linux and macOS.
 #[test]
 fn tree_collisions_refused() {
     let f = Some(&b"x"[..]);

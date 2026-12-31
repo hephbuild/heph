@@ -1,4 +1,4 @@
-//! An exec runner, as heph asks it.
+//! Serves heph's calls to an exec runner.
 
 use super::call::{self, Stop};
 use super::components::Components;
@@ -15,7 +15,8 @@ use std::sync::Arc;
 pub(super) fn serve(runner: Arc<dyn ExecRunner>, to: &mut Components<'_>) -> anyhow::Result<()> {
     let (name, of) = to.named("runner", || Ok(runner.name().to_owned()))?;
     let declared = of.declares(|| convert::Declared::of(&*runner))?;
-    // One that panics has a route, so that whoever asks for it sees that.
+    // A runner that panics here is declared with a route. The caller that asks for the route then gets
+    // the panic as an error.
     let has_route = of.says("host_route", || runner.host_route().is_some());
     let has_route = has_route.unwrap_or(true);
     let runner = Held::new(&of, "drop", runner);
@@ -52,8 +53,8 @@ impl runner::Runner for Served {
         } = convert::prepare_from_pb(request)?;
         let (runner, addr) = (self.runner.clone(), environment.addr.format());
         let key = addr.clone();
-        // An environment that this starts is for the calls after it too, and no token ends it: once the
-        // call has its answer, nothing is cancelled.
+        // An environment that this call starts also serves later calls, so the call's token must not end
+        // it. It does not: nothing cancels the token once the call has its answer.
         let body = |stop: Stop| async move {
             let mut ctx = ctx(&addr, &environment, &stop);
             ctx.request_id = request_id.as_deref();
@@ -65,7 +66,7 @@ impl runner::Runner for Served {
 
     async fn shutdown(&self, _: pb::ShutdownRequest, _: Cx) -> anyhow::Result<pb::ShutdownReply> {
         let runner = self.runner.clone();
-        // The author's is no future and may wait, also on a runtime of its own.
+        // The author's `shutdown` is not async. It may block, also on a runtime of its own.
         let body = async move {
             tokio::task::block_in_place(|| runner.shutdown());
             Ok(pb::ShutdownReply::default())
@@ -94,7 +95,7 @@ impl runner::HostRoute for Served {
     }
 }
 
-/// `addr` is that of the environment, as a text.
+/// `addr` is the formatted address of the environment.
 fn ctx<'a>(addr: &'a str, of: &'a convert::Environment, stop: &'a Stop) -> RunnerCtx<'a> {
     let mut ctx = RunnerCtx::new(addr, &of.fingerprint, &of.config, stop);
     ctx.visible_dirs = &of.visible_dirs;

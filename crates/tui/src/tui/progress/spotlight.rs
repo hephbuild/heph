@@ -4,7 +4,7 @@
 //! [`BuildState`] already folds:
 //!
 //! 1. a pending approval (the view's, not the fold's: it is not an event);
-//! 2. the newest root failure — the first one, until a newer one replaces it;
+//! 2. the newest root failure;
 //! 3. a plugin asset's download that no target waits for, past a second (no
 //!    row shows it), else the longest-running target, past
 //!    [`LONG_RUNNING_THRESHOLD_MS`];
@@ -18,11 +18,12 @@
 //! something it is stuck on.
 //!
 //! Rules 3 and 4 read the front of a set kept ordered by start time as each
-//! event is folded, so a frame does constant work however many targets wait
-//! (I7). A target rules 3 and 4 picked keeps the spotlight for at least
-//! [`HOLD_MS`] unless a higher rule takes over or it stops waiting or running;
-//! the hold is decided while folding, from event times alone, so every view of
-//! one event stream — the run's own, an attached one that started late —
+//! event is folded, so a frame does constant work however many targets wait.
+//!
+//! A target that rules 3 and 4 picked keeps the spotlight for at least
+//! [`HOLD_MS`], unless a higher rule takes over or it stops waiting or running.
+//! The hold is decided while folding, from event times alone. So every view of
+//! one event stream (the run's own, or an attached one that started late)
 //! spotlights the same target at the same moment.
 
 use std::borrow::Cow;
@@ -74,8 +75,7 @@ pub(super) struct RootFailure {
 
 impl RootFailure {
     /// The spotlight's reason for a failed `ResultEnd`: its exit, its
-    /// timeout, or else its error's first line, with heph's home redacted
-    /// (I9).
+    /// timeout, or else its error's first line, with heph's home redacted.
     pub(super) fn reason(
         error: &str,
         exit_status: Option<&str>,
@@ -178,8 +178,9 @@ pub struct Spot {
     /// One glyph: `✦` approval, `✗` failure, `⧗` wait, `▶` run.
     pub icon: &'static str,
     pub style: Style,
-    /// What it is about: a target, a scratch cache or a credential. Control bytes removed. The
-    /// line shortens this, from the left, before it drops the spotlight.
+    /// What it is about: a target, a scratch cache, a credential or a
+    /// download. Control bytes removed. The line shortens this, from the left,
+    /// before it drops the spotlight.
     pub name: String,
     /// The rest: `exit 101`, `7 queued 31s`, `42s`. May be empty.
     pub detail: String,
@@ -234,10 +235,10 @@ fn front(set: &BTreeSet<(u64, String)>) -> Option<&(u64, String)> {
     set.first()
 }
 
-/// The dashboard's blocked rows read the same wait maps, in the same words:
-/// an admission wait's are `admission_wait_text`'s pieces
-/// (`AdmissionWaitWords`), a lock's name the
-/// holder's session as the spotlight does.
+/// The dashboard's blocked rows read the same wait maps, in the same words.
+/// An admission wait uses the pieces of `admission_wait_text`
+/// (`AdmissionWaitWords`). A lock wait names the holder's session, as the
+/// spotlight does.
 impl crate::tui::dashboard::Waits for BuildState {
     fn wait_words(&self, addr: &str, now_ms: u64) -> Option<crate::tui::dashboard::WaitWords> {
         use crate::tui::dashboard::WaitWords;
@@ -330,9 +331,8 @@ impl BuildState {
         })
     }
 
-    /// Rules 3 and 4 without the hold: the target whose open op started first
-    /// once it is past the long-running threshold; while nothing runs, the
-    /// oldest lock or scratch wait. Ties on start break on address.
+    /// Rules 3 and 4 without the hold. A tie between two starts goes to the
+    /// first address.
     fn spot_raw(&self, now_ms: u64) -> Option<SpotRef<'_>> {
         let i = &self.spot;
         if let Some(id) = self.dash.downloads().spot_alone(now_ms) {
@@ -715,9 +715,9 @@ mod tests {
         assert_eq!(Spot::approval("//a:g", 1).text(), "✦ //a:g");
     }
 
-    /// An admission (pool) wait never takes the spotlight, of any pool,
-    /// however long it waits and whether or not anything runs; a lock wait
-    /// that started later still shows once nothing runs.
+    /// An admission wait of any pool never takes the spotlight, however long it
+    /// lasts and whether or not anything runs. A lock wait that started later
+    /// still shows once nothing runs.
     #[test]
     fn admission_waits_never_take_the_spotlight() {
         let yielding = YieldingToData {

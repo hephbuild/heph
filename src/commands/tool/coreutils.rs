@@ -1,9 +1,9 @@
-//! `heph tool coreutils` — what the builtin toolbox contains, and what a name
+//! `heph tool coreutils`: what the builtin toolbox contains, and what a name
 //! resolves to.
 //!
-//! The builtins shadow the host's utilities on a target's `PATH`, which is the
-//! whole point and also the thing that makes a surprising build hard to
-//! explain. These subcommands are the answer to "which `cp` actually ran?".
+//! On a target's `PATH`, the builtins replace the host's utilities. That can
+//! make a surprising build hard to explain, so these subcommands answer "which
+//! `cp` ran?".
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -26,13 +26,13 @@ pub enum CoreutilsCommands {
     /// Explain what a name resolves to
     ///
     /// Says whether heph ships this utility and what the host would supply
-    /// instead — the two candidates a target's `PATH` chooses between.
+    /// instead. A target's `PATH` chooses between these two candidates.
     ///
     /// Example: `heph tool coreutils which cp`
     Which(WhichArgs),
     /// Run one builtin utility directly
     ///
-    /// The same code a target gets, without a sandbox — for checking what a
+    /// The same code a target gets, without a sandbox. Use it to check what a
     /// flag does. Its exit code becomes heph's.
     ///
     /// Example: `heph tool coreutils run cp -r src dst`
@@ -107,9 +107,8 @@ impl CoreutilsArgs {
     }
 }
 
-/// `heph tool coreutils list | head` closes the pipe under us. That is the
-/// reader saying "enough", not an error worth printing — and printing one turns
-/// a normal shell idiom into a scary line in a build log.
+/// Not an error: in `heph tool coreutils list | head`, `head` closes the pipe
+/// once it has read enough.
 fn ignore_broken_pipe(res: std::io::Result<()>) -> anyhow::Result<()> {
     match res {
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
@@ -137,7 +136,7 @@ fn list_text() -> std::io::Result<()> {
         hcoreutils::UPSTREAM,
     )?;
     writeln!(out)?;
-    // Four columns of names, so the set reads as a set rather than a scroll.
+    // Four columns of names, so that the whole set fits on a screen.
     let names: Vec<&str> = hcoreutils::APPLETS.iter().map(|a| a.name).collect();
     let width = names.iter().map(|n| n.len()).max().unwrap_or(0) + 2;
     for row in names.chunks(4) {
@@ -179,8 +178,7 @@ fn which(args: &WhichArgs) -> anyhow::Result<()> {
         None => writeln!(out, "{}: not on the host PATH", args.name)?,
     }
 
-    // The part that actually answers the question, and the part a reader
-    // cannot work out from the two lines above.
+    // Which of the two a target gets does not follow from the lines above.
     writeln!(out)?;
     if builtin {
         writeln!(
@@ -205,8 +203,8 @@ fn run(args: &RunArgs) -> anyhow::Result<()> {
     argv.extend(args.args.iter().cloned());
 
     match hcoreutils::dispatch(&args.name, argv) {
-        // The applet's exit code is the point, so it becomes ours. Nothing
-        // after this needs to run: `run` takes no lock and owns no state.
+        // The applet's exit code becomes heph's. Exiting here is safe: `run`
+        // takes no lock and owns no state.
         Some(code) => std::process::exit(code),
         None => anyhow::bail!(
             "no builtin utility named '{}' — `heph tool coreutils list` shows the {} that exist",
@@ -236,7 +234,7 @@ mod tests {
 
     #[test]
     fn list_json_names_every_applet() {
-        // The JSON shape is what an agent reads; keep it pinned.
+        // Agents read this JSON, so its shape must not change.
         let doc = json(&ListView::current());
         let mut keys: Vec<&str> = doc
             .as_object()
@@ -283,9 +281,8 @@ mod tests {
 
     #[test]
     fn which_reports_a_missing_builtin_without_erroring() {
-        // `which` answers a question; not shipping the utility is an answer,
-        // not a failure, or a script that probes it would have to swallow an
-        // exit code to read the output.
+        // "Not shipped" is an answer, not a failure. Otherwise a script would
+        // have to ignore the exit code to read the output.
         which(&WhichArgs {
             name: "definitely-not-a-builtin".to_string(),
             out: output::JsonArgs::default(),

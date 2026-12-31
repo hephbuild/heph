@@ -123,8 +123,9 @@ fn a_oneof_keeps_an_arm() {
     assert!(err.contains(says), "expected `{says}` in:\n{err}");
 }
 
-/// A value that was replaced changes each message with a field of its enum, and nothing else does
-/// but a field that was retired or put in a place: `Def` has fields that features added, too.
+/// A replaced value changes each message with a field of its enum. Apart from that, only a field that
+/// was retired, or that took the place of another, changes a message. A field that a feature added
+/// does not, and `Def` has some.
 #[test]
 fn a_value_changes_the_messages_that_hold_it() {
     let red = "COLOUR_RED = 1";
@@ -343,7 +344,7 @@ refuses! {
 }
 
 /// A key that holds `Def.terminal` holds nothing of `rows` here, so a dropped arm of it changes no
-/// key. So hangs an `Error` on a failed run.
+/// key. An `Error` is in the message of a failed run in the same way.
 #[test]
 fn keyed_may_hold_an_unset_message_that_no_key_covers() {
     let schema = with(TOY, &[("uint32 rows = 1;", "Shape rows = 1;")]);

@@ -97,14 +97,15 @@ fn a_served_object_is_called_and_ended() {
     drop(content);
     assert_eq!(artifacts.held(), 0);
 
-    // One that nobody takes, and one of a reply that nobody waits for.
+    // First nobody takes the reference of the reply, then nobody waits for the reply.
     drop(block_on(deps.result(pb::ResultRequestView::default())));
     assert_eq!(artifacts.held(), 0);
     drop(deps.result(pb::ResultRequestView::default()));
     assert_eq!(artifacts.held(), 0);
 }
 
-/// The hostile cases, sent by a peer that checks nothing.
+/// Payloads that do not fit their references, sent by a peer that checks nothing. Each row holds
+/// the positions that the payload names, the number of references, and the error.
 const MISFITS: [(&[u32], usize, What); 5] = [
     (&[0, 2], 2, What::NoReference(2)),
     (&[0, 1], 0, What::NoReference(1)),
@@ -113,7 +114,7 @@ const MISFITS: [(&[u32], usize, What); 5] = [
     (&[], 1, What::UnnamedReference(0)),
 ];
 
-/// Serves nothing, and counts as one of `Objects`.
+/// Serves nothing. [`Objects`] counts it as held while it lives.
 struct Raw {
     _held: Own,
 }
@@ -129,7 +130,7 @@ fn raw(objects: &Objects, count: usize) -> link::Refs {
 
 #[test]
 fn reference_positions_of_a_reply() {
-    /// Answers anything with these references and these bytes.
+    /// Answers every request with these bytes and this many references.
     struct Hostile(Arc<Objects>, Vec<u8>, usize);
     impl Object for Hostile {
         fn call(&self, _: u32, _: link::Request<'_>, _: link::Peer) -> link::Outcome {
@@ -155,7 +156,7 @@ fn reference_positions_of_a_reply() {
         drop(connection);
         assert_eq!(objects.held(), 0);
     }
-    // A payload that can name none: a message, and the reply of a `call`.
+    // Two replies that can name no reference: the raw bytes of `Read`, and the reply of a `call`.
     let root = Arc::new(Hostile(objects.clone(), Vec::new(), 2));
     let connection = connect(root, Arc::new(Nothing));
     let remote = line().root(connection.peer());
@@ -191,24 +192,24 @@ fn reference_positions_of_a_request() {
     }
 }
 
-/// What fails on the way of a request, one after the other. The references go with it.
+/// Each way a request can fail, one after the other. Its references end with it.
 #[test]
 fn a_failed_request_ends_its_references() {
     let objects = Objects::default();
     let refs = |count| objects.refs(&line(), count);
 
     let (connection, remote) = parser(&line(), |_, _, _| Ok(pb::ParseReply::default()));
-    // Never sent: it does not fit.
+    // Never sent, because the payload does not fit its references.
     let sent = remote.start::<Parse>((parse(1), refs(1)));
     assert_eq!(objects.held(), 0);
     block_on(sent).expect_err("a misfit");
-    // Served, and the method took none.
+    // Served, but the method took no reference.
     block_on(remote.start::<Parse>((parse(0), refs(1)))).expect("a reply");
     assert_eq!(objects.held(), 0);
     // Never polled.
     drop(remote.start::<Parse>((parse(0), refs(1))));
     assert_eq!(objects.held(), 0);
-    // An op that is started came as a call.
+    // `driver.parse` has to be started, but it arrives as a call.
     let called = connection.peer().call(2, &[], raw(&objects, 1));
     assert!(matches!(called, Err(Failure::NoSuchOp)), "{called:?}");
     assert_eq!(objects.held(), 0);
@@ -226,7 +227,7 @@ fn a_failed_request_ends_its_references() {
     assert_eq!(failed.expect_err("an error").to_string(), "a bug");
     assert_eq!(objects.held(), 0);
 
-    // Too many, for the sender and for the receiver.
+    // Too many references, first for the sender, then for the receiver.
     let few = Limits {
         references: 0,
         ..Default::default()
@@ -247,7 +248,8 @@ fn a_failed_request_ends_its_references() {
     assert_eq!(objects.held(), 0);
 }
 
-/// A kind of component whose feature is off goes, and its object with it. The next one moves up.
+/// A component whose feature is off is left out of the reply, and its object ends. The object after
+/// it moves up one position.
 #[test]
 fn a_dropped_field_ends_its_reference() {
     let objects = Arc::new(Objects::default());
@@ -274,7 +276,8 @@ fn a_dropped_field_ends_its_reference() {
     assert_eq!(objects.held(), 0);
 }
 
-/// An object that goes back to its side is that side's again, and ends once.
+/// An object that is given back to the side it came from is that side's own object again, and ends
+/// once.
 #[test]
 fn an_object_comes_back() {
     let objects = Arc::new(Objects::default());
@@ -309,10 +312,10 @@ fn an_object_comes_back() {
     assert_eq!(back.give_back(object).expect("an object"), 0);
     block_on(remote.start::<Parse>((parse(0), back))).expect("it is the same object");
 
-    // The root is no reference.
+    // The root is not a reference, so it cannot be given back.
     let root = line().root(connection.peer());
     Refs::default().give_back(root).expect_err("the root");
-    // Of another connection: not sent, and ended where it belongs.
+    // An object of another connection is not sent, and it ends on its own connection.
     let (_, mut refs) =
         block_on(remote.start::<Create>(pb::CreateRequest::default())).expect("one");
     let mut wrong = Refs::default();

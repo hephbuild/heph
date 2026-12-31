@@ -40,7 +40,7 @@ pub(crate) fn remote(
     }))
 }
 
-/// For whoever asks a source to sign in that said it can't, or whose plugin is too old to say.
+/// The error for a sign-in with a source that declares none, or whose plugin is too old to declare one.
 fn unasked(ability: Absent) -> anyhow::Error {
     anyhow::Error::msg(ability)
 }
@@ -54,7 +54,7 @@ struct Lent<'c> {
 }
 
 impl<'c> Lent<'c> {
-    /// Only a login has what `what` needs.
+    /// The context of the login. `what` needs one, so it is refused outside a login.
     fn login(self, what: &str) -> anyhow::Result<&'c dyn LoginContext> {
         let what = || what.to_owned();
         let refused = || HostRefusal::OutsideLogin { what: what() }.into();
@@ -62,22 +62,23 @@ impl<'c> Lent<'c> {
     }
 }
 
-/// What a source asked, to be answered beside its op. An error ends the op.
+/// What a source asked, which heph answers while the source's op runs. An error ends the op.
 type Question = Box<dyn for<'c> FnOnce(Lent<'c>) -> BoxFuture<'c, anyhow::Result<()>> + Send>;
 
 const OVER: &str = "a credential source asked heph after its call had ended";
 
-/// What a source may ask, for one call. The plugin may keep it for longer.
+/// What a source may ask, for one call. The plugin may keep this object for longer than the call.
 struct Asks {
     env: Arc<dyn EnvLookup>,
     asked: mpsc::UnboundedSender<Question>,
-    /// The user may end a sign-in, and a request the command that heph runs for a source.
+    /// Counts heph's cancels: the user may end a sign-in, and the end of a request stops the command
+    /// that heph runs for a source.
     stops: Stops,
 }
 
 impl Asks {
-    /// Has `answer` made where the call waits, which has the source's context. `stop` is the
-    /// plugin's wish to end this question alone, as its drop does.
+    /// Runs `answer` in the task that waits for the call, because that task has the source's context.
+    /// `stop` completes when the plugin cancels this one question. Dropping the question does the same.
     async fn ask<T, F>(&self, stop: impl Future + Send, answer: F) -> anyhow::Result<T>
     where
         T: Send + 'static,
@@ -87,10 +88,10 @@ impl Asks {
         let question: Question = Box::new(move |ctx| {
             Box::pin(async move {
                 let answer = tokio::select! {
-                    // A refusal that is there ends the op, whatever the plugin wants by now.
+                    // A refusal that is ready ends the op, even if the plugin has dropped the question.
                     biased;
                     answer = answer(ctx) => answer,
-                    // The plugin has no more use for this question: its command ends too.
+                    // The plugin has dropped this question. The command that heph runs for it ends too.
                     () = to.closed() => return Ok(()),
                 };
                 match answer {
@@ -115,7 +116,8 @@ impl Asks {
 impl source_cx::SourceCx for Asks {
     fn env(&self, request: pb::EnvRequest, _: Cx) -> anyhow::Result<pb::EnvReply> {
         let name = convert::env_request_from_pb(request)?;
-        // It is answered here and not where the call waits, so nothing else would notice.
+        // This is answered here and not where the call waits, so nothing else would notice that the call
+        // has ended.
         ensure!(!self.asked.is_closed(), OVER);
         Ok(convert::env_reply_to_pb(self.env.get(&name)))
     }
@@ -212,7 +214,7 @@ impl source_cx::SourceCx for Asks {
     }
 }
 
-/// Nothing asks a source to stop but dropping the call.
+/// A credential source in a plugin. Only dropping a call can stop it.
 struct RemoteSource {
     name: String,
     // Before `caller`, whose drop can close the connection.
@@ -222,8 +224,8 @@ struct RemoteSource {
 
 impl RemoteSource {
     /// A call at run, during which the source may ask what `ctx` answers. `start` gets the context for
-    /// its request, and the objects that go with it; `read` has the reply. An error says of which
-    /// source it is, and `during` what.
+    /// its request and the objects that go with it. `read` gets the reply. An error names the source and
+    /// what it was doing, which is `during`.
     async fn call<O: Op<Session>, T>(
         &self,
         during: &str,
@@ -242,7 +244,8 @@ impl RemoteSource {
             })
     }
 
-    /// The reply of a call that begins with `start`, once heph has answered from `ctx` what it asks.
+    /// The reply of a call that begins with `start`. While it waits, heph answers the source's questions
+    /// from `ctx`.
     async fn replied<O: Op<Session>>(
         &self,
         ctx: Lent<'_>,
@@ -270,7 +273,7 @@ impl RemoteSource {
         let mut open = FuturesUnordered::<BoxFuture<'_, anyhow::Result<()>>>::new();
         loop {
             tokio::select! {
-                // A refusal wins over a reply that is there at the same time.
+                // A refusal wins over a reply that is ready at the same time.
                 biased;
                 Some(answered) = open.next() => answered?,
                 Some(question) = questions.recv() => open.push(question(ctx)),
@@ -279,11 +282,11 @@ impl RemoteSource {
         }
     }
 
-    /// What became of a call at `stage`, also of one that heph could not make. heph `stopped` it if it
-    /// answered a question of the source's with a cancel.
+    /// The result of a call at `stage`, including a call that heph could not make. `stopped` says that
+    /// heph answered a question of the source with a cancel.
     fn done<T>(&self, stage: Stage, stopped: bool, answer: anyhow::Result<T>) -> anyhow::Result<T> {
         answer.map_err(|why| {
-            // heph's own word, which is none of the plugin's failures.
+            // This is heph's own refusal, and not a failure of the plugin.
             if hcore::hmemoizer::find::<HostRefusal>(&why).is_some() {
                 return why;
             }
@@ -307,7 +310,7 @@ impl CredentialSource for RemoteSource {
             let request = convert::yields_request_to_pb(config, kinds)?;
             convert::yields_reply_from_pb(self.handle.yields(request).await?)
         };
-        // It has nothing to ask with.
+        // Never stopped by heph: in this call the source has no object to ask heph through.
         self.done(Stage::Parse, false, asked.await)
     }
 
@@ -337,8 +340,8 @@ impl CredentialSource for RemoteSource {
         self.call("acquire", outside_login(ctx), start, read).await
     }
 
-    /// Also there if nobody knows whether the source signs in, since the connection has no word for it:
-    /// whoever asks for it anyway is told what to upgrade.
+    /// Also returned when the connection lacks the feature, so that heph can't know whether the source
+    /// signs in. A caller that then uses it gets an error that says what to upgrade.
     fn sign_in(&self) -> Option<&dyn SignIn> {
         let connection = self.caller.open.line();
         let unknown = !connection.features().has(&CREDENTIAL_SOURCE_SIGN_IN);
@@ -354,7 +357,8 @@ impl CredentialSource for RemoteSource {
 }
 
 impl RemoteSource {
-    /// Asks for what [`CredentialSource::sign_in_decl`] gives, whether or not the source can say it.
+    /// Asks for what [`CredentialSource::sign_in_decl`] returns. This fails if the source lacks the
+    /// ability to say it.
     async fn declared(&self, config: &serde_json::Value) -> anyhow::Result<Option<SignInDecl>> {
         let asked = async {
             let request = convert::describe_sign_in_request_to_pb(config)?;
@@ -365,7 +369,7 @@ impl RemoteSource {
                 .await?;
             Ok(convert::describe_sign_in_reply_from_pb(reply))
         };
-        // It has nothing to ask with.
+        // Never stopped by heph: in this call the source has no object to ask heph through.
         self.done(Stage::Parse, false, asked.await)
     }
 }
@@ -451,8 +455,7 @@ mod tests {
         }
     }
 
-    /// A plugin may say that it has no more use for a question before it drops it. heph's own SDK
-    /// only drops.
+    /// A plugin may cancel a question before it drops it. heph's own SDK only drops questions.
     #[tokio::test]
     async fn a_question_that_is_cancelled_ends_with_its_work() {
         let (asked, mut questions) = mpsc::unbounded_channel();
@@ -468,7 +471,7 @@ mod tests {
                 std::future::pending().await
             })
         });
-        // It ends although its work never does.
+        // The question ends although its work never does.
         let answered = async {
             let question = questions.recv().await.expect("a question");
             question(outside_login(&Nothing)).await
@@ -479,7 +482,8 @@ mod tests {
         assert!(!heard.stopped(), "it was the plugin's own cancel");
     }
 
-    /// heph's own SDK gives a source nothing to ask this with. Another plugin may ask it anyway.
+    /// Outside a login, heph's own SDK gives a source no way to ask this. A plugin that does not use the
+    /// SDK may ask it anyway.
     #[tokio::test]
     async fn the_terminal_and_a_choice_are_refused_outside_a_login() {
         for what in ["run_interactive", "choose"] {

@@ -8,9 +8,9 @@ publish = false
 workspace = true
 
 # Deliberately NO dependency on `heph` or any workspace crate: this suite drives
-# the shipped artifacts as a child process. Linking them would defeat the point
-# (and would test *this* build rather than the one CI publishes). Anything that
-# can be proven in-process belongs in `crates/e2e`.
+# the shipped artifacts as a child process. A linked crate would test *this*
+# build, not the one CI publishes. Anything that can be proven in-process
+# belongs in `crates/e2e`.
 [dev-dependencies]
 anyhow = "1"
 tempfile = "3"
@@ -22,8 +22,8 @@ zstd = "0.14"
 # `wasm_plugin`: makes a binary module of a text one.
 wat = "1"
 # Real PTY + terminal emulator: the interactive TUI only engages when stderr is
-# a terminal, and its output is escape sequences — asserting on cells of a
-# parsed screen is the only way to test it that isn't asserting on raw bytes.
+# a terminal, and its output is escape sequences. The tests assert on the cells
+# of a parsed screen, never on raw bytes.
 portable-pty = "0.9"
 vt100 = "0.18"
 # Signals sent at heph's pid, and whether a tool's pid is still alive.

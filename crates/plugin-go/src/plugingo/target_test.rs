@@ -26,16 +26,15 @@ pub struct TestEnv {
     /// `runner.json`, so a package's tests execute inside a described
     /// environment (a devenv shell, a container) rather than on the bare host.
     ///
-    /// Reaches the generated target as the exec driver's own `runner` field —
-    /// which is why `runner` lives on that driver rather than in a Go-specific
-    /// mechanism. It is a hashed dependency there, so changing the environment
-    /// re-keys the test.
+    /// It reaches the generated target as the exec driver's own `runner` field.
+    /// It is a hashed dependency there, so changing the environment re-keys the
+    /// test.
     pub runner: Option<String>,
     /// What the run target reserves from the engine's pools, as the
     /// `resources` value of `target()`: the applicable states merged per pool,
-    /// shallow to deep. Raw here; the provider checks its shape with
-    /// [`hplugin::driver::Resources::from_value`] against the run target's
-    /// addr before it reaches a spec, and exec's `parse` moves it onto the def,
+    /// shallow to deep. The value is raw here. The provider checks its shape
+    /// with [`hplugin::driver::Resources::from_value`] against the run target's
+    /// addr before it reaches a spec. Exec's `parse` then moves it onto the def,
     /// where no hash sees it. Only the run targets carry it: compiles, links and
     /// `build_test` keep the default.
     pub resources: Option<Value>,
@@ -187,23 +186,23 @@ pub fn build_testmain_lib_spec(
 /// Link the test binary with `go tool link`.
 ///
 /// Depends on the testmain lib (as main package) plus a flat list of lib
-/// archives — one per importpath needed by the link. Caller is responsible
-/// for constructing `all_libs` so each importpath appears exactly once.
+/// archives, one per importpath needed by the link. The caller must build
+/// `all_libs` so that each importpath appears exactly once.
 ///
-/// Internal vs xtest are linked as SEPARATE binaries (heph-legacy mirror) so
-/// each importcfg is constraint-free:
+/// The internal tests and the xtests are linked as two separate binaries, so
+/// that one importcfg never needs two archives of the same package:
 /// - internal bin: P → build_test_lib, transitive(P.imports ∪ P.test_imports) → build_lib
 /// - xtest bin:    P → build_test_lib when P has in-package tests and nothing
 ///   the xtest imports imports P, else build_lib; P_test → build_xtest_lib,
 ///   transitive(P.xtest_imports ∪ P.imports, ∪ P.test_imports with the test
 ///   lib) → build_lib
 ///
-/// Mixing both in one bin requires per-test recompile of every transitive
-/// importer of P (Option X) — much higher cache pressure. The split avoids
-/// it because Go itself rejects internal-test cycles (so internal bin can't
-/// have a transitive importer of P), and an xtest that does reach an importer
-/// of P compiles against P=normal (so the xtest cycle stays
-/// fingerprint-consistent). See `Provider::xtest_p_lib_name`.
+/// One binary for both would need every transitive importer of P compiled again
+/// for each test, which fills the cache. Two binaries avoid that:
+/// - Go itself rejects internal-test cycles, so the internal binary has no
+///   transitive importer of P.
+/// - An xtest that reaches an importer of P compiles against the normal P, so
+///   the fingerprints of P agree. See `Provider::xtest_p_lib_name`.
 ///
 /// Output: `test_binary`
 pub fn build_test_spec(
@@ -213,14 +212,15 @@ pub fn build_test_spec(
     all_libs: &[(String, Addr)],
     go_version: &str,
 ) -> TargetSpec {
-    // The buildmode must match what the archives were compiled under; a race
-    // build on linux already had it forced to `exe` at variant resolution
+    // The buildmode must match what the archives were compiled under. For a
+    // race build on linux, variant resolution already forced it to `exe`
     // (`BuildMode::for_race`). `-race` links the TSan runtime out of
-    // `runtime/race.a`, which the caller put in `all_libs`. The test link
-    // takes the variant's ldflags only, as they are: `link` state is a
-    // binary's. In the debug tree they already end with `-s=false -w=false`
-    // (`Factors::apply_debug_tree`, applied at variant resolution), so the
-    // binary `test_debug` runs under delve keeps its DWARF.
+    // `runtime/race.a`, which the caller put in `all_libs`.
+    //
+    // The test link takes only the variant's ldflags, unchanged: `link` state
+    // is for a binary. In the debug tree they already end with
+    // `-s=false -w=false` (`Factors::apply_debug_tree`, applied at variant
+    // resolution), so the binary `test_debug` runs under delve keeps its DWARF.
     build_link_spec(LinkParams {
         addr,
         factors,
@@ -249,9 +249,9 @@ pub fn test_spec_from(addr: Addr, base: &TestRunBase<'_>, race: bool) -> TargetS
     config.insert("out".to_string(), Value::Map(HashMap::new()));
     base.insert_env(&mut config);
     let test_env = base.test_env;
-    // Omitted when unset, like every other key here: an always-present field
-    // would change the spec — and so the cache fingerprint — of every existing
-    // test target in every workspace, for a feature nobody enabled.
+    // Omitted when unset, like every other key here. A field that is always
+    // present would change the spec, and so the cache key, of every test target
+    // that has no runner.
     if let Some(runner) = &test_env.runner {
         config.insert("runner".to_string(), Value::String(runner.clone()));
     }
@@ -262,11 +262,11 @@ pub fn test_spec_from(addr: Addr, base: &TestRunBase<'_>, race: bool) -> TargetS
         );
     }
 
-    // A race target deliberately does NOT carry the generic `test`/`go-test`
+    // A race target deliberately does not carry the generic `test`/`go-test`
     // labels. A race build is several times slower to produce and to run, so
-    // `heph run 'label(test)'` (and CI built on it) must keep meaning the
-    // ordinary suite; opting in is `label(test-race)`. Both are still reachable
-    // together as `label(test) || label(test-race)`.
+    // `heph run 'label(test)'` (and CI built on it) must select only the
+    // ordinary suite. `label(test-race)` selects the race tests, and
+    // `label(test) || label(test-race)` selects both.
     let labels = listed::owned(if race {
         listed::TEST_RACE
     } else {
@@ -285,7 +285,7 @@ pub fn test_spec_from(addr: Addr, base: &TestRunBase<'_>, race: bool) -> TargetS
 /// What every runner of one test binary is built from: the cached `test` /
 /// `xtest` that CI runs, and the entrypoint families over the same binary
 /// ([`crate::plugingo::target_attached`]). Both take their driver, deps and env from
-/// here, so an entrypoint cannot drift from the target it stands in for (E3).
+/// here, so an entrypoint cannot drift from the target it stands in for.
 #[derive(Debug)]
 pub struct TestRunBase<'a> {
     /// `build_test` / `build_xtest`: its `test_binary` is staged next to the
@@ -324,12 +324,16 @@ impl TestRunBase<'_> {
     /// The `run` of a command of `words`, and the `env` entries it needs.
     ///
     /// Under exec, a literal argv: no shell reads it, and exec appends the
-    /// caller's args itself. Under bash, the package's `pre_run` lines, then
-    /// one line: a [`Word::Fixed`] single-quoted when it is not a plain word,
-    /// a [`Word::Param`] as `"$<var>"` with its text moved into `env` under
-    /// `var`, and `"$@"` last when the caller's args are passed on. A param's
-    /// value is substituted by the engine after the spec is built, so quoting
-    /// it here would quote the reference, not the value: a value holding a
+    /// caller's args itself.
+    ///
+    /// Under bash, the package's `pre_run` lines, then one line that holds:
+    /// - a [`Word::Fixed`], single-quoted when it is not a plain word;
+    /// - a [`Word::Param`] as `"$<var>"`, with its text moved into `env` under
+    ///   `var`;
+    /// - `"$@"` last, when the caller's args are passed on.
+    ///
+    /// The engine substitutes a param's value after the spec is built. Quoting
+    /// it here would quote the reference, not the value, and a value holding a
     /// `'` would close the quote in the caller's shell. Read from the
     /// environment, it is one word whatever it holds.
     pub(crate) fn command(
@@ -386,8 +390,7 @@ impl TestRunBase<'_> {
     }
 
     /// The package-scoped test env from provider_state. An empty knob is
-    /// omitted, keeping the spec minimal so cache fingerprints are unchanged
-    /// for the common case.
+    /// omitted, so a package that sets none keeps its cache key.
     pub fn insert_env(&self, config: &mut HashMap<String, Value>) {
         let test_env = self.test_env;
         if !test_env.env.is_empty() {
@@ -413,8 +416,8 @@ impl TestRunBase<'_> {
     /// The same env for an entrypoint, which runs in the caller's environment
     /// and is never hashed: `env` with `runtime_env` laid over it, in one
     /// `env`. `pass_env` and `runtime_pass_env` are dropped, since the caller's
-    /// whole environment is already there (E3); exec refuses both on an
-    /// entrypoint, as it does `runtime_env`, `runner` and `resources`.
+    /// whole environment is already there. Exec refuses both on an entrypoint,
+    /// as it does `runtime_env`, `runner` and `resources`.
     ///
     /// `command_env`, what [`Self::command`] moved out of a bash line, is laid
     /// over both, so a package's env cannot replace a param's value.
@@ -786,8 +789,8 @@ mod tests {
     }
 
     // The test binary links from the same archives as the `build` binary, so its
-    // buildmode must track the variant too — a `pie` link over `exe`-compiled
-    // archives (or the reverse) is a link failure, not a slower test.
+    // buildmode must follow the variant too. A `pie` link over `exe`-compiled
+    // archives, or the reverse, fails.
     #[test]
     fn test_build_test_spec_link_follows_the_variant_buildmode() {
         let testmain_lib = mk_addr("pkg", "build_testmain_lib");
@@ -835,10 +838,10 @@ mod tests {
         assert_eq!(cfg_strs(&spec, "flags"), ["-X", "main.v=1"]);
     }
 
-    // `:test`'s link takes a stripping variant's ldflags as they are, as it
-    // did before the debug tree: overriding `-s`/`-w` there would move the key
-    // of every ordinary test link under such a variant. Only the debug tree
-    // keeps DWARF, at variant resolution (`Factors::apply_debug_tree`).
+    // `:test`'s link takes a stripping variant's ldflags as they are.
+    // Overriding `-s`/`-w` there would move the key of every ordinary test link
+    // under such a variant. Only the debug tree keeps DWARF, at variant
+    // resolution (`Factors::apply_debug_tree`).
     #[test]
     fn test_build_test_spec_link_keeps_a_stripping_variants_ldflags() {
         let spec = build_test_spec(
@@ -878,8 +881,8 @@ mod tests {
 
     #[test]
     fn test_build_test_lib_spec_carries_go_version() {
-        // CGO/GOTOOLCHAIN are pinned inside the go_compile driver now; cache
-        // correctness rides on the hashed go_version in the spec.
+        // The go_compile driver pins CGO/GOTOOLCHAIN itself, so the go_version
+        // hashed from the spec is what separates the cache entries.
         let spec = build_test_lib_spec(
             mk_addr("pkg", "build_test_lib"),
             "example.com/pkg",
@@ -1198,8 +1201,7 @@ mod tests {
     }
 
     /// The runner reaches the generated target as the exec driver's own
-    /// `runner` field. That is the whole reason `runner` lives on that driver:
-    /// the Go side is a pass-through, and gets the hashing for free.
+    /// `runner` field, and that driver hashes it.
     #[test]
     fn test_test_spec_passes_the_runner_through() {
         let test_env = TestEnv {
@@ -1219,9 +1221,8 @@ mod tests {
         );
     }
 
-    /// Omitted when unset. An always-present key would change the spec — and so
-    /// the cache fingerprint — of every existing test target in every
-    /// workspace, for a feature nobody enabled.
+    /// A key that is always present would change the spec, and so the cache key,
+    /// of every test target that has no runner.
     #[test]
     fn test_test_spec_omits_the_runner_when_unset() {
         let spec = test_spec(
@@ -1308,13 +1309,12 @@ mod tests {
         }
     }
 
-    // The linux "race cannot be PIE" override is applied once, at variant
-    // resolution, so this link just spells out whatever buildmode it is
-    // handed. It is tested where the decision is made — `BuildMode::for_race`,
-    // and `variant::resolve` for the integration.
+    // On linux a race binary cannot be PIE. Variant resolution applies that
+    // override once, so this link takes the buildmode it is given. The tests of
+    // `BuildMode::for_race` and `variant::resolve` cover the override.
 
-    /// darwin supports pie+race, so a variant that asked for `pie` keeps it —
-    /// the override is linux-only, not "race means exe".
+    /// darwin supports pie+race, so a variant that asked for `pie` keeps it.
+    /// The override to `exe` is for linux only.
     #[test]
     fn darwin_race_link_keeps_a_requested_pie() {
         let factors = Factors {
@@ -1326,8 +1326,7 @@ mod tests {
         assert!(cfg_bool(&spec, "race"));
     }
 
-    /// And a race build still honours the default (`exe`) rather than forcing
-    /// anything of its own — on darwin as much as on linux.
+    /// A race build keeps the default buildmode (`exe`), on darwin and on linux.
     #[test]
     fn race_link_honours_the_default_buildmode() {
         for goos in ["linux", "darwin"] {
@@ -1353,9 +1352,9 @@ mod tests {
         assert_ne!(hash(&race_factors("linux")).await, hash(&plain).await);
     }
 
-    /// A race run target is labelled apart from the ordinary suite. `label(test)`
-    /// must keep meaning "the fast tests" — a race build is several times slower
-    /// to produce and to run, so `//...` must not silently double every test.
+    /// A race run target does not carry the labels of the ordinary suite. A race
+    /// build is several times slower to produce and to run, so `label(test)`
+    /// must not select it.
     #[test]
     fn race_test_spec_is_labelled_separately() {
         let racy = test_spec(

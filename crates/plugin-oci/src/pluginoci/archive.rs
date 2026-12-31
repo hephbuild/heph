@@ -1,13 +1,13 @@
 //! Reading and writing OCI image layouts, in a tar or on disk.
 //!
-//! [`oci_client`] speaks the registry protocol and nothing else — it has no idea
-//! what an `oci-archive` is. This module is the other half: it turns the bytes
-//! `docker_build` produced into the `(manifest, config, layers)` triples a push
-//! needs, and turns what a pull fetched back into a layout on disk.
+//! [`oci_client`] speaks only the registry protocol and does not know what an
+//! `oci-archive` is. This module turns the bytes `docker_build` produced into the
+//! `(manifest, config, layers)` triples a push needs, and turns what a pull
+//! fetched back into a layout on disk.
 //!
 //! Everything here is content-addressed by the digests already in the manifest,
-//! so nothing re-hashes a layer that a registry or a builder already named —
-//! except where a digest is *verified*, which is called out where it happens.
+//! so nothing re-hashes a layer that a registry or a builder already named. The
+//! exception is where a digest is *verified*, and a comment there says so.
 
 use anyhow::Context as _;
 use oci_client::manifest::{ImageIndexEntry, OciImageIndex, OciImageManifest, Platform};
@@ -16,13 +16,11 @@ use std::path::Path;
 
 /// An OCI layout: the index, plus where to find every blob by digest.
 ///
-/// Deliberately *not* the blobs themselves. Reading a layout used to slurp
-/// every blob into a `HashMap<String, Vec<u8>>`, which put a whole image —
-/// often a whole base image on top of it — in memory once per concurrent
-/// target. Layers stay where they are: on disk in a layout directory, or at a
-/// known offset inside an `oci-archive`, which is a tar and therefore
-/// seekable. Only manifests, indexes and configs are ever read, and those are
-/// kilobytes.
+/// Deliberately *not* the blobs themselves: they would put a whole image, and
+/// often a whole base image too, in memory once per concurrent target. Layers
+/// stay where they are: on disk in a layout directory, or at a known offset
+/// inside an `oci-archive`, which is a tar and therefore seekable. Only
+/// manifests, indexes and configs are ever read, and those are kilobytes.
 #[derive(Debug)]
 pub(crate) struct Layout {
     pub index: OciImageIndex,
@@ -46,9 +44,9 @@ impl Layout {
     }
 
     /// An `oci-archive` is a tar, so every blob is already a contiguous range of
-    /// a file on disk. `raw_file_position` is where the entry's data starts —
-    /// recording that instead of reading it is what keeps a multi-gigabyte image
-    /// out of memory. `index.json` is the one entry actually read here.
+    /// a file on disk. `raw_file_position` is where the entry's data starts.
+    /// Recording that instead of reading the data keeps a multi-gigabyte image
+    /// out of memory. `index.json` is the one entry read here.
     fn read_tar(path: &Path) -> anyhow::Result<Self> {
         let file = std::fs::File::open(path).with_context(|| format!("open archive {path:?}"))?;
         let mut ar = tar::Archive::new(file);
@@ -116,9 +114,9 @@ impl Layout {
     /// Every image manifest in the layout, paired with the platform the index
     /// filed it under. A single-image layout yields one entry with no platform.
     ///
-    /// The platform comes back here rather than being looked up later because a
-    /// buildx multi-platform image nests one index inside another and records
-    /// the platform on the *inner* entry — the only place it exists.
+    /// The platform is returned here rather than looked up later. A buildx
+    /// multi-platform image nests one index inside another and records the
+    /// platform only on the *inner* entry.
     pub(crate) fn manifests(
         &self,
     ) -> anyhow::Result<
@@ -155,15 +153,15 @@ impl Layout {
         Ok(out)
     }
 
-    /// Where a blob lives. Cheap — nothing is read.
+    /// Where a blob is. Reads nothing.
     pub(crate) fn blob(&self, digest: &str) -> anyhow::Result<&Blob> {
         self.blobs
             .get(digest)
             .with_context(|| format!("blob {digest} is referenced but not in the layout"))
     }
 
-    /// A blob's bytes. Only for manifests, indexes and configs — a layer goes
-    /// through [`Blob::reader`], which is the whole point of the split.
+    /// A blob's bytes. Only for manifests, indexes and configs. A layer goes
+    /// through [`Blob::reader`], so that it is never in memory whole.
     pub(crate) fn blob_bytes(&self, digest: &str) -> anyhow::Result<Vec<u8>> {
         let mut buf = Vec::new();
         self.blob(digest)?
@@ -178,16 +176,16 @@ impl Layout {
 /// be copied without ever holding it.
 ///
 /// Manifests, indexes and configs are kilobytes and stay [`Blob::Bytes`]. A
-/// layer is not: `oci_image` builds one per `oci_layer` dep and a single layer
-/// can be most of an image, so it travels as [`Blob::File`] and is streamed at
-/// write time. Reading one into a `Vec<u8>` would put the whole image in memory
-/// once per concurrent image target.
+/// single layer can be most of an image, and `oci_image` builds one per
+/// `oci_layer` dep. So a layer is a [`Blob::File`], streamed at write time.
+/// Reading layers into a `Vec<u8>` would put the whole image in memory once per
+/// concurrent image target.
 #[derive(Debug, Clone)]
 pub(crate) enum Blob {
     Bytes(Vec<u8>),
     File(std::path::PathBuf),
-    /// A byte range inside a file — an `oci-archive`'s blobs, which are already
-    /// contiguous in a tar and need no extraction to read.
+    /// A byte range inside a file. An `oci-archive`'s blobs are contiguous in
+    /// the tar, so they need no extraction to read.
     FileRange {
         path: std::path::PathBuf,
         offset: u64,
@@ -225,7 +223,7 @@ impl Blob {
 }
 
 /// The blobs of a layout, keyed by digest. `BTreeMap` rather than `HashMap`
-/// because the write order is the archive's bytes.
+/// because the write order decides the archive's bytes.
 pub(crate) type Blobs = std::collections::BTreeMap<String, Blob>;
 
 /// The image index heph writes: schema 2, the OCI index media type, the
@@ -269,12 +267,11 @@ fn blob_digest_of(name: &str) -> Option<String> {
 ///
 /// buildx resolves `--build-context name=oci-layout://<dir>` by looking for a
 /// tag: without `org.opencontainers.image.ref.name` it reports "could not be
-/// resolved: failed to resolve digest" and the `FROM name` fails. skopeo used to
-/// supply this implicitly through `oci:<dir>:latest`.
+/// resolved: failed to resolve digest" and the `FROM name` fails.
 ///
-/// A single image is annotated in place. Several are wrapped in one index —
-/// buildx's own shape for a multi-platform image — so the tag names the *set*
-/// and the per-platform entries keep their platforms.
+/// A single image is annotated in place. Several are wrapped in one index, as
+/// buildx does for a multi-platform image, so the tag names the *set* and the
+/// per-platform entries keep their platforms.
 fn tagged_index(index: &OciImageIndex, blobs: &mut Blobs) -> anyhow::Result<OciImageIndex> {
     const REF_NAME: &str = "org.opencontainers.image.ref.name";
     let mut annotations = std::collections::BTreeMap::new();
@@ -311,8 +308,8 @@ fn tagged_index(index: &OciImageIndex, blobs: &mut Blobs) -> anyhow::Result<OciI
 }
 
 /// Write a layout to `dir` in the on-disk OCI layout shape (`oci-layout`,
-/// `index.json`, `blobs/<algo>/<hex>`) — what `oci_pull(layout = True)` produces
-/// and what `docker_build`'s `bases` consumes.
+/// `index.json`, `blobs/<algo>/<hex>`). `oci_pull(layout = True)` produces this
+/// shape and `docker_build`'s `bases` consumes it.
 pub(crate) fn write_layout_dir_blobs(
     dir: &Path,
     index: &OciImageIndex,
@@ -335,10 +332,10 @@ pub(crate) fn write_layout_dir_blobs(
         }
         // Written beside the final name and renamed, never in place: a blob's
         // *name* asserts its digest, and nothing here or in `Layout::read` ever
-        // re-hashes one. A write interrupted by Ctrl-C or a full disk would
-        // otherwise leave a truncated file whose name claims a digest it does
-        // not have — served from the cache forever, and rejected only at the far
-        // end of a registry push.
+        // re-hashes one. Otherwise a write interrupted by Ctrl-C or a full disk
+        // would leave a truncated file whose name claims a digest it does not
+        // have. The cache would serve it forever, and only a registry would
+        // reject it, at the end of a push.
         let tmp = path.with_extension("partial");
         let mut src = blob.reader()?;
         let mut dst =
@@ -401,7 +398,8 @@ fn append<W: std::io::Write>(
     Ok(())
 }
 
-/// [`append`] for a blob that may still be on disk — streamed, never buffered.
+/// [`append`] for a blob that may still be on disk. It is streamed, never
+/// buffered.
 fn append_blob<W: std::io::Write>(
     ar: &mut tar::Builder<W>,
     name: &str,
@@ -440,15 +438,15 @@ pub(crate) fn sha256_digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
-/// Write one image out of an OCI layout as a docker-format archive — the shape
+/// Write one image out of an OCI layout as a docker-format archive, the shape
 /// `docker load` accepts on every daemon, including those without the
 /// containerd image store.
 ///
-/// This is what `buildx --output type=docker` itself emits, and copying that
-/// exactly is the point: a *hybrid*. The OCI layout is written unchanged, and a
-/// `manifest.json` is added beside it naming the config and layers by their
-/// `blobs/sha256/<hex>` paths. Layers stay gzipped — the daemon reads them as
-/// they are, so there is nothing to inflate and no digest to recompute.
+/// The archive is the same *hybrid* that `buildx --output type=docker` emits. It
+/// is an OCI layout with the blobs unchanged, and a `manifest.json` beside it that
+/// names the config and layers by their `blobs/sha256/<hex>` paths. Layers stay
+/// gzipped: the daemon reads them as they are, so there is nothing to inflate and
+/// no digest to recompute.
 ///
 /// A single instance, not the whole index: a daemon tag holds one image.
 pub(crate) fn write_docker_archive(
@@ -458,7 +456,7 @@ pub(crate) fn write_docker_archive(
     manifest_digest: &str,
     repo_tag: &str,
 ) -> anyhow::Result<()> {
-    // Only the blobs this instance needs — a multi-arch layout would otherwise
+    // Only the blobs this instance needs. A multi-arch layout would otherwise
     // carry every architecture's layers into a tag that holds one image.
     let mut blobs = Blobs::new();
     let manifest_bytes = layout.blob_bytes(manifest_digest)?;
@@ -525,8 +523,8 @@ mod tests {
         assert_eq!(blob_digest_of("blobs/sha256/a/b"), None);
     }
 
-    /// A tar written twice from the same layout must be byte-identical: it is a
-    /// cached artifact, so a wall-clock mtime or map iteration order leaking in
+    /// A tar written twice from the same layout must be byte-identical. It is a
+    /// cached artifact, so a wall-clock mtime or a map's iteration order in it
     /// would make one image hash two ways.
     #[test]
     fn archives_are_reproducible() {
@@ -592,7 +590,7 @@ mod tests {
         let manifests = read.manifests().expect("manifests");
         assert_eq!(manifests.len(), 1, "one image in, one image out");
 
-        // The same layout as a directory reads identically — `bases` consumes
+        // The same layout as a directory reads identically: `bases` consumes
         // that shape and a push must accept either.
         let as_dir = dir.path().join("layout");
         write_layout_dir_blobs(&as_dir, &index, &blobs).expect("write dir");
@@ -606,12 +604,9 @@ mod tests {
         );
     }
 
-    /// Reading a layout must not read its layers.
-    ///
-    /// This is the property, not an optimization: `Layout::read` used to slurp
-    /// every blob into a `HashMap<String, Vec<u8>>`, so a push, a load or an
-    /// image build held a whole image — plus a whole base image — in memory,
-    /// once per concurrent target. A layer now comes back as a *location*.
+    /// Reading a layout must not read its layers: each comes back as a
+    /// *location*. Otherwise a push, a load or an image build holds a whole
+    /// image, plus a whole base image, in memory, once per concurrent target.
     #[test]
     fn reading_a_layout_locates_its_blobs_without_reading_them() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -653,8 +648,8 @@ mod tests {
         );
         assert_eq!(read.blob_bytes(&layer_digest).expect("bytes"), layer);
 
-        // And a blob located in one layout can be written into another without
-        // ever being read — the path `oci_image` takes for a base's layers.
+        // A blob located in one layout can be written into another without being
+        // held in memory. `oci_image` does this for a base's layers.
         let copied = dir.path().join("copy.tar");
         write_layout_tar_blobs(
             &copied,
@@ -672,8 +667,8 @@ mod tests {
     }
 
     /// A docker-format archive has no `index.json`. The error has to name the
-    /// fix, because `format` is restated on the producer and the consumer and
-    /// this is exactly where a mismatch surfaces.
+    /// fix: `format` is written on both the producer and the consumer, and a
+    /// mismatch between them shows up here.
     #[test]
     fn a_non_layout_archive_says_so() {
         let dir = tempfile::tempdir().expect("tempdir");

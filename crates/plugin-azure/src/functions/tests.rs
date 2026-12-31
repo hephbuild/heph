@@ -25,9 +25,8 @@ fn expand(name: &str, named: &[(&str, Value)]) -> anyhow::Result<serde_json::Val
     call(&def(name), named).map(|v| canonical(&v))
 }
 
-/// Moved here from `heph.auth.azure_workload` (G7), unchanged but for the
-/// name: the token in a file named by `AZURE_FEDERATED_TOKEN_FILE`, and the
-/// identity it is federated to.
+/// The presentation is the token in a file named by
+/// `AZURE_FEDERATED_TOKEN_FILE`, and the identity it is federated to.
 #[test]
 fn workload_presents_the_token_file_and_the_ids() -> anyhow::Result<()> {
     let got = expand(

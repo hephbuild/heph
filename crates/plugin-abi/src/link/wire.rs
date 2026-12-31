@@ -98,10 +98,10 @@ pub enum End {
 
 /// One end of one connection.
 ///
-/// It is never freed: heph's must stay callable until the process exits
-/// (rule "Threads, lifetime, failure"), and for the plugin's it means that a
-/// thread of the plugin that is late cannot use freed memory. What it holds is
-/// dropped at the close.
+/// It is never freed. heph's end must stay callable until the process exits
+/// (the header's rule "Threads, lifetime, failure"). At the plugin's end, a
+/// thread of the plugin that runs after the close cannot use freed memory. What
+/// it holds is dropped at the close.
 pub struct Conn {
     pub(super) table: Table,
     transport: OnceLock<Box<dyn Transport>>,
@@ -215,8 +215,8 @@ impl Conn {
     /// References are void from here on, and pending futures are woken.
     pub fn close(&self) {
         let _scope = Scope::Short.enter(self);
-        // First the table: whoever is told `GONE` a little early leaves its
-        // references to the close, which is right behind.
+        // First the table: a call that gets `GONE` before the transport is closed
+        // leaves its references to that close, which follows at once.
         let Ended { objects, wakers } = self.table.close();
         if let (End::Heph, Some(transport)) = (self.end, self.transport.get()) {
             transport.close();
@@ -288,7 +288,7 @@ impl Conn {
     /// afterwards, or is ended.
     fn import(&'static self, objs: &[u64]) -> Result<Refs, Miss> {
         let mut failed = None;
-        // All of them, also behind a bad one.
+        // All of them, also those after a bad one.
         let refs = objs
             .iter()
             .filter_map(|&entry| {
@@ -314,7 +314,7 @@ impl Conn {
         let ours = |entry: &Option<Ref>| match entry {
             Some(Ref::Local(_)) => true,
             Some(Ref::Remote(remote)) => std::ptr::eq(remote.conn, self),
-            // Leaving it out would move the ones behind it.
+            // Leaving it out would move the ones after it.
             None => false,
         };
         if !refs.0.iter().all(ours) {
@@ -366,8 +366,8 @@ impl Conn {
         self.call_unchecked(id, op, data, refs)
     }
 
-    /// [`call`](Self::call) for a relay, which cannot know whether the op is a one-way one: that may be
-    /// sent from anywhere.
+    /// [`call`](Self::call) without the check of where it is called from. A relay cannot know whether the
+    /// op is one-way, and a one-way op may be sent from anywhere.
     pub(super) fn call_unchecked(
         &'static self,
         id: u64,

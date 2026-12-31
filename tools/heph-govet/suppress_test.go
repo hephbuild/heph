@@ -1,7 +1,7 @@
 package main
 
-// Spec D17/A16/A17/D21 rows: the report's suppression records, one per
-// reason, and the per-reason sample cap.
+// The report's suppression records: one test case per reason, and the cap on
+// each reason's sample.
 
 import (
 	"fmt"
@@ -89,7 +89,7 @@ func show(k *suppressedKind) string {
 	return fmt.Sprintf("%+v", *k)
 }
 
-// A16: each reason keeps at most suppressedSampleCap records; `count` is
+// Each reason keeps at most suppressedSampleCap records; `count` is
 // every finding and `omitted` the findings the sample does not show.
 // Aggregated reasons cap files, not findings.
 func TestSuppressionRecordsAreCapped(t *testing.T) {
@@ -121,7 +121,7 @@ func TestSuppressionRecordsAreCapped(t *testing.T) {
 	}
 }
 
-// D21/I3: the NolintFilter fields nolintDirective reads, pinned with their types.
+// The NolintFilter fields that nolintDirective reads, pinned with their types.
 func TestNolintFieldsArePinned(t *testing.T) {
 	nf := reflect.TypeFor[processors.NolintFilter]()
 	cache, ok := nf.FieldByName("fileCache")
@@ -146,14 +146,14 @@ func TestNolintFieldsArePinned(t *testing.T) {
 		"originalRange *processors.ignoredRange",
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("ignoredRange's fields changed (D21): nolintDirective needs review\ngot  %q\nwant %q", got, want)
+		t.Errorf("ignoredRange's fields changed: nolintDirective needs review\ngot  %q\nwant %q", got, want)
 	}
 }
 
-// A17: drops by processors outside the enum are not records. golangci-lint's
-// cgo processor drops an issue in cgo's `_cgo_gotypes.go`, and invalid_issue
-// one in a file that is not Go; both leave heph:meta.suppressed empty. The
-// issues are synthetic: no linter reports in either unprompted.
+// Drops by processors outside the enum are not records. golangci-lint's cgo
+// processor drops an issue in cgo's `_cgo_gotypes.go`, and invalid_issue drops
+// one in a file that is not Go. Both leave heph:meta.suppressed empty. The
+// issues are synthetic, because no linter reports in either file by itself.
 func TestCgoAndInvalidIssueDropsAreNotRecords(t *testing.T) {
 	unit := inProcessUnit(t)
 	root := filepath.Dir(unit.GoFiles[0])
@@ -187,10 +187,10 @@ func TestCgoAndInvalidIssueDropsAreNotRecords(t *testing.T) {
 	}
 }
 
-// A17: nolintlint's ExpectNoLint candidates are not records. A used
-// `//nolint:errcheck` suppresses errcheck's finding, one nolint record; the
-// candidate nolintlint raised for the same directive ("unused for
-// errcheck"), which nolint_filter also drops, is not a second one.
+// nolintlint's ExpectNoLint candidates are not records. A used
+// `//nolint:errcheck` suppresses errcheck's finding, which is one nolint
+// record. nolintlint raises a candidate for the same directive ("unused for
+// errcheck"). nolint_filter drops it too, but it is not a second record.
 func TestExpectNoLintCandidateIsNotARecord(t *testing.T) {
 	files := map[string]string{
 		"a.go": "package p\n\nfunc f() error { return nil }\n\nfunc A() {\n\tf() //nolint:errcheck // ignored on purpose\n}\n",

@@ -6,14 +6,14 @@ package main
 // heph caches each lint target's facts file (cfg.VetxOutput) and keys the
 // package's dependents on its bytes, so the same inputs must write the same
 // bytes, on any run and in any sandbox (.claude/architecture.md). unitchecker's
-// file breaks that twice:
+// file breaks that in three ways:
 //
 //   - The types section records the position of every exported object with
 //     the name of its source file: the absolute path the cfg gave, inside the
 //     sandbox. trimFileNames renames this package's files to their path
 //     relative to -heph-root (or under $GOROOT) once every analyzer has run,
-//     before the types are exported (canonicalVetx), so only the export sees
-//     the new names: the lint report, built earlier, keeps the real paths.
+//     before the types are exported (canonicalVetx). So only the export sees
+//     the new names. The lint report, built earlier, keeps the real paths.
 //   - The facts section is gob, which writes a map's entries in map iteration
 //     order. unitchecker.Main writes the file and exits in one call, so
 //     heph-govet does not call it: analyzeUnit runs unitchecker's per-package

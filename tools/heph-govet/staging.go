@@ -1,22 +1,24 @@
 package main
 
-// The staged Go toolchain and the files a config names (spec D15, D16, D18,
-// A14).
+// The staged Go toolchain and the files a config names.
 //
-// Some linters read the Go toolchain or the module's go.mod: gocritic
-// type-checks its embedded ruleguard rules against $GOROOT/src, depguard's
-// default rule expands `$gostd` from it, revive's importer finds std imports
-// under it (and reads their export data from the cfg, stdexport.go),
-// gomodguard and gomodguard_v2 read go.mod (and run `go env -json`), and
-// gomoddirectives runs `go list -m -json`. heph stages the workspace's Go and
-// the module's go.mod into the analyze target when its config names one of
-// them, and passes them as -heph-goroot, -heph-gomod and -heph-gotmp; every
-// analyze target also gets the module root as -heph-module-dir, which
-// heph-govet makes its working directory.
+// Some linters read the Go toolchain or the module's go.mod:
+//   - gocritic type-checks its embedded ruleguard rules against $GOROOT/src.
+//   - depguard's default rule expands `$gostd` from it.
+//   - revive's importer finds std imports under it, and reads their export data
+//     from the cfg (stdexport.go).
+//   - gomodguard and gomodguard_v2 read go.mod and run `go env -json`.
+//   - gomoddirectives runs `go list -m -json`.
+//
+// heph stages the workspace's Go and the module's go.mod into the analyze
+// target when its config names one of them, and passes them as -heph-goroot,
+// -heph-gomod and -heph-gotmp. Every analyze target also gets the module root as
+// -heph-module-dir, which heph-govet makes its working directory.
+//
 // heph-govet then pins the environment that `go` runs in, so the subprocesses
-// those linters start read nothing but the staged go.mod (D34), and refuses
-// to run one of them without the staging (D15's guard: the provider's config
-// read is only an optimization).
+// those linters start read nothing but the staged go.mod. It refuses to run one
+// of these linters without the staging, because the provider's reading of the
+// config is only an optimization.
 
 import (
 	"embed"
@@ -38,18 +40,22 @@ import (
 	"github.com/golangci/golangci-lint/v2/pkg/lint/linter"
 )
 
-// toolchainLinters read the Go toolchain or go.mod (D15). The heph provider's
-// trigger list (plugin-go's lint_staging.rs) matches each of them, which its
-// every_heph_govet_toolchain_linter_is_a_trigger test reads from this file.
+// toolchainLinters read the Go toolchain or go.mod. The heph provider's
+// trigger list (plugin-go's lint_staging.rs) must match each of them. Its test
+// every_heph_govet_toolchain_linter_is_a_trigger reads them from this file.
 var toolchainLinters = []string{"depguard", "gocritic", "gomoddirectives", "gomodguard", "gomodguard_v2", "revive"}
 
-// pinToolchainEnv is D15's environment for the staged toolchain: `go` is the
-// staged one and nothing else is on PATH, no workspace, toolchain switch,
-// GOFLAGS, go/env file or proxy reaches it, and its caches are fresh
-// directories under -heph-gotmp. So are its HOME and XDG_CONFIG_HOME: the go
-// command reads its telemetry mode under os.UserConfigDir, which is the
-// sandbox's, never the user's home, and telemetry is off. go/build read GOROOT before main, and a
-// -trimpath binary has none of its own, so build.Default is updated too.
+// pinToolchainEnv sets the environment of the staged toolchain. `go` is the
+// staged one and nothing else is on PATH. No workspace, toolchain switch,
+// GOFLAGS, go/env file or proxy reaches it. Its caches are fresh directories
+// under -heph-gotmp.
+//
+// Its HOME and XDG_CONFIG_HOME are fresh directories there too. The go command
+// reads its telemetry mode under os.UserConfigDir, which is then the sandbox's
+// and never the user's, and telemetry is off.
+//
+// go/build reads GOROOT before main, and a -trimpath binary has none of its
+// own, so build.Default is updated too.
 func pinToolchainEnv(opts hephOptions) error {
 	dirs := map[string]string{
 		"GOCACHE":         filepath.Join(opts.gotmp, "cache"),
@@ -86,7 +92,8 @@ func pinToolchainEnv(opts hephOptions) error {
 	// can only fail for a dependency (no proxy, an empty module cache), so
 	// ruleguard's importer (which copies build.Default) would never reach the
 	// DSL served under GOPATH. A hook with the default's own behaviour keeps
-	// go/build in GOPATH mode; A14 refuses every other non-std rule import.
+	// go/build in GOPATH mode. checkRuleguard refuses every other non-std
+	// import of a rule file.
 	build.Default.JoinPath = filepath.Join
 	return serveRuleguardDSL(dirs["GOPATH"])
 }
@@ -116,10 +123,9 @@ func telemetryOff() error {
 // ruleguardDSL is github.com/quasilyte/go-ruleguard/dsl at the version in
 // heph-govet's module graph (TestEmbeddedRuleguardDSLIsPinned). ruleguard
 // typechecks a rule file with go/build, which finds its DSL import under
-// GOROOT or GOPATH; the sandbox has no proxy and an empty module cache, so
-// heph-govet serves this copy from the GOPATH it set up (D36). The sources
-// carry a .txt suffix so no Go tool (gofmt, vet) treats them as this
-// module's.
+// GOROOT or GOPATH. The sandbox has no proxy and an empty module cache, so
+// heph-govet serves this copy from the GOPATH it set up. The sources carry a
+// .txt suffix so no Go tool (gofmt, vet) treats them as this module's.
 //
 //go:embed _ruleguarddsl
 var ruleguardDSL embed.FS
@@ -151,11 +157,13 @@ func serveRuleguardDSL(gopath string) error {
 // enterModule makes the module root the working directory, as golangci-lint
 // runs at the module root: gomodguard reads ./go.mod, gomoddirectives runs
 // `go list -m` there, and ruleguard globs, goheader's template-path and
-// gomodguard_v2's local replaces are relative to it. heph passes the root as
-// -heph-module-dir to every analyze target, whatever its config enables, so
-// the working directory never depends on D15's trigger list; heph runs
-// heph-govet in the package's directory. Without it (an older driver), the
-// staged go.mod's directory; with neither, heph-govet stays where it was run.
+// gomodguard_v2's local replaces are relative to it.
+//
+// heph runs heph-govet in the package's directory. It passes the root as
+// -heph-module-dir to every analyze target, whatever its config enables, so the
+// working directory never depends on which linters get a staged toolchain. An
+// older driver does not pass it: the staged go.mod's directory is used then.
+// With neither, heph-govet stays where it was run.
 func enterModule(opts hephOptions) error {
 	var dir, from string
 	switch {
@@ -197,7 +205,7 @@ func (o *hephOptions) absPaths() error {
 }
 
 // forceRuleguardFailOn sets gocritic's ruleguard `failOn: all` when it loads
-// rule files (A14). go-critic otherwise logs a rule file it cannot load with
+// rule files. go-critic otherwise logs a rule file it cannot load with
 // the standard library's `log` and lints without it. golangci-lint lower-cases
 // setting keys, so every spelling of `failOn` is replaced by one.
 func forceRuleguardFailOn(cfg *config.Config) {
@@ -226,9 +234,11 @@ func ruleguardRules(params config.GoCriticCheckSettings) string {
 }
 
 // checkStaging is what heph-govet refuses about the linters a config enables
-// before any of them is set up (exit 2): a D15 linter without the staged
-// toolchain, a goheader year token (D16), a config-named file outside the
-// workspace (D18) and a ruleguard rule file importing a rule bundle (A14).
+// before any of them is set up (exit 2):
+//   - one of toolchainLinters without the staged toolchain;
+//   - a goheader year token;
+//   - a config-named file outside the workspace;
+//   - a ruleguard rule file that imports a rule bundle.
 func checkStaging(lc *lintConfig, enabled map[string]*linter.Config, opts hephOptions) error {
 	for _, name := range toolchainLinters {
 		if _, ok := enabled[name]; !ok {
@@ -260,11 +270,11 @@ func checkStaging(lc *lintConfig, enabled map[string]*linter.Config, opts hephOp
 }
 
 // goheaderYearTokens are go-header's tokens whose value is the date of the run
-// or of the file's last commit (D16).
+// or of the file's last commit.
 var goheaderYearTokens = []string{"year", "year-range", "mod-year", "mod-year-range"}
 
 // checkGoheader refuses a goheader template or value naming a year token heph
-// cannot reproduce (D16, A19): `YEAR` and `YEAR-RANGE` are today's year unless
+// cannot reproduce: `YEAR` and `YEAR-RANGE` are today's year unless
 // the config defines them, and go-header always derives `MOD-YEAR` and
 // `MOD-YEAR-RANGE` from git, overriding any definition.
 func checkGoheader(lc *lintConfig, replacer *strings.Replacer, opts hephOptions) error {
@@ -334,12 +344,12 @@ func goheaderTokens(text string) []string {
 
 // ruleguardImports are the imports a ruleguard rule file may have besides the
 // standard library: its DSL. Anything else is a rule bundle, which ruleguard
-// resolves from the module cache or the network (A14).
+// resolves from the module cache or the network.
 var ruleguardImports = []string{"github.com/quasilyte/go-ruleguard/dsl", "github.com/quasilyte/go-ruleguard/dsl/types"}
 
-// checkRuleguard refuses a ruleguard rule file outside the workspace (D18) or
-// one importing a rule bundle (A14). The globs are go-critic's: comma
-// separated, matched with filepath.Glob from the module directory.
+// checkRuleguard refuses a ruleguard rule file outside the workspace or one
+// importing a rule bundle. The globs are go-critic's: comma separated, matched
+// with filepath.Glob from the module directory.
 func checkRuleguard(lc *lintConfig, replacer *strings.Replacer, opts hephOptions) error {
 	const key = "linters.settings.gocritic.settings.ruleguard.rules"
 	for check, params := range lc.cfg.Linters.Settings.Gocritic.SettingsPerCheck {
@@ -386,7 +396,7 @@ func isStdImport(path string) bool {
 }
 
 // checkLocalReplaces refuses a local `replace` in go.mod whose go.mod
-// gomodguard_v2 would read from outside the workspace (D18).
+// gomodguard_v2 would read from outside the workspace.
 func checkLocalReplaces(lc *lintConfig, opts hephOptions) error {
 	data, err := os.ReadFile(opts.gomod)
 	if err != nil {
@@ -411,9 +421,9 @@ func checkLocalReplaces(lc *lintConfig, opts hephOptions) error {
 	return nil
 }
 
-// namedFileInside refuses a file a config names that is outside the
-// workspace (D18), by its path or once its symlinks are resolved: heph stages
-// only files inside it, so one outside is the host's, unhashed.
+// namedFileInside refuses a file a config names that is outside the workspace,
+// by its path or once its symlinks are resolved. heph stages only files inside
+// it, so one outside is the host's and is in no hash.
 func namedFileInside(lc *lintConfig, key, path, root string) error {
 	if root == "" {
 		return nil

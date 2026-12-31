@@ -19,11 +19,10 @@ pub use config::DEFAULT_SPILL_THRESHOLD_BYTES;
 pub use config::MemCacheOptions;
 pub use config::ScratchOptions;
 pub use hconfig::{DEFAULT_HOME_DIR, HomeDir};
-// The YAML config shape + loader + workspace-root discovery now live in the
-// engine-free `config` crate (so layers that run before the engine — e.g. the
-// self-upgrade check — can read it). Re-export under the original paths so
-// `crate::engine::config_yaml::…`, `engine::get_root`, `engine::get_cwd` resolve
-// unchanged across the monolith.
+// The YAML config types, the loader and the search for the workspace root are in
+// the `config` crate, which does not depend on the engine. So code that runs
+// before the engine, such as the self-upgrade check, can read the config. They
+// are re-exported here for the callers that use the `crate::engine` paths.
 pub use hconfig as config_yaml;
 pub use hconfig::{FuseConfig, FuseMode, get_cwd, get_root};
 pub mod plugin_host;
@@ -88,9 +87,9 @@ mod transparent_merge;
 pub use credential::{Acquired, CredentialTeardown, ResolvedCredential, WalkStep};
 pub use credential_store::{CredentialStore, Material};
 pub use cwd::get_cwp;
-// The plugin contract (driver/provider/error + targetdef/eresult/htspec) now
-// lives in the `heph-plugin` crate; re-export at the original engine paths so
-// `crate::engine::driver::…` etc. resolve unchanged across engine + plugins.
+// The plugin contract (driver, provider, error, targetdef, eresult, htspec) is
+// in the `heph-plugin` crate. It is re-exported here for the callers that use
+// the `crate::engine` paths.
 pub use hplugin::driver;
 pub use hplugin::error;
 pub use hplugin::hook;
@@ -147,10 +146,11 @@ pub use result::ResultOptions;
 pub use result::{InteractiveInner, InteractiveWrapper, RunEnd, TerminalUse};
 pub use result::{culprit_on_chain, failure_record_of, walk_failure_record};
 pub use spec::EngineTargetSpec;
-// The managed-driver contract lives in fuse-free `heph-driver-support`; the
-// FUSE backend + routing bridge live in `heph-driver-bridge`. Re-export both at
-// the old engine paths. `managed_register` adds `Engine::new_managed_driver`
-// (engine state + the pluginexec shell fallback).
+// The managed-driver contract is in `heph-driver-support`, which has no FUSE
+// code. The FUSE backend and the routing bridge are in `heph-driver-bridge`.
+// Both are re-exported here for the callers that use the `crate::engine` paths.
+// `managed_register` adds `Engine::new_managed_driver`, which needs the state of
+// the engine and the pluginexec shell fallback.
 pub use hdriver_bridge::driver_managed_fuse;
 pub use hdriver_support::driver_managed;
 pub use hdriver_support::driver_managed_os;
@@ -216,10 +216,10 @@ pub mod scratch_remote;
 pub mod scratch_store;
 pub mod validate;
 
-/// Shared runtime for sync tests that construct an [`Engine`]: `Engine::new`
-/// captures the ambient tokio runtime for its request memoizers, so a plain
-/// `#[test]` must enter one first. Static, so handles captured from it stay
-/// valid for the life of the test process.
+/// Shared runtime for sync tests that construct an [`Engine`]. `Engine::new`
+/// captures the current tokio runtime for its request memoizers, so a plain
+/// `#[test]` must enter one first. The runtime is static, so handles captured
+/// from it stay valid until the test process ends.
 #[cfg(test)]
 pub(crate) fn test_rt_enter() -> tokio::runtime::EnterGuard<'static> {
     static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();

@@ -36,9 +36,9 @@ tokio = { version = "1.54.1", features = ["rt", "io-util", "fs", "process", "mac
 # A fresh, uniquely named file per collected output tar (see
 # `driver_managed::pack_to_artifact_tar`).
 tempfile = "3"
-# Substring search for the credential-output scrubber (`redact`): a needle there
-# is a whole session token, so the naive scan it replaced cost ~1000
-# byte-comparisons per output byte on every credentialed target.
+# Substring search for the scrubber of credential output (`redact`). A needle
+# there is a whole session token, so a naive scan costs about 1000 byte
+# comparisons per output byte on every target with credentials.
 memchr = "2.8"
 
 # `clonefile(2)` for staged per-file inputs (see `stage::share_file`).

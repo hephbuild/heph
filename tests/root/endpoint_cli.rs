@@ -1,8 +1,7 @@
 //! `heph run <addr> --endpoint <name>=<port>` and `--invocation <ID>` at the
-//! process boundary (EP6, EP8): each refusal exits 1 (a malformed flag, 2)
-//! before the tool starts; a run says what it bound on stderr as it starts,
-//! and nothing under `--raw`; and a flag after `--` is the target's argument,
-//! never heph's.
+//! process boundary. Each refusal exits 1 (a malformed flag, 2) before the tool
+//! starts. A run says what it bound on stderr as it starts, and nothing under
+//! `--raw`. A flag after `--` is the target's argument, never heph's.
 //!
 //! Drives the built `heph` binary: the selection checks, the start lines and
 //! the `--` split all live in the command, not in the engine (whose side is
@@ -134,7 +133,7 @@ fn endpoint_refusals() {
 }
 
 /// An `--invocation` ID outside `[a-z0-9_-]{1,64}` is a usage error: exit 2,
-/// naming what is wrong with it, before anything builds (ED13).
+/// naming what is wrong with it, before anything builds.
 #[test]
 fn invocation_id_case() {
     let ws = workspace();
@@ -242,18 +241,18 @@ fn run_says_what_it_bound() {
 }
 
 /// A `heph run` flag before `--` is heph's, and after it the target's
-/// argument, untouched (EP8). Each row is a flag, and what heph's taking it
-/// shows on stdout or stderr: that text appears only when the flag comes
-/// before `--`, and after it the target prints the flag as its arguments.
-/// A row's `lead` is heph's flags in both places (`--prepare` needs
-/// `--invocation`), and a flag that runs nothing (`--prepare`) leaves the
-/// target silent when heph takes it.
+/// argument, untouched. Each row is a flag and the text that stdout or stderr
+/// shows when heph takes it. That text appears only when the flag comes before
+/// `--`. After `--`, the target prints the flag as its arguments. A row's
+/// `lead` is heph's flags in both places (`--prepare` needs `--invocation`). A
+/// flag that runs nothing (`--prepare`) leaves the target silent when heph
+/// takes it.
 #[test]
 fn run_flags_before_double_dash() {
     struct Row {
         lead: &'static [&'static str],
         flag: &'static [&'static str],
-        /// Output (stdout or stderr) only heph's taking the flag produces.
+        /// Output (stdout or stderr) that appears only when heph takes the flag.
         taken: &'static str,
         /// Whether the target runs when heph takes the flag.
         runs: bool,

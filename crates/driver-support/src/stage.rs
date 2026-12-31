@@ -1,22 +1,20 @@
 //! Shared read-only input staging for the OS-copy sandbox runner.
 //!
-//! When FUSE is unavailable the OS runner materializes every input by copying
+//! When FUSE is unavailable, the OS runner materializes every input by copying
 //! its bytes into each consumer's sandbox. For inputs a target only *reads*
-//! (tools, hermetic SDKs, …) that copy is pure waste: the same artifact is
-//! unpacked once per consuming target. Staging hoists that work out — an
-//! artifact is materialized **once** into a content-addressed, read-only stage
-//! dir under `<home>/stage/`, and every consumer gets cheap links into its
-//! sandbox (a subtree symlink, or per file a hardlink — an APFS clone on
-//! macOS) instead of a fresh byte-for-byte copy. This is the common-
-//! subexpression elimination the FUSE path gets for free via its in-memory
-//! union filesystem.
+//! (tools, hermetic SDKs) that copy is waste: the same artifact is unpacked
+//! once per consuming target. With staging, an artifact is materialized
+//! **once** into a content-addressed, read-only stage dir under
+//! `<home>/stage/`. Every consumer then gets cheap links in its sandbox instead
+//! of a copy: a symlink to a subtree, or a hardlink per file (an APFS clone on
+//! macOS). The FUSE path needs no stage, because its in-memory union filesystem
+//! already shares inputs.
 //!
-//! The stage dir is marked read-only the way the Go module cache marks
-//! downloaded modules read-only (`0o555` dirs, write bits stripped from files)
-//! so a buggy consumer can't corrupt the shared copy. Materialization is
-//! serialized with an advisory file lock so concurrent consumers (in-process
-//! tasks or separate `heph` processes) cooperate: the first writes, the rest
-//! reuse.
+//! The stage dir is read-only, as downloaded modules are in the Go module cache
+//! (`0o555` dirs, write bits stripped from files), so a buggy consumer cannot
+//! corrupt the shared copy. An advisory file lock serializes materialization
+//! between concurrent consumers, which are in-process tasks or separate `heph`
+//! processes. The first one writes, and the others reuse its entry.
 
 use anyhow::Context;
 use hcore::hartifactcontent::{Content, unpack};
@@ -27,8 +25,8 @@ use std::sync::Arc;
 
 /// Input annotation opting a dep into read-only staging. Value must be the
 /// string `"true"`. Set by producers for artifacts the consuming target only
-/// reads and never mutates (e.g. exec `tools`). Absent (the default) keeps the
-/// legacy copy-into-sandbox behavior.
+/// reads and never mutates (e.g. exec `tools`). Without it (the default), the
+/// input is copied into the sandbox.
 pub use hplugin::driver::input_facts::READ_ONLY_ANNOTATION;
 
 /// Input annotation (value `"true"`) forcing per-file staging: the artifact is
@@ -36,9 +34,9 @@ pub use hplugin::driver::input_facts::READ_ONLY_ANNOTATION;
 /// instead of the default whole-subtree directory symlink. Set by producers
 /// whose consumer reads the per-input list to enumerate individual files (e.g.
 /// exec `tools`, which flattens each tool file into a `bin/` dir by basename).
-/// Without it an
-/// unfiltered read-only input is exposed as one directory symlink and the list
-/// records only that subtree root — which a per-file consumer cannot use.
+/// Without it, an unfiltered read-only input is exposed as one directory
+/// symlink. The list then records only that subtree root, which a per-file
+/// consumer cannot use.
 ///
 /// It applies to the artifacts that have a list: an input's `Support`
 /// artifacts (its `support_files`) have none, and the OS runner links them as
@@ -68,17 +66,17 @@ fn sanitize_component(key: &str) -> String {
 /// `Send` across the lock-acquire await.
 ///
 /// Falls back to a direct (unshared) unpack into `link_root` when the artifact
-/// has no content hash — without a stable key there is nothing to share on,
-/// and nothing to hold (`Ok(None)`).
+/// has no content hash. Without a stable key there is nothing to share, and
+/// nothing to hold (`Ok(None)`).
 ///
-/// Otherwise the entry is **held** before anything links to it (N3, E14): a
+/// Otherwise the entry is **held** before anything links to it. The hold is a
 /// shared `flock` on its `<hash>.lock`, taken after materializing, with
-/// `.ready` re-checked under it, and returned as a [`StageHold`]. The caller
-/// keeps it for as long as the run uses the links — the managed layer hands
-/// it out through `RunResponse.sandbox_guards` — and `clear_stage`, which
-/// takes the same lock exclusively with a non-blocking try, skips the entry
-/// meanwhile instead of deleting it under the run. On any error the hold
-/// drops with the future, so a failed or cancelled stage holds nothing.
+/// `.ready` checked again under it, and returned as a [`StageHold`]. The caller
+/// keeps it for as long as the run uses the links: the managed layer hands it
+/// out through `RunResponse.sandbox_guards`. `clear_stage` tries to take the
+/// same lock exclusively, without blocking. It therefore skips a held entry
+/// instead of deleting it under the run. On any error the hold drops with the
+/// future, so a failed or cancelled stage holds nothing.
 #[expect(
     clippy::too_many_arguments,
     reason = "each parameter is a distinct, irreducible input (content, stage root, \
@@ -147,26 +145,26 @@ async fn stage_and_link_with_hook(
     let entry = group_dir.join(&hashout);
     let hold = hold_entry(content, &group_dir, &hashout, ctoken, hook).await?;
 
-    // Unfiltered inputs (the common case: a whole self-contained read-only tree
-    // like the Go SDK) get the *largest non-colliding subtree* symlinked in —
-    // O(depth) symlinks instead of O(files) hardlinks. The Go SDK is ~11k tiny
-    // files; per-file hardlinking is metadata-syscall-bound and no cheaper than
-    // copying. A directory symlink makes both staging *and* sandbox teardown
-    // O(1) (teardown removes one symlink, not 11k read-only files).
+    // An unfiltered input is usually a whole read-only tree, such as the Go SDK.
+    // Its *largest non-colliding subtree* is symlinked in: O(depth) symlinks
+    // instead of O(files) hardlinks. The Go SDK is ~11k tiny files. A hardlink
+    // per file is no cheaper than a copy there, because metadata syscalls
+    // dominate the cost. A directory symlink makes both staging *and* sandbox
+    // teardown O(1): teardown removes one symlink, not 11k read-only files.
     //
-    // Two cases keep the per-file hardlink path (`link_tree`), which records
-    // every file in the list: filtered inputs (selecting individual files), and
-    // `per_file` inputs whose consumer reads the list to enumerate files (exec
-    // `tools` flatten each file into a `bin/` dir by basename — a subtree symlink
-    // would list only the directory root, which they cannot use). `link_tree`
-    // with empty filters links the whole tree.
+    // Two cases take the per-file path (`link_tree`), which records every file
+    // in the list. One is a filtered input, which selects individual files. The
+    // other is a `per_file` input, whose consumer reads the list to enumerate
+    // files. Exec `tools` flatten each file into a `bin/` dir by basename, and a
+    // subtree symlink would list only the directory root. `link_tree` with empty
+    // filters links the whole tree.
     //
-    // Both link paths stay on the calling worker, unlike the materialize above:
-    // they touch no cache and cannot park on the write queue, they wait on no
-    // lock (the hold is already in hand), and the common one (`link_symlinked`)
-    // is O(depth) syscalls. `link_tree` is O(files) and would be worth
-    // offloading if a filtered input ever got large — the exec `tools` shape it
-    // serves is a handful of files.
+    // Both link paths stay on the calling worker, unlike the materialize above.
+    // They touch no cache, so they cannot park on the write queue. They wait on
+    // no lock, because the hold is already taken. The common one
+    // (`link_symlinked`) is O(depth) syscalls. `link_tree` is O(files), but the
+    // exec `tools` it serves are a handful of files. Offload it if a filtered
+    // input ever gets large.
     if !filters.is_empty() || per_file {
         let files = StagedFiles {
             entry: &entry,
@@ -182,9 +180,9 @@ async fn stage_and_link_with_hook(
     Ok(Some(hold))
 }
 
-/// Materialize the entry if it is not, then take its shared hold and re-check
-/// `.ready` under it; retried when a `clear_stage` lands in the window between
-/// the two.
+/// Materialize the entry if it is not, then take its shared hold and check
+/// `.ready` again under it. Starts over when a `clear_stage` removes the entry
+/// between the two steps.
 async fn hold_entry(
     content: &Arc<dyn Content>,
     group_dir: &Path,
@@ -210,12 +208,12 @@ async fn hold_entry(
 ///
 /// A waiter must not wait for the lock alone. The materializer that wins takes
 /// a shared hold right after publishing, and a hold lasts as long as its owner
-/// keeps the links: a run, or a credential's kept fetch sandbox, which is the
-/// engine's whole life. A consumer that checked `.ready` just before it was
-/// written would otherwise wait on that hold until the engine exits.
+/// keeps the links. The owner can be a run, or a credential's kept fetch
+/// sandbox, which lives until the engine exits. A consumer that checked
+/// `.ready` just before it was written would otherwise wait that long.
 ///
 /// A waiter in this process wakes when the materializer releases the lock
-/// ([`ReleaseNotifying`]); the poll, capped at [`LOCK_POLL_CAP`], is for a
+/// ([`ReleaseNotifying`]). The poll, capped at [`LOCK_POLL_CAP`], is for a
 /// materializer in another process, which cannot notify.
 async fn lock_unless_ready(
     lock: &FLock,
@@ -238,9 +236,9 @@ async fn lock_unless_ready(
 /// the `.ready` witness, when nothing in this process wakes it first.
 const LOCK_POLL_CAP: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// [`lock_unless_ready`] polling every `first`, doubling up to `poll_cap`: a
-/// test makes both long to show an in-process waiter wakes on the release,
-/// not the poll.
+/// [`lock_unless_ready`] polling every `first`, doubling up to `poll_cap`. A
+/// test makes both long, to show that a waiter in this process wakes on the
+/// release and not on the poll.
 async fn lock_unless_ready_polling(
     lock: &FLock,
     lock_path: &Path,
@@ -284,8 +282,8 @@ static RELEASE_NOTIFIES: std::sync::Mutex<
     Option<std::collections::HashMap<PathBuf, std::sync::Weak<tokio::sync::Notify>>>,
 > = std::sync::Mutex::new(None);
 
-/// The `Notify` a waiter on `lock_path` registers with; shared by every
-/// waiter on it in this process while one is alive.
+/// The `Notify` a waiter on `lock_path` registers with. Every waiter on that
+/// path in this process shares it, while one is alive.
 fn release_notify(lock_path: &Path) -> Arc<tokio::sync::Notify> {
     let mut guard = RELEASE_NOTIFIES
         .lock()
@@ -294,8 +292,8 @@ fn release_notify(lock_path: &Path) -> Arc<tokio::sync::Notify> {
     if let Some(n) = map.get(lock_path).and_then(std::sync::Weak::upgrade) {
         return n;
     }
-    // Entries whose waiters are gone are dropped once the map has grown past
-    // a few: the map stays the size of what is contended right now.
+    // Drop the entries whose waiters are gone once the map has grown, so that
+    // its size follows the number of contended locks.
     if map.len() >= 64 {
         map.retain(|_, w| w.strong_count() > 0);
     }
@@ -318,8 +316,8 @@ fn notify_released(lock_path: &Path) {
 }
 
 /// A stage entry's exclusive guard that, once released, wakes this process's
-/// waiters on it: they find `.ready` (or, after a failure, a free lock) at
-/// once rather than at their next poll.
+/// waiters on it. They find `.ready` (or, after a failure, a free lock) at
+/// once, not at their next poll.
 struct ReleaseNotifying {
     guard: Option<hlock::hlock::FWriteGuard>,
     lock_path: PathBuf,
@@ -358,30 +356,27 @@ async fn ensure_materialized(
             return Ok(());
         };
 
-        // Materialization reads the artifact's every byte out of the cache and
-        // writes the whole tree to disk, and the cache read parks the calling
-        // thread on any queued sqlite write to that key. Both belong off a
+        // Materialization reads every byte of the artifact out of the cache and
+        // writes the whole tree to disk. The cache read also parks the calling
+        // thread on any queued sqlite write to that key. Neither may run on a
         // runtime worker.
         //
-        // The **guard moves into the job**, so the lock spans exactly the
-        // critical section it always did. Leaving it on this side would be a
-        // cancellation hole rather than a style choice: a pool job runs to
-        // completion even when its caller's future is dropped, so a cancelled
-        // consumer would release the lock while its orphaned job kept unpacking
-        // — and the next consumer, seeing no `.ready`, would take the lock and
-        // `remove_dir_all` the tree out from under it. Owning the guard keeps
-        // the whole "re-check, materialize, publish" sequence atomic against a
-        // dropped caller, exactly as it was when it ran inline.
+        // The **guard moves into the job**, because a pool job runs to
+        // completion even when its caller's future is dropped. If the guard
+        // stayed on this side, a cancelled consumer would release the lock while
+        // its job kept unpacking. The next consumer would see no `.ready`, take
+        // the lock and `remove_dir_all` the tree that the job still writes. With
+        // the guard in the job, a dropped caller cannot interrupt the sequence
+        // "check again, materialize, publish".
         //
-        // `.ready` is written inside too: it is the witness that the entry is
-        // complete, and publishing it from a future that may never be polled
-        // again would leave a materialized entry nobody can use.
+        // The job writes `.ready` too, which says that the entry is complete.
+        // This future may never be polled again, and a materialized entry
+        // without `.ready` is one that nobody can use.
         //
         // A cancelled or dropped consumer stops the unpack early (see
-        // `crate::stop`) rather than finishing it for nobody: it then errors
-        // before `.ready`, still under the lock, and the next consumer clears
-        // the partial entry under the same lock and starts over — the path a
-        // crashed materialization already takes.
+        // `crate::stop`). The job then errors before `.ready`, still under the
+        // lock. The next consumer clears the partial entry under the same lock
+        // and starts over, as it does after a crashed materialization.
         let (content, entry_owned, ready_owned) =
             (Arc::clone(content), entry.clone(), ready.clone());
         let guard = ReleaseNotifying {
@@ -411,17 +406,17 @@ async fn ensure_materialized(
 const HOLD_ATTEMPTS: usize = 8;
 
 /// The in-use hold on one stage entry: a shared `flock` on its `<key>.lock`,
-/// for as long as a run links to it (N3, E14).
+/// for as long as a run links to it.
 ///
-/// `clear_stage` takes the same lock exclusively with a non-blocking try, so
-/// it skips a held entry rather than deleting it under the run. The fd is
+/// `clear_stage` tries to take the same lock exclusively, without blocking, so
+/// it skips a held entry instead of deleting it under the run. The fd is
 /// `CLOEXEC`: only heph holds it, never the process it spawns. A shared
-/// release never deletes the lock file, so a warm path that had to create it
+/// release never deletes the lock file, so a warm run that had to create it
 /// leaves it for the next one.
 #[derive(Debug)]
 pub struct StageHold {
     path: PathBuf,
-    /// The held entry directory's identity, read under the hold; keys the
+    /// The held entry directory's identity, read under the hold. It keys the
     /// cached file list (see [`files_list_path`]).
     ident: Option<EntryIdent>,
     _guard: hlock::hlock::FReadGuard,
@@ -434,17 +429,19 @@ impl StageHold {
     }
 }
 
-/// The test hook between a hold's `.ready` check and its lock — the window a
-/// concurrent `gc` can land in.
+/// The test hook between the materialize step and the hold's lock, where a
+/// concurrent `gc` can remove the entry.
 type HoldHook<'h> = &'h (dyn Fn(&Path) + Send + Sync);
 
-/// Take the shared hold on `<group_dir>/<key>`, then re-check under it that
-/// the entry is still whole: `.ready` present and the directory there. The lock
-/// itself re-checks that the `.lock` path still names the inode it locked
-/// (`FRWLock`), which is what catches a `gc` that removed and recreated it.
-/// `None` means the entry went in the window: the caller re-materializes and
-/// tries again, holding nothing meanwhile — never the exclusive materialize
-/// lock while a shared one on the same entry is held.
+/// Take the shared hold on `<group_dir>/<key>`, then check under it that the
+/// entry is still whole: `.ready` and the directory both exist. The lock
+/// (`FRWLock`) itself checks that the `.lock` path still names the inode it
+/// locked, which detects a `gc` that removed and recreated it.
+///
+/// `None` means the entry was removed before the lock was taken. The caller
+/// materializes it again and retries, and holds nothing meanwhile. It must
+/// never take the exclusive materialize lock while it holds a shared one on
+/// the same entry.
 async fn try_hold(
     group_dir: &Path,
     key: &str,
@@ -502,12 +499,12 @@ impl EntryIdent {
     }
 }
 
-/// Expose the staged tree under `link_root` by symlinking the deepest subtrees
-/// that this input *exclusively* owns. Shared path prefixes — directories on a
-/// single-child chain, which sibling inputs (or the consumer's own package dir)
-/// also live under — are recreated as real directories so they stay writable;
-/// the first directory that branches (multiple entries, or a file) is the
-/// content root and gets one symlink covering its entire subtree.
+/// Expose the staged tree under `link_root` by symlinking the subtrees that
+/// this input *exclusively* owns. A directory on a single-child chain is a
+/// shared path prefix: sibling inputs, or the consumer's own package dir, also
+/// live under it. It is recreated as a real directory, so it stays writable.
+/// The first directory that branches (multiple entries, or a file) is the
+/// content root, and gets one symlink covering its entire subtree.
 ///
 /// Example (the Go SDK): `@heph/go/toolchain/<ver>` is a single-child chain, so
 /// each level is a real dir; `…/<ver>/go` (bin, pkg, src, …) is symlinked whole.
@@ -538,11 +535,10 @@ fn link_symlinked(
 /// first use and kept open while consecutive inputs share it.
 ///
 /// Every output of a multi-output tool is its own input with its own stage
-/// entry, all appending to the one list of their shared origin: opening and
-/// closing it per entry was two of the handful of syscalls each one cost. The
-/// caller keeps one of these and swaps it when the path changes
-/// ([`ListFile::reuse`]), so at most one list is open at a time however many
-/// inputs a run has.
+/// entry, and they all append to the one list of their shared origin. An open
+/// and a close per entry would be a large part of the few syscalls each entry
+/// costs. The caller keeps one `ListFile` and swaps it when the path changes
+/// ([`ListFile::reuse`]), so a run has at most one list open at a time.
 ///
 /// Writes are whole and unbuffered, so lines land in call order and interleave
 /// safely with any other `O_APPEND` writer of the same file (the copy path's
@@ -617,11 +613,11 @@ fn place_entry(src: &Path, dst: &Path, list: &mut Option<Vec<u8>>) -> anyhow::Re
     match std::fs::symlink_metadata(dst) {
         // Free slot.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // A directory on a single-child chain is a shared prefix (siblings —
-            // other inputs or the consumer's own package dir — live alongside
-            // it), so keep it a real, writable directory and descend. Anything
-            // else (a branching dir, or a file/symlink) is this input's own
-            // content root → one symlink exposes the whole subtree.
+            // A directory on a single-child chain is a shared prefix: other
+            // inputs, or the consumer's own package dir, can live under it. Keep
+            // it a real, writable directory and descend. Anything else (a
+            // branching dir, or a file/symlink) is this input's own content
+            // root, and one symlink exposes the whole subtree.
             if src_is_dir && single_child_dir(src)?.is_some() {
                 merge_dir(src, dst, list)?;
             } else {
@@ -633,11 +629,11 @@ fn place_entry(src: &Path, dst: &Path, list: &mut Option<Vec<u8>>) -> anyhow::Re
                 }
             }
         }
-        // Already symlinked to this very staged path (identical content from an
-        // earlier input, e.g. several `gosdk` deps) → idempotent. The file is
-        // present, so still record it in *this* input's list: consumers (e.g.
-        // exec `tools`) require every input's list to enumerate the files it
-        // provides, even ones an earlier input already placed.
+        // Already symlinked to this very staged path: an earlier input has the
+        // same content (e.g. several `gosdk` deps). Record it in *this* input's
+        // list all the same. Consumers (e.g. exec `tools`) require every input's
+        // list to enumerate the files it provides, even ones an earlier input
+        // placed.
         Ok(md)
             if md.file_type().is_symlink()
                 && std::fs::read_link(dst).map(|t| t == *src).unwrap_or(false) =>
@@ -651,12 +647,12 @@ fn place_entry(src: &Path, dst: &Path, list: &mut Option<Vec<u8>>) -> anyhow::Re
             merge_dir(src, dst, list)?;
         }
         // An earlier input symlinked this path to *its own* content root, but
-        // we (a different staged tree) also own a directory here — e.g. two
-        // tool groups that each populate `tools/heph/bin`. Explode the symlink
-        // into a real directory, re-link the earlier input's subtree, then
-        // merge ours, so both coexist instead of colliding. Recursion descends
-        // to the first level where the two trees actually diverge; a genuine
-        // different-content file collision still bails below.
+        // this input (a different staged tree) also has a directory here, e.g.
+        // two tool groups that each populate `tools/heph/bin`. Replace the
+        // symlink with a real directory, link the earlier input's entries into
+        // it, then merge this input's. The recursion descends to the first level
+        // where the two trees differ. Two files with different content at one
+        // path still bail below.
         Ok(md) if md.file_type().is_symlink() && src_is_dir => {
             let existing = std::fs::read_link(dst)
                 .with_context(|| format!("readlink existing symlink {:?}", dst))?;
@@ -681,12 +677,12 @@ fn place_entry(src: &Path, dst: &Path, list: &mut Option<Vec<u8>>) -> anyhow::Re
             merge_dir(&existing, dst, &mut None)?;
             merge_dir(src, dst, list)?;
         }
-        // Leaf collision: we're placing a file/symlink and `dst` already holds a
+        // Leaf collision: `src` is a file/symlink and `dst` already holds a
         // non-directory. Two staged trees that differ overall can still share an
-        // identical file — e.g. two `nodejs24` tool variants carrying the same
-        // `bin/node` binary but diverging elsewhere, so they land in distinct
-        // stage entries (keyed by whole-artifact hash) yet collide at the shared
-        // leaf. Identical bytes are a no-op; differing bytes are a real conflict.
+        // identical file. For example, two `nodejs24` tool variants carry the
+        // same `bin/node` binary but differ elsewhere. They have distinct stage
+        // entries (keyed by whole-artifact hash), yet collide at the shared leaf.
+        // Identical bytes are a no-op; differing bytes are a real conflict.
         Ok(md) if !src_is_dir && !md.file_type().is_dir() => {
             if !files_identical(src, dst).unwrap_or(false) {
                 anyhow::bail!(
@@ -698,9 +694,9 @@ fn place_entry(src: &Path, dst: &Path, list: &mut Option<Vec<u8>>) -> anyhow::Re
                     src,
                 );
             }
-            // Identical bytes already in place — record it for this input's list
-            // (see the idempotent-symlink arm above for why skipping the write
-            // would starve a tool consumer's per-input file list).
+            // The identical bytes are already in place. Record the file in this
+            // input's list all the same, for the reason given in the arm above
+            // that finds its own symlink.
             if let Some(list) = list.as_mut() {
                 writeln!(list, "{}", dst.display()).with_context(|| "append to stage list file")?;
             }
@@ -725,10 +721,9 @@ fn place_entry(src: &Path, dst: &Path, list: &mut Option<Vec<u8>>) -> anyhow::Re
 
 /// Whether the regular files at `a` and `b` have byte-identical content.
 /// Follows symlinks. Returns `false` (not an error) if either side isn't a
-/// regular file or their sizes differ — those are "not identical", which the
-/// caller turns into a collision. Only invoked on the rare collision path, so a
-/// streaming compare (no full read into memory) keeps a large shared binary
-/// cheap to confirm.
+/// regular file or their sizes differ, and the caller reports a collision. It
+/// compares in chunks, so a large shared binary is never read whole into
+/// memory.
 #[cfg(unix)]
 fn files_identical(a: &Path, b: &Path) -> anyhow::Result<bool> {
     use std::io::Read as _;
@@ -753,8 +748,8 @@ fn files_identical(a: &Path, b: &Path) -> anyhow::Result<bool> {
         if na == 0 {
             return Ok(true); // equal lengths → both exhausted together
         }
-        // `na <= buf.len()`, so these splits never panic (and dodge the
-        // indexing-slicing lint). Sizes match, so `b` has `na` more bytes.
+        // `na <= buf.len()`, so these splits never panic, and they satisfy the
+        // indexing-slicing lint. Sizes match, so `b` has `na` more bytes.
         let (hb, _) = bb.split_at_mut(na);
         fb.read_exact(hb).with_context(|| format!("read {:?}", b))?;
         let (ha, _) = ba.split_at(na);
@@ -764,9 +759,9 @@ fn files_identical(a: &Path, b: &Path) -> anyhow::Result<bool> {
     }
 }
 
-/// If `dir` contains exactly one entry and it is a directory, return its path —
-/// marking `dir` as a single-child chain link (a shared path prefix) rather than
-/// a content root.
+/// If `dir` contains exactly one entry and it is a directory, return its path.
+/// `dir` is then a shared path prefix (one link of a single-child chain), not a
+/// content root.
 #[cfg(unix)]
 fn single_child_dir(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
     let mut it = std::fs::read_dir(dir).with_context(|| format!("read staged dir {:?}", dir))?;
@@ -797,12 +792,11 @@ fn link_symlinked(
 }
 
 /// Unpack `content` into a fresh `entry` and strip write permissions from the
-/// whole tree. Any partial leftover from a crashed prior attempt is removed
-/// first — `.ready` is absent here (checked under the lock), so whatever sits
-/// at `entry` is untrustworthy.
+/// whole tree. What a crashed attempt left at `entry` is removed first:
+/// `.ready` is absent here (checked under the lock), so it may be partial.
 ///
-/// Synchronous and byte-moving: reached from [`stage_and_link`] only through
-/// `hcore::blocking::run`.
+/// It blocks while it copies the bytes, so [`stage_and_link`] calls it only
+/// through `hcore::blocking::run`.
 fn materialize(content: &dyn Content, entry: &Path, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
     match hcore::fsutil::remove_dir_all(entry) {
         Ok(()) => {}
@@ -860,22 +854,23 @@ impl NodeKind {
 /// The sidecar caching an entry's file list: `<group>/<hash>.files`, next to
 /// its `.ready` and `.lock`.
 ///
-/// A per-file input (exec `tools`) relinks the whole entry into every sandbox,
-/// and walking the read-only tree to learn its shape — an `opendir`, a
-/// `getdirentries` and a `close` per directory — cost as much as the links
-/// themselves. The tree is immutable once `.ready` is written, so the first
-/// per-file consumer records it and later ones read one file instead.
+/// A per-file input (exec `tools`) links the whole entry into every sandbox.
+/// Walking the read-only tree to learn its shape takes an `opendir`, a
+/// `getdirentries` and a `close` per directory, which costs as much as the
+/// links themselves. The tree is immutable once `.ready` is written, so the
+/// first per-file consumer records it and later ones read one file instead.
 ///
-/// Compatible in both directions with entries that have none: a binary that
-/// predates the sidecar never reads it (and a `clear_stage` from one leaves it
-/// behind, which the identity check then rejects), and an entry without one is
-/// walked and gets one.
+/// Older binaries and older entries keep working. A binary that predates the
+/// sidecar never reads it. The `clear_stage` of such a binary leaves the
+/// sidecar behind, and the identity check then rejects it. An entry without a
+/// sidecar is walked and gets one.
 fn files_list_path(group_dir: &Path, hashout: &str) -> PathBuf {
     group_dir.join(format!("{hashout}.files"))
 }
 
-/// First line of a cached file list; the version is bumped if the record
-/// format ever changes, and a list with any other header is walked over.
+/// First line of a cached file list. Increase the version if the record format
+/// ever changes. A list with any other header is ignored, and the tree is
+/// walked instead.
 const FILES_LIST_MAGIC: &str = "heph-stage-files v1";
 
 /// Serialize `nodes` for `ident`: a header line naming the entry directory's
@@ -897,9 +892,9 @@ fn encode_files_list(ident: EntryIdent, nodes: &[(NodeKind, PathBuf)]) -> Vec<u8
     out
 }
 
-/// Parse a cached file list, or `None` when it is not one for `ident` — a
+/// Parse a cached file list. `None` means that it is not one for `ident`: a
 /// different header or version, another materialization's identity, or a
-/// malformed record. `None` only ever means "walk the tree instead".
+/// malformed record. The caller then walks the tree instead.
 #[cfg(unix)]
 fn decode_files_list(bytes: &[u8], ident: EntryIdent) -> Option<Vec<(NodeKind, PathBuf)>> {
     use std::os::unix::ffi::OsStrExt as _;
@@ -960,14 +955,14 @@ fn walk_staged(entry: &Path) -> anyhow::Result<Vec<(NodeKind, PathBuf)>> {
     Ok(nodes)
 }
 
-/// The held entry's nodes: from its cached file list when that list belongs to
-/// this materialization, else by walking the tree — then cached for the next
-/// consumer.
+/// The held entry's nodes. They come from its cached file list when that list
+/// belongs to this materialization. Otherwise the tree is walked, and the
+/// result is cached for the next consumer.
 ///
 /// The write is best-effort and atomic (a unique temp, then `rename`), so a
 /// reader sees a whole list or none, and two consumers writing at once write
-/// the same bytes. It happens under the shared hold, which keeps `clear_stage`
-/// (exclusive) from removing the entry meanwhile.
+/// the same bytes. It happens under the shared hold, so `clear_stage`, which
+/// needs the exclusive lock, cannot remove the entry meanwhile.
 #[cfg(unix)]
 fn staged_nodes(files: &StagedFiles<'_>) -> anyhow::Result<Vec<(NodeKind, PathBuf)>> {
     let Some(ident) = files.ident else {
@@ -1007,17 +1002,19 @@ fn write_files_list(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     })
 }
 
-/// Replicate the directory structure of the held entry inside `link_root`,
-/// placing every staged file with [`share_file`] (a hardlink, or an APFS clone
-/// on macOS) so the consumer sees a plain regular file with the staged bytes
-/// and read-only mode — no symlink resolution. Staged symlinks are recreated as
-/// symlinks — a hardlink to a symlink has inconsistent cross-platform
-/// semantics. Directories are created as real dirs so multiple inputs can merge
-/// into a shared `link_root`. The stage and the sandbox both live under
-/// `<home>`, i.e. one filesystem, so a link never hits `EXDEV`. Parents come
-/// before children (walk order, and the cached list keeps it) so each link's
-/// parent dir already exists. The list file gets every placed path in that
-/// order, in one append.
+/// Replicate the directory structure of the held entry inside `link_root`.
+///
+/// [`share_file`] places every staged file as a hardlink, or an APFS clone on
+/// macOS. The consumer sees a regular file with the staged bytes and read-only
+/// mode, with no symlink to resolve. Staged symlinks are recreated as symlinks,
+/// because a hardlink to a symlink behaves differently on each platform.
+/// Directories are created as real dirs, so multiple inputs can merge into a
+/// shared `link_root`.
+///
+/// The stage and the sandbox both live under `<home>`, on one filesystem, so a
+/// link never hits `EXDEV`. Parents come before children (walk order, and the
+/// cached list keeps it), so each link's parent dir already exists. The list
+/// file gets every placed path in that order, in one append.
 #[cfg(unix)]
 fn link_tree(
     files: &StagedFiles<'_>,
@@ -1064,13 +1061,12 @@ fn link_tree(
 ///
 /// An earlier input may have symlinked `dst` whole into its own stage entry
 /// (a tool's `support_files` tree is linked as one subtree, see
-/// [`place_entry`]). Linking a file through that symlink would create — or,
-/// replacing an existing one, unlink — an entry inside the read-only stage
-/// that every other sandbox shares. So the symlink is split instead, the way
-/// `place_entry` splits one: replaced by a real directory holding a link to
-/// each of its entries. `link_tree` visits parents first, so the outermost
-/// symlink is the one split, and a nested one is split when its own turn
-/// comes.
+/// [`place_entry`]). A file linked through that symlink would be created, or
+/// would replace an existing one, inside the read-only stage that every other
+/// sandbox shares. So the symlink is split, as in `place_entry`: a real
+/// directory replaces it and holds a link to each of its entries. `link_tree`
+/// visits parents first, so the outermost symlink is split first, and a nested
+/// one is split when the walk reaches it.
 #[cfg(unix)]
 fn real_dir(dst: &Path) -> anyhow::Result<()> {
     match std::fs::symlink_metadata(dst) {
@@ -1131,17 +1127,19 @@ fn link_one(staged: &Path, dst: &Path, is_symlink: bool) -> anyhow::Result<()> {
 /// Put a regular file with `staged`'s bytes and mode at `dst` without copying
 /// data: a hardlink, or on macOS an APFS clone.
 ///
-/// Why macOS clones: an APFS hardlink costs ~0.25 ms (it rewrites the inode
-/// into a sibling-linked one and updates its link count), and every sandbox
-/// links the *same* staged inodes, so concurrent runs serialize on them — 16
-/// parallel invocations linking one 100-file tool spent ~3.5 ms per link, and
-/// unlinking them at teardown was ~5x a plain file. `clonefile(2)` makes a new
-/// inode sharing the data blocks copy-on-write: ~0.08 ms, with nothing shared
-/// to contend on. The sandbox sees the same thing either way — a regular file
-/// with the staged bytes, mode and mtime at the same path — and a clone is
-/// also immune to a target that `chmod`s its input writable and edits it,
-/// which through a hardlink would edit the stage entry. A filesystem without
-/// clones (`ENOTSUP`, e.g. HFS+) falls back to the hardlink.
+/// macOS clones because an APFS hardlink is slow. One costs ~0.25 ms: it
+/// rewrites the inode into a sibling-linked one and updates its link count.
+/// Every sandbox links the *same* staged inodes, so concurrent runs serialize
+/// on them. With 16 parallel invocations linking one 100-file tool, a link
+/// takes ~3.5 ms, and its unlink at teardown ~5x that of a plain file.
+/// `clonefile(2)` makes a new inode that shares the data blocks copy-on-write.
+/// It takes ~0.08 ms, and concurrent runs share no inode.
+///
+/// The sandbox sees the same thing either way: a regular file with the staged
+/// bytes, mode and mtime at the same path. A clone also protects the stage from
+/// a target that `chmod`s its input writable and edits it. Through a hardlink,
+/// that would edit the stage entry. A filesystem without clones (`ENOTSUP`,
+/// e.g. HFS+) falls back to the hardlink.
 ///
 /// Linux keeps the hardlink: `link(2)` there is a cheap directory-entry insert,
 /// and `FICLONE` exists only on btrfs/XFS.
@@ -1230,12 +1228,12 @@ pub fn stage_group_for(stage_root: &Path, key_prefix: &str) -> PathBuf {
     stage_root.join(sanitize_component(key_prefix))
 }
 
-/// Delete every staged entry under `stage_root`. Stage entries are a pure cache
-/// — a future consumer re-materializes whatever it needs — so GC just clears
-/// them all. Each `<group>/<hash>` entry is removed under its advisory lock so
-/// an in-flight materialization is never deleted mid-write; a contended entry
-/// is left for the next sweep. Best-effort: per-entry failures are logged and
-/// skipped. Returns `(entries_removed, bytes_freed)`.
+/// Delete every staged entry under `stage_root`. The stage is only a cache: a
+/// later consumer materializes again whatever it needs, so GC clears it all.
+/// Each `<group>/<hash>` entry is removed under its advisory lock, so an
+/// in-flight materialization is never deleted mid-write. An entry whose lock is
+/// taken is left for the next sweep. Best-effort: per-entry failures are logged
+/// and skipped. Returns `(entries_removed, bytes_freed)`.
 pub fn clear_stage(stage_root: &Path) -> (usize, u64) {
     let groups = match std::fs::read_dir(stage_root) {
         Ok(d) => d,
@@ -1267,8 +1265,8 @@ pub fn clear_stage(stage_root: &Path) -> (usize, u64) {
             }
             let hash = ent.file_name().to_string_lossy().into_owned();
             // Non-blocking: a held lock means a materializer is mid-write, or a
-            // run is linked to the entry (`stage_and_link`'s shared hold) — skip
-            // and let the next sweep reclaim it.
+            // run is linked to the entry (`stage_and_link`'s shared hold). Skip
+            // it and let the next sweep reclaim it.
             let lock = FLock::new(gpath.join(format!("{hash}.lock")));
             let _guard = match lock.try_lock() {
                 Ok(Some(g)) => g,
@@ -1280,11 +1278,11 @@ pub fn clear_stage(stage_root: &Path) -> (usize, u64) {
             };
             let entry_dir = ent.path();
             let freed = dir_size(&entry_dir);
-            // The readiness witness goes *first*: a clear interrupted anywhere
-            // after this leaves an entry that is not ready — redone by the next
-            // consumer — never a `.ready` over a half-deleted tree, which the
-            // next one would trust. The `.lock` is removed when the guard
-            // releases (write-unlock deletes its lock file).
+            // `.ready` goes *first*. A clear interrupted after this leaves an
+            // entry that is not ready, and the next consumer makes it again. In
+            // the other order it could leave a `.ready` over a half-deleted tree,
+            // which the next consumer would trust. The `.lock` is removed when
+            // the guard releases (write-unlock deletes its lock file).
             let ready = gpath.join(format!("{hash}.ready"));
             match std::fs::remove_file(&ready) {
                 Ok(()) => {}
@@ -1295,8 +1293,8 @@ pub fn clear_stage(stage_root: &Path) -> (usize, u64) {
                 }
             }
             // The cached file list describes this materialization only. Left
-            // behind it would be harmless (its identity no longer matches the
-            // next one), just litter.
+            // behind, it would be harmless but useless: its identity does not
+            // match the next one.
             let files = files_list_path(&gpath, &hash);
             if let Err(e) = std::fs::remove_file(&files)
                 && e.kind() != std::io::ErrorKind::NotFound
@@ -1317,7 +1315,7 @@ pub fn clear_stage(stage_root: &Path) -> (usize, u64) {
 }
 
 /// Best-effort recursive byte size of `dir` (regular files only), for GC byte
-/// accounting. Errors are swallowed — a miscount never blocks a reclaim.
+/// accounting. Errors are ignored, so a wrong count never blocks a reclaim.
 fn dir_size(dir: &Path) -> u64 {
     let mut total = 0u64;
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1397,9 +1395,9 @@ pub(crate) mod tests {
     }
 
     /// A consumer that saw no `.ready` and then waits for the entry's lock
-    /// stops waiting once the entry is published, though a holder keeps its
-    /// shared hold: the hold may be a credential's kept sandbox, held until the
-    /// engine exits (D29).
+    /// stops waiting once the entry is published, even while another consumer
+    /// keeps its shared hold. That hold may be a credential's kept sandbox,
+    /// which lasts until the engine exits.
     #[tokio::test]
     async fn a_lock_waiter_takes_an_entry_published_and_held_meanwhile() {
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
@@ -1523,10 +1521,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sandbox_removal_succeeds_over_readonly_hardlinks() {
-        // Regression: a sandbox holds hardlinks to read-only staged files.
-        // Removing the sandbox must succeed (unlink needs write on the sandbox
-        // dir, not on the read-only inode) and must NOT destroy the staged copy
-        // (its inode survives via the remaining stage-side link).
+        // A sandbox holds hardlinks to read-only staged files. Removing the
+        // sandbox must succeed: unlink needs write on the sandbox dir, not on
+        // the read-only inode. It must NOT destroy the staged copy, whose inode
+        // survives through the link in the stage.
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let stage = tmp.path().join("stage");
         let sandbox = tmp.path().join("sandbox/ws");
@@ -1594,7 +1592,7 @@ pub(crate) mod tests {
         use std::os::unix::fs::symlink;
         // Filtered inputs take the per-file hardlink path (`link_tree`), which
         // recreates a staged symlink as a symlink preserving its target. (The
-        // unfiltered path instead symlinks whole subtrees — see
+        // unfiltered path instead symlinks whole subtrees: see
         // `unfiltered_input_is_directory_symlinked`.)
         let src = hcore::fsutil::tempdir().expect("src");
         std::fs::write(src.path().join("target.txt"), b"hi").expect("write");
@@ -1662,8 +1660,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unfiltered_input_is_directory_symlinked() {
         // An unfiltered read-only tree is exposed by symlinking its top-level
-        // subtree (O(depth)) rather than hardlinking every file. The Go SDK is
-        // the real-world case: ~11k files behind one symlink.
+        // subtree (O(depth)) rather than hardlinking every file. The Go SDK, for
+        // example, is ~11k files behind one symlink.
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let stage = tmp.path().join("stage");
         let link = tmp.path().join("ws");
@@ -1679,8 +1677,8 @@ pub(crate) mod tests {
             .await
             .expect("stage");
 
-        // The single top-level entry is a symlink into the stage — not 11k
-        // hardlinks — so the whole subtree is reachable through it.
+        // The single top-level entry is a symlink into the stage, so the whole
+        // subtree is reachable through it.
         let top = link.join("goroot");
         let md = std::fs::symlink_metadata(&top).expect("lstat top");
         assert!(
@@ -1704,11 +1702,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// A per-file input's sandbox file is a regular file carrying the staged
-    /// bytes and mode however it was placed (hardlink on Linux, APFS clone on
-    /// macOS), and relinking over a present one — a second input sharing the
-    /// root — replaces it. On macOS the clone is its own inode, so a target
-    /// that makes its input writable and edits it cannot reach the stage.
+    /// A per-file input's sandbox file is a regular file with the staged bytes
+    /// and mode, whether it is a hardlink (Linux) or an APFS clone (macOS). When
+    /// a second input that shares the root links the same path, it replaces the
+    /// file. On macOS the clone is its own inode, so a target that makes its
+    /// input writable and edits it cannot reach the stage.
     #[tokio::test]
     async fn per_file_input_is_a_regular_file_with_the_staged_bytes_and_mode() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1794,9 +1792,9 @@ pub(crate) mod tests {
         v
     }
 
-    /// The first per-file consumer caches the entry's file list; later ones
-    /// read it instead of walking the tree. Proven by editing the cached list
-    /// (keeping its header): the next consumer places exactly what it names.
+    /// The first per-file consumer caches the entry's file list, and later ones
+    /// read it instead of walking the tree. The test edits the cached list and
+    /// keeps its header: the next consumer places exactly what the list names.
     #[tokio::test]
     async fn per_file_consumers_reuse_the_cached_file_list() {
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
@@ -1829,9 +1827,10 @@ pub(crate) mod tests {
         assert!(!link2.join("tools/bin/npm").exists());
     }
 
-    /// A cached list that is not this materialization's — another identity in
-    /// its header (an entry cleared and re-made), another version, or bytes
-    /// that do not parse — is walked over and replaced, never trusted.
+    /// A cached list that is not this materialization's is replaced after a walk
+    /// of the tree, never trusted. Its header can have another identity (the
+    /// entry was cleared and made again) or another version, or its bytes do not
+    /// parse.
     #[tokio::test]
     async fn an_unusable_cached_file_list_is_walked_over_and_replaced() {
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
@@ -1916,10 +1915,10 @@ pub(crate) mod tests {
         assert_eq!(decode_files_list(b"", ident), None, "no header");
     }
 
-    /// Inputs that share a list share one open `ListFile`: every entry's files
-    /// land in it in call order, interleaved correctly with another appender of
-    /// the same file (the copy path's `unpack`), and a list for another path
-    /// replaces it rather than writing there.
+    /// Inputs that share a list share one open `ListFile`. Every entry's files
+    /// are in it in call order, also when another writer appends to the same
+    /// file (the copy path's `unpack`). A list for another path replaces the
+    /// `ListFile` in the slot.
     #[tokio::test]
     async fn a_reused_list_file_records_every_input_in_order() {
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
@@ -2008,9 +2007,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn per_file_input_lists_each_file_not_the_subtree_root() {
-        // `per_file` (exec tools) must hardlink each file and record every file
-        // in the list — the consumer flattens tool files into a bin/ dir by
-        // basename, so a single subtree-root symlink (the default) is unusable.
+        // `per_file` (exec tools) must link each file and record every file in
+        // the list. The consumer flattens tool files into a bin/ dir by basename,
+        // so it cannot use a single subtree-root symlink (the default).
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let stage = tmp.path().join("stage");
         let link = tmp.path().join("ws");
@@ -2055,9 +2054,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn symlinking_same_content_twice_is_idempotent() {
-        // Several inputs in one sandbox can resolve to the same stage entry
-        // (e.g. multiple `gosdk` deps → one SDK). Re-linking the same content
-        // into the same root must be a no-op, not a collision error.
+        // Several inputs in one sandbox can resolve to the same stage entry (e.g.
+        // several `gosdk` deps on one SDK). Linking the same content again into
+        // the same root must be a no-op, not a collision error.
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let stage = tmp.path().join("stage");
         let link = tmp.path().join("ws");
@@ -2089,11 +2088,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn single_child_prefix_stays_writable_for_siblings() {
-        // Regression: the Go SDK lives at @heph/go/toolchain/<v>/go while a
-        // consumer's own package dir is @heph/go/std/fmt. Symlinking the whole
-        // @heph would make the consumer's pkg dir fall inside the read-only
-        // stage. The single-child chain must stay real dirs so the sibling path
-        // is creatable.
+        // The Go SDK lives at @heph/go/toolchain/<v>/go, while a consumer's own
+        // package dir is @heph/go/std/fmt. A symlink for the whole @heph would
+        // put the consumer's package dir inside the read-only stage. The
+        // single-child chain must stay real dirs, so that the sibling path can be
+        // created.
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let stage = tmp.path().join("stage");
         let link = tmp.path().join("ws");
@@ -2138,7 +2137,7 @@ pub(crate) mod tests {
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let stage = tmp.path().join("stage");
         let link = tmp.path().join("ws");
-        // Pre-existing content from a notional earlier input.
+        // What an earlier input would have placed.
         std::fs::create_dir_all(link.join("shared")).expect("mkdir");
         std::fs::write(link.join("shared/existing.txt"), b"old").expect("write");
 
@@ -2167,12 +2166,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn two_inputs_sharing_a_symlinked_dir_are_merged() {
-        // Regression: two distinct read-only inputs (e.g. two tool output
-        // groups of the same `nodejs24` tool) both own a directory at the same
-        // sandbox path `tools/heph/bin`, with different content. The first
-        // symlinks `tools/heph/bin` whole; the second must explode that symlink
-        // into a real dir and merge both subtrees instead of bailing with a
-        // collision.
+        // Two distinct read-only inputs (e.g. two tool output groups of the same
+        // `nodejs24` tool) both own a directory at the same sandbox path
+        // `tools/heph/bin`, with different content. The first symlinks
+        // `tools/heph/bin` whole. The second must replace that symlink with a
+        // real dir and merge both subtrees, not bail with a collision.
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let stage = tmp.path().join("stage");
         let link = tmp.path().join("ws");
@@ -2212,9 +2210,9 @@ pub(crate) mod tests {
         assert!(stage.join("nodejs24/toolB/tools/heph/bin/npm").exists());
     }
 
-    /// Exploding an earlier input's symlink re-links its entries without
-    /// listing them in the later input's list: each list names only what its
-    /// own input placed.
+    /// When a later input splits an earlier input's symlink, the earlier input's
+    /// entries are linked again but do not go in the later input's list. Each
+    /// list names only the files of its own input.
     #[tokio::test]
     async fn exploding_a_symlink_lists_only_the_later_inputs_files() {
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
@@ -2351,14 +2349,14 @@ pub(crate) mod tests {
         out
     }
 
-    /// A Go toolchain tree as a consumer stages it (go-toolchain-tool spec,
-    /// I3): the tool output `go/bin/go` is a per-file input, its
-    /// `support_files` (the rest of the GOROOT, `go/bin/gofmt` included) a
-    /// subtree input, both read-only and into one unpack root — the shape
-    /// `driver_managed_os` stages for an exec tool with `support_files`.
-    /// Whichever is staged first, `go/bin` ends up a real directory, `go` in
-    /// it a regular file inside the tree (so `go` finds its GOROOT by its own
-    /// path), and neither stage entry gains a file from the other.
+    /// A Go toolchain tree as `driver_managed_os` stages it for an exec tool with
+    /// `support_files`. The tool output `go/bin/go` is a per-file input. Its
+    /// `support_files` (the rest of the GOROOT, `go/bin/gofmt` included) are a
+    /// subtree input. Both are read-only and go into one unpack root.
+    ///
+    /// Whichever is staged first, `go/bin` ends up a real directory. `go` in it
+    /// is a regular file inside the tree, so `go` finds its GOROOT by its own
+    /// path. Neither stage entry gains a file from the other.
     #[tokio::test]
     async fn tool_and_support_sharing_bin_stage_in_either_order() {
         const SUPPORT: &[(&str, &str, bool)] = &[
@@ -2474,11 +2472,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn two_inputs_sharing_an_identical_leaf_file_coexist() {
         // Two read-only variants of the same tool carry a byte-identical
-        // `bin/node` but diverge elsewhere, so they hash to different stage
+        // `bin/node` but differ elsewhere, so they hash to different stage
         // entries and collide at the shared leaf. Identical bytes must be a
-        // no-op, not a collision. (One side is placed as a real file by the
-        // filtered hardlink path; the other arrives via the unfiltered symlink
-        // path — the real-world exec_tools shape.)
+        // no-op, not a collision. As with real exec tools, the filtered hardlink
+        // path places one side as a real file, and the other side comes through
+        // the unfiltered symlink path.
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let stage = tmp.path().join("stage");
         let link = tmp.path().join("ws");
@@ -2529,10 +2527,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn skipped_present_leaf_is_still_recorded_in_the_inputs_list() {
-        // When a collision forces descent to individual leaves, a leaf that is
-        // skipped because identical content is already present must still be
-        // recorded in *this* input's list — otherwise a consumer reading the
-        // per-input list (e.g. exec tools) sees a short/empty list.
+        // When a collision forces descent to individual leaves, a leaf is skipped
+        // if identical content is already present. It must still be recorded in
+        // *this* input's list. Otherwise a consumer reading the per-input list
+        // (e.g. exec tools) sees a short or empty list.
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let stage = tmp.path().join("stage");
         let link = tmp.path().join("ws");
@@ -2581,7 +2579,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn two_inputs_with_differing_leaf_file_bail() {
-        // Same path, different bytes → a genuine collision that must surface.
+        // Same path, different bytes: a real collision, which must be an error.
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let stage = tmp.path().join("stage");
         let link = tmp.path().join("ws");
@@ -2602,8 +2600,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn genuine_file_collision_still_bails() {
-        // Exploding symlinked dirs must not mask a real conflict: two inputs
-        // claiming the same *file* path with different bytes is an error.
+        // Splitting symlinked dirs must not hide a real conflict: two inputs with
+        // the same *file* path and different bytes are an error.
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let stage = tmp.path().join("stage");
         let link = tmp.path().join("ws");
@@ -2744,17 +2742,17 @@ pub(crate) mod tests {
 
     /// Materializing a stage entry must not run on a tokio worker.
     ///
-    /// It reads the artifact's every byte out of the cache and writes the whole
-    /// tree to disk — for a read-only Go SDK input, ~11k files — and the cache
-    /// read underneath parks the calling thread on any queued sqlite write to
-    /// that key. It also runs under the stage `FLock`, so a parked worker holds
-    /// the lock every other consumer of that artifact is waiting on.
+    /// It reads every byte of the artifact out of the cache and writes the whole
+    /// tree to disk, which is ~11k files for a read-only Go SDK input. The cache
+    /// read also parks the calling thread on any queued sqlite write to that
+    /// key. It runs under the stage `FLock`, so a parked worker would hold the
+    /// lock that every other consumer of that artifact waits for.
     ///
-    /// The content records whether it was walked inside a `blocking::run` job
-    /// (`hcore::blocking::in_blocking_job` is the witness — tokio's blocking
-    /// threads carry no distinguishing name). Asserted positively — "not on a
-    /// worker" would pass vacuously, since `#[tokio::test]` runs the body on
-    /// the test thread.
+    /// The content records whether it was walked inside a `blocking::run` job.
+    /// It asks `hcore::blocking::in_blocking_job`, because tokio's blocking
+    /// threads have no distinguishing name. The test asserts "in a job", not "not
+    /// on a worker": `#[tokio::test]` runs the body on the test thread, so the
+    /// second would always pass.
     #[tokio::test]
     async fn stage_materialization_runs_off_the_runtime_workers() {
         struct ThreadRecordingTar {
@@ -2780,11 +2778,11 @@ pub(crate) mod tests {
 
         /// Record whether this runs inside a `blocking::run` job into `slot`.
         ///
-        /// A free function returning `()` rather than a lock inside `walk`:
+        /// It is a free function returning `()`, not a lock inside `walk`:
         /// `walk` returns a `Result`, and `clippy::unwrap_in_result` (denied in
-        /// this crate) rejects an `expect` there. Poisoning is ignored — the
-        /// `Option` is still consistent, and a poisoned slot would only hide the
-        /// assertion.
+        /// this crate) rejects an `expect` there. Poisoning is ignored, because
+        /// the `Option` is still consistent and a poisoned slot would only hide
+        /// the assertion.
         fn record_in_blocking_job(slot: &std::sync::Mutex<Option<bool>>) {
             let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
             *g = Some(hcore::blocking::in_blocking_job());
@@ -2833,7 +2831,7 @@ pub(crate) mod tests {
         buf
     }
 
-    // ---- holds (tool-shims spec I4, D27) ----
+    // ---- holds ----
 
     type ClearStep = Option<Box<dyn Fn(&Path)>>;
 
@@ -2885,7 +2883,7 @@ pub(crate) mod tests {
         }
 
         /// `stage_and_link` returns the hold, the links stay usable while it
-        /// lives, and `clear_stage` reclaims the entry only once it drops (N3).
+        /// lives, and `clear_stage` reclaims the entry only once it drops.
         #[tokio::test]
         async fn stage_link_holds_until_guard_drops() -> anyhow::Result<()> {
             let tmp = hcore::fsutil::tempdir()?;
@@ -2913,8 +2911,9 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        /// The skip is the exclusive try-lock: any shared holder, from this
-        /// process or another fd, keeps the entry and its `.ready` (R16).
+        /// `clear_stage` skips an entry when its exclusive try-lock fails. So any
+        /// shared holder, from this process or another fd, keeps the entry and
+        /// its `.ready`.
         #[tokio::test]
         async fn clear_stage_skips_held_entry() -> anyhow::Result<()> {
             let tmp = hcore::fsutil::tempdir()?;
@@ -2933,9 +2932,9 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        /// A warm hit after a cold one finds no lock file — the cold path's
-        /// exclusive release unlinked it. The hold creates it, and a shared
-        /// release never deletes it (R16).
+        /// A warm hit after a cold one finds no lock file, because the exclusive
+        /// release of the cold path unlinked it. The hold creates it, and a
+        /// shared release never deletes it.
         #[tokio::test]
         async fn warm_hold_creates_a_missing_lock_file() -> anyhow::Result<()> {
             let tmp = hcore::fsutil::tempdir()?;
@@ -2969,7 +2968,7 @@ pub(crate) mod tests {
         }
 
         /// Cancelled while a materializer holds the entry's lock: the stage
-        /// fails as cancelled, links nothing and holds nothing (R16).
+        /// fails as cancelled, links nothing and holds nothing.
         #[tokio::test]
         async fn cancelled_acquire_holds_nothing() -> anyhow::Result<()> {
             let tmp = hcore::fsutil::tempdir()?;
@@ -3007,7 +3006,7 @@ pub(crate) mod tests {
 
         /// `gc` sweeping in a loop while runs stage, link and read: every run
         /// that got its hold reads a whole tree through its links, never a
-        /// partial or vanished one (R16, E14).
+        /// partial or vanished one.
         #[test]
         fn gc_concurrent_with_build_never_links_partial_tree() -> anyhow::Result<()> {
             let tmp = hcore::fsutil::tempdir()?;
@@ -3035,16 +3034,16 @@ pub(crate) mod tests {
                         swept += removed;
                         // After a removal, sweep again only once every run
                         // still going has taken a new hold. A real `gc` does
-                        // not remove the same entry again within milliseconds,
-                        // and a sweeper that did could win every attempt a
-                        // run makes: the window between materializing and
-                        // holding includes the read lock's poll backoff (up to
-                        // 100ms) whenever another run holds the entry's lock.
-                        // On a loaded runner that came out about once in 25
-                        // runs as "kept disappearing … (8 attempts)". That is
-                        // the stage-clearing loop the bounded retry exists to
-                        // report. Waiting this way, each removal costs a run
-                        // at most one attempt, whatever the scheduling.
+                        // not remove the same entry again within milliseconds.
+                        // A sweeper that did could remove the entry in every
+                        // attempt of a run: the window between materializing
+                        // and holding includes the read lock's poll backoff (up
+                        // to 100ms) whenever another run holds the entry's
+                        // lock. On a loaded runner, about one run in 25 then
+                        // fails with "kept disappearing … (8 attempts)", which
+                        // is what the bounded retry exists to report. With this
+                        // wait, each removal costs a run at most one attempt,
+                        // whatever the scheduling.
                         if removed > 0 {
                             let seen: Vec<usize> =
                                 held.iter().map(|h| h.load(Ordering::Acquire)).collect();
@@ -3120,9 +3119,9 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        /// A `gc` landing between the `.ready` check and the lock never leaves the
-        /// tool holding a missing or half-deleted entry: every row ends with a
-        /// complete entry under a valid hold (D27).
+        /// A `gc` between the `.ready` check and the lock never leaves the tool
+        /// holding a missing or half-deleted entry: every row ends with a
+        /// complete entry under a valid hold.
         #[tokio::test]
         async fn hold_rechecks_ready_after_acquire() -> anyhow::Result<()> {
             type Interference = fn(&Path);
@@ -3202,7 +3201,7 @@ pub(crate) mod tests {
         }
 
         /// Interrupted at its one step between the two deletions, `clear_stage`
-        /// leaves an entry that is not ready — never `.ready` over a partial tree.
+        /// leaves an entry that is not ready, never `.ready` over a partial tree.
         #[test]
         fn clear_stage_interrupted_never_looks_ready() {
             let tmp = hcore::fsutil::tempdir().expect("tempdir");
@@ -3228,7 +3227,7 @@ pub(crate) mod tests {
         }
 
         /// Two inputs of one run with the same content each take their own
-        /// shared hold on the one entry; staging a sibling entry meanwhile
+        /// shared hold on the one entry. Staging a sibling entry meanwhile
         /// never deadlocks against them.
         #[tokio::test]
         async fn one_entry_held_twice_and_a_sibling_staged() -> anyhow::Result<()> {

@@ -1,0 +1,13 @@
+[package]
+name = "comment-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lints]
+workspace = true
+
+# No crate of heph: `lint` builds this one first, and must not wait for heph to compile.
+[dependencies]
+anyhow = "1.0.104"
+regex = "1.13.2"

@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-/// A file entry's data, readable only while it is the walker's current entry.
+/// The data of a file entry, readable only while it is the walker's current entry.
 ///
-/// `generation` is the walker's own counter, shared by every reader it hands
-/// out; `at` is its value when this entry was yielded. The walker bumps it
-/// whenever it moves on (and when it is dropped), so a reader whose `at` no
-/// longer matches refuses to read rather than reading through a borrow of the
-/// archive that has moved past it.
+/// `generation` is the walker's counter, shared with all its readers. `at` is the
+/// value of the counter when the walker returned this entry. The walker
+/// increments the counter when it moves to the next entry and when it is dropped.
+/// A reader whose `at` is different then refuses to read, because its borrow of
+/// the archive is not valid any more.
 struct EntryReader {
     entry: tar::Entry<'static, Box<dyn Read>>,
     generation: Arc<AtomicU64>,
@@ -34,18 +34,18 @@ impl Read for EntryReader {
     }
 }
 
-// entries must be declared before _archive: Rust drops fields in declaration order,
-// so entries (which borrows from archive's heap) is freed before _archive.
+// `entries` must be declared before `_archive`. It borrows from the archive's heap
+// allocation, and Rust drops fields in the order of their declaration.
 pub struct TarWalker {
     entries: tar::Entries<'static, Box<dyn Read>>,
     _archive: Box<tar::Archive<Box<dyn Read>>>,
-    /// Moves on every `next()` and on drop; see [`EntryReader`].
+    /// Incremented on every `next()` and on drop. See [`EntryReader`].
     generation: Arc<AtomicU64>,
 }
 
 impl Drop for TarWalker {
-    /// The archive a reader borrows from is freed with the walker, so a reader
-    /// that outlives it must go stale too.
+    /// The archive that a reader borrows from is freed with the walker, so a
+    /// reader that outlives the walker must refuse to read.
     fn drop(&mut self) {
         self.generation.fetch_add(1, Ordering::Release);
     }
@@ -75,7 +75,7 @@ impl Iterator for TarWalker {
     type Item = anyhow::Result<WalkEntry>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // Every reader handed out so far is now stale.
+        // Every earlier reader refuses to read from here on.
         let at = self.generation.fetch_add(1, Ordering::Release) + 1;
         loop {
             let entry = match self.entries.next()? {
@@ -118,17 +118,16 @@ impl Iterator for TarWalker {
                 Err(e) => return Some(Err(e.into())),
             };
             let x = mode & 0o111 != 0;
-            // Straight off the header we just parsed — no extra read.
+            // The header is already parsed, so this reads nothing.
             let size = entry.header().size().unwrap_or(0);
             // SAFETY: entry borrows from entries which borrows from archive's stable heap allocation.
             // EntryReader refuses to read once the walker advances or is dropped.
             // A reader may also outlive the walker: dropping it drops the
             // `tar::Entry`, which has no `Drop` impl and holds only borrows and
             // owned buffers, so the drop never touches the freed archive.
-            // (Follow-up, predates this: under Stacked Borrows, moving the
-            // `Box` archive into the walker retags it while `entries` still
-            // borrows through `ptr`; owning it as a raw pointer would avoid
-            // that.)
+            // Known limitation: under Stacked Borrows, moving the `Box` archive
+            // into the walker retags it while `entries` still borrows through
+            // `ptr`. Owning the archive as a raw pointer would avoid that.
             let entry = unsafe {
                 mem::transmute::<tar::Entry<'_, Box<dyn Read>>, tar::Entry<'static, Box<dyn Read>>>(
                     entry,
@@ -152,8 +151,8 @@ impl Iterator for TarWalker {
 }
 
 /// Packs `entries` (a [`Content::walk`](super::Content::walk)) as a tar archive
-/// into `w`, which it gives back once the archive has ended. Each entry's bytes
-/// are streamed straight into the archive, never collected.
+/// into `w`, and returns `w` once the archive is complete. The bytes of each entry
+/// are streamed into the archive and never held whole in memory.
 pub fn pack_entries<W: Write>(
     entries: impl Iterator<Item = anyhow::Result<WalkEntry>>,
     w: W,
@@ -176,7 +175,8 @@ pub fn pack_entries<W: Write>(
                 let mut header = tar::Header::new_gnu();
                 header.set_size(0);
                 header.set_entry_type(tar::EntryType::Symlink);
-                // Not read by heph; an older one, or a plugin, may insist on it.
+                // This heph does not read the mode of a link, but an older heph
+                // or a plugin may require one.
                 header.set_mode(0o777);
                 header.set_cksum();
                 builder
@@ -233,17 +233,17 @@ impl TarPacker {
         self.pack_with_stop(to, &|| false)
     }
 
-    /// [`pack`](Self::pack), stopping with an error as soon as `stop` reads
-    /// true: polled before each entry and on every chunk of an entry's bytes
-    /// (see [`StopRead`]), so a cancelled pack reads and writes at most the
-    /// rest of one chunk after it is asked to stop. What was written to `to`
-    /// by then is a truncated archive; the caller must not publish it.
+    /// [`pack`](Self::pack), but it stops with an error as soon as `stop`
+    /// returns true. It calls `stop` before each entry and on every chunk of an
+    /// entry's bytes (see [`StopRead`]). So after a cancellation it reads and
+    /// writes at most the rest of one chunk.
     ///
-    /// Every symlink packed must stay inside the archive: relative, and
-    /// resolving from its own directory to a file or a directory of the same
-    /// archive (see [`check_links`]). The check runs once every member is
-    /// known, after the members are written, so a pack that fails it has
-    /// also written a partial archive the caller must not publish.
+    /// Every symlink must be relative and resolve to a file or a directory of
+    /// the same archive (see [`check_links`]). This check needs all members, so
+    /// it runs after they are written.
+    ///
+    /// After any error, `to` holds an incomplete or refused archive, and the
+    /// caller must not publish it.
     pub fn pack_with_stop<W: Write>(self, to: W, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
         let mut builder = tar::Builder::new(to);
         let mut members: Vec<(String, MemberKind)> = Vec::with_capacity(self.entries.len());
@@ -351,31 +351,31 @@ impl TarPacker {
     }
 }
 
-/// What a member of a packed archive is, as far as [`check_links`] cares.
+/// What a member of a packed archive is, for [`check_links`].
 #[derive(Debug)]
 pub(super) enum MemberKind {
     File,
     Dir,
     /// A symlink, and its target as written.
     Link(PathBuf),
-    /// A hardlink (only an appended tar carries one), and the member it
-    /// names, relative to the archive root.
+    /// A hardlink, and the member it names, relative to the archive root. Only an
+    /// appended tar can contain one.
     HardLink(PathBuf),
 }
 
-/// The last sentence of every refusal of a symlink: the rule it broke.
+/// The rule for symlinks. Every error about a link that breaks it ends with this.
 const LINK_RULE: &str = "A symlink in an artifact must be relative and resolve to a file or \
                          directory packed in the same artifact (the same output group).";
 
-/// How many links one resolution may cross, the link itself included, before
-/// it is called a loop: as many as macOS follows to open a file (Linux follows
-/// 40). So what is packed on one can be opened on the other. The `archive`
-/// crate's unpacker refuses by the same number.
+/// One resolution may follow at most this many links, the link itself included.
+/// More is an error, as for a loop. macOS follows 32 links to open a file and
+/// Linux follows 40, so an archive packed on one can be opened on the other. The
+/// unpacker of the `archive` crate has the same limit.
 pub const MAX_LINK_HOPS: u32 = 32;
 
-/// The path of a member of an appended tar. Refused when it is not UTF-8
-/// (two such names could alias in [`check_links`]) or would unpack outside
-/// the archive (see [`member_key`]).
+/// The path of a member of an appended tar. A path that is not UTF-8 is refused,
+/// because two such names could look the same to [`check_links`]. A path that
+/// would unpack outside the archive is refused too (see [`member_key`]).
 fn appended_member_path<R: Read>(
     entry: &tar::Entry<'_, R>,
     tar_path: &str,
@@ -395,34 +395,28 @@ fn appended_member_path<R: Read>(
 
 /// Refuse an archive holding a symlink that does not stay inside it.
 ///
-/// A link is kept only when its target is relative and, resolved lexically
-/// from the link's own directory, names a file or a directory of the same
-/// archive. Links crossed on the way (as an intermediate component or as the
-/// final one) are followed through their own targets, which must stay inside
-/// too. A directory counts as "in the archive" when a member lives under it
-/// or the archive carries it as an explicit directory entry.
+/// The target of a link must be relative, and must resolve from the link's own
+/// directory to a file or a directory of the same archive. Every other link on
+/// the way is followed, and must stay inside too. A directory is in the archive
+/// if a member is below it, or if the archive has an entry for it. Otherwise a
+/// consumer would follow a link out of the archive (`../../etc/passwd`), to an
+/// absolute path, to a missing file or around a loop.
 ///
-/// A link's target is resolved as POSIX resolves a path, on the unpacked
-/// archive: every component it looks inside or climbs out of (`..`) must be
-/// a directory the archive unpacks — the root always is — so
-/// `missing/../f.txt` and `f.txt/../g` are refused rather than read as `f.txt`
-/// and `g`, and a `..` after a link climbs from where the link points.
+/// The target is resolved as POSIX does it, but on the list of members and not on
+/// the filesystem. Each component before a name or a `..` must be a directory of
+/// the unpacked archive (the root always is one). So `missing/../f.txt` and
+/// `f.txt/../g` are refused, and are not read as `f.txt` and `g`. A `..` after a
+/// link starts from where the link points.
 ///
-/// No member may be packed beneath a link member (`a/l -> ..` and `a/l/x`):
-/// unpacking it would write through the link, somewhere this check never
-/// looked. An appended hardlink must name a regular file of the archive.
+/// No member may be packed below a link (`a/l -> ..` and `a/l/x`): the unpacker
+/// would write through the link, to a place that this check does not look at. An
+/// appended hardlink must name a regular file of the archive.
 ///
-/// Lexical, not through the filesystem: what a consumer sees is the unpacked
-/// archive, where every member path is a real directory chain. So a link out
-/// of the archive (`../../etc/passwd`), to an absolute path, to nothing the
-/// archive carries, or round in a loop, fails the pack instead of being
-/// handed to a consumer that would follow it.
+/// Without links this is cheap: the members are indexed only once a link is found.
 ///
-/// Free when the archive has no links: the member list is only indexed once
-/// one is found.
-///
-/// With `slashes`, a target that ends in `/` or `/.` has to be a directory, as
-/// it has to for whoever opens it. heph packs such a link to a file.
+/// With `slashes`, a target that ends in `/` or `/.` must be a directory, because
+/// opening it fails otherwise. heph's own packer accepts such a link to a file, so
+/// it does not set `slashes`.
 pub(super) fn check_links(members: &[(String, MemberKind)], slashes: bool) -> anyhow::Result<()> {
     use std::collections::{HashMap, HashSet};
 
@@ -438,9 +432,9 @@ pub(super) fn check_links(members: &[(String, MemberKind)], slashes: bool) -> an
         .map(|(p, _)| member_key(p).map_err(|why| anyhow::anyhow!("member {p} {why}")))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let mut files: HashSet<&str> = HashSet::new();
-    // Every directory the unpacked archive has: the root, each explicit
-    // directory entry and every strict prefix of a member. Closed under
-    // prefixes, which is what lets the indexing below stop early.
+    // Every directory of the unpacked archive: the root, each directory entry and
+    // every parent of a member. If a directory is in the set, all its parents are
+    // too, so the loop below can stop early.
     let mut dirs: HashSet<&str> = HashSet::from([""]);
     let mut links: HashMap<&str, &Path> = HashMap::new();
     for (key, (_, kind)) in keys.iter().zip(members) {
@@ -449,7 +443,7 @@ pub(super) fn check_links(members: &[(String, MemberKind)], slashes: bool) -> an
             MemberKind::Dir => Some(key),
             _ => parent_key(key),
         };
-        // Deepest first: a directory already present has its ancestors too.
+        // Deepest first: if a directory is already there, so are its parents.
         while let Some(d) = dir {
             if !dirs.insert(d) {
                 break;
@@ -478,7 +472,7 @@ pub(super) fn check_links(members: &[(String, MemberKind)], slashes: bool) -> an
              artifact; a hardlink in an artifact must name one of its own files",
             target.display()
         );
-        // Once unpacked, a hardlink is a file a symlink may point to.
+        // An unpacked hardlink is a file, so a symlink may point to it.
         files.insert(key);
     }
 
@@ -532,8 +526,8 @@ pub(super) fn check_links(members: &[(String, MemberKind)], slashes: bool) -> an
     Ok(())
 }
 
-/// The directory holding the member `key`, `""` being the root; `None` for
-/// the root itself.
+/// The directory of the member `key`. `""` is the root, and the root itself gives
+/// `None`.
 fn parent_key(key: &str) -> Option<&str> {
     if key.is_empty() {
         return None;
@@ -541,14 +535,14 @@ fn parent_key(key: &str) -> Option<&str> {
     Some(key.rsplit_once('/').map_or("", |(parent, _)| parent))
 }
 
-/// A member path in the one spelling [`check_links`] looks members up by:
-/// `/`-joined components, with `.` and empty ones dropped, so `./a//b` and
-/// `a/b` are the same member. Borrowed when the path is already in that
-/// spelling, as every path heph packs is.
+/// The key by which [`check_links`] finds a member: the components of its path
+/// joined with `/`, without `.` and empty ones. So `./a//b` and `a/b` are the same
+/// member. The result is borrowed when the path already has that form, as every
+/// path that heph packs has.
 ///
-/// A path with a `..` component or a leading `/` is refused rather than
-/// normalized: it would unpack somewhere else than its key says (`a/../b` is
-/// not `a/b`), or outside the archive.
+/// A path with a `..` component or a leading `/` is refused. It would unpack
+/// outside the archive, or to another place than its key says (`a/../b` is not
+/// `a/b`).
 fn member_key(path: &str) -> Result<std::borrow::Cow<'_, str>, &'static str> {
     if path.starts_with('/') {
         return Err("is an absolute path, which would unpack outside the artifact");
@@ -581,8 +575,8 @@ enum Unresolved {
     Escapes,
     Loops,
     NotUtf8,
-    /// Looked inside, or climbed out of, this key, which the archive does not
-    /// unpack as a directory.
+    /// The target goes through this key (a name or a `..` follows it), but it is
+    /// not a directory of the unpacked archive.
     NotADir(String),
 }
 
@@ -613,8 +607,8 @@ impl std::fmt::Display for Unresolved {
     }
 }
 
-/// Resolve the link member `link` (a [`member_key`]) to the member key its
-/// `target` names, following every link member crossed on the way.
+/// Resolve the link member `link` (a [`member_key`]) to the member key that its
+/// `target` names. It follows every link member on the way.
 fn resolve_link<'a>(
     link: &str,
     target: &'a Path,
@@ -628,7 +622,7 @@ fn resolve_link<'a>(
 
     let mut cur = parent_key(link).unwrap_or("").to_owned();
     let mut pending: Vec<Component<'a>> = target.components().rev().collect();
-    // `link` is the first.
+    // `link` itself is the first hop.
     let mut hops = 1u32;
     while let Some(c) = pending.pop() {
         let name = match c {
@@ -637,8 +631,8 @@ fn resolve_link<'a>(
             Component::ParentDir => None,
             Component::Normal(n) => Some(n.to_str().ok_or(Unresolved::NotUtf8)?),
         };
-        // Looking inside `cur`, or climbing out of it: it has to be a
-        // directory once unpacked.
+        // A name or a `..` follows `cur`, so it must be a directory of the
+        // unpacked archive.
         if !dirs.contains(cur.as_str()) {
             return Err(Unresolved::NotADir(cur));
         }
@@ -785,9 +779,9 @@ mod tests {
 
     const STALE: &str = "stale tar entry: next() advanced past this entry";
 
-    /// A file's reader is valid until the walker moves on — past a symlink,
-    /// another file or the end — and refuses every read after that, while the
-    /// current entry's reader still reads.
+    /// The reader of a file is valid until the walker moves on, to a symlink, to
+    /// another file or to the end. After that it refuses every read. The reader
+    /// of the current entry still reads.
     #[test]
     fn a_reader_is_stale_once_the_walker_advances() {
         let mut walker = TarWalker::new(Cursor::new(two_files_and_a_link())).expect("walker");
@@ -814,8 +808,8 @@ mod tests {
         assert_eq!(err.to_string(), STALE);
     }
 
-    /// The archive a reader borrows from goes with the walker, so a reader
-    /// that outlives its walker is stale rather than a read of freed memory.
+    /// The archive that a reader borrows from is freed with the walker. Without
+    /// this check, a reader that outlives its walker would read freed memory.
     #[test]
     fn a_reader_is_stale_once_the_walker_is_dropped() {
         let mut walker = TarWalker::new(Cursor::new(two_files_and_a_link())).expect("walker");
@@ -827,7 +821,7 @@ mod tests {
 
     #[test]
     fn walk_rejects_absolute_symlink() {
-        // Build a tar with an absolute symlink manually (bypassing TarPacker's check).
+        // `TarPacker` refuses an absolute symlink, so build this tar by hand.
         let mut buf = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut buf);
@@ -851,7 +845,7 @@ mod tests {
         );
     }
 
-    /// Counts what reaches it and trips `stop` once `trip_after` bytes have.
+    /// Counts the bytes written to it, and sets `stop` after `trip_after` bytes.
     struct TripWriter {
         written: u64,
         trip_after: u64,
@@ -871,8 +865,8 @@ mod tests {
         }
     }
 
-    /// A pack stopped while copying one large file stops within a chunk,
-    /// rather than reading the rest of the file.
+    /// A pack that is cancelled while it copies a large file stops within one
+    /// chunk and does not read the rest of the file.
     #[test]
     fn pack_stops_inside_a_large_file() {
         const SIZE: u64 = 32 << 20;
@@ -926,9 +920,9 @@ mod tests {
             .pack_with_stop(&mut w, &stop)
             .expect_err("a stopped pack fails");
         assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
-        // The trip lands on an entry boundary or one entry short of it,
-        // depending on how the tar builder splits its writes; either way at
-        // most one more entry follows it, not the other eighteen.
+        // How the tar builder splits its writes decides whether the stop comes
+        // at the end of an entry or just before it. In both cases at most one
+        // more entry follows, not the other eighteen.
         assert!(
             w.written <= 2 * 1024,
             "at most one entry past the stop: wrote {} of {}",
@@ -937,8 +931,8 @@ mod tests {
         );
     }
 
-    /// Pack `files` (path, body) and `links` (path, target) laid out on disk
-    /// under a temp dir, each member packed at its own relative path.
+    /// Create `files` and `links` (path, target) on disk under a temp dir, and
+    /// pack each one at its own relative path.
     fn pack_tree(files: &[&str], links: &[Link<'_>]) -> anyhow::Result<Vec<u8>> {
         let dir = tempfile::tempdir()?;
         let mut packer = TarPacker::new();
@@ -963,12 +957,12 @@ mod tests {
         Ok(buf)
     }
 
-    /// A symlink to lay out on disk: (path, target).
+    /// A symlink to create on disk: (path, target).
     type Link<'a> = (&'a str, &'a str);
     /// A pack case: name, files, links.
     type Case<'a> = (&'a str, &'a [&'a str], &'a [Link<'a>]);
 
-    /// Links that resolve to a file or a directory of the same archive pack.
+    /// A link that resolves to a file or a directory of the same archive is packed.
     #[test]
     fn pack_keeps_links_that_stay_inside() {
         let cases: &[Case<'_>] = &[
@@ -1124,8 +1118,8 @@ mod tests {
         }
     }
 
-    /// A symlink carried in by `append_tar` is checked against the whole
-    /// archive, not only against the tar it came from.
+    /// A symlink from `append_tar` is checked against the whole archive, not only
+    /// against the tar it came from.
     #[test]
     fn appended_tar_links_are_checked_against_the_whole_archive() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1160,8 +1154,8 @@ mod tests {
             .expect("the link's target is another member of the archive");
     }
 
-    /// A chain crossing exactly [`MAX_LINK_HOPS`] links packs; one more is a
-    /// loop.
+    /// A chain of exactly [`MAX_LINK_HOPS`] links is packed. One link more is
+    /// refused as a loop.
     #[test]
     fn link_hops_boundary() {
         let chain = |crossed: usize| -> Vec<(String, String)> {
@@ -1187,9 +1181,9 @@ mod tests {
     /// A raw tar entry: (name, type, link target).
     type RawEntry<'a> = (&'a str, tar::EntryType, &'a str);
 
-    /// Write a tar of raw entries into `dir`, each name stored byte for byte,
-    /// as a foreign tar may hold it (the builder's own path setters normalize
-    /// or refuse these).
+    /// Write a tar of raw entries into `dir`. Each name is stored byte for byte,
+    /// as in a tar from another program, because the path setters of the builder
+    /// normalize or refuse such names.
     fn raw_tar(dir: &Path, entries: &[RawEntry<'_>]) -> String {
         let path = dir.join("raw.tar");
         let mut builder = tar::Builder::new(File::create(&path).expect("create"));
@@ -1228,9 +1222,9 @@ mod tests {
         Ok(buf)
     }
 
-    /// What an appended tar may carry: members anywhere inside the archive,
-    /// directories (an explicit empty one is a valid link target), and
-    /// hardlinks to its own files.
+    /// An appended tar may contain members anywhere inside the archive,
+    /// directories, and hardlinks to its own files. An empty directory entry is a
+    /// valid link target.
     #[test]
     fn appended_tar_members_that_stay_inside() {
         use tar::EntryType::{Directory, Link, Regular, Symlink};
@@ -1253,9 +1247,9 @@ mod tests {
         }
     }
 
-    /// What an appended tar may not carry: a member path that unpacks
-    /// elsewhere, a hardlink to anything but one of its own files, or an
-    /// entry that is not a file, directory or link.
+    /// An appended tar may not contain a member path that unpacks to another
+    /// place, a hardlink to anything but one of its own files, or an entry that
+    /// is not a file, a directory or a link.
     #[test]
     fn appended_tar_members_that_leave_are_refused() {
         use tar::EntryType::{Fifo, Link, Regular, Symlink};
@@ -1300,8 +1294,8 @@ mod tests {
         }
     }
 
-    /// A link that does not stay inside names what it resolved to, the
-    /// fix, and the rule, with paths printed as paths.
+    /// The error about a link that leaves the archive says what it resolved to,
+    /// how to fix it, and the rule. It prints paths without quotes or escapes.
     #[test]
     fn link_refusal_names_the_fix() {
         let err = pack_tree(&["a.txt"], &[("d/l", "../b.txt")]).expect_err("dangling");

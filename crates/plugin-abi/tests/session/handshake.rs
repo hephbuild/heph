@@ -1,4 +1,4 @@
-//! Both hellos: who refuses whom, and with which words.
+//! The hellos of both sides: which side refuses the other, and with which words.
 
 use super::create::request;
 use super::features::{self, NEWEST};
@@ -35,7 +35,7 @@ thread_local! {
     static ACCEPT: RefCell<Option<Accept>> = const { RefCell::new(None) };
 }
 
-/// Answers as [`open`] was told to on this thread.
+/// Answers with the `Accept` that [`Sides::open_with`] was given on this thread.
 struct Told;
 impl link::Plugin for Told {
     fn accept(hello: &[u8], _: link::Link, functions: PortFns) -> link::Answer {
@@ -50,7 +50,7 @@ impl link::Plugin for Told {
     }
 }
 
-/// What a build says that speaks these numbers, with every feature that was there by then.
+/// The hello of a build that speaks these numbers and has every feature up to the highest of them.
 pub fn hello(side: Side, numbers: RangeInclusive<u32>) -> Hello {
     let (min, max) = numbers.clone().into_inner();
     let has = |f: &&&Feature| f.side == side && f.since <= max;
@@ -67,8 +67,8 @@ pub fn hello(side: Side, numbers: RangeInclusive<u32>) -> Hello {
     }
 }
 
-/// The toy's features, of which `runner.routes` and `hook` need something of the link: that makes an
-/// ability and a kind that a link can be without.
+/// The toy's features, but `runner.routes` and `hook` depend on the link. So the tests have an ability
+/// and a kind of component that a link may be unable to carry.
 fn known() -> Vec<&'static Feature> {
     static ROUTES: Feature = Feature {
         class: Class::Link,
@@ -86,7 +86,7 @@ fn known() -> Vec<&'static Feature> {
     features::ALL.iter().map(of_link).collect()
 }
 
-/// The toy over a link that lacks what these need, and so does a port over it.
+/// The toy over a link that cannot carry the features in `NARROW`. A port over it cannot either.
 pub struct Narrow;
 impl Protocol for Narrow {
     const SCHEMA: &'static Schema = &Schema {
@@ -113,13 +113,13 @@ pub fn refused(why: NotConnected) -> Refused {
 pub struct Sides {
     pub heph: Hello,
     pub plugin: Hello,
-    /// What the variables hold back of this heph.
+    /// What the environment variables turn off in this heph.
     pub switches: Switches,
     pub roots: Arc<Objects>,
 }
 
 impl Sides {
-    /// Two builds of today.
+    /// Two builds that both speak every number.
     pub fn newest() -> Self {
         Self::new(1..=NEWEST, 1..=NEWEST)
     }
@@ -133,12 +133,12 @@ impl Sides {
         }
     }
 
-    /// The plugin's own answer.
+    /// The plugin's own answer, with a root that serves nothing.
     fn accept<P: Protocol>(&self) -> Accept {
         self.serving::<P>(|arrived| arrived.unknown())
     }
 
-    /// The same with a root that serves something.
+    /// The plugin's own answer, with a root that serves `route`.
     pub fn serving<P: Protocol>(
         &self,
         route: impl Fn(Arrived<'_>) -> Answer + Send + Sync + 'static,
@@ -157,7 +157,7 @@ impl Sides {
         self.open_with::<P>(accept, |arrived| arrived.unknown(), |_| ())
     }
 
-    /// `route` is heph's, and `see` gets heph's root object as the link does.
+    /// `route` serves heph's root, and `see` gets the same root object that the link gets.
     pub fn open_with<P: Protocol>(
         &self,
         accept: Accept,
@@ -173,7 +173,7 @@ impl Sides {
         self.reach::<P, _, _>(over, route, connect).map_err(refused)
     }
 
-    /// heph's half over whatever `connect` opens.
+    /// heph's side of the handshake, over the connection that `connect` opens.
     pub fn reach<P: Protocol, C: Into<Connected>, E: Into<OpenError>>(
         &self,
         over: Over,
@@ -198,7 +198,7 @@ impl Sides {
         self.open::<Toy>(self.accept::<Toy>())
     }
 
-    /// What both said, where neither goes on: the plugin alone, and heph with that answer.
+    /// The refusals of both sides: the plugin's words, and heph's refusal after it got that answer.
     fn refused(&self) -> (String, Refused) {
         let accept = self.accept::<Toy>();
         let answer = accept(&self.heph.encode(), PortFns::default());
@@ -213,7 +213,7 @@ impl Sides {
 
         let by_both = self.connect().expect_err("a refusal");
         assert_eq!(self.roots.held(), 0);
-        // One that goes on where it should not is refused by heph.
+        // If a plugin accepts where it should refuse, heph refuses it.
         let (hello, held) = (self.plugin.encode(), self.roots.clone());
         let lax: Accept = Box::new(move |_, _| {
             let root = Some(held.own(&line()).into_object());
@@ -239,7 +239,7 @@ fn a_handshake_passes() {
     assert_eq!(sides.roots.held(), 0);
 }
 
-/// A rule, two hellos that break it, and what a user reads.
+/// Two hellos that break a rule, the reason of the refusal, and the message that a user reads.
 type Broken = (fn() -> Sides, Reason, &'static str);
 
 const REFUSED: &[Broken] = &[
@@ -256,7 +256,7 @@ const REFUSED: &[Broken] = &[
     ),
     (
         || {
-            // Not the newest, since the words say how many there are.
+            // A fixed range, not the newest: the message holds the number of bytes of its digests.
             let mut sides = Sides::new(1..=12, 1..=12);
             sides.heph.digests.pop();
             sides
@@ -319,7 +319,7 @@ fn each_side_refuses_by_the_same_rules() {
     }
 }
 
-/// What a user reads of a toy of which `what` is wrong.
+/// The message that a user reads if `what` is wrong with the toy.
 fn broken(what: &str) -> String {
     format!(
         "plugin \"toy\" is not a usable heph plugin: {what}. Use another release of \"toy\", or \
@@ -327,7 +327,7 @@ fn broken(what: &str) -> String {
     )
 }
 
-/// What a peer sends that answers whatever it gets with these bytes.
+/// A plugin that answers any hello with these bytes.
 fn says(hello: impl Into<Vec<u8>>, root: Option<session::Own>) -> Accept {
     let hello = hello.into();
     let root = root.map(session::Own::into_object);
@@ -339,7 +339,7 @@ fn a_hello_that_cannot_be_decoded_is_refused() {
     const CUT_SHORT: [u8; 2] = [3 << 3 | 2, 9];
     let sides = Sides::newest();
     let wrong = broken("its hello is wrong: a hello that cannot be decoded");
-    // Whether the plugin says yes or no.
+    // With a root the plugin accepts, and without one it refuses.
     let root = sides.roots.own(&line());
     for root in [Some(root), None] {
         let refused = sides.open::<Toy>(says(CUT_SHORT, root));
@@ -353,7 +353,7 @@ fn a_hello_that_cannot_be_decoded_is_refused() {
     let said = Hello::decode(&answer.hello).expect("a whole hello");
     let words = "this heph is broken: its hello is wrong: a hello that cannot be decoded";
     assert_eq!(said.refusal, words);
-    // heph finds nothing wrong itself, so it shows them.
+    // heph itself finds nothing wrong, so it shows the plugin's words.
     let refused = sides.open::<Toy>(says(answer.hello, None));
     let refused = refused.expect_err("a refusal");
     let shown = (Reason::Broken, broken(words));
@@ -361,7 +361,8 @@ fn a_hello_that_cannot_be_decoded_is_refused() {
     assert_eq!(sides.roots.held(), 0);
 }
 
-/// heph's own reason is worth more than the plugin's words, and no word at all is told as such.
+/// If heph has a reason of its own, it shows that one and not the plugin's words. If the plugin gave no
+/// words, the message says so.
 #[test]
 fn a_refusal_is_told_in_the_words_that_help() {
     let old = Sides::new(5..=NEWEST, 1..=4);
@@ -378,11 +379,11 @@ fn a_refusal_is_told_in_the_words_that_help() {
     let silent = "it refused to connect and gave no reason";
     assert_eq!(told(&fine, ""), broken(silent));
 
-    // One that is too long for a hello is cut, and still arrives.
+    // A refusal that is too long for a hello is cut, and still arrives.
     let long = session::refuse(&fine.plugin, &"a".repeat(2 << 20));
     let refused = fine.open::<Toy>(says(long, None));
     assert!(refused.expect_err("a refusal").message.contains("aaa"));
-    // The link's own reasons go the same way.
+    // A refusal that the link makes reaches the user in the same way.
     let panics: Accept = Box::new(|_, _| panic!("no luck"));
     let refused = fine.open::<Toy>(panics).expect_err("a refusal");
     let panicked = "the plugin panicked while it was connecting: no luck";
@@ -390,7 +391,7 @@ fn a_refusal_is_told_in_the_words_that_help() {
     assert_eq!(fine.roots.held(), 0);
 }
 
-/// The toy again, where two features need a function that no port has.
+/// The toy, but two of its features need a function that no port has.
 struct Functions;
 impl Protocol for Functions {
     const SCHEMA: &'static Schema = &Schema {
@@ -415,7 +416,7 @@ fn a_feature_that_is_on_needs_its_function() {
     assert_eq!(refused.message, broken(what));
     assert_eq!(sides.roots.held(), 0);
 
-    // Off, it needs none.
+    // A feature that is off needs no function.
     let mut sides = Sides::newest();
     sides.plugin.provides.retain(|name| name != "runner");
     sides.heph.provides.retain(|name| name != "plugin.assets");
@@ -423,8 +424,8 @@ fn a_feature_that_is_on_needs_its_function() {
     handshake.expect("a connection");
 }
 
-/// What a link does not carry stays on in the agreement, which the plugin computes too. heph does not
-/// use it, so that the plugin's port need not have it either.
+/// A plugin's feature that the link cannot carry stays on in the agreement, because the plugin computes
+/// the same agreement. heph does not use the feature, so the plugin's port needs no function for it.
 #[test]
 fn a_port_may_lack_what_heph_does_not_use() {
     let sides = Sides::newest();
@@ -434,12 +435,12 @@ fn a_port_may_lack_what_heph_does_not_use() {
     let hook = (agree::Side::Plugin, "hook");
     assert!(agreement.agreed().is_on(hook.0, hook.1));
     assert!(!agreement.usable(hook.0, hook.1));
-    // One of heph's is off for both.
+    // A feature of heph's that the link cannot carry is off for both sides.
     let local = (agree::Side::Heph, "artifact.local_path");
     assert!(!agreement.agreed().is_on(local.0, local.1));
 }
 
-/// The toy of a plugin whose port to heph cannot open an artifact where it lies.
+/// The toy of a plugin whose port to heph cannot open an artifact by its local path.
 struct Apart;
 impl Protocol for Apart {
     const SCHEMA: &'static Schema = &Schema {
@@ -448,7 +449,7 @@ impl Protocol for Apart {
     };
 }
 
-/// The plugin judges the port it gets by what is on.
+/// The plugin checks that the port it gets has a function for every feature that is on.
 #[test]
 fn a_port_has_what_heph_says_it_carries() {
     let sides = Sides::newest();
@@ -468,7 +469,7 @@ fn a_port_has_what_heph_says_it_carries() {
     assert_eq!(sides.roots.held(), held);
 }
 
-/// What heph and then the plugin say to whoever uses `feature` on this connection, which is off.
+/// The messages for a use of `feature`, which is off on this connection: heph's, then the plugin's.
 fn told(sides: &Sides, feature: &'static Feature) -> [String; 2] {
     let (tell, hear) = mpsc::channel();
     let says = move |features: &Features| features.absent(feature).expect("it is off").to_string();
@@ -490,14 +491,14 @@ fn told(sides: &Sides, feature: &'static Feature) -> [String; 2] {
     [by_heph, hear.recv().expect("the plugin's")]
 }
 
-/// Whoever reads one is sent to the side, the build or the variable that it is about.
+/// Each message names what turned the feature off: a side, a build or an environment variable.
 #[test]
 fn what_is_off_is_told_with_what_helps() {
     use features::{EVENT_FINISHED as FINISHED, HEPH_UPTIME as UPTIME, LOG_TARGET};
 
     let old_plugin = || Sides::new(1..=NEWEST, 1..=8);
     let old_heph = || Sides::new(1..=8, 1..=NEWEST);
-    // Number 8 is another one to this plugin.
+    // This plugin has other digests from number 8 on, as if built from another source tree.
     let mut trees = Sides::newest();
     let digests = trees.plugin.digests.iter_mut();
     digests.skip(7 * DIGEST_BYTES).for_each(|byte| *byte = 0);
@@ -512,7 +513,7 @@ fn what_is_off_is_told_with_what_helps() {
 
     let mut wrong = Vec::new();
     for (sides, feature, by_heph, by_plugin) in [
-        // Of the two sides it is the older one, whichever provides the feature.
+        // The message blames the older side, whichever side provides the feature.
         (
             old_plugin(),
             &FINISHED,
@@ -555,7 +556,7 @@ fn what_is_off_is_told_with_what_helps() {
              finished; install a newer release of the plugin",
             None,
         ),
-        // The plugin sees no variable, only a heph that has less.
+        // The plugin does not see the variable, only a heph that has less.
         (
             held_back(None, Some("heph.uptime")),
             &UPTIME,

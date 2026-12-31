@@ -2,8 +2,8 @@
 //! a target serves for a client to connect to (a debugger), each with an
 //! opaque protocol label and a default port.
 //!
-//! Nothing here reaches a hash (EP1): it is [`TargetMeta`](crate::TargetMeta),
-//! and the port a run binds is the client's, runtime-only.
+//! Nothing here reaches a hash: it is [`TargetMeta`](crate::TargetMeta). The
+//! client may choose the port a run binds, and that port is runtime-only.
 
 use hmodel::endpoint::EndpointName;
 use hmodel::htaddr::Addr;
@@ -16,8 +16,8 @@ pub const MAX_ENDPOINTS: usize = 8;
 /// The longest endpoint protocol label: `[a-z0-9-]{1,32}`.
 pub const MAX_PROTOCOL_LEN: usize = 32;
 
-/// Whether `protocol` is a well-formed label: `[a-z0-9-]{1,32}`. Its meaning
-/// is never read (EP3).
+/// Whether `protocol` is a well-formed label: `[a-z0-9-]{1,32}`. heph never
+/// interprets the label.
 pub fn is_protocol(protocol: &str) -> bool {
     !protocol.is_empty()
         && protocol.len() <= MAX_PROTOCOL_LEN
@@ -62,12 +62,13 @@ impl EndpointDecl {
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct EndpointSpec {
     pub name: EndpointName,
-    /// Carried unread (EP3): the client maps it to an attach configuration.
+    /// heph never interprets it: the client maps it to an attach
+    /// configuration.
     pub protocol: Arc<str>,
     /// The port a run binds when the client names none.
     pub port: NonZeroU16,
-    /// The dep whose single output is the program; that it is one is the
-    /// engine's to check.
+    /// The dep whose single output is the program. The engine checks that it
+    /// is a dep with a single output.
     pub program: Option<Addr>,
 }
 

@@ -1,20 +1,20 @@
 package main
 
 // heph-govet runs golangci-lint v2.14.0's own linters, one package per process
-// under unitchecker (spec D1/D2/A1/A12).
+// under unitchecker.
 //
 //   - lintersdb resolves the enabled linters and golangci-lint's order
 //     (GetOptimizedLinters: the go/analysis metalinter, then whole-program
 //     linters such as `unused`, nolintlint last).
 //   - Each linter's analyzers, settings, context setter and issues reporter
 //     are unexported fields of *goanalysis.Linter, read by reflection
-//     (fieldOf); a field that moved or changed type is an exit-2 error naming
-//     it (I3).
+//     (fieldOf). When a field moved or changed type, heph-govet exits 2 and
+//     names the field.
 //   - Each root analyzer's Run is wrapped in place, so its diagnostics go to a
 //     per-analyzer collector instead of unitchecker. One synthetic analyzer,
-//     emitAnalyzer, requires every root; once they have all run it builds the
-//     issues as golangci-lint's runAnalyzers/buildIssues does, runs golangci's
-//     per-package processors, and writes the report (report.go).
+//     emitAnalyzer, requires every root. Once they have all run, it builds the
+//     issues as golangci-lint's runAnalyzers/buildIssues does, runs
+//     golangci-lint's per-package processors, and writes the report (report.go).
 //   - unitchecker still computes facts and writes the vetx file.
 
 import (
@@ -46,14 +46,14 @@ import (
 	"github.com/golangci/golangci-lint/v2/pkg/result/processors"
 )
 
-// contextcheckAllowed gates contextcheck (spec D8): golangci-lint hands it
-// every loaded package, heph-govet only the current one, so it is refused until
-// the parity test shows the findings match. Only the parity test sets it.
+// contextcheckAllowed lets contextcheck run. golangci-lint hands contextcheck
+// every loaded package, heph-govet only the current one. heph-govet refuses it
+// until the parity test shows that the findings match. Only tests set this.
 var contextcheckAllowed = false
 
-// silentFallbackLinters are the linters whose setup failure is a Warnf
-// followed by running nothing (spec D22). Their warnings are fatal; any other
-// linter's warnings go to the log.
+// silentFallbackLinters are the linters that, when their setup fails, log a
+// Warnf and run nothing. Their warnings are fatal. Any other linter's warnings
+// go to the log.
 var silentFallbackLinters = map[string]bool{
 	"gomodguard":      true,
 	"gomodguard_v2":   true,
@@ -65,16 +65,17 @@ var silentFallbackLinters = map[string]bool{
 }
 
 // keptProcessors are golangci-lint's processors that decide which findings a
-// package has, in NewRunner's order (spec D6/A12). The whole-run ones (caps,
-// sorting) are the gate's (D13); `diff` and `fixer` are refused or heph's own;
-// the rest only shape display. TestKeptProcessorsAreGolangcis pins the list
-// against NewRunner's.
+// package has, in NewRunner's order. The ones for the whole run (caps,
+// sorting) belong to the gate, heph's `go_lint_gate` driver. `diff` and `fixer`
+// are refused or heph's own. The rest only shape display.
+// TestKeptProcessorsAreGolangcis pins the list against NewRunner's.
 //
 // `max_per_file_from_linter` is not a display cap: it keeps one finding per
 // file from each formatter linter (gofmt, gofumpt, goimports, gci, golines,
-// swaggo), and T1's "formatters" case shows golangci-lint's findings change
-// without it. A file belongs to one package (a plain unit whose test variant
-// is linted is dropped by the gate, A3), so it runs per package here.
+// swaggo). The parity test's "formatters" case shows that golangci-lint's
+// findings change without it. It can run per package here, because a file
+// belongs to one package: when a package's test variant is linted, the gate
+// drops the report of the plain package.
 var keptProcessors = []string{
 	"path_absoluter",
 	"cgo",
@@ -126,12 +127,12 @@ type plan struct {
 	fixOnly map[*result.Issue]bool
 	// suppressed is what the processors dropped, and why (suppress.go).
 	suppressed suppressions
-	// producers are the silent fact producers the enabled linters do not run (A15).
+	// producers are the silent fact producers the enabled linters do not run.
 	producers []*analysis.Analyzer
 }
 
-// fieldOf reads the unexported field name of the struct v points into,
-// refusing a missing field or a type that is not T (spec I3).
+// fieldOf reads the unexported field name of the struct v points into. It
+// refuses a missing field and a type that is not T.
 func fieldOf[T any](owner string, v reflect.Value, name string) (T, error) {
 	p, err := fieldPtr[T](owner, v, name)
 	if err != nil {
@@ -164,7 +165,7 @@ func fieldPtr[T any](owner string, v reflect.Value, name string) (*T, error) {
 	return (*T)(unsafe.Pointer(f.UnsafeAddr())), nil
 }
 
-// extractLinter reads l's private fields (spec D1).
+// extractLinter reads l's private fields.
 func extractLinter(l *goanalysis.Linter) (*lintLinter, error) {
 	const owner = "goanalysis.Linter"
 	v := reflect.ValueOf(l).Elem()
@@ -240,7 +241,7 @@ func valueToString(v any) string {
 }
 
 // preRun mirrors goanalysis.Linter.preRun: validate, configure, then the
-// context setter (spec A4).
+// context setter.
 func preRun(l *lintLinter) error {
 	if err := analysis.Validate(l.analyzers); err != nil {
 		return fmt.Errorf("failed to validate analyzers: %w", err)
@@ -329,8 +330,8 @@ func newPlan(lc *lintConfig, unit *unitchecker.Config, opts hephOptions) (*plan,
 		case *goanalysis.Linter:
 			gls = []*goanalysis.Linter{l}
 		case linter.Noop:
-			// A deprecated or inactivated linter: golangci-lint's own warning,
-			// and nothing runs (spec A4's exception).
+			// A deprecated or inactivated linter runs nothing. golangci-lint's own
+			// warning about it is printed, and does not fail the run.
 			nlog := newRecLog(l.Name())
 			if _, err := l.Run(context.Background(), &linter.Context{Cfg: lc.cfg, Log: nlog}); err != nil {
 				return nil, fmt.Errorf("linter %s: %w", l.Name(), err)
@@ -364,7 +365,7 @@ func newPlan(lc *lintConfig, unit *unitchecker.Config, opts hephOptions) (*plan,
 		p.groups = append(p.groups, g)
 	}
 
-	// Every run writes the same facts whatever its config (spec A15).
+	// Every run writes the same facts whatever its config.
 	var all []*analysis.Analyzer
 	cov := newFactCoverage()
 	enabledNames := map[string]bool{}
@@ -459,9 +460,9 @@ func (p *plan) emit(pass *analysis.Pass) (any, error) {
 }
 
 // unorderedReporters are the issue reporters whose issues golangci-lint
-// receives in a different order from run to run (spec D58). uniq_by_line keeps
-// the first issue on a line and runs before sort_results, so for these
-// golangci-lint itself keeps a random one where two issues share a line.
+// receives in a different order from run to run. uniq_by_line keeps the first
+// issue on a line and runs before sort_results, so for these golangci-lint
+// itself keeps a random one where two issues share a line.
 // heph-govet orders their issues first (compareUnordered), so a unit's result
 // is the same on every run and machine. Every other linter reports in an order
 // fixed by its code, which heph-govet keeps, so it keeps golangci-lint's pick.
@@ -625,12 +626,12 @@ func outsideFile(f *token.File, p token.Pos) bool {
 }
 
 // process runs the kept processors in order, then each one's Finish, as
-// golangci-lint's processLintResults does. A processor error fails the run
-// (spec A12); golangci-lint would warn and keep that processor's input.
+// golangci-lint's processLintResults does. A processor error fails the run.
+// golangci-lint would warn and keep that processor's input.
 //
 // The issues `max_per_file_from_linter` drops stay in the result, in their
-// place, and are recorded in p.fixOnly: golangci-lint `--fix` lifts that cap
-// (NeedFix), so heph's fixer applies them while the gate skips them (D26).
+// place, and are recorded in p.fixOnly. golangci-lint `--fix` lifts that cap
+// (NeedFix), so heph's fixer applies them, while the gate skips them.
 func (p *plan) process(issues []*result.Issue) ([]*result.Issue, error) {
 	if len(issues) != 0 {
 		for _, proc := range p.processors {
@@ -742,8 +743,8 @@ func unitID(u *unitchecker.Config) string {
 }
 
 // recLog is a golangci-lint logutils.Log that records errors and warnings, so
-// heph-govet can fail on them (spec A4/D22) instead of golangci-lint's
-// warn-and-run-nothing. Safe for concurrent use: analyzers run in parallel.
+// heph-govet can fail on them, where golangci-lint warns and runs nothing. It is
+// safe for concurrent use, because analyzers run in parallel.
 type recLog struct {
 	name  string
 	mu    sync.Mutex

@@ -35,7 +35,7 @@ fn name(i: &str) -> R<'_, &str> {
     take_till1(|c: char| matches!(c, '@' | ':' | ' ' | '|')).parse(i)
 }
 
-/// Whether `c` ends the key of an arg, so that none can hold it.
+/// Whether `c` ends the key of an arg. No key can hold such a character.
 fn ends_key(c: char) -> bool {
     matches!(c, '=' | ',' | '@' | ' ' | '|' | '"')
 }
@@ -48,11 +48,12 @@ fn bare_value(i: &str) -> R<'_, &str> {
     take_till1(|c: char| matches!(c, ',' | ' ' | '|' | '"')).parse(i)
 }
 
-/// A `"`-quoted value. Inside the quotes, `\"` is a quote and `\\` a
-/// backslash; any other `\` is itself, so a quoted value written before these
-/// escapes existed reads as it did unless it held `\\` or `\"`. `Addr`'s
-/// `Display` escapes both, so every value it writes parses back to itself.
-/// Borrowed unless the value holds an escape.
+/// A value in `"` quotes. Inside them, `\"` is a quote and `\\` is a backslash.
+/// `Addr`'s `Display` escapes both, so every value it writes parses back to
+/// itself. The result is borrowed unless the value holds an escape.
+///
+/// Any other `\` is itself. Older versions had no escapes, and a quoted value
+/// they wrote still reads the same unless it holds `\\` or `\"`.
 fn quoted_value(i: &str) -> R<'_, Cow<'_, str>> {
     let (body, _) = nchar('"').parse(i)?;
     let mut unescaped: Option<String> = None;
@@ -89,10 +90,11 @@ fn quoted_value(i: &str) -> R<'_, Cow<'_, str>> {
     )))
 }
 
-/// The byte offset just past the `"` that closes the quoted value opening at
-/// `open` (a `"`), under [`quoted_value`]'s escapes; `None` when it never
-/// closes. For a caller scanning an address for its own separators (`|`, `[`),
-/// which must not see the ones inside a quoted value.
+/// `open` is the byte offset of the `"` that opens a quoted value. Returns the
+/// offset just after the `"` that closes it, with the escapes of
+/// [`quoted_value`], or `None` when nothing closes it. A caller that looks for
+/// its own separators (`|`, `[`) in an address uses this to skip the ones inside
+/// a quoted value.
 pub fn quoted_span_end(s: &str, open: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes.get(open) != Some(&b'"') {
@@ -152,19 +154,16 @@ pub fn parse_addr_with_base(input: &str, base: &PkgBuf) -> anyhow::Result<Addr> 
 
     // "./path:name" or "../path:name", optionally followed by "@args".
     //
-    // An explicit ':name' is required. We deliberately do NOT derive a target
-    // name from the last path component (no "./sub" -> "//base/sub:sub"
-    // shorthand): a bare "./somefile.txt" is indistinguishable from a filesystem
-    // path, so it must not silently resolve into a target. Callers that want the
-    // path treated as a file handle that themselves.
+    // The ':name' is required: "./sub" is not short for "//base/sub:sub". A bare
+    // "./somefile.txt" looks the same as a filesystem path, so it must not
+    // silently become a target. A caller that wants a file handles the path
+    // itself.
     if input.starts_with("./") || input.starts_with("../") {
         let Some(colon_pos) = input.find(':') else {
             return Err(anyhow::anyhow!(
                 "invalid address '{input}': a relative path reference must name a target, e.g. '{input}:name'"
             ));
         };
-        // colon_pos comes from find(':') — an ASCII single-byte char — so both
-        // slices land on valid UTF-8 char boundaries.
         #[expect(
             clippy::string_slice,
             reason = "index derived from ASCII char position, always a valid boundary"
@@ -179,30 +178,31 @@ pub fn parse_addr_with_base(input: &str, base: &PkgBuf) -> anyhow::Result<Addr> 
         return parse_addr(&format!("//{pkg}{rest}"));
     }
 
-    // A bare "name" (no leading ':', './', '../', or '//') is too ambiguous to
-    // accept — it reads like a plain identifier yet would silently resolve into
-    // the current package. Require an explicit ':' so relative references are
-    // unmistakable.
+    // A bare "name" (no leading ':', './', '../', or '//') is ambiguous: it reads
+    // like a plain identifier, but would silently resolve into the current
+    // package. So a relative reference needs an explicit ':'.
     Err(anyhow::anyhow!(
         "invalid address '{input}': relative references must start with ':', './', '../', or '//'"
     ))
 }
 
-/// The characters a target name may not contain: the address parser's
-/// separators (`@`, `:`, `|`, a space), and `/`, since a name is a directory
-/// component of the target's cache entry (`<home>/cache/<pkg>/__target_<name>`)
-/// and a `/` would nest it inside another target's, or `..` segments climb out.
+/// The characters a target name may not contain. `@`, `:`, `|` and a space are
+/// separators of the address parser. `/` is refused because a name is one
+/// directory of the target's cache entry (`<home>/cache/<pkg>/__target_<name>`).
+/// With a `/`, the entry could be inside another target's, or `..` segments
+/// could lead out of the cache.
 const NAME_FORBIDDEN: &str = "a name may not contain `@`, `:`, `|`, `/` or a space";
 
-/// Refuse a target name outside the grammar: empty, or holding one of
-/// [`NAME_FORBIDDEN`]'s characters. The message names the character and the
-/// rule. Every other name, unicode included, is valid.
+/// Refuse a target name that is empty or holds one of [`NAME_FORBIDDEN`]'s
+/// characters. The message names the character and the rule. Every other name,
+/// unicode included, is valid.
 pub fn check_name(name: &str) -> anyhow::Result<()> {
     if name.is_empty() {
         anyhow::bail!("target name cannot be empty");
     }
     // Every forbidden character is ASCII, and no byte of a multi-byte UTF-8
-    // character is: a byte scan finds the same ones without decoding.
+    // character is ASCII. So a scan of the bytes finds the same characters
+    // without decoding.
     if let Some(b) = name
         .bytes()
         .find(|b| matches!(b, b'@' | b':' | b'|' | b'/' | b' '))
@@ -213,9 +213,10 @@ pub fn check_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Refuse a key of [`Addr`]'s `args` that no address can be written with:
-/// empty, or holding a character that ends one ([`ends_key`]). For an address
-/// that was not parsed. A value has no such rule: it is written in quotes.
+/// Refuse a key of [`Addr`]'s `args` that would not parse back: an empty one, or
+/// one with a character that ends a key ([`ends_key`]). This is for an address
+/// that was not parsed. A value has no such rule, because `Display` can quote
+/// it.
 pub fn check_arg_key(key: &str) -> anyhow::Result<()> {
     if key.is_empty() {
         anyhow::bail!("the key of an arg cannot be empty");
@@ -238,13 +239,13 @@ fn quoted(c: char) -> String {
     }
 }
 
-/// An address the grammar refuses, pointing at where (GRAPH-03):
+/// An address that the grammar refuses. The message says where:
 /// "`//pkg:abc:x` is not a valid address: unexpected `:` at column 10".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddrParseError {
     /// The input, as given.
     pub input: String,
-    /// The 1-based column, in characters, the parser stopped at.
+    /// The column where the parser stopped, in characters, starting at 1.
     pub column: usize,
     reason: String,
 }
@@ -263,7 +264,7 @@ impl std::fmt::Display for AddrParseError {
 impl std::error::Error for AddrParseError {}
 
 impl AddrParseError {
-    /// The parser stopped at `rest`, a suffix of `input`, failing `code`.
+    /// The parser stopped at `rest`, a suffix of `input`, with the error `code`.
     fn at(input: &str, rest: &str, code: Option<nom::error::ErrorKind>) -> Self {
         let offset = input.len().saturating_sub(rest.len());
         let column = input.get(..offset).map_or(0, |s| s.chars().count()) + 1;
@@ -310,19 +311,18 @@ pub fn parse_addr(input: &str) -> anyhow::Result<Addr> {
             nom::Err::Incomplete(_) => AddrParseError::at(input, "", None),
         })?;
 
-    // The absolute `//pkg:name` form has no base to resolve against, but a
-    // `..` segment in `pkg` must still be bound to the workspace root — same
-    // rule `resolve_relative_pkg` enforces for relative references, and the
-    // same mechanism `fs.file`/`fs.glob` use (`join_rel_checked`). Without
-    // this, `//../../etc:passwd` parses cleanly and escapes into filesystem
-    // joins downstream (BUILD discovery, cache dir, sandbox dir).
+    // A `..` segment in `pkg` must stay inside the workspace root, as
+    // `resolve_relative_pkg` requires for a relative reference. Without this
+    // check, `//../../etc:passwd` would parse, and the paths joined from the
+    // package (BUILD discovery, cache dir, sandbox dir) would leave the
+    // workspace.
     let package =
         join_rel_checked_pkg("", p).with_context(|| format!("invalid address {input:?}"))?;
 
     let mut args = BTreeMap::new();
     for (k, v) in kvs {
-        // A key given twice would keep whichever came last, silently: `@test=A,
-        // test=B` is a typo, never a choice.
+        // Without this error, a key given twice, as in `@test=A,test=B`, would
+        // silently keep the last value.
         if args.insert(k.to_string(), v.into_owned()).is_some() {
             anyhow::bail!(
                 "`{}` is not a valid address: arg `{k}` is given more than once",
@@ -338,8 +338,8 @@ pub fn parse_addr(input: &str) -> anyhow::Result<Addr> {
 mod tests {
     use super::*;
 
-    /// Every accepted row of the param-value table, and the bracket and brace
-    /// values `Display` quotes.
+    /// Valid param values, including the ones with a bracket or a brace, which
+    /// `Display` quotes.
     const ROUNDTRIP_VALUES: &[&str] = &[
         "TestCharge",
         "a\\b",
@@ -359,7 +359,8 @@ mod tests {
         "Test_café",
     ];
 
-    /// `param_value_roundtrips_all_parsers`, the `parse_addr` third.
+    /// This covers `parse_addr`. The tests of the other address parsers are
+    /// beside them.
     #[test]
     fn param_value_roundtrips_all_parsers() {
         for v in ROUNDTRIP_VALUES {
@@ -448,7 +449,6 @@ mod tests {
 
     #[test]
     fn test_parse_addr_with_base_colon_name_args() {
-        // The explicit colon form still carries args through.
         let base = PkgBuf::from("base/pkg");
         let res = parse_addr_with_base(":mytarget@k=v", &base).unwrap();
         assert_eq!(res.package, "base/pkg");
@@ -458,8 +458,7 @@ mod tests {
 
     #[test]
     fn test_parse_addr_with_base_dot_slash_requires_name() {
-        // No derive-name shorthand: a bare "./sub" is ambiguous with a path and
-        // must name a target explicitly.
+        // A bare "./sub" could also be a path, so it must name a target.
         let base = PkgBuf::from("a/b");
         assert!(parse_addr_with_base("./sub", &base).is_err());
     }
@@ -513,25 +512,23 @@ mod tests {
 
     #[test]
     fn test_parse_addr_absolute_dotdot_escapes_root_fails() {
-        // //../../etc:passwd must not parse into a package that walks above
-        // the workspace root — it used to (path-traversal into BUILD
-        // discovery / cache / sandbox dirs downstream).
+        // A package above the workspace root would lead BUILD discovery, the cache
+        // dir and the sandbox dir out of the workspace.
         let res = parse_addr("//../../etc:passwd");
         assert!(res.is_err(), "expected error, got {res:?}");
     }
 
     #[test]
     fn test_parse_addr_absolute_dotdot_within_bounds_normalizes() {
-        // A `..` that stays within the package tree is fine and normalizes
-        // like `join_rel_checked` does elsewhere.
+        // A `..` that stays inside the workspace is valid and is normalized.
         let res = parse_addr("//a/b/../c:name").unwrap();
         assert_eq!(res.package.as_str(), "a/c");
     }
 
     #[test]
     fn test_parse_addr_with_base_absolute_dotdot_escapes_root_fails() {
-        // The absolute form bypasses `resolve_relative_pkg`'s guard by going
-        // straight through `parse_addr` — must still be rejected.
+        // The absolute form goes straight to `parse_addr`, past the check in
+        // `resolve_relative_pkg`. It must still be rejected.
         let base = PkgBuf::from("base/pkg");
         let res = parse_addr_with_base("//../../etc:passwd", &base);
         assert!(res.is_err(), "expected error, got {res:?}");
@@ -556,10 +553,10 @@ mod tests {
         }
     }
 
-    /// Every arg value `Display` writes parses back to the same address: a
-    /// value holding a quote, a backslash, a separator, or none of them. A
-    /// `ResultEnd` names its target by this text, so a value that did not
-    /// round-trip made the event undecodable (a workspace file named `a"b`).
+    /// Every arg value that `Display` writes parses back to the same address. A
+    /// `ResultEnd` names its target by this text. If a value did not parse back,
+    /// such as that of a workspace file named `a"b`, nothing could decode the
+    /// event.
     #[test]
     fn display_round_trips_every_arg_value() {
         let values = [
@@ -594,7 +591,7 @@ mod tests {
         }
     }
 
-    /// `check_arg_key` takes exactly the keys that an address reads back with.
+    /// `check_arg_key` accepts exactly the keys that parse back.
     #[test]
     fn an_arg_key_is_one_that_parses_back() {
         for (key, says) in [
@@ -626,9 +623,9 @@ mod tests {
         }
     }
 
-    /// What the text form of a quoted value means, pinned: `\"` and `\\` are
-    /// escapes, any other backslash is itself (as a value written before the
-    /// escapes reads), and a bare value has no escapes at all.
+    /// In a quoted value, `\"` and `\\` are escapes. Any other backslash is
+    /// itself, which quoted values from older versions need. A bare value has no
+    /// escapes.
     #[test]
     fn quoted_value_escapes() {
         let cases = [
@@ -653,10 +650,9 @@ mod tests {
         }
     }
 
-    /// Every outcome, error text included, pinned: what `parse_addr` accepts,
-    /// what it normalizes the package to, and the exact message it rejects
-    /// with. Near-miss names, empty input, non-ASCII and control bytes, and
-    /// `.`/`..` segments in every position.
+    /// What `parse_addr` accepts, the package it normalizes to, and the exact
+    /// message when it refuses. The inputs include near-miss names, empty input,
+    /// non-ASCII and control bytes, and `.` and `..` segments in every position.
     #[test]
     fn parse_addr_golden() {
         let cases: &[(&str, &str)] = &[
@@ -756,8 +752,8 @@ mod tests {
         e.downcast::<AddrParseError>().expect("an AddrParseError")
     }
 
-    /// GRAPH-03: nom's `Parsing Error: Error { input: ":x", code: Eof }`
-    /// named neither the character nor where it was.
+    /// nom's own error, `Parsing Error: Error { input: ":x", code: Eof }`, does
+    /// not say which character is wrong or where it is.
     #[test]
     fn malformed_addr_double_colon_points_at_column() {
         let e = refused("//pkg:abc:x");
@@ -768,7 +764,8 @@ mod tests {
         assert_eq!(e.column, 10);
     }
 
-    /// A copy-pasted trailing space says it is whitespace, and where.
+    /// A trailing space is easy to paste and hard to see, so the message says that
+    /// it is whitespace, and where.
     #[test]
     fn malformed_addr_trailing_space() {
         let e = refused("//pkg:abc ");

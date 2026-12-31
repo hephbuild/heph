@@ -7,16 +7,17 @@
 //! component.
 //!
 //! The functions are GitHub's sources and presentations, as pure functions.
-//! All but one expand to the builtin `auth` plugin's sources (D3, D21), whose
-//! token comes from a user-declared
-//! tool (`cli_token`), the job's environment (`job_token`), or one HTTP
-//! request to the Actions OIDC endpoint (`actions_id_token`, I11, I16).
-//! `app_token` declares this plugin's own source, `gh.app_token`
-//! ([`crate::app_token`]): signing a JWT is beyond every generic source.
+//! All but one expand to the builtin `auth` plugin's sources. The token comes
+//! from a tool that the user declares (`cli_token`), the job's environment
+//! (`job_token`), or one HTTP request to the Actions OIDC endpoint
+//! (`actions_id_token`). `app_token` declares this plugin's own source,
+//! `gh.app_token` ([`crate::app_token`]), because no generic source can sign a
+//! JWT.
+//!
 //! The plugin registers GitHub Actions as a CI detector and as an
-//! identity-token provider (G8), so `when = "ci:gh.actions"` and
-//! `heph.auth.oidc("gh.actions", …)` (which calls `actions_id_token`)
-//! work with this plugin configured, and nowhere else.
+//! identity-token provider. So `when = "ci:gh.actions"` and
+//! `heph.auth.oidc("gh.actions", …)` (which calls `actions_id_token`) work only
+//! where this plugin is configured.
 //!
 //! Each returns the same dict the matching `heph.auth.*` constructor returns
 //! for the same declaration, so it keys exactly like a hand-written source.
@@ -54,10 +55,13 @@ pub fn sources() -> Vec<Arc<dyn hplugin::credential::source::CredentialSource>> 
     vec![Arc::new(crate::app_token::AppTokenSource)]
 }
 
-/// What the gh plugin declares as a whole (G8): GitHub Actions sets
-/// `GITHUB_ACTIONS=true` in every job, so `when = "ci:gh.actions"` (the
-/// detector [`ACTIONS_NAME`], named as every component is) detects it, and `heph.auth.oidc("gh.actions")` (the plugin's provider
-/// [`ACTIONS_PROVIDER`], named as every component is) is `actions_id_token`.
+/// What the gh plugin declares as a whole: a CI detector and an identity-token
+/// provider, both for GitHub Actions and both named as every component is.
+///
+/// - `when = "ci:gh.actions"` is the detector [`ACTIONS_NAME`]. GitHub Actions
+///   sets `GITHUB_ACTIONS=true` in every job.
+/// - `heph.auth.oidc("gh.actions")` is the provider [`ACTIONS_PROVIDER`], which
+///   calls `actions_id_token`.
 pub fn credential_decl() -> PluginCredentialDecl {
     PluginCredentialDecl {
         ci_detectors: vec![CiDetector::new(ACTIONS_NAME, ACTIONS_ENV).value("true")],
@@ -97,8 +101,8 @@ fn git_presentation_ty() -> ParamType {
     presentation_ty_with(helper_dict_ty(COMPONENT, &git_helper_fields()))
 }
 
-/// The git credential-helper protocol, injected through `GIT_CONFIG_*` so no
-/// gitconfig is written and the developer's own is never touched. The set is
+/// The git credential-helper protocol, set through `GIT_CONFIG_*`. heph writes
+/// no gitconfig and never changes the developer's own. The set is
 /// merged across one consumer's `gh.git` credentials, since git reads one
 /// `GIT_CONFIG_COUNT`.
 #[derive(Debug)]
@@ -247,13 +251,12 @@ impl CredentialPresenter for Git {
 
     /// One indexed `GIT_CONFIG_*` set per consumer, because git reads one
     /// `GIT_CONFIG_COUNT`: every `gh.git` credential's hosts, in host order,
-    /// each pointing at its own credential's helper. Through the environment
-    /// rather than a gitconfig: it avoids generating a file, avoids any chance
-    /// of touching the developer's real one, and the settings vanish with the
-    /// process.
+    /// each pointing at its own credential's helper. The set goes through the
+    /// environment, not a gitconfig: heph generates no file, cannot change the
+    /// developer's own one, and the settings end with the process.
     ///
     /// A host two credentials present is refused, naming both: git asks one
-    /// helper per host, so one identity would silently lose.
+    /// helper per host, so it would silently ignore one identity.
     async fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
         let mut by_host: BTreeMap<&str, (&str, &str, &str)> = BTreeMap::new();
         for part in &req.parts {
@@ -296,9 +299,8 @@ impl CredentialPresenter for Git {
     }
 
     /// `key=value` lines terminated by a blank line, in both directions.
-    /// `password_expiry_utc` is a Unix timestamp git honours by re-asking once
-    /// it passes — which is what makes this presenter survive an expiry
-    /// mid-fetch.
+    /// `password_expiry_utc` is a Unix timestamp. git asks again once it passes,
+    /// so a fetch continues when the token expires during it.
     async fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         if is_write(req) {
             return Ok(Vec::new());
@@ -325,9 +327,9 @@ impl CredentialPresenter for Git {
         // the password.
         let username = m.field(USERNAME).unwrap_or(TOKEN_LOGIN);
         let mut out = String::new();
-        // Echo back the protocol/host git asked about. Git tolerates their
-        // absence, but returning them is what lets a helper be scoped to one
-        // host in a config that also has others.
+        // Return the protocol and host git asked about. Git accepts an answer
+        // without them, but they let a helper be scoped to one host in a config
+        // that also has others.
         if let Some(p) = asked.protocol {
             out.push_str(&format!("protocol={p}\n"));
         }
@@ -348,7 +350,7 @@ impl CredentialPresenter for Git {
 /// default `when` names.
 pub const ACTIONS_ENV: &str = "GITHUB_ACTIONS";
 
-/// GitHub Actions' local name as a CI detector, G8: named as every plugin
+/// GitHub Actions' local name as a CI detector. It is named as every plugin
 /// component is, so `when = "ci:gh.actions"`. Its identity-token provider,
 /// [`ACTIONS_PROVIDER`], has the same local name.
 pub const ACTIONS_NAME: &str = "actions";
@@ -454,8 +456,8 @@ pub fn job_token(args: &FnArgs) -> anyhow::Result<Value> {
 }
 
 /// The OIDC request's URL template: the endpoint the job was handed, with
-/// the audience percent-encoded into its query (GitHub's URL always carries
-/// one), as the auth plugin's minting did before it moved here.
+/// the audience percent-encoded into its query. GitHub's URL always has a
+/// query, so the audience is added with `&`.
 pub fn id_token_url(audience: Option<&str>) -> String {
     match audience {
         None => format!("${ID_TOKEN_URL_ENV}"),
@@ -468,11 +470,11 @@ pub fn id_token_url(audience: Option<&str>) -> String {
 
 /// `heph.gh.actions_id_token`: one `heph.auth.http` request to the Actions
 /// OIDC endpoint. It reads `$ACTIONS_ID_TOKEN_REQUEST_*`, so its material is
-/// never persisted (D22).
+/// never persisted: heph stores no material that derives from a host variable.
 ///
 /// The response's `value` is a JWT, and its `exp` claim (parsed, not
-/// verified) is the material's expiry (R-D11): the one source declared to
-/// read one, so an `exec` printing an id_token gains no expiry from it.
+/// verified) is the material's expiry. Only this source is declared to read
+/// one, so an `exec` printing an id_token gains no expiry from it.
 pub fn actions_id_token(args: &FnArgs) -> anyhow::Result<Value> {
     let audience = opt_string(args, "heph.gh.actions_id_token", "audience")?;
     let mut out = HashMap::from([
@@ -500,7 +502,6 @@ pub fn actions_id_token(args: &FnArgs) -> anyhow::Result<Value> {
 }
 
 /// `heph.gh.present`: `GH_TOKEN` plus a git credential helper for `hosts`.
-/// It replaced `heph.auth.github`, whose presentation it always was (G7).
 pub fn present(args: &FnArgs) -> anyhow::Result<Value> {
     let hosts = match args.named.get("hosts") {
         None | Some(Value::Null()) => vec![s("github.com")],
@@ -720,7 +721,7 @@ mod function_tests {
         hplugin::credential::declare::testing::call(&def, named)
     }
 
-    /// G8: the plugin's declaration registers `gh.actions` as a CI detector
+    /// The plugin's declaration registers `gh.actions` as a CI detector
     /// (`GITHUB_ACTIONS=true`) and as an identity-token provider, both named
     /// as every component is, and the provider's function is one this plugin
     /// exports, so the host's registries take them.
@@ -927,8 +928,8 @@ mod function_tests {
         );
     }
 
-    /// Moved here from `heph.auth.git` (G7), unchanged but for the name: the
-    /// `gh.git` helper for the hosts, which the presenter's own check takes.
+    /// `heph.gh.git` returns the `gh.git` helper for the hosts, and the
+    /// presenter's own check accepts it.
     #[test]
     fn git_is_the_git_helper_for_its_hosts() {
         use hplugin::credential::declare::testing::{call_with, canonical};

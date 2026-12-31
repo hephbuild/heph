@@ -56,7 +56,7 @@ pub(crate) fn sandbox_dir(engine: &Engine, pkg: &str, name: &str) -> PathBuf {
         .join(format!("__target_{name}"))
 }
 
-/// Wait, bounded, for the reclaim lane to remove `dir`.
+/// Wait, for a limited time, until the reclaim lane removes `dir`.
 pub(crate) async fn removed(dir: &Path) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while dir.exists() {
@@ -120,9 +120,9 @@ async fn failure_box_shows_exec_log_from_slot() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A failed target's sandbox is removed once the failure arm has read it, by
-/// default: its log is in the slot, the recorded failure still carries the
-/// tail, and the box says nothing of the sandbox: removing it is the default.
+/// By default, a failed target's sandbox is removed once the failure arm has
+/// read it. Its log is in the slot, and the recorded failure still has the
+/// tail. The box does not mention the sandbox, because removal is the default.
 #[tokio::test]
 async fn a_failed_targets_sandbox_is_removed() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -143,13 +143,13 @@ async fn a_failed_targets_sandbox_is_removed() -> anyhow::Result<()> {
     assert_eq!(tail.text, "removed-marker");
     let out = render(&f);
     assert!(out.contains("│ removed-marker"), "{out}");
-    // The default goes unsaid.
+    // The box does not state the default.
     assert!(!out.contains("sandbox:"), "{out}");
     Ok(())
 }
 
-/// `--keep-failed-sandboxes`: the failed sandbox stays, as before the
-/// default changed, and the box says where.
+/// With `--keep-failed-sandboxes`, the failed sandbox stays and the box says
+/// where it is.
 #[tokio::test]
 async fn keep_failed_sandboxes_keeps_a_failed_targets_sandbox() -> anyhow::Result<()> {
     let ws = Workspace::keeping_failed_sandboxes();
@@ -178,8 +178,8 @@ async fn keep_failed_sandboxes_keeps_a_failed_targets_sandbox() -> anyhow::Resul
     Ok(())
 }
 
-/// A plain driver (`template`, rendered in-process) runs in no sandbox, so a
-/// failure of its run says nothing about one, whatever the flag.
+/// A plain driver, such as `template`, runs in process and has no sandbox. A
+/// failure of its run does not mention one, with or without the flag.
 #[tokio::test]
 async fn a_failed_run_without_a_sandbox_names_none() -> anyhow::Result<()> {
     for ws in [Workspace::new(), Workspace::keeping_failed_sandboxes()] {
@@ -220,7 +220,8 @@ target(name = "grp", driver = "group", deps = ["//p:a"])
             .result_addr(rs.clone(), &grp, OutputMatcher::All, &opts),
     );
     assert!(ra.is_err() && rg.is_err());
-    // The claim's diagnostic joins the one fill; writing it is no fill.
+    // The claim adds its diagnostic to the one fill. That write does not count
+    // as a fill.
     ws.engine.failure_slots().writes_drained().await;
     assert!(
         hcore::failure_log::read_diagnostic(&ws.engine.failure_slots().slot_dir(&a)).is_some(),
@@ -331,9 +332,9 @@ async fn failure_log_does_not_move_hashes() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A BUILD file whose `//p:t` fails or not depending on a file outside the
-/// workspace, which no hash sees: `<ctl>/fail` makes it fail, printing
-/// `<ctl>/fail`'s contents; `<ctl>/noout` makes it exit 0 without its output.
+/// A BUILD file whose `//p:t` depends on files outside the workspace, which no
+/// hash sees. `<ctl>/fail` makes it print the contents of that file and fail.
+/// `<ctl>/noout` makes it exit 0 without its output.
 fn toggled(ws: &Workspace, ctl: &Path, cache: bool) {
     let c = ctl.display();
     ws.write_build_file(
@@ -366,7 +367,8 @@ async fn failure_slot_cleared_on_cache_hit() -> anyhow::Result<()> {
     let ctl = tempfile::tempdir()?;
     toggled(&ws, ctl.path(), true);
     ws.run("//p:t").await?;
-    // A forced rerun at the same revision fails, as another process's would.
+    // A forced rerun at the same revision fails, as one from another process
+    // would.
     std::fs::write(ctl.path().join("fail"), "hit-marker\n")?;
     let forced = ResultOptions {
         force: true,
@@ -390,9 +392,9 @@ async fn failure_slot_cleared_on_cache_hit() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A rerun that fails having printed nothing replaces the slot with one
-/// that keeps no `log.txt` (RUN-19): the slot is still filled, so the old
-/// run's log is never shown as the new one's, nor kept beside it.
+/// A rerun that fails and prints nothing replaces the slot with one that has
+/// no `log.txt`. The slot must still be filled. Otherwise the old run's log
+/// would stay, and heph would show it as the new run's log.
 #[tokio::test]
 async fn rerun_failing_without_output_replaces_the_slot() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -407,8 +409,9 @@ async fn rerun_failing_without_output_replaces_the_slot() -> anyhow::Result<()> 
     assert!(!render(&f).contains("first-marker"), "{}", render(&f));
     let addr = parse_addr("//p:t")?;
     let slots = ws.engine.failure_slots();
-    // Its manifest says the run wrote nothing: complete with no other file,
-    // read with no wait for the claim's `diagnostic.json`.
+    // Its manifest says that the run wrote nothing. So the slot is complete
+    // with no other file, and the read does not wait for the claim's
+    // `diagnostic.json`.
     assert!(slots.read(&addr).is_some(), "the rerun filled the slot");
     assert_eq!(slot_log(&ws.engine, "//p:t"), None);
     assert_eq!(
@@ -484,9 +487,9 @@ async fn concurrent_failures_same_target_slot_never_mixed() -> anyhow::Result<()
             .map(|l| l.rsplit('│').next().unwrap_or(l).trim().to_string());
         lines.all(|l| Some(l.rsplit('│').next().unwrap_or(l).trim().to_string()) == first)
     };
-    // A box reads the slot by its fill id: the run whose slot the other
-    // replaced says so rather than show the other's lines, and the one
-    // that kept it shows its own.
+    // A box reads the slot by its fill id. The run whose slot was replaced
+    // says so, and does not show the lines of the other run. The run that kept
+    // its slot shows its own lines.
     let mut shown = 0;
     for f in [fa?, fb?] {
         let out = render(&f);
@@ -505,9 +508,9 @@ async fn concurrent_failures_same_target_slot_never_mixed() -> anyhow::Result<()
     Ok(())
 }
 
-/// Many callers of one failing target on one request, directly and through
-/// groups, on a multi-threaded runtime: the target runs once and its slot is
-/// filled once, and every caller's failure names the same complete slot.
+/// One request has many callers of one failing target, directly and through
+/// groups, on a multi-threaded runtime. The target runs once and its slot is
+/// filled once. The failure of every caller names the same complete slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn single_fill_under_concurrent_callers() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -582,8 +585,8 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
     );
     let f = failures(&ws.engine, "//app:a", &ResultOptions::default()).await?;
     assert!(!slot_exists(&ws.engine, "//auth:fetch"));
-    // The failed producer's sandbox is torn down: a material target's tree
-    // must not outlive its failure.
+    // The failed producer's sandbox is removed: the files of a target that
+    // produces credential material must not stay after its failure.
     let sandbox = ws.engine.home.join("sandbox/auth/__target_fetch");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while sandbox.exists() {
@@ -601,23 +604,24 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
                 .is_none(),
         "no slot for anything"
     );
-    // The consumer's box never had the producer's tail: the credential layer
-    // carries the producer's failure as a message (unchanged here). The
-    // in-memory tail of a material target is covered by the engine's
-    // `material_target_keeps_tail_in_memory`.
+    // The consumer's box does not have the producer's tail, because the
+    // credential layer passes on the producer's failure as a message. The
+    // engine's `material_target_keeps_tail_in_memory` covers the in-memory
+    // tail of a material target.
     let out = render(&f);
     assert!(!out.contains("full log:"), "{out}");
     Ok(())
 }
 
-/// E2 / fq M4: a credential producer's failure keeps its log's tail in
-/// memory, never on disk, within the 8 KiB record cap — its end kept, whole
-/// lines — and the record says it was cut (`truncated`). I8's per-failure
-/// bound holds for it too.
+/// A credential producer's failure keeps the tail of its log in memory, never
+/// on disk. The tail is the end of the log, in whole lines, and the record
+/// says that it was cut (`truncated`). The 8 KiB cap on a record holds for it
+/// too.
 #[tokio::test]
 async fn credential_target_tail_from_memory() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    // 400 lines of 64 bytes: ~25 KiB, over the record cap, under the tail's.
+    // 400 lines of 64 bytes are ~25 KiB: over the cap of a record, under the
+    // cap of a tail.
     ws.write_build_file(
         "auth",
         r#"
@@ -704,7 +708,7 @@ target(name = "top", driver = "bash", deps = ["//p:dep"], run = "true")
 }
 
 // ---------------------------------------------------------------------------
-// A record's log reference, read back (P12, P28)
+// A record's log reference, read back
 // ---------------------------------------------------------------------------
 
 /// `addr`'s recorded log reference.
@@ -715,7 +719,7 @@ fn log_ref(f: &[Arc<TargetFailure>], addr: &str) -> LogRef {
         .expect("the failure records a log reference")
 }
 
-/// The text a read streams, for a read that streams.
+/// The text of a read that streams. Any other read fails the test.
 fn streamed(read: TailRead) -> String {
     assert!(
         matches!(read, TailRead::Stream(_) | TailRead::CannotTell(_)),
@@ -735,8 +739,9 @@ fn read(log: &LogRef) -> TailRead {
     open_tail(log, 100, 64 * 1024)
 }
 
-/// `addr`'s slot manifest rewritten as an older heph writes it: no fill id.
-/// After every claim write landed, so none races the rewrite.
+/// Rewrites the slot manifest of `addr` as an older heph writes it: with no
+/// fill id. It first waits for every claim write, so that none races with the
+/// rewrite.
 async fn strip_fill_id(engine: &Engine, addr: &str) {
     engine.failure_slots().writes_drained().await;
     let path = engine
@@ -803,8 +808,8 @@ async fn slot_cleared_says_cleared() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Neither the reader nor the slot (an older heph's) names a fill: the log
-/// is shown, with no claim about whose it is.
+/// Neither the record nor the slot names a fill, because an older heph wrote
+/// them. The log is shown, but heph does not say which run wrote it.
 #[tokio::test]
 async fn slot_without_fill_id_cannot_tell() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -824,8 +829,8 @@ async fn slot_without_fill_id_cannot_tell() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A record that names its fill, over a slot that names none (an older heph
-/// filled it since): the log is not the record's.
+/// The record names its fill and the slot names none, because an older heph
+/// filled the slot later. The log is not the record's.
 #[tokio::test]
 async fn slot_without_fill_id_where_record_has_one_reads_replaced() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -843,8 +848,8 @@ async fn slot_without_fill_id_where_record_has_one_reads_replaced() -> anyhow::R
     Ok(())
 }
 
-/// A log opened before its slot is replaced streams the bytes it opened:
-/// the record's own run, never the newer one's.
+/// A log that is opened before its slot is replaced streams the bytes it
+/// opened. Those are from the record's own run, never from the newer one.
 #[tokio::test]
 async fn slot_replaced_after_open_streams_the_old_fd() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -870,9 +875,10 @@ async fn slot_replaced_after_open_streams_the_old_fd() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A BUILD file that does not evaluate keeps a slot of its own, keyed by
-/// the file: a manifest naming it (no revision, the package it was reached
-/// through) and `diagnostic.json`. No target gets one.
+/// A BUILD file that does not evaluate keeps a slot of its own, keyed by the
+/// file. The slot has `diagnostic.json` and a manifest, which names the file
+/// and the package it was reached through, and has no revision. No target
+/// gets a slot.
 #[tokio::test]
 async fn eval_failure_leaves_a_slot_with_diagnostic_json() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -891,11 +897,11 @@ async fn eval_failure_leaves_a_slot_with_diagnostic_json() -> anyhow::Result<()>
     Ok(())
 }
 
-/// H-M3 end to end: a loaded `.bzl` that does not evaluate keeps a slot
-/// naming the provider that failed on it, which the real `get` path records
-/// (`InProvider`). Once fixed, a target of a package that loads it resolves
-/// from that provider, and clears the slot, although the target is declared
-/// in the BUILD file rather than in the `.bzl` (rule b).
+/// A loaded `.bzl` that does not evaluate keeps a slot that names the provider
+/// that failed on it. The real `get` path records that provider
+/// (`InProvider`). Once the file is fixed, a target of a package that loads it
+/// resolves from that provider and clears the slot. The target does not have
+/// to be declared in the `.bzl`: here it is declared in the BUILD file.
 #[tokio::test]
 async fn a_fixed_bzl_clears_its_slot() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -914,8 +920,8 @@ async fn a_fixed_bzl_clears_its_slot() -> anyhow::Result<()> {
         "the culprit is the .bzl"
     );
 
-    // Fixed, then a later `heph` (a fresh engine: the provider's evaluations
-    // live for one invocation).
+    // Fix the file, then act as a later `heph`. That takes a fresh engine,
+    // because the provider keeps its evaluations for one invocation.
     ws.write_file("lib/defs.bzl", "X = 1\n");
     let later = ws.reopen()?;
     let spec = Arc::clone(&later)
@@ -943,8 +949,8 @@ async fn a_fixed_bzl_clears_its_slot() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A run that fails having printed nothing still fills a slot (RUN-19), but
-/// keeps no `log.txt` in it, and its record names no log.
+/// A run that fails and prints nothing still fills a slot. The slot has no
+/// `log.txt`, and the record names no log.
 #[tokio::test]
 async fn empty_log_failure_fills_a_slot() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -959,8 +965,8 @@ async fn empty_log_failure_fills_a_slot() -> anyhow::Result<()> {
         .expect("the failure");
     assert!(f.record.log.is_none(), "{f:?}");
     assert!(f.log.is_none(), "{f:?}");
-    // Its manifest says the run wrote nothing: read with no wait for the
-    // claim's `diagnostic.json`.
+    // Its manifest says that the run wrote nothing, so the read does not wait
+    // for the claim's `diagnostic.json`.
     let slot = ws
         .engine
         .failure_slots()

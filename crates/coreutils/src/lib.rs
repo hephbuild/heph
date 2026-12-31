@@ -1,17 +1,16 @@
 //! POSIX utilities compiled into the `heph` binary.
 //!
 //! A build recipe that runs `cp`, `install` or `sha256sum` must behave the same
-//! on Linux and macOS. The host userlands do not agree — GNU coreutils on one,
-//! a BSD userland on the other — and the divergences are not exotic: `install
-//! -D` does not exist on macOS at all, `sed -i` takes its suffix differently,
-//! `wc` pads its output, and `sort` collates by locale, which silently changes
-//! build *outputs* rather than just exit codes.
+//! on Linux and macOS. The host tools do not: Linux has GNU coreutils and macOS
+//! has BSD ones. On macOS `install -D` does not exist, `sed -i` takes its suffix
+//! differently and `wc` pads its output. `sort` collates by locale, which
+//! silently changes build *outputs*, not only exit codes.
 //!
-//! So heph ships its own. The applets are [uutils/coreutils] crates, MIT
-//! licensed and tested against the GNU test suite, reached through a multicall
-//! dispatch: the `heph` binary is re-executed with the applet's name, either as
-//! `heph __coreutils <applet> …` or through a symlink named after the applet
-//! (`argv[0]` dispatch, busybox style), which is what [`shim_dir`] materializes.
+//! So heph ships its own. Most applets are [uutils/coreutils] crates, MIT
+//! licensed and tested against the GNU test suite. To run one, the `heph` binary
+//! is executed again with the applet's name. That is either
+//! `heph __coreutils <applet> …`, or a symlink named after the applet
+//! (`argv[0]` dispatch, as in busybox). [`shim_dir`] creates the symlinks.
 //!
 //! [uutils/coreutils]: https://github.com/uutils/coreutils
 
@@ -29,13 +28,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Identity of the builtin toolbox, as it reaches a target's cache key.
 ///
-/// Every `exec`/`bash` target folds this into its def hash, because the applets
-/// are on its `PATH` without being declared and nothing can tell which of them a
-/// shell command will actually invoke without parsing it. The consequence is
-/// blunt and deliberate: **bumping this invalidates every exec target in every
-/// workspace**, so it is a release-gated decision, not a routine one.
+/// Every `exec`/`bash` target with the toolbox on folds this into its def hash.
+/// The applets are on its `PATH` without being declared, and heph cannot tell
+/// which of them a shell command invokes. So **bumping this invalidates every
+/// exec target in every workspace**: it is a decision for a release, not a
+/// routine one.
 ///
-/// Bump it on any observable behaviour change — an applet added or removed, an
+/// Bump it on any observable behaviour change: an applet added or removed, an
 /// upstream upgrade that changes output, a fix to one of the hand-written parts.
 pub const COREUTILS_VERSION: u32 = 7;
 
@@ -46,7 +45,7 @@ pub const UPSTREAM: &str =
 /// One utility, and the entry point that runs it.
 #[derive(Debug)]
 pub struct Applet {
-    /// The name it is invoked by — the `PATH` entry, and `argv[0]`.
+    /// The name it is invoked by: the `PATH` entry, and `argv[0]`.
     pub name: &'static str,
     /// `argv` including the program name at index 0, as every `uumain` expects.
     run: fn(Vec<OsString>) -> i32,
@@ -55,8 +54,8 @@ pub struct Applet {
 /// Build the applet table.
 ///
 /// Each `uumain` takes an `impl uucore::Args`, so it is generic and cannot be
-/// named with a turbofish; the wrapper `fn` pins the iterator type and gives us
-/// something that coerces to a plain function pointer.
+/// named with a turbofish. The wrapper `fn` fixes the iterator type, so it
+/// coerces to a plain function pointer.
 macro_rules! applets {
     ($($name:literal => $run:expr,)*) => {
         /// Every applet, ordered by name so `list` and the docs agree.
@@ -148,27 +147,26 @@ pub fn find(name: &str) -> Option<&'static Applet> {
     APPLETS.iter().find(|a| a.name == name)
 }
 
-/// True if `name` is one of ours — the `argv[0]` test on the multicall path.
+/// True if `name` is an applet. This is the test on `argv[0]` when heph is
+/// started through a symlink.
 pub fn is_applet(name: &str) -> bool {
     find(name).is_some()
 }
 
 /// Run `name` with `argv` (program name at index 0), or `None` if we don't ship it.
 ///
-/// The caller is always a dedicated process, so an applet owning stdout/stderr
-/// or calling `exit` is contained — which is why this must never be invoked
-/// from inside the engine. That is not only a tidiness argument: `uucore`
-/// keeps the exit code in a process-global, so two applets run in one process
-/// can see each other's failures. One process per invocation makes that
-/// unobservable; the tests below have to work around it explicitly.
+/// Never call this from inside the engine: the caller must be a process of its
+/// own. An applet writes to stdout/stderr and may call `exit`. Also, `uucore`
+/// keeps the exit code in a global of the process, so two applets run in one
+/// process can see each other's failures. The tests below work around that.
 pub fn dispatch(name: &str, argv: Vec<OsString>) -> Option<i32> {
     find(name).map(|a| (a.run)(argv))
 }
 
 /// Directory name for the shim set belonging to `exe`.
 ///
-/// Keyed on the version *and* the binary's path: the shims are symlinks to a
-/// specific `heph`, so two installations sharing a home directory must not
+/// Keyed on the version *and* the binary's path. The shims are symlinks to one
+/// `heph` binary, so two installations that share a home directory must not
 /// share a shim directory. A self-update that rewrites the binary in place
 /// keeps the same path, and the symlinks stay correct.
 fn shim_dir_name(exe: &Path) -> String {
@@ -179,15 +177,15 @@ fn shim_dir_name(exe: &Path) -> String {
 
 /// Materialize the shim directory for `exe` under `home`, and return its path.
 ///
-/// One symlink per applet, pointing at the `heph` binary, so running `cp` execs
-/// heph with `argv[0] == "cp"` — one process, no wrapper script. Written once
-/// per (version, binary) and reused forever after: the common call is a single
-/// `stat`, and nothing is written per target or per sandbox.
+/// There is one symlink per applet, pointing at the `heph` binary. Running `cp`
+/// execs heph with `argv[0] == "cp"`: one process, no wrapper script. The
+/// directory is written once per version and binary, then reused. The common
+/// call is a single `stat`, and nothing is written per target or per sandbox.
 ///
-/// Concurrency-safe by construction. The content is a pure function of the
-/// directory's own name, so a populated directory is always complete and
-/// correct; a builder stages into a unique sibling and renames, and loses a
-/// race harmlessly because the winner's content is identical.
+/// Concurrent calls are safe. Each one builds the links in a staging directory
+/// of its own and renames it, so a directory at the final path is always
+/// complete. The name of the directory determines its content, so a call that
+/// loses the race uses the winner's.
 pub fn shim_dir(home: &Path, exe: &Path) -> anyhow::Result<PathBuf> {
     let root = home.join("coreutils");
     let dir = root.join(shim_dir_name(exe)).join("bin");
@@ -195,9 +193,9 @@ pub fn shim_dir(home: &Path, exe: &Path) -> anyhow::Result<PathBuf> {
         return Ok(dir);
     }
 
-    // Unique per call, not just per process: concurrent targets in one heph
-    // all reach a cold shim dir at once, and a shared staging dir let one
-    // caller's cleanup below race another's symlinks ("Directory not empty").
+    // Unique per call, not just per process. Concurrent targets in one heph can
+    // all find the shim dir missing. With a shared staging dir, the cleanup below
+    // of one call races the symlinks of another ("Directory not empty").
     static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
     let staging = root.join(format!(
         ".tmp-{}-{}-{}",
@@ -205,8 +203,8 @@ pub fn shim_dir(home: &Path, exe: &Path) -> anyhow::Result<PathBuf> {
         STAGING_SEQ.fetch_add(1, Ordering::Relaxed),
         shim_dir_name(exe)
     ));
-    // A leftover from a process that died mid-build and whose pid was reused:
-    // only a *renamed* directory is known-complete.
+    // A process that died while it built the links leaves this directory, and
+    // its pid can be reused. Only a renamed directory is known to be complete.
     if staging.exists() {
         std::fs::remove_dir_all(&staging)
             .with_context(|| format!("clear stale coreutils staging dir {staging:?}"))?;
@@ -224,11 +222,9 @@ pub fn shim_dir(home: &Path, exe: &Path) -> anyhow::Result<PathBuf> {
     match std::fs::rename(&staging, &final_dir) {
         Ok(()) => {}
         Err(e) => {
-            // Another heph won the race, or put a directory there between our
-            // `is_dir` check and now. Either way its content is ours.
-            // Best-effort: the staging dir is ours and now useless, but
-            // failing to remove it must not fail the build — the next run
-            // clears it by name before rebuilding.
+            // Another call or another heph renamed its directory first. Its
+            // content is the same as ours. The staging dir is not needed any
+            // more, and a failure to remove it must not fail the build.
             drop(std::fs::remove_dir_all(&staging));
             if !dir.is_dir() {
                 return Err(e).with_context(|| {
@@ -260,10 +256,9 @@ mod tests {
     /// A normalized listing of `dir`: every path below it, with its kind and,
     /// for a regular file, its size and whether it is executable.
     ///
-    /// This is the golden form. The promise is that Linux and macOS agree, so
-    /// what a case records has to be the *effect* on the tree, not a rendering
-    /// of it — no mode bits beyond the executable one (umask differs), no
-    /// timestamps, no device or inode numbers.
+    /// A golden case records this listing, which must be the same on Linux and
+    /// macOS. So it has no mode bits beyond the executable one (umask differs),
+    /// no timestamps, and no device or inode numbers.
     fn tree(dir: &Path) -> Vec<String> {
         fn walk(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
             let Ok(entries) = std::fs::read_dir(dir) else {
@@ -303,27 +298,26 @@ mod tests {
 
     /// Run `case` in a fresh tree and assert the exit code and resulting tree.
     ///
-    /// Every one of these is asserted identically on `linux/amd64`,
-    /// `linux/arm64` and `darwin/arm64` — CI runs the suite natively on all
-    /// three — so cross-OS equality is checked by construction rather than by a
-    /// comparison the test would have to make itself.
+    /// CI runs these cases natively on `linux/amd64`, `linux/arm64` and
+    /// `darwin/arm64`. The expected tree is the same everywhere, so passing on
+    /// all three proves that the platforms agree.
     fn golden(setup: impl Fn(&Path), args: &[&str], code: i32, expect: &[&str]) {
         golden_inner(setup, args, code, expect, false);
     }
 
-    /// A case that must run *from inside* the tree, because the flag under test
-    /// is defined on relative operands (`cp --parents`). The process cwd is
-    /// global, so this is only safe because every golden case holds `GOLDEN`;
-    /// nothing else in this module reads the cwd.
+    /// A case that must run from inside the tree, because the flag under test
+    /// is defined on relative operands (`cp --parents`). The cwd is global to
+    /// the process. This is safe only because every golden case holds `GOLDEN`,
+    /// and nothing else in this module reads the cwd.
     fn golden_cwd(setup: impl Fn(&Path), args: &[&str], code: i32, expect: &[&str]) {
         golden_inner(setup, args, code, expect, true);
     }
 
     fn golden_inner(setup: impl Fn(&Path), args: &[&str], code: i32, expect: &[&str], chdir: bool) {
-        // `uucore` holds the exit code in a process-global, so a failing case
-        // poisons every later one in the same process. Production never sees
-        // this — each applet gets its own process — but the test harness is
-        // one process and threaded, so cases run under a lock and reset it.
+        // `uucore` keeps the exit code in a global of the process, so a failing
+        // case would make every later one fail. In production each applet has
+        // its own process. Under `cargo test`, the cases are threads of one
+        // process, so they run under a lock and reset the code.
         let _guard = GOLDEN.lock().unwrap_or_else(|e| e.into_inner());
         uucore::error::set_exit_code(0);
         let tmp = tempfile::tempdir().unwrap();
@@ -333,9 +327,9 @@ mod tests {
         if chdir {
             std::env::set_current_dir(dir).unwrap();
         }
-        // uutils resolves relative operands against the process cwd, and the
-        // test harness is threaded, so every case uses absolute paths instead
-        // of chdir-ing. `setup` writes under `dir`; `args` are rewritten here.
+        // uutils resolves relative operands against the cwd of the process, which
+        // all test threads share. So an argument that starts with `@` becomes an
+        // absolute path under `dir`. Only `golden_cwd` cases use relative ones.
         let rewritten: Vec<String> = args
             .iter()
             .map(|a| {
@@ -391,8 +385,8 @@ mod tests {
 
     #[test]
     fn the_headline_divergences_are_covered() {
-        // Each of these is a documented GNU/BSD split. If one is dropped from
-        // the table the promise quietly stops holding, so name them here.
+        // GNU and BSD differ on each of these. Without an applet for one, a
+        // recipe that uses it behaves differently on Linux and macOS.
         for name in [
             "install",
             "cp",
@@ -417,9 +411,9 @@ mod tests {
 
     #[test]
     fn the_shell_basics_ship() {
-        // Uniform across hosts, so not a divergence — but the host's
-        // directories are not on a target's PATH, and a `--shell` into a
-        // sandbox without these cannot even look at what it was given.
+        // These behave the same on every host. But the host's directories are
+        // not on a target's PATH, so without them a `--shell` into a sandbox
+        // cannot even list its files.
         for name in ["ls", "pwd", "test", "which", "printenv", "du", "id"] {
             assert!(is_applet(name), "{name} must ship");
         }
@@ -428,9 +422,9 @@ mod tests {
     #[test]
     fn the_version_pins_the_applet_set() {
         // COREUTILS_VERSION is in every exec target's def hash *and* names the
-        // shim directory. An applet added or removed without a bump keeps the
-        // old keys — one key for two toolboxes — and a binary self-updated in
-        // place reuses the old shim dir, missing the new link. When this fails,
+        // shim directory. If an applet is added or removed without a bump, two
+        // toolboxes share one cache key. A binary self-updated in place also
+        // reuses the old shim dir, which misses the new link. When this fails,
         // bump COREUTILS_VERSION in the same change and update both lines.
         let names: Vec<&str> = APPLETS.iter().map(|a| a.name).collect();
         assert_eq!(
@@ -480,7 +474,7 @@ mod tests {
 
     #[test]
     fn install_d_makes_the_parent_dirs() {
-        // The single most-hit macOS failure: BSD `install` has no `-D`.
+        // BSD `install` has no `-D`.
         golden(
             |d| write(d, "src", "hi\n"),
             &["install", "-D", "@src", "@out/x/y/z"],
@@ -497,7 +491,8 @@ mod tests {
 
     #[test]
     fn cp_recursive_takes_lowercase_r() {
-        // GNU accepts `-r`; BSD wants `-R`. Ours takes both, and this pins `-r`.
+        // GNU accepts `-r`, and BSD wants `-R`. The applet takes both, and this
+        // pins `-r`.
         golden(
             |d| {
                 write(d, "a/one", "1\n");
@@ -637,10 +632,10 @@ mod tests {
 
     #[test]
     fn shim_dir_survives_concurrent_cold_start_in_one_process() {
-        // Concurrent targets in one heph process all reach a cold shim dir at
-        // once. A staging name keyed on the pid alone was shared between them,
-        // so one caller's stale-dir cleanup raced another's symlinks and
-        // failed with "Directory not empty". Repeat to make the window likely.
+        // Concurrent targets in one heph process can all find the shim dir
+        // missing. With a staging name made from the pid alone they would share
+        // it: the cleanup of one call would race the symlinks of another and
+        // fail with "Directory not empty". Repeat to make the race likely.
         for _ in 0..20 {
             let home = tempfile::tempdir().unwrap();
             let exe = home.path().join("heph");
@@ -666,8 +661,8 @@ mod tests {
 
     #[test]
     fn shim_dir_separates_two_binaries_sharing_a_home() {
-        // Two installs sharing a home must not share a shim set — the links
-        // point at a specific binary, not at "whichever heph".
+        // The links point at one binary, so two installations that share a home
+        // must not share them.
         let home = tempfile::tempdir().unwrap();
         let a = home.path().join("a-heph");
         let b = home.path().join("b-heph");

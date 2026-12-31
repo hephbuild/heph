@@ -1,21 +1,21 @@
 //! Harness for the binary end-to-end suite.
 //!
-//! Every test here drives the *shipped* artifacts — the `heph` binary CI
-//! uploads and the plugin cdylibs published alongside it — as a child process.
-//! Nothing in this crate links a workspace crate.
+//! Every test here runs the *shipped* artifacts as a child process: the `heph`
+//! binary that CI uploads, and the plugin cdylibs published with it. Nothing in
+//! this crate links a workspace crate.
 //!
-//! Scope rule: a test belongs here only if an in-process test structurally
-//! cannot cover it. Today that means three seams:
+//! A test belongs here only if an in-process test cannot cover it. There are
+//! three such areas:
 //!
-//! - **the loader** — `dlopen` of a real cdylib, the handshake with it over
-//!   the plugin protocol, manifest/checksum resolution. An in-process test constructs
-//!   the plugin directly and never crosses the seam.
-//! - **the terminal** — the interactive TUI only engages when stderr is a tty,
-//!   and it takes over the alternate screen. Needs a real PTY.
-//! - **the process** — exit status, and the fact that the binary launches at
-//!   all on this host (dyld/glibc resolution of the shipped bytes).
+//! - **The loader**: `dlopen` of a real cdylib, the handshake with it over the
+//!   plugin protocol, and the resolution of manifests and checksums. An
+//!   in-process test constructs the plugin directly and runs none of this.
+//! - **The terminal**: the interactive TUI starts only when stderr is a tty, and
+//!   it takes over the alternate screen. This needs a real PTY.
+//! - **The process**: the exit status, and that the binary launches at all on
+//!   this host (dyld or glibc resolves the shipped bytes).
 //!
-//! Engine semantics, caching, provider logic: `crates/e2e`, not here.
+//! Tests of engine semantics, caching and provider logic go in `crates/e2e`.
 
 #![allow(
     dead_code,
@@ -34,9 +34,10 @@ pub mod pins;
 
 /// Env var naming the staged artifact directory.
 ///
-/// Set by the `e2e` devenv script, which is the only supported entrypoint —
-/// locally and in CI alike. When it is missing the tests fail rather than skip:
-/// a suite that never ran must not read as a suite that passed.
+/// The `e2e` devenv script sets it. That script is the only supported
+/// entrypoint, both locally and in CI. When the variable is missing, the tests
+/// fail instead of skipping: a suite that never ran must not look like a suite
+/// that passed.
 pub const DIST_ENV: &str = "HEPH_E2E_DIST";
 
 /// Native shared-library extension for the host, matching the suffix the build
@@ -47,9 +48,9 @@ pub const DYLIB_EXT: &str = if cfg!(target_os = "macos") {
     "so"
 };
 
-/// The staged artifact directory: a normalized layout (`heph`,
-/// `plugin-<name>.<ext>`) that the `e2e` script produces identically from
-/// a local release build and from CI's downloaded artifacts.
+/// The staged artifact directory. It holds `heph` and `plugin-<name>.<ext>`. The
+/// `e2e` script produces the same layout from a local release build and from
+/// CI's downloaded artifacts.
 pub struct Dist {
     root: PathBuf,
 }
@@ -68,7 +69,7 @@ impl Dist {
         Self { root }
     }
 
-    /// Of a folder that has a `heph`, and is not the staged one.
+    /// A `Dist` of a folder that has a `heph` and is not the staged one.
     pub fn at(root: PathBuf) -> Self {
         Self { root }
     }
@@ -83,18 +84,18 @@ impl Dist {
         self.root.join(format!("plugin-{name}.{DYLIB_EXT}"))
     }
 
-    /// Path to a test-only plugin cdylib, built and staged with the shipped
-    /// ones but never published, e.g. `test_plugin("entrypoint")` →
+    /// Path to a test-only plugin cdylib. It is built and staged with the
+    /// shipped ones but never published. E.g. `test_plugin("entrypoint")` →
     /// `<dist>/test-entrypoint-plugin.<ext>`.
     pub fn test_plugin(&self, name: &str) -> PathBuf {
         self.root.join(format!("test-{name}-plugin.{DYLIB_EXT}"))
     }
 
-    /// Configure a shipped plugin by manifest, the way a workspace does: write
-    /// `plugin-<name>.json` (checksummed) into `dir` and return the
-    /// `plugins:` entry naming it, to append to [`BASE_CONFIG`]. E.g.
-    /// `plugin_entry(ws.root(), "aws")` for an `s3://` cache, whose backend
-    /// lives in the `aws` cdylib.
+    /// Configure a shipped plugin by manifest, as a workspace does. This writes
+    /// `plugin-<name>.json` (with a checksum) into `dir`, and returns the
+    /// `plugins:` entry that names it, to append to [`BASE_CONFIG`]. E.g.
+    /// `plugin_entry(ws.root(), "aws")` for an `s3://` cache, whose backend is
+    /// in the `aws` cdylib.
     pub fn plugin_entry(&self, dir: &Path, name: &str) -> Result<String> {
         let dylib = self.plugin(name);
         anyhow::ensure!(dylib.is_file(), "missing {}", dylib.display());
@@ -105,15 +106,15 @@ impl Dist {
     }
 }
 
-/// A throwaway workspace: a temp tree with a `.hephconfig`, plus a temp `HOME`
-/// so nothing the run does can touch the developer's real one.
+/// A temporary workspace: a temp tree with a `.hephconfig`, and a temp `HOME`
+/// so that a run cannot touch the developer's real one.
 pub struct Workspace {
     dir: TempDir,
     home: TempDir,
 }
 
-/// The plugin set every fixture starts from — enough to declare and run a
-/// trivial target, nothing more.
+/// The plugins every fixture starts from: only what it takes to declare and run
+/// a trivial target.
 pub const BASE_CONFIG: &str = "plugins:\n  - builtin: buildfile\n    options:\n      patterns:\n        - BUILD\n  - builtin: exec\n  - builtin: bash\n";
 
 impl Workspace {
@@ -150,9 +151,9 @@ impl Workspace {
         std::fs::write(&path, contents).with_context(|| format!("write {}", path.display()))
     }
 
-    /// A `heph` invocation rooted at this workspace, with the ambient
-    /// environment neutralized: self-update off (a run must not re-exec into
-    /// some other binary mid-test), telemetry off, `HOME` redirected.
+    /// A `heph` command that runs in this workspace, isolated from the
+    /// developer's environment: telemetry is off, `HOME` is the temp one, and
+    /// self-update is off so that a run cannot re-exec into another binary.
     pub fn cmd(&self, dist: &Dist, args: &[&str]) -> Command {
         let mut cmd = Command::new(dist.heph());
         cmd.args(args)
@@ -165,11 +166,12 @@ impl Workspace {
         cmd
     }
 
-    /// Run to completion with both streams captured (so stderr is *not* a tty
-    /// and the CI line renderer is selected).
+    /// Run to completion with both streams captured. So stderr is *not* a tty,
+    /// and heph uses the CI line renderer.
     ///
-    /// Bounded by [`RUN_DEADLINE`]: a hung heph is killed and the test fails
-    /// naming the command, instead of stalling the suite until CI's timeout.
+    /// A heph that runs past [`RUN_DEADLINE`] is killed, and the test fails with
+    /// the name of the command. Otherwise a hang would block the suite until
+    /// CI's timeout.
     pub fn run(&self, dist: &Dist, args: &[&str]) -> Result<Output> {
         let child = self
             .cmd(dist, args)
@@ -182,10 +184,10 @@ impl Workspace {
     }
 }
 
-/// heph's plugin store (`$HOME/.heph/plugins/store`) keeps its trees
-/// read-only, which `TempDir`'s drop cannot remove and ignores: without this,
-/// every workspace that loaded a plugin from the store would strand its HOME,
-/// library copies included, in `$TMPDIR`.
+/// heph's plugin store (`$HOME/.heph/plugins/store`) keeps its trees read-only.
+/// `TempDir`'s drop cannot remove those, and ignores the failure. Without this,
+/// every workspace that loaded a plugin from the store would leave its `HOME`,
+/// with the library copies, in `$TMPDIR`.
 impl Drop for Workspace {
     fn drop(&mut self) {
         make_writable(self.home.path());
@@ -203,8 +205,8 @@ pub fn make_writable(dir: &Path) {
         return;
     }
     let mode = meta.permissions().mode();
-    // A failure leaves the tree as it was: the drop that follows then strands
-    // it, which is all this can do about it.
+    // After a failure the drop that follows leaves the tree on disk. Nothing
+    // here can prevent that.
     if mode & 0o700 != 0o700
         && std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700)).is_err()
     {
@@ -217,18 +219,18 @@ pub fn make_writable(dir: &Path) {
     }
 }
 
-/// How long any one heph run may take before the suite kills it: generous for
-/// a release binary building a dependency on a shared CI runner.
+/// How long one heph run may take before the suite kills it. It leaves enough
+/// time for a release binary that builds a dependency on a shared CI runner.
 pub const RUN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// `wait_with_output`, bounded: past `timeout` the child is SIGKILLed (its
-/// supervisor then reaps whatever it ran) and this is an error carrying what
-/// it printed so far.
+/// `wait_with_output` with a time limit. After `timeout` it kills the child with
+/// SIGKILL, and returns an error with what the child printed so far. The child's
+/// supervisor then reaps whatever it ran.
 pub fn wait_output(child: std::process::Child, timeout: std::time::Duration) -> Result<Output> {
     let pid = i32::try_from(child.id()).context("pid")?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        // The receiver gone means the caller already gave up on it.
+        // The send fails only when the caller has already stopped waiting.
         drop(tx.send(child.wait_with_output()));
     });
     match rx.recv_timeout(timeout) {
@@ -246,8 +248,8 @@ pub fn wait_output(child: std::process::Child, timeout: std::time::Duration) -> 
     }
 }
 
-/// Render a captured run for an assertion message. Test failures here are
-/// investigated from CI logs, so the whole output goes in the panic.
+/// Render a captured run for an assertion message. It holds the whole output,
+/// because people investigate these failures from CI logs.
 pub fn describe(out: &Output) -> String {
     format!(
         "status: {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -309,19 +311,21 @@ pub fn probe_native(lib: &Path, options: Option<&str>) -> Result<NativeProbe> {
 }
 
 /// Write a `manifest: 1` plugin manifest (`plugin-*.json`) on the
-/// `core.native` host whose `lib` asset is `lib`: the shape that
-/// `heph tool plugin pack` publishes, but with the library as it is, since
-/// compressing one takes seconds. `requires` and `entries` come from
-/// [`probe_native`]; the go library (`plugin-go.<ext>`, whatever `name` it loads under) is probed
-/// with `gotool: host`, which its `create` needs (its kinds do not depend on
-/// it).
+/// `core.native` host, with `lib` as its `lib` asset. It has the shape that
+/// `heph tool plugin pack` publishes, but the library is not compressed, because
+/// that takes seconds.
 ///
-/// The asset is the library's file beside the manifest (hard-linked there,
-/// or copied, when it is elsewhere):
-/// - `checksum: Some` — a relative `url` with that checksum: heph verifies the
-///   bytes and copies them into its plugin store before loading. A wrong value
-///   is how the rejection path gets tested; [`sha256_file`] gives the honest one.
-/// - `checksum: None` — a `local` asset, used in place, unchecked.
+/// `requires` and `entries` come from [`probe_native`]. The go library
+/// (`plugin-go.<ext>`, whatever `name` it loads under) is probed with
+/// `gotool: host`, because its `create` needs that option. Its kinds do not
+/// depend on the option.
+///
+/// The asset is the library's file beside the manifest. A library from
+/// elsewhere is hard-linked or copied there.
+/// - `checksum: Some`: a relative `url` with that checksum. heph verifies the
+///   bytes and copies them into its plugin store before it loads them.
+///   [`sha256_file`] gives the right value; a wrong one tests the rejection.
+/// - `checksum: None`: a `local` asset, used in place and not checked.
 pub fn write_manifest(path: &Path, name: &str, lib: &Path, checksum: Option<&str>) -> Result<()> {
     let go = lib.file_name() == Some(format!("plugin-go.{DYLIB_EXT}").as_ref());
     let options = go.then_some(r#"{"gotool":"host"}"#);
@@ -330,9 +334,9 @@ pub fn write_manifest(path: &Path, name: &str, lib: &Path, checksum: Option<&str
     write_manifest_declaring(path, name, lib, checksum, &probe.requires, &kinds)
 }
 
-/// [`write_manifest`] with `requires` and the `entries` kinds given rather
-/// than probed: for a library the probe refuses, or a manifest that lists
-/// fewer kinds than its library has.
+/// [`write_manifest`], but the caller gives `requires` and the kinds of
+/// `entries`. It is for a library that the probe refuses, or a manifest that
+/// lists fewer kinds than its library has.
 pub fn write_manifest_declaring(
     path: &Path,
     name: &str,
@@ -370,8 +374,9 @@ pub fn write_manifest_json(path: &Path, doc: &serde_json::Value) -> Result<()> {
     std::fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
 }
 
-/// The file name of `lib` beside `manifest`: hard-linked there (copied when
-/// the link fails, e.g. across filesystems) unless it already is.
+/// Put `lib` beside `manifest`, unless it is there already, and return its file
+/// name. It is hard-linked, or copied when the link fails, e.g. across
+/// filesystems.
 pub fn place_beside(manifest: &Path, lib: &Path) -> Result<String> {
     let dir = manifest.parent().context("the manifest has no parent")?;
     let file = lib
@@ -397,37 +402,33 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(format!("sha256:{}", hex::encode(Sha256::digest(&bytes))))
 }
 
-/// CSI 6n — Device Status Report, "where is the cursor?".
+/// CSI 6n, the Device Status Report query: "where is the cursor?".
 ///
-/// A pty is a pipe: nothing on the master end answers queries. The inline
-/// viewport asks this while anchoring itself and **blocks until the terminal
-/// replies**, so a harness that only reads deadlocks the child. Every pty test
-/// therefore has to answer, and answer *every* occurrence — one missed query is
-/// a permanent hang of the run under test.
+/// Nothing on the master end of a pty answers queries by itself. The inline
+/// viewport sends this query to find its position, and **blocks until the
+/// terminal replies**. So a harness that only reads deadlocks the child. Every
+/// pty test must answer *every* query: one that is missed hangs the run forever.
 pub const DSR_CURSOR: &[u8] = b"\x1b[6n";
 
-/// Reply a real terminal would give: cursor at row 1, column 1. The value only
-/// positions the inline viewport.
+/// The reply a real terminal would give: the cursor is at row 1, column 1. The
+/// value only sets the position of the inline viewport.
 pub const DSR_REPLY: &[u8] = b"\x1b[1;1R";
 
-/// Count the cursor-position queries in `tail`, and leave behind only what could
-/// still be the start of another.
+/// Count the cursor-position queries in `tail`, and leave in it only what could
+/// be the start of another.
 ///
-/// `tail` carries bytes across pty reads because a query can straddle a chunk
-/// boundary. The rule both halves of that have to respect: consume through the
-/// end of the **last** complete query, then keep `DSR_CURSOR.len() - 1` trailing
-/// bytes so a straddling one is still assembled by the next read.
+/// `tail` carries bytes from one pty read to the next, because a query can be
+/// split between two chunks. This removes everything up to the end of the
+/// **last** complete query, then keeps at most `DSR_CURSOR.len() - 1` trailing
+/// bytes, so that the next read can complete a split query.
 ///
-/// The earlier version cleared the whole tail whenever it matched, which is
-/// wrong precisely when two queries arrive close together — the viewport rebuild
-/// at resume and the one at teardown do exactly that. A chunk ending
-/// `…\x1b[6n…\x1b[6` answered the first query and then dropped the three bytes
-/// that begin the second, so the `n` opening the next chunk matched nothing, the
-/// second query was never answered, and heph blocked forever inside
-/// `Terminal::with_options` waiting for a reply that no longer had a sender.
-/// That surfaced as a `child did not exit within 180s` with the run's last byte
-/// being an unanswered `\x1b[6n` — a harness bug wearing the costume of a
-/// product hang.
+/// Clearing the whole tail after a match would lose a query when two arrive
+/// close together, as the viewport rebuilds at resume and at teardown do. After
+/// a chunk that ends in `…\x1b[6n…\x1b[6`, the three bytes that begin the second
+/// query would be gone, and nobody would answer it. heph would then block forever
+/// in `Terminal::with_options`. The test fails with `child did not exit within
+/// 180s`, and the last bytes of the run are an unanswered `\x1b[6n`. That looks
+/// like a hang of heph, but the fault is in the harness.
 pub fn take_dsr_queries(tail: &mut Vec<u8>) -> usize {
     let mut queries = 0;
     let mut consumed = 0;
@@ -439,8 +440,7 @@ pub fn take_dsr_queries(tail: &mut Vec<u8>) -> usize {
         queries += 1;
     }
     tail.drain(..consumed);
-    // Whatever is left held no complete query, so only a possible prefix of one
-    // is worth carrying.
+    // The rest holds no complete query, so keep only what may be the start of one.
     let straddle = DSR_CURSOR.len() - 1;
     if tail.len() > straddle {
         let excess = tail.len() - straddle;
@@ -467,8 +467,9 @@ pub fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-/// `ps`'s state letters for `pid` (`T` is stopped, `Z` a zombie), or nothing once
-/// it has gone. One spelling on Linux and macOS, which share no `/proc`.
+/// The state letters of `ps` for `pid` (`T` is stopped, `Z` is a zombie), or an
+/// empty string once the process is gone. `ps` works the same on Linux and
+/// macOS, and macOS has no `/proc`.
 pub fn proc_state(pid: i32) -> String {
     let out = Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -494,8 +495,8 @@ pub fn wait_until(what: &str, timeout: std::time::Duration, mut cond: impl FnMut
     }
 }
 
-/// Remove every variable of GitHub Actions that `cmd` would inherit: on a CI runner they point the
-/// gh plugin at the real job's summary and token.
+/// Remove every variable of GitHub Actions that `cmd` would inherit. On a CI runner they give the
+/// gh plugin the real job's summary and token.
 pub fn clear_actions_env(cmd: &mut Command) {
     for (key, _) in std::env::vars_os() {
         let actions = key
@@ -532,8 +533,8 @@ pub fn walk_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Host os/arch in the published-artifact spelling heph's manifest resolver
-/// matches on (`darwin`/`linux`, `amd64`/`arm64`).
+/// The host's OS and architecture, as heph's manifest resolver and the published
+/// artifacts spell them (`darwin`/`linux`, `amd64`/`arm64`).
 pub fn host_os_arch() -> (&'static str, &'static str) {
     let os = if cfg!(target_os = "macos") {
         "darwin"
@@ -552,8 +553,8 @@ pub fn host_os_arch() -> (&'static str, &'static str) {
 mod dsr_tests {
     use super::{DSR_CURSOR, take_dsr_queries};
 
-    /// The regression: a query that begins in the same chunk that ended a
-    /// previous one must survive into the next read.
+    /// A query can begin in the chunk that ends another one. Without the kept
+    /// bytes it gets no answer, and heph hangs.
     #[test]
     fn a_query_straddling_a_boundary_after_another_is_still_answered() {
         let mut tail = b"\x1b[6nxx\x1b[6".to_vec();
@@ -566,15 +567,15 @@ mod dsr_tests {
         );
     }
 
-    /// Several in one chunk are all counted, so all get answered.
+    /// The harness sends one reply per counted query.
     #[test]
     fn every_query_in_a_chunk_is_counted() {
         let mut tail = b"a\x1b[6nb\x1b[6nc".to_vec();
         assert_eq!(take_dsr_queries(&mut tail), 2);
     }
 
-    /// A chunk with no query keeps only a possible prefix — the tail must not
-    /// grow without bound across a large transfer.
+    /// A chunk with no query keeps only a possible prefix of one. Otherwise the
+    /// tail would grow without limit during a large transfer.
     #[test]
     fn a_miss_keeps_only_the_straddle_overlap() {
         let mut tail = vec![b'x'; 100_000];
@@ -582,8 +583,8 @@ mod dsr_tests {
         assert_eq!(tail.len(), DSR_CURSOR.len() - 1);
     }
 
-    /// An answered query is never answered twice: replying to a stale one wakes
-    /// nothing and desynchronizes the next real reply.
+    /// A query is never answered twice. An extra reply wakes nothing, and heph
+    /// would take it for the answer to its next query.
     #[test]
     fn an_answered_query_is_not_seen_again() {
         let mut tail = b"\x1b[6n".to_vec();

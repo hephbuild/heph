@@ -1,8 +1,8 @@
-//! The processes that the plugin starts. heph kills those that are left when it dies or closes the
-//! connection, so it hears of each.
+//! Tells heph about each process that the plugin starts. heph kills the processes that are left when it
+//! dies or closes the connection.
 //!
-//! The library has its own copy of `proc`, which knows nothing of heph's supervisor until it is told
-//! where to send them.
+//! The library has its own copy of `proc`, which does not know heph's supervisor. [`install`] tells
+//! that copy where to report the processes.
 
 use super::connection::{self, Connection};
 use hproc::process_supervisor::{SupervisorSink, init_with_sink};
@@ -12,17 +12,17 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// The library's processes, by their numbers.
+/// The library's processes, by pid.
 ///
-/// Locked while heph is told: it takes a process and its end in the order they are sent, so the two
-/// are not mixed up here either.
+/// This stays locked while heph is told. heph handles the start and the end of a process in the order
+/// in which they are sent, so they must be sent in the right order.
 static TOLD: Mutex<BTreeMap<i32, Told>> = Mutex::new(BTreeMap::new());
 
-/// How heph was told of a process. It is told of the end in the same way.
+/// The connections over which heph was told of a process. heph is told of its end over the same ones.
 struct Told {
     over: Vec<Arc<Connection>>,
-    /// No call says which plugin of the library it is for, so it is for all of them: heph ends it
-    /// with the last.
+    /// The process was not started in a call, so it is not known which plugin of the library it is
+    /// for. It counts as a process of all of them, and heph kills it when the last one ends.
     for_all: bool,
 }
 
@@ -46,8 +46,8 @@ impl SupervisorSink for ToHeph {
         let called_by = connection::called_by();
         let for_all = called_by.is_none();
         let mut over = called_by.map_or_else(connection::open, |one| vec![one]);
-        // The newest first: heph kills a process that it hears of from an engine that has ended and
-        // from no other, and the oldest is the likeliest to have.
+        // Tell the newest connection first. heph kills a process that it knows only from an engine that
+        // has ended, and the engine of the oldest connection is the most likely to have ended.
         over.reverse();
         let mut why = None;
         over.retain(|over| track(pid, over).map_err(|e| why = Some(e)).is_ok());
@@ -70,7 +70,7 @@ impl SupervisorSink for ToHeph {
                 ..Default::default()
             })
         });
-        // An error only if none was told: heph has closed the others.
+        // Fail only if no connection worked: heph has closed the ones that did not.
         ended.reduce(Result::or).unwrap_or(Ok(()))
     }
 
@@ -82,16 +82,16 @@ impl SupervisorSink for ToHeph {
     }
 }
 
-/// From now on heph hears of every process that the library starts.
+/// Makes the library report every process that it starts to heph.
 pub(super) fn install() {
-    // Else the tracker is heph's own, which each process reaches as one of heph's.
+    // With one copy, `proc` already reports to heph's own supervisor.
     if !link::one_copy() {
         init_with_sink(Box::new(ToHeph));
     }
 }
 
-/// Tells heph over `connection`, which is open, of the processes that are for all plugins of the
-/// library and began before it: they are for this one too.
+/// Tells heph over `connection`, which must be open, about the older processes that count as processes
+/// of all plugins of the library. They count as processes of this plugin too.
 pub(super) fn share(connection: &Arc<Connection>) {
     for (pid, told) in told().iter_mut().filter(|(_, told)| told.for_all) {
         let knows = told.over.iter().any(|over| Arc::ptr_eq(over, connection));
@@ -105,7 +105,7 @@ pub(super) fn share(connection: &Arc<Connection>) {
 mod tests {
     use super::*;
 
-    /// Were it taken, a plugin's mount would stay behind when heph dies, and nobody would be told.
+    /// If the mount were accepted, it would stay behind when heph dies, and nothing would report it.
     #[test]
     fn a_mount_that_heph_cannot_undo_is_refused() {
         let refused = ToHeph.register_fuse_root(Path::new("/the/mount"));

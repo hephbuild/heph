@@ -1,6 +1,6 @@
 //! [`CodegenIndex`]: this checkout's store (if its db exists), the snapshot
 //! state, and the compiled section, with the freshness rules that tie them
-//! together (spec: Mechanism, Where / Snapshot; Decisions 3, 16, 22).
+//! together.
 
 use super::ImportLockGuard;
 use super::fs::{IndexFs, is_absent};
@@ -19,23 +19,24 @@ use std::time::Duration;
 /// Overlay rows past which a publish folds the overlay into a new base.
 pub const FOLD_THRESHOLD: usize = 4096;
 
-/// Directories loaded on their own in one generation past which the next
-/// one loads the whole index instead ([`CodegenIndex::snapshot_under`]): a
-/// run that globs this many packages likely globs many more, and one full
-/// scan costs about as much as a handful of directory reads.
+/// At most this many directories are loaded on their own in one generation.
+/// The next one loads the whole index instead
+/// ([`CodegenIndex::snapshot_under`]). A run that globs this many packages
+/// likely globs many more, and one full scan costs about as much as a few
+/// directory reads.
 pub const MAX_REGIONS: usize = 16;
 
-/// The slack of the section's racy rule. Git re-reads an index entry whose
-/// mtime is not strictly older than the index; here the compiled section is
-/// re-read while the `.gitignore`'s mtime is within this of (or after) the
-/// time its bytes were last read. Exact comparison is unsafe on a filesystem
-/// whose mtime is coarser than the clock (1 s on some, 2 s on FAT): a
-/// same-size rewrite a second after the read can carry an mtime *before* it.
-/// Two seconds covers every supported filesystem's granularity, and costs a
-/// re-read only for two seconds after a `.gitignore` change.
+/// The slack of the section's racy rule. The `.gitignore` is read again while
+/// its mtime is not older than the last read of its bytes minus this slack.
+///
+/// Git compares the two times exactly. That is unsafe on a filesystem whose
+/// mtime is coarser than the clock (1 s on some, 2 s on FAT): a same-size
+/// rewrite a second after the read can carry an mtime *before* it.
+/// Two seconds covers the granularity of every supported filesystem. The
+/// price is extra reads during the two seconds after a `.gitignore` change.
 pub const SECTION_RACY_SLACK: Duration = Duration::from_secs(2);
 
-/// Tunables; the defaults are the product's, tests shrink them.
+/// Tunables. The product uses the defaults; tests use smaller values.
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
     pub store: StoreOptions,
@@ -181,8 +182,8 @@ impl CodegenIndex {
 
     /// This checkout's index with nothing opened: no disk access at all. The
     /// engine builds it at construction, so plugins get the `Arc` through
-    /// `PluginInit`, and opens the db with [`Self::open_existing`] in the
-    /// first request's opening step, before any reader runs.
+    /// `PluginInit`. The first request opens the db with
+    /// [`Self::open_existing`], before any reader runs.
     pub fn unopened(root: &Path, home: &Path, fs: Arc<dyn IndexFs>) -> Self {
         Self::unopened_with(root, home, fs, IndexOptions::default())
     }
@@ -257,10 +258,11 @@ impl CodegenIndex {
 
     /// The snapshot one glob, `file()` lookup, guard pass or command reads.
     ///
-    /// One stat of the root `.gitignore` (recompiling the section on a
-    /// change), then one `SELECT generation FROM meta`, reloading when it is
-    /// above `loaded_through`. With no db open, one stat of the db path,
-    /// opening the db when it has appeared.
+    /// It costs one stat of the root `.gitignore`, then one
+    /// `SELECT generation FROM meta`. A changed `.gitignore` recompiles the
+    /// section, and a generation above `loaded_through` reloads the rows.
+    /// With no db open, it costs one stat of the db path, and opens the db
+    /// when the file is there.
     pub fn snapshot(&self) -> Result<Snapshot> {
         let section = self.section()?;
         if let Some(store) = self.store_or_late_open()? {
@@ -276,9 +278,10 @@ impl CodegenIndex {
     }
 
     /// [`Self::snapshot`] for a reader that asks only about paths at or under
-    /// the root-relative, normalised directory `dir` (a glob's walk root, a
-    /// `file()` path's parent; empty is the whole tree). When nothing loaded
-    /// covers `dir`, it loads that directory's rows alone
+    /// the root-relative, normalised directory `dir`: a glob's walk root, or
+    /// a `file()` path's parent. An empty `dir` is the whole tree.
+    ///
+    /// When nothing loaded covers `dir`, it loads that directory's rows alone
     /// ([`Store::load_under`]), so a process that reads a few packages never
     /// reads the whole index. After [`MAX_REGIONS`] directories in one
     /// generation it loads everything instead.
@@ -317,9 +320,9 @@ impl CodegenIndex {
         })
     }
 
-    /// After a glob's walk: the rows committed above the snapshot's
-    /// `loaded_through`, through the `files(gen)` index, for the walk to
-    /// test against its `Source` paths. Empty when nothing committed since.
+    /// The rows committed above the snapshot's `loaded_through`, read through
+    /// the `files(gen)` index. A glob calls this after its walk and tests the
+    /// rows against its `Source` paths. Empty when nothing committed since.
     pub fn end_of_walk(&self, snap: &Snapshot) -> Result<Vec<Row>> {
         let Some(store) = self.store_or_late_open()? else {
             return Ok(Vec::new());
@@ -333,8 +336,8 @@ impl CodegenIndex {
     /// Publish a commit this process made, after it committed, so this process
     /// sees its own write without a reload. Copies only the commit's own
     /// entries, into a persistent overlay; never the base. Runs on
-    /// the writer's blocking job: past the fold threshold it folds the
-    /// overlay there, inside the single-flight, never on a reader's path.
+    /// the writer's blocking job. Past the fold threshold it folds the
+    /// overlay there, inside the single-flight, so no reader pays for a fold.
     pub fn publish(&self, generation: u64, rows: &[Row], tombstones: &[Vec<u8>]) {
         let (cloned, over) = {
             let mut st = self.state.write();
@@ -356,8 +359,8 @@ impl CodegenIndex {
     }
 
     /// Create this checkout's db if it is still missing, and open it. The
-    /// caller holds the import lock; the creation re-checks under it, so an
-    /// existing db (another process's) is opened, never replaced.
+    /// caller holds the import lock, and the creation checks again under it.
+    /// A db that another process created is opened, never replaced.
     pub fn create_db(&self, import: &ImportLockGuard) -> Result<&Store> {
         if let Some(s) = self.store.get() {
             return Ok(s);
@@ -394,8 +397,8 @@ impl CodegenIndex {
         Ok(Some(self.store.get_or_init(|| store)))
     }
 
-    /// Reload, single-flight: a caller that waited for another's reload
-    /// shares it when that one loaded through what this caller saw.
+    /// Reload, single-flight. A caller that waited for another's reload uses
+    /// that one when it loaded through `seen`, the generation this caller saw.
     fn reload(&self, store: &Store, seen: u64) -> Result<()> {
         let _flight = self.flight.lock();
         let st = self.state.read();
@@ -406,8 +409,9 @@ impl CodegenIndex {
         self.reload_in_flight(store)
     }
 
-    /// Load and install directory `dir`'s rows, single-flight like a reload;
-    /// a caller that waited shares a load that covers `dir` at what it saw.
+    /// Load and install directory `dir`'s rows, single-flight like a reload.
+    /// A caller that waited uses the other caller's load when it covers `dir`
+    /// and loaded through `seen`.
     fn load_region(&self, store: &Store, dir: &[u8], seen: u64) -> Result<()> {
         let _flight = self.flight.lock();
         let st = self.state.read();
@@ -447,10 +451,11 @@ impl CodegenIndex {
     }
 
     /// Fold the overlay into a new base, inside the single-flight. A publish
-    /// never waits for it: when a reload or another fold holds it, this one
-    /// is skipped (a reload keeps only the overlay above its generation, a
-    /// fold only what was published after its copy) and the next publish
-    /// past the threshold tries again.
+    /// never waits for the single-flight: when a load or another fold holds
+    /// it, this fold is skipped. The next publish past the threshold tries
+    /// again. A reload or a fold that holds it shrinks the overlay itself: a
+    /// reload keeps only what is above its generation, and a fold keeps only
+    /// what was published after its copy.
     fn fold(&self) {
         let Some(_flight) = self.flight.try_lock() else {
             return;
@@ -910,10 +915,10 @@ mod tests {
         assert_eq!(x.stats().reloads, 1);
     }
 
-    /// Decision 22's bench bar at the product threshold: a run of
-    /// write-backs, one of them thousands of outputs wide, copies exactly
-    /// each publish's rows (not the overlay, which grows to the fold), and
-    /// the overlay folds once, when it passes the threshold.
+    /// At the product's threshold, each write-back of a run copies exactly its
+    /// own rows, even when one of them has thousands of outputs. It never
+    /// copies the overlay, which grows until the fold. The overlay folds
+    /// once, when it passes the threshold.
     #[test]
     fn publish_cost_is_its_own_rows_at_the_default_threshold() {
         let w = ws();

@@ -266,8 +266,8 @@ fn plugin_list_json() {
         json!([{"name": "src", "startup": true, "fetched": null, "url": null, "platform": null}])
     );
     assert_eq!(doc[0]["runs_on"], json!([]), "a builtin runs on no host");
-    // No absolute path in what the listing adds (`source` keeps today's
-    // meaning, the manifest as the loader names it).
+    // These keys hold no absolute path. `source` can hold one: it names the
+    // manifest as the loader does.
     for row in doc.as_array().expect("rows") {
         let mut added = Vec::new();
         for key in ["manifest", "assets", "runs_on", "version"] {
@@ -703,10 +703,9 @@ fn partial_row() {
     );
 }
 
-/// Today's keys keep their values, the new ones are added, and nothing
-/// else is at top level (no `host` or `kinds`). `cache_backends`,
-/// `presenters` and `sources` (master's, since contract 2) are among
-/// today's keys, from `PluginInfo`'s own serialization.
+/// A row has every key of `PluginInfo`'s own serialization, with the same
+/// value, and the keys in `added`. It has no other key at top level, such as
+/// `host` or `kinds`.
 #[test]
 fn list_json_keeps_keys() {
     let (go_info, _) = infos();
@@ -728,8 +727,8 @@ fn list_json_keeps_keys() {
             ],
         }])
     );
-    // Asserted on their own, not only through `before`: a field
-    // `PluginInfo` stopped serializing would vanish from both sides.
+    // The comparison with `before` does not cover these: a field that
+    // `PluginInfo` does not serialize is missing from both sides.
     assert_eq!(
         (&doc[0]["presenters"], &doc[0]["sources"]),
         (

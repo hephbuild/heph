@@ -3,46 +3,43 @@
 //! Every tree-walking plugin (the `fs` glob driver, the buildfile package
 //! discovery) repeats the same `readdir` + `stat` + content-hash work each run
 //! over a tree that rarely changes. This walker caches that work *per path*,
-//! independent of who asks: two consumers reading the same directory share one
-//! cached listing, and one consumer hashing a file shares it with another.
+//! independent of who asks. Two consumers that read the same directory share
+//! one cached listing, and two that hash the same file share one hash.
 //!
-//! It is **consumer-agnostic** and **on-demand**: the walker only answers
-//! "what's in this directory?" ([`read_dir`]) and "what's this file's content
-//! hash?" ([`file_hash`]). Filtering (globs, excludes, skip dirs) and the
-//! decision of whether to recurse belong to the *consumer* — so a requester that
-//! stops shallow and one that recurses deep both reuse the dirs they share and
-//! independently cache the ones they don't.
+//! The walker only answers "what's in this directory?" ([`read_dir`]) and
+//! "what's this file's content hash?" ([`file_hash`]). The *consumer* filters
+//! (globs, excludes, skip dirs) and decides whether to recurse. So a shallow
+//! consumer and a deep one both reuse the dirs they share.
 //!
-//! Validation is stat based (a fast-path proxy for content identity, the same
-//! tradeoff accepted elsewhere): a directory's listing is reused while its
-//! [`StatKey`] — mtime, ctime and inode — is unchanged (mtime bumps on any entry
-//! add/remove/rename); a file's hash is reused while its size, [`StatKey`]
-//! and exec bit are. The ctime and inode catch what mtime alone misses: a
-//! writer that puts the old mtime back (`cp -p`, `rsync -a`, `tar -x`, a
-//! nix-store copy) still moves the ctime, or replaces the inode, and so does a
-//! `chmod` that flips the exec bit folded into the hash.
+//! Validation uses the stat instead of the content, because it is fast. A
+//! directory's listing is reused while its [`StatKey`] (mtime, ctime and inode)
+//! is unchanged: adding, removing or renaming an entry changes the mtime. A
+//! file's hash is reused while its size, [`StatKey`] and exec bit are
+//! unchanged. The ctime and inode catch what mtime alone misses. A writer that
+//! puts the old mtime back (`cp -p`, `rsync -a`, `tar -x`, a nix-store copy)
+//! still moves the ctime or replaces the inode. So does a `chmod` that flips
+//! the exec bit folded into the hash.
 //!
 //! A read is cached only once it is settled: when the clock, sampled before the
 //! stat, is at least [`RACY_WINDOW`] past the entry's newer of mtime and ctime.
-//! A write landing in the same timestamp tick as the read can leave every stat
-//! field unchanged, so a read that recent is used but never stored — in-process
-//! or durably — and the next read takes it from disk again. Nothing promotes it
-//! later. The ctime counts because the mtime can lie: an mtime-preserving
-//! writer stamps an old mtime, and two such writes within one ctime tick would
-//! otherwise be cached as settled and leave the key unchanged.
+//! A write in the same timestamp tick as the read can leave every stat field
+//! unchanged. So a read that recent is used but never stored, in-process or
+//! durably, and the next read goes to disk again. The ctime counts because a
+//! writer can set an old mtime. Judged on mtime alone, the first of two such
+//! writes within one ctime tick would be cached as settled, and the second
+//! would leave the key unchanged.
 //!
-//! The rule trusts the kernel to stamp file times from the same clock heph
-//! samples. It does not hold on a workspace whose times are stamped by another
-//! machine — NFS or SMB, or a VM-shared mount such as a Docker Desktop bind
-//! mount — whose clock lags heph's by more than [`RACY_WINDOW`]: a read there
-//! can look settled while a write in the same tick is still possible. Nor does
-//! it hold on a read-only image filesystem that reports stored times rather
-//! than stamping them — squashfs, erofs, iso9660 — where ctime is the image's
-//! mtime, and a reproducible image normalizes times and assigns inodes
-//! deterministically: mounting one image and then the next at the same path
-//! can leave a same-size edit with an identical key. Both are accepted
-//! exemptions for the same reason — the times are not stamped from heph's
-//! clock — not supported configurations.
+//! The rule needs the kernel to stamp file times from the clock that heph
+//! samples. Two kinds of mount break it, and neither is supported:
+//!
+//! - Another machine stamps the times (NFS, SMB, or a VM-shared mount such as a
+//!   Docker Desktop bind mount), and its clock lags heph's by more than
+//!   [`RACY_WINDOW`]. A read there can look settled while a write in the same
+//!   tick is still possible.
+//! - A read-only image filesystem (squashfs, erofs, iso9660) reports stored
+//!   times, and its ctime is the image's mtime. A reproducible image normalizes
+//!   times and assigns inodes deterministically. So when one image replaces
+//!   another at the same path, a same-size edit can have an identical key.
 //!
 //! Upgrading to [`FSWALK_SCHEMA_VERSION`] 2 drops every stored row, so the first
 //! run after it re-reads every directory and re-hashes every input once. Target
@@ -50,20 +47,20 @@
 //! Anything changed in the last [`RACY_WINDOW`] is re-read on every call until it
 //! settles.
 //!
-//! Everything is correct-by-fallback — a missing/locked db, a decode error, or
-//! any mismatch just re-reads from disk.
+//! A missing or locked db, a decode error or any mismatch only causes a re-read
+//! from disk.
 //!
-//! Entry names are UTF-8 by construction: a directory holding a name that is not
-//! valid UTF-8 fails [`read_dir`] rather than listing without it, so no
-//! walker-backed consumer can hash, glob, or name a path the rest of heph cannot
-//! represent. See [`DIR_LISTING_VERSION`] for how that guarantee survives a warm
-//! cache. It binds only what goes through here: code that calls `std::fs` and
-//! matches on a lossy name — `pluginbuildfile`'s `build_files_in_dir`, used by
-//! the formatter and the LSP — can still act on a file the build refuses.
+//! Entry names are always UTF-8. A directory that holds a name that is not valid
+//! UTF-8 fails [`read_dir`], which never lists without it. So no consumer of the
+//! walker can hash, glob or name a path that the rest of heph cannot represent.
+//! See [`DIR_LISTING_VERSION`] for how that guarantee survives a warm cache. It
+//! covers only what goes through here. Code that calls `std::fs` and matches on
+//! a lossy name can still act on a file the build refuses. An example is
+//! `pluginbuildfile`'s `build_files_in_dir`, for the formatter and the LSP.
 //!
-//! Backed by a dedicated `fswalk.db` (separate from the artifact cache so it can
-//! be pruned independently). Rows carry a last-access stamp; [`prune`] drops
-//! stale and orphaned rows so the db cannot grow without bound.
+//! The durable store is its own `fswalk.db`, separate from the artifact cache so
+//! that it can be pruned independently. Rows carry a last-access stamp, and
+//! [`prune`] drops stale and orphaned rows so the db cannot grow without bound.
 //!
 //! [`read_dir`]: CachedWalker::read_dir
 //! [`file_hash`]: CachedWalker::file_hash
@@ -87,39 +84,39 @@ pub const DEFAULT_TTL: std::time::Duration = std::time::Duration::from_secs(14 *
 
 /// A row's last-access stamp is refreshed only once it is at least this old.
 ///
-/// The stamp exists for one reader, [`CachedWalker::prune`]'s TTL. Rewriting a
-/// stamp that is minutes old moves nothing that pruning can see, and it was the
-/// one write a warm, unchanged run made — which in turn forced the read-write
-/// connection open and its close-time checkpoint and WAL unlink at every exit.
-/// The cost of the coarser stamp: a row used in the last day may be up to this
-/// much older than its true last use, so a TTL prune can drop it up to a day
-/// early — a re-read from disk, since every row is rebuildable. Against the
-/// 14-day [`DEFAULT_TTL`] that is a row used within the last 13 days, always
-/// kept.
+/// Only the TTL of [`CachedWalker::prune`] reads the stamp, and a stamp that is
+/// minutes old makes no difference to it. Refreshing it on every run would be the
+/// only write of a warm, unchanged run. That write would open the read-write
+/// connection, whose close does a checkpoint and a WAL unlink at every exit.
+///
+/// The cost is that a stamp can be up to a day older than the row's last use, so
+/// a TTL prune can drop the row up to a day early. The row is then re-read from
+/// disk. With the 14-day [`DEFAULT_TTL`], a row used within the last 13 days is
+/// always kept.
 pub const TOUCH_REFRESH: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// How far the clock must be past an entry's newer of mtime and ctime for a
 /// read of it to be cached (see the module docs).
 ///
 /// A write in the same timestamp tick as an earlier read can leave mtime, size
-/// and even ctime where the read saw them, so the read's result would be served
-/// for content it never saw. Two seconds is the coarsest timestamp granularity
-/// heph can meet (FAT's 2 s; HFS+ and ext3 are 1 s; ext4 and APFS store
-/// nanoseconds but stamp from a clock that ticks in milliseconds). One constant
-/// on every platform: what a file's hash resolves to must not depend on which
-/// host read it. The cost is that a file or directory changed in the last two
-/// seconds is re-read on every call until it settles.
+/// and even ctime as the read saw them. The cached result would then be served
+/// for content the read never saw. Two seconds is the coarsest timestamp
+/// granularity heph can meet: FAT has 2 s, HFS+ and ext3 have 1 s, and ext4 and
+/// APFS store nanoseconds but stamp from a clock that ticks in milliseconds.
+/// The constant is the same on every platform, because the hash of a file must
+/// not depend on which host read it. The cost is that a file or directory
+/// changed in the last two seconds is re-read on every call until it settles.
 ///
-/// The ctime is what makes the rule hold: the kernel always stamps it from its
-/// own clock, while the mtime is whatever the writer set. Judged on mtime
-/// alone, a file `tar -x`, `cp -p` or `rsync -a` just wrote with an old mtime
-/// would be cached at once, and a second such write within the same ctime tick
-/// would then leave the whole key unchanged and the old hash served.
+/// The rule needs the ctime: the kernel always stamps it from its own clock,
+/// while the mtime is whatever the writer set. Judged on mtime alone, a file
+/// that `tar -x`, `cp -p` or `rsync -a` just wrote with an old mtime would be
+/// cached at once. A second such write within the same ctime tick would leave
+/// the whole key unchanged, and the old hash would be served.
 const RACY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Whether a read of an entry with `key`, whose stat came after the clock read
-/// `clock_ns`, may be cached: the clock is at least [`RACY_WINDOW`] past the
-/// newer of its mtime and ctime. A stamp ahead of the clock (a clock stepped
+/// Whether a read of an entry with `key` may be cached: `clock_ns` is at least
+/// [`RACY_WINDOW`] past the newer of its mtime and ctime. The caller samples
+/// `clock_ns` before it takes the stat. A stamp ahead of the clock (a clock stepped
 /// back, a future mtime) is never settled.
 fn settled(key: &StatKey, clock_ns: i64) -> bool {
     let window = i64::try_from(RACY_WINDOW.as_nanos()).unwrap_or(i64::MAX);
@@ -154,23 +151,21 @@ fn touch_is_stale(accessed_ns: i64, now_ns: i64) -> bool {
     !(0..refresh).contains(&now_ns.saturating_sub(accessed_ns))
 }
 
-/// Semantic version of a cached `dirs` listing — **bump on any change to which
-/// entries [`read_dir_uncached`] puts in a [`DirListing`]**.
+/// Semantic version of a cached `dirs` listing. **Bump it on any change to which
+/// entries [`read_dir_uncached`] puts in a [`DirListing`].**
 ///
-/// A `dirs` row is otherwise revalidated by directory mtime alone, and a
-/// filtering change does not touch any mtime. Without this, a row written by an
-/// older binary that silently dropped an entry would be decoded and served
-/// verbatim by a newer one that would have refused it — the fix would be inert
-/// on every warm cache, and the same tree would build on a machine with a stale
-/// db and fail on a freshly-cloned one, decided by a per-machine sqlite file
-/// that is in nobody's hash. Same rationale as `GO_TESTMAIN_FORMAT_VERSION`.
+/// Apart from this version, a `dirs` row is validated only by the directory's
+/// [`StatKey`], which a change of filtering does not move. Without the version,
+/// a newer binary would serve a row in which an older one silently dropped an
+/// entry that the newer one refuses. The same tree would then build on a machine
+/// with a stale db and fail on a fresh clone, and no hash would show why.
 ///
-/// Compared per row rather than stamped db-wide so that a mixed fleet is safe in
-/// both directions: an older binary's `INSERT` omits the column and lands on the
-/// `DEFAULT 0`, which no current version accepts.
+/// Each row has its own version, so older and newer binaries can share a db. An
+/// older binary's `INSERT` omits the column and gets the `DEFAULT 0`, which no
+/// current version accepts.
 ///
-/// - 1: `read_dir_uncached` errors on a non-UTF-8 entry name instead of dropping
-///   it (rows written before this may be missing entries).
+/// - 1: `read_dir_uncached` errors on a non-UTF-8 entry name. A row of version 0
+///   may be missing such entries.
 const DIR_LISTING_VERSION: i64 = 1;
 
 /// Escape hatch: set `HEPH_DEBUG_CACHED_WALKER=0` to bypass caching entirely and
@@ -222,22 +217,22 @@ pub struct FileHash {
     pub hashout: String,
 }
 
-/// Identity of one sourced `fs` file — an `@heph/fs:file` artifact or one
-/// `@heph/fs:glob` entry: its workspace-relative `out_path` (`/`-separated)
-/// bound to its [`file_hashout`].
+/// Identity of one sourced `fs` file, which is an `@heph/fs:file` artifact or
+/// one `@heph/fs:glob` entry. It binds the file's workspace-relative `out_path`
+/// (`/`-separated) to its [`file_hashout`].
 ///
-/// A consumer's `hashin` folds the *sorted* hashouts of its inputs and nothing
-/// else about them — no names, no paths. A glob addr names only its pattern, so
-/// with a bare content hash per entry, renaming a matched file (same bytes) or
-/// swapping two files' contents left the consumer's key unchanged and served a
-/// result computed for another tree. Binding the path here is the only place it
-/// can reach the key.
+/// A consumer's `hashin` folds only the *sorted* hashouts of its inputs, with no
+/// names or paths, so this is the only place where the path can reach the key.
+/// A glob addr names only its pattern. With a bare content hash per entry,
+/// renaming a matched file or swapping the contents of two files would leave the
+/// consumer's key unchanged. The consumer would then get a result computed for
+/// another tree.
 ///
-/// `fs:file` uses the same form even though its addr already names the path:
-/// one file has one hashout whichever way it was sourced, so `file("a.go")` and
-/// a `glob("a.go")` that matches only it produce the same artifact identity.
+/// `fs:file` uses the same form even though its addr already names the path. One
+/// file then has one hashout however it was sourced: `file("a.go")` and a
+/// `glob("a.go")` that matches only it produce the same artifact identity.
 ///
-/// The tag keeps this domain apart from any other xxh3 of a string; the NUL
+/// The tag keeps these hashes apart from any other xxh3 of a string. The NUL
 /// separators cannot occur in a path or in a hex digest, so `(path, hash)` pairs
 /// cannot be re-split into another pair with the same input bytes.
 pub fn fs_entry_hashout(out_path: &str, content_hashout: &str) -> String {
@@ -250,10 +245,10 @@ pub fn fs_entry_hashout(out_path: &str, content_hashout: &str) -> String {
 }
 
 /// Content identity for a sourced file: a hash of its bytes plus the executable
-/// marker. Deliberately ignores size and mtime — only the content and the `x`
-/// bit determine the artifact, so a file rewritten with identical bytes (new
-/// mtime, same content) hashes the same and stays a cache hit. (mtime/size are
-/// used only as a *cache validation* fast-path, never as the identity.)
+/// marker. It ignores size and mtime on purpose: only the content and the `x`
+/// bit determine the artifact. So a file rewritten with identical bytes hashes
+/// the same and stays a cache hit. The stat fields only validate a cached hash
+/// and are never part of the identity.
 pub fn file_hashout(path: &Path, x: bool) -> Result<String> {
     use std::io::Read as _;
     let mut file = std::fs::File::open(path)
@@ -276,20 +271,20 @@ pub fn file_hashout(path: &Path, x: bool) -> Result<String> {
     Ok(h.finish(x))
 }
 
-/// [`file_hashout`] of a file holding `bytes`, computed from memory: for a
-/// caller that has just written those bytes, or is about to, and must know
-/// what the file hashes to without re-reading it (a read could see a later
-/// edit instead). The codegen index records it as the bytes about to land.
+/// [`file_hashout`] of a file holding `bytes`, computed from memory. It is for a
+/// caller that has just written those bytes, or is about to. Re-reading the file
+/// could see a later edit instead. The codegen index records this hash for the
+/// bytes it is about to write.
 pub fn bytes_hashout(bytes: &[u8], x: bool) -> String {
     let mut h = ContentHasher::new();
     h.update(bytes);
     h.finish(x)
 }
 
-/// The one content hash [`file_hashout`], [`bytes_hashout`],
+/// The one content hash that [`file_hashout`], [`bytes_hashout`],
 /// [`CachedWalker::file_hash`] and the engine's passthrough verification
-/// share, so they cannot drift: the content streamed in, then the exec marker
-/// folded in after it. It feeds cache keys, so its bytes never change.
+/// share, so that they always agree. It is the content streamed in, then the
+/// exec marker. It feeds cache keys, so what it hashes must never change.
 pub struct ContentHasher(Xxh3);
 
 impl std::fmt::Debug for ContentHasher {
@@ -360,20 +355,18 @@ impl FileHash {
 /// The stat fields a cached read is validated against: a change to any of them
 /// means the path may have changed since the read (see the module docs).
 ///
-/// The device id is left out on purpose. Rows are keyed by path, under one
-/// workspace's db, and `st_dev` changes under a path whose content did not:
-/// btrfs subvolumes, NFS, overlayfs and macOS external volumes can report a new
-/// one across remounts or reboots, which would turn every warm run there into
-/// a full re-read. What it would catch — another filesystem mounted over the
-/// path between runs — moves ctime wherever the kernel stamps it, and a reused
-/// loop device keeps its id, so the device would not catch it either. Where the
-/// kernel does not stamp it (a read-only image filesystem, whose times come from
-/// the image), neither the device nor the key is a guarantee; see the module
-/// docs.
+/// The device id is left out on purpose. Rows are keyed by path, and `st_dev`
+/// can change under a path whose content did not. Btrfs subvolumes, NFS,
+/// overlayfs and macOS external volumes can report a new one after a remount or
+/// a reboot, and every warm run there would then be a full re-read.
 ///
-/// The key, and [`settled`], assume the local kernel stamps file times from
-/// the clock heph samples; see the module docs for the mounts where it does
-/// not.
+/// The device would only catch another filesystem mounted over the path between
+/// runs. That moves the ctime wherever the kernel stamps it. On a read-only
+/// image filesystem the kernel does not stamp it, but the device is no guarantee
+/// there either, because a reused loop device keeps its id.
+///
+/// The key, and [`settled`], assume that the local kernel stamps file times from
+/// the clock heph samples. The module docs list the mounts where it does not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StatKey {
     mtime_ns: i64,
@@ -441,10 +434,10 @@ fn stat_path(path: &Path) -> std::io::Result<Stat> {
     std::fs::metadata(path).map(|m| Stat::of(&m))
 }
 
-/// What identifies a file's content for a cache that lives in one process:
-/// equal stamps of one path mean nobody wrote the file in between. From
-/// [`settled_stamp`]. Unlike [`StatKey`] it has the device, which can't change
-/// under an unchanged file within a process.
+/// What identifies a file's content for a cache that lives in one process.
+/// Equal stamps of one path mean that nobody wrote the file in between.
+/// [`settled_stamp`] makes it. Unlike [`StatKey`] it has the device, which can't
+/// change under an unchanged file within a process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     dev: u64,
@@ -494,8 +487,8 @@ fn now_ns() -> i64 {
     time_ns(SystemTime::now())
 }
 
-/// `time` in nanoseconds since the epoch; 0, when nothing is settled, for one
-/// that does not fit.
+/// `time` in nanoseconds since the epoch, or 0 when it does not fit. With a
+/// clock of 0, nothing is settled.
 fn time_ns(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
         .ok()
@@ -518,14 +511,13 @@ fn entry_kind(ft: std::fs::FileType) -> EntryKind {
 /// Shared cached filesystem walker. Cheap to clone (`Arc` the whole thing).
 pub struct CachedWalker {
     /// When set, all caching is skipped: every call reads straight from disk.
-    /// Transparent to consumers — the API is identical, only slower.
+    /// Consumers see the same results, only slower.
     bypass: bool,
-    /// The durable store's db, opened on first use — `None` for a walker with no
-    /// durable store at all (disabled, bypassing).
+    /// The durable store's db, opened on first use. `None` for a walker with no
+    /// durable store (disabled or bypassing).
     store_path: Option<PathBuf>,
     /// The durable store, once opened. Holds `None` when the open failed: the
-    /// walker then degrades to its in-process front for the rest of its life,
-    /// exactly as an eager open failure did.
+    /// walker then uses only its in-process front for the rest of its life.
     store: std::sync::OnceLock<Option<FsWalkStore>>,
     /// In-process front for directory listings, validated against the live
     /// [`StatKey`].
@@ -533,8 +525,8 @@ pub struct CachedWalker {
     /// In-process front for file hashes, validated against the live size and
     /// [`StatKey`].
     files: Mutex<FxHashMap<PathBuf, Arc<FileHash>>>,
-    /// Paths read-served from the durable store this process; their last-access
-    /// stamps are refreshed in one batch on drop (so reads stay write-free).
+    /// Paths that this process served from the durable store. Their last-access
+    /// stamps are refreshed in one batch on drop, so that reads do not write.
     touched_dirs: Mutex<Vec<String>>,
     touched_files: Mutex<Vec<String>>,
     /// The clock sampled before each stat, to decide whether the read is
@@ -560,9 +552,9 @@ impl CachedWalker {
     }
 
     /// The walker backed by the sqlite db at `db_path`, opened (or created) on
-    /// first use — a command that never walks a tree never opens it. On any
-    /// db-open failure the walker still works — it just degrades to its
-    /// in-process front, as [`Self::disabled`] (no cross-run cache).
+    /// first use, so a command that never walks a tree never opens it. When the
+    /// db does not open, the walker still works with its in-process front only,
+    /// as [`Self::disabled`] does.
     pub fn open(db_path: &Path) -> Self {
         if cache_bypassed() {
             tracing::warn!(
@@ -579,8 +571,8 @@ impl CachedWalker {
         Self::new(false, None)
     }
 
-    /// A fully bypassing walker: no in-process front, no durable store — every
-    /// call reads straight from disk. Used when `HEPH_DEBUG_CACHED_WALKER=0`.
+    /// A walker with no in-process front and no durable store: every call reads
+    /// straight from disk. Used when `HEPH_DEBUG_CACHED_WALKER=0`.
     pub fn bypassing() -> Self {
         Self::new(true, None)
     }
@@ -635,9 +627,9 @@ impl CachedWalker {
         if self.bypass {
             return Ok(Arc::new(read_dir_uncached(dir)?));
         }
-        // Sampled before the stat: a write after this instant stamps an mtime at
-        // least this late, so it cannot share a tick with an mtime
-        // `RACY_WINDOW` older — the only kind of read that is cached.
+        // Sampled before the stat: a write after this instant stamps a ctime at
+        // least this late. A read is cached only when its stamps are
+        // `RACY_WINDOW` older, so the write cannot share a tick with them.
         let clock = (self.clock)();
         let st = match (self.stat)(dir) {
             Ok(st) => st,
@@ -706,8 +698,8 @@ impl CachedWalker {
         // Sampled before the stat, as in `read_dir`.
         let clock = (self.clock)();
         let st = (self.stat)(file).with_context(|| format!("stat file '{}'", file.display()))?;
-        // A directory (e.g. a symlink resolving to one) is not hashable — error so
-        // the caller skips it rather than trying to read it.
+        // A directory (e.g. a symlink that resolves to one) cannot be hashed. The
+        // error makes the caller skip it.
         anyhow::ensure!(!st.is_dir, "'{}' is a directory", file.display());
 
         if self.bypass {
@@ -810,11 +802,10 @@ fn read_dir_uncached(dir: &Path) -> Result<DirListing> {
     for entry in rd {
         let entry = entry.with_context(|| format!("read dir entry in '{}'", dir.display()))?;
         // `d_type` is free on Linux, but a `DT_UNKNOWN` filesystem makes this an
-        // `lstat`, which can fail. Only a vanished entry is skippable — it is
-        // genuinely not in the tree, and a concurrent delete must not fail a
-        // walk. Anything else (EACCES, EIO) is a real entry this listing would
-        // otherwise silently omit, and the omission would then be cached under
-        // the directory's current mtime and outlive the run.
+        // `lstat`, which can fail. Only an entry that no longer exists is
+        // skipped, because a concurrent delete must not fail a walk. After any
+        // other error (EACCES, EIO) the entry is still there. Skipping it would
+        // cache a listing without it, and that listing would outlive the run.
         let ft = match entry.file_type() {
             Ok(ft) => ft,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -823,22 +814,19 @@ fn read_dir_uncached(dir: &Path) -> Result<DirListing> {
                     .with_context(|| format!("stat dir entry '{}'", entry.path().display()));
             }
         };
-        // A name that is not valid UTF-8 is a hard error, not a skipped entry.
-        // Dropping it silently removed a real path from every consumer's view:
-        // a `*.BUILD` file that names a package (so the package, and its
-        // ancestors, vanish from the def-hash-bearing package list) or a source
-        // file a glob would have matched (so its content hash never reaches the
-        // parent's `hashin` — edit it and the stale artifact is served). heph
-        // represents every path as UTF-8 all the way to addresses and cache
-        // manifests, so such a name cannot be built with; refusing to walk past
-        // it is the only outcome that is neither wrong nor silent.
+        // A name that is not valid UTF-8 is an error, not a skipped entry. heph
+        // represents every path as UTF-8, addresses and cache manifests included,
+        // so it cannot build with such a name. Skipping it would hide a real path
+        // from every consumer. A skipped `*.BUILD` file removes its package, and
+        // the package's ancestors, from the package list that feeds def hashes.
+        // The content hash of a skipped source file never reaches the parent's
+        // `hashin`, so an edit to it serves the stale artifact.
         let name = entry.file_name().into_string().map_err(|raw| {
             anyhow::anyhow!(
                 // `{:?}` on the `OsStr`, not a lossy render: `caf\xe9` and
-                // `caf\xea` both *display* as `caf\u{FFFD}`, so the one message
-                // that has to identify a name precisely must not use the
-                // rendering this whole change exists to reject. Debug escapes
-                // the invalid bytes, which is injective and pasteable.
+                // `caf\xea` both *display* as `caf\u{FFFD}`, and this message must
+                // identify the name exactly. Debug escapes the invalid bytes, so
+                // two names never look the same and the text can be pasted.
                 "directory entry name is not valid UTF-8: {:?} (in '{}'); heph paths must be \
                  UTF-8 — rename it, or `fs.skip` the containing directory",
                 raw,
@@ -856,18 +844,18 @@ fn read_dir_uncached(dir: &Path) -> Result<DirListing> {
 
 /// A path's db key.
 ///
-/// `to_string_lossy` is **not** injective — `x\xffy` and `x\xfey` both render to
-/// `x\u{FFFD}y`, and `path` is the `dirs`/`files` PRIMARY KEY, so two distinct
-/// paths would share one row and could serve each other's listing or content
-/// hash under a matching mtime. What rules that out is not the mtime/size guard
-/// (mtime collides routinely after `tar -x`, `cp -p`, or `rsync -t`) but the
-/// walk's own invariant: every walked path is `root.join(<name from
-/// read_dir_uncached>)`, and that function rejects non-UTF-8 names outright, so
-/// the only possible source of lossiness is `root` itself — and a single root
-/// mangles to a single consistent prefix, while each workspace's db lives under
-/// its own heph home, so two roots that render alike never share a `dirs` table.
-/// The one way to break that is to point two roots at one db by hand, which
-/// `crates/plugin-go-cdylib`'s `walk_db` option makes possible.
+/// `to_string_lossy` can give two paths the same key: `x\xffy` and `x\xfey` both
+/// render to `x\u{FFFD}y`. `path` is the PRIMARY KEY of `dirs` and `files`, so
+/// such paths would share one row and could serve each other's listing or
+/// content hash.
+///
+/// The walk rules that out, not the stat check. Every walked path is
+/// `root.join(<name from read_dir_uncached>)`, and that function rejects
+/// non-UTF-8 names. So only `root` can render lossily, and one root always
+/// renders to the same prefix. Each workspace's db lives under its own heph
+/// home, so two roots that render alike never share a `dirs` table. Only
+/// pointing two roots at one db by hand breaks this, which the `walk_db` option
+/// of `crates/plugin-go-cdylib` makes possible.
 fn path_key(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
@@ -877,12 +865,12 @@ fn path_key(p: &Path) -> String {
 struct FsWalkStore {
     db_path: PathBuf,
     read_pool: r2d2::Pool<SqliteConnectionManager>,
-    /// The read-write connection, opened by the first write. A run that only
-    /// reads the store (a warm, unchanged tree, with its access stamps still
-    /// fresh — see [`TOUCH_REFRESH`]) never opens it, and so never pays the
-    /// checkpoint and WAL/shm unlink that closing the last read-write
-    /// connection does at exit. Holds `None` if opening it failed: writes are
-    /// best-effort, and are then skipped for the rest of the run.
+    /// The read-write connection, opened by the first write. A warm run over an
+    /// unchanged tree, with fresh access stamps ([`TOUCH_REFRESH`]), only reads
+    /// and never opens it. That run avoids the checkpoint and the WAL/shm unlink
+    /// that closing the last read-write connection does at exit. Holds `None` if
+    /// opening it failed: writes are best-effort, and are then skipped for the
+    /// rest of the run.
     write: std::sync::OnceLock<Option<Mutex<Connection>>>,
 }
 
@@ -894,13 +882,13 @@ impl FsWalkStore {
         }
         let read_pool = Self::read_pool(db_path)?;
         let write = std::sync::OnceLock::new();
-        // The schema check reads `user_version` on a pooled read connection —
-        // the one the first lookup needs anyway. Only a missing db (a read-only
-        // open of it would fail, and r2d2 would retry that until its timeout)
-        // or one behind the current version opens the read-write connection
-        // now, to migrate; it is then kept for the writes. A db the check
-        // cannot read goes to the migration too, whose read-write open reports
-        // the real error.
+        // The schema check reads `user_version` on a pooled read connection,
+        // which the first lookup needs anyway. It skips a missing db: a
+        // read-only open would fail, and r2d2 would retry it until its timeout.
+        // Only a db that is missing, unreadable or behind the current version
+        // opens the read-write connection here, to migrate. For an unreadable
+        // db, that open reports the real error. The connection is then kept for
+        // the writes.
         let current = db_path.exists()
             && read_pool
                 .get_timeout(SCHEMA_CHECK_TIMEOUT)
@@ -965,16 +953,15 @@ impl FsWalkStore {
             // Zero: the store is opened by its first use, and that use opens
             // the read connection it needs rather than one more up front.
             .min_idle(Some(0))
-            // Explicit and short. r2d2's 30 s default applies to a connection
-            // that cannot be *opened* as well as to an exhausted pool, and it
-            // retries the open the whole time: an unreadable db stalled the
-            // store's first use (the schema check) for 30 s before degrading.
-            // Every lookup here is one indexed read with an on-disk fallback,
-            // so waiting longer than this buys nothing. (The schema check
-            // itself waits only SCHEMA_CHECK_TIMEOUT.)
+            // r2d2's default is 30 s, and it applies to a connection that cannot
+            // be *opened* as well as to an exhausted pool. r2d2 retries the open
+            // the whole time, so an unreadable db would stall a lookup for 30 s.
+            // Every lookup here is one indexed read with an on-disk fallback, so
+            // a longer wait has no benefit. The schema check waits only
+            // SCHEMA_CHECK_TIMEOUT.
             .connection_timeout(FSWALK_POOL_TIMEOUT)
-            // Pinned like the engine's pool: no `is_valid` round trip per
-            // checkout should a feature unification turn it on.
+            // Set explicitly, as in the engine's pool: a feature unification
+            // could otherwise turn on an `is_valid` round trip per checkout.
             .test_on_check_out(false)
             .build(manager)
             .context("building fswalk read pool")
@@ -986,17 +973,14 @@ fn open_write_connection(db_path: &Path) -> Result<Connection> {
     let conn =
         Connection::open(db_path).with_context(|| format!("opening fswalk db at {db_path:?}"))?;
     conn
-        // This db is a pure optimization cache: every row is reconstructable
-        // from disk, so corruption is tolerable (a bad db just re-reads and
-        // rebuilds). We trade crash durability for speed.
-        //   - WAL stays: required so multiple processes read concurrently
-        //     while one writes. busy_timeout handles cross-process write
-        //     contention. Neither is a durability knob, so both are kept.
-        //   - synchronous = OFF (vs NORMAL): drops the remaining checkpoint
-        //     fsyncs. An app crash is still safe (the OS flushes the pages);
-        //     only an OS crash / power loss can corrupt — which we accept.
-        //   synchronous affects only crash durability, never concurrent-access
-        //   correctness, so multi-process behavior is unchanged.
+        // Every row can be rebuilt from disk, so this db trades crash
+        // durability for speed.
+        //   - WAL lets several processes read while one writes. busy_timeout
+        //     handles write contention between processes.
+        //   - synchronous = OFF drops the checkpoint fsyncs that NORMAL keeps.
+        //     An app crash is still safe, because the OS flushes the pages.
+        //     Only an OS crash or a power loss can corrupt the db. It does not
+        //     affect concurrent access.
         .execute_batch(
             "PRAGMA busy_timeout = 10000;
              PRAGMA synchronous = OFF;
@@ -1008,47 +992,46 @@ fn open_write_connection(db_path: &Path) -> Result<Connection> {
 }
 
 /// The fswalk schema's version, in the db's `PRAGMA user_version`. A db at this
-/// version has both tables with every column, so opening it runs no DDL; a db
-/// below it (fresh, or from before the version existed) goes through
+/// version has both tables with every column, so opening it runs no DDL. A db
+/// below it (fresh, or from a binary that stamped no version) goes through
 /// [`migrate_fswalk_schema`]. Bump it, and extend the migration, with any schema
 /// change.
 ///
-/// What an older binary does with a newer db: one from before the version
-/// existed ignores it and re-runs its own `CREATE TABLE IF NOT EXISTS`, a
-/// no-op; a version-1 binary reads 2 as current (its check is `>=`) and skips
-/// its migration. Either one then reads and writes the tables as they are,
-/// which the version-2 rows below are built to survive.
+/// An older binary can open a newer db. One that knows no version ignores it,
+/// and its own `CREATE TABLE IF NOT EXISTS` does nothing. A version-1 binary
+/// reads 2 as current (its check is `>=`) and skips its migration. Either one
+/// then reads and writes the tables as they are, and the version-2 rows below
+/// allow for that.
 ///
 /// - 1: `user_version` stamped; both tables with `listing_version`.
 /// - 2: `ctime_ns` and `ino` on both tables, and rows are written only once
-///   settled ([`RACY_WINDOW`]). The migration deletes every row: one written
-///   before it was validated by mtime alone and may have been racy, so none of
-///   them can be trusted. The columns are nullable and a row with either one
-///   NULL never validates. An older binary's `INSERT OR REPLACE` names
-///   neither column, so a row it writes into a version-2 db — new, or over a
-///   version-2 row — has both NULL and is re-read by this binary rather than
-///   trusted; an older binary itself reads a version-2 row by mtime and size,
-///   as it read its own.
+///   settled ([`RACY_WINDOW`]). The migration deletes every older row: those
+///   were validated without ctime or inode and may have been racy, so none can
+///   be trusted. The columns are nullable, and a row with either one NULL never
+///   validates. An older binary's `INSERT OR REPLACE` names neither column, so
+///   every row it writes into a version-2 db has both NULL, and this binary
+///   re-reads it. An older binary reads a version-2 row by mtime and size, as it
+///   reads its own.
 const FSWALK_SCHEMA_VERSION: i64 = 2;
 
-/// How long a pooled fswalk read waits for a connection — see [`FsWalkStore::read_pool`].
+/// How long a pooled fswalk read waits for a connection.
 const FSWALK_POOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long the open-time schema check waits for its pooled read connection.
 ///
 /// Nothing else holds a connection yet, and opening a read-only connection
-/// takes no lock, so the only way to wait at all is an open that fails — which
-/// r2d2 retries until the timeout, failing nothing but stalling the first walk.
+/// takes no lock. So the check waits only when the open fails: r2d2 retries it
+/// until the timeout, which stalls the first walk.
 const SCHEMA_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Bring the fswalk db up to [`FSWALK_SCHEMA_VERSION`] on `write`.
 ///
-/// Serialized across processes on an exclusive `flock` of
-/// `<db>-migrate.lock` (bounded by [`MIGRATE_LOCK_TIMEOUT`]), re-reading the
-/// version under it, because switching a
-/// fresh db to WAL takes its exclusive lock without the busy handler: two
-/// processes creating it at once failed one of them (which then ran with the
-/// durable cache disabled). DDL and version stamp commit in one transaction.
+/// Processes take turns on an exclusive `flock` of `<db>-migrate.lock` (bounded
+/// by [`MIGRATE_LOCK_TIMEOUT`]), and re-read the version under it. Switching a
+/// fresh db to WAL takes sqlite's exclusive lock without the busy handler.
+/// Without the `flock`, one of two processes that create the db at once fails,
+/// and then runs with the durable cache disabled. DDL and version stamp commit
+/// in one transaction.
 ///
 /// Returns how many rows the migration dropped, or `None` when the db was
 /// already current under the lock (another process migrated it first).
@@ -1088,12 +1071,11 @@ fn migrate_fswalk_schema(db_path: &Path, write: &Connection) -> Result<Option<us
                  );",
         )
         .context("initialising fswalk schema")?;
-    // Columns a db created by an older version lacks. Probed rather than
-    // attempted-and-ignored: on a fresh db the `CREATE TABLE` above already
-    // declares them, so an unconditional `ALTER` fails every time and
-    // swallowing that failure would also swallow a real one — and a real one
-    // leaves `get_*`/`put_*` unable to prepare, which disables the durable
-    // cache silently and forever.
+    // Columns that a db created by an older version lacks. On a fresh db the
+    // `CREATE TABLE` above already declares them, so an unconditional `ALTER`
+    // would always fail there. Ignoring that failure would also hide a real one.
+    // After a real one, `get_*`/`put_*` cannot prepare, and the durable cache is
+    // silently disabled forever. So probe for each column first.
     for (table, column, decl) in [
         ("dirs", "listing_version", "INTEGER NOT NULL DEFAULT 0"),
         ("dirs", "ctime_ns", "INTEGER"),
@@ -1107,8 +1089,8 @@ fn migrate_fswalk_schema(db_path: &Path, write: &Connection) -> Result<Option<us
                 .with_context(|| format!("adding {column} to the fswalk {table} table"))?;
         }
     }
-    // Every row below version 2 was stored by mtime alone, racy or not: none
-    // can be trusted (see `FSWALK_SCHEMA_VERSION`). A one-time re-read.
+    // Every row below version 2 was stored without ctime or inode, racy or not,
+    // so none can be trusted (see `FSWALK_SCHEMA_VERSION`). They are re-read once.
     let mut dropped = 0;
     for table in ["dirs", "files"] {
         dropped += write
@@ -1148,8 +1130,8 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
 }
 
 impl FsWalkStore {
-    /// `(key, entries, accessed_ns)` of a cached listing. A row with no
-    /// `ctime_ns` or `ino` (an older binary wrote it) is not one.
+    /// `(key, entries, accessed_ns)` of a cached listing. `None` for a row with
+    /// no `ctime_ns` or `ino`, which an older binary wrote.
     fn get_dir(&self, path: &Path) -> Option<(StatKey, Vec<u8>, i64)> {
         let conn = self.read_pool.get().ok()?;
         let mut stmt = conn
@@ -1181,11 +1163,10 @@ impl FsWalkStore {
             return;
         };
         // `prepare_cached`, not `execute`: this runs once per walked directory
-        // under the single write mutex, and `execute` re-parses and re-plans the
-        // statement every time — with concurrent discovery, every cache miss
-        // queues behind that parse. The connection is WAL with
-        // `synchronous = OFF`, so the implicit commit is a WAL append and it is
-        // the parse, not the transaction, that is worth removing.
+        // under the single write mutex, and `execute` parses and plans the
+        // statement every time. With concurrent discovery, every cache miss would
+        // wait for that parse. The commit is cheap: with WAL and
+        // `synchronous = OFF` it is only a WAL append.
         let Ok(mut stmt) = conn.prepare_cached(
             "INSERT OR REPLACE INTO dirs \
              (path, mtime_ns, ctime_ns, ino, entries, accessed_ns, listing_version) \
@@ -1204,8 +1185,8 @@ impl FsWalkStore {
         ]));
     }
 
-    /// A cached file hash and its `accessed_ns`. A row with no `ctime_ns` or
-    /// `ino` (an older binary wrote it) is not one.
+    /// A cached file hash and its `accessed_ns`. `None` for a row with no
+    /// `ctime_ns` or `ino`, which an older binary wrote.
     fn get_file(&self, path: &Path) -> Option<(FileHash, i64)> {
         let conn = self.read_pool.get().ok()?;
         let mut stmt = conn
@@ -1322,8 +1303,8 @@ mod tests {
     use tempfile::tempdir;
 
     /// A walker on `<dir>/fswalk.db` whose clock runs an hour ahead, so the
-    /// files a test has just written are settled and get cached — what most
-    /// tests here are about. The racy tests drive the clock themselves.
+    /// files a test has just written are settled and get cached. The racy tests
+    /// drive the clock themselves.
     fn walker(dir: &Path) -> CachedWalker {
         CachedWalker::open(&dir.join("fswalk.db")).with_clock(|| now_ns() + 3_600_000_000_000)
     }
@@ -1372,8 +1353,8 @@ mod tests {
     }
 
     /// `bytes_hashout` over bytes in memory is `file_hashout` over a file
-    /// holding them, for either exec bit — including a body past one read
-    /// chunk, and an empty one.
+    /// holding them, for either exec bit. The cases include an empty body and
+    /// one longer than a read chunk.
     #[test]
     fn bytes_hashout_matches_file_hashout() {
         let tmp = tempdir().unwrap();
@@ -1478,10 +1459,10 @@ mod tests {
             .unwrap()
     }
 
-    /// A warm run over an unchanged tree whose access stamps are fresh writes
-    /// nothing: it never even opens the read-write connection, so its exit pays
-    /// no checkpoint or WAL unlink. A stamp older than `TOUCH_REFRESH` is
-    /// still refreshed, so pruning keeps seeing rows that are in use.
+    /// A warm run over an unchanged tree with fresh access stamps writes
+    /// nothing. It never opens the read-write connection, so its exit does no
+    /// checkpoint and no WAL unlink. A stamp older than `TOUCH_REFRESH` is
+    /// still refreshed, so that pruning keeps the rows in use.
     #[test]
     fn a_warm_read_only_walk_writes_nothing_until_a_stamp_goes_stale() {
         let tmp = tempdir().unwrap();
@@ -1555,10 +1536,10 @@ mod tests {
             .unwrap();
     }
 
-    /// The `file_hash` → `touched_files` → drop path: a fresh stamp served from
-    /// the store is neither queued nor rewritten (and opens no write
-    /// connection); a stamp older than `TOUCH_REFRESH`, or one in the future,
-    /// is queued and refreshed to now when the walker drops.
+    /// `file_hash` queues a stamp in `touched_files`, and the drop refreshes it.
+    /// A fresh stamp is neither queued nor rewritten, and opens no write
+    /// connection. A stamp older than `TOUCH_REFRESH`, or one in the future, is
+    /// queued and refreshed to now when the walker drops.
     #[test]
     fn file_hash_refreshes_only_a_stale_or_future_stamp() {
         let tmp = tempdir().unwrap();
@@ -1598,8 +1579,8 @@ mod tests {
     }
 
     /// A db file that is not a database fails the store's open promptly, with
-    /// an error naming the db — no 30 s pool retry, no lock wait — and the
-    /// walker degrades to reading from disk.
+    /// an error that names the db. There is no 30 s pool retry and no lock wait,
+    /// and the walker still reads from disk.
     #[test]
     fn a_corrupt_db_fails_the_open_promptly_naming_it_and_the_walker_still_reads() {
         let tmp = tempdir().unwrap();
@@ -1624,7 +1605,7 @@ mod tests {
 
     /// A db this process cannot open at all fails the store's open within the
     /// schema check's bound, naming the db. r2d2 retries a failing connection
-    /// open until its timeout, so with the pool's default this took 30 s.
+    /// open until its timeout, so with the pool's default this takes 30 s.
     #[test]
     fn an_unopenable_db_fails_the_open_promptly_naming_it() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1674,9 +1655,9 @@ mod tests {
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// The DDL batch the previous binary (before `user_version`, 372319d9) ran
-    /// on every open, verbatim. It then probed `listing_version` and skipped
-    /// its `ALTER`, since a current db has the column.
+    /// The DDL batch, verbatim, that a binary without `user_version` runs on
+    /// every open. That binary then probes `listing_version` and skips its
+    /// `ALTER`, because a current db has the column.
     const PRE_VERSIONING_FSWALK_DDL: &str = "PRAGMA journal_mode = WAL;
                  PRAGMA busy_timeout = 10000;
                  PRAGMA synchronous = OFF;
@@ -1698,9 +1679,9 @@ mod tests {
                      accessed_ns INTEGER NOT NULL
                  );";
 
-    /// A current db opened by the previous binary in between (a downgrade and
-    /// back) keeps its version and its rows, and the next open migrates
-    /// nothing: it never takes the migration lock.
+    /// A user can downgrade heph and upgrade again. A current db that a binary
+    /// without `user_version` opened in between keeps its version and its rows.
+    /// The next open migrates nothing and never takes the migration lock.
     #[test]
     fn a_db_reopened_by_the_previous_binary_is_still_current() {
         let tmp = tempdir().unwrap();
@@ -1732,9 +1713,9 @@ mod tests {
         assert_eq!(dir_accessed_ns(&db, &tree), first, "row intact");
     }
 
-    /// Walkers in several processes creating the same fresh db at once all get
-    /// a working durable store. Switching to WAL skips the busy handler, so
-    /// without the migration lock one of them lost the store.
+    /// Walkers in several processes that create the same fresh db at once all
+    /// get a working durable store. Switching to WAL skips the busy handler, so
+    /// without the migration lock one of them loses the store.
     #[test]
     fn concurrent_first_opens_of_a_fresh_fswalk_db_all_get_a_store() {
         const N: usize = 8;
@@ -1761,20 +1742,18 @@ mod tests {
 
     /// Create a file whose name is the raw byte sequence `raw`, or `None` when
     /// the filesystem refuses it. APFS rejects names that are not valid UTF-8
-    /// with `EILSEQ`, so this fixture is unconstructible on
-    /// `aarch64-apple-darwin` — the caller must skip loudly rather than assert
-    /// on a file it never created.
+    /// with `EILSEQ`, so this file cannot be created on `aarch64-apple-darwin`.
+    /// The caller must then skip with a message, not assert on a missing file.
     fn try_create_non_utf8_file(dir: &Path, raw: &[u8]) -> Option<PathBuf> {
         use std::os::unix::ffi::OsStrExt;
         let path = dir.join(std::ffi::OsStr::from_bytes(raw));
         match std::fs::write(&path, b"") {
             Ok(()) => Some(path),
             Err(e) => {
-                // macOS is the only supported target where this is expected. On
-                // Linux — the one platform that exercises the fix at all — a
-                // refusal means `$TMPDIR` is on a filesystem that cannot host
-                // the fixture, and skipping would turn the only real coverage
-                // into a silent green.
+                // macOS is the only supported target where this is expected. Only
+                // Linux really runs these tests. A refusal there means that
+                // `$TMPDIR` is on a filesystem that cannot hold such a name, and
+                // a skip would hide that nothing was tested.
                 assert!(
                     cfg!(target_os = "macos"),
                     "the non-UTF-8 fixture must be constructible on this target, \
@@ -1815,9 +1794,9 @@ mod tests {
     }
 
     /// Two names that differ only in bytes `to_string_lossy` would both render
-    /// as `U+FFFD`. Silently dropping them (the old behavior) hid two real
-    /// paths; rendering them lossily would have fused them into one. Neither is
-    /// acceptable for something that ends up in a package name and a db key.
+    /// as `U+FFFD`. Dropping them silently would hide two real paths, and
+    /// rendering them lossily would merge them into one. A listed name ends up in
+    /// a package name and a db key, so the listing must fail instead.
     #[test]
     fn read_dir_rejects_names_that_would_collide_under_lossy_rendering() {
         let tmp = tempdir().unwrap();
@@ -1839,10 +1818,9 @@ mod tests {
         let err = w
             .read_dir(&dir)
             .expect_err("names that render to the same lossy string must not reach a listing");
-        // The message must distinguish the two, or it sends the user to rename
-        // a file they cannot tell from its neighbour. `\u{FFFD}` in the text
-        // would mean the lossy render leaked into the one place precision is
-        // the whole point.
+        // The message must distinguish the two names, so that the user knows
+        // which file to rename. `\u{FFFD}` in the text would mean that the
+        // message uses the lossy render.
         let msg = format!("{err:#}");
         assert!(
             msg.contains(r"\xFF") || msg.contains(r"\xFE"),
@@ -1854,10 +1832,10 @@ mod tests {
         );
     }
 
-    /// A `dirs` row is revalidated by directory mtime alone, so a listing
-    /// written under older filtering rules is byte-identical-valid to the mtime
-    /// guard. Only [`DIR_LISTING_VERSION`] stops it being served — without it
-    /// the entry-name fix is inert on every warm cache.
+    /// A listing written under older filtering rules has a stat key that still
+    /// matches the directory. Only [`DIR_LISTING_VERSION`] stops it from being
+    /// served. Without it, every warm cache would keep listings that silently
+    /// miss an entry.
     #[test]
     fn a_listing_cached_under_an_older_version_is_not_reused() {
         let tmp = tempdir().unwrap();
@@ -1870,8 +1848,8 @@ mod tests {
         assert_eq!(w.read_dir(&pkg).unwrap().entries.len(), 1);
         drop(w);
 
-        // Rewrite the cached row the way a pre-fix binary would have left it:
-        // same path, same mtime, but a listing missing an entry.
+        // Rewrite the cached row as a binary of listing version 0 leaves it:
+        // same path, same stat key, but a listing that misses an entry.
         let conn = Connection::open(root.join("fswalk.db")).unwrap();
         let truncated = borsh::to_vec(&DirListing::default()).unwrap();
         let updated = conn
@@ -1892,11 +1870,10 @@ mod tests {
         );
     }
 
-    /// The `ALTER TABLE` path is never taken on a db this suite creates (the
-    /// `CREATE TABLE` already declares the column), so without this test the
-    /// migration every existing user's db actually takes is the one line no
-    /// test executes. Builds the pre-migration schema by hand and asserts the
-    /// walker both works on it and writes a current row.
+    /// A db that this binary creates never takes the `ALTER TABLE` path, because
+    /// its `CREATE TABLE` already declares the column. Only a db from an older
+    /// binary does. So this test builds the old schema by hand, and asserts that
+    /// the walker works on it and writes a current row.
     #[test]
     fn a_pre_migration_db_is_upgraded_in_place() {
         let tmp = tempdir().unwrap();
@@ -1940,13 +1917,10 @@ mod tests {
         );
     }
 
-    /// The inverse of the test above, and the reason it is worth having: a
-    /// version predicate that never matches is *invisibly* correct — every
-    /// directory quietly falls back to disk and the durable cache stops
-    /// existing. Nothing else asserts a durable **hit** (equal content passes
-    /// whether the row was served or re-read), so a future
-    /// [`DIR_LISTING_VERSION`] written by `put_dir` and not accepted by
-    /// `get_dir` would cost the whole dir cache with nothing going red.
+    /// This test asserts a durable **hit**. If `get_dir` did not accept the
+    /// [`DIR_LISTING_VERSION`] that `put_dir` writes, every directory would be
+    /// read from disk and the dir cache would do nothing. A test that compares
+    /// content cannot see that, because a re-read gives the same listing.
     #[test]
     fn a_current_listing_is_served_from_the_durable_cache() {
         let tmp = tempdir().unwrap();
@@ -2211,17 +2185,12 @@ mod tests {
         );
     }
 
-    /// The walker must stay correct with many threads writing at once.
+    /// The walker must stay correct with many threads writing at once. Every
+    /// miss goes through one write mutex, so concurrent discovery contends on it.
     ///
-    /// Every miss goes through one write mutex, so concurrent discovery — the
-    /// point of the phase this precedes — turns this into the contended path for
-    /// the whole build. `execute` re-parsed and re-planned the statement on every
-    /// call while holding that mutex; `prepare_cached` reuses it.
-    ///
-    /// Asserted on behaviour rather than on statement reuse, which has no
-    /// observable seam: every thread must get the right listing and the right
-    /// hash whichever order they interleave in, and a second pass must agree with
-    /// the first now that it is reading back what the concurrent writes stored.
+    /// Every thread must get the right listing and the right hash, in whatever
+    /// order they interleave. A second pass reads back what the concurrent writes
+    /// stored, and must agree with the first.
     #[test]
     fn concurrent_walks_agree_with_the_uncached_primitives() {
         let tmp = tempdir().unwrap();
@@ -2258,7 +2227,7 @@ mod tests {
                 s.spawn(|| pass(&w));
             }
         });
-        // Second pass now reads back what the concurrent writes stored.
+        // The second pass reads back what the concurrent writes stored.
         pass(&w);
     }
 
@@ -2356,10 +2325,10 @@ mod tests {
             })
     }
 
-    /// D30: a listing read less than `RACY_WINDOW` after its mtime is returned
-    /// but cached nowhere — the next read goes to disk again — and nothing
-    /// promotes it later: the first settled read re-reads and stores what it
-    /// read itself.
+    /// A listing read less than `RACY_WINDOW` after its mtime is returned but
+    /// cached nowhere, so the next read goes to disk again. It is never stored
+    /// later either: the first settled read re-reads, and stores what it read
+    /// itself.
     #[test]
     fn racy_read_dir_is_not_stored() {
         let tmp = tempdir().unwrap();
@@ -2400,8 +2369,9 @@ mod tests {
         );
     }
 
-    /// D30 for `file_hash`, which reaches input hashes: a same-size save within
-    /// the tick must not file the new content under the old hash.
+    /// A file hash read less than `RACY_WINDOW` after the mtime is not cached
+    /// either. It reaches input hashes, so after a same-size save within the
+    /// same tick, the new content must not get the old hash.
     #[test]
     fn racy_file_hash_is_not_stored() {
         let tmp = tempdir().unwrap();
@@ -2458,9 +2428,9 @@ mod tests {
         })
     }
 
-    /// D33: a rewrite that keeps size and mtime (`cp -p`, `rsync -a`, `tar -x`
-    /// in place) still moves the ctime, and that alone re-reads the file and
-    /// the directory, in-process and from the durable store.
+    /// A rewrite that keeps size and mtime (`cp -p`, `rsync -a`, `tar -x` in
+    /// place) still moves the ctime. That alone causes a re-read of the file and
+    /// the directory, past the in-process front and the durable store.
     #[test]
     fn a_new_ctime_with_the_same_size_and_mtime_is_reread() {
         let tmp = tempdir().unwrap();
@@ -2495,7 +2465,7 @@ mod tests {
         }
     }
 
-    /// D33: a replacement with the same size, mtime and ctime but a new inode
+    /// A replacement with the same size, mtime and ctime but a new inode
     /// (a file or directory renamed over the old one) is re-read.
     #[test]
     fn a_new_inode_with_the_same_size_and_mtime_is_reread() {
@@ -2540,7 +2510,7 @@ mod tests {
         assert_ne!(w.dirs.lock()[&pkg].0.ino, old_dir_ino);
     }
 
-    /// D33: `chmod` leaves size and mtime alone but moves the ctime, so the
+    /// `chmod` leaves size and mtime alone but moves the ctime, so the
     /// exec bit folded into the hash is refreshed rather than served stale.
     #[test]
     fn chmod_refreshes_the_exec_bit() {
@@ -2586,9 +2556,9 @@ mod tests {
          );
          PRAGMA user_version = 1;";
 
-    /// Write rows the way a schema-1 binary does — its `INSERT`s verbatim —
-    /// for `dir` (listing nothing) and `file` (hashed as `stale`), each with
-    /// its live size and mtime, so the mtime guard alone would serve them.
+    /// Write rows with the verbatim `INSERT`s of a schema-1 binary, for `dir`
+    /// (listing nothing) and `file` (hashed as `stale`). Each has its live size
+    /// and mtime, so a check of only those would serve them.
     fn put_v1_rows(db: &Path, dir: &Path, file: &Path) {
         let conn = Connection::open(db).unwrap();
         let dir_mtime = stat_path(dir).unwrap().key.unwrap().mtime_ns;
@@ -2620,8 +2590,8 @@ mod tests {
         .unwrap();
     }
 
-    /// D34: opening a schema-1 db migrates it to 2 and drops every row it
-    /// held, since any of them may have been stored racy. A one-time re-read.
+    /// Opening a schema-1 db migrates it to 2 and drops every row it held,
+    /// because any of them may have been stored racy. They are re-read once.
     #[test]
     fn fswalk_v1_rows_are_dropped_on_migration() {
         let tmp = tempdir().unwrap();
@@ -2649,8 +2619,8 @@ mod tests {
         assert_eq!((rows(&db, "dirs"), rows(&db, "files")), (1, 1));
     }
 
-    /// D34, the mixed fleet: a schema-1 binary keeps writing to a db at schema
-    /// 2 (it reads the version as current), and its `INSERT`s leave the key
+    /// Binaries of schema 1 and 2 can share a db. A schema-1 binary reads
+    /// version 2 as current and keeps writing, and its `INSERT`s leave the key
     /// columns NULL. Such a row is never served.
     #[test]
     fn old_fswalk_row_reads_unverified() {
@@ -2738,10 +2708,10 @@ mod tests {
         assert!(w.dirs.lock().is_empty() && w.files.lock().is_empty());
     }
 
-    /// A walker whose stat is the real one with the ctime pinned to `ctime`,
-    /// and which runs `after` once, right after the first stat of `target`
-    /// returns — a write landing between the stat and the read. `after` bumps
-    /// `ctime` itself, as the kernel would.
+    /// A walker whose stat is the real one with the ctime pinned to `ctime`.
+    /// It runs `after` once, right after the first stat of `target` returns, to
+    /// play a write between the stat and the read. `after` bumps `ctime` itself,
+    /// as the kernel would.
     fn write_after_first_stat_walker(
         dir: &Path,
         ctime: &Arc<AtomicI64>,
@@ -2765,11 +2735,11 @@ mod tests {
         })
     }
 
-    /// A write between the stat and the read: what was read is filed under
-    /// the stat taken before the write, which the write's ctime no longer
-    /// matches. So once the file is put back the way it was, mtime and size
-    /// included (`cp -p`), the next call re-reads rather than serving what the
-    /// racing write left.
+    /// After a write between the stat and the read, the result is cached under
+    /// the stat taken before the write, and the write's ctime does not match
+    /// that. So when the file is put back as it was, mtime and size included
+    /// (`cp -p`), the next call re-reads. It does not serve the content of the
+    /// racing write.
     #[test]
     fn a_write_between_the_stat_and_the_hash_is_not_served_later() {
         let tmp = tempdir().unwrap();
@@ -2860,9 +2830,9 @@ mod tests {
         assert_eq!((rows(&db, "dirs"), rows(&db, "files")), (0, 0));
     }
 
-    /// On the real clock and the real stat, a file and directory just given
-    /// an old mtime — as `tar -x`, `cp -p` and `rsync -a` leave them — are not
-    /// stored: their ctime is fresh, and the window runs from it.
+    /// `tar -x`, `cp -p` and `rsync -a` leave a new file with an old mtime. On
+    /// the real clock and the real stat, such a file or directory is not
+    /// stored: its ctime is fresh, and the window runs from it.
     #[test]
     fn an_old_mtime_with_a_fresh_ctime_is_not_stored() {
         let tmp = tempdir().unwrap();

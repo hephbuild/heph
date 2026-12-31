@@ -1,9 +1,9 @@
 package main
 
-// Formatter mode: heph-govet doubles as the per-package formatter driver, so
-// formatting reuses the one hermetic Go tool binary (no second ~50-min build).
-// It is NOT go/analysis — it rewrites whole files — so it runs on its own code
-// path, entirely separate from unitchecker.
+// Formatter mode: heph-govet is also the per-package formatter, so formatting
+// reuses the one hermetic Go tool binary. A second binary would cost a second
+// build of about 50 minutes. Formatting rewrites whole files and is not a
+// go/analysis pass, so its code path is separate from unitchecker.
 //
 // Invocation (by the heph go_format / go_format_check drivers):
 //
@@ -13,15 +13,15 @@ package main
 // -format   rewrites each file in place (the driver declares them codegen=in_place);
 // -check    writes nothing, prints files that would change, exits 1 if any do.
 //
-// The output is golangci-lint's (spec D7): its `pkg/goformatters`
-// meta-formatter, built from the `.golangci.yml` `formatters:` block as
-// `golangci-lint fmt` builds it — gofmt, gofumpt, goimports, swaggo, gci and
-// golines, in that order, and plain gofmt (no simplify) when none is enabled.
-// Three things differ, and only in what the formatters may read (D19):
+// The output is golangci-lint's: its `pkg/goformatters` meta-formatter, built
+// from the `.golangci.yml` `formatters:` block as `golangci-lint fmt` builds
+// it. It runs gofmt, gofumpt, goimports, swaggo, gci and golines, in that
+// order, and plain gofmt (no simplify) when none is enabled. Three things
+// differ, and only in what the formatters may read:
 //
-//   - goimports and swaggo never add, remove or name an import (exemption
-//     E6): that needs the module graph, which a per-package sandbox does not
-//     have. The goimports linter in a lint run is held to the same rule;
+//   - goimports and swaggo never add, remove or name an import: that needs
+//     the module graph, which a per-package sandbox does not have. The
+//     goimports linter in a lint run follows the same rule;
 //   - gci's `localmodule` is the def's module path (-heph-module), not `go env
 //     GOMOD`;
 //   - gofumpt's language version is `run.go` from the def (-heph-run-go,
@@ -89,8 +89,8 @@ func runFormat(args []string) {
 		if err != nil {
 			fatal(fmt.Sprintf("read %s: %v", file, err))
 		}
-		// Generated / path-excluded files are not ours to format: skip them
-		// from both the rewrite and the check, exactly as golangci-lint does.
+		// Generated and path-excluded files are skipped by both the rewrite and
+		// the check, as golangci-lint does.
 		if excluded, err := skip.excluded(file, src); err != nil {
 			fatal(err.Error())
 		} else if excluded {
@@ -184,9 +184,8 @@ func newFormatter(cfg *config.Config, modulePath string) (*formatter, error) {
 // the file fails the run. golangci-lint's `fmt` instead warns, skips that
 // formatter and exits 0; heph keeps the failure, so `format-check` does not
 // pass a file nothing could format, and the fixer fails with the formatter's
-// message (failure outputs, D12). golangci-lint's own message names the
-// formatter and the file ("(gofmt) formatting file f.go: …"); heph adds what
-// to do about it.
+// message. golangci-lint's own message names the formatter and the file
+// ("(gofmt) formatting file f.go: …"); heph adds what to do about it.
 func (f *formatter) format(file string, src []byte) ([]byte, error) {
 	out := f.meta.Format(file, src)
 	f.log.mu.Lock()
@@ -202,20 +201,20 @@ func (f *formatter) format(file string, src []byte) ([]byte, error) {
 //go:linkname importsFixImports golang.org/x/tools/internal/imports.fixImports
 var importsFixImports func(*token.FileSet, *ast.File, string, unsafe.Pointer) error
 
-// formatOnlyImports makes every goimports pass in this process format-only
-// (spec D19, exemption E6): golangci-lint's goimports and swaggo formatters
-// call `imports.Process` without FormatOnly, which adds and removes imports
-// from the module graph. x/tools keeps the import fixer in a variable as an
-// extension point ("DO NOT REMOVE: used internally at Google"); a fixer that
-// does nothing is exactly FormatOnly, since that flag only skips the fixer.
+// formatOnlyImports makes every goimports pass in this process format-only.
+// golangci-lint's goimports and swaggo formatters call `imports.Process`
+// without FormatOnly, which adds and removes imports from the module graph.
+// x/tools keeps the import fixer in a variable as an extension point ("DO NOT
+// REMOVE: used internally at Google"); a fixer that does nothing is exactly
+// FormatOnly, since that flag only skips the fixer.
 // The last parameter is x/tools' internal *ProcessEnv, never read here.
 //
 // It holds in every mode, from init: the goimports linter (`formatters:
 // enable: [goimports]` reported by a lint run) calls the same imports.Process,
-// and without the hook it asks the go command for package names, which a
-// lint run has no PATH to find (resetEnv) unless a trigger linter staged Go
-// (D15). The linter then reports exactly what -format rewrites (T1's
-// "goimports linter" cases).
+// and without the hook it asks the go command for package names. A lint run has
+// no PATH to find that command (resetEnv), unless the config enables a linter
+// for which heph stages Go. With the hook, the linter reports exactly what
+// -format rewrites (the "goimports linter" cases of parity_corpus_test.go).
 func formatOnlyImports() {
 	importsFixImports = func(*token.FileSet, *ast.File, string, unsafe.Pointer) error { return nil }
 }
@@ -245,7 +244,7 @@ func checkFormatOnlyImports() error {
 	if err != nil {
 		what = fmt.Sprintf("it ran and failed: %v", err)
 	}
-	return fmt.Errorf("goimports is not format-only in this build (spec E6): its import fixer is live, %s. "+
+	return fmt.Errorf("goimports is not format-only in this build: its import fixer is live, %s. "+
 		"format.go replaces golang.org/x/tools/internal/imports.fixImports through a go:linkname, which no "+
 		"longer reaches the fixer imports.Process calls in the golang.org/x/tools this binary links: "+
 		"re-review the linkname against that version, then rebuild heph-govet", what)
@@ -261,8 +260,8 @@ type formatSkip struct {
 	paths     goformat.RunnerOptions
 }
 
-// newFormatSkip compiles the exclusion config once. An invalid path regex fails
-// loudly rather than silently formatting a file the config meant to exempt.
+// newFormatSkip compiles the exclusion config once. An invalid path regex is an
+// error: ignoring it would format a file that the config meant to exempt.
 func newFormatSkip(cfg *config.Config) (formatSkip, error) {
 	paths, err := goformat.NewRunnerOptions(cfg, false, false, false)
 	if err != nil {

@@ -84,8 +84,8 @@ fn off(connection: &Connection) -> Vec<(Side, &str, OffReason)> {
     off.map(|((s, n), r)| (*s, n.as_str(), *r)).collect()
 }
 
-/// What needs more than messages is off over a pipe, and nothing else is, however little the protocol
-/// says of it. heph's own are not in the hello, the plugin's stay agreed on.
+/// Only the features that need more than messages are off over a pipe, even if the protocol says that
+/// no feature works there. heph's own are not in the hello, the plugin's stay agreed on.
 #[test]
 fn what_a_link_does_not_carry_is_off() {
     let (full, none) = (heph(3), Switches::default());

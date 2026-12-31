@@ -1,10 +1,10 @@
 //! The engine's **resolved** runtime configuration.
 //!
-//! This is the counterpart to [`ConfigYaml`](crate::engine::config_yaml::ConfigYaml):
-//! where the YAML layer is all-optional and built up by layering profiles, this
-//! layer has *no* optional fields — every default is applied exactly once, in
-//! [`ConfigYaml::resolve`]. Everything downstream of [`resolve`](ConfigYaml::resolve)
-//! sees a fully-populated [`Config`] and never has to reason about defaults.
+//! This is the counterpart to [`ConfigYaml`](crate::engine::config_yaml::ConfigYaml).
+//! The YAML layer is all-optional and built up by layering profiles. This layer
+//! applies every default exactly once, in [`ConfigYaml::resolve`]. Everything
+//! downstream of [`resolve`](ConfigYaml::resolve) sees a fully-populated
+//! [`Config`] and never handles defaults.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,9 +22,9 @@ use crate::engine::result_lock::LockBackend;
 /// Expand a configured scope, resolving `${git:branch}` against `root`.
 ///
 /// Done here so nothing downstream knows about git: a scope reaches the store as
-/// a plain string, and a workspace that is not a git checkout simply gets an
-/// empty scope (one shared lineage) rather than an error — a cache policy must
-/// never be the reason a build cannot start.
+/// a plain string. A workspace that is not a git checkout gets an empty scope
+/// (one shared lineage) rather than an error, because a cache policy must never
+/// be the reason a build cannot start.
 fn expand_scope(raw: &str, root: &Path) -> String {
     const GIT_BRANCH: &str = "${git:branch}";
     if !raw.contains(GIT_BRANCH) {
@@ -35,26 +35,27 @@ fn expand_scope(raw: &str, root: &Path) -> String {
 }
 
 /// The current branch name, or `None` outside a git checkout / on a detached
-/// HEAD. Reads `.git/HEAD` directly rather than shelling out to `git`: this runs
-/// on every engine construction, and a subprocess for one line of a file that is
-/// always there is not worth it — nor is depending on `git` being installed.
+/// HEAD. It reads `.git/HEAD` directly rather than running `git`. This runs on
+/// every engine construction, so a subprocess would cost too much, and `git` may
+/// not be installed.
 fn git_branch(root: &Path) -> Option<String> {
     let head = std::fs::read_to_string(root.join(".git").join("HEAD")).ok()?;
-    // `ref: refs/heads/<branch>` on a branch; a bare sha when detached, which is
-    // not a lineage anyone means to share, so it reads as no scope.
+    // `ref: refs/heads/<branch>` on a branch. A bare sha when detached: nobody
+    // means to share a lineage by sha, so it reads as no scope.
     let branch = head.trim().strip_prefix("ref: refs/heads/")?;
     (!branch.is_empty()).then(|| branch.to_string())
 }
 
 /// Make a scope safe to use as one path component.
 ///
-/// Branch names routinely contain `/` (`feature/x`), and a raw one would silently
-/// nest the store an extra level and make two branches collide the moment one is a
-/// prefix path of another. Same sanitizer shape as the env-var one: keep what is
-/// unambiguous, fold the rest to `_`.
+/// Branch names often contain `/` (`feature/x`). A raw one would silently nest the
+/// store an extra level, and two branches would collide when one is a prefix path
+/// of the other. As for env vars, this keeps the unambiguous characters and
+/// replaces the rest with `_`.
 ///
-/// It is also one part of a remote key, so a change to a name that this gave
-/// makes that branch's scratch directories and snapshots unreachable.
+/// The result is also one part of a remote key. If this function returns another
+/// name for a branch than before, that branch's scratch directories and snapshots
+/// are unreachable.
 pub fn sanitize_scope(scope: &str) -> String {
     /// The most bytes of a file's name, and of one part of a cache's key.
     const MAX: usize = 255;
@@ -80,10 +81,8 @@ pub fn sanitize_scope(scope: &str) -> String {
     name
 }
 
-/// `c` is `None` when the config file has no `scratch:` section at all — the
-/// common case, and still worth resolving here rather than through a separate
-/// `unwrap_or(defaults)` branch that would be one place for the two paths to
-/// drift apart.
+/// `c` is `None` when the config file has no `scratch:` section, which is the
+/// common case. It is resolved here too, so that both cases follow the same code.
 fn resolve_scratch(c: Option<&ScratchConfig>, root: &Path) -> ScratchOptions {
     let defaults = ScratchOptions::default();
     ScratchOptions {
@@ -190,10 +189,10 @@ impl Default for ScratchOptions {
     }
 }
 
-/// Default spill threshold: 8 MiB. Above a few MB the filesystem beats sqlite
-/// blob storage on throughput and big blobs would bloat the single-file DB and
-/// its WAL; below it, artifacts stay in sqlite where small indexed reads and the
-/// mem tier win. Tunable via `cache.spillThresholdBytes`.
+/// Default spill threshold: 8 MiB. Above a few MB the filesystem has a higher
+/// throughput than sqlite blob storage, and big blobs would make the single-file
+/// DB and its WAL large. Below it, small indexed reads from sqlite and the mem
+/// tier are faster. Tunable via `cache.spillThresholdBytes`.
 pub const DEFAULT_SPILL_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 
 impl Config {
@@ -237,8 +236,8 @@ impl Config {
         }
     }
 
-    /// Whether `http://` caches may talk plaintext HTTP without the
-    /// environment's say-so: only ever in a test-built engine.
+    /// Whether `http://` caches may talk plaintext HTTP when the environment
+    /// does not allow it. Only a test-built engine can say yes.
     pub(crate) fn remote_cache_allow_http(&self) -> bool {
         #[cfg(any(test, feature = "test-support"))]
         return self.remote_cache_allow_http;
@@ -281,10 +280,11 @@ impl MemCacheOptions {
 
 /// Resolve a [`ConfigYaml`] into the engine's runtime [`Config`].
 ///
-/// [`ConfigYaml`] lives in the engine-free `config` crate, so this resolution —
-/// which produces engine-only types ([`Config`], [`LockBackend`],
-/// [`RemoteCacheDef`]) — is exposed as an extension trait on the engine side
-/// rather than an inherent method. Bring it into scope to call `cfg.resolve(..)`.
+/// [`ConfigYaml`] lives in the `config` crate, which does not depend on the
+/// engine. This resolution produces engine-only types ([`Config`],
+/// [`LockBackend`], [`RemoteCacheDef`]), so it is an extension trait on the engine
+/// side rather than an inherent method. Bring it into scope to call
+/// `cfg.resolve(..)`.
 pub trait ConfigYamlExt {
     fn resolve(&self, root: &Path) -> anyhow::Result<Config>;
 }
@@ -292,9 +292,8 @@ pub trait ConfigYamlExt {
 impl ConfigYamlExt for ConfigYaml {
     /// Resolve this optional, profile-layered YAML into the engine's runtime
     /// [`Config`], applying every default in one place. This is the single
-    /// boundary between the all-optional config-file shape and the
-    /// fully-populated config the engine runs on — callers downstream never see
-    /// an `Option` or a default fallback.
+    /// boundary between the all-optional config file and the fully-populated
+    /// config the engine runs on.
     ///
     /// `providers`/`drivers` are intentionally *not* part of [`Config`] (they are
     /// applied to the engine registry separately, post-construction), so they
@@ -305,10 +304,10 @@ impl ConfigYamlExt for ConfigYaml {
             capacity_bytes: c.capacity_bytes,
         };
 
-        // Normalized here exactly as the home is: the home is pruned from walks
-        // by exact path, and the walks join their paths onto this root — a
-        // relative root (`HEPH_CWD=.`) or one spelled with `..` would never
-        // compare equal to the home.
+        // Normalized here exactly as the home is. Walks prune the home by exact
+        // path, and they join their paths onto this root. A relative root
+        // (`HEPH_CWD=.`) or one spelled with `..` would never compare equal to
+        // the home.
         let root = hconfig::normalize(root)
             .with_context(|| format!("normalizing workspace root {}", root.display()))?;
         let home_dir = HomeDir::resolve(&root, self.home_dir.as_deref()).with_context(|| {
@@ -411,7 +410,7 @@ mod tests {
 
     /// A workspace that is not a git checkout must still build. A cache policy is
     /// never a reason a run cannot start, so an unresolvable branch reads as "no
-    /// scope" — one shared lineage — rather than an error.
+    /// scope" (one shared lineage) rather than an error.
     #[test]
     fn git_branch_outside_a_checkout_expands_to_empty() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -432,7 +431,7 @@ mod tests {
         assert_eq!(expand_scope("ci-${git:branch}", tmp.path()), "ci-feature/x");
     }
 
-    /// A detached HEAD is a sha, not a lineage anyone means to share.
+    /// A detached HEAD is a sha, and nobody means to share a lineage by sha.
     #[test]
     fn a_detached_head_expands_to_empty() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -456,8 +455,8 @@ mod tests {
         assert_eq!(sanitize_scope("../../etc"), ".._.._etc");
     }
 
-    /// Anything else here is a branch whose scratch directories and remote
-    /// snapshots are gone after an upgrade.
+    /// If a branch gets another name than the one pinned here, an upgrade loses
+    /// its scratch directories and remote snapshots.
     #[test]
     fn sanitize_scope_keeps_the_names_it_gave() {
         let longest = "b".repeat(255);
@@ -476,8 +475,8 @@ mod tests {
         }
     }
 
-    /// `..` as a path component is the slot's parent, so the lineage was
-    /// written outside of its slot.
+    /// `..` as a path component is the slot's parent. Kept as is, it would put the
+    /// lineage outside of its slot.
     #[test]
     fn sanitize_scope_never_names_a_directory_above() {
         for (scope, name) in [(".", "_"), ("..", "__")] {
@@ -613,9 +612,7 @@ mod tests {
     }
 
     /// A config file with no `scratch:` section still resolves a usable lineage
-    /// policy. This used to take a separate `unwrap_or(defaults)` branch that
-    /// skipped `resolve_scratch` entirely — one place for the two paths to
-    /// drift apart.
+    /// policy, through the same `resolve_scratch` as a config with one.
     #[test]
     fn an_absent_scratch_section_still_resolves_a_lineage_policy() {
         let bare = ConfigYaml::default()

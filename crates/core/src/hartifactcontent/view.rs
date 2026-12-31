@@ -1,34 +1,30 @@
-//! Path-rewriting views over an existing [`Content`].
+//! Views: the files of an existing [`Content`] at other paths.
 //!
-//! A view answers "take these files, and put them at different paths" without
-//! copying a byte. [`ViewContent`] wraps another `Content` with a
-//! [`PathMapping`] and rewrites entry *paths* as they stream out of
-//! [`Content::walk`]; the `Read` handle for each file's data is handed through
-//! untouched, so materializing a view costs exactly what materializing the
-//! source cost. Nothing is packed, stored, or duplicated.
+//! [`ViewContent`] wraps another `Content` with a [`PathMapping`], and copies
+//! nothing. [`Content::walk`] changes only the *paths* of the entries. It passes on
+//! the `Read` of each file as it is, so to stage a view costs the same as to stage
+//! its source.
 //!
-//! Its producer marks it uncacheable, so no revision is ever written for it:
-//! the *source* target stays cached exactly as before, and the view is
-//! re-derived (a few string operations over a path list) on each build.
+//! The target that makes a view is not cacheable, so no revision of it is written.
+//! The *source* target is cached as usual, and each build makes the view again from
+//! the list of paths, which is cheap.
 //!
-//! Which path a file gets is the producer's to decide; a view is handed the
-//! finished mapping.
+//! The target that makes a view decides the path of each file, and gives the view
+//! the finished mapping.
 //!
 //! # Hashing
 //!
-//! [`ViewContent::hashout`] is derived from `(source hashout, path mapping)`
-//! rather than read off the rewritten bytes. That is sound because the mapping
-//! is all a view adds: identical source content with every path sent to an
-//! identical place can only produce identical output. It is also what
-//! keeps the view free: computing a true content hash would mean reading every
-//! byte, which is the copy we are trying to avoid.
+//! [`ViewContent::hashout`] is a hash of the source's hashout and the mapping, not
+//! of the bytes. That is correct because a view adds only the mapping: the same
+//! source with the same mapping always gives the same output. A hash of the bytes
+//! would have to read all of them, which a view must avoid.
 //!
 //! # Symlinks
 //!
-//! Entry paths are rewritten; symlink *targets* are not. A relative symlink
-//! survives a mapping that moves both its ends by the same amount, and can
-//! dangle under one that moves or drops only one of them. One the mapping
-//! would lead out of the root is an error of whoever reads the view.
+//! The paths of the entries change, but the *targets* of symlinks do not. A
+//! relative symlink still works if the mapping moves the link and its target
+//! together. It can be broken if the mapping moves or leaves out only one of them.
+//! If the mapping makes a link lead out of the root, reading the view fails.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,8 +33,8 @@ use anyhow::Context;
 
 use super::{Content, WalkEntry, WalkEntryKind};
 
-/// Where a view puts each of its source's files: source path → destination. A
-/// source path that is not in it is not in the view.
+/// The path in the view (the destination) for each path of the source. A source
+/// path that has none is not in the view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PathMapping(BTreeMap<PathBuf, PathBuf>);
 
@@ -49,16 +45,16 @@ impl FromIterator<(PathBuf, PathBuf)> for PathMapping {
 }
 
 impl PathMapping {
-    /// Destination for a source path, or `None` when the view leaves it out.
+    /// The destination of a source path. `None` when the view leaves it out.
     pub fn get(&self, src: &Path) -> Option<&Path> {
         self.0.get(src).map(PathBuf::as_path)
     }
 
-    /// `entry` of the source as the view presents it, `None` when the view
-    /// leaves it out. Every way a view is read goes through here.
+    /// The source's `entry` with its path in the view. `None` when the view leaves
+    /// it out. [`Content::walk`] and [`Content::reader`] of a view both use this.
     ///
-    /// A relative link that climbs out of the root from its new place, and did
-    /// not from its old one, is refused: it would read the host.
+    /// A relative link that leads out of the root from its new path, but not from
+    /// its old one, is refused, because it would read files of the host.
     fn rewrite(&self, mut entry: WalkEntry) -> anyhow::Result<Option<WalkEntry>> {
         let Some(dst) = self.get(&entry.path) else {
             return Ok(None);
@@ -96,43 +92,40 @@ impl PathMapping {
     }
 }
 
-/// A [`Content`] that presents another `Content` under rewritten paths. See the
-/// module docs for what this does and does not copy.
+/// The files of another [`Content`] at other paths. See the module docs.
 pub struct ViewContent {
     source: std::sync::Arc<dyn Content>,
     mapping: PathMapping,
 }
 
 impl ViewContent {
-    /// `mapping` is keyed by `source`'s own entry paths.
+    /// The source paths in `mapping` are the entry paths of `source`.
     pub fn new(source: std::sync::Arc<dyn Content>, mapping: PathMapping) -> Self {
         Self { source, mapping }
     }
 }
 
+/// [`Content::seekable_reader`] and [`Content::file_path`] keep their default,
+/// `None`. The source's file is an archive with the *old* paths, so a caller that
+/// read it directly would get the wrong tree.
 impl Content for ViewContent {
-    /// Re-pack the rewritten tree as a tar stream.
+    /// Packs the view as a tar stream.
     ///
-    /// **Streams; never buffers the archive.** An artifact can be many
-    /// gigabytes, so materializing one into a `Vec` to hand back a `Cursor`
-    /// would be an unbounded allocation on a path whose whole purpose is to
-    /// avoid copying. Instead a writer thread packs into a pipe and this
-    /// returns the read end: memory is one pipe buffer plus one 512-byte tar
-    /// header, whatever the artifact's size, and a slow consumer throttles the
-    /// packer through pipe backpressure rather than by piling up in RAM.
+    /// **It never holds the archive in memory**, because an artifact can be many
+    /// gigabytes. A thread packs into a pipe, and this returns the read end. So the
+    /// memory is small whatever the size of the artifact, and the thread waits when
+    /// the consumer is slow.
     ///
-    /// `tar::Builder` does the packing rather than a hand-rolled header writer,
-    /// so GNU long-name entries, checksums and symlink records stay correct.
-    /// It needs each entry's size up front, which is exactly why
-    /// [`WalkEntryKind::File`] carries one.
+    /// `tar::Builder` writes the archive, so that long names, checksums and
+    /// symlinks are correct. It needs the size of each entry before its bytes, which
+    /// [`WalkEntryKind::File`] has.
     ///
-    /// This is the only path that touches file bytes at all — staging and
-    /// sandbox setup materialize through [`Content::walk`], which copies
-    /// nothing. One thread per call is therefore cheap in aggregate; a view is
-    /// never cached or uploaded, so nothing streams one in a loop.
+    /// Each call starts one thread. That is acceptable because few callers need the
+    /// stream: a view is never cached or uploaded, and staging uses
+    /// [`Content::walk`].
     fn reader(&self) -> anyhow::Result<Box<dyn std::io::Read>> {
-        // Cloned because the packer outlives this borrow; it is a path map,
-        // not bytes.
+        // The thread outlives the borrow of `self`. The clone copies only paths, not
+        // the bytes of files.
         let mapping = self.mapping.clone();
         let source = std::sync::Arc::clone(&self.source);
         let (rx, tx) = std::io::pipe().context("create view tar pipe")?;
@@ -148,9 +141,8 @@ impl Content for ViewContent {
         }))
     }
 
-    /// Stream the source's entries, rewriting each path and dropping the ones
-    /// the mapping leaves out. File data is forwarded by handle — never read
-    /// here.
+    /// The entries of the source at their paths in the view, without the ones that
+    /// the mapping leaves out. This reads no file data.
     fn walk(&self) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<WalkEntry>> + '_>> {
         let inner = self.source.walk().context("walk view source")?;
         Ok(Box::new(inner.filter_map(move |entry| {
@@ -158,21 +150,18 @@ impl Content for ViewContent {
         })))
     }
 
-    /// Derived from the source hashout and the mapping: see the module docs
-    /// for why that is sound and why it is not the rewritten bytes' hash.
+    /// A hash of the source's hashout and the mapping. The module docs say why that
+    /// is correct.
     ///
-    /// The mapping, not the options it came from. A consumer sees only the
-    /// paths, so options spelled another way move its key only when a path
-    /// moves.
+    /// It does not contain the options from which the mapping was made. A consumer
+    /// sees only the paths, so its key changes only when a path changes.
     fn hashout(&self) -> anyhow::Result<String> {
         let source = self
             .source
             .hashout()
             .context("source hashout for view artifact")?;
-        // An empty source hashout means the backing content is not
-        // content-addressed; propagate that rather than inventing an identity
-        // for it, so callers keying on hashout treat the view the same way they
-        // already treat its source.
+        // An empty hashout means that the source has no hash. The view then has none
+        // either, so that callers treat it like its source.
         if source.is_empty() {
             return Ok(String::new());
         }
@@ -195,8 +184,7 @@ impl Content for ViewContent {
         Ok(self.mapping.0.values().cloned().collect())
     }
 
-    /// The source's origin, plus the mapping this view applies to it. `None`
-    /// when the source has none.
+    /// The origin of the source, with the mapping. `None` when the source has none.
     fn origin(&self) -> Option<super::Origin> {
         let source = self.source.origin()?;
         let paths = self
@@ -210,24 +198,21 @@ impl Content for ViewContent {
         })
     }
 
-    /// Deliberately `None` (the trait default) for both this and
-    /// [`Content::file_path`]: the backing bytes are a container whose internal
-    /// paths are *not* the ones this view presents, so handing a caller the raw
-    /// file or a seek handle would hand it the pre-rewrite tree.
+    /// The size of the source, which includes the files that the mapping leaves out.
     fn byte_size(&self) -> Option<u64> {
         self.source.byte_size()
     }
 
-    /// The source's: a view of a plugin asset reads the asset's bytes.
+    /// The work of the source. For example, a view of a plugin asset reads the
+    /// bytes of the asset, which may not be downloaded yet.
     fn pending(&self) -> Option<futures::future::BoxFuture<'static, anyhow::Result<()>>> {
         self.source.pending()
     }
 }
 
-/// Walk `source`, rewrite each path through `mapping`, and pack the result as
-/// a tar into `w`. Runs on the packer thread spawned by
-/// [`ViewContent::reader`]; each entry's bytes are streamed straight from the
-/// source handle into the archive, never collected.
+/// Packs the entries of `source`, at their paths in `mapping`, as a tar into `w`.
+/// It runs on the thread that [`ViewContent::reader`] starts. The bytes of each
+/// entry are streamed into the archive and never held whole in memory.
 fn pack_view(
     source: &dyn Content,
     mapping: &PathMapping,
@@ -242,13 +227,14 @@ fn pack_view(
     Ok(())
 }
 
-/// Read end of [`ViewContent::reader`]'s pipe, which turns a packer-thread
-/// failure into a read error instead of a silently short archive.
+/// The read end of the pipe of [`ViewContent::reader`]. When the packer thread
+/// fails, the read fails too. Otherwise the consumer would get an incomplete
+/// archive without an error.
 ///
-/// The join happens at EOF rather than through a shared error slot: EOF *is*
-/// the packer having dropped its end, so the thread is already finishing and
-/// the join cannot race a not-yet-recorded error. A consumer that drops this
-/// early leaves the packer to die on `EPIPE`.
+/// It joins the thread at the end of the stream. The stream ends when the thread
+/// drops its end of the pipe, so the thread is about to finish and the join returns
+/// its error, if any. If the consumer drops this early, the thread stops with
+/// `EPIPE`.
 struct ViewTarReader {
     rx: std::io::PipeReader,
     join: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
@@ -366,8 +352,8 @@ mod tests {
         );
     }
 
-    /// The property a consumer's key rests on: the hashout holds the source's
-    /// content and every pair, each path apart from its neighbours.
+    /// The key of a consumer needs this: the hashout must change with the source's
+    /// hashout and with every pair of paths.
     #[test]
     fn view_hashout_holds_the_source_and_every_pair() {
         let hash = |src: &str, pairs: &[(&str, &str)]| {
@@ -401,28 +387,19 @@ mod tests {
         );
     }
 
-    /// A non-content-addressed source (empty hashout) stays non-content-addressed
-    /// rather than acquiring a synthetic identity.
+    /// A view of a source without a hash (an empty hashout) has no hash either.
     #[test]
     fn view_hashout_propagates_empty_source_hashout() {
         let view = ViewContent::new(source_hashed("", &[]), mapping(&[("a", "b")]));
         assert_eq!(view.hashout().unwrap(), "");
     }
 
-    /// `reader()` must stream, not buffer. A view over an artifact far larger
-    /// than any sane buffer has to be readable incrementally — buffering the
-    /// rewritten archive to hand back a `Cursor` is an unbounded allocation on
-    /// the one path whose entire purpose is to avoid copying.
-    ///
-    /// Pinned by consuming a 256 MiB view in small reads from a source that
-    /// *refuses to be fully materialized*: `HugeSource` yields its bytes
-    /// lazily and never holds them, so a buffering implementation would have to
-    /// allocate 256 MiB to satisfy the first `read`. Reading only the first few
-    /// KiB and dropping proves nothing was collected up front.
+    /// `reader()` gives the first bytes of a 256 MiB view, and may be dropped before
+    /// the end. It must not hold the whole archive in memory, because an artifact can
+    /// be many gigabytes.
     #[test]
     fn view_reader_streams_without_buffering_the_archive() {
-        /// One entry of `len` zero bytes, produced by a reader that allocates
-        /// only the caller's buffer.
+        /// One file of `len` zero bytes, which are never held in memory.
         struct HugeSource {
             len: u64,
         }
@@ -459,25 +436,21 @@ mod tests {
         );
 
         let mut reader = view.reader().expect("reader");
-        // Enough to cover the tar header and spill into the payload, so the
-        // packer has genuinely started streaming the body.
+        // More than the tar header, so the packer has started to write the data.
         let mut head = vec![0u8; 4096];
         reader.read_exact(&mut head).expect("read head");
 
-        // The rewritten name is in the header block, so the stream really is
-        // the rewritten archive and not the source passed through.
+        // The name in a tar header is in its first 100 bytes.
         let name_field = &head[..100];
         let name = String::from_utf8_lossy(name_field)
             .trim_end_matches('\0')
             .to_string();
         assert_eq!(name, "blob.bin", "header must carry the rewritten path");
 
-        // Dropping mid-stream must not hang: the packer dies on EPIPE.
+        // A drop before the end must not hang: the packer stops with `EPIPE`.
         drop(reader);
     }
 
-    /// The streaming reader still yields a complete, correct archive when read
-    /// through to the end.
     #[test]
     fn view_reader_streams_a_complete_archive() {
         let view = ViewContent::new(
@@ -517,10 +490,9 @@ mod tests {
         );
     }
 
-    /// A link that stayed inside the root where the source had it, and climbs
-    /// out of it from its new place, would read the host: `walk` and `reader`
-    /// both refuse it. One that climbs out already, or is absolute, is the
-    /// source's own.
+    /// A link that leads out of the root only from its new path would read files of
+    /// the host, so `walk` and `reader` both refuse it. A link that is absolute, or
+    /// already led out of the root in the source, is passed on unchanged.
     #[test]
     fn a_link_the_view_moves_out_of_the_root_is_refused() {
         struct Link(&'static str);
@@ -580,8 +552,8 @@ mod tests {
         }
     }
 
-    /// A failure inside the packer thread must surface as a read error, not as
-    /// a silently truncated archive.
+    /// A failure of the packer thread must be a read error. Otherwise the consumer
+    /// gets an incomplete archive without an error.
     #[test]
     fn view_reader_propagates_a_packer_failure() {
         struct FailingSource;

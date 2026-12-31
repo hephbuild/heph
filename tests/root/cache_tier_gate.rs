@@ -1,24 +1,23 @@
 //! Guards that no consumer counts cache hits from the tier events.
 //!
 //! `LocalCacheMiss` and `RemoteCacheMiss` fire once per cache *tier* consulted,
-//! not once per target: a target served from the remote is also a local miss,
-//! so a hit rate folded from them counts every remote hit as a miss — the bug
-//! that had CI report a cold cache on a fully cached build. The per-target
-//! numbers are `CacheOutcome` / `CacheHitRebuilt`, folded by
-//! `hcore::events::CacheCounts`, which every consumer shares.
+//! not once per target. A target served from the remote is also a local miss, so
+//! a hit rate computed from them counts every remote hit as a miss, and CI
+//! reports a cold cache on a fully cached build. The per-target numbers are
+//! `CacheOutcome` / `CacheHitRebuilt`, summed by `hcore::events::CacheCounts`,
+//! which every consumer shares.
 //!
 //! A new consumer that matches on a tier miss compiles, passes its own tests,
-//! and quietly brings the miscount back. This gate is what notices: a
-//! non-test source file outside the allowlist that names either event fails.
+//! and counts wrong. So this gate fails on a non-test source file outside the
+//! allowlist that names either event.
 //!
-//! Scoped to `src/` of each workspace member and of the root package, minus
-//! each file's `#[cfg(test)] mod`: a test feeding a tier event to prove a
-//! consumer *ignores* it is the point, not an offence. Cheap on purpose: a
-//! walk and some string work, no build.
+//! It reads `src/` of each workspace member and of the root package, without
+//! each file's `#[cfg(test)] mod`: a test may send a tier event to prove that a
+//! consumer *ignores* it. It only walks files and compares text, with no build.
 
 use super::execrunner_gate::{repo_root, rust_files, workspace_members};
 
-/// The tier events no hit rate may be folded from.
+/// The tier events that no hit rate may be computed from.
 const TIER_MISSES: &[&str] = &["LocalCacheMiss", "RemoteCacheMiss"];
 
 /// Files allowed to name a tier miss outside their tests, and why.
@@ -64,7 +63,7 @@ const ALLOWED: &[(&str, &str)] = &[
 ///
 /// A line that is exactly `}` inside a multi-line string in the module ends
 /// it early. The test code after it is then scanned as production code, so
-/// the gate fails loudly rather than missing anything.
+/// the gate can fail without a reason but misses nothing.
 pub(crate) fn non_test(text: &str) -> String {
     enum At {
         Code,
@@ -111,9 +110,9 @@ pub(crate) fn non_test(text: &str) -> String {
 }
 
 /// `line` up to the `//` that starts a line comment, if any. A `//` inside a
-/// string literal — an addr such as `"//a:x"` — starts nothing, so the code
-/// after it is still code. Escapes and the `'"'` char literal are honoured;
-/// that is all a line-oriented scan needs.
+/// string literal, such as the addr `"//a:x"`, starts no comment, so the code
+/// after it is still code. The scan handles escapes and the `'"'` char literal,
+/// which is all that a scan by line needs.
 fn strip_line_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut in_str = false;
@@ -193,8 +192,8 @@ fn no_consumer_counts_cache_tier_events() {
     );
 }
 
-/// The allowlist must not rot: an entry that stopped naming a tier miss in
-/// its production code should leave the list.
+/// A file that does not name a tier miss in its production code must not be on
+/// the allowlist.
 #[test]
 fn the_cache_tier_allowlist_is_minimal() {
     let root = repo_root();
@@ -231,8 +230,8 @@ fn non_test_blanks_the_test_module_only() {
     assert_eq!(non_test("no tests\n"), "no tests\n");
 }
 
-/// Issue #709: production code after a mid-file test module is still
-/// production code, and keeps its line numbers.
+/// Production code after a mid-file test module is still production code, and
+/// keeps its line numbers: https://github.com/hephbuild/heph/issues/709
 #[test]
 fn non_test_keeps_code_after_a_mid_file_test_module() {
     let text = "fn a() {}\n\

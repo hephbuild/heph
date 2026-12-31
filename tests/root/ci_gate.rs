@@ -1,51 +1,50 @@
-//! Guards on the CI gate — which pull requests get a build at all.
+//! Guards on the CI gate, which decides which pull requests get a build.
 //!
-//! `heph.yml` deliberately does not build the middle layers of a stack: a PR
-//! whose base is another PR's branch rather than the default branch, and on
-//! which another open PR is stacked. The bottom builds (it targets master), and
-//! so does the top, whose tree contains every layer below it. Actions
-//! concurrency is limited — one run is more jobs than the account can run at
-//! once — so a stack costs two runs per push instead of one per layer. The
-//! `ci/force-ci` label builds a middle layer anyway.
+//! `heph.yml` deliberately does not build the middle layers of a stack. A
+//! middle layer is a PR whose base is another PR's branch, and on which another
+//! open PR is stacked. The bottom builds (it targets master), and so does the
+//! top, whose tree contains every layer below it. One run is more jobs than the
+//! account can run at once, so a stack costs two runs per push instead of one
+//! per layer. The `ci/force-ci` label builds a middle layer anyway.
 //!
-//! It is safe for one reason and one reason only: the `master` repository
-//! ruleset — where the required status checks live — has condition
-//! `~DEFAULT_BRANCH`, so it applies to exactly the PRs whose base is master,
-//! and the gate builds every one of those unconditionally. Nothing reaches
-//! master without first being a PR that targets master. (An atomic `gh stack
-//! merge` holds every layer to the ruleset; a middle layer then carries the
-//! top's results, posted by `stack-status.yml` — see `stack_status.rs`.)
+//! This is safe for one reason only. The required status checks live in the
+//! `master` repository ruleset, whose condition is `~DEFAULT_BRANCH`. It applies
+//! to exactly the PRs whose base is master, and the gate builds every one of
+//! those unconditionally. Nothing reaches master without first being a PR that
+//! targets master. (An atomic `gh stack merge` holds every layer to the ruleset.
+//! A middle layer then carries the top's results, which `stack-status.yml`
+//! posts: see `stack_status.rs`.)
 //!
-//! Every assertion below protects a way that reasoning can be broken silently,
-//! in the direction where nothing goes red:
+//! Every assertion below protects against a mistake that breaks this reasoning
+//! while every check stays green:
 //!
-//!   - a new job added with no `needs:` builds on every stacked PR forever,
-//!     and no check ever complains;
-//!   - dropping `labeled` from the trigger list leaves `ci/force-ci` inert —
-//!     the label is accepted, and simply never starts a run;
-//!   - dropping `unlabeled` means taking the label off a middle layer no
-//!     longer stops its build, which keeps a whole run in the queue for the
-//!     account's limited concurrent jobs;
-//!   - a gate script that decides wrongly — skips a master PR or the top of a
-//!     stack, builds a middle layer — which `the_gate_script_decides_*` runs
-//!     case by case rather than reading;
-//!   - dropping `edited` reopens the one seam in the argument above. A job
-//!     skipped by an `if:` concludes `skipped`, which branch protection reads
-//!     as a pass. GitHub retargets a child PR at master by itself when the
-//!     base merges, and that retarget fires no `synchronize` — so without
-//!     `edited` the child sits at `master` carrying the skipped checks from
-//!     its stacked days, mergeable over content nothing ever built;
-//!   - a `branches:` filter on `pull_request:` would skip stacked PRs at the
+//!   - A new job with no `needs:` builds on every stacked PR, and no check
+//!     complains.
+//!   - Without `labeled` in the trigger list, `ci/force-ci` does nothing:
+//!     GitHub accepts the label, but it never starts a run.
+//!   - Without `unlabeled`, taking the label off a middle layer does not stop
+//!     its build, which keeps a whole run in the queue for the account's
+//!     limited concurrent jobs.
+//!   - A gate script can decide wrongly: skip a master PR or the top of a
+//!     stack, or build a middle layer. `the_gate_script_decides_*` runs the
+//!     script case by case instead of reading it.
+//!   - Without `edited`, unbuilt content can merge. A job skipped by an `if:`
+//!     concludes `skipped`, which branch protection reads as a pass. When the
+//!     base merges, GitHub itself retargets the child PR at master, and that
+//!     retarget fires no `synchronize`. The child then targets `master` with the
+//!     skipped checks from when it was stacked, and it is mergeable.
+//!   - A `branches:` filter on `pull_request:` skips stacked PRs at the
 //!     *workflow* level, which publishes no checks at all rather than skipped
-//!     ones. An empty check list reads like a pass and no label can override
-//!     it. That has already shipped once (#240).
+//!     ones. An empty check list reads like a pass, and no label can override
+//!     it: https://github.com/hephbuild/heph/pull/240
 //!
 //! What this cannot cover: whether the ruleset still targets only the default
 //! branch. That lives in repo settings, outside this tree. If required checks
 //! are ever extended to non-default branches, stacked PRs become unmergeable
-//! and the gate has to go with it.
+//! and the gate must be removed.
 //!
-//! Cheap on purpose: one file read and some string work, no build.
+//! These checks are cheap on purpose: a file read and some string work, no
+//! build.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -97,9 +96,9 @@ fn workflow_jobs(workflow: &str) -> Vec<(&str, String)> {
 /// only the long one is.
 ///
 /// Only the inline `[a, b]` form is understood. A `needs:` written as a YAML
-/// block list parses as empty, which reads as an orphan and fails
-/// `every_job_is_behind_the_gate` — noisy, but closed. Leave it that way: the
-/// alternative is a parser that can silently mis-attribute a dependency.
+/// block list parses as empty, so the job looks as if it needs nothing and
+/// `every_job_is_behind_the_gate` fails. Leave it that way: a more lenient
+/// parser could silently attribute a dependency to the wrong job.
 fn job_needs(body: &str) -> Vec<&str> {
     body.lines()
         .map(str::trim)
@@ -119,8 +118,8 @@ fn job_needs(body: &str) -> Vec<&str> {
 
 /// `text` with whole-line YAML comments removed.
 ///
-/// A content assertion must not be satisfiable by prose — least of all here,
-/// where the surrounding comments spell out the very strings being asserted.
+/// A comment must not satisfy a content assertion, and the comments of the
+/// workflow contain the very strings that the tests assert.
 fn without_comments(text: &str) -> String {
     text.lines()
         .filter(|line| !line.trim_start().starts_with('#'))
@@ -128,7 +127,7 @@ fn without_comments(text: &str) -> String {
         .join("\n")
 }
 
-/// The `on:` block — everything from the top-level `on:` key to the next
+/// The `on:` block: everything from the top-level `on:` key to the next
 /// top-level key.
 fn trigger_block(workflow: &str) -> String {
     let (_, rest) = workflow
@@ -154,12 +153,10 @@ fn pull_request_trigger(workflow: &str) -> String {
 
 /// Every job must be reachable from `gate` through `needs:`.
 ///
-/// This is the whole safety property, stated once. A job that is not
-/// downstream of `gate` runs on every stacked PR — burning three platforms'
-/// worth of runners on a tree nobody can merge — and there is no check
-/// anywhere that turns red to say so. The failure mode of the *feature* is
-/// silent excess, so the guard has to be structural rather than a spot check
-/// on the jobs that happen to exist today.
+/// A job that is not downstream of `gate` runs on every stacked PR. It uses
+/// runners of three platforms on a tree nobody can merge, and no check turns
+/// red to say so. The test therefore covers every job in the file, not a fixed
+/// list of jobs.
 #[test]
 fn every_job_is_behind_the_gate() {
     let workflow = workflow();
@@ -209,15 +206,14 @@ fn every_job_is_behind_the_gate() {
 
 /// The two root jobs must consult the gate's verdict, not merely wait for it.
 ///
-/// `needs: gate` alone is worse than nothing: `gate` always succeeds, so a
-/// root job that only depends on it runs unconditionally while *looking*
-/// gated — and `every_job_is_behind_the_gate` above would still pass.
+/// `gate` always succeeds, so a root job that only has `needs: gate` runs
+/// unconditionally while it *looks* gated. `every_job_is_behind_the_gate`
+/// above would still pass.
 ///
-/// Scoped to jobs whose `needs` is *exactly* `[gate]`, which is what a root
-/// job looks like. A job with `needs: [gate, x]` is exempt on purpose: `x` is
-/// itself downstream of the gate, so the job is already gated transitively and
-/// an `if:` would be redundant. The exemption is a consequence of the
-/// reachability rule above, not a hole in it.
+/// This covers the jobs whose `needs` is *exactly* `[gate]`, which is what a
+/// root job looks like. A job with `needs: [gate, x]` is exempt on purpose: `x`
+/// is itself downstream of the gate, so the job is already gated transitively
+/// and an `if:` would be redundant.
 #[test]
 fn the_root_jobs_check_the_gates_verdict() {
     let workflow = workflow();
@@ -235,11 +231,11 @@ fn the_root_jobs_check_the_gates_verdict() {
     }
 }
 
-/// The gate decides on the PR's base and the `ci/force-ci` label — both.
+/// The gate decides on both the PR's base and the `ci/force-ci` label.
 ///
-/// Drop the base comparison and every PR builds; drop the label and the escape
-/// hatch is gone, with nothing to signal it but a stacked PR that stays
-/// stubbornly unbuilt.
+/// Without the base comparison, every PR builds. Without the label, nobody can
+/// force a build of a middle layer, and the only sign of it is a stacked PR
+/// that stays unbuilt.
 #[test]
 fn the_gate_decides_on_the_base_branch_and_the_force_label() {
     let workflow = workflow();
@@ -275,16 +271,15 @@ fn the_gate_decides_on_the_base_branch_and_the_force_label() {
 
 /// Labelling a PR, and retargeting one, must each be able to start a run.
 ///
-/// `labeled`: without it, labelling a stacked PR does nothing at all — the
-/// label sticks, no run is queued, and the only way to build the PR is to push
-/// to it, which is precisely what someone reaching for the label is avoiding.
+/// `labeled`: without it, labelling a stacked PR queues no run. The only way
+/// to build the PR is then to push to it, which the label exists to avoid.
 ///
 /// `edited`: without it, GitHub's automatic retarget of a child PR onto master
 /// (when the base merges) queues nothing, and the child keeps the `skipped`
-/// checks it earned while stacked. Branch protection reads `skipped` as a
-/// pass, so the child becomes mergeable into master over content that was
-/// never built. This is the single assertion the gate's safety argument rests
-/// on that is not enforced anywhere else in the tree.
+/// checks from when it was stacked. Branch protection reads `skipped` as a
+/// pass, so the child becomes mergeable into master with content that was
+/// never built. The gate's safety depends on this, and nothing else in the
+/// tree enforces it.
 #[test]
 fn a_label_or_a_retarget_can_start_a_run() {
     let workflow = workflow();
@@ -341,13 +336,12 @@ fn a_label_or_a_retarget_can_start_a_run() {
 /// The gate's reason has to be readable without a browser.
 ///
 /// The `summary` job reports the verdict to `$GITHUB_STEP_SUMMARY`, which
-/// renders on the run page and nowhere else — it is not in
-/// `gh run view --log`, not in `gh pr checks --json`. An agent staring at
-/// eleven `skipping` rows and an exit code of 0 has no way to reach it, so the
-/// gate carries the reason on two surfaces that do survive into `gh`: stdout,
-/// and a `::notice` annotation in the check-run API. The annotation is the one
-/// asserted here — stdout is a substring of it either way, and the annotation
-/// is the surface reachable without resolving a run id.
+/// renders only on the run page. It is not in `gh run view --log` and not in
+/// `gh pr checks --json`, where an agent sees only `skipping` rows and an exit
+/// code of 0. So the gate also gives the reason in two places that `gh` can
+/// read: stdout, and a `::notice` annotation in the check-run API. This test
+/// asserts the annotation: stdout is a substring of it, and a reader can get it
+/// without a run id.
 #[test]
 fn the_gates_reason_reaches_a_cli_reader() {
     let workflow = workflow();
@@ -367,12 +361,10 @@ fn the_gates_reason_reaches_a_cli_reader() {
 
 /// `summary` must distinguish "the gate skipped" from "the gate broke".
 ///
-/// It is `always()`, so it also runs when `gate` was cancelled (the PR
-/// concurrency group cancels superseded runs constantly) or failed outright.
-/// A cancelled gate has empty outputs, so a summary that branches on
-/// `outputs.run` alone explains a broken workflow as "this PR is stacked" —
-/// a confident wrong answer from the one job whose entire purpose is to
-/// answer that question.
+/// It is `always()`, so it also runs when `gate` failed or was cancelled (the
+/// concurrency group of a PR often cancels superseded runs). A cancelled gate
+/// has empty outputs, so a summary that branches on `outputs.run` alone would
+/// report a broken workflow as a stacked PR.
 #[test]
 fn the_summary_tells_a_skip_apart_from_a_broken_gate() {
     let workflow = workflow();
@@ -393,11 +385,10 @@ fn the_summary_tells_a_skip_apart_from_a_broken_gate() {
 /// The stacked-PR decision belongs to `gate`, never to a `branches:` filter.
 ///
 /// A `branches:` filter on `pull_request:` matches the PR's *base*, so
-/// restricting it to master skips stacked PRs at the workflow level. That does
-/// not produce skipped checks — it produces *no* checks, an empty list that
-/// reads like a pass, that `ci/force-ci` cannot override, and that nothing in
-/// the run explains. Fixed once already in #240; the gate is the supported way
-/// to say the same thing.
+/// restricting it to master skips stacked PRs at the workflow level. That
+/// produces *no* checks rather than skipped ones. An empty list reads like a
+/// pass, `ci/force-ci` cannot override it, and nothing explains it:
+/// https://github.com/hephbuild/heph/pull/240
 #[test]
 fn the_pull_request_trigger_is_unfiltered() {
     let workflow = workflow();
@@ -417,9 +408,9 @@ fn the_pull_request_trigger_is_unfiltered() {
 /// A test-only cdylib (`crates/plugin-entrypoint-test-cdylib`) is built and
 /// uploaded by `build` for `bin_e2e`, and must never become a release asset.
 /// The exclusion is by name: it is uploaded as `test-*`, and everything that
-/// publishes or measures artifacts downloads `heph*` or `plugins_*`. A fixture
-/// renamed, or a download pattern widened past those, would ship it silently in
-/// every Pre-release.
+/// publishes or measures artifacts downloads `heph*` or `plugins_*`. A renamed
+/// fixture or a wider download pattern would silently ship it in every
+/// Pre-release.
 #[test]
 fn test_fixtures_are_never_published() {
     let workflow = workflow();
@@ -469,10 +460,10 @@ fn test_fixtures_are_never_published() {
 }
 
 /// `actions/runs?head_sha=` answers one page of 30 runs, newest first, and a
-/// `master` commit keeps collecting runs that are no push (`Stack status` has
-/// one per finished CI run). Filtering the page for the push run afterwards
-/// loses it once 30 newer ones exist: Perf then fails for want of a baseline
-/// that is published. The API has to do the filtering.
+/// `master` commit keeps collecting runs that are not a push (`Stack status`
+/// has one per finished CI run). Once 30 newer runs exist, the push run is not
+/// on that page, and Perf fails because it cannot find a baseline that is
+/// published. So the API must do the filtering.
 #[test]
 fn perf_asks_the_api_for_the_push_run_only() {
     let perf = std::fs::read_to_string(
@@ -497,11 +488,11 @@ fn perf_asks_the_api_for_the_push_run_only() {
 // ---------------------------------------------------------------------------
 // Structural checks over the parsed workflow.
 //
-// The checks above predate these and read the text; everything below asks
-// about transitive `needs:`, step conditions and step `env:`, which a line
-// scanner gets wrong in the silent direction. So it parses the file with
-// `serde_yaml` instead, and every helper returns `Option` so a test that
-// cannot find what it looks for fails with its own message.
+// The checks above read the text. Everything below asks about transitive
+// `needs:`, step conditions and step `env:`, where a line scanner can be wrong
+// without a failure. So it parses the file with `serde_yaml`, and every helper
+// returns `Option` so a test that cannot find what it looks for fails with its
+// own message.
 
 use serde_yaml::{Mapping, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -704,15 +695,16 @@ struct Case {
 
 /// The gate's decision, case by case, from the script itself.
 ///
-/// The shape checks above prove the gate *reads* the base and the label; this
-/// proves what it does with them. Actions concurrency is limited: one run is
-/// more jobs than the account can run at once, so every extra build queues. A
-/// stack builds its bottom (it targets master, its checks are required) and
-/// its top (nothing is stacked on it, and its tree holds every layer), and
-/// skips every layer between. A gate that builds a middle layer costs a run
-/// per push; one that skips the top leaves the stack untested; one that skips
-/// a master-targeting PR lets its required checks conclude `skipped`, which
-/// branch protection reads as a pass — so those never wait on the API at all.
+/// The checks above prove that the gate *reads* the base and the label. This
+/// one proves what it does with them. One run is more jobs than the account can
+/// run at once, so every extra build queues. A stack builds its bottom (it
+/// targets master, its checks are required) and its top (nothing is stacked on
+/// it, and its tree holds every layer), and skips every layer between.
+///
+/// A gate that builds a middle layer costs a run per push. One that skips the
+/// top leaves the stack untested. One that skips a master-targeting PR lets its
+/// required checks conclude `skipped`, which branch protection reads as a pass.
+/// So the decision for a master-targeting PR never waits on the API.
 #[test]
 fn the_gate_script_decides_who_builds() {
     let wf = parsed();
@@ -994,10 +986,9 @@ fn the_gate_picks_the_macos_runners() {
 
 const PLATFORMS: [&str; 3] = ["darwin/arm64", "linux/amd64", "linux/arm64"];
 
-/// The jobs this layout added hang off `gate` like every other. Also covered
-/// by `every_job_is_behind_the_gate`; stated through the parsed `needs:` here
-/// so a block-list `needs:` (which the text parser reads as empty) cannot
-/// slip past both.
+/// The Go end-to-end jobs depend on `gate` like every other job.
+/// `every_job_is_behind_the_gate` covers them too, from the text. This test
+/// reads the parsed `needs:`, which also understands a block list.
 #[test]
 fn go_e2e_jobs_are_behind_the_gate() {
     let wf = parsed();
@@ -1013,10 +1004,9 @@ fn go_e2e_jobs_are_behind_the_gate() {
 /// Lint runs on every supported platform, each leg in the `lint` job, and no
 /// test job lints.
 ///
-/// Lint was once the first step of the darwin and linux/arm64 Test legs, to
-/// save a macOS slot. That serialized a ~7 min warm lint ahead of the tests, and
-/// `Test darwin/arm64` became the run's critical path (28 min, against 19 min
-/// for every other check).
+/// Lint as the first step of a Test leg would save a macOS slot, but it puts a
+/// ~7 min warm lint ahead of the tests. `Test darwin/arm64` then takes 28 min,
+/// against 19 min for every other check, and the whole run waits for it.
 #[test]
 fn every_platform_lints_in_its_own_job() {
     let wf = parsed();
@@ -1069,11 +1059,11 @@ fn excluded_by(scope: &str) -> BTreeSet<&str> {
 }
 
 /// Every platform tests the workspace minus exactly `bin-e2e` and
-/// `plugingo-e2e`, and the `go_e2e` jobs run `plugingo-e2e`. A subset for
-/// darwin and linux/arm64 — the crates with platform-conditional code — was
-/// tried, and darwin still ran nearly the whole suite while every other crate
-/// went untested there. darwin and linux/arm64 keep `plugingo-e2e` in scope
-/// only for its two Go smoke tests, which `go_smoke_runs_inside_tst` pins.
+/// `plugingo-e2e`, and the `go_e2e` jobs run `plugingo-e2e`. Running only the
+/// crates with platform-conditional code on darwin and linux/arm64 saves
+/// little: it is still nearly the whole suite, and every other crate goes
+/// untested there. darwin and linux/arm64 keep `plugingo-e2e` in scope only for
+/// its Go smoke tests, which `go_smoke_runs_inside_tst` pins.
 #[test]
 fn test_plus_go_e2e_covers_the_workspace() {
     let wf = parsed();
@@ -1123,11 +1113,11 @@ fn test_plus_go_e2e_covers_the_workspace() {
 }
 
 /// The Go smoke tests run inside the `tst` pass on every leg but
-/// linux/amd64 (which runs all of `plugingo-e2e` in `go_e2e`): the
-/// `ci-go-smoke` nextest profile keeps them and drops the rest of the crate,
-/// and `HEPH_E2E_DEVENV_GO_SMOKE=1` opts `devenv_host_toolchain` in, which
-/// otherwise returns early and passes vacuously. Not `HEPH_E2E_DEVENV`, which
-/// would start `crates/e2e`'s devenv suite in the same pass.
+/// linux/amd64 (which runs all of `plugingo-e2e` in `go_e2e`). The
+/// `ci-go-smoke` nextest profile keeps them and drops the rest of the crate.
+/// `HEPH_E2E_DEVENV_GO_SMOKE=1` turns on `devenv_host_toolchain`, which
+/// otherwise returns early and passes without a check. `HEPH_E2E_DEVENV` would
+/// also start `crates/e2e`'s devenv suite in the same pass.
 #[test]
 fn go_smoke_runs_inside_tst() {
     let wf = parsed();
@@ -1185,9 +1175,9 @@ fn go_smoke_runs_inside_tst() {
 }
 
 /// The shard list, the shards' filters, the name's denominator and the count
-/// check agree. The filters are complete by construction: the last shard runs
-/// everything the others name (`not (A | B | …)`), so a new test binary runs
-/// somewhere without a workflow edit.
+/// check agree. The filters always cover every test: the last shard runs
+/// everything that the others do not name (`not (A | B | …)`), so a new test
+/// binary runs somewhere without a workflow edit.
 #[test]
 fn go_e2e_shards_agree_on_their_count() {
     let wf = parsed();
@@ -1320,9 +1310,9 @@ fn ci_runs_the_nextest_ci_profile() {
     );
 }
 
-/// The test steps print a panic's backtrace but record none in an error:
+/// The test steps print a panic's backtrace but record none in an error.
 /// `RUST_BACKTRACE` alone makes every `anyhow::Error` walk the stack, in
-/// passing tests too, which made macOS e2e tests several times slower.
+/// passing tests too, and macOS e2e tests are then several times slower.
 #[test]
 fn test_steps_record_no_backtrace_in_errors() {
     let wf = parsed();
@@ -1360,9 +1350,9 @@ fn filter_step(wf: &Value) -> &Value {
 }
 
 /// The gate's filters: the paths under each name. The action matches them with
-/// picomatch, for which a directory's name takes nothing that is in it. Of the
-/// wildcards only `*` and `**` may be used: git's `:(glob)`, with which the
-/// tests read them, takes the same with those.
+/// picomatch, where the name of a directory does not match the files in it. Of
+/// the wildcards, use only `*` and `**`: for those, git's `:(glob)`, which the
+/// tests match with, gives the same result.
 pub(super) fn filters(wf: &Value) -> BTreeMap<String, Vec<String>> {
     let with = filter_step(wf).get("with").expect("its inputs");
     let filters: BTreeMap<String, Vec<String>> =
@@ -1387,7 +1377,7 @@ const FILTERED_JOBS: [(&str, &str); 3] = [
 ];
 
 /// A required check that is skipped, or whose steps are, is green: a wrong name
-/// or condition here would turn a check off without a word.
+/// or condition here would silently turn a check off.
 #[test]
 fn a_filtered_job_skips_its_steps_only_when_the_gate_says_so() {
     let wf = parsed();
@@ -1470,8 +1460,8 @@ fn publishing_jobs(wf: &Value) -> Vec<String> {
 }
 
 /// Publishing waits only on building: no job that uploads to the pre-release
-/// reaches a test, lint or bin-e2e job through `needs:`. A tester's flake used
-/// to hold every platform's artifacts back.
+/// reaches a test, lint or bin-e2e job through `needs:`. Otherwise one flaky
+/// test holds back the artifacts of every platform.
 #[test]
 fn publishing_does_not_wait_on_tests() {
     let wf = parsed();
@@ -1688,9 +1678,10 @@ fn devenv_plugins(devenv: &str) -> Vec<&str> {
 
 /// `devenv.nix`'s `plugins` and heph.yml's `CDYLIB_PLUGINS` are the same list,
 /// in the same order, and the workflow value is exactly the names joined by
-/// single spaces (what its steps word-split). The two files cannot share one
-/// list, so a plugin added to only one either ships without a local install
-/// script and e2e staging, or is staged locally and never released.
+/// single spaces, because its steps split it into words. The two files cannot
+/// share one list. A plugin added to only one of them either ships without a
+/// local install script and e2e staging, or is staged locally and never
+/// released.
 #[test]
 fn cdylib_plugins_match_devenv() {
     let devenv = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("devenv.nix"))
@@ -1720,7 +1711,8 @@ fn every_release_asset_has_an_uploader() {
         .filter_map(|id| job(&wf, &id))
         .flat_map(steps)
         .map(|s| field(s, "run"))
-        // Through `bash`: `build` has the repo from an artifact, without modes.
+        // The script has to run through `bash`: `build` gets the repo from an
+        // artifact, which does not keep the executable bit.
         .filter(|run| run.contains("bash scripts/release-upload.sh"))
         .collect();
     let all = uploads.join("\n");
@@ -1819,15 +1811,15 @@ fn a_partial_release_is_uploaded_to_again() {
         "{mark}"
     );
 
-    // What it wrote is what it looks for.
+    // The script finds the mark that it wrote.
     let (_, notes) = mark.split_once("--notes ").expect("the new text");
     let (passed, _, calls) = upload(Some(notes), &["heph"]);
     assert!(passed && calls.is_empty(), "{calls:?}");
 }
 
 /// The files of a complete release are pinned by their hashes, in manifests and
-/// in `plugins.lock`, and a build that is re-run has other bytes. GitHub gives
-/// a text back with `\r\n` if it was edited on the website.
+/// in `plugins.lock`, and a build that is re-run has other bytes. GitHub returns
+/// a release's text with `\r\n` if it was edited on the website.
 #[test]
 fn a_complete_release_is_never_changed() {
     for notes in [
@@ -1846,7 +1838,7 @@ fn a_complete_release_is_never_changed() {
     }
 }
 
-/// Not knowing whether the release is complete is no reason to replace files.
+/// A release that cannot be read may be complete, so its files stay.
 #[test]
 fn nothing_is_uploaded_when_the_release_cannot_be_read() {
     let (passed, log, calls) = upload(None, &["heph"]);
@@ -2252,9 +2244,9 @@ fn every_plugin_crate_tests_what_it_declares() {
 }
 
 /// Without the upload secret (a fork PR) publishing is skipped, not failed:
-/// `prerelease_create` reports `publish=false`, every upload step is
-/// conditional on it, and the token lives only in step-level env (accepted
-/// exemption E4).
+/// `prerelease_create` reports `publish=false`, and every upload step is
+/// conditional on it. The token is only in step-level env, never in the env of
+/// a job or of the workflow.
 #[test]
 fn publishing_is_skipped_not_failed_without_the_secret() {
     let wf = parsed();

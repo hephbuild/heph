@@ -1,11 +1,11 @@
-//! What each Go target carries that `list` can report without `get` — the one
-//! place both `list` and the spec builders read labels and driver names from.
+//! What each Go target carries that `list` can report without `get`. Both
+//! `list` and the spec builders read labels and driver names from here.
 //!
 //! `list` reports a target's labels, driver and `has_codegen` so a selector
-//! can decide without resolving the spec (which, for every Go target, means
-//! running its package's `_golist` first). The engine trusts a listed No, and
+//! can decide without resolving the spec. For every Go target, resolving means
+//! running its package's `_golist` first. The engine trusts a listed No, and
 //! `heph validate` holds every known field to the resolved spec and def. So a
-//! spec builder never spells a label or a driver inline — it takes it from
+//! spec builder never spells a label or a driver inline: it takes it from
 //! here, and [`facts`] answers from the same constants.
 
 use hplugin::provider::ListedFacts;
@@ -14,8 +14,8 @@ use hplugin::provider::ListedFacts;
 pub(crate) const BUILD: &[&str] = &["go-build"];
 /// The ordinary test runners, `test` and `xtest`.
 pub(crate) const TEST: &[&str] = &["test", "go-test"];
-/// The race runners. Deliberately *not* [`TEST`]: `label(test)` keeps meaning
-/// the ordinary suite, and a race build is several times slower.
+/// The race runners. *Not* [`TEST`] on purpose: `label(test)` selects the
+/// ordinary suite only, because a race build is several times slower.
 pub(crate) const TEST_RACE: &[&str] = &["test-race", "go-test-race"];
 /// The entrypoint families attached to a test binary's files (`test_run`,
 /// `test_file`, `test_debug`, `bench_run`, and their `x` twins). Not
@@ -69,9 +69,9 @@ pub(crate) struct ListContext {
     /// package's state chain, or `None` when the chain's `test` state does not
     /// parse (the entry then takes the resolve-the-spec path).
     pub(crate) test_driver: Option<&'static str>,
-    /// Whether the package gets the entrypoint families: its `test` state
-    /// parses and no runner applies to its tests, neither the state's nor the
-    /// plugin's, since an entrypoint refuses `runner` (example 8).
+    /// Whether the package gets the entrypoint families. Its `test` state must
+    /// parse, and no runner may apply to its tests, neither the state's nor the
+    /// plugin's, because an entrypoint refuses `runner`.
     pub(crate) entrypoint_families: bool,
 }
 
@@ -156,9 +156,9 @@ pub(crate) fn facts(name: &str, bare: bool, cx: ListContext) -> ListedFacts {
 mod tests {
     use super::*;
 
-    /// Each name's facts, pinned. No input to [`facts`] is the host's
-    /// `goos`/`goarch` — only the name, whether it is bare, and the
-    /// [`ListContext`] — so this table is what every host lists.
+    /// Each name's facts, pinned. The only inputs to [`facts`] are the name,
+    /// whether it is bare, and the [`ListContext`]. None is the host's
+    /// `goos`/`goarch`, so this table is what every host lists.
     #[test]
     fn go_listed_facts_host_independent() {
         type Row = (

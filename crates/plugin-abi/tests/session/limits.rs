@@ -1,5 +1,5 @@
-//! What a message may hold, at each limit and one above it, on the side that sends and on the one
-//! that gets it. The numbers themselves are `protocol/limits.txt`'.
+//! The limits on what a message may hold: at each limit and one above it, on the side that sends and
+//! on the side that receives. The numbers themselves are in `protocol/limits.txt`.
 
 use super::ops::artifact::op::{Read, Write};
 use super::ops::driver::op::Parse;
@@ -16,7 +16,7 @@ use plugin_abi::link::Connection;
 use plugin_abi::op::{Arrived as _, Remote as _, Starts as _};
 use std::sync::{Arc, Mutex};
 
-/// How much each op below sends, of the one thing that is limited.
+/// How much each op below sends of the thing that its limit is about.
 const AMOUNT: usize = 64;
 
 /// The other side's root, which serves `route`.
@@ -30,8 +30,9 @@ fn root(
     (connection, remote)
 }
 
-/// Runs `op` with a limit of exactly what it sends on both sides, and then with one less on each. It
-/// gets the caller's line and then the server's. What it fails with begins with these.
+/// Runs `op` with a limit of exactly what it sends on both sides, and then with one less on each side
+/// in turn. `op` gets the caller's line and then the server's. Its error must begin with `by_caller`
+/// or `by_server`, depending on which side has the lower limit.
 fn held_by_both_sides(
     limits: fn(usize) -> Limits,
     op: fn(&Line, &Line) -> anyhow::Result<()>,
@@ -49,7 +50,7 @@ fn held_by_both_sides(
 #[test]
 fn limits_of_the_bytes_of_a_message() {
     fn request(caller: &Line, server: &Line) -> anyhow::Result<()> {
-        // The rest are two tags and two lengths.
+        // The other 4 bytes are two tags and two lengths.
         let name = "x".repeat(AMOUNT - 4);
         let addr = pb::AddrView {
             name: Some(&name),
@@ -112,7 +113,7 @@ fn limits_of_a_raw_payload() {
     held_by_both_sides(limits, reply, ["the reply of artifact.read: "; 2]);
 }
 
-/// Every request of the toy names at most one object, so there the limit is one or none.
+/// Every request of the toy names at most one object, so for a request the limit is 1 or 0.
 #[test]
 fn limits_of_the_references_of_a_message() {
     fn request(caller: &Line, server: &Line) -> anyhow::Result<()> {
@@ -159,7 +160,7 @@ fn limits_of_the_references_of_a_message() {
     held_by_both_sides(of_reply, reply, ["the reply of plugin.create: "; 2]);
 }
 
-/// A chest in a chest, so many in all.
+/// `count` chests, each inside the next one.
 fn chests(count: usize) -> pb::CreateRequest {
     let chest = |inner| pb::Chest {
         inner,
@@ -173,7 +174,7 @@ fn chests(count: usize) -> pb::CreateRequest {
     }
 }
 
-/// It fails that one op, with a text that says why.
+/// A message that is nested too deep fails only its own op, with a text that says why.
 #[test]
 fn deep_value_is_an_error() {
     let (_open, remote) = root(&line(), &line(), |arrived| {
@@ -189,7 +190,8 @@ fn deep_value_is_an_error() {
     create(1).expect("the next one is served");
 }
 
-/// Only its reader finds out, and nobody waits for that.
+/// Only the reader finds that a one-way op is nested too deep. Nobody waits for an answer, so the
+/// reader counts it.
 #[test]
 fn deep_one_way_is_counted() {
     let receiving = line();
@@ -215,7 +217,7 @@ fn deep_one_way_is_counted() {
     assert_eq!(receiving.unserved(), 1);
 }
 
-/// A root that takes `artifact.write` and keeps where each payload lies and what is in it.
+/// The address and the content of each payload that [`writer`]'s root got with `artifact.write`.
 type Payloads = Arc<Mutex<Vec<(usize, Vec<u8>)>>>;
 
 fn writer(caller: &Line) -> (Connection, artifact::Handle, Payloads) {
@@ -231,7 +233,7 @@ fn writer(caller: &Line) -> (Connection, artifact::Handle, Payloads) {
     (open, artifact::Handle::new(remote), payloads)
 }
 
-/// Bytes that are no message, and that would be a broken one.
+/// A raw payload arrives without a copy and is not decoded: these bytes would be a broken message.
 #[test]
 fn raw_is_passed_through() {
     let (_open, content, payloads) = writer(&line());

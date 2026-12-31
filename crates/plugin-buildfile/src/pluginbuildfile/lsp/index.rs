@@ -1,5 +1,5 @@
 //! Per-document index the LSP builds while evaluating a BUILD buffer, and the
-//! shared state the proxy reads to enrich hover/completion responses.
+//! shared state the server reads to enrich hover/completion responses.
 //!
 //! Two things are indexed from a successful evaluation:
 //! - **declaring call → targets**: each target under its outermost call in
@@ -67,8 +67,8 @@ pub(crate) struct DocIndex {
 }
 
 impl DocIndex {
-    /// An index for a buffer that didn't evaluate — the user is mid-edit, or
-    /// the file has an error the engine rejects. No provenance, no docs.
+    /// An index for a buffer that didn't evaluate, because of an unfinished
+    /// edit or an error the engine rejects. No provenance, no docs.
     pub(crate) fn unevaluated(source: String) -> DocIndex {
         DocIndex {
             source,
@@ -128,7 +128,7 @@ impl DocIndex {
 }
 
 /// Render a hover doc for every top-level function binding in the evaluated
-/// module — `def`s in this file and functions pulled in via `load`. Non-function
+/// module: `def`s in this file and functions imported with `load`. Non-function
 /// bindings (constants, target addresses) are skipped.
 fn function_docs(result: &RunResult) -> HashMap<String, String> {
     use starlark::docs::{DocItem, DocMember};
@@ -150,7 +150,7 @@ fn function_docs(result: &RunResult) -> HashMap<String, String> {
 }
 
 /// The identifier (ASCII alphanumeric + `_`) under the 1-based `(line, col)` in
-/// `source`. Returns `None` when the cursor isn't on an identifier character —
+/// `source`. Returns `None` when the cursor isn't on an identifier character.
 /// Starlark identifiers are ASCII, so byte indexing is safe here.
 fn word_at(source: &str, line: u32, col: u32) -> Option<&str> {
     let line_str = source.lines().nth((line.checked_sub(1)?) as usize)?;
@@ -172,26 +172,27 @@ fn word_at(source: &str, line: u32, col: u32) -> Option<&str> {
 }
 
 /// State shared between the [`super::context::HephLspContext`] (writer) and the
-/// [`super::proxy`] (reader): the per-document indexes plus the engine handle the
-/// proxy uses to resolve driver schemas.
+/// [`super::server`] (reader): the per-document indexes plus the engine handle
+/// the server uses to resolve driver schemas.
 pub(crate) struct SharedState {
     pub engine: Arc<dyn LspEngine>,
-    /// Workspace root + BUILD-file patterns, so the proxy can resolve a loaded
+    /// Workspace root + BUILD-file patterns, so the server can resolve a loaded
     /// symbol's package directory and scan its files for the definition.
     pub root: std::path::PathBuf,
     pub patterns: Vec<glob::Pattern>,
     /// The `heph.core` builtin functions, for member completion/hover of that
     /// static namespace (which isn't in the plugin-function registry).
     pub core_members: Vec<crate::pluginbuildfile::run_file::CoreMember>,
-    /// Renders hover markdown for the `target` / `provider_state` builtins — the
+    /// Renders hover markdown for the `target` / `provider_state` builtins. The
     /// stock server only knows their raw `*args, **kwargs` prototype. Rendered
     /// per hover so the prototype can narrow to the driver/provider the call
     /// site names.
     pub builtin_hovers: crate::pluginbuildfile::run_file::BuiltinHovers,
-    /// Shared, so a reader takes a handle rather than copying the buffer and
-    /// its index out from under the lock.
+    /// Each index is in an `Arc`, so a reader takes a handle and does not copy
+    /// the buffer and its index while it holds the lock.
     docs: Mutex<HashMap<LspUri, Arc<DocIndex>>>,
-    /// The name sets of each document's last good parse (D3).
+    /// The name sets of each document's last good parse. They stay when a later
+    /// text does not parse.
     overlays: Mutex<HashMap<LspUri, Arc<super::site::Overlay>>>,
     /// The token array the loop just built for a document, handed to the
     /// parse it is about to run so the text is lexed once per edit. Present
@@ -230,7 +231,6 @@ impl SharedState {
         self.docs.lock().expect("docs lock").get(uri).cloned()
     }
 
-    /// Drop `uri`'s index: the document was closed.
     pub(crate) fn set_overlay(&self, uri: LspUri, overlay: super::site::Overlay) {
         self.overlays
             .lock()
@@ -256,6 +256,7 @@ impl SharedState {
             .cloned()
     }
 
+    /// Drop `uri`'s index and overlay: the document was closed.
     pub(crate) fn remove(&self, uri: &LspUri) {
         self.docs.lock().expect("docs lock").remove(uri);
         self.overlays.lock().expect("overlays lock").remove(uri);
@@ -361,7 +362,8 @@ for n in [\"x\", \"y\"]:
 
     #[test]
     fn def_hover_renders_signature_for_undocumented_function() {
-        // No docstring — the stock server gives no hover; we synthesize one.
+        // Without a docstring the stock server gives no hover, so the index
+        // renders one.
         let content = "def my_fn(a, b):\n    return a\n\nmy_fn(1, 2)\n";
         let index = index_for(content);
         // Hover the usage `my_fn(1, 2)` on line 4.
@@ -395,7 +397,7 @@ for n in [\"x\", \"y\"]:
             Some(&("//lib".to_string(), "GREETING".to_string()))
         );
         assert_eq!(m.get("x"), Some(&("//other".to_string(), "x".to_string())));
-        // A load split over lines, which the old line-by-line scan missed.
+        // A load split over lines, which a line-by-line scan would miss.
         assert_eq!(m.get("b"), Some(&("//multi".to_string(), "b".to_string())));
     }
 

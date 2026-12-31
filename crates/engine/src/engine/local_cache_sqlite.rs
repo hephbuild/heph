@@ -30,63 +30,57 @@ const WRITE_BATCH_MAX: usize = 64;
 
 /// How long `read_pool.get()` waits before giving up.
 ///
-/// Its job is to make exhaustion *diagnosable* rather than to prevent it: see
-/// [`read_pool_headroom`], which is a budget and not a guarantee. It stays
-/// generous because the alternative failure is worse — a shortage that would have
-/// cleared turns into a failed build.
+/// The timeout turns an exhausted pool into an error that can be diagnosed. It
+/// does not prevent exhaustion, and neither does [`read_pool_headroom`]. It is
+/// long because a short one would fail a build over a shortage that clears.
 const READ_POOL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long the schema check waits for its pooled read connection — see
+/// How long the schema check waits for its pooled read connection. See
 /// [`LocalCacheSQLite::check_schema`].
 const SCHEMA_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Read connections to keep beyond the streaming-read (pipe permit) budget, for
 /// the callers that take one with **no** permit.
 ///
-/// Sizing the pool at exactly the permit budget leaves zero headroom, and a
-/// streaming read holds its connection until the *consumer* drops the reader —
-/// so a burst of streaming reads can own every connection for an unbounded time
-/// while `exists`, `list_targets`, `list_target_entries`, `seekable_reader` and
-/// the SELECT phase of `reader` are still trying to acquire one. Those then
-/// block for [`READ_POOL_TIMEOUT`] on paths that are supposed to be a single
-/// indexed lookup.
+/// A streaming read holds its connection until the *consumer* drops the reader.
+/// Without headroom, a burst of streaming reads can own every connection for an
+/// unbounded time. `exists`, `list_targets`, `list_target_entries`,
+/// `seekable_reader` and the SELECT phase of `reader` then block for up to
+/// [`READ_POOL_TIMEOUT`], although most of them are a single indexed lookup.
 ///
-/// **A budget, not a proof.** The demand it covers is real threads — tokio
-/// workers, `hcore::blocking` jobs, rayon, and on Linux one FUSE session
-/// thread per core, each of which takes an unpermitted connection per `read` and
-/// per `copy_up` — and under simultaneous peak load from all of them the pool can
-/// still be exhausted. Two of the callers are not brief either: `list_targets`'
-/// producer holds its connection for a whole GC stream, and `seekable_reader`'s
-/// `OwnedBlob` holds one for the reader's lifetime.
+/// The headroom does not guarantee a free connection. The callers without a
+/// permit are tokio workers, `hcore::blocking` jobs, rayon, and on Linux one
+/// FUSE session thread per core, which takes a connection per `read` and per
+/// `copy_up`. If all of them peak at once, the pool can still be exhausted. Two
+/// callers also hold a connection for long: the producer of `list_targets` for
+/// a whole GC stream, and the `OwnedBlob` of `seekable_reader` for the lifetime
+/// of the reader.
 ///
-/// Derived from the pipe budget, so it tracks the parallelism the *caller* asked
-/// for (`2 * cfg.parallelism`) rather than what the machine happens to have —
-/// `--jobs 4` on a 64-core box should not size a pool for 64-way work. Capped
-/// because every connection carries `cache_size = -64000` and `mmap_size = 256
-/// MiB`, so this is not a free sum.
+/// It is derived from the pipe budget (`2 * cfg.parallelism`), so it follows the
+/// parallelism the *caller* asked for and not the size of the machine: `--jobs 4`
+/// on 64 cores does not need a pool for 64 jobs. It is capped because every
+/// connection has `cache_size = -64000` and `mmap_size = 256 MiB`.
 fn read_pool_headroom(pipe_limit: usize) -> usize {
     pipe_limit.clamp(16, 64)
 }
 
 /// Cap on the bytes one write transaction moves.
 ///
-/// Batching amortizes the commit, but the blob `io::copy` happens *inside* the
-/// transaction, so the batch's byte total is how long the single writer thread is
-/// unavailable — and every reader of a key in it, plus every reader of a key
-/// merely queued behind it, waits on `PendingSlot`'s untimed condvar for that
-/// whole time. Counted alone, 64 jobs is anywhere from a few KiB to the spill
-/// threshold times 64.
+/// The blob `io::copy` happens *inside* the transaction, so the bytes of a batch
+/// decide how long the single writer thread is busy. Every reader of a key in the
+/// batch, or of a key queued behind it, waits for that whole time on the condvar
+/// of `PendingSlot`, which has no timeout. [`WRITE_BATCH_MAX`] alone does not
+/// bound this: 64 jobs can be a few KiB or many MiB.
 ///
 /// Whichever limit is reached first ends the batch. A single job larger than this
-/// still goes on its own — one blob cannot be split across transactions — so this
-/// bounds the batching, not the blob.
+/// still goes alone, because one blob cannot be split across transactions.
 const WRITE_BATCH_MAX_BYTES: i64 = 32 * 1024 * 1024;
 
 type Key = (String, String, String);
 
 /// Bounds the streaming reads open at once, each of which holds a pooled
-/// connection until its reader drops. The "pipe" names (this, the permit,
-/// `with_pipe_limit`) are from when the streaming path copied through a pipe.
+/// connection until its reader drops. No pipe is involved, despite the name of
+/// this type, of the permit and of `with_pipe_limit`.
 struct PipeSemaphore {
     count: Mutex<usize>,
     condvar: Condvar,
@@ -102,13 +96,13 @@ impl PipeSemaphore {
 
     /// Blocks the calling thread until a permit is available.
     ///
-    /// **Contract:** callers must be on a thread that may block — a dedicated OS
-    /// thread (the sqlite writer thread, a `hcore::blocking` job, a rayon
-    /// worker) or a tokio worker that has handed off its core via
+    /// **Contract:** callers must be on a thread that may block. That is a
+    /// dedicated OS thread (the sqlite writer thread, a `hcore::blocking` job, a
+    /// rayon worker), or a tokio worker that has handed off its core via
     /// `tokio::task::block_in_place`. Calling this directly from a tokio task
-    /// parks the worker and can starve the runtime; so does
-    /// `hproc::process_supervisor::block_or_inline`, which on Linux *is* inline on
-    /// the worker — the cache write path goes through `hcore::blocking` instead.
+    /// parks the worker and can starve the runtime. So does
+    /// `hproc::process_supervisor::block_or_inline`, which on Linux runs inline
+    /// on the worker. The cache write path uses `hcore::blocking` instead.
     fn acquire(self: &Arc<Self>) -> PipePermit {
         let mut count = self.count.lock().expect("pipe semaphore mutex poisoned");
         while *count == 0 {
@@ -155,10 +149,9 @@ impl<R: io::Read> io::Read for GuardedReader<R> {
 /// One queued command's completion signal, waitable from either side of the
 /// async boundary.
 ///
-/// Both kinds of waiter are real: GC and the FUSE reader are on OS threads where
-/// parking is exactly right, while the engine's read path is a tokio task where
-/// parking is the bug. [`settle`](Self::settle) serves both out of one
-/// critical section.
+/// GC and the FUSE reader wait on OS threads, which may park. The read path of
+/// the engine is a tokio task, which must not. [`settle`](Self::settle) serves
+/// both in one critical section.
 struct PendingSlot {
     state: Mutex<SlotState>,
     cond: Condvar,
@@ -171,10 +164,8 @@ struct SlotState {
     lost: bool,
     /// Tasks awaiting this slot.
     ///
-    /// Raw wakers rather than a `tokio::sync::Notify`/`oneshot` so the slot
-    /// needs no runtime to exist: plain waker traffic works from any polling
-    /// context, costs nothing extra, and keeps this type free of assumptions
-    /// about who drives it.
+    /// Raw wakers and not a `tokio::sync::Notify` or `oneshot`, so the slot
+    /// makes no assumption about the runtime that polls it.
     wakers: Vec<Waker>,
 }
 
@@ -187,7 +178,7 @@ impl PendingSlot {
     }
 
     /// Park the calling thread until the command is settled, and say whether it
-    /// landed. For OS-thread callers only — see [`PendingSlot`].
+    /// landed. For OS-thread callers only; see [`PendingSlot`].
     fn wait(&self) -> bool {
         let mut state = self.state.lock().expect("pending slot mutex poisoned");
         while !state.done {
@@ -202,11 +193,9 @@ impl PendingSlot {
     /// Suspend the calling *task* until the command lands, leaving its worker
     /// free to poll everything else.
     ///
-    /// The wake-up is issued by the sqlite writer thread, off-runtime — plain
-    /// cross-thread waker traffic, which is trusted: the dropped-wake hazard
-    /// this wait used to insure with `hcore::blocking`'s backstop failed to
-    /// reproduce across ~40M wakes (`docs/CONCURRENCY_MEASUREMENTS.md` §2),
-    /// and the registry it armed no longer exists.
+    /// The sqlite writer thread, which is outside the runtime, issues the
+    /// wake-up. No timer guards against a lost wake-up: none was seen in about
+    /// 40M wakes (`docs/CONCURRENCY_MEASUREMENTS.md`).
     fn wait_async(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
         let slot = self.clone();
         poll_fn(move |cx| {
@@ -241,7 +230,7 @@ impl PendingSlot {
 
 #[derive(Default)]
 struct PendingTracker {
-    /// Key → the slot that will be the *last* to complete for that key.
+    /// For each key, the slot that will be the *last* to complete for that key.
     ///
     /// Upheld by [`register_and_send`](Self::register_and_send) holding this lock
     /// across the channel send, so map order is channel order and the writer
@@ -253,19 +242,19 @@ impl PendingTracker {
     /// Register a completion slot for `key` and queue the command it belongs to,
     /// in one critical section.
     ///
-    /// The lock spans the send because the tracker's whole contract is that the
-    /// slot a reader finds for a key is the last one to complete for it.
-    /// Registering and sending separately breaks that: two writers of one key
-    /// interleave as *A registers, B registers, B sends, A sends*, leaving the map
-    /// pointing at B's slot while the channel completes it first — the reader
-    /// wakes and reads bytes A is about to overwrite. The send is a push onto an
-    /// unbounded channel, so the critical section stays a pointer swap either way.
+    /// The lock spans the send because the slot a reader finds for a key must be
+    /// the last one to complete for it. If the two steps were separate, two
+    /// writers of one key could interleave as *A registers, B registers, B sends,
+    /// A sends*. The map would then hold B's slot, which completes first, and the
+    /// reader would wake and read bytes that A is about to overwrite. The send is
+    /// a push onto an unbounded channel, so it keeps the critical section short.
     ///
-    /// Registration deliberately happens here, at enqueue, and not when a writer
-    /// is *opened*: the window a reader can be made to wait for is the queue→commit
-    /// gap, which the writer thread bounds. Registering at open would stretch it
-    /// across the caller's whole streaming write — a remote blob's download and
-    /// gunzip, or a target's tar and compress — which nothing bounds.
+    /// Registration happens here, at enqueue, and not when a writer is *opened*.
+    /// A reader then waits only from enqueue to commit, which the writer thread
+    /// bounds. Registering at open would add the caller's whole streaming write,
+    /// which nothing bounds: the download and gunzip of a remote blob, or the tar
+    /// and compress of a target.
+    ///
     /// `None` when the writer thread is gone and nothing could be queued.
     fn register_and_send(
         &self,
@@ -281,13 +270,12 @@ impl PendingTracker {
             return Some(slot);
         }
         // The send fails only when the receiver is gone, i.e. the writer thread
-        // died — which also dropped every command still in the channel. So neither
-        // this slot nor the one it displaced will ever be completed by anyone.
-        // Clear the key and complete the displaced slot by hand, or a reader that
-        // already found it waits on a commit that is never coming: an OS thread
-        // parks forever, and a task hangs on a `PendingWrite` with no timeout and
-        // nothing to see. Our own slot was never published — the insert and this
-        // rollback are one critical section — so it needs no completion.
+        // died, which also dropped every command still in the channel. Nothing
+        // will complete this slot or the one it displaced. Clear the key and
+        // complete the displaced slot here. Otherwise a reader that already found
+        // it, on a thread or in a task, waits forever with no timeout. Our own
+        // slot needs no completion: the insert and this rollback are one critical
+        // section, so no reader saw it.
         m.remove(&key);
         drop(m);
         if let Some(previous) = superseded {
@@ -297,12 +285,10 @@ impl PendingTracker {
     }
 
     /// The in-flight slot for a key, for a caller that wants to await the commit
-    /// rather than park on it. `None` — the common case — means a probe of this
+    /// rather than park on it. `None`, the common case, means a probe of this
     /// key will not block.
     fn pending(&self, addr: &str, hashin: &str, name: &str) -> Option<Arc<PendingSlot>> {
         let m = self.map.lock().expect("pending tracker poisoned");
-        // Idle map short-circuits before the scan; the caller already paid for the
-        // formatted addr, which its own lookup needs either way.
         if m.is_empty() {
             return None;
         }
@@ -341,9 +327,9 @@ impl PendingTracker {
         m.values().cloned().collect()
     }
 
-    /// Map holds only in-flight writes/deletes (typically empty on the read hot
-    /// path), so a borrowed scan beats allocating an owned `Key` tuple purely to
-    /// call `get`.
+    /// The map holds only in-flight writes and deletes, and is usually empty on
+    /// the hot read path. A scan by reference is then cheaper than allocating an
+    /// owned `Key` to call `get`.
     fn find(
         m: &HashMap<Key, Arc<PendingSlot>>,
         addr: &str,
@@ -385,9 +371,9 @@ struct DeleteJob {
     slot: Arc<PendingSlot>,
 }
 
-/// A maintenance pass (see [`cache_db_space`]) for the writer thread, which runs
-/// it on its connection — the one every cache write goes through — and sends the
-/// outcome back on `reply`.
+/// A maintenance pass (see [`cache_db_space`]) for the writer thread. The thread
+/// runs it on its own connection, which every cache write goes through, and sends
+/// the outcome back on `reply`.
 struct MaintainJob {
     kind: MaintainKind,
     /// Polled at every chunk boundary; false abandons the pass there.
@@ -410,16 +396,14 @@ enum WriterCmd {
     Maintain(MaintainJob),
 }
 
-/// Test-only brake on the writer thread, held closed while a test observes the
-/// queued-but-uncommitted states.
+/// Test-only gate that stops the writer thread while a test observes the states
+/// between enqueue and commit.
 ///
-/// `Existence::Queued`, a superseded write and a queued delete all live in the
-/// window between enqueue and commit, which the writer thread closes in
-/// microseconds — racing it produces flaky tests that mostly assert nothing. The
-/// whole type and its call site are test-only (`cfg(test)` or the
-/// `test-support` feature, which `crates/e2e` reaches it through
-/// [`Engine::hold_local_cache_writes`](crate::engine::Engine::hold_local_cache_writes)),
-/// so production keeps the unbraked loop.
+/// `Existence::Queued`, a superseded write and a queued delete exist only in that
+/// window, which the writer thread closes in microseconds. A test that races it
+/// is flaky and mostly asserts nothing. `crates/e2e` reaches the gate with the
+/// `test-support` feature, through
+/// [`Engine::hold_local_cache_writes`](crate::engine::Engine::hold_local_cache_writes).
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub(crate) struct WriterGate {
@@ -450,22 +434,21 @@ impl WriterGate {
 /// The cache schema's version, stored in the database's `PRAGMA user_version`.
 ///
 /// A database at this version (or newer) has the tables and indexes below and
-/// its persistent settings (WAL; 8 KiB pages if it was created at this version)
-/// applied,
-/// so opening it runs no DDL: before this, every process re-ran the whole
-/// `CREATE … IF NOT EXISTS` batch, which parses the schema on a read-write
-/// connection on the startup path of every command. A database below it — a
-/// fresh file, or one written before the version existed (`0`) — is brought up
-/// by [`migrate_schema`], which is idempotent and serialized across processes.
+/// its persistent settings: WAL, and 8 KiB pages if it was created at this
+/// version. Opening it therefore runs no DDL. Without the version, every command
+/// would run the whole `CREATE … IF NOT EXISTS` batch at startup, on a read-write
+/// connection. [`migrate_schema`] brings up a database below this version: a new
+/// file, or one from a heph that wrote no version (`0`). It is idempotent, and a
+/// lock serializes it across processes.
 ///
-/// Bump it, and extend [`migrate_schema`], with any schema change. An older heph
-/// opening a newer database re-runs its own `IF NOT EXISTS` DDL unconditionally
-/// and never reads this value, so a bump does not lock older binaries out.
+/// Bump it, and extend [`migrate_schema`], with any schema change. A heph that
+/// wrote no version runs its own `IF NOT EXISTS` DDL on a newer database and
+/// never reads this value, so a bump does not lock older binaries out.
 ///
 /// - 1: `artifacts (addr, hashin, name, data)`.
 /// - 2: `artifacts.written_at`, nullable unix milliseconds: when this heph
-///   wrote the entry, what `max_age_local` measures (D27). An older heph's
-///   inserts name their columns and leave it NULL; so does a remote fill.
+///   wrote the entry, which is what `max_age_local` measures. An older heph's
+///   inserts name their columns and leave it NULL. So does a remote fill.
 const SCHEMA_VERSION: i64 = 2;
 
 /// The writer thread and the channel that feeds it, spawned on the first write.
@@ -480,21 +463,21 @@ struct Writer {
 /// The local SQLite cache.
 ///
 /// Nothing is opened at construction. The schema is checked (and, if needed,
-/// migrated) before the first connection of either kind; read connections are
-/// opened by the pool as reads need them; the read-write connection and its
-/// writer thread exist only once something is written. A command that reads
-/// the cache and writes nothing never opens a read-write connection, and so
-/// never pays the checkpoint-and-unlink a read-write connection's close costs.
+/// migrated) before the first connection of either kind. The pool opens read
+/// connections as reads need them. The read-write connection and its writer
+/// thread exist only once something is written. A command that writes nothing
+/// therefore never pays for the close of a read-write connection, which
+/// checkpoints the WAL and unlinks it.
 pub struct LocalCacheSQLite {
     db_path: PathBuf,
     /// The outcome of this process's one schema check (and migration, if one
-    /// was needed). A failure is latched as its rendered chain: every later
-    /// use returns the same error at once instead of re-running the check, its
-    /// lock wait and its pool retries on every read.
+    /// was needed). A failure is kept as its rendered chain, and every later
+    /// use returns it at once. Otherwise every read would run the check again,
+    /// with its lock wait and its pool retries.
     schema: std::sync::OnceLock<Result<(), String>>,
     read_pool: r2d2::Pool<SqliteConnectionManager>,
-    /// The writer, spawned by the first write; a failed spawn is latched like
-    /// [`Self::schema`].
+    /// The writer, spawned by the first write. A failed spawn is kept like a
+    /// failure of [`Self::schema`].
     writer: std::sync::OnceLock<Result<Writer, String>>,
     pending: Arc<PendingTracker>,
     pipe_sem: Arc<PipeSemaphore>,
@@ -615,13 +598,15 @@ impl LocalCacheSQLite {
     /// skips the conversion (and still vacuums, if the database is already
     /// `INCREMENTAL`) rather than failing the sweep.
     ///
-    /// The lock is held for the whole pass, the conversion's `VACUUM`
-    /// included, which rewrites the file and holds its write lock throughout:
-    /// another heph process using this home meanwhile waits — its schema check
-    /// on the migration lock (up to `MIGRATE_LOCK_TIMEOUT`, only for a database
-    /// it has to migrate), its cache writes on the write lock, which its writer
-    /// retries for up to [`WRITE_BUSY_RETRY_TOTAL`] in all before dropping the
-    /// batches still kept out.
+    /// The lock is held for the whole pass. That includes the `VACUUM` of the
+    /// conversion, which rewrites the file and holds its write lock throughout.
+    /// Another heph process that uses this home waits meanwhile:
+    ///
+    /// - Its schema check waits on the migration lock, for up to
+    ///   `MIGRATE_LOCK_TIMEOUT`, and only for a database it has to migrate.
+    /// - Its cache writes wait on the write lock. Its writer retries for up to
+    ///   [`WRITE_BUSY_RETRY_TOTAL`] in all, then drops the batches still kept
+    ///   out.
     pub(crate) fn compact_for_gc(
         &self,
         keep_going: Box<dyn Fn() -> bool + Send>,
@@ -654,9 +639,9 @@ impl LocalCacheSQLite {
     /// Resolve once every write queued before the call has committed.
     ///
     /// For a caller about to leave the process without the teardown that
-    /// would otherwise drain the writer — an entrypoint invocation, whose
-    /// freshly built deps must be cached when the tool exits (D43). Writes
-    /// queued after the call are not waited for. Awaits; never parks a worker.
+    /// otherwise drains the writer. An entrypoint invocation does this, and the
+    /// deps it just built must be cached when the tool exits. Writes queued
+    /// after the call are not waited for. Awaits; never parks a worker.
     pub(crate) async fn drain_queued_writes(&self) {
         for slot in self.pending.all() {
             slot.wait_async().await;
@@ -688,15 +673,15 @@ impl LocalCacheSQLite {
         names: &[&str],
         mut queued: impl FnMut(Arc<PendingSlot>),
     ) -> Result<()> {
-        // Nothing to delete opens no writer, as a loop of zero deletes would not.
+        // Without this, `writer_tx` would open the writer for nothing.
         if names.is_empty() {
             return Ok(());
         }
         let addr_key = Self::key(addr);
         let tx = self.writer_tx()?;
-        // A name repeated in one call is queued once: a second registration
-        // would supersede the first slot in the tracker, and only the slot the
-        // tracker holds is released if the writer thread dies.
+        // A name repeated in one call is queued once. A second registration
+        // would replace the first slot in the tracker, and if the writer thread
+        // dies, only the slot the tracker holds is released.
         let mut seen = HashSet::with_capacity(names.len());
         for &name in names {
             if !seen.insert(name) {
@@ -729,11 +714,10 @@ impl LocalCacheSQLite {
         )
     }
 
-    /// [`Self::with_pipe_limit`] with the pool knobs given rather than derived:
-    /// without the [`DEFAULT_MAX_CONCURRENT_PIPES`] floor a test can saturate the
-    /// pipe budget without writing 64 blobs, and with an explicit headroom and
-    /// timeout it can reach the exhaustion path in milliseconds instead of 30
-    /// seconds.
+    /// [`Self::with_pipe_limit`] with the pool settings given rather than derived.
+    /// There is no [`DEFAULT_MAX_CONCURRENT_PIPES`] floor, so a test can use up
+    /// the pipe budget without writing 64 blobs. With its own headroom and
+    /// timeout, it can exhaust the pool in milliseconds instead of 30 seconds.
     fn with_pool_config(
         db_path: PathBuf,
         inline_threshold: usize,
@@ -752,8 +736,8 @@ impl LocalCacheSQLite {
     }
 
     /// [`Self::with_pool_config`] whose read connections each take at least
-    /// `connect_delay` to open, standing in for a loaded machine where the
-    /// pool's helper thread is slow to get scheduled.
+    /// `connect_delay` to open. It simulates a loaded machine, where the pool's
+    /// helper thread is scheduled late.
     fn with_pool_config_and_connect_delay(
         db_path: PathBuf,
         inline_threshold: usize,
@@ -784,25 +768,24 @@ impl LocalCacheSQLite {
         // Its helper thread exits with the pool; see `hsqlite`.
         let read_pool = hsqlite::pool_builder()
             .max_size(read_pool_size)
-            // Zero, so building the pool opens nothing: a connection is opened
-            // by the first read that needs one (after the schema check), not at
-            // engine construction for every command whether it reads or not.
+            // Zero, so building the pool opens nothing. The first read that needs
+            // a connection opens it, after the schema check. A command that reads
+            // nothing opens none.
             .min_idle(Some(0))
-            // Once opened, a connection stays: with `min_idle` 0 the default
-            // 10-minute idle timeout would reap every idle connection, and the
-            // next read would have to open one again — the open that stalls for
-            // the whole connection timeout if the db file has gone since (see
+            // Once opened, a connection stays. With `min_idle` 0, the default
+            // 10-minute idle timeout would close every idle connection, and the
+            // next read would have to open one again. That open stalls for the
+            // whole connection timeout if the db file has gone since (see
             // `check_schema`).
             .idle_timeout(None)
-            // Explicit rather than inherited: this bound is load-bearing for the
-            // stall it converts into an error, and it should not move because
-            // r2d2 changed a default.
+            // Set even if it equals r2d2's default: this bound turns a stall into
+            // an error, and it must not move with that default.
             .connection_timeout(read_pool_timeout)
-            // Likewise pinned. It defaults to `true`, running `manager.is_valid()`
-            // on every checkout — free today only because `r2d2_sqlite`'s
-            // `is-valid` feature is off, so that call is `execute_batch("")`. One
-            // feature unification away it becomes a round trip per checkout, i.e.
-            // per FUSE read, from an unrelated crate.
+            // The default is `true`, which runs `manager.is_valid()` on every
+            // checkout. That call is `execute_batch("")`, and free, only while the
+            // `is-valid` feature of `r2d2_sqlite` is off. If an unrelated crate
+            // turned the feature on, every checkout, and so every FUSE read, would
+            // pay for a query.
             .test_on_check_out(false)
             .build(manager)
             .context("building sqlite read connection pool")?;
@@ -825,12 +808,13 @@ impl LocalCacheSQLite {
     }
 
     /// A handle that only reads the database at `db_path`, for a process that
-    /// is not building — an attached viewer reading an approval notice back.
-    /// It never creates, migrates or writes the database: one that is missing
-    /// or below [`SCHEMA_VERSION`] is unavailable, and every write errors.
+    /// is not building, such as an attached viewer that reads an approval notice
+    /// back. It never creates, migrates or writes the database. A database that
+    /// is missing or below [`SCHEMA_VERSION`] is unavailable, and every write
+    /// errors.
     ///
-    /// Every blob is read whole, inline: such a reader reads a few small blobs,
-    /// and has no use for the streaming path's permits.
+    /// Every blob is read whole, inline. Such a reader reads a few small blobs
+    /// and does not need the permits of the streaming path.
     pub(crate) fn open_read_only(db_path: PathBuf) -> Result<Self> {
         let mut cache = Self::with_pool_config(
             db_path,
@@ -849,17 +833,17 @@ impl LocalCacheSQLite {
         self
     }
 
-    /// The brake on this cache's writer thread. See [`WriterGate`]. It lives on
-    /// the cache rather than the writer, so it can be closed before the writer
-    /// thread is spawned by the first write.
+    /// The gate of this cache's writer thread. See [`WriterGate`]. It belongs to
+    /// the cache rather than the writer, so it can be closed before the first
+    /// write spawns the writer thread.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn writer_gate(&self) -> Arc<WriterGate> {
         Arc::clone(&self.gate)
     }
 
     /// Make sure the schema is at [`SCHEMA_VERSION`] before any connection
-    /// uses it. Once per process; free after the first call, and a failure is
-    /// returned again, at once, to every later caller (see [`Self::schema`]).
+    /// uses it. It runs once per process. Every later call returns the same
+    /// outcome at once, a failure included (see [`Self::schema`]).
     fn ensure_schema(&self) -> Result<()> {
         self.schema
             .get_or_init(|| self.check_schema().map_err(|e| format!("{e:#}")))
@@ -870,18 +854,19 @@ impl LocalCacheSQLite {
 
     /// The schema check behind [`Self::ensure_schema`].
     ///
-    /// It reads `user_version` on a pooled read connection — the one the first
-    /// read needed anyway — and only a database below the current version is
-    /// opened read-write for [`migrate_schema`]. A missing file goes straight
-    /// to the migration: a read-only open of it would fail. So does one the
-    /// check cannot read — the migration's read-write open then reports the
-    /// real error, and a database another process is creating at this moment
-    /// is waited for under the migration lock rather than failed.
+    /// It reads `user_version` on a pooled read connection, which the first read
+    /// needs anyway. Only a database below the current version is opened
+    /// read-write, for [`migrate_schema`]. A missing file goes straight to the
+    /// migration, because a read-only open of it would fail. So does a file the
+    /// check cannot read: the read-write open of the migration then reports the
+    /// real error. If another process is creating the database at this moment,
+    /// the migration waits for it under the migration lock.
     ///
-    /// The check's connection wait is [`SCHEMA_CHECK_TIMEOUT`], not the pool's:
-    /// nothing else holds a connection yet, so the only way to wait at all is
-    /// an open that fails, which r2d2 retries until the timeout — 30 s of
-    /// stall per process for a database it cannot open.
+    /// The check waits [`SCHEMA_CHECK_TIMEOUT`] for its connection, not the
+    /// timeout of the pool. Nothing else holds a connection yet, so a long wait
+    /// means an open that fails, which r2d2 retries until the timeout. With the
+    /// pool's timeout, each process would stall for 30 s on a database it cannot
+    /// open.
     fn check_schema(&self) -> Result<()> {
         let current = self.db_path.exists()
             && self
@@ -899,18 +884,17 @@ impl LocalCacheSQLite {
         if !current {
             migrate_schema(&self.db_path)?;
             // Leave one read connection idle in the pool, as the check above
-            // does for a database that was already current. Without it, the
-            // first read after the db file vanished (a cache dir removed
-            // mid-run, a test's tempdir dropped under a queued trim) has to
-            // open one, and r2d2 retries that failing open for the pool's full
-            // 30 s timeout. A held connection keeps reading the unlinked file,
-            // as the eager pool before lazy opening did.
+            // does for a database that is already current. The db file can vanish
+            // later: a cache dir removed mid-run, or a test's tempdir dropped
+            // under a queued trim. A held connection keeps reading the unlinked
+            // file. Without one, the next read has to open one, and r2d2 retries
+            // that failing open for the pool's full 30 s timeout.
             //
-            // This wait is the pool's, not `SCHEMA_CHECK_TIMEOUT`: the
-            // migration just opened this file, so an open that is still
-            // pending here is a slow one, not one that will fail. On a loaded
-            // CI runner the helper thread took longer than 500 ms to run it,
-            // and the whole cache was reported unavailable.
+            // This wait uses the timeout of the pool, not `SCHEMA_CHECK_TIMEOUT`.
+            // The migration just opened this file, so an open that is still
+            // pending here is slow, not failing. On a loaded CI runner the helper
+            // thread can take longer than 500 ms to run it, and the shorter
+            // timeout would then report the whole cache as unavailable.
             drop(
                 self.read_pool
                     .get()
@@ -932,8 +916,8 @@ impl LocalCacheSQLite {
     }
 
     /// [`Self::entry_writer`] recording `written_at` rather than the clock at
-    /// commit ([`LocalCache::writer_at`]): a copy's source stamp, or NULL for
-    /// a remote fill, which `max_age_local` reads as expired (D27).
+    /// commit ([`LocalCache::writer_at`]). A copy passes the stamp of its source.
+    /// A remote fill passes NULL, which `max_age_local` reads as expired.
     pub(crate) fn entry_writer_at(
         &self,
         addr: &Addr,
@@ -953,10 +937,9 @@ impl LocalCacheSQLite {
     ) -> Result<Box<SqliteCacheWriter>> {
         // No pending registration here: the key becomes pending when the finished
         // spool is *queued*, in `SqliteCacheWriter::commit`. Registering at open
-        // would make every reader of the key wait out the caller's whole
-        // streaming write — see `PendingTracker::register_and_send`. A writer
-        // dropped without commit therefore strands no waiter: nothing was ever
-        // registered for it.
+        // would make every reader of the key wait for the caller's whole
+        // streaming write (see `PendingTracker::register_and_send`). It also means
+        // that a writer dropped without commit leaves no reader waiting.
         Ok(Box::new(SqliteCacheWriter {
             writer_tx: self.writer_tx()?.clone(),
             pending: self.pending.clone(),
@@ -967,8 +950,8 @@ impl LocalCacheSQLite {
         }))
     }
 
-    /// The committed entry's bytes and `written_at`, in one statement — one
-    /// read snapshot, so both are of the same write. `None` when absent.
+    /// The committed entry's bytes and `written_at`. One statement is one read
+    /// snapshot, so both are of the same write. `None` when absent.
     fn read_stamped_committed(
         &self,
         addr_key: &str,
@@ -1076,10 +1059,9 @@ impl LocalCacheSQLite {
 
     /// A pooled read connection.
     ///
-    /// Failure here is the connection timeout elapsing far more often than sqlite
-    /// being broken, and the two have nothing in common to investigate — so the
-    /// message names the pool rather than the query. r2d2's own error is kept as
-    /// the source, which is what distinguishes "waited and nothing freed up" from
+    /// A failure here is usually the connection timeout and rarely a broken
+    /// sqlite, so the message names the pool rather than the query. The error of
+    /// r2d2 is kept as the source: it tells "no connection became free" from
     /// "could not open a connection at all".
     fn read_conn(&self) -> Result<r2d2::PooledConnection<SqliteConnectionManager>> {
         self.ensure_schema()?;
@@ -1125,7 +1107,8 @@ impl Drop for LocalCacheSQLite {
             // Close the channel so the writer thread observes a Disconnected,
             // finishes its queue and exits cleanly.
             drop(tx);
-            // If join fails (panic in bg thread), there's nothing useful to do here.
+            // The join fails only if the writer thread panicked, and there is
+            // nothing useful to do about that here.
             drop(handle.join());
         }
     }
@@ -1137,13 +1120,14 @@ impl Drop for LocalCacheSQLite {
 /// Safe against other processes doing the same at the same moment. Migrators
 /// serialize on an exclusive `flock` of `<db>-migrate.lock` (waiting at most
 /// [`MIGRATE_LOCK_TIMEOUT`](hwalk::migrate_lock::MIGRATE_LOCK_TIMEOUT)) and re-read the
-/// version under it, so only the first one does any work. The lock is not
-/// belt-and-braces: switching a database to WAL takes its exclusive lock
-/// *without* consulting the busy handler, so two processes creating the same
-/// fresh database used to fail one of them with "database is locked" — under
-/// the old open-time DDL just as much as here. The DDL and the version stamp
-/// still commit in one `BEGIN IMMEDIATE` transaction, so a migrator from an
-/// older heph (which takes no lock) can only ever find the objects present.
+/// version under it, so only the first one does any work. The `flock` is
+/// necessary: switching a database to WAL takes sqlite's exclusive lock
+/// *without* consulting the busy handler. If two processes created the same new
+/// database without the `flock`, one could fail with "database is locked".
+///
+/// The DDL and the version stamp commit in one `BEGIN IMMEDIATE` transaction.
+/// An older heph, which takes no `flock`, therefore finds all of the objects or
+/// none.
 fn migrate_schema(db_path: &std::path::Path) -> Result<()> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)
@@ -1164,28 +1148,27 @@ fn migrate_schema(db_path: &std::path::Path) -> Result<()> {
         // Another process migrated while this one waited for the lock.
         return Ok(());
     }
-    // Outside the transaction: none can change inside one. All persist in the
-    // file, and the order is load-bearing: the page size and auto-vacuum only
-    // take effect on a database whose header is not written yet, and switching
-    // to WAL writes it — WAL first left every database at the 4 KiB default
-    // and auto-vacuum NONE, which is what every pre-versioning database has.
-    // On such a database (version 0, already WAL) the page size is a silent
-    // no-op, which is harmless: it is a per-file setting every sqlite reads.
+    // These pragmas cannot change inside a transaction, so they run outside it.
+    // All persist in the file, and WAL must come last. The page size and
+    // auto-vacuum only take effect while the header is not written yet, and
+    // switching to WAL writes it. An older heph switched to WAL first, so its
+    // databases (version 0) have the 4 KiB default and auto-vacuum NONE. On
+    // those the page size is a silent no-op, which is harmless: it is a setting
+    // of the file, which every sqlite reads.
     //
-    // `auto_vacuum = INCREMENTAL` only on a database with no tables yet: there
-    // it is free, and it lets the end-of-request reclaim return free pages to
-    // the filesystem (`cache_db_space`). An existing NONE database stays NONE
-    // on open — switching it takes a full `VACUUM`, a rewrite of the whole file
-    // that no open may stall on; `heph tool gc` does it when the disk has room.
-    // The mode lives in the header, so an older heph opens either kind.
+    // `auto_vacuum = INCREMENTAL` is set only on a database with no tables yet.
+    // There it is free, and it lets the end-of-request reclaim return free pages
+    // to the filesystem (`cache_db_space`). An existing NONE database stays NONE
+    // on open: switching it takes a full `VACUUM`, which rewrites the whole file,
+    // and no open may stall on that. `heph tool gc` does it when the disk has
+    // room. The mode is stored in the header, so an older heph opens either kind.
     let fresh: bool = conn
         .query_row("SELECT count(*) = 0 FROM sqlite_master", [], |row| {
             row.get(0)
         })
         .context("reading sqlite cache schema")?;
-    //
-    // Page size first: `auto_vacuum` ahead of it fixed the page size at the
-    // 4 KiB default (pinned by `a_fresh_database_gets_its_persistent_pragmas`).
+    // Page size first: with `auto_vacuum` ahead of it, the page size stays at the
+    // 4 KiB default.
     conn.execute_batch(if fresh {
         "PRAGMA page_size = 8192;
          PRAGMA auto_vacuum = INCREMENTAL;
@@ -1196,9 +1179,10 @@ fn migrate_schema(db_path: &std::path::Path) -> Result<()> {
     })
     .context("setting sqlite cache persistent pragmas")?;
     // One `BEGIN IMMEDIATE` for the DDL and the version stamp. `ALTER TABLE ADD
-    // COLUMN` has no `IF NOT EXISTS`, so v1 → v2 asks `table_info` inside the
-    // transaction: an older heph (which takes no migration lock) may have
-    // created the table, and a migrator that lost a race finds the column.
+    // COLUMN` has no `IF NOT EXISTS`, so the step from version 1 to 2 asks
+    // `table_info` inside the transaction. An older heph, which takes no migration
+    // lock, may have created the table without the column, and a migrator that
+    // lost a race finds the column there.
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .context("starting the sqlite cache schema migration")?;
@@ -1247,11 +1231,9 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
 /// Releases every slot still registered when the writer thread goes away, so that
 /// a reader waiting on one falls through to the DB and observes NotFound.
 ///
-/// A panic anywhere in [`writer_loop`] used to leave the whole map registered
-/// forever. That parked an OS thread — visible in a stack dump — but now an
-/// awaiting task would hang on a `PendingWrite` that never resolves, with no
-/// timeout, no error and nothing to see. Draining on unwind turns a silent hang
-/// back into a cache miss.
+/// Without this, a panic in [`writer_loop`] would leave the whole map registered.
+/// A task awaiting a `PendingWrite` would then hang forever, with no timeout and
+/// no error. Draining on unwind turns that hang into a cache miss.
 struct DrainOnExit<'a>(&'a PendingTracker);
 
 impl Drop for DrainOnExit<'_> {
@@ -1272,8 +1254,8 @@ impl Drop for DrainOnExit<'_> {
     }
 }
 
-/// Bytes a command will move inside the transaction. A delete moves none — it is
-/// one indexed `DELETE`, and batching those freely is the point.
+/// Bytes a command will move inside the transaction. A delete is one indexed
+/// `DELETE` and moves none, so only [`WRITE_BATCH_MAX`] limits a batch of them.
 fn write_bytes(cmd: &WriterCmd) -> i64 {
     match cmd {
         WriterCmd::Write(job) => job.size,
@@ -1282,9 +1264,9 @@ fn write_bytes(cmd: &WriterCmd) -> i64 {
 }
 
 /// Take `first` plus whatever is already queued, up to [`WRITE_BATCH_MAX`] jobs
-/// or [`WRITE_BATCH_MAX_BYTES`] of blob data — whichever comes first. A
-/// maintenance job met on the way ends the batch and goes onto `maintenance`
-/// instead: it is not a write, and the writes queued after it wait for it.
+/// or [`WRITE_BATCH_MAX_BYTES`] of blob data, whichever comes first. A
+/// maintenance job is not a write: it ends the batch and goes onto `maintenance`,
+/// and the writes queued after it wait for it.
 fn collect_batch(
     first: WriterCmd,
     rx: &mpsc::Receiver<WriterCmd>,
@@ -1294,7 +1276,7 @@ fn collect_batch(
     let mut batch_bytes = write_bytes(&first);
     batch.push(first);
     // The byte check is *before* the `try_recv`, so a first job that is already
-    // over the cap goes alone rather than dragging a second one in with it.
+    // over the cap goes alone.
     while batch.len() < WRITE_BATCH_MAX && batch_bytes < WRITE_BATCH_MAX_BYTES {
         match rx.try_recv() {
             Ok(WriterCmd::Maintain(job)) => {
@@ -1351,12 +1333,14 @@ fn writer_loop(conn: &mut Connection, env: &WriterEnv<'_>) {
 }
 
 /// How long the writer keeps retrying while another process's write lock
-/// keeps its batches out (`SQLITE_BUSY` after the connection's busy timeout),
-/// counted from the first refusal since the last commit — across batches, not
-/// per batch. Long enough to outlast another process's `heph tool gc`
-/// converting a large `cache.db`, whose `VACUUM` holds the write lock for the
-/// whole rewrite; bounded so a stuck holder (a suspended gc, say) cannot park
-/// the writer, every reader of a queued key, and the owner's exit, forever.
+/// keeps its batches out (`SQLITE_BUSY` after the connection's busy timeout).
+/// It is counted across batches, from the first refusal since the last commit.
+///
+/// It is long enough to outlast a `heph tool gc` in another process that converts
+/// a large `cache.db`: its `VACUUM` holds the write lock for the whole rewrite.
+/// It is bounded because the holder can be stuck, e.g. a suspended gc. That must
+/// not block the writer, every reader of a queued key, and the exit of the
+/// process forever.
 pub(crate) const WRITE_BUSY_RETRY_TOTAL: Duration = Duration::from_secs(5 * 60);
 /// The longest pause between two attempts of a kept-out batch.
 const WRITE_BUSY_BACKOFF_MAX: Duration = Duration::from_secs(2);
@@ -1364,30 +1348,30 @@ const WRITE_BUSY_BACKOFF_MAX: Duration = Duration::from_secs(2);
 /// Whether `e` is sqlite reporting another connection's lock.
 ///
 /// `SQLITE_BUSY` only. Without shared-cache mode, which heph never enables,
-/// `SQLITE_LOCKED` is a conflict inside this one connection (a statement still
-/// reading a table being dropped, say): no other process releases it, so
-/// retrying it would only wait out the deadline.
+/// `SQLITE_LOCKED` is a conflict inside this one connection, e.g. a statement
+/// that still reads a table being dropped. No other process releases it, so
+/// retrying would only use up the deadline.
 fn is_busy(e: &anyhow::Error) -> bool {
     e.chain()
         .filter_map(|c| c.downcast_ref::<rusqlite::Error>())
         .any(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy))
 }
 
-/// [`process_batch`], retried while another process's write lock keeps it
-/// out, until the cache is `closing` (dropped: it must not hang its owner's
-/// exit) or the lock has kept the writer out for [`WriterEnv::busy_retry_total`].
+/// [`process_batch`], retried while another process's write lock keeps it out.
+/// It gives up once the lock has kept the writer out for
+/// [`WriterEnv::busy_retry_total`], or when the cache is `closing`: a dropped
+/// cache must not hang the exit of its owner.
 ///
-/// The deadline is the writer's, not the batch's: it starts at the first
+/// The deadline belongs to the writer, not to the batch. It starts at the first
 /// refusal since the last commit ([`WriterEnv::busy_since`]) and only a commit
-/// resets it. Once it has passed, each later batch gets a single attempt — one
-/// busy timeout — until one commits, so a lock that is never released costs
-/// the whole queue the deadline plus one busy timeout per batch, not the
-/// deadline per batch.
+/// resets it. Once it has passed, each later batch gets a single attempt, of one
+/// busy timeout, until one commits. A lock that is never released therefore
+/// costs the whole queue one deadline plus one busy timeout per batch.
 ///
-/// A failed attempt rolled back, so the next one starts from nothing; each
-/// attempt waits out the busy timeout itself, the pause between two only
-/// spaces them. A batch that is given up on is lost: normally a miss, but see
-/// the module docs of `cache_db_space` for when it is not.
+/// A failed attempt rolled back, so the next one starts from nothing. Each
+/// attempt waits for the busy timeout itself; the pause only spaces them. A batch
+/// that is given up on is lost. That is normally a cache miss, but see the module
+/// docs of `cache_db_space` for when it is not.
 fn commit_with_retry(
     conn: &mut Connection,
     batch: &mut [WriterCmd],
@@ -1450,10 +1434,9 @@ fn write_batch(
         tracing::error!(error = %format!("{e:#}"), "sqlite cache writer: batch failed");
     }
 
-    // Whether the batch succeeded or not, the pending slots must be released so that
-    // readers don't hang. On failure the readers will simply observe NotFound from the
-    // DB, which is the correct behavior for a write that didn't land; a delete that
-    // didn't is an error to whoever waits for it.
+    // The pending slots are released even when the batch failed, or their readers
+    // would hang. After a failed write a reader finds NotFound in the DB, which is
+    // correct. A failed delete is an error to whoever waits for it.
     let landed = committed.is_ok();
     for cmd in &batch {
         match cmd {
@@ -1465,8 +1448,8 @@ fn write_batch(
 }
 
 /// Run one maintenance pass, committing the writes queued meanwhile between
-/// its chunks, so a vacuum delays a cache write by at most one chunk. A failure
-/// is the requester's to report; it never touches the write path.
+/// its chunks, so a vacuum delays a cache write by at most one chunk. The
+/// requester reports a failure, which never affects the write path.
 fn run_maintenance(
     conn: &mut Connection,
     env: &WriterEnv<'_>,
@@ -1600,10 +1583,10 @@ impl LocalCache for LocalCacheSQLite {
             });
         }
 
-        // Release the lookup's connection before acquiring semaphore + a fresh
-        // pipe connection, which looks the key up again: a rowid is only good
-        // inside the snapshot it was read in (see `open_blob`), and the key may
-        // be gone by now — a miss, then.
+        // Release the lookup's connection before acquiring the semaphore and
+        // another connection. The key is then looked up again, because a rowid is
+        // only valid inside the snapshot it was read in (see `open_blob`). If the
+        // key is gone by then, that is a miss.
         drop(blob);
         drop(conn);
 
@@ -1613,9 +1596,9 @@ impl LocalCache for LocalCacheSQLite {
         let blob = OwnedBlob::new(self.read_conn()?, &addr_key, hashin, name)?;
         let size = blob.len() as u64;
 
-        // The consumer reads the blob directly; the blob and its connection go
-        // back to the pool when the reader drops, then the permit is released.
-        // A read error reaches the consumer as one.
+        // The consumer reads the blob directly, and gets a read error as one. When
+        // the reader drops, the connection goes back to the pool, and then the
+        // permit is released.
         Ok(SizedReader {
             size,
             reader: Box::new(GuardedReader {
@@ -1626,9 +1609,10 @@ impl LocalCache for LocalCacheSQLite {
         })
     }
 
-    /// A blob that [`reader`](Self::reader) reads inline, without the rest that it may wait for: the
-    /// schema check, the commit of a queued write of the key, and a connection (one that is idle, or
-    /// none: opening one is up to the pool's helper thread).
+    /// A blob that [`reader`](Self::reader) reads inline. `None` if there is no such blob,
+    /// or if the read would have to wait: for the schema check, for the commit of a queued
+    /// write of the key, or for a connection. Only an idle connection is taken, because the
+    /// pool's helper thread opens new ones.
     fn read_now(&self, addr: &Addr, hashin: &str, name: &str) -> Option<Arc<[u8]>> {
         self.schema.get()?.as_ref().ok()?;
         let addr_key = Self::key(addr);
@@ -1672,14 +1656,13 @@ impl LocalCache for LocalCacheSQLite {
     }
 
     fn existence(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Existence> {
-        // Report the queue rather than wait on it — deliberately *not*
-        // `self.exists`, whose `wait_if_pending` would park on a slot registered
-        // after the check below and put the caller's thread right back on the
-        // condvar this method exists to avoid.
+        // Report the queue rather than wait on it. Do not call `self.exists` here:
+        // its `wait_if_pending` would park the thread on a slot registered after
+        // the check below.
         //
-        // Nothing here blocks: a write landing between the check and the SELECT
-        // simply isn't seen, and "absent" is a legitimate answer for a reader with
-        // no happens-before against a concurrent write.
+        // A write queued between the check and the SELECT is not seen. "Absent" is
+        // a correct answer then, because nothing orders this reader after that
+        // write.
         let addr_key = Self::key(addr);
         if let Some(slot) = self.pending.pending(&addr_key, hashin, name) {
             return Ok(Existence::Queued(PendingWrite::new(slot.wait_async())));
@@ -1690,14 +1673,14 @@ impl LocalCache for LocalCacheSQLite {
     }
 
     fn exists_committed(&self, addr: &Addr, hashin: &str, name: &str) -> Result<bool> {
-        // The inherent `exists_committed` is exactly this method's contract: one
-        // indexed point lookup, no `wait_if_pending`.
+        // The inherent method of the same name: one indexed point lookup, no
+        // `wait_if_pending`.
         Self::exists_committed(self, &Self::key(addr), hashin, name)
     }
 
-    /// One point lookup of `length(data)`, rather than the default's `reader`,
-    /// which takes a streaming permit and a second connection for a large blob
-    /// only to drop them.
+    /// One point lookup of `length(data)`. The default implementation opens a
+    /// `reader`, which takes a streaming permit and a second connection for a
+    /// large blob.
     fn stored_size(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Option<u64>> {
         let addr_key = Self::key(addr);
         self.pending.wait_if_pending(&addr_key, hashin, name);
@@ -1718,11 +1701,10 @@ impl LocalCache for LocalCacheSQLite {
     }
 
     fn list_targets(&self) -> Result<TargetStream> {
-        // Stream distinct addrs over a bounded channel: the producer holds one
-        // pooled connection and a `SELECT DISTINCT addr` cursor on a dedicated
-        // thread, the consumer pulls one addr at a time. Bounded so a slow
-        // consumer (GC locking/resolving each target) applies backpressure
-        // instead of buffering every target in memory.
+        // Stream distinct addrs over a channel. The producer holds one pooled
+        // connection and a `SELECT DISTINCT addr` cursor on a dedicated thread.
+        // The channel is bounded, so a slow consumer (GC locks and resolves each
+        // target) slows the producer instead of buffering every target in memory.
         let conn = self.read_conn()?;
         let (tx, rx) = mpsc::sync_channel::<Result<String>>(256);
         // Dedicated thread (not rayon) so a saturated rayon pool can't starve
@@ -1790,11 +1772,10 @@ impl LocalCache for LocalCacheSQLite {
                 WriterCmd::Delete(DeleteJob { key, slot })
             })
             .context("queueing a cache delete: sqlite writer thread is gone")?;
-        // A delete must have landed before the caller moves on — GC counts freed
-        // bytes against it — so this waits rather than reporting the queue like
-        // `existence` does. That makes `delete` a thread-parking call by contract:
-        // its callers (`gc_entry`, `SpillWriter::spill`) must be on the blocking
-        // pool or a dedicated OS thread, never on a runtime worker.
+        // A delete must have landed before the caller continues, because GC counts
+        // the bytes it freed. So this waits, and `delete` parks its thread by
+        // contract: its callers (`gc_entry`, `SpillWriter::spill`) must be on the
+        // blocking pool or a dedicated OS thread, never on a runtime worker.
         anyhow::ensure!(
             slot.wait(),
             "the cache could not commit the delete of {name}"
@@ -1802,7 +1783,7 @@ impl LocalCache for LocalCacheSQLite {
         Ok(())
     }
 
-    /// Queue every delete, then wait on them all: the writer thread drains
+    /// Queue every delete, then wait on them all. The writer thread drains
     /// them into one batch, so a revision costs one commit instead of one per
     /// artifact. An error when any did not commit. Parks the thread, like
     /// [`delete`](Self::delete).
@@ -1810,8 +1791,7 @@ impl LocalCache for LocalCacheSQLite {
         let mut slots = Vec::with_capacity(names.len());
         let queued = self.queue_deletes(addr, hashin, names, |slot| slots.push(slot));
         // Waited on even when a later send failed, so whatever was queued has
-        // settled before the caller sees the error — as with one delete at a
-        // time, where the deletes before the failing one had landed.
+        // settled before the caller sees the error.
         let lost = slots.iter().filter(|slot| !slot.wait()).count();
         queued?;
         anyhow::ensure!(
@@ -1847,20 +1827,20 @@ impl LocalCache for LocalCacheSQLite {
 /// Look up a key's row and open its blob, both in one read snapshot.
 /// [`NotFoundError`] when the key has no row.
 ///
-/// A rowid names a row only inside the snapshot it was read in. Opened by
-/// rowid in a later transaction, the blob could be another key's: another
-/// process deleting the row and inserting a different key that reuses the
-/// rowid, or a `VACUUM` renumbering the rows of a table with no `INTEGER
-/// PRIMARY KEY` (as `artifacts` has none), would serve that key's bytes as
-/// this one's — a wrong cache hit.
+/// A rowid names a row only inside the snapshot it was read in. In a later
+/// transaction the same rowid can belong to another key, and the blob would be a
+/// wrong cache hit. This happens in two ways:
+///
+/// - Another process deletes the row, and inserts a different key that reuses
+///   the rowid.
+/// - A `VACUUM` renumbers the rows, because `artifacts` has no `INTEGER PRIMARY
+///   KEY`.
 ///
 /// So the lookup's cursor is kept open, its statement unreset, until the blob
-/// is open. A connection's read transaction — and with it, in WAL mode, its
-/// snapshot — lasts while any of its statements is active, so the lookup and
-/// the open see one snapshot; once open, the blob is that active statement,
-/// and every read through it sees the same snapshot until it is dropped.
-/// `a_blob_opened_under_the_lookup_cursor_reads_the_lookups_snapshot` pins
-/// this down.
+/// is open. The read transaction of a connection, and with it its snapshot in
+/// WAL mode, lasts while any of its statements is active. The lookup and the open
+/// therefore see one snapshot. Once open, the blob is that active statement, and
+/// every read through it sees the same snapshot until it is dropped.
 fn open_blob<'c>(
     conn: &'c Connection,
     addr_key: &str,
@@ -1914,24 +1894,23 @@ fn after_rowid_lookup(row_id: i64) {
 /// borrow to `'static` to store the two together. Two things make it sound, and
 /// **both** are required:
 ///
-/// 1. *Drop order* — `blob` is declared before `_conn`, and Rust drops fields in
+/// 1. *Drop order*: `blob` is declared before `_conn`, and Rust drops fields in
 ///    declaration order, so the blob is finalized while its connection is alive.
-/// 2. *A stable address* — the connection is behind a `Box`, so the
+/// 2. *A stable address*: the connection is behind a `Box`, so the
 ///    `&Connection` the blob captured stays valid when this struct is moved.
 ///
-/// The `Box` is the subtle one and is **not** an allocation to optimize away.
-/// [`r2d2::PooledConnection`] stores its `Connection` inline, so without the
-/// indirection the borrow would be taken from a local that is then *moved* into
-/// the returned struct (and moved again by every `Box::new`/return after it),
-/// leaving the blob pointing at a dead stack slot. Reads then go through a
-/// dangling pointer, which surfaces as sqlite's `RefCell` appearing already
-/// mutably borrowed — a panic inside `Blob::read`, followed by a second panic in
-/// this struct's own drop, i.e. a non-unwinding abort of the whole process.
-/// Boxing first is what makes the address the blob captured outlive the moves.
+/// Do **not** optimize the `Box` away. [`r2d2::PooledConnection`] stores its
+/// `Connection` inline. Without the `Box`, the borrow would be taken from a local
+/// that is then *moved* into the returned struct, and moved again by every
+/// `Box::new` and return after it. The blob would point at a dead stack slot, and
+/// reads would go through a dangling pointer. The symptom is that the `RefCell`
+/// of the connection looks already mutably borrowed: `Blob::read` panics, then
+/// the drop of this struct panics too, which aborts the whole process. With the
+/// `Box`, the address that the blob captured outlives the moves.
 struct OwnedBlob {
     blob: rusqlite::blob::Blob<'static>,
-    /// Boxed for address stability — see the type doc. Never dereferenced here;
-    /// it exists to keep the connection alive and pinned for `blob`.
+    /// Boxed for a stable address; see the type doc. Never dereferenced here:
+    /// it keeps the connection alive and in place for `blob`.
     _conn: Box<r2d2::PooledConnection<SqliteConnectionManager>>,
 }
 
@@ -2034,16 +2013,17 @@ impl EntryWriter for SqliteCacheWriter {
             )
         })?;
 
-        // Stamped at enqueue, not at the batch commit: the entry was complete
-        // now, and a batch held back by another process's lock must not make
-        // it read younger.
+        // Stamped at enqueue, not at the batch commit. The entry is complete
+        // here, and it must not look younger because another process's lock
+        // delayed the batch.
         let written_at_ms = match &self.stamp {
             Stamp::Now(clock) => Some(clock.now_ms()),
             Stamp::At(at) => *at,
         };
-        // The key becomes pending here, at enqueue — see `writer` for why not at
-        // open. From this point `exists`/`reader` wait for the writer thread's
-        // batch commit rather than answering from stale committed state.
+        // The key becomes pending here, at enqueue, and not at open (see
+        // `PendingTracker::register_and_send`). From this point `exists` and
+        // `reader` wait for the writer thread's batch commit rather than answering
+        // from stale committed state.
         self.pending
             .register_and_send(&self.writer_tx, key, move |key, slot| {
                 WriterCmd::Write(WriteJob {
@@ -2054,9 +2034,8 @@ impl EntryWriter for SqliteCacheWriter {
                     slot,
                 })
             })
-            // The registration was rolled back inside `register_and_send`, so
-            // readers fall through to the DB and observe NotFound rather than
-            // waiting for a commit that will never come.
+            // `register_and_send` rolled the registration back, so readers go to
+            // the DB and find NotFound instead of waiting forever.
             .context("queueing a cache write: sqlite writer thread is gone")?;
         Ok(())
     }
@@ -2066,9 +2045,9 @@ impl SqliteCacheWriter {
     /// Abandon the entry, as a drop would, but hand back the bytes written so
     /// far, rewound to the first one. Nothing reaches the cache.
     ///
-    /// So the spill cache can move a staged prefix to its FS store without a
-    /// round trip through sqlite. Nothing is queued and nothing was registered
-    /// (that happens in `commit`), so no reader of the key waits on it.
+    /// The spill cache uses this to move a staged prefix to its FS store without
+    /// writing it to sqlite first. Nothing is queued or registered before
+    /// `commit`, so no reader of the key waits on it.
     pub(crate) fn into_staged(mut self) -> Result<SpooledTempFile> {
         let (Some(key), Some(mut buf)) = (self.key.take(), self.buf.take()) else {
             anyhow::bail!("sqlite cache writer already committed");
@@ -2081,9 +2060,8 @@ impl SqliteCacheWriter {
 
 impl Drop for SqliteCacheWriter {
     fn drop(&mut self) {
-        // Dropped without commit: discard the spool. Nothing was registered for
-        // this key (that happens at enqueue, in `commit`), so no waiter is
-        // stranded — the entry simply never existed.
+        // Dropped without commit: discard the spool. The key is registered only at
+        // enqueue, in `commit`, so no reader is waiting for it.
         let (Some(key), Some(buf)) = (self.key.take(), self.buf.take()) else {
             return;
         };
@@ -2172,11 +2150,10 @@ mod tests {
         Ok(())
     }
 
-    /// The read connection left idle after a migration may be slow to open —
-    /// the pool's one helper thread is not scheduled at once on a loaded
-    /// machine — and that is not a failure. Waiting for it with the schema
-    /// check's 500 ms reported the cache unavailable (`timed out waiting for
-    /// connection`, plugingo-e2e on a busy CI runner).
+    /// The read connection left idle after a migration may be slow to open,
+    /// because a loaded machine schedules the pool's one helper thread late. That
+    /// is not a failure. With the 500 ms wait of the schema check, a busy CI
+    /// runner reports the cache unavailable (`timed out waiting for connection`).
     #[test]
     fn a_slow_read_open_after_migration_does_not_fail_the_cache() -> Result<()> {
         let dir = tempdir()?;
@@ -2192,7 +2169,6 @@ mod tests {
         Ok(())
     }
 
-    /// A fresh database is created at the current schema version.
     #[test]
     fn a_fresh_database_is_stamped_with_the_schema_version() -> Result<()> {
         let dir = tempdir()?;
@@ -2205,8 +2181,8 @@ mod tests {
     }
 
     /// At the current version the DDL is skipped: an object it would recreate
-    /// stays absent. Below it — a database from before the version existed — the
-    /// DDL runs again and the version is stamped.
+    /// stays absent. On a database that has no version, the DDL runs again and the
+    /// version is stamped.
     #[test]
     fn ddl_runs_only_when_the_schema_version_is_behind() -> Result<()> {
         let dir = tempdir()?;
@@ -2235,9 +2211,9 @@ mod tests {
         Ok(())
     }
 
-    /// Several caches opening the same fresh database at the same instant — the
-    /// shape of concurrent heph processes on a new home — all succeed, and every
-    /// write lands.
+    /// Several caches open the same new database at the same instant, as
+    /// concurrent heph processes on a new home do. All succeed, and every write
+    /// lands.
     #[test]
     fn concurrent_first_opens_of_a_fresh_database_all_succeed() -> Result<()> {
         const N: usize = 8;
@@ -2276,9 +2252,9 @@ mod tests {
         Ok(Connection::open(path)?.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?)
     }
 
-    /// The persistent pragmas take effect on a fresh database: the page size is
-    /// set before the switch to WAL writes the header (WAL first silently left
-    /// it at 4096), and auto-vacuum is deliberately left off.
+    /// The persistent pragmas take effect on a fresh database only if they are set
+    /// before the switch to WAL, which writes the header. With WAL first, the page
+    /// size silently stays at 4096 and auto-vacuum stays off.
     #[test]
     fn a_fresh_database_gets_its_persistent_pragmas() -> Result<()> {
         let dir = tempdir()?;
@@ -2294,10 +2270,10 @@ mod tests {
         Ok(())
     }
 
-    /// Asserts that a use of a broken cache fails promptly — well under the
-    /// migration lock's and the pool's waits — with an error naming the db, and
-    /// that the failure is latched: a second use returns the same error again,
-    /// promptly, without re-running the check.
+    /// Asserts that a use of a broken cache fails with an error naming the db, long
+    /// before the waits of the migration lock and of the pool end. Also asserts
+    /// that the failure is latched: a second use returns the same error at once,
+    /// without running the check again.
     fn assert_fails_promptly_naming(cache: &LocalCacheSQLite, path: &std::path::Path) {
         let addr = make_addr("pkg", "t");
         let start = std::time::Instant::now();
@@ -2317,14 +2293,11 @@ mod tests {
         assert_eq!(format!("{err:#}"), msg);
     }
 
-    /// The cache dir vanishing after first use (a concurrent clean, or a test's
-    /// tempdir dropped while a deferred trim is still queued) must not turn the
-    /// next read into a 30 s stall: the first use leaves a read connection in
-    /// the pool, on a fresh database as on an existing one, and that
-    /// connection keeps answering. Before, the pool opened nothing for a fresh
-    /// db, the next read had to open the vanished file, and r2d2 retried that
-    /// for its whole timeout — which parked the bookkeeping lane under the
-    /// sandbox-cleaner tests.
+    /// The cache dir can vanish after first use: a concurrent clean, or a test's
+    /// tempdir dropped while a deferred trim is still queued. The first use leaves
+    /// a read connection in the pool, on a fresh database as on an existing one,
+    /// and that connection keeps answering. Without it, the next read has to open
+    /// the vanished file, and r2d2 retries that for its whole 30 s timeout.
     #[test]
     fn reads_stay_prompt_after_the_cache_dir_vanishes() -> Result<()> {
         for existing in [false, true] {
@@ -2378,9 +2351,9 @@ mod tests {
         Ok(())
     }
 
-    /// A database this process cannot open at all. r2d2 retries a failing
-    /// open until the pool's 30 s timeout, which the schema check used to wait
-    /// out in full.
+    /// A database this process cannot open at all. r2d2 retries a failing open
+    /// until its timeout, so with the pool's 30 s the schema check would stall
+    /// for that long.
     #[test]
     fn an_unopenable_database_fails_promptly_naming_it() -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2403,8 +2376,8 @@ mod tests {
         Ok(())
     }
 
-    /// The open-time batch the previous binary (before `user_version`,
-    /// 372319d9) ran on every open, verbatim.
+    /// The batch that a heph which knows no `user_version` runs on every open,
+    /// verbatim.
     const PRE_VERSIONING_DDL: &str = "PRAGMA journal_mode = WAL;
                  PRAGMA busy_timeout = 10000;
                  PRAGMA synchronous = NORMAL;
@@ -2423,9 +2396,9 @@ mod tests {
                  );
                  CREATE INDEX IF NOT EXISTS idx_artifacts_addr_hashin ON artifacts (addr, hashin);";
 
-    /// A current database opened by the previous binary in between (a
-    /// downgrade and back) keeps its version, settings and rows, and the next
-    /// open migrates nothing: it never takes the migration lock.
+    /// A user can downgrade heph and come back. A current database that the older
+    /// binary opened in between keeps its version, settings and rows. The next
+    /// open migrates nothing and never takes the migration lock.
     #[test]
     fn a_database_reopened_by_the_previous_binary_is_still_current() -> Result<()> {
         let dir = tempdir()?;
@@ -2458,8 +2431,8 @@ mod tests {
         Ok(())
     }
 
-    /// A write command of a declared size. The spool is empty — `collect_batch`
-    /// only reads `size`, which is what the real writer records too.
+    /// A write command of a declared size. The spool is empty, because
+    /// `collect_batch` only reads `size`.
     fn write_cmd(name: &str, size: i64) -> WriterCmd {
         WriterCmd::Write(WriteJob {
             key: ("//pkg:t".to_string(), "h".to_string(), name.to_string()),
@@ -2470,15 +2443,13 @@ mod tests {
         })
     }
 
-    /// The blob `io::copy` runs *inside* the write transaction, so the batch's
-    /// byte total is how long the single writer thread is unavailable — and every
-    /// reader of a key in that batch, or merely queued behind it, waits on an
-    /// untimed condvar for exactly that long. Counting to 64 says nothing about
-    /// it: 64 jobs is anywhere from a few KiB to 64× the spill threshold.
+    /// The blob `io::copy` runs *inside* the write transaction, so the bytes of a
+    /// batch decide how long its readers, and those of the keys queued behind it,
+    /// wait. A limit of 64 jobs alone does not bound that.
     #[test]
     fn a_write_batch_is_bounded_by_bytes_as_well_as_count() {
         let (tx, rx) = mpsc::channel();
-        // Twenty jobs at a tenth of the cap each — well under the count bound of
+        // Twenty jobs at a tenth of the cap each. That is far fewer than
         // `WRITE_BATCH_MAX`, so only the byte cap can stop this batch.
         const JOBS: usize = 20;
         let each = WRITE_BATCH_MAX_BYTES / 10;
@@ -2501,8 +2472,8 @@ mod tests {
         );
     }
 
-    /// One blob cannot be split across transactions, so an over-cap job goes
-    /// alone rather than being joined by another.
+    /// One blob cannot be split across transactions, so a job over the cap goes
+    /// alone.
     #[test]
     fn an_oversized_write_is_batched_alone() {
         let (tx, rx) = mpsc::channel();
@@ -2520,8 +2491,8 @@ mod tests {
         );
     }
 
-    /// Deletes move no bytes — one indexed `DELETE` each — so batching them
-    /// freely is the whole point and the byte cap must not throttle them.
+    /// A delete is one indexed `DELETE` and moves no bytes, so the byte cap must
+    /// not limit a batch of them.
     #[test]
     fn deletes_do_not_count_against_the_byte_cap() {
         let (tx, rx) = mpsc::channel();
@@ -2552,9 +2523,9 @@ mod tests {
     }
 
     /// `delete_all` queues every delete before it waits on any, so the writer
-    /// drains them as one batch — with the writer held, all of them are in
-    /// flight at once, where one `delete` at a time would show only the first.
-    /// A name given twice does no harm, and everything named is gone after.
+    /// drains them as one batch. With the writer held, all of them are in flight
+    /// at once; one `delete` at a time would show only the first. A name given
+    /// twice does no harm, and everything named is gone after.
     #[test]
     fn delete_all_queues_every_delete_before_waiting() -> Result<()> {
         let dir = tempdir()?;
@@ -2582,7 +2553,7 @@ mod tests {
             std::thread::yield_now();
         }
         // Collected before the assert, so that a failure does not panic with the
-        // tracker locked: the poisoned lock would panic the writer thread, then
+        // tracker locked. The poisoned lock would panic the writer thread, then
         // its `DrainOnExit`, and abort the whole test process.
         let mut queued: Vec<String> = cache
             .pending
@@ -2608,9 +2579,9 @@ mod tests {
         Ok(())
     }
 
-    /// A batch that does not commit, as on a full disk, deleted nothing: whoever
-    /// waited for its deletes must hear so, or it counts bytes still on disk as
-    /// freed.
+    /// A batch that does not commit, as on a full disk, deleted nothing. Whoever
+    /// waited for its deletes must get an error, or it counts bytes that are still
+    /// on disk as freed.
     #[test]
     fn deletes_whose_batch_fails_are_errors() -> Result<()> {
         let dir = tempdir()?;
@@ -2632,13 +2603,12 @@ mod tests {
 
     /// Blobs whose streaming reads are held open, each with a pooled connection.
     ///
-    /// Small, so a saturated cache is cheap to build: the tests below need the
-    /// permit budget full, not large.
+    /// Small, because the tests below need the permit budget full, not large.
     const HELD_PIPES: usize = 2;
 
-    /// Writes `HELD_PIPES` blobs above the inline threshold and returns readers
-    /// for all of them, undrained — so every pipe permit and its pooled
-    /// connection stays taken until the readers drop.
+    /// Writes `HELD_PIPES` blobs above the inline threshold and returns undrained
+    /// readers for all of them. Every pipe permit and its pooled connection stays
+    /// taken until the readers drop.
     fn saturate_pipes(cache: &LocalCacheSQLite, addr: &Addr) -> Result<Vec<SizedReader>> {
         let payload = vec![7u8; 4 * 1024 * 1024];
         for i in 0..HELD_PIPES {
@@ -2653,9 +2623,8 @@ mod tests {
 
     /// Runs `f` on another thread and fails if it has not answered within 5s.
     ///
-    /// Racing against a deadline rather than measuring: on a loaded CI box a
-    /// wall-clock assertion on an unblocked lookup is a coin flip, but "did it
-    /// beat 5s" separates it cleanly from a pool parked for the full timeout.
+    /// The deadline is long because a loaded CI machine can slow even an unblocked
+    /// lookup. 5s still tells it from a wait for the full timeout of the pool.
     fn answers_promptly<T: Send + 'static>(
         what: &str,
         f: impl FnOnce() -> T + Send + 'static,
@@ -2667,11 +2636,10 @@ mod tests {
     }
 
     /// Streaming reads hold a pooled connection for the *consumer's* whole drain.
-    /// Sized at exactly the pipe budget, a handful of undrained readers therefore
-    /// owned every connection in the pool, and the callers that take one with no
-    /// pipe permit at all — `exists` here, but equally `list_targets`,
-    /// `list_target_entries` and `seekable_reader` — blocked behind them for
-    /// `READ_POOL_TIMEOUT` on what is a single indexed lookup.
+    /// In a pool of exactly the pipe budget, a few undrained readers would own
+    /// every connection. The callers without a pipe permit would then block for
+    /// `READ_POOL_TIMEOUT`: `exists` here, but also `list_targets`,
+    /// `list_target_entries` and `seekable_reader`.
     #[test]
     fn undrained_streaming_reads_do_not_starve_an_indexed_lookup() -> Result<()> {
         let dir = tempdir()?;
@@ -2734,11 +2702,11 @@ mod tests {
         Ok(())
     }
 
-    /// The pipe path is the *bursty* holder; `list_targets` is the permanent one.
-    /// Its producer thread keeps a pooled connection and an open cursor for the
-    /// whole GC stream, and blocks in `send` on a bounded channel — so a consumer
-    /// that stops pulling parks that connection indefinitely. Headroom has to
-    /// survive its own named long-hold callers, not just a burst.
+    /// The producer thread of `list_targets` keeps a pooled connection and an open
+    /// cursor for the whole GC stream, and blocks in `send` on a bounded channel.
+    /// A consumer that stops pulling therefore holds that connection indefinitely.
+    /// The headroom has to cover such a caller as well as a burst of streaming
+    /// reads.
     #[test]
     fn an_undrained_target_stream_does_not_starve_an_indexed_lookup() -> Result<()> {
         let dir = tempdir()?;
@@ -2764,10 +2732,9 @@ mod tests {
         Ok(())
     }
 
-    /// Headroom is a budget, not a guarantee — under simultaneous peak load from
-    /// every unpermitted caller the pool can still run out. What must not happen
-    /// then is a silent stall: the wait is bounded, and the error says the pool
-    /// was exhausted rather than blaming the query that happened to be last.
+    /// The headroom is no guarantee: if every caller without a permit peaks at once,
+    /// the pool can still run out. The wait is then bounded, and the error says that
+    /// the pool was exhausted rather than blaming the last query.
     #[test]
     fn an_exhausted_pool_fails_with_a_bounded_diagnosable_error() -> Result<()> {
         let dir = tempdir()?;
@@ -2833,13 +2800,11 @@ mod tests {
     }
 
     /// A key becomes pending when its finished spool is *queued*, not when a
-    /// writer is opened for it. Registering at open makes every reader of the key
-    /// wait out the caller's whole streaming write — a remote blob's download and
-    /// gunzip, or a target's tar and compress — which nothing bounds; only the
-    /// queue→commit gap is the writer thread's to close.
+    /// writer is opened for it. Registering at open would make every reader of the
+    /// key wait for the caller's whole streaming write, which nothing bounds.
     ///
-    /// Probed on a helper thread so a regression fails on the timeout instead of
-    /// hanging the suite on an untimed condvar.
+    /// Probed on a helper thread, so a regression fails on the timeout instead of
+    /// hanging on a condvar that has none.
     #[test]
     fn an_open_writer_does_not_make_the_key_pending() -> Result<()> {
         let dir = tempdir()?;
@@ -2870,7 +2835,7 @@ mod tests {
             "an unfinished write has no committed bytes, so the key is absent"
         );
 
-        // And once committed (queued), the wait is back on: the value is visible.
+        // Once committed (queued), a reader waits for the write and sees it.
         writer.commit()?;
         assert!(cache.exists(&addr, "h", "blob")?);
         Ok(())
@@ -2906,13 +2871,12 @@ mod tests {
         Ok(())
     }
 
-    /// The tracker's contract is that the slot a reader finds for a key is the
-    /// *last* one to complete for it, which holds only while map order matches
-    /// channel order. `register_and_send` keeps them in step by holding the map
-    /// lock across the send; registering and sending separately lets two writers
-    /// of one key interleave and leaves the map pointing at the slot that
-    /// completes first, so a reader wakes and reads bytes the other write is about
-    /// to overwrite.
+    /// The slot a reader finds for a key must be the *last* one to complete for it,
+    /// which holds only while map order matches channel order. `register_and_send`
+    /// ensures that by holding the map lock across the send. If the two steps were
+    /// separate, two writers of one key could interleave and leave the map with
+    /// the slot that completes first. A reader would then wake and read bytes that
+    /// the other write is about to overwrite.
     #[test]
     fn the_mapped_slot_belongs_to_the_last_queued_write() {
         let tracker = PendingTracker::default();
@@ -2987,15 +2951,14 @@ mod tests {
         );
     }
 
-    /// The point of the async waiter: a task waiting on a queued write must leave
-    /// its worker free for everything else.
+    /// A task waiting on a queued write must leave its worker free for everything
+    /// else.
     ///
-    /// The waiter is `tokio::spawn`ed rather than awaited inline, and that is the
-    /// whole test. `#[tokio::test(flavor = "multi_thread")]` drives the test body
-    /// on the *calling* thread via `block_on`, so an inline wait leaves the worker
-    /// free and the test passes even against a thread-parking implementation —
-    /// verified by swapping in `PendingSlot::wait`. Spawned, the waiter competes
-    /// for the single worker: a parking implementation occupies it, the ticker
+    /// The waiter must be `tokio::spawn`ed, not awaited inline.
+    /// `#[tokio::test(flavor = "multi_thread")]` drives the test body on the
+    /// *calling* thread via `block_on`. An inline wait would leave the worker free,
+    /// and the test would pass even with `PendingSlot::wait`, which parks the
+    /// thread. Spawned, a waiter that parks occupies the single worker: the ticker
     /// never advances, the completer never fires, and the timeout fails the test.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn awaiting_a_slot_leaves_the_worker_polling() {
@@ -3017,10 +2980,10 @@ mod tests {
                 }
             }
         });
-        // Stands in for the sqlite writer thread: completes the slot off-runtime,
-        // and only once the runtime has demonstrably kept running. The spin is
-        // bounded so a failing run ends instead of burning a core for the rest of
-        // the test binary's life.
+        // Plays the sqlite writer thread: completes the slot from outside the
+        // runtime, and only once the ticks show that the runtime kept running. The
+        // spin is bounded, so a failing run ends instead of using a core for the
+        // rest of the test binary's life.
         let completer = std::thread::spawn({
             let (slot, ticks) = (slot.clone(), ticks.clone());
             move || {
@@ -3047,8 +3010,8 @@ mod tests {
         completer.join().expect("completer");
     }
 
-    /// A slot completed before the first poll must resolve at once rather than
-    /// stranding a late waiter on a wake-up that already happened.
+    /// A slot completed before the first poll must resolve at once. Otherwise a late
+    /// waiter would wait for a wake-up that already happened.
     #[tokio::test]
     async fn a_slot_completed_before_the_first_poll_resolves_at_once() {
         let slot = PendingSlot::new();
@@ -3058,9 +3021,8 @@ mod tests {
             .expect("a slot completed before the first poll must resolve at once");
     }
 
-    /// `settle` drains a `Vec` of wakers, so every task parked on one slot has to
-    /// be woken — a single-waiter test would pass against a `notify_one`-shaped
-    /// implementation that strands the rest.
+    /// `settle` must wake every task that awaits the slot. A test with one waiter
+    /// would also pass if it woke only one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_task_awaiting_a_slot_is_woken() {
         let slot = PendingSlot::new();
@@ -3105,13 +3067,10 @@ mod tests {
         }
     }
 
-    /// `existence` is the read path's probe now, and it must clear a saturated pool
-    /// for the same reason `exists` must: it is one indexed lookup, and the whole
-    /// point of it not waiting on the write queue is lost if it instead waits
-    /// [`READ_POOL_TIMEOUT`] for a connection.
-    ///
-    /// Sibling of `undrained_streaming_reads_do_not_starve_an_indexed_lookup`, over
-    /// the method the engine actually calls.
+    /// `existence` is the probe of the engine's read path. It does not wait on the
+    /// write queue, so it must not wait [`READ_POOL_TIMEOUT`] for a connection
+    /// either. `undrained_streaming_reads_do_not_starve_an_indexed_lookup` is the
+    /// same test for `exists`.
     #[test]
     fn undrained_streaming_reads_do_not_starve_existence() -> Result<()> {
         let dir = tempdir()?;
@@ -3137,9 +3096,6 @@ mod tests {
         Ok(())
     }
 
-    /// The settled states: `existence` must agree with `exists` whenever nothing is
-    /// in flight, or every caller of `exists_local` gets a different answer to the
-    /// probe it replaced.
     #[test]
     fn existence_matches_exists_when_nothing_is_queued() -> Result<()> {
         let dir = tempdir()?;
@@ -3157,11 +3113,11 @@ mod tests {
         Ok(())
     }
 
-    /// Scribble over a few KiB of stack below the current frame.
+    /// Overwrite a few KiB of stack below the current frame.
     ///
-    /// Only meaningful for the test above: it turns "the blob may point at a
-    /// popped frame" from a platform-dependent maybe into a deterministic
-    /// corruption. `black_box` keeps the writes from being optimized out.
+    /// For the test below: if the blob points at a popped frame, this corrupts it
+    /// on every platform and in every run. `black_box` keeps the writes from being
+    /// optimized out.
     #[inline(never)]
     fn clobber_stack() {
         let mut scratch = [0xAAu8; 8192];
@@ -3171,16 +3127,15 @@ mod tests {
     /// A seekable blob reader must survive being returned, boxed and moved.
     ///
     /// `OwnedBlob` extends the blob's borrow of its connection to `'static`. That
-    /// is only sound while the `Connection` the blob captured stays put — and
-    /// `PooledConnection` stores it inline, so taking the borrow *before* moving
-    /// the connection into the struct leaves the blob pointing at a dead stack
-    /// slot. The reader still constructs fine; it is the reads afterwards that go
-    /// through a dangling pointer, which is why nothing catches it at the seam.
+    /// is only sound while the `Connection` the blob captured does not move.
+    /// `PooledConnection` stores it inline, so a borrow taken *before* the
+    /// connection moves into the struct leaves the blob pointing at a dead stack
+    /// slot. Building the reader still succeeds; only the reads after it go through
+    /// the dangling pointer.
     ///
-    /// This drives the shape `TarIndex::build` uses — interleaved seeks and short
-    /// reads, well past the first buffer — across the move boundary, and checks
-    /// the bytes rather than merely that it did not crash. Corrupt reads from a
-    /// reused stack slot fail the comparison even when they do not panic.
+    /// This reads the way `TarIndex::build` does, with seeks between short reads,
+    /// far past the first buffer, after the move. It checks the bytes, because a
+    /// read from a reused stack slot can be corrupt without a panic.
     #[test]
     fn a_seekable_blob_reads_correctly_after_the_reader_is_moved() -> Result<()> {
         use std::io::Seek;
@@ -3193,8 +3148,8 @@ mod tests {
         )?;
         let addr = make_addr("pkg", "seekable");
 
-        // Distinctive, position-dependent bytes: a wrong offset or a garbage read
-        // cannot coincidentally match.
+        // The bytes depend on the position, so a wrong offset or a garbage read
+        // cannot match by accident.
         let payload: Vec<u8> = (0..64_000u32).map(|i| (i % 251) as u8).collect();
         queued_write(&cache, &addr, "blob", &payload);
         assert!(cache.exists(&addr, "h", "blob")?); // barrier
@@ -3204,11 +3159,10 @@ mod tests {
             .seekable_reader(&addr, "h", "blob")?
             .expect("sqlite serves a seekable reader");
 
-        // Overwrite the stack region `OwnedBlob::new` and its callers used. If the
-        // blob captured an address in a frame that has since been popped, this is
-        // what a later caller doing ordinary work would do to it — made explicit
-        // and immediate so the failure is deterministic here instead of appearing
-        // as an abort somewhere downstream on one platform.
+        // Overwrite the stack region `OwnedBlob::new` and its callers used, as
+        // later calls would. If the blob captured an address in a popped frame, the
+        // failure then always happens here, and not as an abort in later code on
+        // one platform.
         clobber_stack();
 
         let mut whole = Vec::new();
@@ -3231,9 +3185,8 @@ mod tests {
         Ok(())
     }
 
-    /// A queued write has no settled answer, so `existence` reports the queue
-    /// rather than guessing — and once the gate opens, the awaited answer is the
-    /// write that landed.
+    /// A queued write has no settled answer, so `existence` reports the queue. Once
+    /// the gate opens, the awaited answer is the write that landed.
     #[tokio::test]
     async fn existence_of_a_queued_write_is_queued_then_present() -> Result<()> {
         let dir = tempdir()?;
@@ -3260,26 +3213,21 @@ mod tests {
         Ok(())
     }
 
-    /// **The asymmetry the post-write cache trim is built on.**
+    /// `exists` waits on this key's in-flight write (`wait_if_pending`).
+    /// `list_target_entries` is a plain `SELECT DISTINCT hashin` and does not. So a
+    /// revision whose every write is still queued is missing from an enumeration,
+    /// but a probe finds it.
     ///
-    /// `exists` waits on this key's in-flight write (`wait_if_pending`);
-    /// `list_target_entries` is a plain `SELECT DISTINCT hashin` and does not.
-    /// So a revision whose every write is still queued is *invisible to an
-    /// enumeration and knowable to a probe*.
-    ///
-    /// `Engine::try_trim_after_write` depends on exactly this: it counts with
-    /// `list_target_entries`, corrects that count with `existence`, and orders the
-    /// enumeration that chooses what to delete with `exists`. Its own tests use a
-    /// double that *models* the asymmetry, so this is the test that says the
-    /// backend really has it — delete `wait_if_pending` from `exists` and this
-    /// fails here, where the property lives, instead of nowhere.
+    /// `Engine::try_trim_after_write` depends on this. It counts with
+    /// `list_target_entries`, corrects that count with `existence`, and calls
+    /// `exists` before the enumeration that chooses what to delete. Its own tests
+    /// use a double that *models* the difference. Only this test proves that the
+    /// backend has it: without `wait_if_pending` in `exists`, it fails.
     ///
     /// Every observation is *captured* while the gate is shut and asserted only
-    /// after it reopens. A panic with the gate closed would leave the writer
-    /// thread parked in it, and `LocalCacheSQLite::drop` joins that thread — so
-    /// asserting in place turns any failure into a hung test process instead of a
-    /// red one. (Found exactly that way: the first version of this test deadlocked
-    /// under the mutation it exists to catch.)
+    /// after it reopens. A panic with the gate closed would leave the writer thread
+    /// parked in it, and `LocalCacheSQLite::drop` joins that thread. A failure would
+    /// then hang the test process.
     #[tokio::test]
     async fn a_queued_revision_is_invisible_to_list_target_entries_and_awaited_by_exists()
     -> Result<()> {
@@ -3295,11 +3243,11 @@ mod tests {
         queued_write(&cache, &addr, "manifest-v1.borsh", b"manifest");
 
         let listed_while_queued = cache.list_target_entries(&addr)?;
-        // The non-blocking probe knows better, and does not settle it either.
+        // The probe that does not block reports the queued write.
         let existence_while_queued = cache.existence(&addr, "h", "manifest-v1.borsh")?;
 
-        // `exists` must *block* until the write lands, on another thread since
-        // this one has to open the gate.
+        // `exists` must *block* until the write lands. It runs on another thread,
+        // because this one has to open the gate.
         let probe = std::thread::spawn({
             let (cache, addr) = (cache.clone(), addr.clone());
             move || cache.exists(&addr, "h", "manifest-v1.borsh")
@@ -3338,11 +3286,11 @@ mod tests {
         Ok(())
     }
 
-    /// The other half of the same story, and the reason the trim's correction is
-    /// *conditional*: `cache_locally` writes artifacts before the manifest on one
-    /// FIFO writer, so a revision whose blob has committed is already in the
-    /// enumeration even while its manifest is queued. That is the common case on a
-    /// warm run, and it must cost no probe at all.
+    /// The trim corrects its count only for a revision that the enumeration misses.
+    /// `cache_locally` writes artifacts before the manifest on one FIFO writer, so a
+    /// revision whose blob has committed is already in the enumeration while its
+    /// manifest is queued. That is the common case on a warm run, and it must cost
+    /// no probe.
     #[tokio::test]
     async fn a_revision_with_one_committed_blob_is_listed_while_its_manifest_is_queued()
     -> Result<()> {
@@ -3360,7 +3308,7 @@ mod tests {
         cache.gate.close();
         queued_write(&cache, &addr, "manifest-v1.borsh", b"manifest");
 
-        // Captured, not asserted, while the gate is shut — see the test above.
+        // Captured, not asserted, while the gate is shut; see the test above.
         let listed = cache.list_target_entries(&addr)?;
         cache.gate.open();
 
@@ -3372,9 +3320,8 @@ mod tests {
         Ok(())
     }
 
-    /// The case a "queued means present" shortcut would get wrong: `delete`
-    /// registers a slot too, so a key mid-GC reports `Queued` and then resolves to
-    /// *absent*.
+    /// "Queued" does not mean "present": `delete` registers a slot too, so a key that
+    /// GC is deleting reports `Queued` and then resolves to *absent*.
     #[tokio::test]
     async fn existence_of_a_queued_delete_is_queued_then_absent() -> Result<()> {
         let dir = tempdir()?;
@@ -3418,14 +3365,12 @@ mod tests {
         Ok(())
     }
 
-    /// The property the tracker exists for, end to end. Two writers on one key are
-    /// opened in one order and queued in the *reverse* order; the reader must
-    /// observe the last-enqueued bytes.
+    /// Two writers on one key are opened in one order and queued in the *reverse*
+    /// order. The reader must observe the bytes enqueued last.
     ///
-    /// Registering at writer-open would map the key to the slot of the
-    /// last-*opened* writer — `second` here — which the writer thread completes
-    /// first, so the reader would wake early and read "second" just before "first"
-    /// overwrote it.
+    /// Registering when a writer opens would map the key to the slot of the writer
+    /// *opened* last, `second` here, which the writer thread completes first. The
+    /// reader would wake early and read "second" just before "first" overwrites it.
     #[test]
     fn two_queued_writes_to_one_key_read_back_the_last_enqueued() -> Result<()> {
         let dir = tempdir()?;
@@ -3459,9 +3404,9 @@ mod tests {
         Ok(())
     }
 
-    /// A leaked map entry is invisible and fatal: `existence` would report `Queued`
-    /// forever and `exists_local` would wait out its retries on every probe of that
-    /// key for the rest of the process.
+    /// With a leaked map entry, `existence` would report `Queued` forever, and
+    /// `exists_local` would go through all its retries on every probe of that key for
+    /// the rest of the process.
     #[test]
     fn the_pending_map_drains_once_every_write_commits() -> Result<()> {
         let dir = tempdir()?;
@@ -3562,9 +3507,9 @@ mod tests {
         assert!(err.is::<NotFoundError>(), "{err:#}");
     }
 
-    /// Arm [`AFTER_ROWID_LOOKUP`] to do what another process's delete and a
-    /// later insert reusing the rowid would: replace the looked-up row with
-    /// `other`'s, at the same rowid.
+    /// Arm [`AFTER_ROWID_LOOKUP`] to replace the looked-up row with `other`'s, at
+    /// the same rowid. A delete by another process, then an insert that reuses the
+    /// rowid, has the same effect.
     fn reuse_the_rowid_after_lookup(path: &std::path::Path, other: &Addr, bytes: &[u8]) {
         let path = path.to_path_buf();
         let other = LocalCacheSQLite::key(other);
@@ -3574,7 +3519,7 @@ mod tests {
                 let conn = Connection::open(&path).expect("open a second connection");
                 conn.busy_timeout(Duration::from_secs(10))
                     .expect("busy timeout");
-                // `other` too, should an earlier swap have left it behind.
+                // `other` too, because an earlier swap may have left it.
                 conn.execute(
                     "DELETE FROM artifacts WHERE rowid = ?1 OR addr = ?2",
                     rusqlite::params![row_id, other],
@@ -3590,11 +3535,11 @@ mod tests {
         });
     }
 
-    /// A read whose row is replaced between its rowid lookup and its blob
-    /// open — a delete, then an insert reusing the rowid — never serves the
-    /// replacement's bytes as its own key: it serves the key's bytes from the
-    /// lookup's snapshot, or misses. Serving the other key's bytes would be a
-    /// wrong cache hit. Covers the inline, pipe and seekable paths.
+    /// A row can be replaced between a read's rowid lookup and its blob open, by a
+    /// delete and then an insert that reuses the rowid. The read then serves the
+    /// key's bytes from the lookup's snapshot, or misses. Serving the other key's
+    /// bytes would be a wrong cache hit. Covers the inline, streaming and seekable
+    /// paths.
     #[test]
     fn a_rowid_reused_between_lookup_and_open_is_never_served_as_this_key() -> Result<()> {
         let mut wrong = Vec::new();
@@ -3647,9 +3592,8 @@ mod tests {
     }
 
     /// A streaming read whose key is deleted part way through either errors or
-    /// delivers the whole blob. A short `Ok` is the one wrong answer: the
-    /// consumer would take a truncated blob for the artifact. The pipe copy this
-    /// path once went through swallowed a read error as an early EOF.
+    /// delivers the whole blob. If a read error became an early EOF, the consumer
+    /// would take a truncated blob for the artifact.
     #[test]
     fn a_delete_mid_stream_never_reads_short() -> Result<()> {
         let dir = tempdir()?;
@@ -3682,10 +3626,10 @@ mod tests {
         Ok(())
     }
 
-    /// What `open_blob` rests on: with the lookup's cursor open until the blob
-    /// opens, a row another connection replaces in between at the same rowid
-    /// is invisible to the blob *and* to every other statement on the
-    /// connection while the blob is open — one snapshot — and visible once the
+    /// `open_blob` depends on this: the lookup's cursor stays open until the blob
+    /// opens, so both see one snapshot. A row that another connection replaces in
+    /// between, at the same rowid, is invisible to the blob *and* to every other
+    /// statement on the connection while the blob is open. It is visible once the
     /// blob is dropped.
     #[test]
     fn a_blob_opened_under_the_lookup_cursor_reads_the_lookups_snapshot() -> Result<()> {
@@ -3871,9 +3815,8 @@ mod tests {
         Ok(())
     }
 
-    /// The commit-on-success contract at the backend that had the hole: a writer
-    /// dropped without commit leaves no trace — not a readable entry, not a
-    /// queued write — and does not poison the key for a later attempt.
+    /// A writer dropped without commit leaves no readable entry and no queued
+    /// write, and a later write of the same key works.
     #[test]
     fn dropped_writer_commits_nothing() -> Result<()> {
         let dir = tempdir()?;
@@ -3912,11 +3855,10 @@ mod tests {
         Ok(())
     }
 
-    /// The poisoning schedule that motivated commit-on-success: a
-    /// `hcore::blocking` pack job runs to completion even when its awaiting
-    /// future is dropped, so a job that errors mid-tar abandons its writer with
-    /// a partial spool. Under commit-on-drop that partial spool was enqueued and
-    /// *replaced* the good entry under the same key; it must be discarded.
+    /// A `hcore::blocking` pack job runs to completion even when its awaiting
+    /// future is dropped, so a job that errors mid-tar abandons its writer with a
+    /// partial spool. The spool must be discarded. If the drop of a writer
+    /// committed, it would *replace* the good entry under the same key.
     #[test]
     fn mid_stream_failure_cannot_replace_a_good_entry() -> Result<()> {
         let dir = tempdir()?;
@@ -3983,8 +3925,8 @@ mod tests {
         Ok(cache)
     }
 
-    /// Write [`BULK_BLOBS`] blobs and delete them, leaving their pages free;
-    /// checkpoint the lot into the main file, then commit one more small row
+    /// Write [`BULK_BLOBS`] blobs and delete them, leaving their pages free.
+    /// Checkpoint all of it into the main file, then commit one more small row
     /// so the WAL is not empty. `keep` survives.
     fn fill_and_free(cache: &LocalCacheSQLite, path: &std::path::Path) -> Result<Addr> {
         let addr = make_addr("pkg", "reclaim");
@@ -4104,7 +4046,7 @@ mod tests {
     const TEN_MIN: Duration = Duration::from_secs(10 * 60);
     const TWO_HOURS: Duration = Duration::from_secs(2 * 60 * 60);
 
-    /// (1) The interval has not elapsed and free pages are under the cap.
+    /// The interval has not elapsed and free pages are under the cap.
     #[test]
     fn reclaim_waits_out_the_interval_below_the_cap() -> Result<()> {
         let (before, after, action) =
@@ -4113,7 +4055,7 @@ mod tests {
         Ok(())
     }
 
-    /// (2) The interval has elapsed and free pages are at the floor.
+    /// The interval has elapsed and free pages are at the floor.
     #[test]
     fn reclaim_runs_once_the_interval_elapsed_above_the_floor() -> Result<()> {
         let (before, after, action) =
@@ -4122,7 +4064,7 @@ mod tests {
         Ok(())
     }
 
-    /// (3) The interval has not elapsed, but free pages reached the cap.
+    /// The interval has not elapsed, but free pages reached the cap.
     #[test]
     fn reclaim_runs_inside_the_interval_at_the_cap() -> Result<()> {
         let policy = ReclaimPolicy {
@@ -4134,7 +4076,7 @@ mod tests {
         Ok(())
     }
 
-    /// (4) No record of a last vacuum, or one in the future (the clock moved
+    /// No record of a last vacuum, or one in the future (the clock moved
     /// back), counts as the interval elapsed.
     #[test]
     fn reclaim_runs_with_a_missing_or_future_sidecar() -> Result<()> {
@@ -4148,7 +4090,7 @@ mod tests {
         Ok(())
     }
 
-    /// (5) The interval has elapsed but free pages are under the floor.
+    /// The interval has elapsed but free pages are under the floor.
     #[test]
     fn reclaim_skips_free_pages_under_the_floor() -> Result<()> {
         let policy = ReclaimPolicy {
@@ -4160,10 +4102,10 @@ mod tests {
         Ok(())
     }
 
-    /// (6) A reclaim out of budget stops at the first chunk boundary: the pass
-    /// reports `complete: false`, the free pages stay, the sidecar does not
-    /// move (so the interval does not restart) — and the next reclaim, with
-    /// budget, finishes.
+    /// A reclaim out of budget stops at the first chunk boundary. The pass
+    /// reports `complete: false`, the free pages stay, and the sidecar does not
+    /// move, so the interval does not restart. The next reclaim, with budget,
+    /// finishes.
     #[test]
     fn a_reclaim_out_of_budget_stops_early_and_the_next_one_finishes() -> Result<()> {
         let dir = tempdir()?;
@@ -4206,8 +4148,8 @@ mod tests {
         Ok(())
     }
 
-    /// A database from before `auto_vacuum = INCREMENTAL`, as every existing
-    /// one is: page size 8 KiB, WAL, the schema at version 1, mode NONE.
+    /// A database as an older heph creates it, without `auto_vacuum =
+    /// INCREMENTAL`: page size 8 KiB, WAL, the schema at version 1, mode NONE.
     fn none_db(path: &std::path::Path, addr: &Addr) -> Result<()> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
@@ -4234,8 +4176,9 @@ mod tests {
         has_column(&Connection::open(path)?, "artifacts", "written_at")
     }
 
-    /// v1 → v2 adds `written_at` and keeps every row; a row from before the
-    /// migration has no write time, which `max_age_local` reads as expired.
+    /// The migration from version 1 to 2 adds `written_at` and keeps every row. A
+    /// row from before it has no write time, which `max_age_local` reads as
+    /// expired.
     #[test]
     fn written_at_migrates_and_keeps_entries() -> Result<()> {
         let dir = tempdir()?;
@@ -4258,9 +4201,9 @@ mod tests {
         Ok(())
     }
 
-    /// N-1 heph's write — `INSERT OR REPLACE` naming four columns — still
-    /// works on a v2 database, and leaves `written_at` NULL (even over a row
-    /// this heph stamped).
+    /// An older heph writes with an `INSERT OR REPLACE` that names four columns.
+    /// That still works on a version 2 database, and leaves `written_at` NULL, even
+    /// over a row this heph stamped.
     #[test]
     fn an_older_heph_can_still_insert() -> Result<()> {
         let dir = tempdir()?;
@@ -4292,8 +4235,8 @@ mod tests {
         Ok(())
     }
 
-    /// Compaction — the `VACUUM` of a `heph tool gc` conversion, and the
-    /// end-of-request `incremental_vacuum` — keeps the column and its values.
+    /// The `VACUUM` of a `heph tool gc` conversion and the end-of-request
+    /// `incremental_vacuum` both keep the column and its values.
     #[test]
     fn compaction_keeps_written_at() -> Result<()> {
         let dir = tempdir()?;
@@ -4336,9 +4279,9 @@ mod tests {
         Ok(())
     }
 
-    /// Two processes migrating one v1 database at once — two threads, each on
-    /// its own connection — both succeed: the loser of the race finds the
-    /// column already added instead of failing the `ALTER TABLE`.
+    /// Two processes that migrate one version 1 database at once both succeed. The
+    /// second one finds the column already added instead of failing the `ALTER
+    /// TABLE`. Two threads, each on its own connection, play the processes.
     #[test]
     fn concurrent_migration_from_two_processes() -> Result<()> {
         let dir = tempdir()?;
@@ -4374,9 +4317,9 @@ mod tests {
         Ok(())
     }
 
-    /// The new binary leaves an existing NONE database NONE — converting it is
-    /// a full rewrite, `heph tool gc`'s to do — keeps its rows, writes to it,
-    /// and its end-of-request reclaim does nothing to it.
+    /// An existing NONE database stays NONE, because converting it is a full
+    /// rewrite, which only `heph tool gc` does. Its rows stay, writes work, and the
+    /// end-of-request reclaim does nothing to it.
     #[test]
     fn an_existing_none_database_stays_none_and_keeps_its_rows() -> Result<()> {
         let dir = tempdir()?;
@@ -4481,10 +4424,10 @@ mod tests {
         Ok(())
     }
 
-    /// A batch another connection's write lock keeps out past the busy
-    /// timeout — another process's gc converting the database, say — is
-    /// retried, not dropped: its slot stays pending meanwhile, and it commits
-    /// once the lock is released.
+    /// Another connection's write lock can keep a batch out past the busy timeout,
+    /// e.g. when the gc of another process converts the database. The batch is
+    /// retried, not dropped. Its slot stays pending meanwhile, and it commits once
+    /// the lock is released.
     #[test]
     fn a_batch_kept_out_past_the_busy_timeout_commits_after_release() -> Result<()> {
         let dir = tempdir()?;
@@ -4522,12 +4465,12 @@ mod tests {
         Ok(())
     }
 
-    /// The busy deadline is the writer's, not each batch's: with the lock held
-    /// past it, `BATCHES` queued batches are all given up on in about the
-    /// deadline plus one busy timeout per later batch — not `BATCHES` times
-    /// the deadline, which an exit waiting on the queue would sit through. A
-    /// commit after the release resets it, so the next lock is retried for a
-    /// whole deadline again.
+    /// The busy deadline belongs to the writer, not to each batch. With the lock
+    /// held past it, all `BATCHES` queued batches are given up on in about one
+    /// deadline plus one busy timeout per later batch. With a deadline per batch, an
+    /// exit that waits on the queue would take `BATCHES` deadlines. A commit after
+    /// the release resets the deadline, so the next lock is retried for a whole
+    /// deadline again.
     #[test]
     fn the_busy_deadline_spans_batches_and_resets_on_commit() -> Result<()> {
         const BATCHES: u32 = 4;
@@ -4547,8 +4490,8 @@ mod tests {
 
         let holder = Connection::open(&path)?;
         holder.execute_batch("BEGIN IMMEDIATE;")?;
-        // Queued behind the closed gate, so they split into whole batches of
-        // `WRITE_BATCH_MAX` instead of trickling in one by one.
+        // Queued behind the closed gate, so the writer takes them in whole batches
+        // of `WRITE_BATCH_MAX` and not one by one.
         cache.gate.close();
         let jobs = WRITE_BATCH_MAX * usize::try_from(BATCHES)?;
         for i in 0..jobs {
@@ -4570,11 +4513,10 @@ mod tests {
             "given up before the deadline: {elapsed:?}"
         );
         // A deadline restarted per batch costs at least `BATCHES` deadlines,
-        // so that is the bound. The batches' own cost is not bounded tighter:
-        // sqlite's busy handler counts its short sleeps at their nominal
-        // length, and on a loaded macOS runner each one oversleeps, so one
-        // 50ms busy timeout has taken several times that (4 batches took
-        // 2.48s there against a 1s deadline).
+        // so that is the bound. A tighter one would be flaky. The busy handler of
+        // sqlite counts its short sleeps at their nominal length, and on a loaded
+        // macOS runner each one takes longer. One 50ms busy timeout can then take
+        // several times that: 4 batches took 2.48s against a 1s deadline.
         assert!(
             elapsed < total * BATCHES,
             "{BATCHES} batches took {elapsed:?}: the deadline ({total:?}) restarted per batch"
@@ -4587,8 +4529,8 @@ mod tests {
             "past the deadline, the first batch after the release commits on its one attempt"
         );
 
-        // The commit reset the deadline: a new lock is retried again, well past
-        // the single busy timeout a still-expired deadline would allow.
+        // The commit reset the deadline, so a new lock is retried for much longer
+        // than the single busy timeout that an expired deadline allows.
         holder.execute_batch("BEGIN IMMEDIATE;")?;
         put(&cache, &addr, "again", b"retried, not dropped")?;
         std::thread::sleep(busy * 6);
@@ -4622,8 +4564,8 @@ mod tests {
 
     /// Every chunk of an incremental vacuum frees a whole chunk of pages (the
     /// last one what is left), so a pass over `free` pages takes
-    /// `ceil(free / chunk_pages)` chunks — not one per page, which is what a
-    /// `PRAGMA incremental_vacuum(N)` stepped once does.
+    /// `ceil(free / chunk_pages)` chunks. A `PRAGMA incremental_vacuum(N)` that is
+    /// stepped once frees only one page, so a pass would take one chunk per page.
     #[test]
     fn each_vacuum_chunk_frees_a_whole_chunk() -> Result<()> {
         let dir = tempdir()?;

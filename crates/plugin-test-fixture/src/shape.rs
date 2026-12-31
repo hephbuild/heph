@@ -1,7 +1,7 @@
-//! What the plain form of every type can hold, as data: [`crate::plain`]'s
-//! macros write it down beside the conversions, so a type's table cannot differ
-//! from what is recorded of it. The conformance tests hold the recordings
-//! against it to find what no scenario has.
+//! What the plain form of every type can hold, as data. The macros of
+//! [`crate::plain`] generate it beside the conversions, so the shape of a type
+//! cannot differ from what is recorded of it. The conformance tests compare the
+//! recordings with it to find what no scenario covers.
 
 use crate::plain::Plain;
 use hcore::htvalue::Value;
@@ -40,12 +40,12 @@ pub enum Shape {
     /// [`Value`]'s own form.
     Value,
     Fields(Fields),
-    /// Fields that are left out where there is nothing to say.
+    /// Fields that are left out where they have no value.
     Sparse(Fields),
-    /// An enum's arms, those without a body as `None`.
+    /// An enum's arms. An arm without a body has `None`.
     Arms(Vec<(&'static str, Option<Shape>)>),
-    /// A type, by name, since some hold themselves; and how to read it, where a
-    /// script can write it.
+    /// A type. It has a name because some types contain themselves. The last
+    /// field reads the type, where a script can write it.
     Named(&'static str, fn() -> Shape, Option<Again>),
 }
 
@@ -62,7 +62,7 @@ pub(crate) fn again<T: Plain>(j: &Json) -> anyhow::Result<Json> {
     Ok(T::from_plain(j)?.to_plain())
 }
 
-/// The shape of the field `_get` reads.
+/// The shape of the field that `_get` reads.
 pub(crate) fn field<T, F: Shaped>(_get: fn(&T) -> &F) -> Shape {
     F::shape()
 }
@@ -95,9 +95,9 @@ macro_rules! shapes {
 shapes! {
     Shape::Leaf => String, Cow<'static, str>, u16, u32, u64, usize, i32, i64, f64, PathBuf,
         std::ffi::OsString, std::time::Duration, Resources, Demand;
-    // What is in JSON is its owner's.
+    // What the JSON contains is defined by the plugin that wrote it.
     Shape::Leaf => Json;
-    // The root package is the empty text.
+    // Not `Solid`: the root package is the empty text.
     Shape::Leaf => PkgBuf;
     Shape::Solid => Addr, Timeout, MaxAgeLocal;
     Shape::Leaf => Arc<dyn RawDef>;

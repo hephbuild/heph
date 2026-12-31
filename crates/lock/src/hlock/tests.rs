@@ -1,6 +1,5 @@
-//! Cross-backend behavior tests — exercise the filesystem backend through the
-//! same trait surface as the in-memory one (the inline per-module tests cover
-//! the in-memory bridge in detail).
+//! Tests of the filesystem backend through the same traits as the in-memory one.
+//! The tests inside each module cover the in-memory bridge in detail.
 
 use crate::hlock::bridge::TBridge;
 use crate::hlock::flock::{FLock, FRWLock};
@@ -14,8 +13,7 @@ fn ct() -> StdCancellationToken {
     StdCancellationToken::new()
 }
 
-/// Filesystem-backed transformable lock, built directly from `TBridge` —
-/// used only by this module's own cross-backend tests.
+/// A transformable lock over two lock files.
 fn fs_tlock(outer_path: impl AsRef<Path>, inner_path: impl AsRef<Path>) -> TBridge<FLock, FRWLock> {
     TBridge::new(FLock::new(outer_path), FRWLock::new(inner_path))
 }
@@ -45,10 +43,10 @@ async fn fs_bridge_upgrade_then_downgrade() {
     );
 }
 
-// Two independent `fs_tlock` instances on the same files model two processes
-// upgrading concurrently. Under the old lazy-outer acquisition this circular-
-// waited; holding the outer gateway across the upgradable lifetime serializes
-// them cleanly.
+// Two `fs_tlock` instances on the same files stand for two processes that upgrade
+// at the same time. An upgradable guard holds the outer lock for its whole life,
+// so one waits for the other. If it took the outer lock only at the upgrade, both
+// would wait on each other forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fs_two_upgraders_no_deadlock() {
     let dir = tempfile::tempdir().expect("tempdir");

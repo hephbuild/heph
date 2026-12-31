@@ -1,14 +1,20 @@
-//! I7 (narrowed by U20): nothing heph records or prints for a failure holds
-//! a secret, and a secret is what heph knows for sure is one: credential
-//! material. One request fails three ways with secrets planted in each: a
-//! fetch whose `${read://}` URL carries a password, a query and a fragment
-//! (which no message quotes a URL with, `hfetch::redact_url`); a run handed a
-//! credential and a `${read://}` value that prints both before it exits; a
-//! credential whose material is not the shape its field mapping asks for.
-//! Each output a failure reaches is then searched for every secret: stderr
-//! (the CI box and the interactive report), `run --json`, `inspect failure
-//! --json`, the events and the slot's `diagnostic.json`. A resolved
-//! `${read://}` value is not a secret: it is shown where it is printed.
+//! Nothing heph records or prints for a failure holds a secret. A secret is
+//! only what heph knows for sure is one: credential material, and the
+//! password, query and fragment of a URL. One request fails in three ways,
+//! with secrets in each:
+//!
+//! - A fetch whose `${read://}` URL has a password, a query and a fragment.
+//!   `hfetch::redact_url` removes them from each URL a message quotes.
+//! - A run that gets a credential and a `${read://}` value, and prints both
+//!   before it exits.
+//! - A credential whose material does not have the shape its field mapping
+//!   asks for.
+//!
+//! The tests then search each output of a failure for every secret: stderr
+//! (the CI box and the interactive report), `run --json`,
+//! `inspect failure --json`, the events and the slot's `diagnostic.json`. A
+//! resolved `${read://}` value is not a secret: it is shown where it is
+//! printed.
 #![expect(
     clippy::panic_in_result_fn,
     clippy::let_underscore_must_use,
@@ -29,11 +35,11 @@ const URL_SECRETS: [&str; 3] = [
     "URL-QUERY-SECRET-2",
     "URL-FRAGMENT-SECRET-3",
 ];
-/// A `${read://}` value the run prints: not a secret (U20).
+/// A `${read://}` value the run prints. It is not a secret.
 const READ_VALUE: &str = "DEFERRED-ENV-VALUE-4";
 /// A credential's material the run prints.
 const CRED_SECRET: &str = "CRED-MATERIAL-SECRET-5";
-/// Material at a field the mapping wants a string at, but is an object.
+/// Material inside an object, at a field where the mapping wants a string.
 const SUBTREE_SECRET: &str = "CRED-SUBTREE-SECRET-6";
 
 /// Every planted secret.
@@ -108,13 +114,14 @@ target(name = "all", driver = "bash", out = "o.txt",
     ws
 }
 
-/// `heph run //app:all --json` over [`workspace`], its slots written.
+/// Does `heph run //app:all --json` over [`workspace`], and waits until its
+/// failure slots are written.
 async fn failed_run(ws: &Workspace) -> JsonRun {
     let m = Matcher::Addr(parse_addr("//app:all").expect("addr"));
     let run = run_json(&ws.engine, &m, &["--json"], None).await;
     assert!(run.res.is_err(), "//app:all must fail");
     ws.engine.failure_slots().writes_drained().await;
-    // The fixture has teeth: each culprit failed, for the planted reason.
+    // Check the fixture: each culprit failed, for the intended reason.
     for addr in CULPRITS {
         assert_eq!(
             run.entry(addr)["outcome"],
@@ -170,9 +177,9 @@ pub(crate) fn inspect_json(engine: &Engine, addr: &str) -> anyhow::Result<String
     Ok(String::from_utf8(buf)?)
 }
 
-/// I7 on stderr: the CI box and the interactive report hold no URL or
-/// credential secret. The `${read://}` value the run printed is in its log
-/// tail, as printed (U20).
+/// On stderr, the CI box and the interactive report hold no URL or credential
+/// secret. The `${read://}` value the run printed is in its log tail, as
+/// printed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_secret_on_stderr() -> anyhow::Result<()> {
     let ws = workspace();
@@ -195,8 +202,8 @@ async fn no_secret_on_stderr() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I7 in `--json`: `run --json`'s records, and `inspect failure --json` of
-/// each culprit.
+/// The records of `run --json` hold no secret, nor does
+/// `inspect failure --json` of each culprit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_secret_in_json() -> anyhow::Result<()> {
     let ws = workspace();
@@ -210,9 +217,9 @@ async fn no_secret_in_json() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I7 on the event wire: no event of the failed request, as `events.ndjson`
-/// and plugin-gh read it (JSON), nor the spotlight line folded from them,
-/// holds a secret.
+/// No event of the failed request holds a secret, in the JSON form that
+/// `events.ndjson` and plugin-gh use. The spotlight line made from the events
+/// holds none either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_secret_in_events() -> anyhow::Result<()> {
     let ws = workspace();
@@ -231,9 +238,9 @@ async fn no_secret_in_events() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// U20: a resolved `${read://}` value is not a secret. A run whose program
-/// is one that names no program fails with a spawn error quoting it, and the
-/// value reads as resolved in its end event, `run --json` and the CI box.
+/// A resolved `${read://}` value is not a secret. Here it is the program of a
+/// run, and no such program exists, so the spawn error quotes it. The end
+/// event, `run --json` and the CI box all show the resolved value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_value_is_shown_in_a_spawn_error() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -273,7 +280,7 @@ target(name = "spawn", driver = "exec", out = "o.txt", run = ["${read://val:plai
     Ok(())
 }
 
-/// I7 on disk: each culprit's `diagnostic.json`, as written.
+/// The `diagnostic.json` of each culprit holds no secret on disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_secret_in_diagnostic_json() -> anyhow::Result<()> {
     let ws = workspace();
@@ -291,10 +298,10 @@ async fn no_secret_in_diagnostic_json() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// H-M2: a consumer's failure is scrubbed of a credential's material from
-/// the moment it is held, not only once every credential is presented. The
-/// consumer's second credential fails to acquire, and its command's stderr,
-/// which the error quotes, prints the first one's material.
+/// A consumer's failure is scrubbed of a credential's material as soon as heph
+/// holds it, not only once every credential is presented. Here the consumer's
+/// second credential cannot be acquired. The stderr of its command, which the
+/// error quotes, has the first one's material.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn held_material_scrubs_a_later_credential_failure() -> anyhow::Result<()> {
     const HELD: &str = "CRED-HELD-SECRET-7";
@@ -326,7 +333,7 @@ target(name = "two", driver = "bash", out = "o.txt", credentials = ["//auth:a", 
     assert!(run.res.is_err(), "//app:two must fail");
     ws.engine.failure_slots().writes_drained().await;
     let entries = serde_json::to_string(&run.entries)?;
-    // The fixture has teeth: the failure quotes //auth:b's stderr.
+    // Check the fixture: the failure quotes //auth:b's stderr.
     assert!(
         entries.contains("denied for [redacted]"),
         "run --json: {entries}"
@@ -341,10 +348,10 @@ target(name = "two", driver = "bash", out = "o.txt", credentials = ["//auth:a", 
     Ok(())
 }
 
-/// U20: a source's own credential is material, so the consumer's failure is
-/// scrubbed of it too. `//auth:outer`'s source needs `//auth:inner`, presented
-/// to its command, and the command fails printing the inner token on stderr,
-/// which the consumer's error quotes.
+/// A source's own credential is material, so the consumer's failure is
+/// scrubbed of it too. The source of `//auth:outer` needs `//auth:inner`,
+/// which is presented to its command. The command prints the inner token on
+/// stderr and fails, and the consumer's error quotes that stderr.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn source_credential_material_is_scrubbed() -> anyhow::Result<()> {
     const INNER: &str = "CRED-SOURCE-SECRET-8";
@@ -376,8 +383,8 @@ target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:oute
     assert!(run.res.is_err(), "//app:use must fail");
     ws.engine.failure_slots().writes_drained().await;
     let error = run.entry("//app:use")["error"].to_string();
-    // The fixture has teeth: the failure quotes //auth:outer's stderr, which
-    // was handed //auth:inner's material.
+    // Check the fixture: the failure quotes //auth:outer's stderr, which has
+    // //auth:inner's material.
     assert!(
         error.contains("vault denied [redacted]"),
         "run --json error: {error}"
@@ -399,9 +406,10 @@ target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:oute
 }
 
 /// The run's log is scrubbed of the consumer's whole scrub set, not only of
-/// what was presented to it: `//auth:outer` is minted from `//auth:inner`'s
-/// token, which the consumer's run prints alone (a part of the presented
-/// value no needle of the presentation matches) before it fails.
+/// what was presented to it. `//auth:outer` is made from `//auth:inner`'s
+/// token, and the consumer's run prints that inner token alone before it
+/// fails. The inner token is only a part of the presented value, so a search
+/// for the presented value does not find it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_is_scrubbed_of_a_source_credentials_material() -> anyhow::Result<()> {
     const INNER: &str = "CRED-SOURCE-SECRET-9";
@@ -435,7 +443,7 @@ target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:oute
     let log_path = ws.engine.failure_slots().slot_dir(&addr).join("log.txt");
     let log = std::fs::read_to_string(&log_path)
         .map_err(|e| anyhow::anyhow!("{}: {e}", log_path.display()))?;
-    // The fixture has teeth: the run printed the inner token alone.
+    // Check the fixture: the run printed the inner token alone.
     assert!(log.contains("leaked [redacted]"), "//app:use's log: {log}");
     assert_no([INNER], "//app:use's log", &log);
     assert_no([INNER], "the CI boxes", &run.boxes);
@@ -445,9 +453,10 @@ target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:oute
     Ok(())
 }
 
-/// No event of `run`, as JSON, and not the spotlight folded from them,
-/// holds any of `secrets` (HERM r2, as [`no_secret_in_events`] checks).
-/// The spotlight names `culprit_prefix`, so the fold saw the failure.
+/// Asserts that no event of `run`, as JSON, holds any of `secrets`, and that
+/// the spotlight line made from the events holds none either, as in
+/// [`no_secret_in_events`]. The spotlight must name `culprit_prefix`, which
+/// shows that the fold saw the failure.
 fn assert_no_held_in_events<'a>(
     run: &JsonRun,
     secrets: impl IntoIterator<Item = &'a str> + Clone,

@@ -18,39 +18,42 @@
 //! an `external_account_authorized_user` document whose `token_url` is the
 //! listener's `/token`. A library refreshes it by POSTing its
 //! `refresh_token`, which is the listener's per-run secret
-//! ([`ListenerHandle::secret`]); the answer is the current access token. A
-//! developer's own well-known file, or a `GOOGLE_APPLICATION_CREDENTIALS`
-//! inherited from a runner or `pass_env`, can therefore no longer outrank
-//! the declared credential: the first is never reached, and the second, set
-//! by a target, `pass_env` or `runtime_pass_env`, clashes with the presented
-//! variable, loudly (a runner's declared environment is overridden in heph's
-//! favour; a runner whose own program re-sets it after heph's handoff, such
-//! as `nix develop`, `devenv shell` or a container's entrypoint, is outside
-//! what heph sees). Terraform's own variables, read before ADC, are
-//! presented empty for the same reason ([`TERRAFORM_ENV`]). Go (`golang.org/x/oauth2`
-//! v0.13.0 on, and `cloud.google.com/go/auth`), Python's `google-auth`,
-//! Java's and Node's `google-auth-library` all accept a plain-http loopback
-//! `token_url` (docs/plugins/gcp.md has the table).
+//! ([`ListenerHandle::secret`]); the answer is the current access token.
+//!
+//! No other credential can therefore outrank the declared one:
+//!
+//! - A developer's own well-known file is never reached.
+//! - A `GOOGLE_APPLICATION_CREDENTIALS` set by a target, `pass_env` or
+//!   `runtime_pass_env` clashes with the presented variable, which is an
+//!   error.
+//! - One in a runner's declared environment is overridden by heph's. heph
+//!   cannot see a runner whose own program sets it again after heph starts
+//!   it, such as `nix develop`, `devenv shell` or a container's entrypoint.
+//! - Terraform's own variables, read before ADC, are presented empty
+//!   ([`TERRAFORM_ENV`]).
+//!
+//! Go (`golang.org/x/oauth2` v0.13.0 on, and `cloud.google.com/go/auth`),
+//! Python's `google-auth`, Java's and Node's `google-auth-library` all accept
+//! a plain-http loopback `token_url` (docs/plugins/gcp.md has the table).
 //!
 //! The listener answers that one endpoint and nothing else: every other
 //! path is a 404. A client that only knows the GCE metadata server is not
-//! served. Neither is the project id, which selects which project's data a
-//! tool reads, so it is an ordinary hashed input on the consumer
+//! served. The project id is not served either. It selects which project's
+//! data a tool reads, so it is an ordinary hashed input on the consumer
 //! (`GOOGLE_CLOUD_PROJECT`, `CLOUDSDK_CORE_PROJECT`), never part of a
-//! presentation (E7).
+//! presentation.
 //!
 //! `heph.gcp.token_env()` presents through it unless given `adc = False`; a
 //! hand-written `helper = {"presenter": "gcp.adc"}` takes no setting.
 //!
 //! Who can read the token: the endpoint answers only a request carrying the
-//! secret, which only the presented 0600 file holds, and it judges that in
-//! `admit`, before the host fetches the token: a request without it makes
-//! the run refresh nothing. The target, and
-//! anything it runs, can read that file, and so can another process of the
-//! same user; a process that cannot read it cannot get the token. A web
-//! page cannot either: the host refuses a request whose `Host` is not the
-//! listener's own address, which is what a page that rebinds its own name to
-//! 127.0.0.1 sends.
+//! secret, which only the presented 0600 file holds. It checks the secret in
+//! `admit`, before the host fetches the token, so a request without it makes
+//! the run refresh nothing. The target, and anything it runs, can read that
+//! file, and so can another process of the same user; a process that cannot
+//! read it cannot get the token. A web page cannot either. A page that
+//! rebinds its own name to 127.0.0.1 sends that name as `Host`, and the host
+//! refuses a request whose `Host` is not the listener's own address.
 
 use crate::{PLUGIN, adc_claim};
 use hplugin::credential::kit::{accepts, decode_config, exact, path_string, require, strings};
@@ -75,11 +78,12 @@ pub const ADC_ENV: &str = "GOOGLE_APPLICATION_CREDENTIALS";
 /// The authorized-user document it names.
 pub const ADC_FILE: &str = "gcp-adc-endpoint.json";
 /// What Terraform's google provider reads before ADC: a credential document
-/// (the first three) or a bare access token, which never renews. Presented
-/// empty, which the provider takes as unset (`envvar.MultiEnvSearch`), so
-/// it falls to ADC and to heph; and so a value inherited through a target's
-/// `env`, `pass_env`, `runtime_pass_env` or a producer's `transitive` env
-/// clashes with the presented one, loudly, rather than outranking it.
+/// (the first three) or a bare access token, which never renews. They are
+/// presented empty, which the provider takes as unset
+/// (`envvar.MultiEnvSearch`), so it falls back to ADC and to heph. A value
+/// inherited through a target's `env`, `pass_env`, `runtime_pass_env` or a
+/// producer's `transitive` env clashes with the presented one, which is an
+/// error, instead of outranking it.
 /// `GOOGLE_IMPERSONATE_SERVICE_ACCOUNT` is not here: impersonating another
 /// account on top of the presented identity is the consumer's own choice.
 pub const TERRAFORM_ENV: &[&str] = &[
@@ -194,9 +198,9 @@ fn adc_document(listener: &ListenerHandle) -> Vec<u8> {
 }
 
 /// The response to `req` at `now` (Unix seconds): the current access token
-/// for a request [`judge`] admits, its refusal otherwise. `serve` judges
-/// again, though the host calls it only for an admitted request: the token
-/// is never in an answer the judgement did not allow.
+/// for a request [`judge`] admits, its refusal otherwise. The host calls
+/// `serve` only for an admitted request, but `serve` judges it again, so no
+/// answer holds the token unless [`judge`] allowed it.
 fn answer(req: &ServeRequest, now: u64) -> ServeResponse {
     judge(req).unwrap_or_else(|| token(req, now))
 }

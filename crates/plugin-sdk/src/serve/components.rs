@@ -1,4 +1,4 @@
-//! `create`'s reply, and what a kind of component needs to come into it.
+//! The reply to `create`, and what each kind of component uses to add itself to it.
 
 use super::connection::Connection;
 use super::runtime::Component;
@@ -13,10 +13,10 @@ use plugin_abi::session::{Answer, Arrived, Cx, Refs};
 use std::path::Path;
 use std::sync::Arc;
 
-/// The components that `create` answers with. Each kind has a `serve` that adds one.
+/// The components in the reply to `create`. Each kind has a `serve` function that adds one.
 pub(super) struct Components<'a> {
     plugin: &'a str,
-    /// The workspace's root, which heph says once and not with each call.
+    /// The workspace's root. heph sends it once, and not with each call.
     pub(super) workspace_root: &'a Path,
     connection: &'a Arc<Connection>,
     cx: &'a Cx,
@@ -30,13 +30,13 @@ impl Components<'_> {
         &self.cx.terms().features
     }
 
-    /// The component `name`, as every call to it needs it. `kind` is the word for it in a panic's
-    /// message: "provider".
+    /// The [`Component`] called `name`, which every call to it needs. `kind` is the word for it in a
+    /// panic's message, for example "provider".
     pub(super) fn component(&self, kind: &'static str, name: &str) -> Component {
         Component::new(self.plugin, kind, name, self.connection)
     }
 
-    /// As [`component`](Self::component), for a kind whose name is what the author's code answers.
+    /// As [`component`](Self::component), for a kind whose name comes from the author's code.
     pub(super) fn named(
         &self,
         kind: &'static str,
@@ -46,7 +46,7 @@ impl Components<'_> {
         Ok((name, of))
     }
 
-    /// As [`named`](Self::named), where the author's `method` answers more than the name.
+    /// As [`named`](Self::named), for an author's `method` that returns more than the name.
     pub(super) fn made<T>(
         &self,
         kind: &'static str,
@@ -60,7 +60,7 @@ impl Components<'_> {
         Ok((name, made, of))
     }
 
-    /// Adds what the generated `Entry::serve` of a kind made. `abilities` is that kind's `ABILITIES`.
+    /// Adds the result of a kind's generated `Entry::serve`. `abilities` is that kind's `ABILITIES`.
     pub(super) fn add(
         &mut self,
         decl: impl Into<pb::component::Kind>,
@@ -80,10 +80,11 @@ impl Components<'_> {
     }
 }
 
-/// The plugin's components of one kind, and what serves one of them.
+/// The plugin's components of one kind, and the function that serves one of them.
 ///
-/// Only the method of [`Plugin`] that adds one names `serve`. So the library of a plugin that has none of
-/// a kind has nothing of what serves it: [`reply`] would otherwise bring that for every kind.
+/// Only the method of [`Plugin`] that adds a component of the kind names its `serve` function. So a
+/// library has no serving code for a kind that its plugin does not use. If [`reply`] named the functions,
+/// every library would contain the code of every kind.
 pub(super) struct Kind<T> {
     pub(super) built: Vec<T>,
     serve: Option<Serve<T>>,
@@ -117,18 +118,20 @@ impl<T> Kind<T> {
 /// Which kinds of component heph has.
 struct Kinds<'a> {
     plugin: &'a str,
-    /// Of this build, which offers heph every kind that it knows: one that is off is one that heph
-    /// lacks. What a host in between lacks nobody tells a plugin, and heph leaves it out itself.
+    /// The features that are on. This library offers heph every kind that it knows, so heph lacks a kind
+    /// that is off. If a host between heph and the plugin lacks a kind, the plugin is not told, and heph
+    /// leaves the component out itself.
     features: &'a Features,
 }
 
 impl Kinds<'_> {
-    /// What heph can use of `of_kind`, the plugin's components of one `kind`: all of them, or none. Then
-    /// heph's log names each, by the `name` that the author's code may have to say. The kind that a
-    /// plugin is not loaded without is an error.
+    /// Returns the components of `of_kind` that heph can use: all of them, or none if heph lacks `kind`.
     ///
-    /// One that is left out is not asked for its declaration: nothing about it can stop a plugin that
-    /// does without it.
+    /// heph's log names each component that is left out. `name` returns its name, and may call the
+    /// author's code. If the plugin must not load without the kind ([`Fallback::Refuse`]), this fails.
+    ///
+    /// A component that is left out is not asked for its declaration, so an error in the declaration
+    /// cannot stop the plugin.
     fn usable<T>(
         &self,
         kind: &'static Feature,
@@ -143,7 +146,8 @@ impl Kinds<'_> {
         } = kind;
         let help = Side::Heph.upgrade();
         let why = format!("this heph does not have `{of}`: {effect}; {help}");
-        // Few miss what these do, and heph starts the plugin with each command.
+        // Few users need these kinds, and heph loads the plugin at each command, so a warning would
+        // repeat every time.
         let quiet = [&features::FUNCTION, &features::HOOK].contains(&kind);
         for component in of_kind.built {
             let name = seam_panic::catch(|| name(&component));
@@ -172,7 +176,7 @@ impl Kinds<'_> {
     }
 }
 
-/// Everything that `built` has and heph can use, served over the connection of `cx`.
+/// Serves every component of `built` that heph can use, over the connection of `cx`.
 pub(super) fn reply(
     plugin: &str,
     workspace_root: &Path,
@@ -196,7 +200,7 @@ pub(super) fn reply(
     } = built;
     let features = &cx.terms().features;
     let on = Kinds { plugin, features };
-    // A name is only for heph's log here, of what is left out.
+    // The names here are only for heph's log and for the error, when a component is left out.
     let providers = on.usable(&features::PROVIDER, providers, |it| {
         provider::name(&**it).unwrap_or_else(|why| format!("a provider ({why:#})"))
     })?;

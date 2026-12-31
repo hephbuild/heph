@@ -1,11 +1,11 @@
 //! `heph log`: a target's log, by address.
 //!
 //! The log's bytes go to stdout as they are, and one status line for people
-//! (when, from where) to stderr, so `| grep` sees only the log. Exit 0 when a
-//! log was printed, whatever the target's outcome; 1 when there is none or
-//! the command failed ([`NoLog`]).
+//! (when, from where) goes to stderr, so `| grep` sees only the log. The exit
+//! code is 0 when a log was printed, whatever the target's outcome. It is 1
+//! when there is none ([`NoLog`]) or the command failed.
 //!
-//! Without `--current` the command only reads (I10): it opens what this
+//! Without `--current` the command only reads: it opens what this
 //! workspace's heph and its caches hold through [`Engine::open_log`] /
 //! [`Engine::follow_log`], and never resolves the graph, hashes, locks a
 //! target or starts a run. `--current` is [`Engine::meta`]: it may resolve,
@@ -76,7 +76,7 @@ pub struct Request {
 pub enum Shown {
     /// A log was found and printed; what it was.
     Log(LogInfo),
-    /// None was; the status line said why.
+    /// No log was found; the status line said why.
     Nothing,
 }
 
@@ -111,7 +111,8 @@ async fn execute_async(
     global: GlobalOptions,
 ) -> anyhow::Result<Shown> {
     let addr = parse_addr_arg(&args.addr)?;
-    // Reads local logs only: a missing cache backend is no reason to fail (D23).
+    // Lenient: a cache backend that is not available is no reason to fail,
+    // because a local log can still be read.
     let (engine, _shutdown) = bootstrap::new_lenient_engine(&global, session)?;
     // Runs going on in other hephs: found through the sessions under HOME.
     // `HEPH_NO_SESSION` turns recording off, not looking.
@@ -132,8 +133,8 @@ async fn execute_async(
     };
     // Cancelled by the first ctrl-c, as every request of the engine is.
     let rs = engine.new_state();
-    // A target that does not exist reads as it does in every `inspect`
-    // (GRAPH-13), not as a log that is not kept.
+    // A target that does not exist gets the same error as in every `inspect`
+    // command, not the message for a log that is not kept.
     crate::commands::utils::require_target(&engine, &rs, &addr).await?;
     show(&engine, &rs, &addr, req, opts, io::stdout(), io::stderr()).await
 }
@@ -232,8 +233,8 @@ where
     let (addr, ctoken) = (addr.clone(), rs.ctoken().clone());
     let sessions = req.sessions;
     // A follow lasts as long as the run, and stdout may block on a slow
-    // reader: a thread of its own, not one of the engine's bounded blocking
-    // jobs.
+    // reader. So it gets its own thread, not one of the engine's bounded
+    // blocking jobs.
     tokio::task::spawn_blocking(move || match found {
         Found::Open(log) => {
             let info = log.info().clone();
@@ -324,8 +325,8 @@ fn print_followed(
         ),
         (None, None, None) => say(&mut err, &format!("{addr} · waiting for a run to start")),
     }
-    // `-n`: the bytes already there, held until caught up, then only their
-    // last N lines printed.
+    // With `-n`, the bytes already there are held until the follow catches up.
+    // Then only their last N lines are printed.
     let mut held = lines.map(|_| Vec::new());
     // The start of the run being followed, while one is.
     let mut live = found.as_ref().and_then(run_start);
@@ -393,7 +394,8 @@ fn print_followed(
     Ok(found.map_or(Shown::Nothing, Shown::Log))
 }
 
-/// When the run `info` is the live file of started, if it is still going on.
+/// The start time of the run whose live file `info` describes. `None` when that
+/// run is over.
 fn run_start(info: &LogInfo) -> Option<u64> {
     matches!(info.source, LogSource::Live { running: true, .. }).then_some(info.at_unix_ms)
 }
@@ -545,11 +547,11 @@ fn unavailable_next_step(source: &LogSource) -> &'static str {
     }
 }
 
-/// What `heph log` says for a culprit that failed before its process ran,
-/// read from its failure slot (or the slot of the source file its provider
-/// reported): it never ran, so there is no log to produce by running it
-/// again (D5). `None` for any other target, a skipped one included: it has
-/// no slot.
+/// What `heph log` says for a culprit that failed before its process ran. Such
+/// a target never ran, and running it again produces no log either. The text
+/// comes from its failure slot, or from the slot of the source file its
+/// provider reported. `None` for any other target. A skipped target is one of
+/// those, because it has no slot.
 fn never_ran(engine: &Engine, addr: &Addr) -> Option<String> {
     let view = match crate::commands::inspect::failure::inspect_view(engine, addr) {
         Ok(view) => view?,
@@ -662,10 +664,11 @@ fn ignore_closed(res: io::Result<()>) -> io::Result<()> {
     closed(res).map(drop)
 }
 
-/// The dashboard's LAST LINE reader over this engine's logs: local sources
-/// only (no locator, no remote fetch), as I4 asks of the list column. Called
-/// from the view's own reader thread, never a runtime worker, so it blocks on
-/// `open_log` through the runtime's handle.
+/// Reads this engine's logs for the dashboard's LAST LINE column. It reads
+/// local sources only (no locator by default, never a remote fetch), because
+/// drawing the list must not cost a download per row. The view's own reader
+/// thread calls it, never a runtime worker, so it can block on `open_log`
+/// through the runtime's handle.
 pub struct EngineTails {
     engine: Arc<Engine>,
     rt: tokio::runtime::Handle,
@@ -724,10 +727,11 @@ impl crate::tui::dashboard::LogReader for EngineTails {
     }
 }
 
-/// The target screen's reader in `heph run`'s dashboard: the target's log
-/// through the engine's log API, a remote hit's fetched when the Log tab
-/// first shows it, and what it produced. Runs on the screen's own thread
-/// ([`crate::tui::dashboard::feed`]), so it blocks on the runtime there.
+/// Reads a target's log and what it produced, for the target screen of the
+/// dashboard in `heph run`. The log comes through the engine's log API. The
+/// log of a remote hit is fetched when the Log tab first shows it. It runs on
+/// the screen's own thread ([`crate::tui::dashboard::feed`]), so it can block
+/// on the runtime there.
 #[derive(Clone)]
 pub struct EngineTargetReader {
     engine: Arc<Engine>,
@@ -861,8 +865,8 @@ impl crate::tui::dashboard::TargetReader for EngineTargetReader {
         let mut log = match self.rt.block_on(self.engine.open_log(&addr, &opts)) {
             Ok(Some(log)) => log,
             Ok(None) => return LogOpened::Nothing("no log yet: the target has not run".into()),
-            // Running, nothing written yet: followed, it waits for the first
-            // byte, and the pane says "no output yet" meanwhile.
+            // The target is running and has written nothing. The follow waits
+            // for the first byte, and until then the pane says "no output yet".
             Err(e) if e.is::<NoOutputYet>() => {
                 return self.follow(&addr, &opts, |_| {
                     LogOpened::Nothing("running · no output yet".into())
@@ -871,8 +875,8 @@ impl crate::tui::dashboard::TargetReader for EngineTargetReader {
             Err(e) => return log_error(&e),
         };
         if matches!(log.info().source, LogSource::Live { running: true, .. }) {
-            // A run going on: followed from its first byte, on into what
-            // replaces its live file when it ends.
+            // The run is going on. Follow it from its first byte, and then
+            // into what replaces its live file when it ends.
             drop(log);
             return self.follow(&addr, &opts, |e| match e {
                 Some(e) => log_error(&e),

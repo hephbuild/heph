@@ -23,17 +23,16 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
     let walk_db = hplugin::config::decode_opt(&options, "go", WALK_DB)?
         .unwrap_or_else(|| cx.state_dir.join("fswalk.db"));
     options.remove(WALK_DB);
-    // The environment every Go *tool* runs in — `go list`, `go tool compile`,
+    // The environment every Go *tool* runs in: `go list`, `go tool compile`,
     // `heph-govet`, `gofmt`. A target address producing a `runner.json`, or the
     // literal "local" (the default) to spawn on the host. It configures the
     // drivers, not package discovery.
     //
-    // Deliberately NOT the runner for generated *test* targets: a test is an
-    // exec/bash target, and it takes its runner from `provider_state(provider =
-    // "go", test = {"runner": ...})`, falling back to the exec/bash driver's own
-    // `runner:` option. Building the toolchain somewhere and running the tests
-    // there are separate decisions — a build wants the compiler's environment, a
-    // test often wants the runtime's.
+    // It is NOT the runner for generated *test* targets. A test is an exec/bash
+    // target, and it takes its runner from `provider_state(provider = "go",
+    // test = {"runner": ...})`, falling back to the exec/bash driver's own
+    // `runner:` option. The two are separate because a build needs the
+    // environment of the compiler, and a test often needs that of the runtime.
     let drivers = plugingo::managed_drivers(read_runner_option(&options)?);
     let walker = Arc::new(CachedWalker::open(&walk_db));
     let provider = Provider::from_options(cx.workspace_root, &cx.walk_ignore, &options, walker)?;
@@ -47,16 +46,16 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
     Ok(plugin.provider(Arc::new(provider)))
 }
 
-/// Where an older heph has a walk's cache, in its home.
+/// The file in heph's home where an older heph caches a walk.
 const OLD_WALK_DB: &str = "heph-plugin-go-fswalk.db";
 
-/// Removes that cache, which nothing reads any more. `state_dir`
-/// is the plugin's own directory, `<home>/plugin-state/<name>`: with any other
-/// there is no telling where the home is, and nothing is removed.
+/// Removes the walk cache of an older heph, which this version does not read.
+/// `state_dir` is the plugin's own directory, `<home>/plugin-state/<name>`. With
+/// any other path the home is unknown, and nothing is removed.
 ///
-/// An older heph at work on the file keeps what it has open, and at worst walks
-/// without a cache. The database goes last, so what a removal that stopped
-/// halfway left behind is still found by it.
+/// An older heph that is using the file keeps it open, and at worst walks
+/// without a cache. The database is removed last: if a removal stops halfway,
+/// the next one still finds the database, and so the files left behind.
 fn remove_old_walk_db(state_dir: &Path) {
     let Some(all) = state_dir.parent().filter(|p| p.ends_with("plugin-state")) else {
         return;
@@ -108,7 +107,8 @@ mod tests {
         loaded_with(load, build).map(drop)
     }
 
-    /// The plugin is not made without `gotool`. Its kinds are the same with any.
+    /// The plugin cannot be built without `gotool`. Its component kinds do not
+    /// depend on the value.
     #[tokio::test]
     async fn its_release_manifest_is_true() {
         let options = [("gotool", "host")];
@@ -153,7 +153,7 @@ mod tests {
         assert_eq!(files(home.path()), left);
     }
 
-    /// The file a user names may be that very one.
+    /// The file that a user names in `walk_db` may be the old cache itself.
     #[tokio::test]
     async fn a_named_walk_db_leaves_the_old_one() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -166,7 +166,7 @@ mod tests {
         }
     }
 
-    /// What heph's walks leave out reaches the plugin, by path and by pattern.
+    /// The plugin's walk skips what heph's walks skip, by path and by pattern.
     #[tokio::test]
     async fn the_plugin_walks_where_heph_does() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -208,8 +208,8 @@ mod tests {
         assert!(!db.exists());
     }
 
-    /// A removal that fails is no error, and leaves what a later one needs to
-    /// find the rest.
+    /// A removal that fails is no error. It leaves the database, which a later
+    /// removal needs to find the rest.
     #[tokio::test]
     async fn an_old_walk_cache_that_cannot_go_is_no_error() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -223,8 +223,8 @@ mod tests {
         assert!(!home.path().join(OLD[0]).exists());
     }
 
-    /// An older heph at work in the same home keeps reading right, before and
-    /// after the workspace changes, and so does one that starts afterwards.
+    /// An older heph that is running in the same home still walks correctly,
+    /// before and after the workspace changes. So does one that starts later.
     #[tokio::test]
     async fn an_older_heph_at_work_only_loses_its_cache() {
         let home = tempfile::tempdir().expect("tempdir");

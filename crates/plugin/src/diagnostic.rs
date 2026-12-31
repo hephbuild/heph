@@ -1,14 +1,13 @@
 //! Typed diagnostics: the user-facing [`Diagnostic`] (defined in `hcore`, so
 //! the event wire can carry it) and the engine's typed boundary frames
-//! ([`StageFrame`]), which replace the `get_def: //p:t` / `link` / `execute
-//! //p:t` strings the engine used to add as contexts.
+//! ([`StageFrame`]).
 //!
-//! A `StageFrame` keeps today's text for `{:#}` logs and `RUST_LOG`, but a
-//! renderer recognises it by type: it takes the stage and the target from the
-//! innermost one ([`innermost_stage_frame`]) and leaves the frames themselves
-//! out of the cause it prints ([`cause_frames`]).
+//! A `StageFrame` has a text, such as `get_def: //p:t`, for `{:#}` logs and
+//! `RUST_LOG`. A renderer recognises the frame by type instead. It takes the
+//! stage and the target from the innermost one ([`innermost_stage_frame`]) and
+//! leaves the frames themselves out of the cause it prints ([`cause_frames`]).
 //!
-//! **Never hashed** (I1). None of these types implements `Hash`, so nothing
+//! **Never hashed.** None of these types implements `Hash`, so nothing
 //! about a diagnostic or a stage frame can reach a def hash, `hashin` or a
 //! cache key. Each refusal below follows a twin that compiles and differs only
 //! in the derive: the twin proves every path resolves, so the derive is the
@@ -79,10 +78,9 @@ pub use hcore::diagnostic::{
     Diagnostic, Hint, HintKind, LineCol, SourceLoc, Span, Stage, escape_control,
 };
 
-/// The engine boundary a [`StageFrame`] was added at. Each keeps the text the
-/// string context it replaces had, but [`Run`](Self::Run), which names its
-/// target: under a credential's acquisition no other frame says which run
-/// failed.
+/// The engine boundary a [`StageFrame`] was added at. Each variant's doc starts
+/// with the frame's text. [`Run`](Self::Run) names its target because, under a
+/// credential's acquisition, no other frame says which run failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
     /// `get spec: //p:t`: looking up a runtime input's spec while collecting
@@ -152,10 +150,10 @@ impl Boundary {
     }
 }
 
-/// A typed engine-boundary context: which stage, which target. Added with
-/// [`StageContext::stage`], never with a bare `.context(..)`, so each frame is
-/// alone of its type on its anyhow level (see `hcore::hmemoizer::nest`) and the
-/// walker can tell two of them apart.
+/// A typed engine-boundary context: which stage, which target. Add it with
+/// [`StageContext::stage`], never with a bare `.context(..)`. Then each frame is
+/// the only one of its type on its anyhow level (see `hcore::hmemoizer::nest`),
+/// and the walker can tell two of them apart.
 #[derive(Debug, Clone)]
 pub struct StageFrame {
     pub boundary: Boundary,
@@ -194,9 +192,9 @@ impl fmt::Display for StageFrame {
 impl std::error::Error for StageFrame {}
 
 /// The frame a managed driver's call adds over its error (`driver run`,
-/// `driver run_shell`, `shell fallback`): plumbing that says where the
-/// error came back from, never what went wrong. A `{:#}` log line keeps it;
-/// no rendered message does (F2), so it is typed, not matched as text.
+/// `driver run_shell`, `shell fallback`). It says where the error came back
+/// from, never what went wrong. A `{:#}` log line keeps it and a rendered
+/// message leaves it out, so it is typed, not matched as text.
 #[derive(Debug, Clone, Copy)]
 pub struct DriverCall(pub &'static str);
 
@@ -208,10 +206,10 @@ impl fmt::Display for DriverCall {
 
 impl std::error::Error for DriverCall {}
 
-/// Hints the engine adds to a run's failure about what happened beside it
-/// (a credential whose refresh ahead failed, R-I8): the failure's record
-/// appends them, and a rendered message leaves the frame out, so the
-/// failure's own words stay what they were.
+/// Hints the engine adds to a run's failure about what happened beside it,
+/// such as a credential whose refresh ahead of expiry failed. The failure's
+/// record appends them, and a rendered message leaves the frame out, so the
+/// hints do not change the failure's own words.
 #[derive(Debug, Clone)]
 pub struct HintFrame(pub Vec<hcore::diagnostic::Hint>);
 
@@ -231,9 +229,9 @@ impl fmt::Display for HintFrame {
 
 impl std::error::Error for HintFrame {}
 
-/// The `credential_refresh` events of a run that failed (R-D12): the
-/// failure's record keeps them, and a rendered message leaves the frame
-/// out. They carry no material.
+/// The `credential_refresh` events of a run that failed. The failure's
+/// record keeps them, and a rendered message leaves the frame out. They
+/// carry no material.
 #[derive(Debug, Clone)]
 pub struct RefreshEventsFrame(pub Vec<hcore::events::CredentialRefreshData>);
 
@@ -281,23 +279,25 @@ pub fn innermost_stage_frame(e: &anyhow::Error) -> Option<&StageFrame> {
 }
 
 /// `e`'s own [`Diagnostic`]: the first on its chain, through shared errors
-/// ([`hcore::hmemoizer::frames`]). One inside a [`MultiError`]'s member is that
-/// member's, one failure among several, and is not `e`'s: taking it would
-/// print one member as the whole error and drop the rest.
+/// ([`hcore::hmemoizer::frames`]). A diagnostic inside a [`MultiError`]'s member
+/// belongs to that member, not to `e`. Taking it would print one member as the
+/// whole error and drop the rest.
 pub fn find_diagnostic(e: &anyhow::Error) -> Option<&Diagnostic> {
     hcore::hmemoizer::frames(e)
         .into_iter()
         .find_map(|f| f.downcast_ref::<Diagnostic>())
 }
 
-/// `e`'s cause as text frames, outermost first: every frame but the
-/// internal ones ([`is_internal_frame`]) and an empty frame (data riding the
-/// chain), each other frame whole (as `hcore::hmemoizer::chain_frames` writes
-/// it), so a frame that embeds its source's text repeats it. `e`'s own [`Diagnostic`]
-/// ([`find_diagnostic`]) is printed alone: when there is one, it is the only
-/// frame. A [`MultiError`] is one frame listing each member's cause, so every
-/// member is shown, each as this function shows it. A surfaced
-/// [`TargetFailure`](crate::error::TargetFailure) is its record's diagnostic.
+/// `e`'s cause as text frames, outermost first. The internal frames
+/// ([`is_internal_frame`]) and the empty ones (which only carry data) are left
+/// out. Each other frame is whole, as `hcore::hmemoizer::chain_frames` writes
+/// it, so a frame that embeds its source's text repeats it.
+///
+/// `e`'s own [`Diagnostic`] ([`find_diagnostic`]) is printed alone: when there
+/// is one, it is the only frame. A [`MultiError`] is one frame listing each
+/// member's cause, so every member is shown, each as this function shows it. A
+/// surfaced [`TargetFailure`](crate::error::TargetFailure) is its record's
+/// diagnostic.
 ///
 /// A not-found a [`MissingDep`](crate::error::MissingDep) on `e` already
 /// says ([`MissingDep::says`](crate::error::MissingDep::says)) is left out.
@@ -314,20 +314,20 @@ pub fn cause_frames(e: &anyhow::Error) -> Vec<String> {
 }
 
 /// The frames under `e`'s own [`Diagnostic`] ([`find_diagnostic`]),
-/// outermost first: what it rests on, which [`cause_frames`] leaves out.
-/// Each is that frame's own text, as [`cause_frames`] reads a frame; an
-/// internal or empty frame is dropped, and nothing is joined or cut. Empty
-/// when `e` has no diagnostic, or nothing under it.
+/// outermost first: the diagnostic's own causes, which [`cause_frames`] leaves
+/// out. Each is that frame's own text, as [`cause_frames`] reads a frame. An
+/// internal or empty frame is dropped, and nothing is joined or cut. The list
+/// is empty when `e` has no diagnostic, or nothing under it.
 ///
 /// A plugin's host-callback failure is the plugin's diagnostic over the
 /// host's chain (`plugin \`p\`: host callback \`c\` failed`, then what the
 /// host said): these frames are the host's words.
 ///
-/// A diagnostic that says the frames under it itself
-/// ([`Diagnostic::restates_source`]) has none: they are not causes. Nor is
-/// what failed after the exit
-/// ([`is_after_exit_frame`](crate::error::is_after_exit_frame)), wherever
-/// it sits: the record tells it in a line of its own (U43).
+/// A diagnostic whose own text already says the frames under it
+/// ([`Diagnostic::restates_source`]) has none: they are not causes. What
+/// failed after the exit
+/// ([`is_after_exit_frame`](crate::error::is_after_exit_frame)) is not a cause
+/// either, wherever it sits: the record tells it in a line of its own.
 ///
 /// At most [`CAUSES_CAP`] are formatted; [`diagnostic_causes_bounded`] also
 /// counts the rest.
@@ -338,7 +338,7 @@ pub fn diagnostic_causes(e: &anyhow::Error) -> Vec<String> {
 /// [`diagnostic_causes`], formatting at most `cap` of them: the causes kept,
 /// and how many more there are, counted without formatting an aggregate.
 ///
-/// Each frame is shown whole, by design: a cause may repeat words its
+/// Each frame is shown whole on purpose. A cause may repeat words its
 /// diagnostic or the frame above it already says, and nothing cuts them.
 pub fn diagnostic_causes_bounded(e: &anyhow::Error, cap: usize) -> (Vec<String>, usize) {
     let mut frames = hcore::hmemoizer::frames(e)
@@ -371,9 +371,8 @@ pub fn diagnostic_causes_bounded(e: &anyhow::Error, cap: usize) -> (Vec<String>,
 }
 
 /// One aggregate member's cause, on one line as its `[i]` shows it: its
-/// [`cause_frames`], then, under its own diagnostic, that diagnostic's
-/// causes ([`diagnostic_causes`]: none when it restates them), joined with
-/// `: `.
+/// [`cause_frames`], then the causes of its own diagnostic
+/// ([`diagnostic_causes`]: none when it restates them), joined with `: `.
 pub fn member_cause(member: &anyhow::Error) -> String {
     let mut parts = cause_frames(member);
     parts.extend(diagnostic_causes(member));
@@ -387,8 +386,8 @@ fn frame_text(f: &hcore::hmemoizer::ErrorFrame<'_>) -> String {
     if let Some(multi) = f.downcast_ref::<MultiError>() {
         members_cause(multi)
     } else if let Some(t) = f.downcast_ref::<crate::error::TargetFailure>() {
-        // A surfaced failure holds no chain (D7b): its cause is its
-        // record's diagnostic.
+        // A surfaced failure holds no chain: its cause is its record's
+        // diagnostic.
         t.record.diagnostic.to_string()
     } else {
         f.error().to_string()
@@ -492,8 +491,8 @@ mod tests {
     /// A missing dep reached through two dependents, built as the engine
     /// builds it: the cause is the `MissingDep`'s words alone. No
     /// dependent's `InputDefFailed` says its `origin_id` (`dep|lib`) or the
-    /// address again, and the not-found under it, which it says, is
-    /// not repeated; it stays downcastable.
+    /// address again. The not-found under the `MissingDep` is not repeated,
+    /// because the `MissingDep` says it, but it stays downcastable.
     #[test]
     fn a_missing_dep_is_said_once_without_option_ids() {
         use crate::error::{InputDefFailed, MissingDep, TargetNotFoundError};
@@ -539,7 +538,7 @@ mod tests {
         );
     }
 
-    /// F2: no engine frame in what a renderer prints as the cause.
+    /// A renderer prints no engine frame as part of the cause.
     #[test]
     fn rendered_messages_have_no_internal_frames() {
         let a = addr("//a:x");
@@ -601,9 +600,9 @@ mod tests {
         assert_eq!(cause_frames(&e), ["p/BUILD:3:1: name `x` is not defined"]);
     }
 
-    /// A keep-going link fanout records every broken input as one
-    /// `MultiError`: one member's diagnostic is that member's, so it does not
-    /// stand for the whole error, and no member's stage frames are printed.
+    /// A keep-going link records every broken input as one `MultiError`. One
+    /// member's diagnostic is that member's, so it does not stand for the
+    /// whole error, and no member's stage frames are printed.
     #[test]
     fn multierror_members_each_keep_their_cause() {
         let d = Diagnostic::new(Stage::Eval, "name `x` is not defined")
@@ -646,7 +645,7 @@ mod tests {
     }
 
     /// An aggregate's text lists its first [`CAUSES_CAP`] members and counts
-    /// the rest; a member under its own diagnostic says that diagnostic's
+    /// the rest. A member with its own diagnostic says that diagnostic's
     /// causes after it, unless the diagnostic restates them.
     #[test]
     fn an_aggregates_text_is_bounded_and_keeps_member_causes() {

@@ -1,7 +1,7 @@
-// `allow`, not `expect`: this module is included by every integration-test
-// binary in the crate, and each one uses a different subset of it — so whether
-// an item is dead or an import unused varies per binary, and an `expect` would
-// be unfulfilled in some of them.
+// `allow`, not `expect`: every integration-test binary in the crate includes
+// this module and uses a different subset of it. Whether an item is dead or an
+// import unused varies per binary, so an `expect` would be unfulfilled in some
+// of them.
 #![allow(
     dead_code,
     unused_imports,
@@ -33,14 +33,15 @@ pub fn archive_parts() -> PluginParts {
 }
 
 /// The plugins whose presenters and BUILD functions a [`Workspace`] configures
-/// beside auth's (D7, D3): a workspace presenting through aws, gcp, gh,
-/// kubernetes or docker, or calling `heph.aws.*`, `heph.gcp.*`, `heph.gh.*`,
-/// `heph.k8s.*`, `heph.oci.docker` or `heph.azure.workload`, names these
-/// plugin entries, so the harness does too. `oci` here is its presenter and
-/// its function only, `azure` its function only (it has no presenter):
-/// `heph.auth.oidc("gh.actions")` and `when = "ci:gh.actions"` are
-/// the identity-token provider and CI detector `gh` declares as a plugin, not
-/// through its presenter (G8).
+/// beside auth's. A real workspace names these plugin entries when it presents
+/// through aws, gcp, gh, kubernetes or docker. It also names them when it calls
+/// `heph.aws.*`, `heph.gcp.*`, `heph.gh.*`, `heph.k8s.*`, `heph.oci.docker` or
+/// `heph.azure.workload`. The harness does the same.
+///
+/// `oci` here is its presenter and its function only. `azure` is its function
+/// only, because it has no presenter. `heph.auth.oidc("gh.actions")` and
+/// `when = "ci:gh.actions"` use the identity-token provider and the CI detector
+/// that `gh` declares as a plugin, not through its presenter.
 pub type PresenterPlugin = (
     &'static str,
     fn() -> Vec<Arc<dyn CredentialPresenter>>,
@@ -139,10 +140,10 @@ pub fn function_parts(
     })
 }
 
-/// A fresh engine rooted at `root` — buildfile provider, bash driver — wired
-/// to a single read+write remote cache at `remote_uri`. Each call gets its own
-/// empty in-memory cache tier, so two calls over one root are two `heph`
-/// invocations sharing the on-disk cache.
+/// A fresh engine rooted at `root`, with the buildfile provider, the bash
+/// driver and a single read+write remote cache at `remote_uri`. Each call gets
+/// its own empty in-memory cache tier, so two calls over one root are two
+/// `heph` invocations sharing the on-disk cache.
 pub fn build_engine(root: &std::path::Path, remote_uri: &str) -> Arc<Engine> {
     build_engine_with_remote(root, Some(remote_uri))
 }
@@ -194,7 +195,7 @@ pub fn buildfile_provider(
 
 /// A recorded failure as its record says it: the diagnostic's message, then
 /// each cause on its own line. A recorded `TargetFailure` holds no error
-/// chain (D7b), so this is what a test reads in place of `{:#}`.
+/// chain, so this is what a test reads in place of `{:#}`.
 pub fn failure_text(f: &hplugin::error::TargetFailure) -> String {
     let mut text = f.record.diagnostic.message.clone();
     for cause in &f.record.causes {
@@ -261,9 +262,9 @@ pub async fn run_drain(engine: &Arc<Engine>, addr: &str) -> String {
     artifact_string(&result)
 }
 
-/// [`run_drain`], plus the `hashin` that same request keyed the target on —
-/// computed from its deps' results as that request resolved them (a fresh
-/// run's, a local hit's or a remote hit's), not recomputed afterwards.
+/// [`run_drain`], plus the `hashin` that same request keyed the target on. The
+/// request computes it from its deps' results as it resolved them (a fresh
+/// run's, a local hit's or a remote hit's). It is not recomputed afterwards.
 pub async fn run_drain_hashin(engine: &Arc<Engine>, addr: &str) -> (String, String) {
     let addr = heph::htaddr::parse_addr(addr).expect("parse addr");
     let rs = engine.new_state();
@@ -396,11 +397,11 @@ pub struct Workspace {
 /// Everything `reopen` needs to build an engine that resolves the same targets
 /// from the same inputs as the one the workspace was built with.
 ///
-/// Held explicitly rather than re-derived: `Config` fields like `fs_skip` decide
-/// which files a tree-walking plugin sees, i.e. the declared inputs, i.e. the
-/// `hashin`. An engine that silently dropped them would write into the same
-/// on-disk cache under different keys, and a test asserting a cache hit across
-/// the two would be comparing two different targets and proving nothing.
+/// `Config` fields like `fs_skip` decide which files a tree-walking plugin
+/// sees, so they decide the declared inputs and the `hashin`. An engine without
+/// them would write into the same on-disk cache under different keys. A test
+/// asserting a cache hit across the two engines would then compare two
+/// different targets and prove nothing.
 struct ReopenConfig {
     parallelism: Option<usize>,
     fs_skip: Vec<String>,
@@ -581,10 +582,10 @@ impl Workspace {
         }
     }
 
-    /// A second `Engine` over this workspace's root — what the *next* `heph`
-    /// invocation sees: the same on-disk cache and lock directory, the same
-    /// providers, drivers and input-visibility config, but empty in-memory
-    /// provider/driver caches.
+    /// A second `Engine` over this workspace's root: what the *next* `heph`
+    /// invocation sees. It has the same on-disk cache and lock directory, and
+    /// the same providers, drivers and input-visibility config. Its in-memory
+    /// provider and driver caches are empty.
     ///
     /// Needed by any test that must observe a *changed* BUILD file. The spec a
     /// target resolves to is memoized per engine, so rewriting the BUILD file
@@ -592,16 +593,16 @@ impl Workspace {
     /// and produces no new cache revision.
     ///
     /// Only workspaces built by [`new`](Workspace::new) /
-    /// [`with_parallelism`](Workspace::with_parallelism) can be reopened;
+    /// [`with_parallelism`](Workspace::with_parallelism) can be reopened.
     /// [`with_static`](Workspace::with_static) owns a provider instance this
-    /// cannot reconstruct, and silently substituting a different provider set
-    /// would resolve different targets into the same cache.
+    /// cannot reconstruct. A different provider set would resolve different
+    /// targets into the same cache.
     pub fn reopen(&self) -> Result<Arc<Engine>> {
         self.reopen_scoped(Default::default())
     }
 
-    /// [`reopen`](Self::reopen) with an explicit scratch lineage policy — what a
-    /// second `heph` invocation sees after the branch changed under it.
+    /// [`reopen`](Self::reopen) with an explicit scratch lineage policy: what a
+    /// second `heph` invocation sees after the branch changed.
     pub fn reopen_scoped(&self, scratch: heph::engine::ScratchOptions) -> Result<Arc<Engine>> {
         self.reopen_inner(scratch, None)
     }

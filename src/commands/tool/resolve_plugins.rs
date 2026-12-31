@@ -57,12 +57,12 @@ async fn execute_async(
         None
     };
 
-    // Building the engine resolves every `plugins:` entry end to end: built-ins
-    // are instantiated, and each `path:`/`url:` plugin's manifest is read (a
-    // `url:` one through the plugin store under ~/.heph/plugins/store), its
-    // start-up assets fetched, and its hosts instantiate it (a native library
-    // is load-checked over the stable ABI: `create` runs). Reaching `Ok`
-    // here therefore means every configured plugin is present and loadable.
+    // Building the engine loads every `plugins:` entry. It instantiates the
+    // builtins. For each `path:`/`url:` plugin it reads the manifest (a `url:`
+    // one through the plugin store under ~/.heph/plugins/store) and fetches the
+    // start-up assets. Then the plugin's hosts instantiate it: `create` runs in
+    // a native library. So `Ok` here means that every configured plugin is
+    // present and can be loaded.
     let (engine, _shutdown) = bootstrap::new_engine(&global, session)?;
 
     let mut providers: Vec<String> = engine.providers_by_name.keys().cloned().collect();

@@ -1,11 +1,14 @@
-//! What a call allocates, on whichever side of the interface this is linked.
+//! Counts what a call through the plugin interface allocates, on each side.
 //!
 //! [`Counting`] is the allocator of the fixture's shared library and of
-//! `tests/seam_cost.rs`. Each links this crate, so each has [`COUNTERS`] of its
-//! own: heph's half of a call is in the test's, the plugin's in the library's,
-//! which [`COUNTERS_FN`] hands over. The components here are what the test
-//! calls. They write no journal and read no script, so that what is counted is
-//! the crossing. A script with `"cost": true` gets them and no others.
+//! `tests/seam_cost.rs`. Each links this crate, so each has its own
+//! [`COUNTERS`]. heph's half of a call is counted in the test's, and the
+//! plugin's half in the library's. [`COUNTERS_FN`] tells the test where the
+//! library's are.
+//!
+//! The test calls the components in this module. They write no journal and read
+//! no script, so only the cost of the interface is counted. A script with
+//! `"cost": true` gets these components and no others.
 
 pub mod cloud;
 
@@ -44,7 +47,8 @@ pub struct Cost {
     pub largest: u64,
 }
 
-/// Counts for the whole process, not a thread: a call hops threads.
+/// Counts for the whole process and not for one thread, because a call runs on
+/// more than one thread.
 ///
 /// `Relaxed` is enough: a caller reads after it awaited the call, and that
 /// await orders the call's own allocations before the read.
@@ -70,7 +74,7 @@ impl Counters {
         self.largest.fetch_max(size, Ordering::Relaxed);
     }
 
-    /// Counts from nothing again.
+    /// Sets every count to zero.
     pub fn start(&self) {
         self.allocations.store(0, Ordering::Relaxed);
         self.bytes.store(0, Ordering::Relaxed);
@@ -119,8 +123,8 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 /// The function that says where the plugin's [`COUNTERS`] are, and how many
-/// workers its runtime has. The test reads the counters there: asking through
-/// the interface each time would count the asking.
+/// workers its runtime has. The test then reads the counters from memory. A
+/// call through the interface for each read would itself be counted.
 pub const COUNTERS_FN: &str = "counters";
 
 struct Where;
@@ -153,9 +157,10 @@ fn workers() -> anyhow::Result<usize> {
     Ok(rt.metrics().num_workers())
 }
 
-/// An argument of a target's address. A call about it first waits until as many
-/// such calls are here as the runtime has workers, so that each worker has one:
-/// what a thread allocates once is then behind it.
+/// An argument of a target's address. A call about such a target first waits
+/// until there are as many of these calls as the runtime has workers. Each
+/// worker then has one, so what a thread allocates only once is allocated
+/// before the test starts to count.
 pub const GATHER: &str = "gather";
 
 fn gather(addr: &Addr) -> anyhow::Result<()> {
@@ -226,7 +231,7 @@ pub fn dep(i: usize) -> anyhow::Result<Addr> {
     parse_addr(&format!("//some/package:dependency_{i:04}"))
 }
 
-/// A small target: what an `exec` one with a dependency declares.
+/// A small target, with what an `exec` target with a dependency declares.
 fn spec(addr: Addr) -> TargetSpec {
     let list = |s: &str| Value::List(vec![Value::String(s.to_owned())]);
     TargetSpec {
@@ -252,7 +257,7 @@ impl Provider for Provides {
         })
     }
 
-    /// As many targets as the package's last part says.
+    /// Lists as many targets as the last part of the package name says.
     fn list<'a>(
         &'a self,
         req: ListRequest,
@@ -304,8 +309,8 @@ impl Provider for Provides {
 /// The key of a spec's config that says how many inputs its def has.
 pub const INPUTS: &str = "inputs";
 
-/// A driver whose defs have as many inputs as asked, and whose run reads where
-/// each one is and leaves a log.
+/// A driver whose defs have as many inputs as [`INPUTS`] says. Its run reads
+/// where each input is, and leaves a log.
 pub struct Drives;
 
 #[async_trait::async_trait]

@@ -157,8 +157,8 @@ impl<S: SerializeStruct> SerializeStruct for FilteredStruct<S> {
         key: &'static str,
         value: &T,
     ) -> Result<(), Self::Error> {
-        // I8 (keys ⊆ FIELDS) holds by construction of the derive; a key
-        // missing here is a bug, reported rather than printed.
+        // The derive puts every key in the field table. A key missing here is
+        // a bug, reported rather than printed.
         let Some(index) = self.fields.iter().position(|f| f.name == key) else {
             return Err(S::Error::custom(format_args!(
                 "key `{key}` is not in the record's field table"

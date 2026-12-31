@@ -22,7 +22,7 @@ pub fn of(loaded: &Loaded) -> anyhow::Result<&dyn Provider> {
     loaded.provider.as_deref().context("the script's provider")
 }
 
-/// What the provider says of itself, through every method that says it.
+/// What the provider declares, from each method that declares something.
 pub fn declaration(p: &dyn Provider) -> anyhow::Result<Json> {
     Ok(json!({
         "name": p.config(ConfigRequest {})?.name,
@@ -31,7 +31,7 @@ pub fn declaration(p: &dyn Provider) -> anyhow::Result<Json> {
     }))
 }
 
-/// What a `get` of `addr` gives.
+/// The result of a `get` of `addr`.
 pub async fn get(
     p: &dyn Provider,
     addr: &str,
@@ -54,9 +54,9 @@ pub async fn get(
     }
 }
 
-/// The least that a plugin does: it is created with options of every kind, and
-/// its provider says what it is, finds a target, finds none, fails, asks heph
-/// for something, and is probed.
+/// The minimum that a plugin does. heph creates it with options of every kind.
+/// Its provider gives its declaration, finds a target, finds none, fails, asks
+/// heph for something, and answers a probe.
 pub async fn slice(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("slice")?;
     let spec = json!({"addr": "//p:t@a=1", "driver": "d", "config": values(), "labels": ["l"]});
@@ -98,7 +98,7 @@ pub async fn slice(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// All that can be said of a target beside its spec.
+/// The metadata of a target, which is beside its spec, with every field set.
 fn every_meta() -> Json {
     json!({
         "doc": "Title\n\nBody.", "params": [["p", "dflt"], ["q", null]],
@@ -128,12 +128,13 @@ pub async fn provider(link: &dyn Link) -> anyhow::Result<()> {
     });
     let bare = json!({"addr": "//p:bare", "driver": "d"});
     let meta = every_meta();
-    // Each part there, and empty.
+    // Each part is present but empty.
     let empty = json!({"addr": "//p:empty", "driver": "d", "labels": [""], "transitive": {
         "tools": [{"ref": {"ref": "//p:tool", "output": ""}}],
         "deps": [{"ref": {"ref": "//p:dep"}, "mode": "None"}],
     }});
-    // What heph checks when it reads it, so each is asked for by itself.
+    // heph checks the metadata when it reads it, and one error would hide the
+    // others. So each case has its own target.
     let endpoint =
         |program: Json| json!({"name": "e", "protocol": "http", "port": 80, "program": program});
     let metas = [
@@ -214,9 +215,9 @@ pub async fn provider(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// The target of [`provider`] with every part of a spec that a target can have:
-/// without a dep's `Link` and an env's `append`, which nothing sets or reads
-/// outside this fixture, and which the interface does not have.
+/// Like the target `//p:t` of [`provider`], with every part of a spec that a real
+/// target can have. A dep's `Link` and an env's `append` are left out: nothing
+/// outside this fixture sets them, and the interface does not have them.
 pub async fn provider_full(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("provider_full")?;
     let spec = json!({
@@ -240,8 +241,8 @@ pub async fn provider_full(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// A list as heph reads it. Whether one that fails at once does so as a list, or
-/// as a list whose first item fails, is the interface's, so both read the same.
+/// A list as heph reads it. When a list fails at once, the interface decides
+/// whether the call fails or the first item does. So both give the same here.
 fn read<T>(
     list: anyhow::Result<impl Iterator<Item = anyhow::Result<T>>>,
     plain: fn(&T) -> Json,
@@ -258,10 +259,10 @@ fn read<T>(
     summed(items.collect())
 }
 
-/// What lists hold and in what order. An interface that sends them in pages
-/// must not show it: the counts are at and past 1024, a pause leaves a page
-/// with nothing in it before the last, and heph stops reading one in the
-/// middle.
+/// What lists hold, and in what order. An interface may send a list in pages, but
+/// the reader must not notice. So some lists have 1024 items or more, a pause
+/// leaves an empty page before the last one, and heph stops in the middle of one
+/// list.
 pub async fn lists(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("lists")?;
     let many =
@@ -345,8 +346,8 @@ pub async fn lists(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// Every callback of a provider's call: what heph is asked, and what the plugin
-/// is told, builds with their artifacts among it.
+/// Every callback that a provider can make during a call: what the plugin asks
+/// heph, and what heph answers. The answers include builds with their artifacts.
 pub async fn callbacks(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("callbacks")?;
     std::os::unix::fs::symlink("run", s.path("link")).context("a symlink")?;
@@ -364,7 +365,8 @@ pub async fn callbacks(link: &dyn Link) -> anyhow::Result<()> {
     let at = s.path("cached.tar");
     std::fs::write(&at, &cached.bytes).context("a cached artifact")?;
     cached.at = Some(at);
-    // One whole entry, then the error, where the archive's end belongs.
+    // The archive has one whole entry. Then the read fails, instead of giving the
+    // rest of the archive.
     let mut half = TarPacker::new();
     half.create_raw(b"first".to_vec(), "first", false);
     half.create_raw(b"second".to_vec(), "second", false);
@@ -380,7 +382,7 @@ pub async fn callbacks(link: &dyn Link) -> anyhow::Result<()> {
         artifacts: artifacts.into_iter().map(|a| a as _).collect(),
         support_artifacts: support.into_iter().map(|a| a as _).collect(),
     };
-    // Without a byte in it, and one of the two without a hash and a size.
+    // An artifact with no bytes. If `vague`, it also has no hash and no size.
     let bare = |vague| Tar {
         bytes: vec![],
         at: None,

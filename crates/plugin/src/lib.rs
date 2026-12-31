@@ -1,6 +1,6 @@
-//! The plugin contract: the trait + data surface every `Provider`/`Driver`
-//! implements and the engine consumes. Sits below both the engine and the
-//! plugins so neither needs to depend on the other's concrete types.
+//! The plugin contract: the traits and data types that every `Provider` and
+//! `Driver` implements and the engine consumes. The engine and the plugins both
+//! depend on this crate, so neither depends on the other's concrete types.
 //!
 //! - `provider` — `Provider`/`ProviderExecutor` traits, `TargetSpec`.
 //! - `function` — `PluginFn` (a BUILD-file `heph.<plugin>.<fn>`), its outcome,
@@ -42,6 +42,6 @@ pub mod param_ref;
 pub mod provider;
 
 // The `htspec` derive macros (SpecEnum/SpecStruct/…) expand to code that
-// references `crate::htvalue`. Alias it here so those expansions resolve inside
-// this crate, the same way they did in the monolith.
+// references `crate::htvalue`. This alias makes those expansions resolve inside
+// this crate.
 pub(crate) use hcore::htvalue;

@@ -1,79 +1,78 @@
-//! Remote (shared) cache: an ordered set of object-store backends fronting the
-//! local cache. Configured via the `caches:` map in `.hephconfig2`.
+//! Remote (shared) cache: an ordered set of object-store backends behind the
+//! local cache. Configured by the `caches:` map in `.hephconfig`.
 //!
-//! Semantics (see [`RemoteCacheSet`]):
-//! - **write** — push to every writable cache in parallel; within each cache the
+//! What [`RemoteCacheSet`] does:
+//! - **write**: push to every writable cache in parallel. Within each cache the
 //!   manifest is written *last*, so a manifest that appears was complete at
-//!   upload time. Blobs are independent objects, though, and a bucket lifecycle
-//!   rule can expire them out from under a surviving manifest — hence the
-//!   presence check in [`RemoteCacheSet::blobs_exist`].
-//! - **read** — try caches one-by-one in ascending-latency order. The first
-//!   cache whose manifest is present serves the revision: every blob comes from
-//!   that same cache, never spliced across caches.
+//!   upload time. A bucket lifecycle rule can still delete blobs and leave the
+//!   manifest, so [`RemoteCacheSet::blobs_exist`] checks that they are there.
+//! - **read**: try the caches one by one, lowest latency first. The first
+//!   cache that has the manifest serves the revision: every blob comes from
+//!   that same cache, never from two caches.
 //!
-//! **Reads are lazy.** A remote hit is a *manifest* — it carries every
+//! **Reads are lazy.** A remote hit is a *manifest*. It carries every
 //! artifact's `hashout`, which is all a dependent needs to compute its own
-//! `hashin`. Output blobs transfer only when a caller actually reads
-//! them, and only the groups it asked for (see [`Engine::pull_remote_blobs`]).
+//! `hashin`. Output blobs transfer only when a caller reads them, and only the
+//! groups it asked for (see [`Engine::pull_remote_blobs`]).
 //! The blobs are still proven obtainable before the hit is announced: by one
 //! listing, or by the download itself when the caller reads all of them and they
 //! are small (see [`Engine::probe_remote_revision`]).
-//! A target resolved purely to feed a dependent's hash — the common case in a
-//! fully-cached build — therefore moves a few hundred manifest bytes, not its
-//! outputs.
+//! In a fully cached build most targets are resolved only for a dependent's
+//! hash. Such a target moves a few hundred manifest bytes, not its outputs.
 //!
 //! **Separate manifest, same bytes.** The remote uses its own [`RemoteManifest`]
 //! (object `manifest-v2.borsh`), distinct from the local [`Manifest`]. Each
-//! remote artifact records its `encoding`, which is the local blob's: the local
+//! remote artifact records its `encoding`, which is the local blob's. The local
 //! cache already compressed what is worth compressing when it wrote it (see
-//! [`cache_codec`](crate::engine::cache_codec)), so upload and download copy
-//! blobs verbatim and spend no CPU on encoding. Entries an older heph wrote
+//! [`cache_codec`](crate::engine::cache_codec)). Upload and download therefore
+//! copy blobs verbatim and spend no CPU on encoding. Entries an older heph wrote
 //! (`manifest-v1.borsh`, gzip) are not read.
 //!
 //! **Only the manifest is overwritten.** A blob's object name carries the digest
 //! of its bytes (`c<digest>.<entry>`, see
-//! [`remote_entry_name`](crate::engine::cache_codec::remote_entry_name)), so two
-//! uploads of one revision never write different bytes to one object, whichever
-//! manifest ends up last names blobs that are all its own, and a download
-//! whose bytes do not hash to the name is a miss. The digest differs between
-//! two builds of the same output, so nothing looks a blob up by name across
-//! manifests: a local artifact is matched with the remote entry describing the
-//! same content ([`RemoteRevision::blob`]). A manifest an older heph uploaded
-//! names plain `<entry>` objects, which that heph overwrites in place; those are
-//! still read, unverified. That read stays for `heph log` on an entry which an
-//! older heph mirrored here and whose log is still on the remote only
-//! (`Engine::fetch_remote_log`). No build gets there: every key it asks for
-//! begins with the name of today's key format, which such an entry's never does.
+//! [`remote_entry_name`](crate::engine::cache_codec::remote_entry_name)). So:
+//! - two uploads of one revision never write different bytes to one object;
+//! - whichever manifest is written last names only blobs of its own upload;
+//! - a download whose bytes do not hash to the name is a miss.
+//!
+//! The digest differs between two builds of the same output, so nothing looks a
+//! blob up by name across manifests. A local artifact is matched with the remote
+//! entry that describes the same content ([`RemoteRevision::blob`]).
+//!
+//! A manifest an older heph uploaded names plain `<entry>` objects, which that
+//! heph overwrites in place. Those are still read, unverified. Only `heph log`
+//! needs that read: an older heph may have mirrored an entry here whose log is on
+//! the remote only (`Engine::fetch_remote_log`). No build gets there: every key a
+//! build asks for begins with the name of the current key format, and the key of
+//! such an entry never does.
 //!
 //! **Streaming.** No blob is ever held whole in memory. Each blob moves through a
-//! temp file: on upload the engine copies the local blob into a temp file
-//! (synchronous, on the blocking pool — see [`run_codec`]) and the set streams
-//! that file to the backend via object_store multipart; on download the set
-//! streams the backend object into a temp file and the engine copies it into the
-//! local cache. The async path only ever touches `Send` temp files and backend
-//! streams, so the synchronous (and partly non-`Send`) local-cache I/O never
-//! crosses an `await`.
+//! temp file. On upload, the engine copies the local blob into a temp file
+//! (synchronous, on the blocking pool, see [`run_codec`]) and the set streams
+//! that file to the backend with an object_store multipart upload. On download,
+//! the set streams the backend object into a temp file and the engine copies it
+//! into the local cache. The async path only touches `Send` temp files and
+//! backend streams, so the synchronous (and partly non-`Send`) local-cache I/O
+//! never crosses an `await`.
 //!
 //! **Background upload.** The engine pushes to the remote on a detached task,
 //! tracked by the request's `bg_pending` counter (the same one sandbox cleanup
-//! uses), so the CLI/TUI stays open until every upload drains — but the build's
-//! critical path doesn't wait on the network.
+//! uses). The CLI/TUI stays open until every upload ends, but no target waits
+//! for the upload.
 //!
-//! **Scale.** Everything here is sized for a wide fan-out — hundreds of targets
-//! pulling and pushing at once — and every unbounded queue in that path is an
-//! opportunity to look hung. Three bounds keep it honest:
+//! **Scale.** Hundreds of targets pull and push at once, and any unbounded queue
+//! in that path can make the build look hung. Three bounds prevent it:
 //! [`REVISION_BLOB_CONCURRENCY`] (blobs in flight per revision),
 //! [`MAX_CONCURRENT_UPLOADS`] (background push tasks process-wide), and
-//! [`CODEC_SLOTS`] (concurrent compress/decompress, off the runtime workers).
+//! [`CODEC_SLOTS`] (concurrent local-cache copies, off the runtime workers).
 //!
-//! Above them sits the per-cache request ceiling
-//! ([`RemoteCacheDef::concurrency`]), and that ceiling is **split in two** —
-//! metadata requests and bulk blob transfers each get their own slice (see
-//! [`META_SLOT_RESERVE`]). They are not interchangeable: a blob stream occupies a
-//! request slot for its whole multi-second transfer, while a manifest read is a
-//! few hundred bytes on the critical path under the target's per-addr write lock
-//! and bounded by [`METADATA_TIMEOUT`]. Sharing one budget lets bulk traffic
-//! starve the metadata a build is actually blocked on.
+//! Each cache also has a request limit ([`RemoteCacheDef::concurrency`]). Part
+//! of it is reserved for metadata requests, and blob transfers can never use
+//! that part (see [`META_SLOT_RESERVE`]). A blob stream holds a request slot for
+//! its whole transfer, which takes seconds. A manifest read is a few hundred
+//! bytes, but the build waits for it under the target's per-addr write lock, and
+//! it is bounded by [`METADATA_TIMEOUT`]. With one shared budget, blob traffic
+//! would starve the metadata that the build is blocked on.
 
 use crate::engine::Engine;
 use crate::engine::cache_backend_registry::{
@@ -114,36 +113,33 @@ use tracing::{debug, info, warn};
 /// Max blobs of a *single* revision transferred concurrently, on both the pull
 /// and the push side.
 ///
-/// Fanning a revision out is what makes a multi-output target fast, but it must
-/// stay bounded: each in-flight download holds an open temp file plus a live
-/// response stream, and each in-flight upload holds an `object_store` multipart
-/// buffer (10 MiB per in-flight part; the writer is pinned to one part, so 10
-/// MiB). A target with thousands of artifacts, multiplied by the
-/// engine's own target-level parallelism, would otherwise run the process out of
-/// file descriptors or memory. Requests past this bound simply queue.
+/// Parallel transfers make a multi-output target fast, but each one costs
+/// resources. A download holds an open temp file and a live response stream. An
+/// upload holds one 10 MiB `object_store` multipart buffer (the writer is pinned
+/// to one part in flight). Without a bound, many targets with thousands of
+/// artifacts each would run the process out of file descriptors or memory.
+/// Requests past this bound queue.
 pub(crate) const REVISION_BLOB_CONCURRENCY: usize = 32;
 
 /// Max background upload *tasks* in flight process-wide.
 ///
 /// [`Engine::spawn_remote_upload`] detaches one task per newly-cached target, so
-/// without a bound a wide build spawns hundreds at once. Each holds a copy of
-/// every one of its blobs as a temp file for its whole lifetime, and competes with the
-/// critical-path *pulls* for the same per-cache request budget
-/// ([`RemoteCacheDef::concurrency`]). Capping the task count bounds temp-disk use
-/// and keeps pushes — which are pure background work — from crowding out the
-/// pulls a blocked target is actually waiting on. Uploads are network-bound and
-/// each fans out to [`REVISION_BLOB_CONCURRENCY`] blobs, so a modest cap still
-/// saturates the link.
+/// without a bound a wide build spawns hundreds at once. Each task holds a temp
+/// copy of every one of its blobs until it ends. It also competes for the
+/// per-cache request budget ([`RemoteCacheDef::concurrency`]) with the *pulls*
+/// that blocked targets wait for. The cap bounds the temp disk use and leaves
+/// room for those pulls. Each upload sends up to [`REVISION_BLOB_CONCURRENCY`]
+/// blobs at once, so a small cap still saturates the network link.
 const MAX_CONCURRENT_UPLOADS: usize = 16;
 
 static UPLOAD_SLOTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_UPLOADS));
 
-/// Backstop on one background push, queue wait included.
+/// Time limit on one background push, queue wait included.
 ///
-/// Generous — a legitimately large revision over a slow link should finish, not
-/// get cut off. It exists only so a wedged push can't hold the process open
-/// forever (see [`Engine::spawn_remote_upload`]); abandoning one costs nothing
-/// but a remote cache miss next time, since the revision is already local.
+/// It is long so that a large revision over a slow link can finish. It exists
+/// only so that a stuck push cannot hold the process open forever (see
+/// [`Engine::spawn_remote_upload`]). An abandoned push costs only a remote cache
+/// miss next time, because the revision is already local.
 const UPLOAD_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 /// The error of a push that ended without every writable cache having the
@@ -165,35 +161,32 @@ pub(crate) enum Upload {
 /// Age past which a file under `remote-tmp` cannot belong to a live transfer,
 /// used by [`sweep_abandoned_temps`].
 ///
-/// The floor is derived: [`UPLOAD_DEADLINE`] bounds the push end to end, queue
-/// wait included, and the temp is created inside that bound; the pull side has no
-/// deadline of its own but stays fresh because a progressing transfer keeps
-/// advancing the temp's mtime, and a *stalled* one is killed by the backend's
-/// inactivity bound (see [`CacheBackend::get_to_file`]). Past that, plus the gap between
-/// the last byte and the copy into the local cache, a file can only be residue from a run
-/// hard-killed before its [`TempBlob`] could be dropped.
+/// The minimum safe value follows from how long a live temp can go without a
+/// write:
+/// - On a push, [`UPLOAD_DEADLINE`] bounds the whole task, and the temp is
+///   created inside that bound.
+/// - A pull has no deadline, but a transfer that progresses keeps advancing the
+///   temp's mtime. The backend's inactivity bound ends one that stalls (see
+///   [`CacheBackend::get_to_file`]). A short gap follows, between the last byte
+///   and the copy into the local cache.
 ///
-/// The value sits far above that floor on purpose, because the two directions are
-/// not symmetric. Too *large* only delays reclaiming residue — disk, bounded by
-/// time rather than by crash count, so a crash loop retains at most this much no
-/// matter how often it crashes. Too *small* unlinks a live temp out from under a
-/// concurrent heph against the same home, which on the pull side is a hard error
-/// rather than a miss. The mtime-freshness premise also assumes the peer is
-/// *running*: a suspended laptop or a `SIGSTOP`ed process stops advancing mtime
-/// while its transfer is still perfectly live, and only a margin this wide keeps
-/// that from looking abandoned.
+/// An older file can only come from a run that was killed before it could drop its
+/// [`TempBlob`].
 ///
-/// Because the `.blob` naming is unchanged, the first run of this binary reclaims
-/// what every pre-fix run left behind.
+/// The value is far above that minimum on purpose. Too *large* only delays the
+/// cleanup: a file stays at most this long, however often heph crashes. Too
+/// *small* deletes a live temp of a concurrent heph on the same home, and on a
+/// pull that is a hard error, not a miss. A suspended laptop or a `SIGSTOP`ed
+/// process also stops advancing mtime while its transfer is still live, and only a
+/// wide margin covers that.
 pub(crate) const TEMP_SWEEP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Permits for the synchronous local-cache I/O that brackets every transfer
-/// (blobs cross verbatim; nothing is compressed or decompressed here).
+/// Permits for the synchronous local-cache I/O before or after every transfer.
+/// Blobs are copied verbatim: nothing is compressed or decompressed here.
 ///
-/// That work is blocking and runs on the blocking pool (see
-/// [`run_codec`]), so it is capped at the core count: enough to keep every core
-/// busy, few enough that it can't drain the blocking pool that `tokio::fs` also
-/// draws from.
+/// That work runs on the blocking pool (see [`run_codec`]). The cap is the core
+/// count: enough to keep every core busy, and few enough to leave threads of the
+/// pool for `tokio::fs`.
 static CODEC_SLOTS: LazyLock<Semaphore> = LazyLock::new(|| {
     Semaphore::new(
         std::thread::available_parallelism()
@@ -206,32 +199,29 @@ static CODEC_SLOTS: LazyLock<Semaphore> = LazyLock::new(|| {
 /// and a temp file) through `hcore::blocking::run`, bounded by [`CODEC_SLOTS`].
 ///
 /// It must **not** run on a runtime worker. Copying a revision's blobs is
-/// blocking I/O that takes hundreds of milliseconds to seconds; with
-/// hundreds of targets pulling and pushing at once, doing it inline occupies
-/// every worker thread and the runtime stops polling *everything* — in-flight
-/// transfers, their inactivity deadlines, the TUI. The build looks hung even
-/// though no lock is actually deadlocked. (The previous `block_or_inline` did
-/// exactly that: inline on Linux, `block_in_place` on macOS.)
+/// blocking I/O that takes from hundreds of milliseconds to seconds. With
+/// hundreds of targets pulling and pushing at once, inline copies occupy every
+/// worker thread. The runtime then stops polling *everything*: transfers in
+/// flight, their inactivity deadlines, the TUI. The build looks hung although
+/// nothing is deadlocked.
 ///
-/// `hcore::blocking` rather than a bare `spawn_blocking` for its concurrency
-/// bound — `CODEC_SLOTS` caps this class tighter still.
+/// `hcore::blocking` has a concurrency bound, which a bare `spawn_blocking` does
+/// not. `CODEC_SLOTS` caps this work at a lower number.
 ///
-/// The closure is `Send`, but the values it builds are not required to be — the
-/// non-`Send` local-cache reader/writer is created and dropped entirely inside
-/// it and never crosses an `await`.
+/// The closure is `Send`, but the values it builds need not be. The non-`Send`
+/// local-cache reader or writer is created and dropped inside the closure and
+/// never crosses an `await`.
 async fn run_codec<F, R>(what: &'static str, f: F) -> anyhow::Result<R>
 where
     F: FnOnce() -> anyhow::Result<R> + Send + 'static,
     R: Send + 'static,
 {
-    // Observe before queueing, so "saturated" times the wait rather than the
-    // moment a permit came free. `codec` is declared by `diag::global()` and was
-    // never fed, so its saturation was structurally unreportable.
+    // Observe before queueing, so that "saturated" measures the wait and not the
+    // moment a permit came free.
     let d = crate::engine::diag::global();
     let codec = d.limiter("codec");
-    // Idempotent, so arming it here costs one atomic load per call and saves a
-    // separate one-time hook. `CODEC_SLOTS` is a process-wide static, so the
-    // closure captures nothing.
+    // Attaching is idempotent, so doing it on every call costs one atomic load
+    // and needs no separate one-time hook.
     codec.attach_gauge(|| CODEC_SLOTS.available_permits());
     codec.observe(CODEC_SLOTS.available_permits(), d.now_ms());
     let _permit = CODEC_SLOTS
@@ -243,28 +233,26 @@ where
         .with_context(|| format!("remote cache {what}"))
 }
 
-/// Extension every transient blob under `remote-tmp` carries, so the sweep can
-/// tell its own residue from anything else that ends up in the directory.
+/// Extension of every transient blob under `remote-tmp`, so that the sweep can
+/// tell them from any other file in the directory.
 const TEMP_BLOB_EXT: &str = "blob";
 
 /// A transient file under `remote-tmp`, unlinked when dropped.
 ///
-/// Every temp here is consumed and discarded within the operation that made it —
-/// none is ever promoted to a final path — so the guard is unconditional and
-/// needs no disarm, and the directory may sit on any filesystem: nothing is
-/// renamed out of it. A scratch snapshot's archive is one too
+/// The operation that makes a temp file also consumes it, and no temp file is
+/// ever renamed to a final path. So the guard always deletes, and the directory
+/// may be on any filesystem. The archive of a scratch snapshot is one too
 /// (`scratch_remote`): packed here and uploaded by path, or downloaded here
 /// and unpacked from it.
 ///
-/// It has to be RAII rather than a `remove_file` on each exit, because most of
-/// the exits are not `return`s. The future can be dropped at any `await`: a
-/// sibling in the same [`REVISION_BLOB_CONCURRENCY`] `buffered` stream failed,
-/// the request was cancelled, or the whole background push was abandoned at
-/// [`UPLOAD_DEADLINE`]. A [`run_codec`] closure that nobody is waiting for is the
-/// sharp case — it still runs to completion on the blocking pool, so the
-/// abandoned copy leaves behind a *complete* file. Nothing else deletes these
-/// (the age-gated [`sweep_abandoned_temps`] is a crash backstop, not a mechanism),
-/// so a missed path is disk that leaks past the process.
+/// A drop guard is necessary, because a `remove_file` at each `return` misses
+/// most exits. The future can be dropped at any `await`: a sibling in the same
+/// [`REVISION_BLOB_CONCURRENCY`] `buffered` stream failed, the request was
+/// cancelled, or the background push was abandoned at [`UPLOAD_DEADLINE`]. A
+/// [`run_codec`] closure still runs to its end on the blocking pool when nobody
+/// waits for it, so an abandoned copy leaves a *complete* file. Only
+/// [`sweep_abandoned_temps`] would delete a file that the guard misses, and only
+/// after [`TEMP_SWEEP_AGE`].
 #[derive(Debug)]
 pub(crate) struct TempBlob(PathBuf);
 
@@ -282,10 +270,9 @@ impl TempBlob {
 
 impl Drop for TempBlob {
     fn drop(&mut self) {
-        // A guard that cannot unlink is the exact failure this type exists to
-        // prevent, and the sweep won't look at the file for another
-        // `TEMP_SWEEP_AGE` — say so rather than swallowing it. `NotFound` is
-        // ordinary: the path is reserved before the file is created.
+        // Log a failed delete: the file stays on disk until the sweep, at least
+        // `TEMP_SWEEP_AGE` later. `NotFound` is normal, because the path is
+        // reserved before the file is created.
         if let Err(e) = std::fs::remove_file(&self.0)
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -299,21 +286,20 @@ impl Drop for TempBlob {
 }
 
 /// Remove temp blobs left by runs that died before their [`TempBlob`] could be
-/// dropped (SIGKILL, panic-abort, power loss) — nothing else reclaims those.
+/// dropped (SIGKILL, panic-abort, power loss). Nothing else deletes those.
 ///
-/// Age-gated on purpose, and best-effort throughout: the temp dir is shared by
-/// every heph process against this home, so an unconditional sweep would delete a
-/// concurrent run's live temps — and for a pull, a temp vanishing mid-transfer is
-/// a fatal error, not a miss. See [`TEMP_SWEEP_AGE`].
+/// Every heph process on this home shares the temp dir, so the sweep takes only
+/// files older than [`TEMP_SWEEP_AGE`]. Otherwise it would delete the live temps
+/// of a concurrent run, and a pull whose temp disappears fails with an error, not
+/// a miss. The sweep is best-effort: it never fails.
 pub(crate) fn sweep_abandoned_temps(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     // "Now" comes from the directory's own filesystem, not the process clock.
-    // The two can disagree — an NFS server running behind, a laptop resumed from
-    // sleep — and comparing across them can read a *live* temp as provably old.
-    // Deleting one out from under a transfer is not a miss on that pull, it is a
-    // hard error. Same clock on both sides, and any skew cancels.
+    // The two can disagree (an NFS server that runs behind, a laptop resumed from
+    // sleep), and then a *live* temp can look old. Deleting it makes that pull
+    // fail with an error. With one clock on both sides, the skew cancels out.
     let now = match sweep_clock(dir) {
         Some(now) => now,
         None => {
@@ -327,8 +313,8 @@ pub(crate) fn sweep_abandoned_temps(dir: &Path) {
         if path.extension().is_none_or(|e| e != TEMP_BLOB_EXT) {
             continue;
         }
-        // Unreadable metadata or an mtime in the future both read as "not
-        // provably old" — keep it.
+        // A file with unreadable metadata or an mtime in the future is not
+        // provably old, so keep it.
         let abandoned = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -341,9 +327,9 @@ pub(crate) fn sweep_abandoned_temps(dir: &Path) {
         }
         match std::fs::remove_file(&path) {
             Ok(()) => swept += 1,
-            // A `.blob` directory, EPERM, an immutable flag: nothing will ever
-            // reclaim it and the sweep is the only thing that looks, so it has to
-            // be said out loud rather than counted as kept.
+            // Any other error (a `.blob` directory, EPERM, an immutable flag) is
+            // logged below, not counted as kept: only the sweep looks at these
+            // files, so nothing else would report one that cannot be deleted.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 failed += 1;
@@ -369,10 +355,10 @@ pub(crate) fn sweep_abandoned_temps(dir: &Path) {
 /// The current time as `dir`'s own filesystem records it, by writing a file there
 /// and reading back its mtime.
 ///
-/// Deliberately not [`std::time::SystemTime::now`] — see [`sweep_abandoned_temps`].
-/// The name is outside [`TEMP_BLOB_EXT`], so a concurrent sweep never treats it as
-/// residue; two processes racing on it only overwrite each other's timestamp,
-/// which is all either one wanted.
+/// Not [`std::time::SystemTime::now`], for the reason [`sweep_abandoned_temps`]
+/// gives. The file does not have the extension [`TEMP_BLOB_EXT`], so a concurrent
+/// sweep never deletes it. Two processes that race on it only overwrite each
+/// other's timestamp, which is harmless.
 fn sweep_clock(dir: &Path) -> Option<std::time::SystemTime> {
     let probe = dir.join(".sweep-clock");
     let now = std::fs::File::create(&probe)
@@ -382,12 +368,11 @@ fn sweep_clock(dir: &Path) -> Option<std::time::SystemTime> {
     now
 }
 
-/// One cache entry from `caches:` — name plus URI, permissions, and request cap.
+/// One cache entry from `caches:`: name, URI, permissions, and request cap.
 ///
-/// Credentials are not part of it: they come from the cache's `credential`, or
-/// the environment — the backend's own namespace, or this cache's own
-/// `HEPH_CACHE_<NAME>_*` namespace, which is why `name` is load-bearing beyond
-/// diagnostics.
+/// It holds no secret. Credentials come from the target that `credential` names,
+/// or from the environment: the backend's own variables, or this cache's
+/// `HEPH_CACHE_<NAME>_*` variables. So `name` matters beyond diagnostics.
 /// Plain data so it can live in [`crate::engine::Config`] (Clone/Debug/PartialEq).
 #[derive(Clone, PartialEq, Eq)]
 pub struct RemoteCacheDef {
@@ -399,7 +384,7 @@ pub struct RemoteCacheDef {
     pub concurrency: usize,
     /// `caches.<name>.endpoint`: passed to the plugin's backend as the
     /// option `endpoint` ([`Self::backend_options`]). Core's own schemes
-    /// take none — see [`StoreOptions`].
+    /// take none (see [`StoreOptions`]).
     pub endpoint: Option<String>,
     /// `caches.<name>.region`: as `endpoint`, the option `region`.
     pub region: Option<String>,
@@ -416,8 +401,8 @@ pub(crate) const BACKEND_OPTION_KEYS: [&str; 2] = ["endpoint", "region"];
 
 impl RemoteCacheDef {
     /// The options a plugin backend gets, by key: each of the cache's
-    /// backend settings that is set, under its `.hephconfig` key. Opaque to
-    /// core; the backend parses them and refuses a key it does not take.
+    /// backend settings that is set, under its `.hephconfig` key. Core does not
+    /// interpret them: the backend parses them and refuses a key it does not take.
     pub fn backend_options(&self) -> std::collections::BTreeMap<String, String> {
         let [endpoint, region] = BACKEND_OPTION_KEYS;
         [(endpoint, &self.endpoint), (region, &self.region)]
@@ -426,11 +411,11 @@ impl RemoteCacheDef {
             .collect()
     }
 
-    /// Coarse kind of core's own backend for the URI scheme — `http`, `file`,
+    /// Coarse kind of core's own backend for the URI scheme: `http`, `file`,
     /// `memory`, or `other` for a scheme core does not serve (a plugin
     /// backend's kind is its declaration's `kind_label`; see
-    /// [`Engine::remote_cache_kinds`]). The bucket/host/path is dropped, so
-    /// this is non-PII and safe to report in telemetry.
+    /// [`Engine::remote_cache_kinds`]). It leaves out the bucket, host and path,
+    /// so it holds no personal data and telemetry may report it.
     pub fn backend_kind(&self) -> &'static str {
         match self.scheme().as_str() {
             "http" | "https" => "http",
@@ -488,68 +473,60 @@ impl std::fmt::Debug for RemoteCacheDef {
     }
 }
 
-/// Requests reserved for *metadata* — manifest reads and blob presence checks,
-/// including the small downloads that stand in for one
-/// ([`Engine::download_as_proof`]) — out of a cache's request budget
-/// ([`RemoteCacheDef::concurrency`]).
+/// Requests of a cache's budget ([`RemoteCacheDef::concurrency`]) that are
+/// reserved for *metadata*: manifest reads and blob presence checks, including
+/// the small downloads that replace a presence check
+/// ([`Engine::download_as_proof`]).
 ///
-/// Metadata and bulk blob transfers are not interchangeable, so they must not
-/// share one budget. A blob download holds its request slot for the entire
-/// stream — seconds to minutes; a manifest read is a few hundred bytes, sits on
-/// the critical path under the target's per-addr **write** lock, and is bounded
-/// by [`METADATA_TIMEOUT`].
+/// A blob stream can never occupy a reserved slot. A blob download holds its slot
+/// for the entire stream, from seconds to minutes. A manifest read is a few
+/// hundred bytes, but the build waits for it under the target's per-addr
+/// **write** lock, and it is bounded by [`METADATA_TIMEOUT`].
 ///
-/// Pooled together the bulk traffic wins and the build loses: a wide `//...` over
-/// a fully-cached graph resolves thousands of targets at once, every request slot
-/// fills with blob streams, and each queued manifest read waits out its whole
-/// 60s timeout *without ever reaching the network*. Three of those in a row trip
-/// the breaker below and a perfectly healthy cache drops out of the run — the
-/// build then rebuilds everything from scratch and looks hung.
+/// With one shared budget, a wide `//...` over a fully cached graph resolves
+/// thousands of targets at once and blob streams fill every slot. Each queued
+/// manifest read then waits out its whole 60s timeout *without ever reaching the
+/// network*. Three of those in a row trip the breaker below, and the run stops
+/// using a healthy cache. The build then rebuilds everything and looks hung.
 ///
-/// So metadata gets a reserve of its own that a blob stream can never occupy.
-///
-/// This is a **floor, not a ceiling**. An earlier version partitioned the budget
-/// outright — metadata could use only these slots even while every bulk slot sat
-/// idle. That inverts on a metadata-heavy run: resolving a fully-cached graph is
-/// almost entirely manifest reads and presence checks (a target whose manifest is
-/// local but whose blobs are not still has to ask the remote), so a build would
-/// serialize thousands of targets through 32 slots while 224 went unused. See
-/// [`ConfiguredCache::meta_op`] for how the floor is preserved without the cap.
+/// This is a **minimum, not a maximum**: metadata may also use idle slots of the
+/// shared pool (see [`ConfiguredCache::meta_op`]). Resolving a fully cached graph
+/// is almost entirely manifest reads and presence checks, because a target whose
+/// manifest is local but whose blobs are not still has to ask the remote. With
+/// these 32 slots as a maximum, a budget of 256 would leave 224 unused.
 const META_SLOT_RESERVE: usize = 32;
 
 /// Split a cache's request budget into `(metadata reserve, shared pool)` slot
 /// counts.
 ///
 /// The reserve is [`META_SLOT_RESERVE`], or half the budget when that is smaller,
-/// so a deliberately tiny `concurrency` still leaves room for both classes.
+/// so a very small `concurrency` still leaves room for both classes.
 ///
-/// The two sum to the budget, so the store's own request cap (`LimitStore`) is
-/// never the binding constraint and therefore never a place where the two
-/// classes contend again — but that holds only while **one slot means one store
-/// request**. A multipart writer left at `object_store`'s default concurrency
-/// takes a store permit per in-flight part, and one blob slot silently becomes
-/// eight; see `ObjStoreBackend`'s multipart writer, which pins it to one.
+/// The two sum to the budget, so no request ever waits on the store's own request
+/// cap (`LimitStore`), where the two classes would compete again. That holds only
+/// while **one slot means one store request**. At `object_store`'s default
+/// concurrency, a multipart writer takes a store permit per part in flight, so one
+/// blob slot becomes eight. `ObjStoreBackend`'s multipart writer therefore pins it
+/// to one.
 fn split_request_budget(concurrency: usize) -> (usize, usize) {
     let total = concurrency.max(2);
     let reserve = META_SLOT_RESERVE.min(total / 2).max(1);
     (reserve, (total - reserve).max(1))
 }
 
-/// After this many consecutive failures a cache is circuit-broken: skipped
-/// without further network calls or log lines. Stops a down or misconfigured
-/// (e.g. auth-failing) cache from slowing every target and flooding the logs on a
-/// wide build.
+/// After this many consecutive failures the breaker of a cache opens: heph skips
+/// the cache, with no network call and no log line. Otherwise a cache that is down
+/// or misconfigured would slow every target and flood the logs of a wide build.
 const FAILURE_THRESHOLD: usize = 3;
 
 /// How long the breaker stays open the first time it trips, doubling on each
 /// consecutive trip up to [`BREAKER_COOLDOWN_MAX`].
 ///
-/// The breaker is a *pause*, not a death sentence. Tripping it permanently means
-/// three transient errors early in a long build cost the remote cache for the
-/// whole run — every later target rebuilds and re-uploads, which is far more
-/// expensive than retrying. Backing off exponentially keeps a genuinely dead or
-/// misconfigured cache cheap (a handful of probes over the run) while letting a
-/// blip heal.
+/// The breaker only *pauses* the cache. If it opened for good, three transient
+/// errors early in a long build would cost the remote cache for the whole run.
+/// Every later target would rebuild and upload again, which costs far more than a
+/// retry. With an exponential backoff, a cache that is really down costs only a
+/// few probes per run, and one with a short outage comes back.
 const BREAKER_COOLDOWN: Duration = Duration::from_secs(15);
 
 /// Ceiling on the exponential breaker backoff.
@@ -563,15 +540,15 @@ fn elapsed_ms() -> u64 {
     u64::try_from(PROCESS_START.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The one-line warning for an auth failure that disables cache `cache`: what
-/// failed and why, as briefly as the error allows; what that costs; and the
-/// backend's [`auth_remedy`] when it has one, last, so the command copies
-/// cleanly.
+/// The one-line warning for an auth failure that disables cache `cache`. It says
+/// what failed and why, as briefly as the error allows, and what that costs. The
+/// backend's [`auth_remedy`], when it has one, comes last, so that the command is
+/// easy to copy.
 ///
-/// The full cause chain is logged separately at debug. A refusal's reason is
-/// the response body the server sent — a token endpoint's multi-line JSON, an
-/// object store's XML error document — which otherwise dominates the warning; when the
-/// warning shows less than the whole chain it says how to see the rest.
+/// The full cause chain is logged separately at debug. A refusal's reason is the
+/// response body of the server (a token endpoint's multi-line JSON, an object
+/// store's XML error document), which would fill the warning. When the warning
+/// shows less than the whole chain, it says how to see the rest.
 ///
 /// The [`BackendFailure`] marker that typed the failure is left out of the
 /// chain: it is the kind, not a cause, and the backend's own words say the
@@ -603,7 +580,7 @@ pub(crate) fn auth_warning(
     msg.push('.');
     if let Some(remedy) = remedy {
         msg.push_str(" To sign in again, run `");
-        // A backend's own words of when it was opened, and heph may know more secrets by now.
+        // The backend wrote this text when it opened, and heph may have learned more secrets since.
         msg.push_str(&crate::engine::failure_record::scrub_live(remedy));
         msg.push('`');
     }
@@ -621,10 +598,9 @@ pub(crate) fn auth_warning(
 /// The one-line warning for the first failure of a cache at `op` that is not
 /// an auth failure.
 ///
-/// `chain_message` is the cause chain with each cause once, no backtrace
-/// (`{e:?}` would dump the full `Caused by:` ladder plus a process backtrace);
-/// `scrubbed_line` keeps a response body it carries from taking over the
-/// warning. The whole chain goes to debug.
+/// `chain_message` gives each cause once and no backtrace. `{e:?}` would print
+/// the full `Caused by:` list and a process backtrace. `scrubbed_line` cuts a long
+/// response body. The whole chain goes to debug.
 fn unavailable_warning(op: &str, e: &anyhow::Error) -> String {
     let (detail, cut) = scrubbed_line(&hcore::hmemoizer::chain_message(e));
     let more = if cut {
@@ -654,11 +630,11 @@ fn push_credential_remedy(msg: &mut String, accepts: &[String]) {
 }
 
 /// A cache with `write: true` and no `credential:`, served by a plugin
-/// backend that takes one ([`Unsigned::Plugin`]): its uploads would go out
+/// backend that takes one ([`Unsigned::Plugin`]). Its uploads would go out
 /// unsigned ([`OpenRequest::credentialed`]), the store would refuse the first,
-/// and the cache would be off for the rest of every run. Refused when the
-/// caches are built instead, before any target runs: fatal, or the cache left
-/// out with a warning, as [`MissingBackend`] says.
+/// and the cache would be off for the rest of every run. So heph refuses it when
+/// it builds the caches, before any target runs. The refusal is fatal, or leaves
+/// the cache out with a warning, as [`MissingBackend`] says.
 ///
 /// Core's own `https://` backend is not refused: a self-hosted HTTP cache may
 /// take anonymous writes.
@@ -705,9 +681,9 @@ impl UnsignedWriteCache {
         msg
     }
 
-    /// The short warning for a cache a lenient command leaves out: the
-    /// remedy is the fatal message's, which the commands that need the cache
-    /// print.
+    /// The short warning for a cache that a lenient command leaves out. It has no
+    /// remedy: the fatal message has it, and the commands that need the cache
+    /// print that one.
     pub(crate) fn skipped(&self) -> String {
         format!(
             "remote cache `{}` skipped: it has `write: true` but no `credential:`",
@@ -725,7 +701,7 @@ impl std::fmt::Display for UnsignedWriteCache {
 impl std::error::Error for UnsignedWriteCache {}
 
 /// Whether a cache's requests go out unsigned, and so what the end of its
-/// [`auth_warning`] says about signing them. Worked out once, when the cache
+/// [`auth_warning`] says about signing them. Computed once, when the cache
 /// is configured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Unsigned {
@@ -784,15 +760,16 @@ const UNSIGNED_PLUGIN_HINT: &str = " The cache has no `credential:`, so its requ
 /// reason parser does not recognize (a proxy's HTML page) can be kilobytes.
 const WARNING_DETAIL_MAX_CHARS: usize = 300;
 
-/// [`one_line`] of a text scrubbed of the secrets this process holds, before
-/// the cut can halve one: a store, a backend or a login command may quote the
-/// credential it refuses. For where no request is at hand to say what it knows.
+/// [`one_line`] of a text, scrubbed of the secrets this process holds: a store, a
+/// backend or a login command may quote the credential it refuses. The scrub comes
+/// before the cut, because half a secret would not be recognized. For callers that
+/// have no request to say which secrets it knows.
 pub(crate) fn scrubbed_line(text: &str) -> (String, bool) {
     one_line(&crate::engine::failure_record::scrub_live(text))
 }
 
-/// `e`'s whole cause chain, for a line at debug. `HEPH_LOG` shows that to a person, and writes it to
-/// a log that they may send on, so it is scrubbed as [`scrubbed_line`].
+/// `e`'s whole cause chain, for a line at debug. `HEPH_LOG` can write that line to
+/// a log that a person sends to others, so it is scrubbed like [`scrubbed_line`].
 fn scrubbed_chain(e: &anyhow::Error) -> String {
     crate::engine::failure_record::scrub_live(&hcore::hmemoizer::chain_message(e)).into_owned()
 }
@@ -890,24 +867,24 @@ fn chain_without_marker(e: &anyhow::Error) -> String {
 }
 
 /// Whether the store refused the credential: the backend typed `e` as
-/// [`FailureKind::Auth`] (a 401/403, or a credential that could not be
-/// obtained for a reason other than the network — an expired login, a revoked
+/// [`FailureKind::Auth`]: a 401/403, or a credential that could not be
+/// obtained for a reason other than the network (an expired login, a revoked
 /// key, an unreadable credential file).
 ///
-/// Unlike every other failure this does not heal within a run — the user has to
-/// log in again — so the breaker does not back off and re-probe on it: the
-/// first one disables the cache for the rest of the run.
+/// Unlike every other failure, this one lasts for the whole run, because the user
+/// has to log in again. So the breaker does not back off and probe again: the
+/// first auth failure disables the cache for the rest of the run.
 pub(crate) fn is_auth_failure(e: &anyhow::Error) -> bool {
     BackendFailure::kind_of(e) == FailureKind::Auth
 }
 
-/// Per-cache failure tracking. The first error for a cache is logged once, then
-/// every later error is suppressed; after [`FAILURE_THRESHOLD`] consecutive
-/// failures the cache is paused for a backing-off cooldown so we stop hitting it
-/// at all. A success resets the consecutive-failure run *and* the backoff.
+/// Per-cache failure tracking. The first error for a cache is logged, and every
+/// later error is suppressed. After [`FAILURE_THRESHOLD`] consecutive failures the
+/// cache is paused for a cooldown that grows with each trip. A success resets the
+/// count of consecutive failures *and* the cooldown.
 ///
-/// An [auth failure](is_auth_failure) skips all of that: the cache is disabled
-/// for the rest of the run on the first one, and no later success re-arms it.
+/// The first [auth failure](is_auth_failure) disables the cache for the rest of
+/// the run, and no later success enables it again.
 #[derive(Default)]
 struct CacheHealth {
     warned: AtomicBool,
@@ -927,17 +904,16 @@ struct ConfiguredCache {
     def: RemoteCacheDef,
     backend: Arc<dyn CacheBackend>,
     /// The command that renews the backend's credential (`cloud login`), shown
-    /// when it is refused. Only for a credential with a known way to renew it
-    /// — a CLI login — and `None` otherwise: a remedy that is a guess sends the
-    /// user the wrong way. Shared with a plugin backend, which learns it when
-    /// it opens, on the cache's first operation.
+    /// when it is refused. Set only for a credential with a known way to renew it
+    /// (a CLI login), because a guess would mislead the user. Shared with a plugin
+    /// backend, which learns it when it opens, on the cache's first operation.
     remedy: Arc<std::sync::OnceLock<String>>,
     health: CacheHealth,
-    /// Metadata-only permits. Nothing bulk may take one, so a manifest read can
-    /// always find a slot that no blob stream is sitting on.
+    /// Metadata-only permits. No blob transfer may take one, so a manifest read
+    /// never waits here behind a blob stream.
     meta_reserve: Semaphore,
-    /// The rest of the budget. Blob transfers draw only from here; metadata
-    /// borrows from here first, so idle bulk capacity is usable.
+    /// The rest of the budget. Blob transfers take slots only from here. Metadata
+    /// tries here first, so that it can use slots no transfer needs.
     shared_slots: Semaphore,
     /// Set when the cache names a credential: the cache is skipped until the
     /// credential's first fetch enables it.
@@ -993,34 +969,29 @@ impl ConfiguredCache {
         }
     }
 
-    /// Run one metadata request — manifest read/write, revision listing, blob
-    /// presence — under the cache's metadata reserve and a hard
+    /// Run one metadata request (manifest read or write, revision listing, blob
+    /// presence) under the cache's metadata reserve and a hard
     /// [`METADATA_TIMEOUT`].
     ///
-    /// The slot is taken **before** the clock starts. The timeout is a liveness
-    /// bound on the request; charging it for time spent queued turns ordinary
-    /// backpressure into a fake failure, and three of those trip the breaker and
-    /// cost the whole run its cache. Queue time is bounded instead by *where* we
-    /// queue, below.
+    /// The slot is taken **before** the clock starts, because the timeout bounds
+    /// the request and not the wait in the queue. If it counted the wait, a busy
+    /// cache would look like a failing one: three timeouts trip the breaker, and
+    /// the run loses its cache. The slot order below keeps the wait short.
     ///
-    /// Slot order — the shared pool first, the reserve only as a fallback:
+    /// The shared pool comes first, and the reserve is only a fallback:
     ///
-    /// - `try_acquire` on the shared pool, never `acquire`. A success means bulk
-    ///   capacity was idle and we borrow it, which is what lets a metadata-heavy
-    ///   run use the whole budget instead of [`META_SLOT_RESERVE`] of it. It is a
-    ///   non-blocking barge, so we never *wait* behind a blob stream.
-    /// - On failure — bulk is saturated — fall back to the metadata reserve and
-    ///   wait there. Nothing bulk can hold one of those, so anything ahead of us
-    ///   is another short metadata request. That is the [`META_SLOT_RESERVE`]
-    ///   guarantee, and it is the reason the fallback order is not the other way
-    ///   round: draining the reserve first would leave later metadata queued on
-    ///   the shared pool, behind exactly the multi-GiB transfers this reserve
-    ///   exists to avoid.
+    /// - `try_acquire` on the shared pool, never `acquire`, so a metadata request
+    ///   never *waits* behind a blob stream. A success uses a slot that was idle.
+    ///   So a run with mostly metadata can use the whole budget, not only
+    ///   [`META_SLOT_RESERVE`] of it.
+    /// - When the shared pool is full, wait on the metadata reserve. No blob
+    ///   transfer can hold a slot there, so only short metadata requests are ahead.
+    ///   The opposite order would use up the reserve first and leave later
+    ///   metadata waiting on the shared pool, behind multi-GiB transfers.
     ///
-    /// The timeout also has to be *ours*: object_store's own budget
-    /// (`retry_config`) is sized for resuming multi-GiB blobs, so left to it a
-    /// wedged metadata request parks the target — and everything waiting on it —
-    /// for minutes.
+    /// object_store's own time budget (`retry_config`) is too long here: it is
+    /// sized for resuming multi-GiB blobs. With it alone, a stuck metadata request
+    /// would block the target, and everything that waits on it, for minutes.
     async fn meta_op<T, F>(&self, what: &str, fut: F) -> anyhow::Result<T>
     where
         F: Future<Output = anyhow::Result<T>>,
@@ -1028,11 +999,9 @@ impl ConfiguredCache {
         let _slot = match self.shared_slots.try_acquire() {
             Ok(slot) => slot,
             Err(_) => {
-                // Bulk is full and we are about to queue on the reserve. This is
-                // the limiter worth reporting: metadata never *waits* on
-                // `shared_slots` (it barges with `try_acquire`), so a gauge there
-                // reads zero during exactly the metadata starvation it would be
-                // meant to catch.
+                // The shared pool is full, so this request queues on the reserve.
+                // Report the reserve: metadata never *waits* on `shared_slots`,
+                // so a gauge there would not show that metadata is starved.
                 let d = crate::engine::diag::global();
                 d.limiter("remote-cache-metadata")
                     .observe(self.meta_reserve.available_permits(), d.now_ms());
@@ -1047,13 +1016,13 @@ impl ConfiguredCache {
             .with_context(|| format!("{what} timed out after {METADATA_TIMEOUT:?}"))?
     }
 
-    /// A slot from the bulk half of the request budget, for a transfer of the
+    /// A slot from the shared pool of the request budget, for a transfer of the
     /// object `id`, held for as long as its bytes move. Reported to the
     /// saturation watchdog before queueing (see [`observe_transfer_slots`]).
     ///
-    /// Keeping transfers out of the metadata reserve is what stops a wide pull
-    /// from starving the manifest reads and presence checks that decide every
-    /// other target's hit (see [`META_SLOT_RESERVE`]).
+    /// Transfers stay out of the metadata reserve. Otherwise a wide pull would
+    /// starve the manifest reads and presence checks that decide every other
+    /// target's hit (see [`META_SLOT_RESERVE`]).
     async fn bulk_slot(&self, id: &str) -> anyhow::Result<tokio::sync::SemaphorePermit<'_>> {
         observe_transfer_slots(self);
         self.shared_slots
@@ -1067,8 +1036,8 @@ impl ConfiguredCache {
         if self.health.auth_failed.load(Ordering::Relaxed) {
             return true;
         }
-        // Not yet enabled is a skip, not an error: nothing here reaches
-        // `note_err`, so it never counts toward the breaker.
+        // A cache that is not enabled yet is skipped, which is not an error:
+        // nothing here reaches `note_err`, so it never counts toward the breaker.
         if self.awaiting_credential() {
             return true;
         }
@@ -1091,9 +1060,9 @@ impl ConfiguredCache {
         self.credential.as_ref().is_some_and(|c| !c.enabled())
     }
 
-    /// A successful op clears the consecutive-failure run and re-arms the
-    /// breaker: the cache has demonstrably recovered, so the next outage starts
-    /// its backoff from scratch rather than inheriting the old one.
+    /// A successful op clears the count of consecutive failures and closes the
+    /// breaker. The cache has recovered, so the next outage starts its backoff
+    /// from the shortest cooldown.
     fn note_ok(&self) {
         self.health.consecutive_failures.store(0, Ordering::Relaxed);
         self.health.disabled_until_ms.store(0, Ordering::Relaxed);
@@ -1101,11 +1070,11 @@ impl ConfiguredCache {
     }
 
     /// Record a failed op: warn exactly once per cache, suppress the rest, and
-    /// trip the breaker after [`FAILURE_THRESHOLD`] consecutive failures — or
-    /// disable the cache outright on an [auth failure](is_auth_failure).
+    /// trip the breaker after [`FAILURE_THRESHOLD`] consecutive failures. An
+    /// [auth failure](is_auth_failure) disables the cache at once.
     fn note_err(&self, op: &str, e: &anyhow::Error) {
         // An operation the cache's credential made it skip says nothing about
-        // the cache: it is counted on the credential's cell, never here (D33).
+        // the cache: it is counted on the credential's cell, never here.
         if crate::engine::cache_credential::is_credential_skip(e) {
             return;
         }
@@ -1149,8 +1118,8 @@ impl ConfiguredCache {
             + 1;
         if n >= FAILURE_THRESHOLD && !self.broken() {
             // Double the previous cooldown (starting at `BREAKER_COOLDOWN`), so a
-            // cache that keeps failing is probed ever more rarely while a blip
-            // costs one short pause.
+            // cache that keeps failing is probed less and less often, and a short
+            // outage costs one short pause.
             let prev = self.health.cooldown_ms.load(Ordering::Relaxed);
             let cooldown = if prev == 0 {
                 u64::try_from(BREAKER_COOLDOWN.as_millis()).unwrap_or(u64::MAX)
@@ -1162,8 +1131,8 @@ impl ConfiguredCache {
             self.health
                 .disabled_until_ms
                 .store(elapsed_ms().saturating_add(cooldown), Ordering::Relaxed);
-            // Start the next window clean so recovery needs only one success, and
-            // a still-broken cache needs another full run of failures to re-trip.
+            // Reset the count, so a cache that still fails after the cooldown trips
+            // the breaker again only after another `FAILURE_THRESHOLD` failures.
             self.health.consecutive_failures.store(0, Ordering::Relaxed);
             warn!(
                 cache = %self.def.name,
@@ -1173,11 +1142,10 @@ impl ConfiguredCache {
         }
     }
 
-    /// Probe round-trip latency: one warmup call (discarded — it pays the
-    /// connection/TLS setup cost that would otherwise skew the first sample),
-    /// then [`LATENCY_SAMPLES`] consecutive measured calls reduced to their
-    /// median (resists a one-off spike). Any probe failing aborts the whole
-    /// measurement with that error.
+    /// Probe round-trip latency. One warmup call comes first and is not measured,
+    /// because it pays for the connection and TLS setup. The result is the median
+    /// of [`LATENCY_SAMPLES`] consecutive calls, so one slow call does not change
+    /// it. A probe that fails ends the whole measurement with its error.
     async fn probe_latency(&self) -> anyhow::Result<Duration> {
         self.probe_once().await.context("latency warmup probe")?;
         let mut samples = Vec::with_capacity(LATENCY_SAMPLES);
@@ -1195,12 +1163,11 @@ impl ConfiguredCache {
 
     /// One probe request, hard-bounded by [`LATENCY_PROBE_TIMEOUT`].
     ///
-    /// The bound is the point: `read_order` is a one-shot init that *every*
-    /// target's first remote read waits on, each already holding its per-addr
-    /// write lock. Left to the backend's own budget a probe against a hung
-    /// endpoint rides 20 retries over 30 minutes, and the whole build sits behind
-    /// it. Timing out just sorts that cache last (or, from `measure_latency`,
-    /// reports it unreachable).
+    /// `read_order` is initialized once, and *every* target's first remote read
+    /// waits for it while it holds its per-addr write lock. With only the
+    /// backend's own budget, a probe of a hung endpoint makes 20 retries over 30
+    /// minutes, and the whole build waits. A timeout only sorts that cache last
+    /// (or, from `measure_latency`, reports it unreachable).
     async fn probe_once(&self) -> anyhow::Result<()> {
         tokio::time::timeout(
             LATENCY_PROBE_TIMEOUT,
@@ -1214,8 +1181,8 @@ impl ConfiguredCache {
     }
 }
 
-/// Object key probed to measure cache latency. Never expected to exist; the
-/// backend round-trip is what we time.
+/// Object key probed to measure cache latency. It need not exist: only the
+/// round-trip to the backend is measured.
 const LATENCY_PROBE_KEY: &str = "__heph_latency_probe__";
 
 /// Measured (non-warmup) latency calls per cache. Odd so the median is a single
@@ -1223,19 +1190,19 @@ const LATENCY_PROBE_KEY: &str = "__heph_latency_probe__";
 const LATENCY_SAMPLES: usize = 3;
 
 /// Hard cap on one latency probe. A probe is a `HEAD` of a key that never
-/// exists — sub-second on any healthy cache, so a generous bound still fires
-/// only on a genuinely stuck endpoint.
+/// exists, which takes less than a second on a healthy cache. So this bound is
+/// reached only on an endpoint that is stuck.
 const LATENCY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Hard cap on one metadata request: manifest read or write, revision listing,
 /// blob presence check (a listing, or a download of at most
 /// [`DOWNLOAD_AS_PROOF_MAX_BYTES`]).
 ///
-/// All of them move little, so one that hasn't answered in a
-/// minute is stuck rather than slow. The bound matters because every one of them
-/// happens under a target's per-addr lock: left to the backend's own budget
-/// (`retry_config`, sized for resuming multi-GiB blobs) a single wedged request
-/// parks that target — and everything waiting on it — for minutes.
+/// All of them move few bytes, so one that has not answered in a minute is stuck,
+/// not slow. Every one of them happens under a target's per-addr lock. The
+/// backend's own budget (`retry_config`) is sized for resuming multi-GiB blobs.
+/// With it alone, one stuck request would block that target, and everything that
+/// waits on it, for minutes.
 ///
 /// Applied by [`ConfiguredCache::meta_op`], which takes the request's slot before
 /// starting the clock.
@@ -1254,10 +1221,10 @@ pub struct CacheLatency {
     pub latency: Option<Duration>,
 }
 
-/// The remote cache's own manifest — deliberately distinct from the local
-/// [`Manifest`], so the two layers can evolve separately. Today they store the
-/// same bytes: each entry's [`encoding`](RemoteManifestArtifact::encoding) is the
-/// local blob's, and upload and download copy blobs verbatim (see
+/// The remote cache's own manifest, distinct from the local [`Manifest`] so that
+/// the two formats can change separately. Both caches store the same blob bytes:
+/// each entry's [`encoding`](RemoteManifestArtifact::encoding) is the local
+/// blob's, and upload and download copy blobs verbatim (see
 /// [`cache_codec`](crate::engine::cache_codec)).
 #[derive(Debug, Clone, BorshSerialize, BorshDeserialize)]
 pub(crate) struct RemoteManifest {
@@ -1275,7 +1242,7 @@ pub(crate) struct RemoteManifestArtifact {
     /// The object's name: `c<digest>.<entry>`, or the plain `<entry>` an older
     /// heph uploads. That heph reads either as an opaque name.
     pub name: String,
-    /// Decoded (local) byte size — what the artifact unpacks to.
+    /// Decoded byte size: what the artifact unpacks to.
     pub size: u64,
     pub r#type: ManifestArtifactType,
     pub content_type: ManifestArtifactContentType,
@@ -1284,24 +1251,24 @@ pub(crate) struct RemoteManifestArtifact {
     pub encoding: ManifestArtifactEncoding,
 }
 
-/// Remote manifest format version — independent of the local manifest's, so the
-/// two can evolve separately. Informational, like the local one: the object
-/// name ([`REMOTE_MANIFEST`]) is what keeps an older heph from reading it.
+/// Remote manifest format version, independent of the local manifest's.
+/// Informational, like the local one: the object name ([`REMOTE_MANIFEST`]) is
+/// what keeps an older heph from reading it.
 const REMOTE_MANIFEST_VERSION: &str = "2.0.0";
 
-/// The object name of a revision's manifest on the remote. Its own constant,
-/// not the local [`MANIFEST_CURRENT`]: the local manifest moved to v3 (host
-/// paths, v3 blob names) while the remote format did not, so every heph reads
-/// and writes the remote manifest under the same key. The blobs are read under
-/// whatever name it gives them (see [`remote_entry_name`]), so naming them by
-/// digest needed no new version.
+/// The object name of a revision's manifest on the remote. Its own constant, not
+/// the local [`MANIFEST_CURRENT`]: the local manifest is at v3 (host paths, v3
+/// blob names) and the remote format is still v2. So an older heph and this one
+/// read and write the remote manifest under the same key. Both read a blob under
+/// whatever name the manifest gives it (see [`remote_entry_name`]), so a digest
+/// in the name needs no new version.
 pub(crate) const REMOTE_MANIFEST: &str = "manifest-v2.borsh";
 
 /// Whether the local artifact `a` and the remote one `b` are the same content:
 /// everything the two manifests say about it, except how each names the blob.
 ///
-/// The hashout is what ties them: with the names alone, an entry another run
-/// of the same inputs uploaded would pass for this one's.
+/// The hashout must match too. With the names alone, an entry that another run of
+/// the same inputs uploaded would pass for this one's.
 pub(crate) fn same_artifact(a: &ManifestArtifact, b: &RemoteManifestArtifact) -> bool {
     a.r#type == b.r#type
         && a.group == b.group
@@ -1329,16 +1296,16 @@ impl RemoteBlob {
     }
 }
 
-/// A revision *located* on one remote cache — the decision half of a remote hit.
+/// A revision *located* on one remote cache. It is enough to decide a remote hit.
 ///
-/// Holds no blob bytes. The manifest names the revision's artifacts, records
-/// each one's `hashout` (enough to answer "already built" and to feed a
-/// dependent's `hashin`) and its on-remote [`encoding`](RemoteManifestArtifact::encoding),
-/// so individual blobs can be pulled later, on demand, from the same cache the
-/// manifest came from (manifest affinity).
+/// Holds no blob bytes. The manifest names the revision's artifacts and records
+/// each one's `hashout`, enough to answer "already built" and to feed a
+/// dependent's `hashin`. It also records each one's
+/// [`encoding`](RemoteManifestArtifact::encoding) on the remote, so single blobs
+/// can be pulled later, on demand, from the same cache.
 pub(crate) struct RemoteRevision {
     /// The cache that served the manifest. Every blob of this revision is pulled
-    /// from it, so a revision is never spliced across caches.
+    /// from it, so a revision never mixes blobs of two caches.
     cache_idx: usize,
     pub manifest: RemoteManifest,
 }
@@ -1352,13 +1319,13 @@ impl RemoteRevision {
     /// never over that object. Asking for it is one request that finds nothing
     /// if the remote dropped it, and the bytes are checked against the digest.
     ///
-    /// Any other is matched by content ([`same_artifact`]), never by name. A
-    /// local manifest and a remote one for the same `(addr, hashin)` can describe different
-    /// runs: another machine rebuilt the target and uploaded over the entry this
-    /// one mirrored. Its blobs stored under this manifest's names would be served
-    /// with this manifest's hashouts. Likewise a `manifest-v1.borsh` an older
-    /// heph mirrored names bare blobs the remote no longer has. The caller
-    /// rebuilds either way.
+    /// Any other name is matched by content ([`same_artifact`]), never by name. A
+    /// local manifest and a remote one for the same `(addr, hashin)` can describe
+    /// different runs, when another machine rebuilt the target and uploaded over
+    /// the entry this machine mirrored. Matched by name, the blobs of that run
+    /// would be stored here and served with the hashouts of the local manifest.
+    /// Likewise, a `manifest-v1.borsh` that an older heph mirrored names bare
+    /// blobs which the remote does not have. In both cases the caller rebuilds.
     ///
     /// One content can be stored as different bytes. A digest name promises
     /// one of them, so only a remote blob of that digest may be saved under
@@ -1393,10 +1360,10 @@ pub(crate) const SNAPSHOT_STREAM_BUF: usize = 128 * 1024;
 /// One readable cache as the scratch lineage reads it, handed out by
 /// [`RemoteCacheSet::scratch_sources`].
 ///
-/// Each read is bounded the way the matching artifact read is — a listing or a
-/// `.meta` read as a metadata request, a snapshot as a blob — and its outcome
-/// feeds the cache's breaker, so scratch and artifact reads see one health
-/// record: either path's failures pause the cache for both.
+/// Each read has the bounds of the matching artifact read: a listing or a `.meta`
+/// read those of a metadata request, a snapshot those of a blob. Scratch and
+/// artifact reads share the cache's breaker, so failures of either pause the
+/// cache for both.
 pub struct ScratchSource<'a> {
     cache: &'a ConfiguredCache,
 }
@@ -1426,11 +1393,11 @@ impl ScratchSource<'_> {
         .await
     }
 
-    /// A small object, whole — a snapshot's `.meta`. `None` when it is absent.
+    /// A small object, whole: a snapshot's `.meta`. `None` when it is absent.
     ///
     /// Open and body share one [`METADATA_TIMEOUT`]: the object is a few
-    /// hundred bytes, so a body that outlasts the bound is a wedged connection,
-    /// not a large transfer.
+    /// hundred bytes, so a body that takes longer is a stuck connection, not a
+    /// large transfer.
     pub async fn read_small(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
         let what = format!("read remote scratch meta {key}");
         self.checked(
@@ -1443,17 +1410,15 @@ impl ScratchSource<'_> {
     /// A snapshot, downloaded to the file at `dest` (absolute, created or
     /// truncated): the number of bytes written, or `None` when it is absent.
     ///
-    /// To a file rather than returned whole because a snapshot is a whole
-    /// compressed cache, and holding one in memory makes the peak RSS of a pull
-    /// the size of the cache.
+    /// It goes to a file because a snapshot is a whole compressed cache: held in
+    /// memory, it would make the peak RSS of a pull the size of the cache.
     ///
-    /// Read as a blob is ([`get_to_file_checked`]): a bulk slot held for the
-    /// transfer, failed by the host's stall watchdog once `dest` stops
-    /// growing, which a large snapshot on a slow link does not do and a
-    /// stalled one does.
+    /// It is read like a blob ([`get_to_file_checked`]) and holds a slot of the
+    /// shared pool for the whole transfer. The host's stall watchdog fails it once
+    /// `dest` stops growing, so a large snapshot on a slow link is safe.
     ///
-    /// A local side that cannot take the file fails before the remote is
-    /// asked, and is not held against the cache.
+    /// If `dest` cannot be created, this fails before the remote is asked, and
+    /// does not count as a failure of the cache.
     pub async fn read_snapshot_into(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
         create_dest(dest)
             .await
@@ -1470,9 +1435,9 @@ impl ScratchSource<'_> {
     /// Run `fut` unless the breaker opened since this source was handed out,
     /// and record its outcome on the breaker.
     ///
-    /// Rechecked per read because a head walk makes several in a row — a list
-    /// and a `.meta` per entry, for each scope — and a cache that trips partway
-    /// through must stop costing a timeout per remaining request.
+    /// Each read checks again, because a head walk makes several in a row: for
+    /// each scope, a list and a `.meta` per entry. When the breaker trips partway,
+    /// the remaining requests must not each cost a timeout.
     async fn checked<T>(
         &self,
         op: &str,
@@ -1493,9 +1458,8 @@ impl ScratchSource<'_> {
     }
 }
 
-/// The ordered set of remote caches. Empty when no `caches:` are configured, in
-/// which case every method is a cheap no-op and the engine behaves exactly as
-/// before.
+/// The ordered set of remote caches. Empty when no `caches:` are configured, and
+/// then every method is a cheap no-op.
 pub struct RemoteCacheSet {
     caches: Vec<ConfiguredCache>,
     home: PathBuf,
@@ -1551,11 +1515,10 @@ impl RemoteCacheSet {
         missing: MissingBackend,
     ) -> anyhow::Result<Arc<Self>> {
         // Each cache reads credentials from a namespace derived from its name.
-        // The derivation is not injective — `a-b` and `a_b` both flatten to
-        // `HEPH_CACHE_A_B_` — so two caches can end up sharing one namespace.
-        // That is always a config mistake, and the cost of not catching it is a
-        // cache silently signing with another cache's credentials, so it is
-        // rejected by name rather than resolved by position.
+        // Two names can give one namespace: `a-b` and `a_b` both become
+        // `HEPH_CACHE_A_B_`. That is always a config mistake. Without this check
+        // a cache would sign with another cache's credentials and nobody would
+        // know, so both names are reported in an error.
         let mut namespaces: std::collections::HashMap<String, &str> =
             std::collections::HashMap::with_capacity(defs.len());
         for def in defs {
@@ -1600,10 +1563,10 @@ impl RemoteCacheSet {
                             concurrency: def.concurrency,
                             options: def.backend_options(),
                             cache_env_prefix,
-                            // A plugin reads no process environment of its
-                            // own: the host hands it the whole of it, so a
-                            // backend's ambient variables keep working without
-                            // core knowing their names.
+                            // A plugin does not read the process environment
+                            // itself. The host passes all of it, so the
+                            // variables a backend reads work without core
+                            // knowing their names.
                             env: remote_cache_objstore::utf8_env(std::env::vars_os()).collect(),
                             credentialed: def.credential.is_some(),
                         },
@@ -1621,7 +1584,7 @@ impl RemoteCacheSet {
                     continue;
                 }
                 // Core serves only its own schemes: every other one is a
-                // plugin's to provide (D23).
+                // plugin's to provide.
                 Some((scheme, None)) => {
                     let err = cache_backends.missing(&def.name, scheme);
                     match missing {
@@ -1634,8 +1597,8 @@ impl RemoteCacheSet {
                 }
                 None => {}
             }
-            // An `https://` host a plugin's store answers on would be read
-            // unsigned: refused, with the URI that plugin writes it as.
+            // Core would read an `https://` host of a plugin's store unsigned.
+            // Refuse it, and name the URI to write for that plugin instead.
             if let Ok(url) = url::Url::parse(&def.uri)
                 && let Some(refused) = cache_backends.claim_https(&def.uri, &url)
             {
@@ -1736,19 +1699,17 @@ impl RemoteCacheSet {
         })
     }
 
-    /// Readable caches, fastest-first, as `(name, backend)`.
+    /// Readable caches, fastest-first.
     ///
-    /// Exposed for the scratch lineage, which lives in its own key namespace
-    /// (`scratch/v1/…`) and cannot go through the revision/manifest paths above —
-    /// a scratch is keyed by a declaration and a branch, not by an input hash, so
-    /// none of the addr/hashin plumbing applies to it.
+    /// For the scratch lineage, which has its own key namespace (`scratch/v1/…`).
+    /// It cannot use the revision and manifest methods, because a scratch is keyed
+    /// by a declaration and a branch, not by an address and an input hash.
     ///
-    /// A [`ScratchSource`], not the bare backend: every read through it takes
-    /// the same breaker, metadata bound and request budget as an artifact read.
-    /// Handing out the backend let a scratch pull go around all three, so a
-    /// cache whose artifact reads had already timed out and tripped the breaker
-    /// still held a scratch prepare — and the slot lock under it — for as long
-    /// as object_store kept retrying.
+    /// Every read through a [`ScratchSource`] takes the same breaker, metadata
+    /// bound and request budget as an artifact read. The bare backend would go
+    /// around all three. Then a cache that already tripped the breaker would still
+    /// hold a scratch prepare, and the slot lock under it, for as long as
+    /// object_store retries.
     pub async fn scratch_sources(&self) -> Vec<ScratchSource<'_>> {
         let order = self.read_order().await;
         order
@@ -1759,10 +1720,10 @@ impl RemoteCacheSet {
             .collect()
     }
 
-    /// Writable caches, as `(name, backend)`, for the scratch lineage as
-    /// [`scratch_sources`](Self::scratch_sources) is. A credentialed cache
-    /// is left out until its credential enabled it, and nothing here says so:
-    /// a caller outside a target's run fetches first, with
+    /// Writable caches, as `(name, backend)`, for the scratch lineage like
+    /// [`scratch_sources`](Self::scratch_sources). A cache whose credential has not
+    /// enabled it yet is left out without a message. So a caller outside a target's
+    /// run fetches the credentials first, with
     /// [`Engine::fetch_cache_credentials`](crate::engine::Engine::fetch_cache_credentials).
     pub fn writable_backends(&self) -> Vec<(String, Arc<dyn CacheBackend>)> {
         self.caches
@@ -1806,7 +1767,7 @@ impl RemoteCacheSet {
     }
 
     /// Where the named cache's credential stands; `None` for a cache that
-    /// names none (or no such cache). What `heph auth explain` reports (D28).
+    /// names none (or no such cache). What `heph auth explain` reports.
     pub fn credential_state(&self, cache: &str) -> Option<CacheCredentialState> {
         self.caches
             .iter()
@@ -1816,7 +1777,7 @@ impl RemoteCacheSet {
     }
 
     /// Every configured cache that names `credential`, in config order, with
-    /// where it stands in this engine. What `heph auth explain` lists (D28).
+    /// where it stands in this engine. What `heph auth explain` lists.
     pub fn caches_naming(
         &self,
         credential: &hmodel::htaddr::Addr,
@@ -1830,8 +1791,8 @@ impl RemoteCacheSet {
 
     /// How many lookups and operations skipped the named cache while its
     /// credential could not serve, by reason (every [`CacheSkipReason`]);
-    /// `None` for a cache that names no credential. Feeds the end-of-run
-    /// summary (D28).
+    /// `None` for a cache that names no credential. Used by the end-of-run
+    /// summary.
     ///
     /// [`CacheSkipReason`]: crate::engine::cache_credential::CacheSkipReason
     pub fn credential_skips(
@@ -1870,20 +1831,20 @@ impl RemoteCacheSet {
         self.uploads_off.get().map(String::as_str)
     }
 
-    /// Whether any cache is readable — the gate for the download/read path.
+    /// Whether any cache is readable. If none is, heph skips the read path.
     pub(crate) fn has_readable(&self) -> bool {
         self.caches.iter().any(|c| c.def.read)
     }
 
-    /// Object key for a cached blob: the target address rendered as a path, so a
-    /// bucket browses like the source tree — `//pkg/path:name@v=x` with `hashin`
-    /// `abc` and object `manifest-v2.borsh` becomes
-    /// `pkg/path/name@v=x/abc/manifest-v2.borsh`, its blobs beside it.
+    /// Object key for a cached blob: the target address as a path, so that a
+    /// bucket has the layout of the source tree. `//pkg/path:name@v=x` with
+    /// `hashin` `abc` and object `manifest-v2.borsh` becomes
+    /// `pkg/path/name@v=x/abc/manifest-v2.borsh`, with its blobs beside it.
     ///
-    /// Readability never costs uniqueness: [`key_segment`] keeps a segment
-    /// verbatim only when it is unambiguously safe, otherwise it appends a hash
-    /// of the original (see there). Two distinct addresses therefore always
-    /// produce distinct key prefixes, so targets sharing a `hashin` never alias.
+    /// Two distinct addresses always give distinct key prefixes, so two targets
+    /// with the same `hashin` never share an object. For that, [`key_segment`]
+    /// keeps a segment verbatim only when it is safe, and otherwise appends a hash
+    /// of the original.
     fn key(addr: &Addr, hashin: &str, name: &str) -> String {
         let mut key = Self::revision_prefix(addr, hashin);
         key.push('/');
@@ -1891,9 +1852,9 @@ impl RemoteCacheSet {
         key
     }
 
-    /// Key prefix shared by every object of one revision — [`Self::key`] without
-    /// the artifact segment. One `list_names` of this prefix enumerates the whole
-    /// revision, which is how presence is checked without a request per artifact.
+    /// Key prefix shared by every object of one revision: [`Self::key`] without
+    /// the artifact segment. One `list_names` of this prefix lists the whole
+    /// revision, so a presence check needs no request per artifact.
     fn revision_prefix(addr: &Addr, hashin: &str) -> String {
         let mut key = String::new();
         for c in addr.package.components() {
@@ -1907,8 +1868,8 @@ impl RemoteCacheSet {
     }
 
     /// Probe every cache's round-trip latency once, concurrently, and report it.
-    /// Drives `heph tool cache measure-latency`; also persists the resulting read
-    /// order so subsequent runs skip the probe.
+    /// Used by `heph tool cache measure-latency`. It also saves the resulting read
+    /// order, so that later runs skip the probe.
     pub async fn measure_latency(&self) -> Vec<CacheLatency> {
         let probes = self.caches.iter().map(|c| async move {
             // A credentialed cache is never probed: nothing here fetches its
@@ -1938,8 +1899,8 @@ impl RemoteCacheSet {
         let mut results: Vec<CacheLatency> = join_all(probes).await;
         results.sort_by_key(|r| r.latency.unwrap_or(UNREACHABLE));
 
-        // Persist the read order (readable caches, fastest first) so the next run
-        // doesn't have to re-probe.
+        // Save the read order (readable caches, fastest first) so that the next run
+        // does not probe again.
         let order: Vec<String> = results
             .iter()
             .filter(|r| r.readable)
@@ -2019,8 +1980,8 @@ impl RemoteCacheSet {
                 let lat = match c.probe_latency().await {
                     Ok(d) => d,
                     Err(e) => {
-                        // Log-once + breaker via shared health; a probe that fails
-                        // sorts the cache last (and may trip the breaker).
+                        // A failed probe counts toward the breaker like any other
+                        // failure, and sorts the cache last.
                         c.note_err("latency probe", &e);
                         UNREACHABLE
                     }
@@ -2041,13 +2002,13 @@ impl RemoteCacheSet {
         ordered
     }
 
-    /// Drain a small object (the manifest) fully into memory. Manifests are tiny
-    /// by design, so buffering one is fine; blobs never take this path.
+    /// Read a small object (the manifest) fully into memory. Blobs never take this
+    /// path.
     ///
-    /// A timeout surfaces as an ordinary error, which the caller already treats as
-    /// "this cache didn't serve it", so a wedged cache falls through to the next
-    /// one instead of parking the target. See [`ConfiguredCache::meta_op`] for the
-    /// slot/timeout ordering.
+    /// A timeout is an ordinary error, which the caller treats as "this cache did
+    /// not serve it". So the target goes on to the next cache instead of waiting for
+    /// a stuck one. See [`ConfiguredCache::meta_op`] for the order of slot and
+    /// timeout.
     async fn read_small(&self, cache_idx: usize, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
         let cache = self
             .caches
@@ -2065,8 +2026,8 @@ impl RemoteCacheSet {
     /// artifact's remote name and the temp file holding its bytes as the local cache
     /// stores them. Within a cache all blobs upload concurrently and the manifest is
     /// written *last*; across caches the work runs in parallel. Best-effort: a
-    /// failing cache logs a warning and does not fail the build. Whether every one
-    /// of them now has it.
+    /// failing cache logs a warning and does not fail the build. Returns whether
+    /// every writable cache has the revision.
     pub(crate) async fn put_revision(
         &self,
         addr: &Addr,
@@ -2076,23 +2037,20 @@ impl RemoteCacheSet {
     ) -> bool {
         let writers = self.caches.iter().filter(|c| self.writes_to(c));
         let per_cache = writers.map(|cache| async move {
-            // Skip caches the breaker has already tripped — no point hitting (or
-            // re-logging) a cache that's down.
             if cache.broken() {
                 return false;
             }
-            // Collected eagerly rather than left as a lazy `Map`: feeding a
-            // closure-returning-async-block straight into `stream::iter` makes
-            // rustc demand a higher-ranked `FnOnce` impl it can't prove.
+            // Collected into a `Vec`, not passed on as a lazy `Map`: with a closure
+            // that returns an async block, `stream::iter` makes rustc demand a
+            // higher-ranked `FnOnce` impl that it cannot prove.
             let blob_puts: Vec<_> = blobs
                 .iter()
                 .map(|(name, path)| {
                     let key = Self::key(addr, hashin, name);
                     async move {
-                        // Uploads are bulk too, and background: they must never
-                        // hold a slot a critical-path metadata read needs.
-                        // The backend bounds a stalled write itself; the push
-                        // as a whole is under `UPLOAD_DEADLINE`.
+                        // An upload must never hold a slot that a metadata read
+                        // needs. The backend bounds a stalled write itself, and
+                        // `UPLOAD_DEADLINE` bounds the push as a whole.
                         let _slot = cache.bulk_slot(&key).await?;
                         cache
                             .backend
@@ -2102,12 +2060,11 @@ impl RemoteCacheSet {
                     }
                 })
                 .collect();
-            // Bounded fan-out: each in-flight put holds a multipart buffer, so a
-            // revision with thousands of artifacts must not open them all at
-            // once. Unordered, so a slow blob does not hold the next one back
-            // from a free slot. Returning on the first error drops the stream,
-            // abandoning the rest — a cache that just failed isn't worth
-            // finishing.
+            // Bounded, because each put in flight holds a multipart buffer, and a
+            // revision can have thousands of artifacts. Unordered, so a slow blob
+            // does not keep the next one from a free slot. The first error drops
+            // the stream and abandons the other puts: without all its blobs, the
+            // revision is of no use on this cache.
             let uploaded: anyhow::Result<()> = stream::iter(blob_puts)
                 .buffer_unordered(REVISION_BLOB_CONCURRENCY)
                 .try_collect()
@@ -2134,11 +2091,11 @@ impl RemoteCacheSet {
     }
 
     /// Locate `(addr, hashin)` on the first readable cache (latency order) that
-    /// holds its manifest — **manifest only, no blob transfer**.
+    /// holds its manifest. It transfers **the manifest only, no blob**.
     ///
     /// The manifest carries every artifact's `hashout`, so a dependent's
-    /// `hashin` is computable without moving a single output byte. Whether its
-    /// blobs can still be served is [`Engine::probe_remote_revision`]'s to prove.
+    /// `hashin` can be computed without any output byte.
+    /// [`Engine::probe_remote_revision`] proves that the blobs can still be served.
     ///
     /// `None` on a miss (no readable cache has it) or on an unparseable manifest.
     pub(crate) async fn fetch_manifest(
@@ -2150,13 +2107,11 @@ impl RemoteCacheSet {
         if !self.has_readable() {
             return Ok(None);
         }
-        // v2 only. A v1 entry (written gzip by an older heph) is not read: a
-        // fallback would cost a second round trip on every miss, which is most
-        // lookups of a cold build, to save one rebuild per target on upgrade.
+        // v2 only. A v1 entry (written gzip by an older heph) is not read. A
+        // fallback would save one rebuild per target on upgrade, but cost a second
+        // round trip on every miss, which is most lookups of a cold build.
         let manifest_key = Self::key(addr, hashin, REMOTE_MANIFEST);
 
-        // Locate the manifest in the fastest cache that has it. Skip caches the
-        // breaker has tripped; record success/failure so a flaky cache trips.
         let mut found: Option<(usize, Vec<u8>)> = None;
         for &i in self.read_order().await {
             if ctoken.is_cancelled() {
@@ -2194,9 +2149,9 @@ impl RemoteCacheSet {
                 return Ok(None);
             }
         };
-        // D31: a manifest is read under its target's and hashin's key, so one
-        // naming anything else is the backend answering for another entry.
-        // Never trusted: a miss, held against the cache.
+        // A manifest is read under the key of its target and hashin. If it names
+        // another target or hashin, the backend answered for another entry. Never
+        // trust it: it is a miss, and counts as a failure of the cache.
         let refusal = if manifest.target != addr.format() {
             Some(SeamRefusal::ManifestTarget {
                 expected: addr.format(),
@@ -2238,7 +2193,7 @@ impl RemoteCacheSet {
         }))
     }
 
-    /// Hold `e` against the cache `rev` was located on, as any failure of it.
+    /// Record `e` as a failure of the cache `rev` was located on.
     fn note_err(&self, rev: &RemoteRevision, op: &str, e: &anyhow::Error) {
         if let Some(cache) = self.caches.get(rev.cache_idx) {
             cache.note_err(op, e);
@@ -2250,27 +2205,24 @@ impl RemoteCacheSet {
         self.caches.get(rev.cache_idx).map(|c| c.def.name.as_str())
     }
 
-    /// Whether `rev`'s cache still holds every one of `blobs` — presence only, no
-    /// bytes transferred.
+    /// Whether `rev`'s cache still holds every one of `blobs`. Transfers no blob
+    /// bytes.
     ///
-    /// This is what keeps a lazy pull fail-*soft*. The hit is decided from the
-    /// manifest, but the blobs it names are separate objects that a bucket
-    /// lifecycle rule can expire independently, so "manifest present" alone does
-    /// not prove the revision is still servable. Checking presence up front, at
-    /// decision time, turns an evicted revision back into an ordinary cache miss
-    /// (the target executes) instead of a failure discovered later, mid-read,
-    /// after the engine already committed to "already built".
+    /// The hit is decided from the manifest, but its blobs are separate objects
+    /// that a bucket lifecycle rule can delete on their own. So the manifest alone
+    /// does not prove that the revision can be served. With this check, a revision
+    /// that lost blobs is an ordinary cache miss and the target executes. Without
+    /// it, a later read would fail, after the engine decided "already built".
     ///
     /// Any error (or cancellation) answers `false`: unproven presence must never
     /// be reported as a hit.
     ///
     /// **One request, not one per blob.** A revision is exactly one key prefix
     /// (see [`Self::revision_prefix`]), so a single listing answers for every
-    /// artifact. A `HEAD` per artifact instead makes this cost
-    /// `outputs × targets` metadata requests — on a graph of thousands of targets
-    /// that is tens of thousands of round trips, every one of them on the critical
-    /// path under a per-addr lock, which is enough to make a healthy cache look
-    /// broken. Listing keeps the fail-soft guarantee at O(1) per revision.
+    /// artifact. A `HEAD` per artifact would cost `outputs × targets` metadata
+    /// requests. On a graph of thousands of targets that is tens of thousands of
+    /// round trips, each under a per-addr lock, which is enough to make a healthy
+    /// cache look broken.
     pub(crate) async fn blobs_exist(
         &self,
         ctoken: &dyn Cancellable,
@@ -2312,14 +2264,13 @@ impl RemoteCacheSet {
     }
 
     /// Stream one blob of `rev`, by its remote `name`, from the cache that
-    /// served its manifest into a temp file under `dest_dir`, as stored (the
-    /// engine checks it and copies it verbatim into the local cache — see
+    /// served its manifest into a temp file under `dest_dir`, as stored. The
+    /// engine checks it and copies it verbatim into the local cache (see
     /// [`Engine::pull_remote_blobs`]).
     ///
-    /// `Ok(None)` when the cache no longer has the object, the transfer failed
-    /// (already noted on the cache), or the request was cancelled — all of which
-    /// mean "this cache cannot serve the blob". Local temp-file I/O failures are
-    /// genuinely fatal and propagate.
+    /// `Ok(None)` means "this cache cannot serve the blob": it does not have the
+    /// object, the transfer failed (already noted on the cache), or the request was
+    /// cancelled. A failure to create the local temp file is fatal and propagates.
     pub(crate) async fn fetch_blob(
         &self,
         ctoken: &dyn Cancellable,
@@ -2333,8 +2284,7 @@ impl RemoteCacheSet {
             .caches
             .get(rev.cache_idx)
             .context("remote cache index out of range")?;
-        // Bulk half of the request budget, held for the whole stream — the
-        // download *is* the slot's occupancy.
+        // Held for the whole stream.
         let _slot = cache.bulk_slot(name).await?;
         Self::download_blob(cache, ctoken, addr, hashin, name, dest_dir).await
     }
@@ -2356,9 +2306,9 @@ impl RemoteCacheSet {
             .caches
             .get(rev.cache_idx)
             .context("remote cache index out of range")?;
-        // The download's own result is nested: its errors are the local side's,
-        // fatal, and the outer one is the request's, a miss held against the
-        // cache.
+        // Two results, one inside the other. An error of the inner one comes from
+        // the local side and is fatal. An error of the outer one comes from the
+        // request: it is a miss, and counts as a failure of the cache.
         let download = async {
             anyhow::Ok(Self::download_blob(cache, ctoken, addr, hashin, name, dest_dir).await)
         };
@@ -2384,20 +2334,19 @@ impl RemoteCacheSet {
         dest_dir: &Path,
     ) -> anyhow::Result<Option<TempBlob>> {
         let key = Self::key(addr, hashin, name);
-        // Every early exit below — and every point the caller can drop this
-        // future — unlinks the partial temp through `TempBlob`'s drop.
+        // `TempBlob`'s drop deletes the partial file on every early exit below, and
+        // when the caller drops this future.
         let temp = TempBlob::new(dest_dir);
-        // Created here, so a temp dir that cannot take the file is the local,
-        // genuinely fatal failure it is (propagated) rather than a miss held
-        // against the cache. The backend truncates and fills it.
+        // Created here, so that a temp dir that cannot take the file is a fatal
+        // local error, not a miss that counts as a failure of the cache. The
+        // backend truncates and fills the file.
         create_dest(temp.path())
             .await
             .with_context(|| format!("create temp for remote blob {name}"))?;
-        // Race the transfer against cancellation. Without this a Ctrl-C during a
-        // large pull is ignored until the transfer ends — and the transfer is
-        // exactly where a wedged connection sits, so the run the user just
-        // cancelled keeps hanging. A stall without a cancel is the watchdog's
-        // inside `get_to_file_checked`.
+        // Race the transfer against cancellation. Without this, a Ctrl-C has no
+        // effect until the transfer ends, and on a stuck connection the cancelled
+        // run hangs. Without a cancel, the watchdog in `get_to_file_checked` ends
+        // a transfer that stalls.
         let fetched = tokio::select! {
             biased;
             () = ctoken.cancelled() => return Ok(None),
@@ -2405,10 +2354,10 @@ impl RemoteCacheSet {
         };
         match fetched {
             Ok(Some(_)) => {}
-            // Manifest names a blob the cache no longer has → incomplete.
+            // The manifest names a blob that the cache does not have.
             Ok(None) => return Ok(None),
             Err(e) => {
-                // A network error from the cache → best-effort miss.
+                // An error from the cache is a miss, not a build failure.
                 cache.note_err(
                     "blob download",
                     &e.context(format!("stream remote blob {name}")),
@@ -2421,14 +2370,11 @@ impl RemoteCacheSet {
     }
 }
 
-/// Report the bulk transfer budget's free slots to the saturation watchdog,
-/// immediately before queueing on it.
+/// Report the free slots of the shared pool, which blob transfers use, to the
+/// saturation watchdog ([`Limiter`]).
 ///
-/// `remote-cache-transfer` was registered with the [`Limiter`] set and never
-/// observed, so the one diagnostic that would have named a saturated blob budget
-/// reported nothing — the metadata half was wired, the bulk half was not. Read
-/// *before* the `acquire`, so a full budget shows as zero rather than as the one
-/// slot this caller is about to take.
+/// Call it *before* the `acquire`, so that a full pool shows as zero and not as
+/// the one slot this caller is about to take.
 ///
 /// [`Limiter`]: crate::engine::diag::Limiter
 fn observe_transfer_slots(cache: &ConfiguredCache) {
@@ -2437,10 +2383,9 @@ fn observe_transfer_slots(cache: &ConfiguredCache) {
         .observe(cache.shared_slots.available_permits(), d.now_ms());
 }
 
-/// The unbounded body of [`RemoteCacheSet::read_small`] and
-/// [`ScratchSource::read_small`], split out so the timeout can wrap it as a
-/// single future. Its bytes are counted here, as a download's are in
-/// [`watch_growth`], whatever the backend.
+/// The body of [`RemoteCacheSet::read_small`] and [`ScratchSource::read_small`],
+/// without a time limit: they wrap it in the timeout as a single future. It counts
+/// the bytes read for every backend, as [`watch_growth`] does for a download.
 async fn read_small_inner(cache: &ConfiguredCache, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
     let got = cache
         .backend
@@ -2456,8 +2401,8 @@ async fn read_small_inner(cache: &ConfiguredCache, key: &str) -> anyhow::Result<
     Ok(got)
 }
 
-/// Copy `reader` verbatim into a new file at `dest`: the digest of the bytes
-/// copied.
+/// Copy `reader` verbatim into a new file at `dest`. Returns the digest of the
+/// bytes copied.
 fn copy_to_file(mut reader: impl std::io::Read, dest: &Path) -> anyhow::Result<blake3::Hash> {
     let file =
         std::fs::File::create(dest).with_context(|| format!("create temp {}", dest.display()))?;
@@ -2466,8 +2411,8 @@ fn copy_to_file(mut reader: impl std::io::Read, dest: &Path) -> anyhow::Result<b
     Ok(file.digest())
 }
 
-/// Copy the file at `src` verbatim into `writer`: how many bytes, and their
-/// digest.
+/// Copy the file at `src` verbatim into `writer`. Returns the number of bytes
+/// and their digest.
 fn copy_file_to(src: &Path, writer: impl std::io::Write) -> anyhow::Result<(u64, blake3::Hash)> {
     let mut file =
         std::fs::File::open(src).with_context(|| format!("open temp {}", src.display()))?;
@@ -2478,16 +2423,17 @@ fn copy_file_to(src: &Path, writer: impl std::io::Write) -> anyhow::Result<(u64,
 
 /// How long a download may go without its file growing before the host fails
 /// it. A backend writes bytes as they arrive (the `CacheBackend` contract), so
-/// a file that stops growing is a transfer that stopped: one that never
-/// opened, or one wedged mid-stream.
+/// a file that stops growing is a transfer that never opened, or one that is
+/// stuck.
 const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How often the watchdog stats the file.
 const DOWNLOAD_STALL_POLL: Duration = Duration::from_secs(5);
 
-/// What the host refuses of a backend's answer, or of its own request, at the
-/// seam (D31). Every one is a miss, held against the cache like any backend
-/// failure: the entry is not trusted, nothing reaches the local cache.
+/// What the host refuses in a backend's answer, or in its own request to the
+/// backend. Every refusal is a miss and counts as a failure of the cache, like any
+/// backend failure. The entry is not trusted, and nothing of it reaches the local
+/// cache.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub(crate) enum SeamRefusal {
     /// A download's destination must be absolute: a backend does not share the
@@ -2518,8 +2464,9 @@ pub(crate) enum SeamRefusal {
     Stalled(Duration),
 }
 
-/// Create (or truncate) the file a download lands in, refusing a relative
-/// path: the host's own side, before the backend is asked.
+/// Create (or truncate) the file a download is written to, and refuse a relative
+/// path. Callers do this before they ask the backend, so a local error does not
+/// count as a failure of the cache.
 async fn create_dest(dest: &Path) -> anyhow::Result<()> {
     if !dest.is_absolute() {
         return Err(SeamRefusal::RelativeDest(dest.to_path_buf()).into());
@@ -2530,7 +2477,7 @@ async fn create_dest(dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// [`CacheBackend::get_to_file`] with the host's side of the contract (D31):
+/// [`CacheBackend::get_to_file`] with the host's side of the contract:
 /// `dest` must be absolute, the transfer fails once `dest` stops growing for
 /// [`DOWNLOAD_STALL_TIMEOUT`], and an `Ok(Some(n))` must match the file's
 /// length. Every refusal is a [`SeamRefusal`].
@@ -2561,12 +2508,12 @@ pub(crate) async fn get_to_file_checked(
 /// Drive `transfer`, failing it with [`SeamRefusal::Stalled`] once `dest`'s
 /// length has not changed for [`DOWNLOAD_STALL_TIMEOUT`].
 ///
-/// Each growth it sees goes to `counted`, the rest at the end, so a download's
-/// bytes are counted here for every backend: a plugin's transfer happens where
-/// no host counter reaches.
+/// It gives `counted` the bytes of each growth it sees, and the rest at the end.
+/// So the bytes of a download are counted for every backend. A plugin's transfer
+/// runs in the plugin, where the host cannot count.
 ///
-/// A sync stat on purpose: it is one syscall every few seconds, and it keeps
-/// the poll deterministic under a paused test clock.
+/// The stat is synchronous on purpose: it is one syscall every few seconds, and
+/// the poll stays deterministic under a paused test clock.
 async fn watch_growth<T>(
     dest: &Path,
     transfer: impl Future<Output = anyhow::Result<T>>,
@@ -2601,17 +2548,16 @@ async fn watch_growth<T>(
     }
 }
 
-/// Stable hash of the definition set (order-independent) used to invalidate the
-/// persisted latency order when caches are added, removed, or re-pointed —
-/// including re-pointed at a different `endpoint`/`region`, which changes what
-/// host a cache talks to and so what its measured latency means.
-/// `concurrency` is excluded — it does not affect which caches exist or how fast
-/// they are, so changing it must not force a re-measure.
+/// Stable hash of the definition set (order-independent). It invalidates the
+/// persisted latency order when caches are added, removed, or changed. A new
+/// `endpoint` or `region` counts, because the cache then talks to another host.
+/// `concurrency` is left out: it does not change which caches exist or how fast
+/// they are, so a new value must not force a new measurement.
 ///
-/// `credential` is included: the persisted order holds only uncredentialed
-/// caches, so a cache that loses its credential has never been measured and
-/// must not be appended to a stale order. It is hashed only when set, so a
-/// definition set with no credential keeps the hash it had before credentials.
+/// `credential` is included: the persisted order holds only caches without a
+/// credential, so a cache that loses its credential has never been measured and
+/// must not be appended to a stale order. It is hashed only when set, so that
+/// an order saved by a heph without cache credentials stays valid.
 fn config_hash(defs: &[RemoteCacheDef]) -> String {
     let mut sorted: Vec<&RemoteCacheDef> = defs.iter().collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2636,13 +2582,14 @@ fn config_hash(defs: &[RemoteCacheDef]) -> String {
 }
 
 /// Longest a readable key segment may be before it is truncated and hashed.
-/// Object stores cap the whole key (some at 1024 bytes), and a segment past this
-/// has stopped being readable anyway.
+/// Object stores cap the whole key (some at 1024 bytes), and a longer segment is
+/// not readable anyway.
 const KEY_SEGMENT_MAX: usize = 96;
 
 /// Marker separating the readable part of a rewritten segment from its hash.
 /// A segment containing it is never kept verbatim, so the *last* occurrence in
-/// an emitted segment is always the marker — that keeps the mapping injective.
+/// an emitted segment is always the marker. So two different segments never give
+/// the same result.
 const KEY_HASH_MARKER: &str = "--";
 
 /// The address's target name plus its args, as one segment: `name@k=v,k=v`.
@@ -2675,10 +2622,10 @@ fn key_segment_is_plain(raw: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | '=' | ','))
 }
 
-/// Render one path component readable but unambiguous. A plain segment passes
-/// through untouched; anything else has its unsafe characters replaced, is
-/// truncated, and carries a hash of the *original* so two distinct inputs can
-/// never collapse onto the same segment.
+/// Render one path component readable but unambiguous. A plain segment stays
+/// unchanged. Any other has its unsafe characters replaced, is truncated, and
+/// carries a hash of the *original*, so that two distinct inputs never give the
+/// same segment.
 fn key_segment(raw: &str) -> String {
     if key_segment_is_plain(raw) {
         return raw.to_string();
@@ -2709,20 +2656,20 @@ impl Engine {
 
     /// Push a just-cached revision to the writable remote caches on a detached
     /// background task. The request's `bg_pending` counter (the same one sandbox
-    /// cleanup uses) is bumped for the lifetime of the task, so the CLI/TUI stays
-    /// open until the upload drains — but the build's critical path never waits
-    /// on the network. The upload is bracketed by `RemoteCacheWrite{Start,End}`
-    /// events so a long push surfaces in the TUI's slow-target breakdown.
+    /// cleanup uses) counts the task while it runs. The CLI/TUI stays open until
+    /// the upload ends, but no target waits for it. The events
+    /// `RemoteCacheWrite{Start,End}` around the upload make a long push visible in
+    /// the TUI's slow-target breakdown.
     ///
     /// The task takes its own read lock on the revision while it reads it, and
-    /// releases it before letting go of the request: the build's read lasts only
-    /// as long as the build's artifacts, which can be gone before the push starts.
+    /// releases it before it drops the request. The build's read lasts only as
+    /// long as the build's artifacts, which can be gone before the push starts.
     ///
-    /// **The task must always finish.** Both exit paths spin until `bg_pending`
-    /// hits zero (`tui/backend/ci.rs`, `tui/backend/interactive.rs`) with no
-    /// timeout of their own, and the CI backend has no `q` escape — so a push
-    /// that never returns means `heph` never exits. Hence the two escapes below:
-    /// the request's cancellation token, and [`UPLOAD_DEADLINE`] as a backstop.
+    /// **The task must always finish.** Both exit paths wait until `bg_pending` is
+    /// zero (`tui/backend/ci.rs`, `tui/backend/interactive.rs`). They have no
+    /// timeout, and the CI backend has no `q` key to leave early. So with a push
+    /// that never returns, `heph` never exits. Two things end the task early: the
+    /// request's cancellation token, and [`UPLOAD_DEADLINE`].
     ///
     /// No-op when no caches are configured or none are writable.
     pub(crate) fn spawn_remote_upload(
@@ -2736,8 +2683,8 @@ impl Engine {
             return;
         }
         let bg_pending = rs.bg_pending();
-        // Count before spawning so shutdown can never observe the task as already
-        // drained; the guard below drops it back once the upload finishes (or the
+        // Count before spawning, so that shutdown never reads zero before the task
+        // starts. The guard below subtracts it once the upload finishes (or the
         // task panics).
         bg_pending.fetch_add(1, Ordering::AcqRel);
         let engine = Arc::clone(self);
@@ -2756,21 +2703,20 @@ impl Engine {
                     addr: addr.format(),
                 },
             );
-            // Queue for one of the `MAX_CONCURRENT_UPLOADS` slots. Taken *after*
-            // the start event so a push waiting its turn still shows as an
-            // in-flight `↑` op — the wait is real time the upload is pending.
-            // A closed semaphore is impossible (it is a process-lifetime static),
-            // but treat it as "skip the push" rather than unwrapping: an upload is
-            // best-effort and must never fail the build.
+            // Queue for one of the `MAX_CONCURRENT_UPLOADS` slots, *after* the start
+            // event, so that a push which waits its turn also shows as an `↑` op.
+            // The semaphore is a static and is never closed. If it were, the push
+            // would be skipped, because an upload must never fail the build.
             //
-            // The whole thing — queueing included — races cancellation and a
-            // deadline, so this task can never be what keeps the process alive.
+            // The queue wait and the upload together race cancellation and a
+            // deadline, so this task cannot keep the process alive forever.
             let ctoken = rs.ctoken().clone_arc();
             let push = async {
-                // A target whose lookup skipped a credentialed cache while its
-                // closure walk ran fetches the credential now, once the walk
-                // is done and finds it outside the set (D36). Before the slot
-                // and the read: waiting here holds nothing.
+                // The target's lookup may have skipped a cache because the walk
+                // over its credential's closure was still running. This waits for
+                // the walk, and fetches the credential unless the target is in
+                // that closure. It comes before the slot and the read lock, so
+                // the wait holds nothing.
                 engine
                     .bootstrap_cache_credentials_for_upload(&rs, &addr)
                     .await;
@@ -2781,14 +2727,13 @@ impl Engine {
                         return Upload::NotStored;
                     }
                 };
-                // The upload reads the revision's manifest and blobs, so it
-                // holds its own read on the revision for exactly that long —
-                // the build's read lives only as long as the build's artifacts,
-                // and without one a `clean` in another process could delete
-                // the bytes mid-push. A rebuild cannot replace them: it names
-                // its blobs anew. Taken
-                // after the slot, so a queued push pins nothing. Only a delete
-                // of this revision can make it wait.
+                // The upload holds its own read lock on the revision while it
+                // reads the manifest and blobs. The build's read lives only as
+                // long as the build's artifacts, and without a read lock a `clean`
+                // in another process could delete the bytes during the push. A
+                // rebuild cannot replace them, because it gives its blobs new
+                // names. The lock comes after the slot, so a queued push blocks no
+                // delete. Only a delete of this revision can make it wait.
                 let read = match engine.result_lock().read(&addr, &hashin, rs.ctoken()).await {
                     Ok(read) => read,
                     Err(e) => {
@@ -2821,32 +2766,29 @@ impl Engine {
                 error: error.map(str::to_owned),
             });
 
-            // Release the request before `_dec` gives its slot back. This task
-            // can be the last owner of the `RequestStateData` — it outlives the
-            // app future — and dropping it is what submits the request's
-            // deferred cache-history trims (`RequestState::defer_trim`). Letting
-            // `_dec` go first would leave a window where the counter reads zero
-            // and the shutdown drain exits with those trims never enqueued.
+            // Drop the request before `_dec` lowers the counter. This task outlives
+            // the app future, so it can be the last owner of the
+            // `RequestStateData`. Dropping that submits the request's deferred
+            // cache-history trims (`RequestState::defer_trim`). If `_dec` went
+            // first, the counter could read zero and the process could exit before
+            // those trims are enqueued.
             drop(rs);
         });
     }
 
-    /// The directory for transient transfer temp files — alongside the cache, so temp
-    /// and final live on the same filesystem — created, and swept once per engine
-    /// of anything a previous run abandoned.
+    /// The directory for the temp files of transfers, inside the cache directory.
+    /// The first call creates it and starts the sweep of files that an earlier run
+    /// abandoned.
     ///
-    /// The path is only reachable through here, so it cannot be named without
-    /// having been created. The sweep runs once, not per transfer: it is a
-    /// `read_dir` plus a `stat` per entry, and this sits on the path of every
-    /// upload and every pull — at a hundred thousand targets, re-walking the
-    /// directory each time would cost far more than the residue it reclaims.
+    /// Always get the path from here, so that the directory exists. The sweep runs
+    /// once per engine, not per transfer: it is a `read_dir` plus a `stat` per
+    /// entry, and every upload and every pull calls this. With a hundred thousand
+    /// targets, a sweep each time would cost far more than the files it deletes.
     ///
-    /// It is also *detached*, so the first transfer of the run does not wait on
-    /// it. Nothing depends on the sweep having finished — its whole job is
-    /// deleting files this process will never look at — and a directory holding a
-    /// large backlog is precisely the case where it is slow and the case where
-    /// waiting would be most visible. Both it and the `create_dir_all` go to the
-    /// blocking pool.
+    /// The sweep is *detached*, so the first transfer does not wait for it, which
+    /// matters most when many files are left. Nothing depends on its end, because
+    /// it only deletes files that this process never reads. Both the sweep and the
+    /// `create_dir_all` run on the blocking pool.
     pub(crate) async fn remote_tmp_dir(&self) -> anyhow::Result<&Path> {
         let dir = self
             .remote_tmp_ready
@@ -2856,7 +2798,8 @@ impl Engine {
                     let dir = hcore::blocking::run(move || {
                         std::fs::create_dir_all(&dir)
                             .with_context(|| format!("create remote temp dir {}", dir.display()))?;
-                        // Absolute, so every download's destination is (D31).
+                        // Absolute, because a download's destination must be: a
+                        // backend does not share the host's working directory.
                         std::path::absolute(&dir)
                             .with_context(|| format!("resolve remote temp dir {}", dir.display()))
                     })
@@ -2872,8 +2815,8 @@ impl Engine {
     }
 
     /// Push a just-cached revision to the writable remote caches. Reads the
-    /// local manifest + blobs, copies each blob as stored into a temp file, and
-    /// streams them up. Best-effort — never fails the build.
+    /// local manifest and blobs, copies each blob as stored into a temp file, and
+    /// streams them up. Best-effort: it never fails the build.
     pub(crate) async fn upload_to_remote(self: &Arc<Self>, addr: &Addr, hashin: &str) -> Upload {
         if self.remote_caches.is_empty() || !self.remote_caches.has_writable() {
             return Upload::Skipped;
@@ -2890,11 +2833,11 @@ impl Engine {
     }
 
     async fn upload_to_remote_inner(&self, addr: &Addr, hashin: &str) -> anyhow::Result<Upload> {
-        // Off the worker, not the synchronous `read_manifest`: this task is spawned
-        // the moment `cache_locally` returns, so the manifest key it reads is the
-        // one just *queued* to the sqlite writer, and `reader` parks on that
-        // commit. Up to `MAX_CONCURRENT_UPLOADS` of these run at once on plain
-        // runtime workers — the exact shape that stalls the reactor.
+        // Read the manifest off the runtime worker, not with the synchronous
+        // `read_manifest`. This task starts as soon as `cache_locally` returns, so
+        // the manifest is only *queued* to the sqlite writer, and `reader` blocks
+        // until that commit. Up to `MAX_CONCURRENT_UPLOADS` of these run at once,
+        // which would block that many runtime workers and stall the reactor.
         let manifest = {
             let (local_cache, addr, hashin) =
                 (self.local_cache.clone(), addr.clone(), hashin.to_string());
@@ -2905,9 +2848,9 @@ impl Engine {
             return Ok(Upload::Skipped);
         };
         // A revision whose outputs name host paths is valid only on a host that
-        // has them, so it never leaves this one (I6). The run already fails a
-        // target that declares paths with `cache.remote` on; this refuses an
-        // entry that reached here anyway, whatever `cache.remote` says.
+        // has them, so it is never uploaded. The run already fails a target that
+        // declares paths with `cache.remote` on. This check refuses an entry that
+        // reached here anyway, whatever `cache.remote` says.
         if !manifest.host_paths.is_empty() {
             info!(
                 %addr,
@@ -2920,18 +2863,18 @@ impl Engine {
 
         let tmp_dir = self.remote_tmp_dir().await?;
 
-        // Copy every blob, as stored, to a temp file (synchronous local I/O, off
-        // the runtime workers via `run_codec`; the non-`Send` local reader stays
-        // on that thread and never crosses an await). The local cache already
-        // chose each blob's encoding when it wrote it (see `cache_codec`), so
-        // the remote takes the stored bytes verbatim, and the remote manifest
-        // records the local encoding: no blob is encoded here. The copy also
-        // hashes them, which is what the blob's remote name is made of.
+        // Copy every blob, as stored, to a temp file. This is synchronous local
+        // I/O, so `run_codec` runs it off the runtime workers, and the non-`Send`
+        // local reader stays on that thread and never crosses an await. The local
+        // cache already chose each blob's encoding when it wrote it (see
+        // `cache_codec`). The remote takes the stored bytes verbatim, and its
+        // manifest records the local encoding. The copy also hashes the bytes, for
+        // the blob's remote name.
         //
-        // One `run_codec` **per artifact**, not one for the whole revision: a
-        // single closure over every artifact holds one [`CODEC_SLOTS`] permit for
-        // the entire revision and copies it serially, so a wide revision would
-        // use one core while a critical-path download queues behind it.
+        // One `run_codec` **per artifact**, not one for the whole revision. A
+        // single closure would copy the artifacts one after another and hold one
+        // [`CODEC_SLOTS`] permit the whole time, while a download that a target
+        // waits for queues behind it.
         let copies: Vec<_> = manifest
             .artifacts
             .iter()
@@ -2950,10 +2893,10 @@ impl Engine {
                         let sized = local_cache
                             .reader(&addr, &hashin, &name)
                             .with_context(|| format!("open local blob {name}"))?;
-                        // Guarded from the moment the path exists: this closure
-                        // runs to completion on the blocking pool even when the
-                        // awaiting future is long gone, and the `TempBlob` it
-                        // returns is then dropped with the unwanted answer.
+                        // Guarded before the file exists. This closure runs to its
+                        // end on the blocking pool even when the future that
+                        // waits for it is gone. The `TempBlob` it returns is then
+                        // dropped, which deletes the file.
                         let temp = TempBlob::new(&tmp_dir);
                         let reader = sized.reader.take(sized.size);
                         let digest = copy_to_file(reader, temp.path())
@@ -2964,19 +2907,18 @@ impl Engine {
                 }
             })
             .collect();
-        // Bounded so a revision with thousands of artifacts doesn't open a temp
-        // file per artifact at once; `CODEC_SLOTS` bounds the CPU underneath.
-        // Unordered, so a slow copy holds none back, then sorted back into
-        // manifest order.
+        // Bounded, so that a revision with thousands of artifacts does not open a
+        // temp file for each at once. `CODEC_SLOTS` bounds the copies that run.
+        // Unordered, so that a slow copy does not hold others back, then sorted
+        // back into manifest order.
         let mut prepared: Vec<(usize, String, TempBlob)> = stream::iter(copies)
             .buffer_unordered(REVISION_BLOB_CONCURRENCY)
             .try_collect()
             .await?;
         prepared.sort_unstable_by_key(|(i, ..)| *i);
 
-        // Build the remote manifest from the local one, in its order, each
-        // artifact keeping the encoding its blob is stored in, under its remote
-        // name.
+        // The remote manifest has the artifacts of the local one, in its order. Each
+        // keeps the encoding of its stored blob and gets its remote name.
         let remote_manifest = RemoteManifest {
             version: REMOTE_MANIFEST_VERSION.to_string(),
             target: manifest.target.clone(),
@@ -3008,9 +2950,8 @@ impl Engine {
             .put_revision(addr, hashin, &manifest_bytes, &temps)
             .await;
 
-        // `prepared` still owns every `TempBlob`, so the copies are unlinked
-        // here — and equally on each `?` above, and if this whole push is
-        // abandoned at `UPLOAD_DEADLINE` mid-`put_revision`.
+        // `prepared` owns every `TempBlob`, so the copies are deleted here, on each
+        // `?` above, and when `UPLOAD_DEADLINE` ends the push in `put_revision`.
         drop(prepared);
         Ok(if stored {
             Upload::Stored
@@ -3023,23 +2964,23 @@ impl Engine {
     /// is still there, mirror its manifest into the local cache.
     ///
     /// This is the remote half of the hit/miss decision. `output_groups` are the
-    /// groups the target's callers may ask for; the blobs backing them (plus
-    /// support files, never logs — see [`Engine::needed_artifacts`]) are
-    /// proven obtainable before the hit is accepted, so a revision whose blobs
-    /// the remote has expired degrades to a miss (execute) instead of failing
-    /// later, mid-read. The proof is one of two:
+    /// groups the target's callers may ask for. Their blobs, plus support files
+    /// but never logs (see [`Engine::needed_artifacts`]), are proven obtainable
+    /// before the hit is accepted. So a revision whose blobs the remote has
+    /// expired is a miss, and the target executes, instead of a failure in the
+    /// middle of a later read. The proof is one of two:
     ///
     /// - **A listing** ([`RemoteCacheSet::blobs_exist`]): no output blob is
     ///   downloaded.
     /// - **The download itself** ([`Self::download_as_proof`]), when the caller
     ///   this resolution runs for is about to read every one of them (`reads`,
     ///   the groups it asked for) and they are few and small
-    ///   ([`DOWNLOAD_AS_PROOF_MAX_BYTES`]). The listing would only repeat what
-    ///   the GETs say, one round trip earlier.
+    ///   ([`DOWNLOAD_AS_PROOF_MAX_BYTES`]). A listing would only add a round trip
+    ///   before the GETs, which give the same answer.
     ///
     /// `reads` picks the proof. The two can disagree (a blob that lists and
-    /// cannot be read), so it can turn a hit into a miss; either answer is one
-    /// whole revision, shared by every caller, and `reads` reaches no hash.
+    /// cannot be read), so `reads` can turn a hit into a miss. Either answer is
+    /// one whole revision, shared by every caller, and `reads` reaches no hash.
     ///
     /// Returns the mirrored local manifest plus the located
     /// [`RemoteRevision`], which callers keep to pull their own outputs on demand
@@ -3048,9 +2989,9 @@ impl Engine {
     /// Must be called under the target's gateway: it writes the manifest into
     /// the local cache, and the gateway excludes GC and other writers.
     ///
-    /// The mirrored manifest may name blobs that are not local yet — it
-    /// records the revision's identity and hashouts, not its residency. Every
-    /// read path materializes what it needs first (see
+    /// The mirrored manifest may name blobs that are not local yet: it records
+    /// the revision's identity and hashouts, not which blobs are local. Every
+    /// read path first downloads what it needs (see
     /// [`Engine::missing_local_blobs`]).
     pub(crate) async fn probe_remote_revision(
         &self,
@@ -3098,8 +3039,8 @@ impl Engine {
             return Ok(None);
         }
 
-        // Landed before the caller lets go of the gateway: still queued then, it
-        // could replace the manifest of a rebuild that came after.
+        // The write finishes before the caller releases the gateway. A write still
+        // queued then could replace the manifest of a later rebuild.
         let landed = self
             .commit_mirrored_manifest(addr, hashin, &local_manifest)
             .await
@@ -3120,14 +3061,14 @@ impl Engine {
     /// bytes the name says. Called for an entry that has no manifest this heph
     /// reads.
     ///
-    /// Only a digest name can be found: any other is of this mirror's own fresh
-    /// generation. It is there because an earlier mirror was cut short, or
-    /// because a newer heph's manifest names it. An older heph stores such a
-    /// blob without checking it, hence the check here.
+    /// Only a blob with a digest name can already be there: any other name has
+    /// this mirror's own fresh generation. Such a blob exists because an earlier
+    /// mirror was interrupted, or because a newer heph's manifest names it. An
+    /// older heph stores such a blob without checking it, hence the check here.
     ///
-    /// Never a delete: someone else may be reading the blob, and a revision
-    /// whose name holds the wrong bytes can only be a miss. The build it leads
-    /// to names its own.
+    /// This never deletes a blob, because another process may be reading it. A
+    /// revision whose name holds the wrong bytes can only be a miss, and the
+    /// build that follows uses its own names.
     async fn found_blobs_verify(
         &self,
         addr: &Addr,
@@ -3146,7 +3087,7 @@ impl Engine {
             return Ok(true);
         }
         let (cache, a, h) = (self.local_cache.clone(), addr.clone(), hashin.to_owned());
-        // One job for the lot: a wide revision is many lookups.
+        // One blocking job for all blobs: a wide revision is many lookups.
         hcore::blocking::run(move || {
             for (name, digest) in &named {
                 if !cache
@@ -3184,12 +3125,12 @@ impl Engine {
     /// Every blob is downloaded to a temp file before any is stored, so an
     /// expired blob, a dead remote or a cancellation stores nothing.
     ///
-    /// A blob refused, or a store that fails, can leave the others' behind, and
-    /// a store still queued when this future is dropped can land later. Neither
-    /// is undone: each blob is under a name that stands for its bytes, so it is
-    /// never served for others, and a digest name may be one another process
-    /// reads. They go with the revision, whose every entry is listed when it is
-    /// deleted.
+    /// When one blob is refused or fails to store, the others can stay in the
+    /// local cache. A store still queued when this future is dropped can finish
+    /// later. Neither is undone. Each blob is under a name that stands for its
+    /// bytes, so it is never served for others, and another process may be
+    /// reading a digest name. Deleting the revision lists its every entry, so it
+    /// deletes these blobs too.
     async fn download_as_proof(
         &self,
         ctoken: &dyn Cancellable,
@@ -3245,19 +3186,20 @@ impl Engine {
 
     /// Pull exactly `blobs` of `rev` into the local cache, each stored verbatim
     /// under the local name it was matched for ([`RemoteRevision::blob`]).
-    /// Nothing else transfers — this is where a lazy read materializes, so it
-    /// must stay scoped to the blobs the caller asked for.
+    /// Nothing else is transferred: a lazy read downloads here, so this must stay
+    /// limited to the blobs the caller asked for.
     ///
-    /// Runs under the per-addr riding **read** lock (which excludes GC's
-    /// `try_write_revision`, so the revision cannot be reclaimed underneath). Pulls are
-    /// single-flighted per blob by the caller, so two output groups needing the
-    /// same support file transfer it once.
+    /// Runs under the per-addr riding **read** lock. That lock excludes GC's
+    /// `try_write_revision`, so GC cannot delete the revision during the pull.
+    /// The caller runs one pull per blob at a time, so two output groups that
+    /// need the same support file transfer it once.
     ///
-    /// `Ok(false)` when the remote could not serve one of them — the object was
+    /// `Ok(false)` when the remote could not serve one of them: the object was
     /// evicted between the presence check and the read, its transfer failed, or
-    /// its bytes are not the ones its name and its manifest entry describe. That is **not** an error: the caller falls back to executing the target,
-    /// exactly as it would have on a plain cache miss. Only genuinely fatal
-    /// failures (local temp/codec I/O) and cancellation propagate as `Err`.
+    /// its bytes are not the ones its name and its manifest entry describe. That
+    /// is **not** an error: the caller executes the target, as it does on any
+    /// cache miss. Only fatal failures (local temp/codec I/O) and cancellation
+    /// propagate as `Err`.
     pub(crate) async fn pull_remote_blobs(
         &self,
         ctoken: &dyn Cancellable,
@@ -3271,10 +3213,10 @@ impl Engine {
         }
         let tmp_dir = self.remote_tmp_dir().await?;
 
-        // Bounded fan-out — see `REVISION_BLOB_CONCURRENCY`. A target whose caller
+        // At most `REVISION_BLOB_CONCURRENCY` pulls at once: a target whose caller
         // asks for many output groups must not open every stream at once.
         // Unordered, so one slow blob does not keep the next from a free slot.
-        // Collected eagerly — see the note in `put_revision`.
+        // Collected into a `Vec` first, for the reason given in `put_revision`.
         let pulls: Vec<_> = blobs
             .iter()
             .map(|blob| self.pull_remote_blob(ctoken, addr, hashin, rev, blob, tmp_dir))
@@ -3288,14 +3230,13 @@ impl Engine {
 
     /// Stream one blob into a temp file, then copy it verbatim into the local
     /// cache. The temp file is dropped on both paths. `Ok(false)` if the remote
-    /// could not serve it — see [`Self::pull_remote_blobs`].
+    /// could not serve it (see [`Self::pull_remote_blobs`]).
     ///
-    /// The [`TempBlob`] is handed **into** the copy closure rather than held
-    /// here. Once [`run_codec`] has queued the job it runs whatever the caller
-    /// does, so a guard left on this side would unlink the temp out from under a
-    /// copy that is about to read it — turning a served blob into a spurious
-    /// read failure. (The local-cache writer commits only on success, so the
-    /// failed copy at least discards rather than publishing a truncated blob.)
+    /// The copy closure owns the [`TempBlob`]. Once [`run_codec`] has queued the
+    /// job, the job runs whatever the caller does. A guard held here could
+    /// unlink the temp file before the copy reads it, and a served blob would
+    /// become a read failure. The local-cache writer commits only on success, so
+    /// such a copy would publish no truncated blob.
     async fn pull_remote_blob(
         &self,
         ctoken: &dyn Cancellable,
@@ -3314,7 +3255,7 @@ impl Engine {
                 return Err(crate::engine::error::CancelledError.into());
             }
             // Evicted between the presence check and the read, or the transfer
-            // failed (already noted on the cache). Degrade to a miss.
+            // failed (already noted on the cache). Either is a miss.
             debug!(
                 %addr,
                 hashin,
@@ -3328,8 +3269,8 @@ impl Engine {
 
     /// Check a downloaded blob against its name and its entry in `rev`'s
     /// manifest, and copy it verbatim into the local cache. `Ok(false)` if a
-    /// check refuses it, held against the cache. The copy runs to its end once
-    /// queued, whatever the caller does.
+    /// check refuses it, which counts as a failure of the cache. The copy runs
+    /// to its end once queued, whatever the caller does.
     async fn store_remote_blob(
         &self,
         addr: &Addr,
@@ -3350,21 +3291,24 @@ impl Engine {
         // Stored verbatim: the remote holds the bytes in the encoding the local
         // manifest (mirrored from the remote one) records, so nothing decodes.
         //
-        // D31: the blob's decoded size must be the manifest entry's, checked
-        // before anything is committed. A zstd blob's from its seek table (no
-        // decode pass); a raw one's counted on the copy, its writer dropped
-        // uncommitted on a mismatch. So is one whose bytes do not hash to the
-        // digest in its remote name. A plain name (an older heph's) has none:
-        // that heph overwrites the object in place, and only the size check
-        // stands between a rewrite and this entry. The outer error is the
-        // local side's, fatal; the inner one a refusal, a miss held against
-        // the cache.
+        // The blob's decoded size must be the manifest entry's, checked before
+        // anything is committed. The size of a zstd blob comes from its seek
+        // table, without decoding it. The size of a raw blob is counted during
+        // the copy. On a mismatch, the writer is dropped uncommitted.
+        //
+        // The writer is also dropped when the bytes do not hash to the digest in
+        // the blob's remote name. A plain name (an older heph's) has no digest.
+        // That heph overwrites the object in place, and only the size check can
+        // detect that the object was rewritten.
+        //
+        // The outer error is a local failure and is fatal. The inner error is a
+        // refusal: a miss that counts as a failure of the cache.
         let checked = run_codec(
             "download copy",
             move || -> anyhow::Result<Result<(), anyhow::Error>> {
-                // `temp` is captured by value, so it is unlinked when this closure
-                // ends — whether it ran, or was dropped un-run because the caller
-                // went away before the pool picked the job up.
+                // `temp` is captured by value, so its file is unlinked when this
+                // closure ends. That also holds for a closure dropped before the
+                // pool ran it, because the caller went away.
                 let size_refusal = |actual| SeamRefusal::BlobSize {
                     name: remote.clone(),
                     expected,
@@ -3436,8 +3380,9 @@ impl Engine {
 /// slots, which must stay short (see [`META_SLOT_RESERVE`]).
 const DOWNLOAD_AS_PROOF_MAX_BYTES: u64 = 1024 * 1024;
 
-/// The most blobs it downloads. One listing is saved however many there are,
-/// while the wait is that of the slowest.
+/// The most blobs that [`Engine::probe_remote_revision`] downloads as proof. The
+/// download saves one listing however many blobs there are, but the wait is that
+/// of the slowest blob.
 const DOWNLOAD_AS_PROOF_MAX_BLOBS: usize = 8;
 
 /// Whether a caller reading the groups `reads` is about to download every blob
@@ -3466,10 +3411,10 @@ fn download_proves_presence(
 }
 
 /// The local view of a remote manifest: a [`MANIFEST_CURRENT`] revision with the
-/// same artifacts and encodings, since a download stores the remote bytes
-/// verbatim, each under its local v3 name ([`local_entry_name_of_remote`]). Plain
-/// remote names share one fresh generation, so two calls name them differently:
-/// this makes the manifest to mirror, not one to compare with.
+/// same artifacts and encodings, because a download stores the remote bytes
+/// verbatim. Each artifact has its local v3 name ([`local_entry_name_of_remote`]).
+/// Plain remote names share one fresh generation, so two calls name them
+/// differently. The result is the manifest to mirror, not one to compare with.
 ///
 /// It declares no host paths: the remote carries none (an entry that declares
 /// some is never uploaded), so a mirrored revision is served without a liveness
@@ -3529,9 +3474,10 @@ mod tests {
         }
     }
 
-    /// A cache that cannot be built is told by its name, with none of the
-    /// login or the query its URI may hold: one core opens itself, and one
-    /// whose text before `://` is no scheme but a login.
+    /// The error for a cache that cannot be built names the cache, and holds
+    /// none of the login or the query of its URI. The cases include a URI of a
+    /// scheme that core opens itself, and one whose text before `://` is a login
+    /// and not a scheme.
     #[test]
     fn a_refused_cache_is_named_without_its_uris_secrets() {
         for (uri, says) in [
@@ -3550,7 +3496,7 @@ mod tests {
     }
 
     /// What `heph tool cache measure-latency` prints of a cache, and its
-    /// debug output. A URI with nothing to hide is told as it was written.
+    /// debug output. A URI with nothing to hide is shown as it was written.
     #[tokio::test]
     async fn a_cache_is_shown_without_its_uris_secrets() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3580,10 +3526,11 @@ mod tests {
         }
     }
 
-    /// Each cache reads credentials from a namespace derived from its name, and
-    /// the derivation flattens everything a shell cannot spell — so two names
-    /// can land on one namespace. Resolving that by position would have one
-    /// cache silently signing with the other's credentials; name both and stop.
+    /// Each cache reads credentials from a namespace derived from its name. The
+    /// derivation replaces every character that a shell variable name cannot
+    /// hold, so two names can give one namespace. If position decided between
+    /// them, one cache would silently sign with the other's credentials. The
+    /// error names both caches instead.
     #[test]
     fn caches_that_share_an_environment_namespace_are_rejected() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3603,7 +3550,6 @@ mod tests {
         );
         assert!(msg.contains("HEPH_CACHE_BUILD_CACHE_"), "{msg}");
 
-        // Distinct namespaces are of course fine.
         RemoteCacheSet::new(
             &[
                 def("build-cache", "memory:///a", true, true),
@@ -3614,8 +3560,7 @@ mod tests {
         .expect("distinct namespaces");
     }
 
-    /// A token that is never cancelled — the default for tests that aren't
-    /// exercising cancellation.
+    /// A token that is never cancelled, for tests that do not test cancellation.
     fn never() -> hcore::hasync::StdCancellationToken {
         hcore::hasync::StdCancellationToken::new()
     }
@@ -3638,12 +3583,9 @@ mod tests {
         )
     }
 
-    /// `remote-cache-transfer` was registered with the saturation watchdog and
-    /// never observed, so the diagnostic that would name a saturated blob budget
-    /// reported nothing — the metadata half was wired, the bulk half was not.
-    /// Which meant the one failure this tooling exists to explain, a wide pull or
-    /// push eating the whole request budget, showed up as a build that had simply
-    /// gone quiet.
+    /// The saturation watchdog reports a full shared pool as
+    /// `remote-cache-transfer`. Without this, a wide pull or push that takes
+    /// every slot looks like a build that stopped for no reason.
     #[tokio::test]
     async fn a_saturated_transfer_budget_is_reported_to_the_watchdog() {
         let cache = ConfiguredCache::new(
@@ -3654,7 +3596,7 @@ mod tests {
         assert!(bulk > 0, "the cache must start with a bulk budget");
 
         let d = crate::engine::diag::global();
-        // Not saturated while slots are free — an observation must clear, too.
+        // Free slots are not saturation: an observation must also clear it.
         observe_transfer_slots(&cache);
         assert!(
             !d.saturated(d.now_ms())
@@ -3676,7 +3618,7 @@ mod tests {
             "an exhausted bulk budget must be visible to the watchdog",
         );
 
-        // Leave the global as we found it: it is process-wide.
+        // Restore the global state: it is process-wide.
         drop(_held);
         observe_transfer_slots(&cache);
     }
@@ -3705,8 +3647,8 @@ mod tests {
 
     #[test]
     fn key_distinguishes_addrs_that_would_alias_after_sanitizing() {
-        // `:` and ` ` are both rewritten to `_`, so the readable part collides —
-        // the appended hash is what keeps the two keys apart.
+        // `:` and ` ` are both rewritten to `_`, so the readable part is the same.
+        // Only the appended hash makes the two keys differ.
         let a = RemoteCacheSet::key(&mk_addr("p", "a:b", &[]), "h", "o");
         let b = RemoteCacheSet::key(&mk_addr("p", "a b", &[]), "h", "o");
         assert_ne!(a, b);
@@ -3758,10 +3700,10 @@ mod tests {
         assert_ne!(config_hash(&a), config_hash(&c), "uri change must matter");
     }
 
-    /// Endpoint and region decide which host a cache actually talks to, so a
-    /// change to either has to invalidate the persisted latency order the same
-    /// way a uri change does — otherwise a cache re-pointed at a different
-    /// service keeps the read position it earned against the old one.
+    /// Endpoint and region decide which host a cache talks to, so a change to
+    /// either must invalidate the persisted latency order, as a URI change does.
+    /// Otherwise a cache that moves to another service keeps the read position
+    /// measured against the old one.
     #[test]
     fn config_hash_covers_endpoint_and_region() {
         let base = vec![def("x", "objstore://bucket/p", true, true)];
@@ -3791,9 +3733,9 @@ mod tests {
         );
     }
 
-    /// The persisted order holds only uncredentialed caches: a cache that
-    /// gains or loses a credential, or moves to another one, re-measures
-    /// rather than being appended unmeasured to an order that predates it.
+    /// The persisted order holds only caches without a credential. A cache that
+    /// gains, loses or changes a credential causes a new measurement. Otherwise
+    /// it would be appended, unmeasured, to an order made without it.
     #[test]
     fn config_hash_covers_credential() {
         let base = vec![def("x", "objstore://bucket/p", true, true)];
@@ -3829,8 +3771,8 @@ mod tests {
         assert_eq!(k("weird:///x"), "other");
     }
 
-    /// Backend whose every operation fails — stands in for an auth/credential
-    /// failure or an unreachable endpoint.
+    /// Backend whose every operation fails, as with a credential failure or an
+    /// unreachable endpoint.
     struct FailBackend;
 
     #[async_trait]
@@ -3878,14 +3820,12 @@ mod tests {
         }
     }
 
-    /// Scratch reads share the cache's breaker in both directions: their
-    /// failures count towards pausing it, and a paused cache is not handed to
-    /// the scratch lineage at all — not even by a source taken out before the
-    /// breaker opened.
+    /// Scratch reads share the cache's breaker in both directions. Their
+    /// failures count towards pausing the cache, and scratch reads never use a
+    /// paused cache. That includes a source taken before the breaker opened.
     ///
-    /// Without both halves a dead cache costs every scratch prepare its full
-    /// timeout, under the slot lock, after the artifact path has already given
-    /// up on it.
+    /// Without both, a dead cache costs every scratch prepare its full timeout,
+    /// under the slot lock, when artifact reads already skip that cache.
     #[tokio::test]
     async fn scratch_reads_share_the_breaker() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3942,14 +3882,14 @@ mod tests {
         }
     }
 
-    /// A snapshot pull whose local side cannot take the file names the local
-    /// create, and is not held against the cache: the remote was never asked,
-    /// so the breaker must not count it.
+    /// A snapshot pull that cannot create its local file says so in its error.
+    /// It does not count as a failure of the cache, because the remote was never
+    /// asked.
     ///
-    /// Counted, `FAILURE_THRESHOLD` broken temp dirs in a row would pause a
-    /// healthy cache for every artifact and scratch read in the run. (A local
-    /// write failure *during* the transfer happens inside the backend, which
-    /// the host cannot tell from a remote one: that is a miss, counted.)
+    /// If it counted, `FAILURE_THRESHOLD` failed creates in a row would pause a
+    /// healthy cache for every artifact and scratch read in the run. A local
+    /// write failure *during* the transfer happens inside the backend. The host
+    /// cannot tell it from a remote failure, so it is a miss and it counts.
     #[tokio::test]
     async fn a_local_write_failure_on_a_snapshot_pull_spares_the_breaker() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3999,9 +3939,8 @@ mod tests {
         })
     }
 
-    /// A failing remote is best-effort: reads return a miss (never a hard error
-    /// that would fail the build), and after repeated failures the cache trips
-    /// its breaker and is skipped.
+    /// A failing remote never fails the build: reads return a miss, not an error.
+    /// After repeated failures the breaker opens and the cache is skipped.
     #[tokio::test]
     async fn failing_backend_is_best_effort_and_trips_breaker() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4025,9 +3964,9 @@ mod tests {
         );
     }
 
-    /// A bulk open that fails is routed by its caller: a blob fetch notes it on
-    /// the cache and degrades to "cannot serve" (`Ok(None)`), while a scratch
-    /// snapshot read returns the error.
+    /// The caller decides what a failed bulk open means. A blob fetch notes it on
+    /// the cache and returns `Ok(None)`, "cannot serve". A scratch snapshot read
+    /// returns the error.
     #[tokio::test]
     async fn a_failed_bulk_open_is_a_blob_miss_and_a_snapshot_error() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4068,9 +4007,9 @@ mod tests {
         );
     }
 
-    /// D33: more skips of every reason than the breaker's threshold, through
-    /// each wrapper a client puts around them, leave the cache up, unwarned
-    /// and with no failure counted.
+    /// A skip is not a failure of the cache. For every skip reason, and through
+    /// each wrapper that a client puts around it, more skips than the breaker's
+    /// threshold leave the cache in use, with no warning and no failure counted.
     #[test]
     fn a_skip_never_trips_the_breaker() {
         use crate::engine::cache_credential::{CacheCredentialCell, CacheSkipReason};
@@ -4113,8 +4052,9 @@ mod tests {
         );
     }
 
-    /// A plugin backend that signs with the context's material and fails as
-    /// a seam-crossed failure does: the kind and the text, never the type.
+    /// A plugin backend that signs with the context's material. Its failures are
+    /// like those of a loaded plugin: they have the kind and the text, never the
+    /// Rust type.
     struct SignsWithContext(Arc<dyn hplugin::cache_backend::BackendContext>);
 
     impl SignsWithContext {
@@ -4170,10 +4110,11 @@ mod tests {
         }
     }
 
-    /// D33 through a plugin backend: a lapsed credential's skips reach the
-    /// backend through its context and come back on its ops' failures as
-    /// their kind alone, as across the seam. More of them than the breaker's
-    /// threshold leave the cache unbroken, unwarned, and counted on the cell.
+    /// A skip is not a failure of the cache, through a plugin backend too. The
+    /// skips of an expired credential reach the backend through its context. They
+    /// come back in the failures of its operations as their kind alone, as from a
+    /// loaded plugin. More skips than the breaker's threshold leave the cache in
+    /// use, with no warning, and the credential cell counts them.
     #[tokio::test]
     async fn a_skip_through_a_plugin_backend_never_trips_the_breaker() {
         use crate::engine::cache_backend_registry::RegisteredBackend;
@@ -4206,9 +4147,9 @@ mod tests {
             Some(Arc::clone(&cell)),
             None,
         );
-        // Each op straight at the backend: past the first skip the cell is
-        // not enabled, and the cache's own entry points would skip it
-        // before the backend is asked.
+        // Call the backend directly. After the first skip the cell is not
+        // enabled, and the cache's own functions would skip the cache before
+        // they ask the backend.
         let ops = FAILURE_THRESHOLD * 3;
         for _ in 0..ops {
             let e = cache.backend.read_small("k").await.expect_err("skipped");
@@ -4230,9 +4171,9 @@ mod tests {
         );
     }
 
-    /// A rejected credential cannot heal within a run, so the first one
-    /// disables the cache for good: no threshold, no cooldown to wait out, and
-    /// a straggling in-flight success does not re-arm it.
+    /// A rejected credential stays rejected for the whole run, so the first
+    /// rejection disables the cache until the run ends. There is no threshold and
+    /// no cooldown, and a request that succeeds later does not enable it again.
     #[tokio::test(start_paused = true)]
     async fn auth_failure_disables_the_cache_for_the_run() {
         let cache =
@@ -4247,8 +4188,8 @@ mod tests {
         assert!(cache.broken(), "a later success must not re-arm the cache");
     }
 
-    /// The server's reason, read from each response shape the stores refuse
-    /// with, and the inputs that must fall back to the cause chain instead.
+    /// The server's reason is read from each form of refusal that the stores
+    /// send. Any other input must fall back to the cause chain.
     #[test]
     fn refusal_reason_reads_each_stores_response() {
         let reason = |innermost: &str| {
@@ -4257,8 +4198,7 @@ mod tests {
         let ok = |innermost: &str, want: &str| {
             assert_eq!(reason(innermost).as_deref(), Some(want), "{innermost:?}");
         };
-        // OAuth 2.0 token endpoints. Pretty-printed bodies
-        // collapse to one line.
+        // OAuth 2.0 token endpoints. A body on several lines becomes one line.
         ok(
             "400 Bad Request: {\n  \"error\": \"invalid_grant\",\n  \
              \"error_description\": \"reauth related error (invalid_rapt)\"\n}",
@@ -4313,8 +4253,8 @@ mod tests {
         }
     }
 
-    /// A store or a backend quotes the credential it refused, in its error or in the body of its
-    /// answer. The last one is where the text is cut, at 300 characters.
+    /// A store or a backend may quote the credential it refused, in its error or in the body of its
+    /// answer. In the last case, the secret is where the text is cut, at 300 characters.
     #[test]
     fn no_warning_of_a_cache_quotes_its_secret() {
         const SECRET: &str = "refused-cache-secret";
@@ -4337,8 +4277,8 @@ mod tests {
         }
     }
 
-    /// The command to sign in again is a backend's own words, said when the cache was opened. heph
-    /// may have learned the secret in it since.
+    /// The command to sign in again is text that the backend gave when the cache was opened. heph
+    /// may learn only later that a part of it is a secret.
     #[test]
     fn the_command_to_sign_in_again_quotes_no_secret() {
         const SECRET: &str = "secret/of/a/remedy";
@@ -4353,7 +4293,7 @@ mod tests {
         assert!(warning.ends_with(blanked), "{warning}");
     }
 
-    /// The lines themselves, as the log has them: at debug too, which `HEPH_LOG` shows to a person.
+    /// Checks the lines of the log itself, debug lines included: `HEPH_LOG` shows those to a person.
     #[tokio::test]
     async fn no_log_line_of_a_cache_quotes_its_secret() {
         const SECRET: &str = "logged-cache-secret";
@@ -4382,7 +4322,7 @@ mod tests {
 
         hplugin_runtime::logs::add_log_redaction("cache-log-lines", [SECRET]);
         let dir = hcore::fsutil::tempdir().expect("tempdir");
-        // The upload fails before it has a cache, and says the path that it could not make.
+        // The upload fails before it has a cache, and its error names the path it could not create.
         let home = dir.path().join(SECRET);
         let engine = engine_with_set(&home, set_with(Arc::new(QuotingBackend), home.clone()));
         engine
@@ -4425,12 +4365,12 @@ mod tests {
         }
     }
 
-    /// The warning without a reason in the body: the cause chain, once, and the
-    /// backend's remedy when it has one.
+    /// When the body gives no reason, the warning holds the cause chain, once,
+    /// and the backend's remedy when it has one.
     #[test]
     fn auth_warning_falls_back_to_the_chain() {
-        // As a backend reports it: its own words, then the typed marker,
-        // which the warning leaves out.
+        // As a backend reports it: its own text, then the typed marker, which
+        // the warning leaves out.
         let e = BackendFailure::auth(
             anyhow::anyhow!("token file unreadable").context("authentication failed"),
         )
@@ -4448,8 +4388,8 @@ mod tests {
              for the rest of this run. To sign in again, run `cloud login`",
         );
 
-        // A body nothing recognizes (a proxy's HTML page) is one line, capped,
-        // and says where the rest is.
+        // A body in an unknown format (a proxy's HTML page) becomes one line of
+        // limited length, and the warning says where the rest is.
         let page = format!("<html>\n<body>{}</body>\n</html>", "denied ".repeat(100));
         let e = BackendFailure::auth(anyhow::anyhow!(page).context("authentication failed"))
             .context("open remote object k");
@@ -4462,9 +4402,9 @@ mod tests {
         );
     }
 
-    /// A 401/403 on an `https://` cache sent unsigned may be a cloud store's
-    /// own host with its plugin not configured (nothing refused it at
-    /// startup): the warning says so, naming no store.
+    /// A 401/403 on an unsigned `https://` cache may come from the host of a cloud
+    /// store whose plugin is not configured. Nothing refuses that URI at startup,
+    /// so the warning gives the hint, and names no store.
     #[test]
     fn an_unsigned_https_refusal_hints_at_a_plugin_scheme() {
         let e =
@@ -4486,9 +4426,9 @@ mod tests {
         assert!(!auth_warning("main", &e, None, &Unsigned::No).contains("credential:"));
     }
 
-    /// Which caches go out unsigned, and the hint each one's warning ends
-    /// with: core's HTTP backend only over `https://`, a plugin's backend
-    /// whenever the cache names no credential and the backend takes one.
+    /// Which caches send unsigned requests, and so which hint ends their warning.
+    /// Core's HTTP backend gets a hint only over `https://`. A plugin's backend
+    /// gets one when the cache names no credential and the backend takes one.
     #[test]
     fn unsigned_is_worked_out_from_the_credential_and_the_backend() {
         let cache = |uri: &str, credential: bool| RemoteCacheDef {
@@ -4526,9 +4466,9 @@ mod tests {
         }
     }
 
-    /// A plugin cache sent unsigned and refused: the warning ends by naming
-    /// `credential:` and the material kinds its backend takes, after the
-    /// error text and whatever its cut left of it.
+    /// When a store refuses an unsigned plugin cache, the warning ends with
+    /// `credential:` and the material kinds its backend takes. That hint comes
+    /// after the error text, which may be cut.
     #[test]
     fn an_unsigned_plugin_refusal_names_credential_and_the_kinds() {
         let e = BackendFailure::auth(anyhow::anyhow!("403 Forbidden")).context("get k");
@@ -4549,8 +4489,8 @@ mod tests {
             "with `kv` or `bearer` material as `credential:` under the cache in .hephconfig"
         ),);
 
-        // A signing setting refused at open, as the kit types it: the
-        // variable, then the same hint.
+        // A signing setting refused at open, with the type that `cache_objstore`
+        // gives it: the variable, then the same hint.
         let refused = BackendFailure::auth(anyhow::Error::new(cache_objstore::SigningSetting {
             variable: "HEPH_OBJSTORE_KEY_FILE".to_owned(),
         }))
@@ -4585,15 +4525,15 @@ mod tests {
         let (cut, was_cut) = one_line(&format!("{at_cap}é"));
         assert!(was_cut);
         assert_eq!(cut, format!("{at_cap}…"));
-        // The cap reached exactly at a word's end still cuts what follows.
+        // When a word ends exactly at the limit, what follows is still cut.
         assert_eq!(
             one_line(&format!("{at_cap} x")),
             (format!("{at_cap}…"), true)
         );
     }
 
-    /// The breaker reads the backend's typed kind, under any wrapping, and
-    /// nothing else: an error that merely reads like a refusal is not one.
+    /// The breaker reads only the backend's typed kind, under any wrapping. An
+    /// error whose text looks like a refusal is not one.
     #[test]
     fn auth_failure_is_the_backends_typed_kind() {
         let typed = BackendFailure::auth(anyhow::anyhow!("401")).context("open remote object");
@@ -4613,13 +4553,13 @@ mod tests {
         let cache =
             ConfiguredCache::new(def("x", "memory:///x", true, true), Arc::new(FailBackend));
         let e = anyhow::anyhow!("boom");
-        // One short of the threshold, then a success → the run resets.
+        // One failure less than the threshold, then a success: the count resets.
         for _ in 0..FAILURE_THRESHOLD - 1 {
             cache.note_err("op", &e);
         }
         assert!(!cache.broken());
         cache.note_ok();
-        // The counter restarts, so it takes a full threshold run again to trip.
+        // The count starts again from zero, so this is not enough to trip.
         for _ in 0..FAILURE_THRESHOLD - 1 {
             cache.note_err("op", &e);
         }
@@ -4631,10 +4571,10 @@ mod tests {
         assert!(cache.broken());
     }
 
-    /// The budget split always leaves both classes at least one slot and never
-    /// oversubscribes the cache's request ceiling — oversubscribing would push
-    /// the contention back down into the store's own request cap, which is
-    /// exactly the pool the split exists to keep metadata out of.
+    /// The budget split always gives the metadata reserve and the shared pool at
+    /// least one slot each. Their sum never exceeds the cache's request limit.
+    /// Otherwise requests would queue at the store's own limit, where metadata
+    /// waits behind blob transfers.
     #[test]
     fn request_budget_split_reserves_metadata_without_oversubscribing() {
         for concurrency in [0, 1, 2, 3, 4, 8, 64, DEFAULT_CACHE_CONCURRENCY, 4096] {
@@ -4649,7 +4589,7 @@ mod tests {
                 "concurrency {concurrency} over-reserved metadata: {meta}"
             );
         }
-        // A large budget gives metadata its full reserve and bulk the rest.
+        // A large budget gives metadata its full reserve and the shared pool the rest.
         assert_eq!(
             split_request_budget(DEFAULT_CACHE_CONCURRENCY),
             (
@@ -4659,11 +4599,11 @@ mod tests {
         );
     }
 
-    /// The breaker is a pause, not a death sentence: after its cooldown the cache
-    /// is retried, and a consecutive trip backs off further.
+    /// The breaker only pauses the cache. After its cooldown the cache is tried
+    /// again, and each consecutive trip pauses it for longer.
     ///
-    /// Tripping permanently is what turned three transient errors into a whole
-    /// run without a remote cache — every later target rebuilding and re-pushing,
+    /// If a trip were permanent, three transient errors would leave the whole run
+    /// without a remote cache. Every later target would rebuild and upload again,
     /// which costs far more than a retry.
     #[tokio::test(start_paused = true)]
     async fn breaker_reopens_after_a_cooldown_and_backs_off() {
@@ -4682,7 +4622,7 @@ mod tests {
             "the breaker must reopen so a recovered cache rejoins the run"
         );
 
-        // Still failing → trips again, this time for twice as long.
+        // Still failing: it trips again, for twice as long.
         for _ in 0..FAILURE_THRESHOLD {
             cache.note_err("op", &e);
         }
@@ -4693,8 +4633,8 @@ mod tests {
             "a consecutive trip must back off beyond the first cooldown"
         );
 
-        // A success re-arms it completely: the next outage starts from the base
-        // cooldown rather than inheriting the accumulated backoff.
+        // A success resets the breaker completely: the next outage starts from the
+        // base cooldown, not from the longer one.
         cache.note_ok();
         assert!(!cache.broken());
         for _ in 0..FAILURE_THRESHOLD {
@@ -4745,11 +4685,10 @@ mod tests {
     /// A revision's presence costs **one** request regardless of how many
     /// artifacts it has.
     ///
-    /// One `HEAD` per artifact makes the fail-soft check cost `outputs × targets`
+    /// One `HEAD` per artifact would make the check cost `outputs × targets`
     /// metadata round trips. Across thousands of targets that is tens of thousands
-    /// of requests, all on the critical path under per-addr locks — enough on its
-    /// own to make a healthy cache unusable. The check must scale with revisions,
-    /// not with artifacts.
+    /// of requests, all on the critical path under per-addr locks. That alone
+    /// makes a healthy cache unusable.
     #[tokio::test]
     async fn revision_presence_costs_one_request_per_revision() {
         let addr = addr();
@@ -4805,9 +4744,9 @@ mod tests {
         assert!(!set.blobs_exist(&never(), &rev, &addr, "h", &blobs).await);
     }
 
-    /// `AsyncRead` that holds a request permit for its whole lifetime — how
-    /// `object_store`'s `LimitStore` accounts a GET, where the permit rides the
-    /// response stream.
+    /// `AsyncRead` that holds a request permit for its whole lifetime.
+    /// `object_store`'s `LimitStore` does the same for a GET: the response stream
+    /// holds the permit.
     struct HeldReader<R> {
         inner: R,
         _permit: tokio::sync::OwnedSemaphorePermit,
@@ -4823,8 +4762,8 @@ mod tests {
         }
     }
 
-    /// A stream that never delivers a byte and never ends — a blob transfer in
-    /// progress, occupying its request slot.
+    /// A stream that never delivers a byte and never ends, as a blob transfer in
+    /// progress that holds its request slot.
     struct NeverReader;
 
     impl AsyncRead for NeverReader {
@@ -4837,11 +4776,10 @@ mod tests {
         }
     }
 
-    /// Backend with one shared request budget for every operation, where a blob
-    /// GET holds its permit for the whole stream — a faithful stand-in for
-    /// `LimitStore`. This is the shape that let a build starve itself: with a
-    /// single pool, in-flight blob streams take every slot and a manifest read
-    /// waits out its timeout without ever reaching the network.
+    /// Backend with one request budget for every operation, where a blob GET holds
+    /// its permit for the whole stream, as with `LimitStore`. If heph did not
+    /// reserve slots for metadata, blob streams could take the whole budget. A
+    /// manifest read would then time out without ever reaching the network.
     struct SharedBudgetBackend {
         budget: Arc<Semaphore>,
         manifest: Vec<u8>,
@@ -4884,16 +4822,15 @@ mod tests {
     /// In-flight blob transfers must never consume the slots a manifest read
     /// needs.
     ///
-    /// The regression: one pooled request budget per cache, with a blob GET
-    /// holding its slot for the entire transfer. A wide build resolves thousands
-    /// of targets at once, every slot fills with blob streams, and each queued
-    /// manifest read — a few hundred bytes, on the critical path under the addr's
-    /// write lock — burns its whole [`METADATA_TIMEOUT`] in the queue. Three
-    /// of those trip the breaker and a healthy, fast cache drops out of the run.
+    /// A blob GET holds its slot for the entire transfer, and a wide build resolves
+    /// thousands of targets at once. With one pool for both, blob streams fill
+    /// every slot. Each manifest read is a few hundred bytes, on the critical path
+    /// under the addr's write lock, and it spends its whole [`METADATA_TIMEOUT`]
+    /// in the queue. Three such timeouts trip the breaker, and the run loses a
+    /// healthy, fast cache.
     ///
-    /// Paused time auto-advances only when every task is idle, so a manifest read
-    /// stuck behind the blob streams resolves as a timeout here rather than
-    /// hanging the test.
+    /// Paused time advances only when every task is idle. So a manifest read stuck
+    /// behind the blob streams times out here and does not hang the test.
     #[tokio::test(start_paused = true)]
     async fn saturated_blob_transfers_do_not_starve_a_manifest_read() {
         const CONCURRENCY: usize = 8;
@@ -4931,8 +4868,8 @@ mod tests {
             uploads_off: OnceLock::new(),
         });
 
-        // More blob pulls than there are bulk slots, so the bulk half is
-        // saturated *and* has a queue behind it.
+        // More blob pulls than the shared pool has slots, so the pool is full
+        // *and* has a queue.
         let rev = Arc::new(RemoteRevision {
             cache_idx: 0,
             manifest,
@@ -4953,8 +4890,8 @@ mod tests {
             });
         }
 
-        // Wait for the bulk half to actually fill before reading the manifest —
-        // otherwise the test could pass without ever reproducing contention.
+        // Wait until the shared pool is full before reading the manifest.
+        // Otherwise the test could pass with no contention at all.
         for _ in 0..10_000 {
             if budget.available_permits() <= meta_reserve {
                 break;
@@ -4974,9 +4911,9 @@ mod tests {
         assert!(found, "manifest read must resolve to a hit");
     }
 
-    /// Backend that parks every read on `gate` and records how many were in
-    /// flight at once, so a test can observe the real metadata concurrency
-    /// rather than infer it from timing.
+    /// Backend that blocks every read on `gate` and records how many were in
+    /// flight at once. A test then sees the real metadata concurrency and does
+    /// not infer it from timing.
     struct ConcurrencyProbeBackend {
         gate: Arc<Semaphore>,
         in_flight: Arc<std::sync::atomic::AtomicUsize>,
@@ -5007,18 +4944,17 @@ mod tests {
         }
     }
 
-    /// Metadata must be able to use idle bulk capacity, not just its reserve.
+    /// Metadata must be able to use idle slots of the shared pool, not only its
+    /// reserve.
     ///
-    /// The regression this guards: the reserve was implemented as a partition, so
-    /// metadata could never exceed [`META_SLOT_RESERVE`] slots even with every
-    /// bulk slot idle. Resolving a fully-cached graph is almost entirely metadata
-    /// — a target whose manifest is local but whose blobs are not still has to ask
-    /// the remote — so a wide build serialized thousands of targets through 32
-    /// slots while the other 224 went unused, and the run looked hung.
+    /// Resolving a fully cached graph is almost entirely metadata: a target whose
+    /// manifest is local but whose blobs are not must still ask the remote. If
+    /// metadata were limited to its [`META_SLOT_RESERVE`] slots, a wide build
+    /// would send thousands of targets through 32 slots while the other 224 stay
+    /// unused, and the run would look hung.
     ///
-    /// With no blob transfer in flight, `CONCURRENCY` concurrent manifest reads
-    /// must all be in flight together. Under the old split the peak would pin to
-    /// the reserve.
+    /// With no blob transfer in flight, `CONCURRENCY` manifest reads must all be
+    /// in flight together. With that limit, the peak would be the reserve.
     #[tokio::test]
     async fn metadata_uses_idle_bulk_capacity() {
         const CONCURRENCY: usize = 8;
@@ -5032,8 +4968,8 @@ mod tests {
             artifacts: Vec::new(),
         };
 
-        // No permits: every read parks inside the backend until released, so all
-        // of them pile up and the peak is observable.
+        // No permits: every read blocks inside the backend until released, so the
+        // peak counts all of them.
         let gate = Arc::new(Semaphore::new(0));
         let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let backend = Arc::new(ConcurrencyProbeBackend {
@@ -5071,7 +5007,7 @@ mod tests {
         }
         let observed = peak.load(Ordering::SeqCst);
 
-        // Release before asserting so a failure doesn't leave the reads parked.
+        // Release before asserting, so a failure does not leave the reads blocked.
         gate.add_permits(CONCURRENCY);
         for r in reads {
             drop(r.await);
@@ -5093,7 +5029,7 @@ mod tests {
     /// scripted duration per call, so a latency probe is deterministic.
     struct ScriptedBackend {
         calls: AtomicUsize,
-        /// Sleep applied to call N (clamped to the last entry once exhausted).
+        /// Sleep applied to call N. Calls past the end use the last entry.
         delays: Vec<Duration>,
     }
 
@@ -5125,8 +5061,8 @@ mod tests {
     /// [`LATENCY_SAMPLES`] calls and reports their median.
     #[tokio::test]
     async fn probe_latency_warms_up_then_medians() {
-        // Warmup is slowest so it would dominate a naive single-shot probe; the
-        // three measured samples are 30/10/20ms → median 20ms.
+        // The warmup call is the slowest, so a probe that measured it would report
+        // too much. The three measured samples are 30, 10 and 20ms: median 20ms.
         let backend = Arc::new(ScriptedBackend {
             calls: AtomicUsize::new(0),
             delays: vec![
@@ -5145,16 +5081,15 @@ mod tests {
             LATENCY_SAMPLES + 1,
             "one warmup call plus {LATENCY_SAMPLES} measured calls"
         );
-        // Median is the 20ms sample — well clear of both the 10ms floor and the
-        // 80ms warmup, with slack for scheduler jitter.
+        // The median is the 20ms sample. The bounds exclude the 10ms sample and the
+        // 80ms warmup, and leave room for scheduler delays.
         assert!(
             lat >= Duration::from_millis(15) && lat < Duration::from_millis(60),
             "median sample expected ~20ms, got {lat:?}"
         );
     }
 
-    /// A probe whose warmup fails surfaces the error rather than reporting a
-    /// bogus latency.
+    /// A probe whose warmup fails returns the error, not a wrong latency.
     #[tokio::test]
     async fn probe_latency_propagates_failure() {
         let cache = ConfiguredCache::new(
@@ -5165,9 +5100,9 @@ mod tests {
     }
 
     /// A probe against a cache that accepts the connection and then never
-    /// answers must not hang. `read_order` is a one-shot init every target's
-    /// first remote read waits on — each already holding its per-addr write lock
-    /// — so an unbounded probe stalls the whole build.
+    /// answers must not hang. `read_order` is initialized once, and the first
+    /// remote read of every target waits for it, under the target's per-addr
+    /// write lock. So a probe without a limit stalls the whole build.
     #[tokio::test(start_paused = true)]
     async fn probe_latency_times_out_on_a_hung_cache() {
         struct HungBackend;
@@ -5199,9 +5134,8 @@ mod tests {
             Arc::new(HungBackend),
         );
 
-        // Paused time auto-advances only when every task is idle, so this
-        // resolves as soon as the timeout is the sole pending thing — it cannot
-        // pass by simply waiting the probe out.
+        // Paused time advances only when every task is idle, so this resolves as
+        // soon as nothing but the timeout is pending. The probe itself never ends.
         let err = cache
             .probe_latency()
             .await
@@ -5228,8 +5162,8 @@ mod tests {
         peak: AtomicUsize,
     }
 
-    /// Bump `in_flight`, record it against `peak`, sleep so concurrent callers
-    /// overlap, then release. Returns the peak-recording that `assert`s read.
+    /// Add one to `in_flight`, raise `peak` to it, sleep so that concurrent callers
+    /// overlap, then subtract one.
     async fn hold_slot(in_flight: &AtomicUsize, peak: &AtomicUsize) {
         let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         peak.fetch_max(now, Ordering::SeqCst);
@@ -5297,8 +5231,8 @@ mod tests {
         })
     }
 
-    /// Artifact count used by the fan-out tests — comfortably above the bound so
-    /// an unbounded implementation would show it.
+    /// Artifact count of the fan-out tests. It is far above the bound, so an
+    /// implementation without a bound fails them.
     const FANOUT_ARTIFACTS: usize = REVISION_BLOB_CONCURRENCY * 3;
 
     fn probe_artifact(i: usize) -> RemoteManifestArtifact {
@@ -5314,9 +5248,9 @@ mod tests {
     }
 
     /// Blobs download in parallel, but never more than
-    /// [`REVISION_BLOB_CONCURRENCY`] at a time: sequential pulls made a wide
-    /// fan-out crawl, while an unbounded one would hold an open temp file and a
-    /// live response stream per artifact.
+    /// [`REVISION_BLOB_CONCURRENCY`] at a time. One at a time is slow for a
+    /// revision of many blobs. Without a bound, each artifact would hold an open
+    /// temp file and a live response stream.
     #[tokio::test]
     async fn blob_pulls_fan_out_within_the_blob_bound() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5351,7 +5285,7 @@ mod tests {
             .await
             .expect("fetch manifest")
             .expect("hit");
-        // Collected eagerly — see the note in `put_revision`.
+        // Collected into a `Vec` first, for the reason given in `put_revision`.
         let ctoken = never();
         let fetches: Vec<_> = artifacts
             .iter()
@@ -5368,8 +5302,8 @@ mod tests {
             "every blob must be fetched"
         );
 
-        // The manifest read is serial and precedes the blobs, so the peak is
-        // attributable to the blob fan-out alone.
+        // The manifest read ends before the blob reads start, so the peak comes
+        // from the blobs alone.
         let peak = backend.peak.load(Ordering::SeqCst);
         assert!(
             peak > 1,
@@ -5388,7 +5322,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let addr = addr();
 
-        // One shared temp file is enough — the bound is on how many puts are open
+        // One shared temp file is enough: the bound is on how many puts are open
         // at once, not on their contents.
         let blob_src = dir.path().join("src.blob");
         std::fs::write(&blob_src, b"data").expect("write blob");
@@ -5481,9 +5415,9 @@ mod tests {
         );
     }
 
-    /// The end of a push says whether it stored the revision: not when a cache
-    /// refused a blob, nor when the build was stopped first. A revision that
-    /// stays on this host, or is gone, is no failure.
+    /// The end event of a push says whether the push stored the revision. It has
+    /// an error when a cache refused a blob, or when the build was stopped first.
+    /// A revision that must stay on this host, or that is gone, is no failure.
     #[tokio::test]
     async fn the_end_of_an_upload_says_whether_it_stored_the_revision() {
         use crate::engine::driver::outputartifact;
@@ -5508,9 +5442,10 @@ mod tests {
             Taken,
             Refused,
             Stopped,
-            /// By a cache that would refuse it, so only a skip has no error.
+            /// The revision declares host paths. The cache refuses every write, so
+            /// no error means that the push was skipped.
             HostPaths,
-            /// The same, of a revision nothing stored.
+            /// The same cache, and a revision that was never stored locally.
             NoManifest,
         }
         let cases = [
@@ -5655,10 +5590,10 @@ mod tests {
     }
 
     /// A pull of more blobs than the fan-out bound completes while its first
-    /// blob is slow: the blobs behind it take the slots the others free. The
-    /// first blob is released only once every other one has been opened, so
-    /// an ordered fan-out, which starts nothing past the bound until the first
-    /// blob is done, never gets there.
+    /// blob is slow: the later blobs take the slots that the others free. The
+    /// first blob is released only once every other one has been opened. An
+    /// ordered fan-out starts nothing past the bound until the first blob is
+    /// done, so it would never complete.
     #[tokio::test]
     async fn a_slow_first_blob_does_not_hold_the_pull_back() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5704,9 +5639,9 @@ mod tests {
         assert!(served, "every blob must be served");
     }
 
-    /// The remote manifest an upload writes lists the local manifest's
-    /// artifacts in the local order, each with its local encoding — whatever
-    /// order the blob copies finish in.
+    /// The remote manifest that an upload writes lists the local manifest's
+    /// artifacts in the local order, each with its local encoding. The order in
+    /// which the blob copies finish does not matter.
     #[tokio::test]
     async fn the_uploaded_manifest_mirrors_the_local_one() {
         use crate::engine::driver::outputartifact;
@@ -5818,8 +5753,8 @@ mod tests {
             if key == self.manifest_key {
                 return Ok(Some(Box::pin(std::io::Cursor::new(self.manifest.clone()))));
             }
-            // A reader that is forever pending: the copy can only end via
-            // cancellation.
+            // A reader that is always pending: only a cancellation can end the
+            // copy.
             struct Never;
             impl AsyncRead for Never {
                 fn poll_read(
@@ -5853,10 +5788,10 @@ mod tests {
             .collect()
     }
 
-    /// A pull in progress must abort when the run is cancelled. The blob copy is
-    /// exactly where a wedged connection parks, and it happens under the
-    /// target's per-addr write lock — so an uninterruptible copy means Ctrl-C
-    /// leaves the build hanging on the very transfer the user gave up on.
+    /// A pull in progress must abort when the run is cancelled. A connection that
+    /// stops responding blocks the blob copy, which runs under the target's
+    /// per-addr write lock. If the copy could not be interrupted, the build would
+    /// still wait for that transfer after Ctrl-C.
     #[tokio::test]
     async fn blob_fetch_aborts_on_cancellation() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5870,8 +5805,8 @@ mod tests {
             .expect("fetch manifest")
             .expect("hit");
         let fetch = set.fetch_blob(&ctoken, &rev, &addr, "h", "blob-0", dir.path());
-        // Cancel once the copy is underway; without the wiring this never
-        // resolves and the test times out.
+        // Cancel once the copy has started. If the copy ignores the cancellation,
+        // the fetch never resolves and the test times out.
         let cancel = async {
             tokio::time::sleep(Duration::from_millis(50)).await;
             ctoken.cancel();
@@ -5883,7 +5818,6 @@ mod tests {
                 .is_none(),
             "a cancelled pull must report a miss"
         );
-        // The abandoned temp must not be left behind.
         let leftovers = temp_blobs(dir.path());
         assert!(
             leftovers.is_empty(),
@@ -5891,11 +5825,9 @@ mod tests {
         );
     }
 
-    /// Cancellation is only one of the ways a pull ends early — the plainer one
-    /// is the future simply being dropped at its `await`, which is what happens
-    /// to every other blob in a `buffered` fan-out the moment one sibling fails.
-    /// No code runs on that path, so only `TempBlob`'s drop can reclaim the
-    /// partial file.
+    /// A pull also ends early when its future is dropped at an `await`. In a
+    /// `buffered` fan-out, that happens to every other blob when one fails. No
+    /// code runs then, so only `TempBlob`'s drop can delete the partial file.
     #[tokio::test]
     async fn a_dropped_blob_fetch_reclaims_its_partial_temp() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5909,14 +5841,13 @@ mod tests {
             .expect("fetch manifest")
             .expect("hit");
         // `Box::pin`, not `tokio::pin!`: the latter shadows the future with a
-        // `Pin<&mut _>`, so `drop`ping that name is a no-op and the future — and
-        // its guard — would outlive the assertion below.
+        // `Pin<&mut _>`, so a `drop` of that name does nothing. The future and its
+        // guard would then outlive the assertion below.
         let mut fetch = Box::pin(set.fetch_blob(&ctoken, &rev, &addr, "h", "blob-0", dir.path()));
 
-        // Poll it far enough to have created the temp and parked on the copy.
-        // The budget is generous rather than tight: this is waiting on a
-        // `tokio::fs::File::create` to land, and on a loaded 2-core runner a
-        // one-second deadline is a coin flip, not a signal.
+        // Poll it until it has created the temp file and waits on the copy. The
+        // deadline is long because this waits for a `tokio::fs::File::create`,
+        // which can take more than a second on a loaded 2-core runner.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while temp_blobs(dir.path()).is_empty() {
             assert!(
@@ -5943,13 +5874,12 @@ mod tests {
         );
     }
 
-    /// The sharp edge of the blocking pool: a `run_codec` closure runs to
-    /// completion whether or not anyone still wants the answer, so an abandoned
-    /// copy finishes writing a *complete* temp file after its future is gone.
-    /// Nothing async is left to clean that up — the guard has to travel with the
-    /// value, so that dropping the unwanted answer is what unlinks the file.
-    // Multi-thread: the handshake with the closure is a blocking `recv`, so the
-    // runtime needs a worker other than the one parked on it to drive the task.
+    /// A `run_codec` closure runs to its end even when its caller has gone away.
+    /// So an abandoned copy still writes a *complete* temp file after its future
+    /// is dropped, and no async code is left to delete the file. The returned
+    /// value must therefore hold the guard: dropping that value unlinks the file.
+    // Multi-thread: the test waits for the closure with a blocking `recv`, so the
+    // runtime needs another worker to run the task.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_abandoned_encode_reclaims_its_finished_temp() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5962,11 +5892,11 @@ mod tests {
                 let temp = TempBlob::new(&tmp_dir);
                 std::fs::write(temp.path(), b"encoded").expect("write temp");
                 created_tx.send(()).expect("signal created");
-                // Hold the closure open past the point the caller gives up.
+                // Keep the closure running until the caller has gone away.
                 release_rx.recv().expect("await release");
-                // The other half of the contract: a job still holding its guard
-                // keeps its file. This is what `pull_remote_blob`'s decode reads
-                // — a guard the *caller* held would have unlinked it by now.
+                // A job that still holds its guard keeps its file. The copy of
+                // `pull_remote_blob` relies on this to read its temp file. A guard
+                // held by the *caller* would have unlinked the file by this point.
                 assert_eq!(
                     std::fs::read(temp.path()).expect("temp must outlive the caller"),
                     b"encoded",
@@ -5988,8 +5918,8 @@ mod tests {
         drop(encode.await);
         release_tx.send(()).expect("release the encode");
 
-        // The closure now finishes and hands back a `TempBlob` nobody wants; it
-        // is dropped on the blocking thread, which is where the unlink happens.
+        // The closure finishes and returns a `TempBlob` that nobody receives. It is
+        // dropped on the blocking thread, and that drop unlinks the file.
         for _ in 0..200 {
             if temp_blobs(dir.path()).is_empty() {
                 return;
@@ -6002,11 +5932,10 @@ mod tests {
         );
     }
 
-    /// A run killed outright (SIGKILL, panic-abort) never gets to drop anything,
-    /// so the sweep is the only thing that reclaims what it left. It is age-gated
-    /// because the directory is shared with any concurrent heph process, whose
-    /// live temps must survive untouched — for a pull, one vanishing mid-transfer
-    /// is fatal, not a miss.
+    /// A killed run (SIGKILL, panic-abort) drops nothing, so only the sweep deletes
+    /// the temp files it left. The sweep deletes only old files, because other
+    /// heph processes share the directory and their live temp files must stay. A
+    /// temp file that disappears during a pull is a fatal error, not a miss.
     #[test]
     fn the_sweep_reclaims_only_provably_abandoned_temps() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6023,15 +5952,14 @@ mod tests {
         };
 
         let stale = plant("stale.blob", Some(TEMP_SWEEP_AGE + Duration::from_secs(60)));
-        // Well past any transfer's own bound, but still inside the sweep window —
-        // it could belong to a suspended peer, so the margin says keep it.
+        // Older than any transfer can last, but younger than the sweep age. It
+        // could belong to a suspended process, so the sweep keeps it.
         let borderline = plant("borderline.blob", Some(TEMP_SWEEP_AGE / 2));
         let fresh = plant("fresh.blob", None);
         let foreign = plant("notours.txt", Some(TEMP_SWEEP_AGE * 10));
-        // Clock skew the other way. `duration_since` fails rather than going
-        // negative, and that has to read as "keep" — a refactor to
-        // `elapsed().unwrap_or(MAX)` would silently invert it into "delete
-        // everything".
+        // A file from the future, because of clock skew. `duration_since` fails
+        // instead of giving a negative age, and the sweep must then keep the file.
+        // An `elapsed().unwrap_or(MAX)` would delete it.
         let future = {
             let path = dir.path().join("future.blob");
             let f = std::fs::File::create(&path).expect("create planted file");
@@ -6059,10 +5987,10 @@ mod tests {
         );
     }
 
-    /// The codec step must not run on a runtime worker. On a single-worker
-    /// runtime an inline (or `block_in_place`-free) implementation would freeze
-    /// every other task for the whole compress/decompress; `run_codec` hands it
-    /// to the blocking pool, so unrelated tasks keep being polled.
+    /// The codec step must not run on a runtime worker. On a runtime with one
+    /// worker, a codec step that runs inline blocks every other task until it
+    /// ends. `run_codec` sends it to the blocking pool, so other tasks are still
+    /// polled.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn run_codec_does_not_block_the_runtime() {
         let ticks = Arc::new(AtomicUsize::new(0));
@@ -6118,9 +6046,9 @@ mod tests {
         }
     }
 
-    /// Round-trip a revision through two memory caches: the manifest is found
-    /// under `manifest-v2.borsh` with each artifact's encoding intact, and every
-    /// blob streams back byte-identical — the remote neither encodes nor decodes.
+    /// Round-trip a revision through two memory caches. The manifest is found
+    /// under `manifest-v2.borsh` with each artifact's encoding intact. Every blob
+    /// comes back byte-identical: the remote neither encodes nor decodes.
     #[tokio::test]
     async fn put_then_fetch_revision_roundtrips() {
         let defs = vec![
@@ -6192,13 +6120,13 @@ mod tests {
     }
 
     /// A blob larger than the temp file's write buffer, whose size is not a
-    /// multiple of it, lands whole: the buffered tail is flushed before the
-    /// temp is handed back.
+    /// multiple of it, is written whole: the last buffered bytes are flushed
+    /// before the temp file is returned.
     #[tokio::test]
     async fn a_blob_larger_than_the_write_buffer_lands_whole() {
         let dir = tempfile::tempdir().expect("tempdir");
         let addr = addr();
-        // Several MiB: the objstore backend's write buffer is one.
+        // Several MiB: the write buffer of the objstore backend is 1 MiB.
         let len = 3 * (1 << 20) + 12_345;
         let blob: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
         let manifest = RemoteManifest {
@@ -6321,8 +6249,8 @@ mod tests {
             Ok(None)
         }
         async fn open_write(&self, key: &str) -> anyhow::Result<Pin<Box<dyn AsyncWrite + Send>>> {
-            // Manifests are written after their cache's blobs, so they must not
-            // join the blob rendezvous — only blob writes do.
+            // Only blob writes wait at the barrier: a manifest is written after
+            // its cache's blobs.
             if !key.ends_with(REMOTE_MANIFEST) {
                 self.barrier.wait().await;
             }
@@ -6336,11 +6264,11 @@ mod tests {
         }
     }
 
-    /// Proves every artifact is uploaded to every cache in parallel: the barrier
-    /// only releases when all `caches × blobs` blob writes are concurrently in
-    /// flight. Any serialization (blobs within a cache, or caches between each
-    /// other) would leave fewer than that at the barrier, so it never releases
-    /// and the bounded wait fails the test.
+    /// Every artifact is uploaded to every cache in parallel. The barrier only
+    /// releases when all `caches × blobs` blob writes are in flight at once. If
+    /// the blobs of a cache, or the caches, went one after the other, fewer writes
+    /// would reach the barrier. It would never release, and the wait would time
+    /// out.
     #[tokio::test]
     async fn uploads_every_blob_to_every_cache_in_parallel() {
         const CACHES: usize = 3;
@@ -6401,10 +6329,10 @@ mod tests {
         );
     }
 
-    // ---- D31: what the host checks of a backend at the seam ----
+    // ---- What the host checks of the answers of a backend ----
 
-    /// A backend over a map, path-based, its `get_to_file` scriptable: it can
-    /// report more bytes than it wrote, or fail once it has written the body.
+    /// A path-based backend over a map. A test can make its `get_to_file` report
+    /// more bytes than it wrote, or fail once it has written the body.
     #[derive(Default)]
     struct MapBackend {
         objects: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
@@ -6540,9 +6468,9 @@ mod tests {
         got
     }
 
-    /// A blob that is gone, or whose bytes are not the ones its entry and its
-    /// name describe, makes the download prove nothing: a miss, with no
-    /// manifest mirrored and the bad bytes never stored.
+    /// The download proves nothing when a blob is gone, or when its bytes are not
+    /// the ones its entry and its name describe. The result is a miss: no manifest
+    /// is mirrored, and the bad bytes are never stored.
     #[tokio::test]
     async fn a_download_that_proves_nothing_is_a_miss() {
         let (artifacts, local) = two_blobs();
@@ -6571,8 +6499,9 @@ mod tests {
             assert!(found.is_none(), "{case}: must be a miss");
             assert!(!cached(&engine, &local[1]), "{case}: the bad blob");
             assert!(!cached(&engine, MANIFEST_CURRENT), "{case}: manifest");
-            // The good blob may stay: its name says what it holds. One that is
-            // gone is known before any is stored.
+            // The good blob may stay: its name says what it holds. In the
+            // `expired` case nothing is stored, because the missing blob is known
+            // before any store.
             if cached(&engine, &local[0]) {
                 assert_ne!(case, "expired");
                 assert_eq!(local_bytes(&engine, &local[0]), b"data", "{case}");
@@ -6638,10 +6567,10 @@ mod tests {
         w.commit().expect("commit");
     }
 
-    /// A blob already under a digest name the manifest gives, in an entry no
-    /// manifest vouched for, is adopted when it holds the bytes the name says.
-    /// When it does not, the remote entry is a miss. Either way the blob is
-    /// not touched: a reader may hold it.
+    /// A local entry can hold a blob but no manifest. When the remote manifest
+    /// gives that blob's digest name, the blob is adopted if it holds the bytes
+    /// the name says. If it does not, the remote entry is a miss. Either way the
+    /// blob is not touched: a reader may hold it.
     #[tokio::test]
     async fn a_mirrored_manifest_adopts_only_a_blob_that_verifies() {
         let (artifacts, local) = two_blobs();
@@ -6666,9 +6595,9 @@ mod tests {
         }
     }
 
-    /// A plain-named remote entry (an older heph's) is mirrored under a
-    /// generation of its own, so nothing already stored can pass for its blobs
-    /// and nothing it stores can replace someone's.
+    /// A remote entry with plain names (an older heph's) is mirrored under a
+    /// generation of its own. So no blob already stored can be taken for one of
+    /// its blobs, and none of its blobs can replace a stored one.
     #[tokio::test]
     async fn a_plain_named_remote_is_mirrored_under_a_fresh_generation() {
         let artifacts: Vec<_> = (0..2).map(probe_artifact).collect();
@@ -6706,9 +6635,9 @@ mod tests {
         }
     }
 
-    /// The names a build, a mirror and an older heph's mirror give one entry
-    /// all find its remote blob; any difference in the content finds none. A
-    /// digest name finds its own object.
+    /// A build, a mirror and an older heph's mirror give one entry different
+    /// names, and each name finds its remote blob. An entry whose content differs
+    /// in any way finds none. A digest name finds its own object.
     #[test]
     fn a_blob_is_matched_by_its_content_not_its_name() {
         let entry = "out_a.tar.zst";
@@ -6755,8 +6684,8 @@ mod tests {
                 assert_eq!(blob.local_name(), name);
                 assert_eq!(blob.remote, remote_name, "{name}");
             }
-            // A digest name asks for the bytes it promises and no others,
-            // whatever a re-upload of the same content is stored as.
+            // A digest name asks only for the bytes with that digest, even when a
+            // later upload of the same content has another name.
             let promised = format!("c{}.{entry}", "0a".repeat(32));
             for remote in [promised.as_str(), uploaded.name.as_str()] {
                 let blob = rev.blob(&local(format!("v3.{remote}"))).expect("named");
@@ -6807,7 +6736,8 @@ mod tests {
                         ..a.clone()
                     },
                 ),
-                // A v1 entry an older heph mirrored names the bare base.
+                // A v1 entry that an older heph mirrored has the name without the
+                // encoding suffix.
                 (
                     "name",
                     ManifestArtifact {
@@ -6821,16 +6751,16 @@ mod tests {
         }
     }
 
-    /// An older heph mirrors a remote name behind `v3.` and maps it back by
-    /// stripping that alone. A digest name survives it, so that heph pulls what
-    /// this one uploads.
+    /// An older heph puts `v3.` before a remote name when it mirrors it, and
+    /// removes only that to get the remote name back. That works for a digest name
+    /// too, so an older heph can pull what this one uploads.
     #[test]
     fn an_older_heph_maps_a_digest_name_back_to_its_object() {
         let (artifacts, local) = two_blobs();
         for (a, local) in artifacts.iter().zip(local) {
             assert_eq!(local.strip_prefix("v3."), Some(a.name.as_str()));
         }
-        // And what an older heph mirrored is what this one would name it.
+        // This heph gives a mirrored blob the same name as an older heph does.
         let mirrored = local_manifest_from_remote(
             &RemoteManifest {
                 version: REMOTE_MANIFEST_VERSION.to_string(),
@@ -6845,7 +6775,7 @@ mod tests {
         }
     }
 
-    /// A [`MapBackend`] whose manifest writes wait to be let through.
+    /// A [`MapBackend`] whose manifest writes wait until the test releases them.
     struct HeldManifest {
         inner: Arc<MapBackend>,
         reached: tokio::sync::Semaphore,
@@ -6912,9 +6842,10 @@ mod tests {
         (a.hashout.clone(), local_bytes(engine, &a.name))
     }
 
-    /// Two machines built one revision differently and upload at once: one
-    /// whole upload lands between the other's blobs and its manifest. Whichever
-    /// manifest ends up last, its hashouts and its blobs are one build's.
+    /// Two machines build different bytes for one revision and upload at once. One
+    /// whole upload happens between the blobs and the manifest of the other.
+    /// Whichever manifest is written last, its hashouts and its blobs are from one
+    /// build.
     #[tokio::test]
     async fn concurrent_uploads_of_two_builds_leave_one_consistent_revision() {
         let shared = Arc::new(MapBackend::default());
@@ -6961,11 +6892,11 @@ mod tests {
         assert_eq!(reader("after").await, one, "the last manifest's own blobs");
     }
 
-    /// A local entry mirrored from one build, its blob never fetched, while the
-    /// remote was overwritten by another build of the same revision. A digest
-    /// name's own object is still there beside the other build's, and is served;
-    /// once it is gone, or under a plain name, the blob is not available. The
-    /// other build's bytes are never stored under its name.
+    /// A local entry is mirrored from one build and its blob is never fetched. Then
+    /// another build of the same revision overwrites the remote. With a digest
+    /// name, the first build's object is still there beside the other one, and is
+    /// served. Once that object is gone, or with a plain name, the blob is not
+    /// available. The other build's bytes are never stored under its name.
     #[tokio::test]
     async fn a_mirror_never_takes_the_bytes_of_a_later_upload() {
         for (plain, kept) in [(false, true), (false, false), (true, false)] {
@@ -7032,8 +6963,9 @@ mod tests {
         }
     }
 
-    /// Bytes that do not hash to the digest in the blob's name are refused
-    /// before the local cache commits them, raw and zstd, right size or not.
+    /// Bytes that do not hash to the digest in the blob's name are refused before
+    /// the local cache commits them. That holds for raw and zstd blobs, whether
+    /// or not the size is right.
     #[tokio::test]
     async fn a_blob_whose_digest_differs_is_refused() {
         let zstd = zstd_stored(b"data");
@@ -7080,8 +7012,8 @@ mod tests {
         }
     }
 
-    /// The proof is a metadata request: with every bulk slot taken by long
-    /// transfers it still resolves, as the listing does.
+    /// A download as proof is a metadata request. When long transfers hold every
+    /// slot of the shared pool, it still resolves, as the listing does.
     #[tokio::test]
     async fn a_download_as_proof_does_not_wait_behind_bulk_transfers() {
         let (artifacts, local) = two_blobs();
@@ -7222,9 +7154,9 @@ mod tests {
         MapBackend::with(objects)
     }
 
-    /// Pull every blob of `backend`'s manifest through `pull_remote_blobs`:
-    /// whether every one was served, the engine, and the cache's consecutive
-    /// failures.
+    /// Pull every blob of `backend`'s manifest through `pull_remote_blobs`.
+    /// Returns whether every one was served, the engine, and the number of
+    /// consecutive failures of the cache.
     async fn pull_all(
         dir: &Path,
         backend: MapBackend,
@@ -7295,9 +7227,10 @@ mod tests {
         stored
     }
 
-    /// An entry that Linux made, with two files that are one on a Mac. Linux
-    /// stores it; a Mac fails for the target, names both, and keeps nothing, so
-    /// that the next build fails too and none reads one file as the other.
+    /// An entry made on Linux can hold two files whose names are one name on a
+    /// Mac. Linux stores the entry. On a Mac the target fails, with an error that
+    /// names both files, and nothing is stored. So the next build fails too, and
+    /// no build reads one file as the other.
     #[tokio::test]
     async fn an_entry_with_two_names_of_one_file_is_for_linux_only() {
         let mut tar = hcore::hartifactcontent::tar::TarPacker::new();
@@ -7348,8 +7281,8 @@ mod tests {
         }
     }
 
-    /// A transfer that fails after writing its whole body leaves nothing in
-    /// the local cache and no temp behind: the body is never trusted.
+    /// A transfer that fails after writing its whole body leaves nothing in the
+    /// local cache and no temp file: the body is never trusted.
     #[tokio::test]
     async fn get_to_file_failure_leaves_nothing_cached() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7396,8 +7329,9 @@ mod tests {
         assert_eq!(failures, 1, "the refusal is held against the cache");
     }
 
-    /// A blob longer than its entry is refused too, raw (counted on the copy)
-    /// and zstd (read from the seek table, before the writer opens).
+    /// A blob longer than its entry is refused too. The size of a raw blob is
+    /// counted during the copy. The size of a zstd blob is read from the seek
+    /// table, before the writer opens.
     #[tokio::test]
     async fn a_long_blob_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7426,8 +7360,8 @@ mod tests {
         assert!(stored_names(&engine).is_empty());
         assert_eq!(failures, 1);
 
-        // The same blob under an honest entry is served: the check reads the
-        // seek table right.
+        // The same blob under an entry with the right size is served, so the check
+        // reads the seek table correctly.
         let dir = tempfile::tempdir().expect("tempdir");
         let honest = sized_artifact("big", 10_000, ManifestArtifactEncoding::Zstd);
         let backend = seam_backend(
@@ -7442,8 +7376,8 @@ mod tests {
         assert_eq!(failures, 0);
     }
 
-    /// An empty blob under a size-0 entry is a hit, not a stall or a short
-    /// read: the file never grows, and need not.
+    /// An empty blob under an entry of size 0 is a hit. Its file never grows, and
+    /// that must not look like a stall or a short read.
     #[tokio::test]
     async fn a_zero_size_blob_and_manifest_entry_round_trip() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7456,7 +7390,7 @@ mod tests {
     }
 
     /// A manifest read under one target's key that names another target, or
-    /// another hashin, is a miss held against the cache.
+    /// another hashin, is a miss that counts as a failure of the cache.
     #[tokio::test]
     async fn a_manifest_for_another_target_is_refused() {
         let own = addr().format();
@@ -7487,8 +7421,8 @@ mod tests {
         }
     }
 
-    /// The host never hands a backend a relative destination: refused before
-    /// the backend is called, typed.
+    /// The host never gives a backend a relative destination. It refuses one with
+    /// a typed error before it calls the backend.
     #[tokio::test]
     async fn a_relative_dest_path_is_refused_by_the_host() {
         let backend = MapBackend::with([("k".to_owned(), b"data".to_vec())]);
@@ -7507,8 +7441,8 @@ mod tests {
         );
     }
 
-    /// An `Ok` whose byte count is not the file's length is refused: neither
-    /// figure is trusted, so the blob is a miss held against the cache.
+    /// An `Ok` whose byte count is not the file's length is refused. Neither number
+    /// is trusted, so the blob is a miss that counts as a failure of the cache.
     #[tokio::test]
     async fn an_ok_whose_bytes_written_differ_from_the_file_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7540,9 +7474,9 @@ mod tests {
         assert_eq!(failures, 1, "held against the cache");
     }
 
-    /// A transfer whose file stops growing is failed by the host after
-    /// [`DOWNLOAD_STALL_TIMEOUT`], whatever the backend does: here one that
-    /// never returns.
+    /// The host fails a transfer whose file has not grown for
+    /// [`DOWNLOAD_STALL_TIMEOUT`], whatever the backend does. This backend never
+    /// returns.
     #[tokio::test(start_paused = true)]
     async fn a_download_that_stops_growing_is_failed_by_the_host() {
         struct Never;
@@ -7585,8 +7519,9 @@ mod tests {
         );
     }
 
-    /// A download's bytes are counted by the host as the file grows, and the
-    /// rest when it ends: a plugin's transfer has no counter of the host's.
+    /// The host counts a download's bytes as the file grows, and the rest when the
+    /// download ends. It must, because a plugin's transfer cannot update a counter
+    /// of the host.
     #[tokio::test(start_paused = true)]
     async fn a_download_is_counted_as_its_file_grows() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7612,9 +7547,9 @@ mod tests {
         assert_eq!(total.load(Ordering::SeqCst), 350, "the rest at the end");
     }
 
-    /// Every backend's reads reach the diag table: a plugin backend's (a
-    /// bare `CacheBackend` here) through the host's own count, blobs and
-    /// small objects alike.
+    /// The reads of every backend reach the diag table, blobs and small objects
+    /// alike. The host counts those of a plugin backend itself. A bare
+    /// `CacheBackend` takes its place here.
     #[tokio::test]
     async fn reads_through_any_backend_are_counted_in_the_diag_table() {
         const BLOB: usize = 3 * 1024 * 1024 + 7;
@@ -7652,7 +7587,8 @@ mod tests {
         registry_accepting(schemes, &[])
     }
 
-    /// [`registry_of`], its backend taking `accepts` from a credential.
+    /// As [`registry_of`], with a backend that takes the material kinds `accepts`
+    /// from a credential.
     fn registry_accepting(schemes: &[&str], accepts: &[&str]) -> CacheBackendRegistry {
         use crate::engine::cache_backend_registry::tests::DeclOnly;
         let mut reg = CacheBackendRegistry::default();
@@ -7671,8 +7607,8 @@ mod tests {
         reg
     }
 
-    /// D23: a scheme no registered plugin provides fails the build, typed,
-    /// naming the cache and the scheme.
+    /// A scheme that no registered plugin provides fails the build, with a typed
+    /// error that names the cache and the scheme.
     #[test]
     fn a_scheme_without_its_plugin_fails_at_startup_naming_it() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7697,7 +7633,8 @@ mod tests {
         );
     }
 
-    /// D23, lenient: the cache is left out; the others are kept.
+    /// A lenient build leaves out a cache whose scheme no registered plugin
+    /// provides, and keeps the others.
     #[test]
     fn a_skipped_missing_backend_keeps_the_other_caches() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7717,10 +7654,10 @@ mod tests {
         assert_eq!(names, ["local"]);
     }
 
-    /// A cache that writes with no `credential:`, on a plugin backend that
-    /// signs with one, would send its uploads unsigned and lose the cache at
-    /// the first one: refused when the caches are built, naming the cache,
-    /// the kinds the backend takes, and both ways out.
+    /// A cache that writes with no `credential:`, on a plugin backend that signs
+    /// with one, would send its uploads unsigned. The first refused upload would
+    /// disable the cache. So it is refused when the caches are built. The error
+    /// names the cache, the kinds the backend takes, and both ways to fix it.
     #[test]
     fn an_unsigned_writing_plugin_cache_is_refused_at_startup() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7751,8 +7688,8 @@ mod tests {
         );
     }
 
-    /// Lenient, the unsigned writing cache is left out like a missing
-    /// backend; the others are kept.
+    /// A lenient build leaves out an unsigned cache that writes, as it does a
+    /// cache whose backend is missing, and keeps the others.
     #[test]
     fn a_lenient_build_leaves_an_unsigned_writing_cache_out() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7772,9 +7709,10 @@ mod tests {
         assert_eq!(names, ["local"]);
     }
 
-    /// Only that combination is refused: a credential named, `write: false`,
-    /// a backend that takes no credential, and core's own `https://` backend
-    /// (a self-hosted HTTP cache may take anonymous writes) all build.
+    /// Only a cache that writes, names no credential and has a plugin backend that
+    /// takes one is refused. A cache with a credential, with `write: false`, or
+    /// with a backend that takes no credential is accepted. So is one on core's
+    /// own `https://` backend: a self-hosted HTTP cache may take anonymous writes.
     #[test]
     fn what_an_unsigned_write_refusal_leaves_alone() {
         let kinds = [MaterialKindDecl::new("bearer", &["token"], &[])];
@@ -7805,9 +7743,9 @@ mod tests {
         }
     }
 
-    /// A registered plugin serves its schemes, opened on the first operation,
-    /// an object store's included: core builds no object store itself, so the
-    /// scheme is a plugin's like any other.
+    /// A registered plugin serves its schemes, and its backend is opened on the
+    /// first operation. That includes the scheme of an object store, because core
+    /// builds no object store itself.
     #[tokio::test]
     async fn a_plugin_backend_serves_its_schemes() {
         let dir = tempfile::tempdir().expect("tempdir");

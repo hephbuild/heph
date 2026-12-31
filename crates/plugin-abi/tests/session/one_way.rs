@@ -19,7 +19,8 @@ fn text(text: &str) -> pb::LogRequestView<'_> {
     }
 }
 
-/// A connection to a root of `line` that serves `route`, and what logs to it.
+/// A connection to a root on `receiving` that serves `route`, and a handle on `sending` that logs to
+/// it.
 fn logger(
     sending: &Line,
     receiving: &Line,
@@ -57,15 +58,15 @@ fn a_one_way_op_is_served_on_the_senders_thread() {
 #[test]
 fn a_one_way_op_allocates_nothing() {
     let (_open, log) = logger(&line(), &line(), |arrived| arrived.notify::<Log>(|_, _| ()));
-    // The first one makes the buffer.
+    // The first op makes the buffer, so it is not counted.
     log.log(text("a line")).expect("sent");
     let (count, sent) = allocations(|| log.log(text("a line")));
     sent.expect("sent");
     assert_eq!(count, 0);
 }
 
-/// heph looks at each event of each hook for texts that a secret can stand in. Nearly none has one, and
-/// that costs nothing.
+/// heph searches each event that it sends to a hook for texts that can contain a secret. Nearly no
+/// event has such a text, so the search must not allocate.
 #[test]
 fn an_event_without_words_has_no_text_to_blank() {
     use hcore::events::{BuildEvent, BuildEventKind as Kind};
@@ -92,8 +93,8 @@ fn an_event_without_words_has_no_text_to_blank() {
     }
 }
 
-/// Where a `call` may not be sent, a one-way op may. It cannot use the buffer that the request of the
-/// call still lies in.
+/// A handler of a call may not send a `call`, but it may send a one-way op. That op must not use the
+/// buffer that still holds the request of the call.
 #[test]
 fn a_one_way_op_is_sent_from_inside_a_served_call() {
     let lines = Arc::new(Mutex::new(Vec::new()));
@@ -108,7 +109,7 @@ fn a_one_way_op_is_sent_from_inside_a_served_call() {
         arrived.call::<NoteDep>(|request, cx| {
             let log = heph::Handle::new(cx.peer());
             log.log(text("a longer line than the name"))?;
-            // The request is as it was.
+            // The one-way op did not change the request.
             log.log(text(request.addr.name.unwrap_or_default()))?;
             Ok(pb::NoteDepReply::default())
         })
@@ -128,7 +129,8 @@ fn a_one_way_op_is_sent_from_inside_a_served_call() {
     assert_eq!(*lines, ["a longer line than the name", "name"]);
 }
 
-/// The sender is told, and whoever does not care loses nothing but the message.
+/// The sender gets an error for a one-way op that is too long. If it ignores the error, only that
+/// message is lost.
 #[test]
 fn oversize_one_way_is_counted() {
     let strict = Limits {
@@ -151,7 +153,7 @@ fn oversize_one_way_is_counted() {
     assert_eq!((sending.unsent(), arrived.load(Ordering::Relaxed)), (1, 2));
 }
 
-/// The side that gets it counts what it could not serve, since the sender cannot know.
+/// The receiving side counts the ops that it could not serve, because the sender cannot know.
 #[test]
 fn a_one_way_op_that_is_not_served_is_counted() {
     let receiving = line_with(
@@ -177,7 +179,8 @@ fn a_one_way_op_that_is_not_served_is_counted() {
     assert_eq!((receiving.unserved(), sending.unsent()), (2, 0));
 }
 
-/// Nobody is told of one that is sent after the close, as of one that is on its way then.
+/// A one-way op that is sent after the close is lost without an error, like one that is on its way when
+/// the connection closes.
 #[test]
 fn a_one_way_op_after_the_close_is_lost() {
     let sending = line();

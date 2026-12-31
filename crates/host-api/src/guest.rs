@@ -20,14 +20,14 @@ pub struct Guest {
     /// `fingerprint`.
     pub options: Options,
     pub workspace_root: PathBuf,
-    /// A directory of the guest's own. heph has made it and never cleans it. Every version of the
-    /// guest, and every heph process at work in the workspace, has the same one at the same time. So
-    /// what you keep there has a name made of all that it depends on: the content that it came from,
-    /// the build of the host, the platform and the settings.
+    /// A directory of the guest's own. heph creates it and never cleans it. Every version of the guest
+    /// and every heph process in the workspace share it, at the same time. So name what you keep there
+    /// after all that it depends on: the content that it came from, the build of the host, the platform
+    /// and the settings.
     pub state_dir: PathBuf,
     pub walk_ignore: WalkIgnore,
-    /// Calls the functions of any plugin, for a component to keep: until heph has loaded every plugin
-    /// a call fails, and so in [`Adapter::start`](crate::Adapter::start).
+    /// Calls the functions of any plugin. A component can keep it for later. A call fails until heph
+    /// has loaded every plugin, so it always fails in [`Adapter::start`](crate::Adapter::start).
     pub functions: Arc<dyn FunctionCaller>,
 }
 
@@ -62,7 +62,7 @@ impl Guest {
         self.files.version()
     }
 
-    /// What its manifest requires of the host, which has said that it fits
+    /// What its manifest requires of the host. The host has already accepted it
     /// ([`Adapter::check_requires`](crate::Adapter::check_requires)).
     pub fn requires(&self) -> &serde_json::Value {
         self.files.requires()
@@ -88,7 +88,7 @@ impl std::fmt::Debug for Guest {
     }
 }
 
-/// Where a walk of the workspace does not go.
+/// The directories and files that a walk of the workspace leaves out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WalkIgnore {
@@ -96,10 +96,13 @@ pub struct WalkIgnore {
     pub dirs: Vec<PathBuf>,
     /// Any directory whose own name starts with one of these.
     pub dir_prefixes: Vec<String>,
-    /// What one of these patterns matches, tried on the path relative to the workspace root, in the
-    /// syntax of `wax`. A directory is not entered if one matches it that ends in a plain name, or if
-    /// one that ends in `/**` or `/**/*` matches it without that end; any other pattern leaves out
-    /// files only. `hwalk::Ignore::with_dir_prefixes` does all of this.
+    /// Patterns in the syntax of `wax`, matched against the path relative to the workspace root.
+    ///
+    /// - A pattern that ends in a plain name also keeps the walk out of a directory that it matches.
+    /// - So does a pattern that ends in `/**` or `/**/*`, if it matches the directory without that end.
+    /// - Any other pattern leaves out files only.
+    ///
+    /// `hwalk::Ignore::with_dir_prefixes` does all of this.
     pub globs: Vec<String>,
 }
 
@@ -119,18 +122,19 @@ impl WalkIgnore {
 /// name.
 ///
 /// A file is named by its path in the plugin, as in the manifest: `<asset>`, or `<asset>/<path>` where
-/// the asset is a directory or an archive. It has to be spelled as on disk, upper and lower case too.
+/// the asset is a directory or an archive. It must be spelled as on disk, with the same upper and lower
+/// case.
 ///
-/// While somebody writes a plugin, an asset can be a directory of theirs (`local`), where anything may
-/// lie. What could not be published is refused there too: a symlink, a socket, a name that is not
-/// portable, two names that differ in upper and lower case only.
+/// While an author writes a plugin, an asset can be a directory of theirs (`local`), which can hold
+/// anything. What could not be published is refused there too: a symlink, a socket, a name that is not
+/// portable, two names that differ only in upper and lower case.
 ///
-/// - [`read`](Self::read) refuses the one file, and the directories on its way.
-/// - [`paths`](Self::paths) and [`GuestAsset::tree`] are about all files, so they fail if there is
-///   anything of the kind anywhere in the directory. Its author has to move it out, or to name a
-///   smaller directory in the manifest.
+/// - [`read`](Self::read) checks only the file that it reads and the directories on its path.
+/// - [`paths`](Self::paths) and [`GuestAsset::tree`] cover all files, so they fail if anything in the
+///   directory could not be published. The author must move it out, or name a smaller directory in the
+///   manifest.
 /// - A host that is a plugin's library gets the list of all files with the guest. So heph refuses such
-///   a guest before the host hears of it, whatever the host would have read.
+///   a guest before it reaches the host, whatever the host would have read.
 ///
 /// A clone is the same guest, not a copy of its files.
 #[derive(Clone)]
@@ -140,7 +144,7 @@ struct Inner {
     name: String,
     version: String,
     requires: serde_json::Value,
-    /// By their keys.
+    /// The key of each entry and its path, sorted by key.
     entries: Vec<(String, String)>,
     assets: BTreeMap<String, GuestAsset>,
 }
@@ -160,7 +164,8 @@ impl GuestFiles {
         Self::keyed(name, version, requires, entries, assets)
     }
 
-    /// [`new`](Self::new), where a later heph may have a kind that is not known here.
+    /// [`new`](Self::new) with the manifest's own keys. A later heph can pass a kind that is not known
+    /// here.
     #[doc(hidden)]
     pub fn keyed(
         name: impl Into<String>,
@@ -176,8 +181,8 @@ impl GuestFiles {
             bail!("the entry `{kind}` is there twice");
         }
         let mut by_name = BTreeMap::new();
-        // Its own, so that an edited guest that is started again in the same process, as an editor's is,
-        // reads its new files.
+        // Each guest has its own pins. A long-lived process, such as an editor's, can start an edited
+        // guest again, and that guest must read its new files.
         let pins = SharedPins::default();
         for asset in assets {
             let mut asset: GuestAsset = asset.into();
@@ -224,8 +229,8 @@ impl GuestFiles {
         entries.filter_map(|(kind, path)| Some((ComponentKind::from_key(kind)?, path)))
     }
 
-    /// [`entries`](Self::entries) by the manifest's own keys. Those of kinds that came after this host
-    /// was built are here too: only a relay is ever given one.
+    /// [`entries`](Self::entries) by the manifest's own keys. These include kinds that are newer than
+    /// this host, which only a relay is ever given.
     pub fn keyed_entries(&self) -> impl Iterator<Item = (&str, &str)> {
         let entries = self.0.entries.iter();
         entries.map(|(kind, path)| (kind.as_str(), path.as_str()))
@@ -244,9 +249,9 @@ impl GuestFiles {
         Ok(trees.flat_map(|tree| tree.files().map(|file| path_of(tree, file))))
     }
 
-    /// The content of the file `path`. It is checked: a file that is no longer what the plugin was
-    /// published with fails, and so does a file of a `local` asset that has changed since an earlier
-    /// read or digest of it. The error of a file that is not there has a [`NoSuchFile`].
+    /// The content of the file `path`, checked. The read fails if the file differs from the published
+    /// one. It also fails if a file of a `local` asset has changed since an earlier read or digest of
+    /// it. If the file is not there, the error has a [`NoSuchFile`].
     pub fn read(&self, path: &str) -> anyhow::Result<Vec<u8>> {
         let (asset, file) = self.file(path)?;
         asset
@@ -294,7 +299,7 @@ impl std::fmt::Debug for GuestFiles {
     }
 }
 
-/// The path in the plugin of `file` of `tree`.
+/// The path within the plugin of the file `file` of `tree`.
 fn path_of(tree: &PluginTree, file: &str) -> String {
     match tree.is_file() {
         true => tree.name().to_owned(),

@@ -27,7 +27,8 @@ pub async fn fetch_manifest(url: &str) -> anyhow::Result<Fetched> {
     let fetched = hfetch::Fetcher::default()
         .get_async(url, &mut body, |_| ())
         .await;
-    // An oversized body stops the download; the parse words the refusal.
+    // An oversized body stops the download. The parse below refuses it, with
+    // the error to show.
     if !body.over() {
         fetched.with_context(|| format!("fetching plugin manifest {shown}"))?;
     }

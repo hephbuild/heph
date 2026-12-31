@@ -2,13 +2,15 @@
 //!
 //! A runner that moves the target behind another transport decides on
 //! `RunnerCtx::tty` whether to hand a terminal through (`docker exec -t`), so
-//! the places that know must say so: the io spawns' `ctty`, the foreground
-//! spawn's PTY slave — whose `Spec` says `ctty: false`, because that path does
-//! its own `setsid`/`TIOCSCTTY` outside `proc_exec` — and, with no slave, the
-//! foreground spawn's inherited fds.
+//! the places that know must say so:
 //!
-//! Its own binary because it installs a runner host, which is process-global;
-//! the crate's unit tests rely on none being installed.
+//! - the io spawns' `ctty`;
+//! - the foreground spawn's PTY slave. Its `Spec` says `ctty: false`, because
+//!   that path does its own `setsid`/`TIOCSCTTY` outside `proc_exec`;
+//! - with no slave, the foreground spawn's inherited fds.
+//!
+//! Its own binary because it installs a runner host, which is process-global.
+//! The crate's unit tests rely on none being installed.
 
 use execrunner::foreground::{ForegroundCommand, spawn_foreground};
 use execrunner::{
@@ -127,8 +129,8 @@ fn spec(ctty: bool, slave: std::os::fd::OwnedFd) -> proc_exec::Spec {
     }
 }
 
-/// A build target's `--shell` goes through `spawn_io_with_path` — the exec
-/// driver's spawn — with `ctty` on the spec. A captured run says the opposite.
+/// A build target's `--shell` goes through `spawn_io_with_path`, the exec
+/// driver's spawn, with `ctty` on the spec. A captured run says the opposite.
 #[tokio::test]
 async fn the_drivers_spawn_reports_its_ctty() {
     let host = RecordingHost::install_refusing("tty-spawn-io");
@@ -153,8 +155,8 @@ async fn the_drivers_spawn_reports_its_ctty() {
     }
 }
 
-/// The same through `output`, which runs the child to completion — the other
-/// entry point that derives the flag from the spec.
+/// The same through `output`, which runs the child to completion. It is the
+/// other entry point that derives the flag from the spec.
 #[tokio::test]
 async fn the_output_spawn_reports_its_ctty() {
     let host = RecordingHost::install("tty-io");
@@ -180,8 +182,8 @@ async fn the_output_spawn_reports_its_ctty() {
     }
 }
 
-/// An entrypoint on the PTY heph owns: the slave travels on the command, and
-/// the spec the runner sees says `ctty: false`, so the flag must come from the
+/// An entrypoint on the PTY heph owns. The command carries the slave, and the
+/// spec the runner sees says `ctty: false`, so the flag must come from the
 /// slave.
 #[tokio::test]
 async fn the_foreground_spawn_on_a_slave_reports_a_terminal() {
@@ -257,8 +259,8 @@ async fn inherited_stdio_child() {
 }
 
 /// `--raw`: the tool inherits heph's own fds, and is on a terminal only when
-/// all three of them are. One redirected stream means bytes the caller wants
-/// as bytes, so the runner must not be told to allocate a terminal.
+/// all three of them are. With one redirected stream the caller wants the raw
+/// bytes, so the runner must not be told to allocate a terminal.
 ///
 /// A child process per case, because the rule reads the process's own fds 0-2
 /// and a test that `dup2`ed onto them would change them under every other test

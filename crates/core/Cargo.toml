@@ -7,14 +7,15 @@ edition = "2024"
 workspace = true
 
 [features]
-# `events::test_support`: the cache event stream every consumer's tests fold.
+# `events::test_support`: the cache event stream that the tests of every consumer
+# read.
 test-support = []
-# See `plugin`'s.
+# The comment on this feature in `crates/plugin/Cargo.toml` says what it does.
 in-tree = []
 
 [dependencies]
 anyhow = "1.0.104"
-# `Addr`, typed on the failure events (`ResultEnd::addr`, `FileFailed::entry`).
+# The `Addr` in the failure events (`ResultEnd::addr`, `FileFailed::entry`).
 hmodel = { package = "model", path = "../model" }
 serde = { version = "1", features = ["derive"] }
 tar = "0.4"
@@ -23,8 +24,8 @@ futures = "0.3.34"
 enclose = "1"
 xxhash-rust = { version = "0.8.21", features = ["xxh3", "std"] }
 rustc-hash = "2"
-# The waits of a memo cell (`hmemoizer::wait_graph`); already in the tree via
-# futures-util.
+# The waits of a memo cell (`hmemoizer::wait_graph`). futures-util already
+# depends on it.
 slab = "0.4"
 stacker = "0.1"
 libc = "0.2"
@@ -32,23 +33,23 @@ tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sy
 tracing = "0.1"
 # The jitter in a retry's wait (`hasync::retry`).
 fastrand = "2.5"
-# `fsutil::TempDir`, a temp dir whose drop removes the read-only trees a
-# stage seals (tempfile's own drop cannot).
+# `fsutil::TempDir`, a temp dir whose drop also removes the read-only trees of a
+# stage. The drop of tempfile's own type cannot.
 tempfile = "3"
-# A failure slot's `manifest.json` and `diagnostic.json` (`failure_log`), read
-# by the engine and the renderers alike. Also what the event stream's
-# cross-version decode tests read real JSON frames with.
+# `failure_log`: the `manifest.json` and `diagnostic.json` of a failure slot, which
+# the engine and the renderers read. The tests that decode the event stream of
+# another version read real JSON frames with it too.
 serde_json = "1"
-# `suggest`: the near-miss distance (already in the tree via clap) and the
-# NFC form names are compared in.
+# `suggest`: the distance between two names (clap already depends on strsim), and
+# the NFC form in which names are compared.
 strsim = "0.11.1"
 unicode-normalization = "0.1.26"
 # `case_clash`: full case folding (CaseFolding.txt's C+F mappings).
 caseless = "0.2"
-# `case_clash`: the last `/` of every path of every glob.
+# `case_clash`: finds the last `/` of every path of every glob.
 memchr = "2.8"
-# `redact::redact_url`: reqwest's own `Url` (already in the tree), so a crate
-# that quotes a URL needs no HTTP client to redact it.
+# `redact::redact_url`: the `Url` type of reqwest, which already depends on it. A
+# crate that shows a URL can then redact it without an HTTP client.
 url = "2.5.8"
 
 [dev-dependencies]

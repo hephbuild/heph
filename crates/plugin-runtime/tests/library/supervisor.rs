@@ -1,15 +1,17 @@
-//! heph's supervisor of processes, which a plugin's library may need as soon as it is opened.
+//! heph's process supervisor, which a plugin's library may need as soon as heph opens the library.
 
 use super::*;
 use hproc::process_supervisor::{init_with_exe, sidecar_pid};
 use std::os::unix::fs::PermissionsExt as _;
 
-/// The program that the process of [`the_supervisor_runs_before_a_library_is_opened`] has as its
-/// supervisor. Without it, [`a_library_that_is_not_there`] does nothing.
+/// This variable names the supervisor program for the process that
+/// [`the_supervisor_runs_before_a_library_is_opened`] starts. Without it, [`a_library_that_is_not_there`]
+/// does nothing.
 const SUPERVISOR: &str = "PLUGIN_RUNTIME_TEST_SUPERVISOR";
 
-/// heph starts its supervisor with its first process, and has none here. There is no such library, so
-/// the load ends where it would be opened: what runs by then ran before that.
+/// heph normally starts its supervisor with its first process, and this test starts no process. The library
+/// does not exist, so the load fails where heph would open it. A supervisor that runs at that point was
+/// therefore started before the library is opened.
 #[test]
 fn a_library_that_is_not_there() {
     let Some(exe) = std::env::var_os(SUPERVISOR) else {
@@ -27,13 +29,15 @@ fn a_library_that_is_not_there() {
     assert!(sidecar_pid().is_some(), "the library was opened first");
 }
 
-/// A library runs code as it is opened, and may start a process from there. heph can end that one with
-/// itself only if its supervisor runs by then. It is one for the whole process, so this has its own.
+/// A library runs code while it is opened, and that code may start a process. When heph ends, that process
+/// ends too only if the supervisor already ran at that time. A process has only one supervisor, so this test
+/// uses a separate process.
 #[test]
 fn the_supervisor_runs_before_a_library_is_opened() {
     let dir = tempfile::tempdir().expect("a directory");
     let exe = dir.path().join("supervisor");
-    // As `heph __supervisor --ipc-fd N`, as far as heph sees: it is there until heph's end closes.
+    // To heph this script looks like `heph __supervisor --ipc-fd N`: it runs until heph closes its end of
+    // the connection.
     let script = "#!/bin/sh\neval \"exec cat <&$3 >/dev/null\"\n";
     std::fs::write(&exe, script).expect("a script");
     let executable = std::fs::Permissions::from_mode(0o755);

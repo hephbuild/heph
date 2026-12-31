@@ -1,20 +1,18 @@
-//! Text that came from outside heph — log bytes, addresses, error messages —
-//! made safe to draw and measured the way a terminal lays it out.
+//! Makes text from outside heph (log bytes, addresses, error messages) safe to
+//! draw, and measures it the way a terminal lays it out.
 //!
-//! I13: log bytes never reach the terminal as commands. Every screen draws
-//! log text through [`sanitize_log`] (or [`clean_inline`] for a one-line
-//! field), which removes every C0 and C1 control byte apart from tab and
-//! newline, whole escape sequences included, so an `ESC[?1049l` in a target's
-//! output cannot leave the alternate screen and an OSC 52 cannot write the
-//! clipboard. Only `heph log` writes a log as it is, to its own stdout.
+//! Log bytes never reach the terminal as commands. Every screen draws log text
+//! through [`sanitize_log`], or [`clean_inline`] for a one-line field. Both
+//! remove every `C0` and `C1` control byte apart from tab and newline, and
+//! remove escape sequences whole. So an `ESC[?1049l` in a target's output
+//! cannot leave the alternate screen, and an OSC 52 cannot write the clipboard.
+//! Only `heph log` writes a log as it is, to its own stdout.
 //!
-//! A failure box's log tail is the exception (error-reporting spec D6.1b,
-//! which supersedes I13's strip there): [`escape_log_tail`] shows every
-//! control byte escaped (`\x1b`, `\r`) instead of removing it, so no byte
-//! the target printed is dropped and nothing acts on the terminal; and, in
-//! colour on a terminal, it keeps the target's own SGR colours, each line
-//! reset at its end. The dashboard's Log tab and LAST LINE keep stripping
-//! everything.
+//! The log tail of a failure box is the exception. There, [`escape_log_tail`]
+//! shows every control byte escaped (`\x1b`, `\r`) instead of removing it. So
+//! no byte the target printed is dropped, and nothing acts on the terminal. In
+//! colour on a terminal, it keeps the target's own SGR colours and resets each
+//! line at its end. The dashboard's Log tab and LAST LINE remove everything.
 //!
 //! Widths are display widths (`unicode-width`): a CJK character takes two
 //! columns, a combining mark none, and a cut never lands inside a character
@@ -41,15 +39,15 @@ fn is_control(c: char) -> bool {
     hcore::diagnostic::is_terminal_control(c)
 }
 
-/// Whether a C1 character opens a string (DCS, SOS, OSC, PM, APC) that runs
+/// Whether a `C1` character opens a string (DCS, SOS, OSC, PM, APC) that runs
 /// to a string terminator.
 fn opens_string(c: char) -> bool {
     matches!(c, '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}')
 }
 
-/// The longest SGR parameter run [`escape_log_tail`] keeps: a
-/// truecolor foreground and background with attributes fit with room to
-/// spare; a longer run is not a colour a target meant, and goes whole.
+/// The longest SGR parameter run that [`escape_log_tail`] keeps. A truecolor
+/// foreground and background with attributes is shorter than this. A longer run
+/// is not a colour a target meant, and the whole sequence is shown escaped.
 const SGR_PARAMS_MAX: usize = 64;
 
 /// The reset a line that kept an SGR ends with, so its colour never reaches
@@ -124,7 +122,7 @@ pub(crate) fn sgr_len(s: &str) -> Option<usize> {
 }
 
 /// `c`, a control character, as text that names it: `\r`, `\x1b`, `\x7f`,
-/// and a C1 or bidi control as `\u{9b}`.
+/// and a `C1` or bidi control as `\u{9b}`.
 fn push_escaped(c: char, out: &mut String) {
     match c {
         '\r' => out.push_str("\\r"),
@@ -133,10 +131,10 @@ fn push_escaped(c: char, out: &mut String) {
     }
 }
 
-/// A failure box's log tail as it is printed (D6.1b): nothing in it acts on
-/// the terminal, and no control byte is removed. A kept SGR can still render
-/// text invisible (conceal, black on black), as the target's own output
-/// would; with colour off every SGR is shown escaped.
+/// The log tail of a failure box as it is printed. Apart from a kept SGR,
+/// nothing in it acts on the terminal, and no control byte is removed. A kept
+/// SGR can still make text invisible (conceal, black on black), as the target's
+/// own output would. With colour off, every SGR is shown escaped.
 ///
 /// - Tab and newline stay. A CR right before a newline is part of the line
 ///   break (CRLF) and goes with it.
@@ -146,7 +144,7 @@ fn push_escaped(c: char, out: &mut String) {
 ///   [`SGR_RESET`]. Without it, an SGR is escaped like any other sequence.
 /// - Every other control character is shown escaped, never removed: `\r`,
 ///   `\x1b` (the rest of its sequence is printable and stays as text), and a
-///   C1 or bidi control as `\u{9b}`. A progress line reads `10%\r20%`, and
+///   `C1` or bidi control as `\u{9b}`. A progress line reads `10%\r20%`, and
 ///   an `ESC [?1049h` reads `\x1b[?1049h` instead of entering the alternate
 ///   screen.
 ///
@@ -206,12 +204,12 @@ fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-/// Log bytes as text a screen can draw (I13).
+/// Log bytes as text a screen can draw: nothing in it acts on the terminal.
 ///
 /// - Invalid UTF-8 reads as U+FFFD, a byte at a time.
 /// - CRLF is a newline. A bare CR returns to the start of the line, so the
 ///   line shows what was written last: `10%\r20%\r30%` reads `30%`.
-/// - Every other C0 and C1 control is removed, escape sequences whole. Tab
+/// - Every other `C0` and `C1` control is removed, escape sequences whole. Tab
 ///   and newline stay; [`expand_tabs`] lays tabs out for a cell grid.
 pub fn sanitize_log(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
@@ -251,8 +249,8 @@ fn styled_pieces(line: &str) -> impl Iterator<Item = (bool, &str)> {
 
 /// A line from [`escape_log_tail`] laid out as [`expand_tabs`] then
 /// [`cut_right`] lay out its text: tabs expanded and the text cut to `max`
-/// columns, measured without the SGRs. Every SGR stays, a cut's ellipsis
-/// sitting where the text stopped, so the line still ends with its reset.
+/// columns, measured without the SGRs. Every SGR stays, and the ellipsis of a
+/// cut goes where the text stopped, so the line still ends with its reset.
 pub fn fit_styled(line: &str, max: usize) -> String {
     let mut expanded = String::with_capacity(line.len());
     let mut visible = String::with_capacity(line.len());
@@ -307,10 +305,10 @@ pub fn fit_styled(line: &str, max: usize) -> String {
 }
 
 /// A one-line field from outside heph (an address, the first line of an
-/// error) as text a single row can draw: controls removed as
-/// [`sanitize_log`] removes them, and a tab or newline read as one space.
-/// Borrows when there is nothing to change, which is every frame of a
-/// well-formed build.
+/// error) as text a single row can draw. Controls are removed as
+/// [`sanitize_log`] removes them, and a tab or newline reads as one space.
+/// Borrows when there is nothing to change, which is the normal case on every
+/// frame.
 pub fn clean_inline(s: &str) -> Cow<'_, str> {
     if !s.chars().any(|c| is_control(c) || c == '\t' || c == '\n') {
         return Cow::Borrowed(s);
@@ -386,8 +384,8 @@ pub fn cut_right(s: &str, max: usize) -> Cow<'_, str> {
 }
 
 /// `s` cut to `max` columns from the left: kept whole when it fits,
-/// otherwise an ellipsis and its tail — the end of an address is the part
-/// that names it. The tail never starts with a combining mark cut from its
+/// otherwise an ellipsis and its tail. For an address: its end is the part that
+/// names the target. The tail never starts with a combining mark cut from its
 /// character. Empty when `max` is 0.
 pub fn cut_left(s: &str, max: usize) -> Cow<'_, str> {
     if width(s) <= max {
@@ -420,12 +418,12 @@ pub fn cut_left(s: &str, max: usize) -> Cow<'_, str> {
     Cow::Owned(format!("{ELLIPSIS}{tail}"))
 }
 
-/// What a screen shows in place of heph's home (I9).
+/// What a screen shows in place of heph's home.
 pub const HOME_TOKEN: &str = "<heph home>";
 
-/// Paths no screen shows (I9): heph's home, and with it every sandbox, which
-/// lives under it. Error text is how they reach a screen, so it passes
-/// through [`Redact::apply`] before it is drawn.
+/// The paths that no screen shows: heph's home, and every sandbox, which is
+/// under it. Error text can contain them, so it passes through
+/// [`Redact::apply`] before it is drawn.
 #[derive(Debug, Clone, Default)]
 pub struct Redact {
     /// Longest first, so a root that extends another is matched whole.
@@ -475,10 +473,10 @@ impl Redact {
     }
 
     /// [`Redact::apply`] for a log's raw text, which may hold terminal
-    /// escape sequences: each run of text between two is redacted on its
-    /// own, so a path a tool coloured (`ESC[1m/h/.heph/x`) starts where the
-    /// sequence ends, not after its final `m`. The sequences are kept as
-    /// they are, for [`escape_log_tail`] to keep or escape.
+    /// escape sequences. Each run of text between two sequences is redacted on
+    /// its own. Otherwise the final `m` in `ESC[1m/h/.heph/x` would read as
+    /// part of the path, and the root would not match. The sequences are kept
+    /// as they are, for [`escape_log_tail`] to keep or escape.
     pub fn apply_log<'a>(&self, s: &'a str) -> Cow<'a, str> {
         if self.roots.is_empty() || !s.chars().any(is_control) {
             return self.apply(s);
@@ -525,10 +523,10 @@ fn escape_len(s: &str) -> usize {
     body + params + usize::from(fin)
 }
 
-/// The workspace root, as heph's own messages name paths under it: relative
-/// to it (`/ws/a/BUILD` reads `a/BUILD`, `/ws` reads `.`). Messages only —
-/// never a log tail or a target's output, which say what the tool printed
-/// (D2).
+/// The workspace root. heph's own messages name paths under it relative to it:
+/// `/ws/a/BUILD` reads `a/BUILD`, and `/ws` reads `.`. This is for messages
+/// only, never for a log tail or a target's output, which show what the tool
+/// printed.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceRel {
     /// Longest first, so a root that extends another is matched whole.
@@ -606,12 +604,15 @@ fn relativize(s: &str, root: &str) -> String {
     out
 }
 
-/// heph's own message — an error's text, a hint, a value — as a screen draws
-/// it: heph's home redacted (I9), paths under the workspace made relative
-/// ([`WorkspaceRel`]), and every control byte but newline and tab shown
-/// escaped (`\x1b`), so a message never moves the cursor (D2). Never for a
-/// log tail, which keeps its paths and has its controls removed
-/// ([`sanitize_log`]). Borrows when there is nothing to change.
+/// heph's own message (an error's text, a hint, a value) as a screen draws it:
+///
+/// - heph's home is redacted;
+/// - paths under the workspace are made relative ([`WorkspaceRel`]);
+/// - every control byte but newline and tab is shown escaped (`\x1b`), so a
+///   message never moves the cursor.
+///
+/// Never for log text, which keeps its workspace paths: use [`sanitize_log`] or
+/// [`escape_log_tail`]. Borrows when there is nothing to change.
 pub fn message<'a>(s: &'a str, redact: &Redact, rel: &WorkspaceRel) -> Cow<'a, str> {
     let s = redact.apply(s);
     let s = match rel.apply(&s) {
@@ -651,13 +652,12 @@ fn replace_path(s: &str, root: &str) -> String {
     out
 }
 
-/// Whether `haystack` holds `needle`, ASCII letters compared without case
-/// and every other byte as-is: what lower-casing both with
-/// `to_ascii_lowercase` and calling `contains` decides, without the two
-/// `String`s. An empty needle is in everything.
+/// Whether `haystack` holds `needle`, with ASCII letters compared without case
+/// and every other byte as-is. An empty needle is in everything.
 ///
-/// The `/` filter tries it on every address to count its matches, and the
-/// log search on every held line.
+/// The result is that of `to_ascii_lowercase` on both and then `contains`, but
+/// without the two `String`s. The `/` filter calls it on every address to count
+/// its matches, and the log search on every held line.
 pub fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -674,7 +674,7 @@ pub fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The workspace `/ws` of the spec's `relpath_<row>` table.
+    /// The workspace `/ws` that the `relpath_*` tests use.
     fn ws() -> WorkspaceRel {
         WorkspaceRel::of(["/ws".into()])
     }
@@ -711,7 +711,7 @@ mod tests {
         assert_eq!(rel("/ws/a/"), "a/");
     }
 
-    /// macOS: the workspace is given as `/var/w`, the error names the path
+    /// On macOS the workspace is given as `/var/w`, and the error names the path
     /// the filesystem resolved, `/private/var/w/a`. [`WorkspaceRel::workspace`]
     /// holds both; the shorter never matches inside the longer.
     #[test]
@@ -722,8 +722,8 @@ mod tests {
         assert_eq!(rel.apply("/private/var/wx"), "/private/var/wx");
     }
 
-    /// And the real thing: a root reached through a symlink is matched by
-    /// both spellings, as `workspace` reads the filesystem for the second.
+    /// A root reached through a symlink is matched by both spellings:
+    /// `workspace` reads the filesystem for the second.
     #[test]
     fn relpath_canonical_root_from_the_filesystem() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -746,8 +746,8 @@ mod tests {
         assert_eq!(WorkspaceRel::of(["/".into()]).apply("/etc/x"), "/etc/x");
     }
 
-    /// Messages only: a log tail goes through [`sanitize_log`], which keeps
-    /// the tool's own paths as it printed them.
+    /// Only messages get relative paths. Log text goes through
+    /// [`sanitize_log`], which keeps the paths as the tool printed them.
     #[test]
     fn relpath_log_tail_unchanged() {
         assert_eq!(sanitize_log(b"/ws/a/BUILD\n"), "/ws/a/BUILD\n");
@@ -765,8 +765,8 @@ mod tests {
         );
     }
 
-    /// A control byte in a message is shown, not obeyed: a clear-screen or a
-    /// cursor move arrives as text. Newline and tab stay.
+    /// A control byte in a message is shown as text and does not act: neither a
+    /// clear-screen nor a cursor move. Newline and tab stay.
     #[test]
     fn message_control_bytes_escaped() {
         let shown = message(
@@ -796,7 +796,7 @@ mod tests {
         // The empty needle matches everything, the empty haystack included.
         assert!(contains("//a:b", "") && contains("", ""));
         assert!(!contains("", "a"));
-        // Non-ASCII bytes compare as-is: exactly what ASCII lower-casing did.
+        // Non-ASCII bytes compare as-is, exactly as with ASCII lower-casing.
         assert!(contains("//pkg/ünï:t", "ünï"));
         assert!(!contains("//pkg/ünï:t", "ÜNÏ"));
         for (h, n) in [
@@ -817,9 +817,8 @@ mod tests {
         s.chars().any(is_control)
     }
 
-    /// The adversarial table's log-text rows, reduced to what the sanitizer
-    /// alone decides: no control byte survives, CR keeps the last segment,
-    /// invalid bytes are U+FFFD, tabs and newlines stay.
+    /// What the sanitizer alone decides: no control byte survives, CR keeps the
+    /// last segment, invalid bytes are U+FFFD, tabs and newlines stay.
     #[test]
     fn control_bytes_never_reach_terminal_sanitizer() {
         let cases: &[(&[u8], &str)] = &[
@@ -844,7 +843,7 @@ mod tests {
             ("宽字 e\u{301}".as_bytes(), "宽字 e\u{301}"),
             (b"unterminated \x1b]0;title", "unterminated "),
             (b"trailing esc \x1b", "trailing esc "),
-            // Every control string, by escape and by C1 introducer.
+            // Every control string, by escape and by `C1` introducer.
             (b"\x1bPq#0;2;0;0;0\x1b\\dcs", "dcs"),
             (b"\x1bXsos\x1b\\a", "a"),
             (b"\x1b^pm\x07b", "b"),
@@ -865,12 +864,13 @@ mod tests {
         assert_eq!(sanitize_log(&big).len(), 1 << 20);
     }
 
-    /// D6.1b, one row each: on a terminal in colour (`tty`) an SGR is kept
-    /// and its line reset; everywhere else, and for every other control
-    /// byte, the byte is shown escaped, never removed; tab and newline stay.
-    /// Then the adversarial rows: SGR look-alikes that are not one, a
-    /// sequence split across lines, an over-long parameter run, C1 and bidi
-    /// controls.
+    /// On a terminal in colour (`tty`) an SGR is kept and its line is reset.
+    /// Everywhere else, and for every other control byte, the byte is shown
+    /// escaped, never removed. Tab and newline stay.
+    ///
+    /// The last rows are the hard cases: sequences that only look like an SGR,
+    /// a sequence split across lines, a parameter run that is too long, and
+    /// `C1` and bidi controls.
     #[test]
     fn log_tail_controls_shown_escaped() {
         let long = format!("\x1b[{}mx", "1;".repeat(SGR_PARAMS_MAX));
@@ -993,11 +993,11 @@ mod tests {
         }
     }
 
-    /// U26: every Unicode format character a log tail can carry to reorder or
-    /// hide text is shown escaped like a control byte, on a terminal or not:
+    /// A Unicode format character can reorder or hide text, so a log tail shows
+    /// each one escaped like a control byte, on a terminal or not. The cases:
     /// alone, between ASCII, doubled, at either end of a line, as the first
     /// character of a tail cut by lines, and next to a kept SGR. The
-    /// sanitizer strips the same set.
+    /// sanitizer removes the same set.
     #[test]
     fn log_tail_escapes_unicode_format_characters() {
         let format_chars = [
@@ -1136,8 +1136,9 @@ mod tests {
         }
     }
 
-    /// I9: heph's home, and every sandbox under it, is replaced as a whole
-    /// path; a near-miss directory is another path and stays.
+    /// heph's home, and every sandbox under it, is replaced as a whole path. A
+    /// directory whose name only starts or ends like it is another path and
+    /// stays.
     #[test]
     fn redact_replaces_whole_home_paths_only() {
         let r = Redact::of([
@@ -1167,9 +1168,10 @@ mod tests {
         assert_eq!(Redact::default().apply("/h/.heph"), "/h/.heph");
     }
 
-    /// I9 in a log: a path right after an escape sequence (a tool's colour,
-    /// a cursor move, a C1 CSI, a two-byte escape) is a whole path; the
-    /// sequences stay as they were; a near miss still stays.
+    /// In a log, a path right after an escape sequence (a tool's colour, a
+    /// cursor move, a `C1` CSI, a two-byte escape) is a whole path and is
+    /// replaced. The sequences stay as they are, and so does a directory with a
+    /// similar name.
     #[test]
     fn redact_log_reads_a_path_after_an_escape_as_whole() {
         let r = Redact::of([std::path::PathBuf::from("/h/.heph")]);

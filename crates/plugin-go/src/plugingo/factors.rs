@@ -1,20 +1,18 @@
 use hplugin::htspec::FromSpecValue;
 use std::collections::BTreeMap;
 
-/// Link buildmode — the `go build -buildmode=` equivalent, narrowed to the two
+/// Link buildmode: the equivalent of `go build -buildmode=`, limited to the two
 /// modes that make sense for an executable heph links itself.
 ///
 /// [`BuildMode::Exe`] is the default, matching what plain `go build` produces:
 /// on Linux the binary is **statically linked** with no `PT_INTERP`, so it runs
 /// in a `FROM scratch` image. [`BuildMode::Pie`] asks for a position-independent
-/// executable, which on Linux always carries an interpreter
-/// (`/lib/ld-linux-<arch>.so.1`) even with cgo disabled and internal linking —
-/// that is Go's behaviour, not a heph choice.
+/// executable. On Linux, Go always gives that one an interpreter
+/// (`/lib/ld-linux-<arch>.so.1`), even with cgo disabled and internal linking.
 ///
-/// Uniform across the supported targets: on darwin/arm64 the Go linker upgrades
-/// `exe` to PIE unconditionally (`cmd/link`: "on these platforms, everything is
-/// PIE"), so both modes link and both produce a PIE Mach-O. The knob is honored
-/// everywhere; darwin simply has one possible answer.
+/// Both modes link on every supported target. On darwin/arm64 the Go linker
+/// upgrades `exe` to PIE unconditionally (`cmd/link`: "on these platforms,
+/// everything is PIE"), so both modes produce a PIE Mach-O there.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
 )]
@@ -26,8 +24,8 @@ pub enum BuildMode {
 
 /// A `go_compile` spec's `buildmode`: a [`BuildMode::NAMES`] spelling, or `""`
 /// for the default `exe` (what a string-typed producer writes for "absent").
-/// An unknown spelling is a hard error rather than a silent fallback — it
-/// would change the linkage of the produced binary.
+/// An unknown spelling is an error: a silent fallback would change the linkage
+/// of the produced binary.
 impl FromSpecValue for BuildMode {
     fn from_spec_value(v: &hcore::htvalue::Value) -> anyhow::Result<Self> {
         let s = String::from_spec_value(v)?;
@@ -79,12 +77,11 @@ impl BuildMode {
     /// Whether `go tool compile` / `go tool asm` need `-shared`.
     ///
     /// Mirrors cmd/go (`internal/work/init.go`): `-buildmode=pie` adds `-shared`
-    /// to the codegen flags, `-buildmode=exe` does not. The two **must** agree —
+    /// to the codegen flags, `-buildmode=exe` does not. The two **must** agree:
     /// a `-shared` archive fails a non-PIE internal link with `cannot handle
     /// R_ARM64_TLS_IE (sym runtime.load_g) when linking internally`. The reverse
-    /// (plain archives into a PIE link) is fine, which is why the std library —
-    /// built by `go install std`, i.e. under cmd/go's own defaults — links into
-    /// either mode.
+    /// (plain archives into a PIE link) works. So the std library links into
+    /// either mode: `go install std` builds it under cmd/go's own defaults.
     pub fn needs_shared(self) -> bool {
         matches!(self, Self::Pie)
     }
@@ -94,16 +91,16 @@ impl BuildMode {
     ///
     /// The race runtime needs a fixed address layout, and `go build` refuses
     /// `-buildmode=pie` with `-race` on linux outright ("-buildmode=pie not
-    /// supported when -race is enabled on linux/amd64"). `go tool link` — which
-    /// is what this plugin calls — does **not** enforce that: it accepts the
+    /// supported when -race is enabled on linux/amd64"). This plugin calls
+    /// `go tool link`, which does **not** enforce that: it accepts the
     /// combination and emits a binary that dies at startup with
-    /// "ThreadSanitizer failed to allocate", so the choice has to be made here.
+    /// "ThreadSanitizer failed to allocate". So the choice has to be made here.
     ///
     /// darwin supports pie+race, so a variant asking for `pie` there keeps it.
     ///
     /// Applied once, at variant resolution, so `Factors::buildmode` is already
-    /// the effective mode everywhere downstream — which keeps `needs_shared` and
-    /// the link's `-buildmode=` agreeing without either having to know about race.
+    /// the effective mode everywhere downstream. `needs_shared` and the link's
+    /// `-buildmode=` then agree, and neither has to know about race.
     pub fn for_race(self, goos: &str, race: bool) -> Self {
         if race && goos == "linux" {
             Self::Exe
@@ -124,7 +121,7 @@ impl BuildMode {
 /// `run()` (never as hashed config keys), so they are hashed via those `Def`s;
 /// gcflags land on the `go tool compile` command line; ldflags land on the link
 /// script (hashed transitively by the exec driver's run-script hash); `buildmode`
-/// lands on both — `-shared` on the compile (hashed by `GoCompileDef`) and
+/// lands on both: `-shared` on the compile (hashed by `GoCompileDef`) and
 /// `-buildmode=` on the link script.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Factors {
@@ -135,34 +132,36 @@ pub struct Factors {
     /// `GOEXPERIMENT` values. Sorted for determinism.
     pub goexperiment: Vec<String>,
     /// Flags passed verbatim to `go tool compile` (the `-gcflags` equivalent).
-    /// Order preserved — flag semantics can be order-sensitive.
+    /// Order preserved, because flag semantics can be order-sensitive.
     pub gcflags: Vec<String>,
     /// Flags passed verbatim to `go tool link` (the `-ldflags` equivalent).
     /// Order preserved.
     pub ldflags: Vec<String>,
     /// Link buildmode. Drives both `go tool link -buildmode=` and whether the
-    /// compile steps get `-shared` — the two are coupled, see
+    /// compile steps get `-shared`. The two must agree, see
     /// [`BuildMode::needs_shared`]. A race build on linux overrides whatever the
     /// variant declared, see [`BuildMode::for_race`].
     pub buildmode: BuildMode,
     /// Build with the race detector (`-race` on `go list`, `go tool compile` and
     /// `go tool link`). Not a variant field: it is selected by asking for a
-    /// `*_race` target, and rides the addr as `race=1` (see [`VariantRef::race`]).
+    /// `*_race` target, and the addr carries it as `race=1` (see
+    /// [`VariantRef::race`]).
     ///
-    /// Race instrumentation is a whole-program property — every archive in the
-    /// link, stdlib included, must be built with it — so it keys the archive
-    /// cache exactly like `goos`/`goarch` do.
+    /// Every archive in the link, stdlib included, must be built with race
+    /// instrumentation. So `race` keys the archive cache exactly like
+    /// `goos`/`goarch` do.
     pub race: bool,
     /// The variant's **debug tree**: the build `dlv test` makes. Every compile
     /// carries exactly `-N -l`, the standard library's included, and every
-    /// link keeps DWARF ([`Self::apply_debug_tree`]). Not a variant field: it is selected by a
-    /// `test_debug`/`xtest_debug` target, and rides the addr as `debug=1` (see
-    /// [`VariantRef::debug`]), so `heph inspect` names why the tree exists.
+    /// link keeps DWARF ([`Self::apply_debug_tree`]). Not a variant field: it is
+    /// selected by a `test_debug`/`xtest_debug` target, and the addr carries it
+    /// as `debug=1` (see [`VariantRef::debug`]), so `heph inspect` names why the
+    /// tree exists.
     ///
-    /// Applied at variant resolution, so by the time a spec is built
-    /// `gcflags` and `ldflags` already say what the debug build passes; this
-    /// flag only tells the std install, which takes no variant gcflags, to
-    /// compile with `-N -l` as well, and keys the tree apart in [`Self::variant_id`].
+    /// Applied at variant resolution, so when a spec is built, `gcflags` and
+    /// `ldflags` already say what the debug build passes. This flag has two other
+    /// uses. It tells the std install, which takes no variant gcflags, to compile
+    /// with `-N -l` as well. And it keys the tree apart in [`Self::variant_id`].
     pub debug: bool,
 }
 
@@ -197,27 +196,24 @@ impl Factors {
             .extend(DEBUG_LDFLAGS.iter().map(|f| (*f).to_string()));
     }
 
-    /// A legible identifier for everything in this variant *except* `goos` and
+    /// A readable identifier for everything in this variant *except* `goos` and
     /// `goarch`, which callers carry as their own addr args.
     ///
-    /// This is what makes the shared Go caches "one per module per variant"
+    /// It makes the shared Go caches "one per module per variant"
     /// (`plugingo::gocache`): every driver that wants the variant's cache passes
-    /// this one string rather than picking its own subset of the factors. That
-    /// subset-picking is exactly what went wrong before — `go_golist` keyed on
-    /// `build_tags` and `go_compile` deliberately did not, so one variant got two
-    /// caches and neither warmed the other.
+    /// this one string. If each driver picked its own subset of the factors, two
+    /// drivers could pick different ones. One variant would then get two caches,
+    /// and neither would warm the other.
     ///
-    /// Legible rather than hashed, for the same reason the rest of the addr is:
-    /// it shows up in `heph tool scratch ls`, and "which cache is this?" is a
-    /// question a hash cannot answer. Empty for a plain variant, so the common
-    /// case carries no arg at all.
+    /// It is readable and not a hash, because `heph tool scratch ls` shows it,
+    /// and a hash cannot tell the user which cache it is. It is empty for a plain
+    /// variant, so the common case carries no arg at all.
     ///
-    /// Deliberately the *whole* variant, including `gcflags`, `ldflags` and
-    /// `buildmode` — even though `go list` reads none of them and only
-    /// `buildmode` reaches a compile. Splitting a cache by a factor its entries
-    /// do not depend on costs a cold start on a rare variant; letting two drivers
-    /// disagree about which factors count costs a permanently split cache on
-    /// every variant. The predictable rule is worth the rare miss.
+    /// It holds the *whole* variant, including `gcflags`, `ldflags` and
+    /// `buildmode`, although `go list` reads none of them and `ldflags` reach no
+    /// compile. A cache split by a factor its entries do not depend on costs a
+    /// cold start on a rare variant. Two drivers that disagree about which factors
+    /// count cost a permanently split cache on every variant.
     pub fn variant_id(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if !self.build_tags.is_empty() {
@@ -247,20 +243,20 @@ impl Factors {
 
 /// Whether a build for `goos` with race mode `race` needs cgo.
 ///
-/// Only race builds ever do, and only off darwin. Go's `runtime/race` — the
-/// package that pulls in the prebuilt TSan runtime — is a **cgo** package
-/// everywhere except darwin, where `race_darwin_<arch>.go` supplies the
-/// syso-derived symbol information directly and no C toolchain is needed. So a
-/// darwin race build stays as hermetic as an ordinary one (`CGO_ENABLED=0`,
-/// internal linking), while a linux race build enables cgo and links externally.
+/// Only race builds do, and only off darwin. Go's `runtime/race` pulls in the
+/// prebuilt TSan runtime. It is a **cgo** package everywhere except darwin,
+/// where `race_darwin_<arch>.go` supplies the syso-derived symbol information
+/// directly and no C toolchain is needed. So a darwin race build stays as
+/// hermetic as an ordinary one (`CGO_ENABLED=0`, internal linking), while a
+/// linux race build enables cgo and links externally.
 ///
-/// This is an implementation split, not a semantic one: `test_race` behaves
-/// identically on all three supported targets.
+/// Only the implementation differs: `test_race` behaves identically on all
+/// three supported targets.
 pub fn cgo_required(goos: &str, race: bool) -> bool {
     race && goos != "darwin"
 }
 
-/// `CGO_ENABLED` value for these coordinates — see [`cgo_required`].
+/// `CGO_ENABLED` value for these coordinates. See [`cgo_required`].
 pub fn cgo_enabled_value(goos: &str, race: bool) -> &'static str {
     if cgo_required(goos, race) { "1" } else { "0" }
 }
@@ -279,23 +275,23 @@ impl Factors {
 /// closest ancestor package defining that variant to fill in `pkg`. Every
 /// internal / dependency target the provider emits carries the full `{v, vp}`
 /// pair so the variant resolves identically no matter which subtree the target
-/// lives in (see [`crate::plugingo::variant::resolve`]). `vp` threads verbatim
+/// lives in (see [`crate::plugingo::variant::resolve`]). `vp` is passed unchanged
 /// down the whole dependency graph so the entire binary shares one factor set.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VariantRef {
     pub name: String,
     pub pkg: String,
     /// Race-detector build (see [`Factors::race`]). Part of the coordinate, not
-    /// of the variant: a `test_race` target threads `race=1` onto every
-    /// dependency address so the whole graph — first-party, thirdparty and
-    /// stdlib alike — resolves to race-instrumented archives, distinct from the
-    /// ordinary ones under the same variant name.
+    /// of the variant: a `test_race` target puts `race=1` on every dependency
+    /// address. So the whole graph (first-party, thirdparty and stdlib) resolves
+    /// to race-instrumented archives, distinct from the ordinary ones under the
+    /// same variant name.
     pub race: bool,
     /// Debug tree (see [`Factors::debug`]). Part of the coordinate, like
-    /// `race`: a `test_debug` target threads `debug=1` onto its binary's
-    /// address, and from there onto every archive beneath it, standard library
-    /// included, so the tree is built apart from the ordinary one and shared
-    /// by every debug run of the variant.
+    /// `race`: a `test_debug` target puts `debug=1` on its binary's address, and
+    /// from there on every archive beneath it, standard library included. So the
+    /// tree is built apart from the ordinary one, and every debug run of the
+    /// variant shares it.
     pub debug: bool,
 }
 
@@ -334,9 +330,9 @@ impl VariantRef {
     /// unambiguously marks a fully-resolved internal address vs. a bare user
     /// `@v=` address.
     ///
-    /// `race` is emitted **only when set**, so every ordinary target's address —
-    /// and therefore its cache key — is byte-identical to what it was before
-    /// race mode existed.
+    /// `race` is emitted **only when set**. A `race=0` would change the address of
+    /// every ordinary target, and miss every archive cached under the address
+    /// without it.
     pub fn to_args(&self) -> BTreeMap<String, String> {
         let mut args = BTreeMap::new();
         args.insert("v".to_string(), self.name.clone());
@@ -374,8 +370,8 @@ pub fn debug_from_args(args: &BTreeMap<String, String>) -> anyhow::Result<bool> 
 pub const RACE_ARG: &str = "race";
 
 /// Read the `race` addr arg. Absent → `false`; `1` → `true`; anything else is an
-/// error, so a typo (`race=true`, `race=yes`) fails loudly instead of silently
-/// building without instrumentation and reporting a clean run.
+/// error. Otherwise a typo (`race=true`, `race=yes`) would silently build without
+/// instrumentation and report a clean run.
 pub fn race_from_args(args: &BTreeMap<String, String>) -> anyhow::Result<bool> {
     match args.get(RACE_ARG) {
         None => Ok(false),
@@ -407,9 +403,8 @@ mod tests {
         assert_eq!(Factors::default().variant_id(), "");
     }
 
-    /// Every factor must move the id. A factor that does not silently shares one
-    /// cache between two variants — which is what `go_golist` and `go_compile`
-    /// used to do to each other by keying on different subsets.
+    /// Every factor must move the id. A factor that does not makes two variants
+    /// share one cache silently.
     #[test]
     fn every_factor_moves_the_variant_id() {
         let base = Factors::default().variant_id();
@@ -470,8 +465,8 @@ mod tests {
         }
     }
 
-    /// `goos`/`goarch` are deliberately absent — callers carry them as their own
-    /// addr args, and duplicating them here would put each in the addr twice.
+    /// Callers carry `goos`/`goarch` as their own addr args. With them in the id
+    /// too, each would be in the addr twice.
     #[test]
     fn the_variant_id_excludes_goos_and_goarch() {
         let f = Factors {
@@ -482,7 +477,7 @@ mod tests {
         assert_eq!(f.variant_id(), "");
     }
 
-    /// Two variants that agree land on one id, so the sharing is not a coin flip.
+    /// Two variants with the same factors get one id, so they share one cache.
     #[test]
     fn equal_variants_share_one_id() {
         let a = Factors {
@@ -511,18 +506,18 @@ mod tests {
         assert_eq!(args.get("vp").map(String::as_str), Some(""));
     }
 
-    // The compile-side `-shared` and the link-side `-buildmode=` are a single
-    // decision expressed twice. A `-shared` archive cannot be linked into a
-    // non-PIE executable — the link dies on `cannot handle R_ARM64_TLS_IE (sym
-    // runtime.load_g)`. If these two ever disagree, every Go binary stops linking.
+    // The compile's `-shared` and the link's `-buildmode=` must agree. A
+    // `-shared` archive cannot be linked into a non-PIE executable: the link
+    // fails with `cannot handle R_ARM64_TLS_IE (sym runtime.load_g)`. If the two
+    // disagree, no Go binary links.
     #[test]
     fn shared_is_required_exactly_for_pie() {
         assert!(BuildMode::Pie.needs_shared());
         assert!(!BuildMode::Exe.needs_shared());
     }
 
-    // `NAMES` feeds the "allowed: …" errors and the state schema; it must stay in
-    // step with what `parse` accepts and what `as_str` emits.
+    // `NAMES` feeds the "allowed: …" errors and the state schema. It must list
+    // exactly what `parse` accepts and what `as_str` emits.
     #[test]
     fn buildmode_names_roundtrip_through_parse() {
         for name in BuildMode::NAMES {
@@ -549,9 +544,8 @@ mod tests {
 
     // ---- race ----
 
-    /// The load-bearing compatibility property: an ordinary target's addr args
-    /// are byte-identical to what they were before race mode existed, so no
-    /// cached archive is invalidated by this feature landing.
+    /// The addr args of an ordinary target do not mention race. Caches hold
+    /// archives under the address without it, and a `race=0` would miss them all.
     #[test]
     fn non_race_variant_ref_emits_no_race_arg() {
         let args = VariantRef::new("dev", "app").to_args();
@@ -563,7 +557,7 @@ mod tests {
     fn race_variant_ref_emits_race_arg() {
         let args = VariantRef::new("dev", "app").with_race(true).to_args();
         assert_eq!(args.get(RACE_ARG).map(String::as_str), Some("1"));
-        // The variant coordinate itself is untouched — race is orthogonal.
+        // Race leaves the variant coordinate itself unchanged.
         assert_eq!(args.get("v").map(String::as_str), Some("dev"));
         assert_eq!(args.get("vp").map(String::as_str), Some("app"));
     }
@@ -574,9 +568,9 @@ mod tests {
         assert!(race_from_args(&VariantRef::new("d", "").with_race(true).to_args()).unwrap());
     }
 
-    /// A typo must fail loudly. Silently treating `race=true` as "no race" would
-    /// build without instrumentation and report a clean run — the one failure
-    /// mode of this feature that a user cannot detect.
+    /// A typo must be an error. Treating `race=true` as "no race" would build
+    /// without instrumentation and report a clean run, and the user could not
+    /// detect that.
     #[test]
     fn race_from_args_rejects_anything_but_one() {
         for bad in ["true", "yes", "0", ""] {
@@ -589,9 +583,9 @@ mod tests {
         }
     }
 
-    /// The platform split. darwin's `runtime/race` is pure Go plus a syso, so a
-    /// darwin race build needs no C toolchain; everywhere else it is a cgo
-    /// package. Nothing but a race build ever enables cgo.
+    /// darwin's `runtime/race` is pure Go plus a syso, so a darwin race build
+    /// needs no C toolchain. Everywhere else it is a cgo package. Only a race
+    /// build enables cgo.
     #[test]
     fn cgo_only_for_a_non_darwin_race_build() {
         assert!(cgo_required("linux", true));
@@ -603,22 +597,18 @@ mod tests {
         assert_eq!(cgo_enabled_value("linux", false), "0");
     }
 
-    /// `go build` refuses `-buildmode=pie` with `-race` on linux, but `go tool
-    /// link` accepts it and emits a binary that dies at startup with
-    /// "ThreadSanitizer failed to allocate" — so the choice has to be made here.
-    /// A linux race build must not link PIE — `go tool link` accepts the
-    /// combination `go build` rejects and produces a binary that dies at startup
-    /// with "ThreadSanitizer failed to allocate". The override wins over an
-    /// explicit `buildmode = "pie"` in the variant, since the alternative is
-    /// emitting something that cannot run.
+    /// A linux race build must not link PIE. `go build` refuses the combination,
+    /// but `go tool link` accepts it and emits a binary that dies at startup with
+    /// "ThreadSanitizer failed to allocate". The override wins over an explicit
+    /// `buildmode = "pie"` in the variant, because that binary cannot run.
     #[test]
     fn linux_race_is_forced_off_pie() {
         assert_eq!(BuildMode::Pie.for_race("linux", true), BuildMode::Exe);
         assert_eq!(BuildMode::Exe.for_race("linux", true), BuildMode::Exe);
     }
 
-    /// …and nothing else is touched: darwin supports pie+race, and an ordinary
-    /// build keeps exactly the mode its variant asked for.
+    /// darwin supports pie+race, and an ordinary build keeps exactly the mode its
+    /// variant asked for.
     #[test]
     fn for_race_leaves_every_other_case_alone() {
         assert_eq!(BuildMode::Pie.for_race("darwin", true), BuildMode::Pie);
@@ -627,8 +617,8 @@ mod tests {
         assert_eq!(BuildMode::Exe.for_race("darwin", true), BuildMode::Exe);
     }
 
-    /// The override has to keep the compile and link sides agreeing: forcing
-    /// `exe` also drops `-shared`, which is what makes the archives linkable.
+    /// Forcing `exe` must also drop `-shared` from the compile. Otherwise the
+    /// archives do not link.
     #[test]
     fn forcing_exe_for_race_also_drops_shared() {
         assert!(!BuildMode::Pie.for_race("linux", true).needs_shared());
@@ -646,8 +636,7 @@ mod tests {
         assert_eq!(f.cgo_enabled_value(), "1");
     }
 
-    /// Race participates in the factor identity, so two otherwise-identical
-    /// factor sets are different cache keys.
+    /// Two factor sets that differ only in race are different cache keys.
     #[test]
     fn race_changes_factor_identity() {
         let base = Factors {
@@ -662,7 +651,7 @@ mod tests {
         assert_ne!(base, racy);
     }
 
-    /// `debug=1` rides the addr only when set, so an ordinary address, and
+    /// `debug=1` is on the addr only when set, so an ordinary address, and
     /// every cache key beneath it, is unchanged.
     #[test]
     fn debug_variant_ref_emits_debug_arg_only_when_set() {

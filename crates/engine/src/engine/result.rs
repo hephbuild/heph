@@ -45,14 +45,14 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use tokio::task::JoinSet;
 
-/// How long to block on the per-addr result lock before surfacing a "waiting on
-/// lock" notice (with the holder's pid) to the progress stream. The notice is
-/// purely informational; the wait itself continues until acquired or cancelled.
+/// After this long on the per-addr result lock, the progress stream shows a
+/// "waiting on lock" notice with the holder's pid. The notice changes nothing:
+/// the wait continues until the lock is acquired or the request is cancelled.
 #[cfg(not(test))]
 pub(crate) const RESULT_LOCK_NOTICE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Shortened under `cfg(test)`, as `SCRATCH_LOCK_NOTICE` is, so the announced
-/// path is testable without a five-second sleep per row.
+/// Shorter in tests, like `SCRATCH_LOCK_NOTICE`, so that a test of the notice
+/// does not sleep for five seconds.
 #[cfg(test)]
 pub(crate) const RESULT_LOCK_NOTICE: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -60,48 +60,45 @@ pub(crate) const RESULT_LOCK_NOTICE: std::time::Duration = std::time::Duration::
 type BoxedResultFuture<'a> =
     Pin<Box<dyn Future<Output = anyhow::Result<Arc<EResult>>> + Send + 'a>>;
 
-/// rs carries the parent addr (set by result_addr via with_parent) so the executor
-/// does not need to store it separately.
+/// `rs` carries the parent addr (`result_addr` sets it with `with_parent`), so
+/// the executor does not store it separately.
 pub(crate) struct EngineProviderExecutor {
     engine: Weak<Engine>,
-    /// The request state every callback runs under — or, for an executor built
-    /// by [`Self::for_get`], the base it is derived from. Read through
+    /// The request state every callback runs under. For an executor built by
+    /// [`Self::for_get`], it is the base of that state. Read it through
     /// [`Self::rs`], never directly.
     rs: Arc<RequestState>,
     /// Set by [`Self::for_get`]: the provider whose `get` this executor serves,
     /// which every callback must skip (see [`RequestState::with_skip_provider`]).
     skip: Option<Arc<crate::engine::engine::Provider>>,
     /// `rs` with `skip` added to its skip set, built on the first callback.
-    /// Most `get`s — every built-in answering `NotFound` — never call back, so
-    /// building it up front cost each of them a set clone and two `Arc`s for
-    /// nothing.
+    /// Most `get`s never call back, for example every built-in that answers
+    /// `NotFound`. Building it for them would waste a set clone and two `Arc`s.
     skipping_rs: std::sync::OnceLock<Arc<RequestState>>,
-    /// True for an executor constructed via [`Self::for_list`] — i.e. one handed
-    /// to `Provider::list` by a discovery walk's per-package fan-out. Only
-    /// `query()` checks it; `result`/`note_dep`/`states_under`/`states_at` work
-    /// regardless.
+    /// True for an executor built by [`Self::for_list`], which a discovery walk
+    /// hands to `Provider::list`. Only `query()` checks it. The other callbacks
+    /// work either way.
     ///
-    /// Carried on the instance rather than in a tokio task-local deliberately:
-    /// a task-local is scoped to one poll chain, so a provider that moves the
-    /// executor into a `tokio::spawn`ed task (or calls back across the plugin
-    /// ABI seam, where the guest cannot see host task-locals at all) would
-    /// silently escape the guard. The instance flag survives any spawn.
+    /// This is a field and not a tokio task-local, because a task-local covers
+    /// only one task. A provider that moves the executor into a spawned task
+    /// would escape the check, and a loaded plugin cannot see the host's
+    /// task-locals at all.
     for_provider_list: bool,
-    /// The computation this executor was made in. A callback made on a task of
-    /// the provider's own, which works for no computation, is made for it:
-    /// what the callback waits on, that computation waits on. Carried here
-    /// for the same reason as `for_provider_list`.
+    /// The computation this executor was made in. A provider can call back from
+    /// a task of its own, which belongs to no computation. The callback then
+    /// belongs to this one: what the callback waits on, this computation waits
+    /// on. It is a field for the same reason as `for_provider_list`.
     wait: hcore::hmemoizer::WaitCtx,
-    /// The first cycle a callback failed with under a look that is over
-    /// because of one ([`RequestState::hand_up`]). A provider that goes on
-    /// past it has an answer nobody may keep.
+    /// The first cycle a callback failed with under a look that a cycle ended
+    /// ([`RequestState::hand_up`]). If the provider continues after it, nobody
+    /// may keep the provider's answer.
     handed: Arc<std::sync::OnceLock<CycleError>>,
 }
 
 impl EngineProviderExecutor {
-    /// An executor whose callbacks run under `rs` as it is. Every engine
-    /// caller hands out [`Self::for_get`] or [`Self::for_list`]; this one is
-    /// for tests driving the callbacks directly.
+    /// An executor whose callbacks run under `rs` as it is, for tests that call
+    /// them directly. The engine itself uses only [`Self::for_get`] and
+    /// [`Self::for_list`].
     #[cfg(test)]
     pub(crate) fn new(engine: Weak<Engine>, rs: Arc<RequestState>) -> Self {
         Self {
@@ -115,9 +112,9 @@ impl EngineProviderExecutor {
         }
     }
 
-    /// The executor to hand to `provider`'s `Provider::get`: its callbacks run
+    /// The executor to hand to `provider`'s `Provider::get`. Its callbacks run
     /// under `rs` with `provider` skipped, so a `query` it makes cannot
-    /// re-enter its own `list` (and nested resolutions inherit the skip).
+    /// re-enter its own `list`. Nested resolutions inherit the skip.
     pub(crate) fn for_get(
         engine: Weak<Engine>,
         rs: Arc<RequestState>,
@@ -134,9 +131,9 @@ impl EngineProviderExecutor {
         }
     }
 
-    /// `e`, what a callback failed with, as the provider is told of it.
+    /// Turns `e`, the failure of a callback, into the error the provider gets.
     fn failed(&self, e: anyhow::Error) -> anyhow::Error {
-        // A `list` can wait for a cell of its provider's, like a `get`.
+        // A `list`, like a `get`, can wait for a memo cell of its own provider.
         let e = as_one_cycle(refused_wait_as_cycle(e, self.rs().parent()));
         if only_cycles(&e)
             && self.rs().under_handed_look()
@@ -158,20 +155,16 @@ impl EngineProviderExecutor {
         }
     }
 
-    /// The executor to hand to a `Provider::list` call dispatched by a discovery
-    /// walk's per-package fan-out — both `Engine::query`'s (in `query.rs`) and
-    /// `EngineProviderExecutor::query`'s own nested one (below) use this for
-    /// their `.list(...)` call.
+    /// The executor to hand to `Provider::list` in a discovery walk. Both walks
+    /// use it: `Engine::query` in `query.rs`, and `EngineProviderExecutor::query`
+    /// below.
     ///
-    /// `ListRequest::executor` hands `list()` implementations the same `query()`
-    /// capability `get()` gets (see the ABI note at the `query()` call site). A
-    /// provider that calls `executor.query()` back from inside its own `list()`
-    /// would nest another K-wide walk under an already-running one — degrading to
-    /// pinned memory and scheduler pressure rather than a hard deadlock (nesting
-    /// doesn't manufacture extra `PKG_EVAL_SLOTS` permits, see the long comment at
-    /// the fan-out), but with no in-tree caller and no diagnostic if a third-party
-    /// or out-of-process plugin ever does it by accident. `query()` checks
-    /// `for_provider_list` first and fails loudly instead of silently nesting.
+    /// A provider that calls `executor.query()` inside its own `list()` would
+    /// start one more walk, as wide as the fan-out, for each package. That
+    /// would not deadlock, because it adds no `PKG_EVAL_SLOTS` permits, but it
+    /// would hold memory and load the scheduler without any message. `query()`
+    /// therefore fails when `for_provider_list` is set. No provider in this
+    /// repository makes that call.
     pub(crate) fn for_list(engine: Weak<Engine>, rs: Arc<RequestState>) -> Self {
         Self {
             engine,
@@ -195,10 +188,10 @@ impl ProviderExecutor for EngineProviderExecutor {
                 .engine
                 .upgrade()
                 .ok_or_else(|| anyhow::anyhow!("engine dropped"))?;
-            // The one way from a spec or a def to a target's run: recorded
-            // before the build starts, so neither this target nor anything it
-            // needs waits on a cache credential's closure walk, which may be
-            // waiting on this very call (D36).
+            // This is the only way from a spec or a def to a target's run. It
+            // is recorded before the build starts, so that neither this target
+            // nor anything it needs waits on the closure walk of a cache
+            // credential. That walk may itself wait on this call.
             if engine.has_credentialed_cache() {
                 self.rs().needs_built(addr);
             }
@@ -219,9 +212,10 @@ impl ProviderExecutor for EngineProviderExecutor {
         &'a self,
         addr: &'a Addr,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<()>> {
-        // Edge-only: register parent → addr (the synchronous cycle check) without
-        // executing. parent is already set on `rs` by the enclosing result_addr.
-        // A build's edge: what a provider notes is what it goes on to build.
+        // Registers the edge from the parent to `addr`, which checks for a
+        // cycle, and executes nothing. The enclosing `result_addr` has set the
+        // parent on `rs`. It is a build's edge, because a provider goes on to
+        // build what it notes.
         Box::pin(async move {
             let tracked = self.rs().track_build(addr);
             tracked.map_err(|cycle| self.failed(cycle.into()))
@@ -239,11 +233,11 @@ impl ProviderExecutor for EngineProviderExecutor {
                 .ok_or_else(|| anyhow::anyhow!("engine dropped"))?;
             let rs = self.rs().clone();
 
-            // Memoize the whole subtree gather per prefix: a `list` that calls
-            // `states_under` for many packages (e.g. the go go_src query) then pays
-            // the package walk + probes once, not once per package — which would
-            // otherwise flood the blocking pool with concurrent `list_packages`
-            // walks. Registers no DepDag edge — states are config, not a dep.
+            // Memoized per prefix: a `list` that calls `states_under` for many
+            // packages (e.g. the go go_src query) pays for the package walk and
+            // the probes once. Otherwise concurrent `list_packages` walks would
+            // flood the blocking pool. Registers no DepDag edge: states are
+            // config, not a dep.
             let states = rs
                 .data
                 .mem_states_under
@@ -257,41 +251,34 @@ impl ProviderExecutor for EngineProviderExecutor {
 
                         // One probe per `(package, provider)` pair, overlapped.
                         //
-                        // `buffered`, never `buffer_unordered`: `acc` order is
-                        // the order plugin-go's `variant::build_universe` walks
-                        // the module universe in, which is the order its `list`
-                        // emits library addrs in, which reaches a def hash
-                        // through `pluginquery` → `plugingroup`. `buffered`
-                        // yields in submission order, so `acc` is byte-identical
-                        // to what the serial nested loop produced no matter
-                        // which probe lands first; `buffer_unordered` would put
-                        // completion order — i.e. probe latency — into a build
-                        // definition.
+                        // `buffered`, never `buffer_unordered`: `buffered`
+                        // yields in submission order, so the latency of the
+                        // probes does not change the order of `acc`. Providers
+                        // pass that order on. plugin-go's
+                        // `variant::build_universe` walks the module universe in
+                        // it, and its `list` emits library addrs in it.
                         //
-                        // The pair sequence is produced lazily and mapped to
-                        // futures one at a time, so the live set stays O(K) —
-                        // materializing `packages × providers` up front would be
-                        // ~80k `(PkgBuf, Arc)` pairs on a 20k-package workspace,
-                        // for no gain. Everything the iterator touches is owned
-                        // (the memoized closure's future must be `'static`), so
-                        // the registry is shared by `Arc` rather than borrowed.
+                        // The pairs are produced lazily, so only as many exist
+                        // as probes overlap. A workspace of 20k packages would
+                        // otherwise hold about 80k `(PkgBuf, Arc)` pairs. The
+                        // registry is shared by `Arc`, because the future of the
+                        // memoized closure must be `'static`.
                         let providers: Arc<Vec<Arc<crate::engine::engine::Provider>>> =
                             Arc::new(engine.providers.clone());
                         let n_providers = providers.len();
-                        // Set when the walk is abandoning. A probe is *not* cheap
-                        // — `pluginbuildfile::probe` is `run_pkg`, the heaviest
-                        // synchronous unit in a build, and it takes a
-                        // `PKG_EVAL_SLOTS` permit — so without this the drain
-                        // below keeps topping the buffer from the underlying
-                        // iterator and Starlark-evaluates the whole workspace
-                        // *after* the walk has already failed.
+                        // Set when the walk gives up. The drain below still
+                        // pulls every remaining pair from the iterator. Without
+                        // this flag it would evaluate the whole workspace after
+                        // the walk has failed: `pluginbuildfile::probe` is
+                        // `run_pkg`, the heaviest synchronous step of a build,
+                        // and it takes a `PKG_EVAL_SLOTS` permit.
                         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         let probes = futures::stream::iter(pkgs.into_iter().flat_map(move |pkg_str| {
                             let pkg = PkgBuf::from(pkg_str.as_str());
                             let providers = Arc::clone(&providers);
-                            // `i < n_providers` holds by construction; `get`
-                            // rather than `[]` keeps this panic-free without an
-                            // unwrap, and without allocating a `Vec` per package.
+                            // `i < n_providers` always holds. `get` instead of
+                            // `[]` avoids a panicking index, and iterating over
+                            // indexes avoids a `Vec` per package.
                             (0..n_providers).filter_map(move |i| {
                                 providers
                                     .get(i)
@@ -316,23 +303,15 @@ impl ProviderExecutor for EngineProviderExecutor {
                             match probes.next().await {
                                 None => break,
                                 Some(Ok(inner)) => acc.extend(inner.iter().cloned()),
-                                // Same reason as the two `query` walks: returning
-                                // here would drop up to K in-flight probes, each
-                                // holding an `Arc<RequestState>`, while this
-                                // fan-out is itself running *inside* the
-                                // `mem_states_under` cell. Since #241 that is no
-                                // longer a leak — dropping a probe releases its
-                                // memoizer interest, and the last one out evicts
-                                // the `mem_probe_inner` cell and drops its future
-                                // — so what the drain buys now is ordering, not
-                                // liveness: the request's in-flight probes are
-                                // finished before the error escapes, rather than
-                                // torn down underneath a caller that may still
+                                // Finish the probes in flight before the error
+                                // leaves, as the two `query` walks do. Dropping
+                                // them would not leak: the last interest dropped
+                                // evicts the `mem_probe_inner` cell and drops its
+                                // future. But another caller may still
                                 // want them. `Buffered` refills from the
-                                // underlying iterator on every poll, so the drain
-                                // visits all N pairs, not just the K in flight;
-                                // `stop` is what keeps the tail from costing a
-                                // package evaluation each.
+                                // iterator on every poll, so the drain visits
+                                // every remaining pair. `stop` keeps each of
+                                // those from costing a package evaluation.
                                 Some(Err(e)) => {
                                     stop.store(true, std::sync::atomic::Ordering::Relaxed);
                                     while probes.next().await.is_some() {}
@@ -359,15 +338,15 @@ impl ProviderExecutor for EngineProviderExecutor {
                 .upgrade()
                 .ok_or_else(|| anyhow::anyhow!("engine dropped"))?;
             // `states_under` probes only what the package walk listed. This
-            // probes the package it is given, as a `get` in it would, so what
-            // must not reach a provider is refused here: a path that is not a
-            // package's (`..`, a leading `/`), which a provider would join onto
-            // the root, and one `fs.skip` excludes.
+            // probes the package it is given, as a `get` in it would, so it
+            // must refuse two kinds of path itself. One is a path that no
+            // package has (`..`, a leading `/`), which a provider would join
+            // onto the root. The other is a path that `fs.skip` excludes.
             if !engine.may_probe_package(pkg)? {
                 return Ok(Vec::new());
             }
             let rs = self.rs();
-            // As `probe_segments`: a probe may evaluate the package, which
+            // As in `probe_segments`: a probe may evaluate the package, which
             // reads the function registry and the codegen index.
             engine.seal_functions();
             engine.open_codegen_index(rs).await?;
@@ -387,14 +366,12 @@ impl ProviderExecutor for EngineProviderExecutor {
         m: &'a Matcher,
         extra_skip: &'a [String],
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
-        // What the walk's `list`s were told of, readable however it ends.
+        // The cycle that a `list` of the walk was told of, if any. It can be
+        // read however the walk ends.
         let listing: Arc<std::sync::OnceLock<CycleError>> = Arc::default();
         let handed = Arc::clone(&listing);
         let walk = self.wait.clone().scope_if_none(async move {
-            // See `EngineProviderExecutor::for_list`: a provider calling back into
-            // `query()` from its own `list()` would nest a K-wide walk under an
-            // already-running one. Fail loudly here rather than let it silently
-            // nest.
+            // The reason is on `EngineProviderExecutor::for_list`.
             if self.for_provider_list {
                 anyhow::bail!(
                     "ListRequest::executor.query() was called from inside Provider::list() \
@@ -410,66 +387,50 @@ impl ProviderExecutor for EngineProviderExecutor {
 
             let pkgs = engine.packages(m, &rs).await?;
 
-            // One `list` callback surface for the whole walk, not one per
-            // (package, provider) pair — it is stateless apart from the engine
-            // handle and the request. `for_list`, so a reentrant `query()` on it
-            // is caught — see its doc comment.
+            // One executor for the whole walk, not one per (package, provider)
+            // pair: they would all be the same. `for_list` makes it refuse a
+            // `query()` from inside a `list()`.
             let mut executor =
                 EngineProviderExecutor::for_list(Arc::downgrade(&engine), rs.clone());
             executor.handed = Arc::clone(&handed);
             let executor: Arc<dyn ProviderExecutor> = Arc::new(executor);
 
-            // Set when the walk is abandoning; see `Engine::query`.
+            // Set when the walk gives up; see `Engine::query`.
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-            // Owned copy: each package runs as its own `'static` task (see the
-            // spawn note below), so the borrowed `extra_skip` cannot cross into
-            // it. One `Arc` for the whole walk, cloned per package, not per
-            // (package, provider) pair.
+            // An owned copy, because each package runs as its own `'static` task.
             let extra_skip: Arc<[String]> = extra_skip.into();
 
-            // Enumeration overlapped, matcher evaluation serial — the same split,
-            // for the same reasons, as `Engine::query`; see the long note there.
-            // The short version: the `MatchShrug` arm runs on a *speculative*
-            // `RequestState` whose cycle detection is a per-chain breadcrumb walk
-            // that bypasses the shared `DepDag`, so two concurrent chains are
-            // mutually invisible — which decides by race which provider wins a
-            // shared `mem_spec` cell (and so `hashin`, which folds
-            // `def.driver`).
-            // Serial *within this walk* is structural: the arm is in the consumer
-            // below, so the fan-out is not polled while it awaits. Across walks it
-            // is not guaranteed — see the note in `Engine::query`.
+            // Packages are listed concurrently, but candidates are matched one at
+            // a time, as in `Engine::query`, which has the long explanation. The
+            // `MatchShrug` arm resolves on a speculative `RequestState`. That
+            // state finds cycles with the breadcrumbs of its own chain and not
+            // with the shared `DepDag`, so two concurrent chains cannot see each
+            // other. A race would then decide which provider fills a shared
+            // `mem_spec` cell, and so the `hashin`, which includes `def.driver`.
             //
-            // ABI note: `ListRequest::executor` hands this `query()` to K
-            // concurrent `list` calls, so a provider that calls back into it from
-            // `list` gets K nested walks. No in-tree provider does (plugin-go's
-            // `list` calls only `states_under`), but it is a constraint on the
-            // plugin surface, not an accident of the current callers — and it is
-            // enforced (the executor above is `for_list`, so its `query()`
-            // refuses), not just documented here.
+            // Within this walk the order is certain: the arm is in the consumer
+            // below, so the fan-out is not polled while the arm awaits. Between
+            // walks it is not guaranteed; see the note in `Engine::query`.
             let per_pkg = futures::stream::iter(pkgs.into_iter()
-                // Ends the source when abandoning, so the drain joins only the
-                // <=K tasks already spawned instead of spawning one per remaining
-                // package — see `Engine::query`.
+                // Ends the source when the walk gives up. The drain then joins
+                // only the tasks already spawned, and does not spawn one per
+                // remaining package.
                 .take_while(enclose!((stop) move |_| !stop.load(std::sync::atomic::Ordering::Relaxed)))
                 .map(|pkg_str| {
                 let pkg = PkgBuf::from(pkg_str.as_str());
 
-                // No package-scope prune here, same as `Engine::query`:
-                // `packages()` above already answers within `m`'s scope
-                // regardless of what the provider did with the prefix hint, so
-                // no package reaching this point can be rejected on its path
-                // alone.
+                // No check of the package path here: `packages()` above answers
+                // only within the scope of `m`, whatever the provider did with
+                // the prefix hint.
                 //
-                // Spawned here, not through a later `.map()` — see `Engine::query`.
+                // Spawned here, not through a later `.map()`; see `Engine::query`.
                 hcore::hmemoizer::spawn_with_cycle_ctx(
                     enclose!((engine, rs, executor, stop, extra_skip) async move {
-                        // See `Engine::query`: an abandoning walk stops evaluating
-                        // packages it has not started, so the drain below costs a
-                        // cheap poll per remaining package rather than a package
-                        // evaluation each. `Err`, never `Ok(vec![])` — this sequence
-                        // is `pluginquery`'s `deps` and is folded in order into a def
-                        // hash, so a short answer would hash a truncated graph.
+                        // A walk that gives up evaluates no package it has not
+                        // started. This is `Err`, never `Ok(vec![])`: the sequence
+                        // becomes the `deps` of `pluginquery`, so a short answer
+                        // would give a consumer the key of a truncated graph.
                         if rs.ctoken().is_cancelled()
                             || stop.load(std::sync::atomic::Ordering::Relaxed)
                         {
@@ -484,7 +445,8 @@ impl ProviderExecutor for EngineProviderExecutor {
                             {
                                 continue;
                             }
-                            // Collect list results eagerly (non-Send iterator dropped before next await).
+                            // Collected at once: the iterator is not `Send`, so it
+                            // must be dropped before the next await.
                             let list_iter = provider
                                 .provider
                                 .list(
@@ -518,11 +480,11 @@ impl ProviderExecutor for EngineProviderExecutor {
                     }),
                 )
             }))
-            // One task per package — see the long note in `Engine::query`: as
-            // plain futures the `PKG_EVAL_SLOTS` permit holders would be
-            // unpollable while this walk's consumer awaits the `MatchShrug` arm,
-            // and the consumer would then queue behind them on the same
-            // semaphore.
+            // One task per package, not one future. Nothing would poll a future
+            // while the consumer below awaits the `MatchShrug` arm. A future that
+            // holds a `PKG_EVAL_SLOTS` permit would keep it, and the consumer
+            // would wait for that permit on the same semaphore. `Engine::query`
+            // has the long explanation.
             .buffered(crate::engine::fanout::discovery_concurrency())
             .map(|joined| match joined {
                 Ok(res) => res,
@@ -530,28 +492,32 @@ impl ProviderExecutor for EngineProviderExecutor {
             });
             tokio::pin!(per_pkg);
 
-            // A listed No drops a candidate without `get`; a listed Yes takes
-            // exactly the shrug path — `get_spec`, then the matcher on that
-            // spec, then the def if the spec shrugs — so a fact can shape this
-            // dep set only by removing from it. A Yes is never trusted here:
-            // the walk may skip a provider (`skip_providers`,
-            // `exclude_provider`) that `get_spec` still asks first, so the
-            // lister need not be the resolver. The same gap holds for a No,
-            // and is an accepted exemption (user, 2026-10-06): a non-resolver's
-            // listed No can drop a dep when the resolver is excluded; `heph
-            // validate`'s `NotResolver` report gates it. Trust changes verdicts,
-            // never the sequence: the candidates stay package-major,
-            // provider-minor, in list order, duplicates included, because that
-            // sequence is folded in order into the consumer's def hash. No trust
-            // marker joins the hash — the dep list already is in it.
+            // A listed No drops a candidate without `get`. A listed Yes takes the
+            // same path as a shrug: `get_spec`, then the matcher on that spec,
+            // then the def if the spec shrugs. A listed fact can therefore only
+            // remove from this dep set.
             //
-            // A family (I2) the matcher does not name is no dep: it
-            // is skipped as every multi-target selection skips one, on its
-            // listed `family` fact when that is trusted and known, else on its
-            // spec's meta. Like a listed No, a listed `family: true` only
-            // removes from the dep set; a wrong `false` keeps a family, whose
-            // build then refuses with `FamilyUnbound`. Listings are reconciled
-            // for that fact only in a package where one says `true`
+            // A Yes is never trusted here. The walk may skip a provider
+            // (`skip_providers`, `exclude_provider`) that `get_spec` still asks
+            // first, so the provider that lists a target may not be the one that
+            // resolves it. A No has the same gap, and that is a deliberate
+            // limitation: when the resolver is excluded, the listed No of another
+            // provider can drop a dep. The `NotResolver` report of `heph validate`
+            // finds this.
+            //
+            // Trust changes verdicts, never the order. The candidates stay
+            // ordered by package, then by provider, then as listed, with
+            // duplicates, so that the dep list is the same in every run. Trust
+            // itself needs no place in a key: a consumer's key already holds
+            // what its deps produce.
+            //
+            // A family is a target with a required param. One that the matcher
+            // does not name is no dep: every selection of many targets skips
+            // families. The listed `family` fact decides when it is trusted and
+            // known, else the spec's meta does. A listed `family: true` only
+            // removes from the dep set. A wrong `false` keeps a family, whose
+            // build then refuses with `FamilyUnbound`. Listings are reconciled for
+            // that fact only in a package where one says `true`
             // ([`FamilyListing`]).
             let trusts = rs.listed_facts_trust().trusts();
             let trusted = trusts && m.reads_listed_facts();
@@ -561,11 +527,10 @@ impl ProviderExecutor for EngineProviderExecutor {
                 let mut candidates = match per_pkg.next().await {
                     None => break,
                     Some(Ok(candidates)) => candidates,
-                    // Never `?` straight out — returning drops `per_pkg` with up
-                    // to K-1 package *tasks* still running, each holding an
-                    // `Arc<RequestState>` it releases only when it finishes. See
-                    // `Engine::query` for why late deregistration races
-                    // `drain_bg`.
+                    // Never `?` here. Returning would drop `per_pkg` while package
+                    // tasks still run, and each holds an `Arc<RequestState>` until
+                    // it finishes. `Engine::query` explains why a late release
+                    // races with `drain_bg`.
                     Some(Err(e)) => {
                         stop.store(true, std::sync::atomic::Ordering::Relaxed);
                         while per_pkg.next().await.is_some() {}
@@ -643,9 +608,9 @@ impl ProviderExecutor for EngineProviderExecutor {
             }
             Ok(result)
         });
-        // As in `get_spec_inner`: a `list` that was told of a cycle that ended
-        // a look listed what it lists without that look, or failed with
-        // something it made of the cycle.
+        // As in `get_spec_inner`: once a `list` was told of a cycle that ended a
+        // look, its answer is not kept. It listed what it lists without that
+        // look, or it failed with an error it made from the cycle.
         Box::pin(walk.map(move |res| match (listing.get(), res) {
             (None, res) => res.map_err(|e| self.failed(e)),
             (_, Err(e)) if only_cycles(&e) => Err(self.failed(e)),
@@ -657,23 +622,23 @@ impl ProviderExecutor for EngineProviderExecutor {
     }
 }
 
-/// Resolve `addr` only to look at it, for a query: `resolve` is its spec's or
-/// its def's resolution on a [speculative](RequestState::speculative) state.
+/// Resolves `addr` only to look at it, for a query. `resolve` resolves its spec
+/// or its def on a [speculative](RequestState::speculative) state.
 ///
 /// The breadcrumbs of that state catch a candidate that leads back to the
-/// query on its own chain. They cannot see one another chain of the request
-/// is already resolving, and which waits for the query there: this look and
-/// that resolution would wait on each other forever. The look is then given
-/// up, with the [`CycleError`] the breadcrumbs would have reported, and the
-/// query skips the candidate as it does for a cycle it meets on its own.
+/// query on its own chain. They cannot see a candidate that another chain of
+/// the request is already resolving. If that chain waits for the query, this
+/// look and that resolution would wait on each other forever. The look is then
+/// given up, with the [`CycleError`] that the breadcrumbs would have reported.
+/// The query skips the candidate, as it does for a cycle on its own chain.
 ///
 /// The answer can still depend on which chain came first:
 ///
-/// - A query that meets the cycle on its own does so inside one provider's
-///   `get`, and asks the next provider that could resolve the candidate. A
-///   look given up asks nobody else.
+/// - A query that meets the cycle on its own chain does so inside one
+///   provider's `get`, and asks the next provider that could resolve the
+///   candidate. A look that is given up asks no other provider.
 /// - With two looks in one cycle, or cycles that share a look, timing decides
-///   which cycles come to exist, and so which candidates are skipped.
+///   which cycles exist, and so which candidates are skipped.
 ///
 /// In a cycle with no look in it, one wait is refused instead
 /// ([`RequestState::memoized_or_own`]).
@@ -691,17 +656,18 @@ pub(crate) async fn look_at<T>(
     }
 }
 
-/// Whether all `e` says is that there are cycles: what a query skips a
-/// candidate for, and a `get` its provider. With keep-going a target reports
+/// Whether `e` holds cycles and no other failure. A query then skips the
+/// candidate, and a `get` skips the provider. With keep-going a target reports
 /// every dep that failed, so one that leads back in two ways fails with two
-/// cycles; a cycle beside another failure is that failure.
+/// cycles. A cycle beside another failure counts as that failure.
 pub(crate) fn only_cycles(e: &anyhow::Error) -> bool {
     hcore::hmemoizer::only::<CycleError>(e)
 }
 
-/// `e`, what a provider failed `at` with, as the cycle it is if a wait for a
-/// memo cell of the provider's own was refused: the memoizer knows of no
-/// target. Beside another failure it is that failure, as for [`only_cycles`].
+/// Adds a [`CycleError`] through `at` to `e`, the failure of a provider, when
+/// the memoizer refused a wait for one of the provider's own memo cells. The
+/// memoizer does not know the target, so its error cannot name one. A refused
+/// wait beside another failure counts as that failure, as in [`only_cycles`].
 fn refused_wait_as_cycle(e: anyhow::Error, at: Option<&Addr>) -> anyhow::Error {
     use hcore::hmemoizer::{ErrorFrame, WaitCycle};
     let refused = |f: &ErrorFrame<'_>| f.downcast_ref::<WaitCycle>().is_some();
@@ -717,8 +683,8 @@ fn refused_wait_as_cycle(e: anyhow::Error, at: Option<&Addr>) -> anyhow::Error {
     }
 }
 
-/// `e`, what a provider's callback failed with, as one cycle if cycles are all
-/// it is: a plugin across the ABI is told of a cycle, not of an aggregate.
+/// Turns `e`, the failure of a provider's callback, into one cycle if it holds
+/// only cycles. A loaded plugin can be told of a cycle, but not of an aggregate.
 fn as_one_cycle(e: anyhow::Error) -> anyhow::Error {
     if downcast_chain_ref::<CycleError>(&e).is_some() || !only_cycles(&e) {
         return e;
@@ -729,23 +695,23 @@ fn as_one_cycle(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Whether a query-target candidate that neither its addr nor a listed No
-/// decided matches `m`: by its resolved spec, then by its parsed def if the
-/// spec shrugs. No match is one that was never there (not found, or its target
-/// refuses its args); one that cycles back to the query's caller is skipped,
-/// or the look the query itself runs under is ([`hand_up`]).
+/// Whether a candidate of a query target matches `m`, when neither its addr nor
+/// a listed No decided it. Its resolved spec decides, then its parsed def if the
+/// spec shrugs. A candidate that does not exist (not found, or its target
+/// refuses its args) does not match. One that cycles back to the query's caller
+/// is skipped, or the look that the query itself runs under is ([`hand_up`]).
 ///
-/// Its deps are followed only once its parsed def matches, so nothing about
-/// the deps of a candidate that does not match can change the answer: not one
-/// that is broken, and not one that leads back to the query. The full def
-/// then has to match too, since a driver may change its outputs when given
-/// its deps' `transitive`. One that *adds* a matching output there is not
-/// taken; no driver in this repository changes any.
+/// Its deps are followed only once its parsed def matches. A broken dep, or one
+/// that leads back to the query, therefore cannot change the answer for a
+/// candidate that does not match. The full def then has to match too, because a
+/// driver may change its outputs when it gets the `transitive` of its deps. A
+/// candidate whose driver adds a matching output there is not taken. No driver
+/// in this repository changes any.
 ///
-/// Resolving here is a speculative inspection, not a dependency: a
-/// speculative rs means a rejected candidate leaves no edge in the shared dep
-/// DAG (an edge would close a false cycle later). One chain at a time *within
-/// a walk* — see the note above the fan-out in `EngineProviderExecutor::query`.
+/// Resolving here is a look, not a dependency. On a speculative state, a
+/// rejected candidate leaves no edge in the shared dep DAG, where the edge would
+/// close a false cycle later. A walk resolves one candidate at a time; the
+/// reason is above the fan-out in `EngineProviderExecutor::query`.
 async fn resolved_match(
     engine: &Arc<Engine>,
     rs: &RequestState,
@@ -760,12 +726,13 @@ async fn resolved_match(
     match (look.settle_look(), &spec) {
         // The cycle that ended the look is why the candidate failed.
         (LookState::HandedUp, Err(e)) if only_cycles(e) => {}
-        // It resolved without what failed for the look's sake. What is left
-        // to resolve is not under that look.
+        // The candidate resolved without the part that failed because the look
+        // ended. The rest is resolved under a new look.
         (LookState::HandedUp | LookState::Redo, Ok(_)) => look = rs.speculative(),
-        // Something else came of the cycle, which says nothing about the
-        // candidate: look again, and let the queries below skip as they do
-        // when this look cannot be ended. Once: that look is closed.
+        // The cycle led to another error, which says nothing about the
+        // candidate. Look again, on a state whose look cannot be ended, so the
+        // queries below skip the candidates that cycle. One retry is enough,
+        // because of that.
         (LookState::HandedUp | LookState::Redo, Err(_)) => {
             look = rs.speculative();
             spec = resolve_spec(&look).await;
@@ -779,14 +746,16 @@ async fn resolved_match(
         Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => {
             return Ok(Looked::NoMatch);
         }
-        // Its target refuses its args: never there either (`skip_unresolvable`).
+        // Its target refuses its args, so it does not exist either
+        // (`skip_unresolvable`).
         Err(e) if crate::engine::params::refused_arg(addr, &e).is_some() => {
             return Ok(Looked::NoMatch);
         }
-        // Cycle means this target depends (transitively) on the current query
-        // caller. It cannot be a dep of the caller — skip it rather than error.
+        // A cycle means that this target depends, maybe through others, on the
+        // caller of the query. It cannot be a dep of that caller, so skip it.
         Err(e) if only_cycles(&e) => {
-            // One that is being resolved by who asks may have its spec already.
+            // If the caller is itself resolving this target, its spec may be
+            // there already.
             if let Some(Ok(spec)) = rs.data.mem_spec.peek(&AddrKey(addr.clone())) {
                 if own_match(engine, &spec_rs, m, addr, &spec).await == MatchResult::MatchNo {
                     return Ok(Looked::NoMatch);
@@ -820,30 +789,32 @@ async fn resolved_match(
     }
 }
 
-/// What a query's look at a candidate came to.
+/// The result of a query's look at a candidate.
 enum Looked {
     Match,
     NoMatch,
-    /// Left out for this cycle, and not known to be no match.
+    /// Left out because of this cycle. The candidate may still match.
     Skipped(CycleError),
 }
 
 /// How many targets one [`report_left_out`] names.
 const LEFT_OUT_NAMED: usize = 10;
 
-/// Say which targets the query `m` that `rs` makes leaves out for a cycle: the
-/// one who wrote it may count on them. One line per query and request, with
-/// the cycle of the first by name: it reads the same however the walk met them.
+/// Warns which targets the query `m` that `rs` makes leaves out because of a
+/// cycle, since the author of the query may rely on them. There is one warning
+/// per query and request. It shows the cycle of the target that sorts first, so
+/// it does not depend on the order in which the walk met them.
 fn report_left_out(rs: &RequestState, m: &Matcher, left_out: &[(Addr, CycleError)]) {
     if left_out.is_empty() {
         return;
     }
-    // Who a query is for is what its author knows it by, not its own address.
+    // Name the target that the query is for. Its author does not know the
+    // address of the query target itself.
     let is_query = |a: &Addr| a.package.as_str() == hplugin_query::pluginquery::PACKAGE;
     let Some(by) = rs.ancestors().find(|a| !is_query(a)).or(rs.parent()) else {
         return;
     };
-    // That it is no dep of itself is no news.
+    // A target is never a dep of itself, so that needs no warning.
     let mut left_out: Vec<_> = left_out.iter().filter(|(a, _)| a != by).collect();
     left_out.sort_by_cached_key(|(a, _)| a.format());
     let Some((first, cycle)) = left_out.first() else {
@@ -854,10 +825,10 @@ fn report_left_out(rs: &RequestState, m: &Matcher, left_out: &[(Addr, CycleError
     }
     let query = hmodel::htquery::format(m);
     let mut ring: Vec<&Addr> = cycle.path.iter().filter(|a| !is_query(a)).collect();
-    // One member is a cycle whose path is not known.
+    // A path with one member means that the path of the cycle is not known.
     let ring = (ring.len() > 1).then(|| {
-        // The path ends where it starts, which is wherever it was met: told
-        // from who asks.
+        // The path starts and ends at the target where the cycle was met.
+        // Rotate it to start at the target that asks.
         if ring.first() == ring.last() {
             ring.pop();
         }
@@ -891,10 +862,9 @@ fn report_left_out(rs: &RequestState, m: &Matcher, left_out: &[(Addr, CycleError
     );
 }
 
-/// Leave out `addr`, whose resolution failed with the cycles `e`. Under a look
-/// that such a cycle ended, the query fails with `e` instead: what it would
-/// answer without `addr` is kept for the request, and is right for that look
-/// only.
+/// Leaves out `addr`, whose resolution failed with the cycles `e`. Under a look
+/// that such a cycle ended, the query fails with `e` instead. An answer without
+/// `addr` would be right for that look only, but the request would keep it.
 fn skip(rs: &RequestState, addr: &Addr, e: anyhow::Error) -> anyhow::Result<Looked> {
     if rs.under_handed_look() {
         return Err(e);
@@ -905,42 +875,47 @@ fn skip(rs: &RequestState, addr: &Addr, e: anyhow::Error) -> anyhow::Result<Look
     ))
 }
 
-/// `addr` matches the query that `rs` makes, and cannot be resolved for its
-/// cycles. If each of them goes through the look `rs` is under, and who made
-/// that look does not know yet whether it wants its candidate, end that look
-/// ([`RequestState::hand_up`]): it is no dependency, while `addr` is one of
-/// whoever makes this query.
+/// Ends the look that `rs` is under ([`RequestState::hand_up`]) when the cycles
+/// of `addr` are only there because of that look. `addr` matches the query that
+/// `rs` makes, but cannot be resolved because of its cycles.
 ///
-/// Asked of a [probe](RequestState::probe), which meets every cycle of
-/// `addr`'s definition again: the failure at hand may name only the first, or
-/// one another look met. A cycle that comes back to this query without that
-/// look is one in the graph, and `addr` is then skipped here. So it is if a
-/// build met the cycle, or if it goes through a further look: which look to
-/// end is not known then.
+/// The look ends if each cycle goes through it, and if its maker does not know
+/// yet whether its candidate matches. That candidate is then not a dependency,
+/// while `addr` is a dependency of the target that makes this query.
 ///
-/// The probe goes on where the resolution at hand stopped, so it starts no
-/// build: one that nobody else needs could fail, and that would be told. If it
-/// comes to one that is neither done nor under way in this request
-/// ([`Engine::built_for_probe`]), it does not know every cycle, and `addr` is
-/// skipped here. That is so in a fail-fast request only, or if `addr` is being
-/// resolved by who asks: else each build was started before the probe.
+/// A [probe](RequestState::probe) finds the cycles, because it meets every cycle
+/// of `addr`'s definition again. The failure at hand may name only the first, or
+/// one that another look met. `addr` is skipped here, and the look goes on, in
+/// three cases:
 ///
-/// What was being built when the look ended failed for that look only, so
-/// whoever asks for it next builds it again, up to the cycle or to its end.
-/// That is once per look that ends: the cost grows with the number of
+/// - A cycle comes back to this query without that look: it is in the graph.
+/// - A build met the cycle.
+/// - The cycle goes through a further look: which look to end is not known.
+///
+/// The probe continues where the resolution at hand stopped, and it starts no
+/// build. A build that nobody else needs could fail, and that failure would be
+/// reported. If the probe needs a build that is neither done nor running in this
+/// request ([`Engine::built_for_probe`]), it does not know every cycle, and
+/// `addr` is skipped here. This happens only in a fail-fast request, or if the
+/// caller is itself resolving `addr`. Otherwise each build was started before
+/// the probe.
+///
+/// A build that was running when the look ended failed for that look only. The
+/// next one to ask for it builds it again, up to the cycle or to its end. That
+/// happens once per look that ends, so the cost grows with the number of
 /// providers whose `get` builds on such a cycle.
 async fn hand_up(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) {
-    // Under a look that is over, whatever this query answers is not kept.
+    // Under a look that is over, no answer of this query is kept.
     if !rs.look_is_open() || rs.under_handed_look() {
         return;
     }
     let probe = rs.probe();
-    // Who asks may be resolving `addr` itself: then that is a cycle too, which
-    // the probe keeps.
+    // The caller may be resolving `addr` itself. That is a cycle too, and the
+    // probe records it.
     drop(probe.track_dep(addr));
     let resolve = Arc::clone(engine).get_def_inner(probe.with_parent(addr.clone()), addr, true);
-    // The smallest rank there is: a probe that waits on who made it is given
-    // up, never a look another query made.
+    // The empty string is the smallest rank. If the probe and its maker wait on
+    // each other, the probe is given up, never a look of another query.
     let Ok(res) = hcore::hmemoizer::look(String::new, resolve).await else {
         tracing::debug!(addr = %addr.format(), "its cycles are not known: a build it takes waits for this query");
         return;
@@ -966,7 +941,7 @@ async fn hand_up(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) {
     }
 }
 
-/// What [`Engine::parse_def`] makes of a target's spec.
+/// The result of [`Engine::parse_def`] for a target's spec.
 #[derive(Clone)]
 pub(crate) struct ParsedDef {
     /// The driver's def, without the edges of `references`.
@@ -975,8 +950,8 @@ pub(crate) struct ParsedDef {
     references: Vec<crate::engine::deferred::DeferredRef>,
 }
 
-/// Whether `addr` matches `m`, as far as its spec and its own definition say:
-/// a shrug if the full def has to.
+/// Whether `addr` matches `m`, from its spec and its own definition alone. A
+/// shrug means that the full def has to decide.
 async fn own_match(
     engine: &Arc<Engine>,
     spec_rs: &Arc<RequestState>,
@@ -988,16 +963,15 @@ async fn own_match(
         .meta
         .as_deref()
         .is_some_and(hplugin::provider::TargetMeta::is_family);
-    // A family the matcher does not name is no dep (I2), whatever its spec
-    // matches; a named one is, and its build refuses it.
+    // A family that the matcher does not name is no dep, whatever its spec
+    // matches. A named one is a dep, and its build refuses it.
     if family && !m.names_addr(addr) {
         tracing::debug!(addr = %addr.format(), "a family: skipped by a query target");
         return MatchResult::MatchNo;
     }
     match crate::engine::matcher_spec::match_spec(m, spec) {
-        // A family has no def to decide on (I2). It is named (an unnamed one
-        // returned above), so it is a dep and its build refuses it, as in
-        // `Engine::query`.
+        // A family has no def that could decide. The matcher names this one
+        // (any other returned above), so it is a dep, as in `Engine::query`.
         MatchResult::MatchShrug if family => MatchResult::MatchYes,
         MatchResult::MatchShrug => {
             let matches = |def: &TargetDef| {
@@ -1020,8 +994,8 @@ async fn own_match(
                     }),
                 )
                 .await;
-            // One that does not parse goes on to `get_def`, which fails with
-            // the error every other way to the def reports.
+            // A target that does not parse goes on to `get_def`, which fails
+            // with the same error as every other way to the def.
             match parsed {
                 Ok(parsed) if !matches(&parsed.def) => MatchResult::MatchNo,
                 _ => MatchResult::MatchShrug,
@@ -1042,8 +1016,9 @@ pub(crate) fn declared_names(declared: &[hplugin::provider::EndpointSpec]) -> St
 }
 
 /// The declared output paths of an endpoint's `program` dep, in the output
-/// group its `deps` reference selects (`group`, or every group): the one
-/// file the `get_def` check requires, and the path `--prepare` stages it at.
+/// group that its `deps` reference selects (`group`, or every group). The
+/// `get_def` check requires exactly one file here, and `--prepare` stages the
+/// program at its path.
 pub(crate) fn program_outputs<'a>(
     pdef: &'a TargetDef,
     group: Option<&str>,
@@ -1055,13 +1030,14 @@ pub(crate) fn program_outputs<'a>(
         .collect()
 }
 
-/// Whether a query-target candidate its addr selected is a family, when no
-/// listed fact said: its spec's meta, resolved speculatively as
-/// [`resolved_match`] does. A candidate that does not resolve here (one
-/// never there, a cycle back to the caller, any failure) is no family: it
-/// stays in the dep set as it did before families, and its build reports
-/// whatever is wrong with it. An error only for a cycle under a look that one
-/// ended ([`skip`]).
+/// Whether a query target's candidate, selected by its addr, is a family. Used
+/// when no listed fact says so. The meta of its spec decides, resolved
+/// speculatively as in [`resolved_match`].
+///
+/// A candidate that does not resolve here (not found, a cycle back to the
+/// caller, any failure) counts as no family. It stays in the dep set, and its
+/// build reports what is wrong with it. The only error returned is a cycle
+/// under a look that a cycle ended ([`skip`]).
 async fn spec_is_family(
     engine: &Arc<Engine>,
     rs: &RequestState,
@@ -1088,76 +1064,70 @@ async fn spec_is_family(
 pub struct ExtendedTargetDef {
     pub target_def: Arc<TargetDef>,
     pub applied_transitive: Option<Sandbox>,
-    /// Registry name of the driver that produced `target_def`. Folded into
-    /// `hashin` so swapping drivers under the same addr invalidates cache —
-    /// even if the produced `TargetDef` bytes happen to match.
+    /// Registry name of the driver that produced `target_def`. It is part of
+    /// `hashin`, so another driver under the same addr invalidates the cache
+    /// even if it produces the same `TargetDef` bytes.
     pub driver: String,
-    /// Who declared each input merged from the deps' `transitive`, recorded
-    /// as `collect_transitive_deps` merged it; read by a failure of that
-    /// input. Empty, allocating nothing, for a def that merged none.
+    /// Who declared each input merged from the deps' `transitive`, as
+    /// `collect_transitive_deps` recorded it. A failure of that input reads it.
+    /// Empty, with no allocation, for a def that merged none.
     ///
-    /// Beside `target_def`, never in it: no driver sees it, and
+    /// It is beside `target_def`, never in it: no driver sees it, and
     /// [`Engine::hashin`] never reads it.
     pub(crate) merged_transitives: MergedTransitives,
-    /// Every reference in the target's options, as its author wrote it once
-    /// its params are put in: part 4 of the key. Those of a credential it
-    /// names are not among them, they only add inputs.
+    /// Every reference in the target's options, as its author wrote it, with
+    /// the params put in. They are part of the cache key. The references of a
+    /// credential that the target names are not here, as they only add inputs.
     pub(crate) references: Vec<Reference>,
 }
 
-/// Aggregate of a multi-target fanout. `errors` is non-empty only when the
-/// request was started with `Engine::new_state_with_fail_fast(false)`; with
-/// fail-fast (default), the first error short-circuits `Engine::result` and
-/// `errors` stays empty.
+/// The results of a run of many targets. `errors` holds something only when the
+/// request was started with `Engine::new_state_with_fail_fast(false)`. With
+/// fail-fast, the default, `Engine::result` returns the first error instead.
 #[derive(Default)]
 pub struct BatchResult {
     /// Each selected target that has a result, in the order they finished.
     pub ok: Vec<(Addr, Arc<EResult>)>,
     pub errors: Vec<(Addr, anyhow::Error)>,
-    /// The families the selection skipped (I2): matched, but not built.
+    /// How many families the selection matched but skipped, without a build.
     pub families_skipped: usize,
-    /// The least of those, by package, name and args: the one an empty
-    /// selection names when it says how to run a family. `None` when none
-    /// was skipped.
+    /// The first of those, by package, name and args. An empty selection names
+    /// it when it says how to run a family. `None` when none was skipped.
     pub first_family: Option<Addr>,
 }
 
-/// Whether `a` sorts before `b`: by package, name, then args. Stable across
-/// runs, unlike the order a concurrent walk finds them in.
+/// Whether `a` sorts before `b`: by package, name, then args. This order is the
+/// same in every run, unlike the order in which a concurrent walk finds them.
 fn addr_before(a: &Addr, b: &Addr) -> bool {
     (a.package.as_str(), a.name.as_str(), &a.args) < (b.package.as_str(), b.name.as_str(), &b.args)
 }
 
-// `EResult` + `ArtifactMeta` now live in the `heph-plugin` contract crate (the
-// Driver/Provider trait surface returns them); re-exported here so
-// `crate::engine::result::EResult` keeps resolving across the engine + plugins.
+// These types live in the plugin contract crate, because the `Driver` and
+// `Provider` traits return them. The re-export is for the callers that name
+// `crate::engine::result::EResult`.
 pub use hplugin::eresult::{ArtifactMeta, EResult};
 
-/// A cache-backed artifact paired with the read lock guarding its cache entry.
-/// Delegates every [`Content`] method to the inner artifact; the guard is held
-/// purely for RAII, so the cache entry cannot be overwritten/deleted while any
-/// handle to it (here, or cloned into a dependent's sandbox input) is alive. The
-/// lock releases when the last `Arc<dyn Content>` for the entry drops.
+/// A cache-backed artifact together with the read lock on its cache entry. The
+/// entry cannot be deleted while a handle to it is alive, here or cloned into a
+/// dependent's sandbox input. The lock is released when the last
+/// `Arc<dyn Content>` for the entry drops.
 ///
-/// **Every method must be forwarded**, including the ones with a working
-/// default. This wrapper sits on *every* cacheable result artifact, so a method
-/// left to its default is that method's fast path switched off product-wide,
-/// with the inner artifact's implementation dead and nothing to see: `file_path`
-/// silently answered `None` for on-disk cache blobs (the stable-ABI seam then
-/// streamed them chunk-by-chunk instead of opening the file) and `entry_paths`
-/// silently fell back to a byte-reading `walk` instead of the tar header scan.
-/// `missing_trait_methods` on the impl below makes that a compile error rather
-/// than a comment nobody reads — a doc cannot fail a build, and this exact
-/// omission survived two `Content` methods being added.
+/// **Every [`Content`] method must be forwarded**, including the ones with a
+/// working default. This wrapper is on every cacheable result artifact, so a
+/// default here switches off that method's fast path everywhere, without any
+/// sign. With the default `file_path`, a loaded plugin gets a cache blob in
+/// chunks instead of opening the file. With the default `entry_paths`, every
+/// byte is read instead of only the tar headers. `missing_trait_methods` on the
+/// impl below makes a missing method a compile error.
 ///
-/// [`file_path`](Content::file_path) is safe to forward for the same reason it
-/// needs the guard: cache GC deletes a revision only under that revision's
-/// *write* lock (`Engine::gc_apply`, `Engine::try_trim_after_write`), which
-/// cannot be taken while this read guard is alive — so the path stays valid for exactly as
-/// long as this artifact does, which is the contract `Content::file_path`
-/// states. Handing the bare `PathBuf` further out than the artifact would break
-/// that; the one consumer (`HostArtifactContent::path`) opens it while still
-/// holding the `Arc<dyn Content>`, and the open fd pins the inode thereafter.
+/// [`file_path`](Content::file_path) is safe to forward because of the guard.
+/// Cache GC deletes a revision only under that revision's write lock
+/// (`Engine::gc_apply`, `Engine::try_trim_after_write`), which cannot be taken
+/// while this read guard is alive. The path is therefore valid for as long as
+/// this artifact, which is the contract of `Content::file_path`. Do not keep the
+/// bare `PathBuf` longer than the artifact. The one consumer
+/// (`HostArtifactContent::path`) opens it while it holds the `Arc<dyn Content>`,
+/// and the open descriptor then keeps the inode.
 struct GuardedArtifact {
     inner: Arc<dyn Content>,
     _lock: Arc<ResultReadGuard>,
@@ -1201,14 +1171,11 @@ impl Content for GuardedArtifact {
     }
 }
 
-/// One produced output of a target as it travels the result pipeline: an opaque
-/// [`Content`] handle plus the group/type metadata that [`build_eresult`] and
-/// codegen write-back need. The content is either a cache-backed [`CacheArtifact`]
-/// (the normal stored/packed path) or a zero-copy passthrough — e.g. an
-/// `@heph/fs:file` source file that never entered the local cache, carried as
-/// its raw [`OutputArtifact`](outputartifact::OutputArtifact). Passthrough
-/// artifacts skip [`Engine::cache_locally`] entirely, so they are never of type
-/// `CacheArtifact`.
+/// One output of a target: a [`Content`] handle, plus the group and type that
+/// [`build_eresult`] and codegen write-back need. The content is normally a
+/// cache-backed [`CacheArtifact`]. It can also be a zero-copy passthrough, e.g.
+/// an `@heph/fs:file` source file. A passthrough skips
+/// [`Engine::cache_locally`], so it is never a `CacheArtifact`.
 #[derive(Clone)]
 pub struct ResultArtifact {
     pub content: Arc<dyn Content>,
@@ -1226,10 +1193,10 @@ impl ResultArtifact {
         }
     }
 
-    /// Wrap an artifact straight out of a run, never cached: the tars a
-    /// failed `in_place` run's write-back carries
-    /// ([`hplugin::error::FailureWriteBack`]), read over the tree while the
-    /// failed sandbox still holds them.
+    /// Wrap an artifact straight out of a run, never cached. These are the tars
+    /// that the write-back of a failed `in_place` run carries
+    /// ([`hplugin::error::FailureWriteBack`]). They are written to the tree
+    /// while the failed sandbox still holds them.
     fn from_run(a: outputartifact::OutputArtifact) -> Self {
         Self {
             group: a.group.clone(),
@@ -1238,15 +1205,13 @@ impl ResultArtifact {
         }
     }
 
-    /// Wrap a zero-copy passthrough output that skipped the local cache. The
-    /// content reads the durable source file directly (no tar, no cache blob),
-    /// and — because the file was never snapshotted into the cache — re-hashes
-    /// it on consume and fails if it diverges from the hash recorded at
-    /// input-hashing time. See [`PassthroughContent`].
+    /// Wrap a zero-copy passthrough output that skipped the local cache. A file
+    /// is read directly from its source, and hashed again as it is read; see
+    /// [`PassthroughContent`].
     ///
-    /// `is_passthrough` only ever flags a `Content::File`, a `Content::View`
-    /// or a `Content::InProcess`; any other variant reaching here is a producer bug, so
-    /// it falls back to carrying the raw artifact rather than panicking.
+    /// `is_passthrough` only accepts a `Content::File`, a `Content::View` or a
+    /// `Content::InProcess`. Any other variant here is a bug of the producer. It
+    /// is carried as the raw artifact, to avoid a panic.
     fn passthrough(a: outputartifact::OutputArtifact) -> Self {
         let group = a.group.clone();
         let r#type = ManifestArtifactType::from(&a.r#type);
@@ -1257,13 +1222,12 @@ impl ResultArtifact {
                 x: f.x,
                 expected: a.hashout,
             }),
-            // Hand the view out directly rather than re-wrapping it in its
-            // `OutputArtifact`: the `ViewContent` is already a full `Content`,
-            // so consumers get its header-only `entry_paths` and its
-            // data-forwarding `walk` instead of the enum's generic fallbacks.
+            // The view is handed out without its `OutputArtifact`. Consumers
+            // then get its own `entry_paths`, which reads only headers, and its
+            // own `walk`, instead of the generic ones of the enum.
             outputartifact::Content::View(v) => v.view,
-            // Its own `hashout` is the artifact's (a plugin asset's, from
-            // its manifest): handed out as is.
+            // Handed out as it is: its own `hashout` is that of the artifact.
+            // For a plugin asset it comes from the manifest.
             outputartifact::Content::InProcess(c) => c.content,
             other => Arc::new(outputartifact::OutputArtifact {
                 content: other,
@@ -1278,35 +1242,34 @@ impl ResultArtifact {
     }
 }
 
-/// [`Content`] for a passthrough source-file artifact (e.g. `@heph/fs:file`):
-/// referenced by path and read live on consume, never copied into the cache.
+/// [`Content`] for a passthrough source file (e.g. `@heph/fs:file`). It is
+/// referenced by path and read when consumed, never copied into the cache.
 ///
-/// Because nothing snapshots the bytes, the workspace file could be modified
-/// between when it was hashed (the value folded into the target's `hashin` cache
-/// key) and when a consumer reads it here. The live bytes would then silently
-/// diverge from the cache key, poisoning every downstream entry. To turn that
-/// silent corruption into a hard, explicit failure, the bytes are re-hashed as
-/// they stream through — no extra I/O, the consumer is reading them anyway — and
-/// the digest is checked against the recorded `hashout` at EOF.
+/// The workspace file can change after it was hashed into the target's `hashin`
+/// and before a consumer reads it here. The bytes would then not match the cache
+/// key, and every entry built from them would be wrong. To make that a failure,
+/// the bytes are hashed again as the consumer reads them, which costs no extra
+/// I/O. At the end of the file the digest must match the recorded `hashout`.
 ///
-/// `seekable_reader`/`file_path` stay `None` (Content defaults): the FUSE
-/// tar-index path is bypassed and every consumer materializes via `walk()`, so
-/// the verifying reader is always on the materialization path.
+/// `seekable_reader` and `file_path` stay `None`, the defaults of `Content`.
+/// Every consumer then reads through `walk()`, and so through the reader that
+/// verifies. The tar index of FUSE is not used.
 pub(crate) struct PassthroughContent {
     source_path: String,
     out_path: String,
     x: bool,
-    /// Hashout recorded when the target was hashed — for an `fs` source file
-    /// the content hash bound to `out_path`, or a bare content hash from any
-    /// other passthrough producer; the just-read bytes must still produce it
-    /// (see [`VerifyingReader`]).
+    /// The hashout recorded when the target was hashed. For an `fs` source file
+    /// it is the content hash bound to `out_path`. Another passthrough producer
+    /// may give a bare content hash. The bytes read must still produce it (see
+    /// [`VerifyingReader`]).
     expected: String,
 }
 
 impl PassthroughContent {
-    /// The source file at `source_path`, presented as the entry `out_path`,
-    /// verified against `expected` as it is read — what an approval notice
-    /// reader opens a recorded source file as ([`crate::engine::approval`]).
+    /// The source file at `source_path`, presented as the entry `out_path` and
+    /// verified against `expected` as it is read. The reader of an approval
+    /// notice opens a recorded source file this way
+    /// ([`crate::engine::approval`]).
     pub(crate) fn new(source_path: String, out_path: String, x: bool, expected: String) -> Self {
         Self {
             source_path,
@@ -1320,12 +1283,9 @@ impl PassthroughContent {
         Ok(self.open()?.0)
     }
 
-    /// Open the source once and read its size off the resulting handle.
-    ///
-    /// `fstat` on the open descriptor, not a second `stat` by path: this runs
-    /// once per source file per materialization — the hottest walk in a build —
-    /// so a path-based size lookup would pay a full second path resolution for
-    /// a file already open in this function.
+    /// Open the source once and read its size from the open handle. This runs
+    /// for every source file of every sandbox, so a `stat` by path would resolve
+    /// the path a second time on a hot path.
     fn open(&self) -> anyhow::Result<(VerifyingReader, u64)> {
         let file = std::fs::File::open(&self.source_path)
             .with_context(|| format!("open passthrough source '{}'", self.source_path))?;
@@ -1370,8 +1330,8 @@ impl Content for PassthroughContent {
     }
 
     fn entry_paths(&self) -> anyhow::Result<Vec<std::path::PathBuf>> {
-        // One file, at `out_path`: no need to open the source, as the
-        // `walk`-based default would.
+        // One file, at `out_path`. The default uses `walk`, which would open
+        // the source.
         Ok(vec![std::path::PathBuf::from(&self.out_path)])
     }
 
@@ -1385,21 +1345,22 @@ impl Content for PassthroughContent {
     }
 }
 
-/// A `Read` adapter that hashes the bytes it passes through and, at EOF, verifies
-/// the digest matches the expected hashout — failing the read (and so the
-/// consuming target) otherwise. The content digest is [`hwalk::file_hashout`]'s
-/// by construction: both are an [`hwalk::ContentHasher`].
+/// A `Read` adapter that hashes the bytes it passes on. At the end of the file
+/// it checks the digest against the expected hashout. On a mismatch the read
+/// fails, and so does the target that consumes it. The digest is the same as
+/// that of [`hwalk::file_hashout`]: both are an [`hwalk::ContentHasher`].
 ///
-/// The recorded hashout takes one of two forms, and both are accepted: the
-/// content hash bound to the artifact's `out_path` by [`hwalk::fs_entry_hashout`]
-/// (what `@heph/fs:file` and `@heph/fs:glob` both record), or the bare content
-/// hash (`passthrough` is a plugin-ABI field, so another driver may set it with
-/// an unbound hash). Accepting either does not weaken the
-/// check: both forms are a function of the bytes just read, so modified bytes
-/// miss both — matching one by accident is an xxh3 collision, the same odds the
-/// single-form check already rested on. `ContentFile` carries no field saying
-/// which form it is, and adding one would change the plugin ABI for a check
-/// that needs none.
+/// The recorded hashout has one of two forms, and both are accepted:
+///
+/// - the content hash bound to the artifact's `out_path` by
+///   [`hwalk::fs_entry_hashout`], which `@heph/fs:file` and `@heph/fs:glob`
+///   record;
+/// - the bare content hash, which a driver of a loaded plugin may set, because
+///   `passthrough` is a field of the plugin interface.
+///
+/// Accepting both does not weaken the check. Both depend on the bytes just read,
+/// so changed bytes match neither, except by an xxh3 collision. `ContentFile`
+/// has no field that says which form it holds, and the check does not need one.
 struct VerifyingReader {
     inner: Box<dyn std::io::Read>,
     /// The content hashed so far; taken at EOF, so the check runs once.
@@ -1415,9 +1376,8 @@ impl std::io::Read for VerifyingReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         if n == 0 {
-            // EOF: finalize and verify exactly once. A reader read to completion
-            // (the materialization copy always is) triggers this; a partial read
-            // that is dropped early simply does not verify.
+            // End of file: verify once. The copy into a sandbox always gets
+            // here. A reader that is dropped earlier is not verified.
             if let Some(hasher) = self.hasher.take() {
                 let got = hasher.finish(self.x);
                 if got != self.expected
@@ -1444,18 +1404,17 @@ impl std::io::Read for VerifyingReader {
 }
 
 /// Whether a produced output is a zero-copy passthrough that must skip the
-/// local cache. Two shapes qualify, both on the uncached (`tmp`) path only:
+/// local cache. Three kinds are, and only on the uncached (`tmp`) path:
 ///
-/// * a `Content::File` its producer flagged as a durable source reference
-///   (e.g. `@heph/fs:file`);
-/// * a `Content::View` — a path-rewritten window onto another target's
-///   artifact (what the `relocate` driver gives). Storing it would
-///   duplicate every byte of the source for nothing; the source revision is
-///   already cached, and the view is a few string operations to re-derive.
+/// * a `Content::File` that its producer flagged as a durable source file (e.g.
+///   `@heph/fs:file`);
+/// * a `Content::View`, another target's artifact under other paths, which the
+///   `relocate` driver gives. Storing it would copy every byte of a source that
+///   is already cached, and the view is cheap to make again;
+/// * a `Content::InProcess`, e.g. a plugin asset.
 ///
-/// Both borrow bytes they do not own, which is exactly why a *cacheable*
-/// revision is never a passthrough: it must own a durable copy, since the
-/// borrowed source may change or vanish across runs.
+/// A cacheable revision is never a passthrough. It must own a durable copy,
+/// because the source of a passthrough may change or disappear between runs.
 fn is_passthrough(use_tmp_cache: bool, content: &outputartifact::Content) -> bool {
     use_tmp_cache
         && match content {
@@ -1465,8 +1424,8 @@ fn is_passthrough(use_tmp_cache: bool, content: &outputartifact::Content) -> boo
         }
 }
 
-/// The output groups a codegen target reconciles with the tree — every group with
-/// at least one non-`None` codegen path, in either mode.
+/// The output groups that a codegen target reconciles with the tree: every group
+/// with at least one codegen path, in either mode.
 fn codegen_groups(def: &LinkedTargetDef) -> Vec<String> {
     use crate::engine::driver::targetdef::path::CodegenMode;
 
@@ -1482,9 +1441,9 @@ fn codegen_groups(def: &LinkedTargetDef) -> Vec<String> {
         .collect()
 }
 
-/// Appends a `--frozen` check's unified diff of one file, tree (`old`)
-/// against generated (`new`), to `out`, each line with its op from the
-/// diff itself. Git-style headers carry the path on the `---`/`+++` lines.
+/// Appends to `out` the unified diff of one file for a `--frozen` check, from
+/// the tree (`old`) to the generated file (`new`). Each line carries its op from
+/// the diff itself. The `---` and `+++` lines carry the path, as in git.
 fn push_unified_diff(out: &mut hcore::failure::FrozenDiff, path_label: &str, old: &str, new: &str) {
     use hcore::failure::DiffOp;
     let diff = similar::TextDiff::from_lines(old, new);
@@ -1500,8 +1459,7 @@ fn push_unified_diff(out: &mut hcore::failure::FrozenDiff, path_label: &str, old
                 similar::ChangeTag::Delete => (DiffOp::Removed, '-'),
                 similar::ChangeTag::Insert => (DiffOp::Added, '+'),
             };
-            // A line of `from_lines` holds its own terminator; the line's
-            // text does not.
+            // A line of `from_lines` includes its line ending.
             let value = change.value();
             let value = value.strip_suffix('\n').unwrap_or(value);
             let value = value.strip_suffix('\r').unwrap_or(value);
@@ -1529,9 +1487,9 @@ pub(crate) fn codegen_modes(target: &crate::engine::driver::targetdef::TargetDef
 
 /// Whether any output path is `in_place` codegen.
 ///
-/// The one test for "this target rewrites its own inputs": it doubles the GC
-/// history, arms the write-back guard and registers the fixpoint, and those
-/// three must agree.
+/// This is the only test for a target that rewrites its own inputs. It doubles
+/// the GC history, turns on the write-back guard and registers the fixpoint, and
+/// those three must agree.
 fn has_in_place_output(outputs: &[crate::engine::driver::targetdef::Output]) -> bool {
     use crate::engine::driver::targetdef::path::CodegenMode;
 
@@ -1541,8 +1499,8 @@ fn has_in_place_output(outputs: &[crate::engine::driver::targetdef::Output]) -> 
         .any(|p| matches!(p.codegen_tree, CodegenMode::InPlace { .. }))
 }
 
-/// Whether any output path is codegen, in either mode: whether
-/// [`codegen_groups`] is non-empty, without building it.
+/// Whether any output path is codegen, in either mode. The same as a non-empty
+/// [`codegen_groups`], without building the list.
 fn has_codegen_output(outputs: &[crate::engine::driver::targetdef::Output]) -> bool {
     use crate::engine::driver::targetdef::path::CodegenMode;
 
@@ -1582,9 +1540,9 @@ pub(crate) fn codegen_rel(
         .with_context(|| format!("codegen output {} is outside the workspace", path.display()))
 }
 
-/// Write protocol step 1's input: what every `copy` entry of `cached` puts
-/// in the tree, hashed from the bytes about to land, unchanged entries
-/// included.
+/// What every `copy` entry of `cached` puts in the tree, unchanged entries
+/// included. The hashes are of the bytes that will be written. The codegen index
+/// records these landings before the write-back starts.
 fn codegen_landings(
     target: &crate::engine::driver::targetdef::TargetDef,
     cached: &[ResultArtifact],
@@ -1637,9 +1595,9 @@ fn codegen_landings(
     Ok(out)
 }
 
-/// A target's current `copy` outputs, as a matcher over root-relative paths:
-/// what settle asks before deleting a leftover heph wrote (J5), and what the
-/// codegen commands ask before keeping or discarding a path.
+/// A target's current `copy` outputs, as a matcher over root-relative paths.
+/// The settle step asks it before it deletes a leftover file that heph wrote.
+/// The codegen commands ask it before they keep or discard a path.
 #[derive(Debug)]
 pub struct CopyOutputs {
     /// Output group names, indexed by the entries below.
@@ -1647,18 +1605,17 @@ pub struct CopyOutputs {
     files: rustc_hash::FxHashMap<Vec<u8>, usize>,
     /// Each dir output's directory, with a trailing `/`.
     dirs: Vec<(Vec<u8>, usize)>,
-    /// Compiled in the `glob` crate's dialect, the one the output collector
-    /// expanded them in, so a path is an output here exactly when it was
-    /// collected — a package like `app/[slug]` arrives escaped (`[[]slug[]]`),
-    /// which is not even valid `wax`.
+    /// Compiled by the `glob` crate, which the output collector also uses, so a
+    /// path is an output here exactly when it was collected. `wax` could not
+    /// parse them: a package like `app/[slug]` arrives escaped (`[[]slug[]]`).
     globs: Vec<(glob::Pattern, usize)>,
     /// Each glob's literal prefix, unescaped (`app/[slug]/gen` for
     /// `app/[[]slug[]]/gen/**/*.txt`), with a trailing `/` unless it is empty.
     glob_roots: Vec<Vec<u8>>,
 }
 
-/// How the output collector's `glob::glob` walk matches: one component at a
-/// time, so `*` and `?` never cross a `/`; dotfiles are not special.
+/// Matches as the output collector's `glob::glob` walk does: one component at a
+/// time, so `*` and `?` never cross a `/`. Dotfiles are not special.
 const COPY_GLOB_MATCH: glob::MatchOptions = glob::MatchOptions {
     case_sensitive: true,
     require_literal_separator: true,
@@ -1697,8 +1654,8 @@ impl CopyOutputs {
                     Content::Glob(p) => {
                         let glob = glob::Pattern::new(p)
                             .with_context(|| format!("compile copy output glob {p}"))?;
-                        // The literal prefix, unescaped: the directory the
-                        // root-relative paths `below_root` gets spell it in.
+                        // The literal prefix, unescaped, because `below_root`
+                        // gets paths that are not escaped.
                         let (prefix, _) = crate::engine::matcher_target::glob_split(p);
                         let mut root = prefix.into_owned().into_bytes();
                         if !root.is_empty() {
@@ -1747,22 +1704,22 @@ impl CopyOutputs {
         self.output_of(rel).is_some()
     }
 
-    /// Whether the root-relative directory `dir` lies strictly below the
-    /// root of a `copy` output: a dir output's directory, or a glob's literal
-    /// prefix. The write-back may remove such a directory once deleting
-    /// leftovers emptied it; a root itself, and a file output's directory,
-    /// are never below one.
+    /// Whether the root-relative directory `dir` lies strictly below the root of
+    /// a `copy` output. That root is the directory of a dir output, or the
+    /// literal prefix of a glob. The write-back may remove such a directory when
+    /// it has deleted the last leftover in it. It must keep the root itself, and
+    /// the directory of a file output.
     pub fn below_root(&self, dir: &[u8]) -> bool {
         self.dirs.iter().any(|(d, _)| dir.starts_with(d))
             || self.glob_roots.iter().any(|r| dir.starts_with(r))
     }
 }
 
-/// What a frame offers the write-back of its target.
+/// What a frame gives to the write-back of its target.
 struct FrameOutputs {
-    /// The outputs it holds already: all, some or none of the codegen groups.
+    /// The outputs it already holds: all, some or none of the codegen groups.
     cached: Vec<ResultArtifact>,
-    /// What its own comparison with the tree found, when it made one.
+    /// The result of its own comparison with the tree, if it made one.
     compared: Compared,
 }
 
@@ -1770,22 +1727,22 @@ struct FrameOutputs {
 struct CodegenWrite<'a> {
     /// Diff against the tree instead of writing.
     frozen: bool,
-    /// The `copy` entries to write (root-relative), as the write protocol
-    /// selected them; `None` for every entry (the frozen check compares all).
+    /// The root-relative `copy` entries to write, as the codegen index selected
+    /// them. `None` means every entry: the frozen check compares all.
     copy_writes: Option<&'a rustc_hash::FxHashSet<Vec<u8>>>,
-    /// Whether to look at the `in_place` entries at all: not when they were
-    /// found equal to the tree ([`Compared::Same`]).
+    /// Whether to look at the `in_place` entries at all. False when they are
+    /// known to equal the tree ([`Compared::Same`]).
     in_place: bool,
     /// What the `in_place` guard reads. `None` only for a target with no
     /// `in_place` group.
     snapshot: Option<&'a hwalk::codegen_index::Snapshot>,
 }
 
-/// Runs `create`, which makes the entry at `dest`, after creating `dest`'s
-/// parent directory. A write-back removes the directories its deletions left
-/// empty, and with overlapping `copy` outputs another target's write-back can
-/// remove this parent between the two steps: `create` then finds no
-/// directory, so the parent is created again and `create` retried once.
+/// Creates the parent directory of `dest`, then runs `create`, which makes the
+/// entry at `dest`. A write-back removes the directories that its deletions left
+/// empty. With overlapping `copy` outputs, the write-back of another target can
+/// remove this parent between the two steps. The parent is then created again,
+/// and `create` runs once more.
 fn create_in_dir(
     dest: &std::path::Path,
     mut create: impl FnMut() -> std::io::Result<()>,
@@ -1807,10 +1764,10 @@ fn create_in_dir(
     }
 }
 
-/// The in-place guard (spec: Readers): an `in_place` target leaves a path
-/// the codegen index records as another target's (`Generated` or
-/// `Modified`) to its owner, and refuses one recorded for itself — a
-/// `copy` output it now claims to rewrite in place. `true`: skip the path.
+/// Whether an `in_place` target must skip the path `rel`. It skips a path that
+/// the codegen index records as the output of another target (`Generated` or
+/// `Modified`). It fails on a path recorded for the target itself: that is a
+/// `copy` output which the target now also rewrites in place.
 fn in_place_skips(
     snap: Option<&hwalk::codegen_index::Snapshot>,
     addr: &str,
@@ -1831,8 +1788,9 @@ fn in_place_skips(
     )
 }
 
-/// The write-back hints (spec: Write-back hints): written paths no section
-/// line covers, and the one-time hint for a workspace with no section.
+/// The hints to print after a write-back. One is for written paths that no line
+/// of the heph section of `.gitignore` covers. The other is shown once, for a
+/// workspace without that section.
 fn write_back_hints(addr: &str, outside_section: usize, no_section_hint: bool) -> Vec<String> {
     let mut out = Vec::new();
     if outside_section > 0 {
@@ -1858,11 +1816,10 @@ fn write_back_hints(addr: &str, outside_section: usize, no_section_hint: bool) -
     out
 }
 
-/// The `@heph/fs` addrs covering every `codegen = in_place` output path. Same
-/// path→addr mapping `expand::synthesized_fs_inputs` uses
-/// ([`hbuiltins::pluginfs::output_fs_addr`]), so a declared in_place output and
-/// the input that reads it land on the same addr. Fails on an output glob with
-/// no fs glob spelling.
+/// The `@heph/fs` addrs of every `codegen = in_place` output path. It uses
+/// [`hbuiltins::pluginfs::output_fs_addr`], as `expand::synthesized_fs_inputs`
+/// does, so a declared `in_place` output and the input that reads it have the
+/// same addr. Fails on an output glob that an fs glob cannot express.
 fn in_place_fs_addrs(
     outputs: &[crate::engine::driver::targetdef::Output],
 ) -> anyhow::Result<rustc_hash::FxHashSet<Addr>> {
@@ -1880,8 +1837,8 @@ fn in_place_fs_addrs(
 }
 
 /// The hashed inputs of a target that read one of its `in_place` outputs (see
-/// [`in_place_fs_addrs`]). An in_place output the target never read is not
-/// something it transformed, so it is not watched.
+/// [`in_place_fs_addrs`]). An `in_place` output that the target never read is
+/// not a file it transformed, so it is not watched.
 fn in_place_watched_inputs(
     outputs: &[crate::engine::driver::targetdef::Output],
     inputs: &[crate::engine::driver::targetdef::Input],
@@ -1897,9 +1854,9 @@ fn in_place_watched_inputs(
         .collect())
 }
 
-/// The root-relative paths a codegen write-back moved, each mapped to the
-/// content hashout ([`hwalk::bytes_hashout`]) of what it wrote there, or
-/// `None` for a recreated symlink. See [`Engine::materialize_codegen_tree`].
+/// The root-relative paths that a codegen write-back changed, each with the
+/// content hashout ([`hwalk::bytes_hashout`]) of what it wrote there. `None`
+/// for a symlink. See [`Engine::materialize_codegen_tree`].
 type WrittenPaths = rustc_hash::FxHashMap<std::path::PathBuf, Option<String>>;
 
 /// What [`Engine::materialize_codegen_on_failure`] did.
@@ -1908,14 +1865,15 @@ pub(crate) struct WriteBackOnFailure {
     /// For the failure box: the paths written, or why none were. `None` when
     /// the target has no write-back on failure, or there was nothing to do.
     pub fixes: Option<hplugin::error::FailureFixes>,
-    /// One line to join to the tool's error: the moved-source guard's refusal
-    /// (I5), or why the write failed (I7).
+    /// One line to add to the tool's error: a source changed during the run, or
+    /// the reason why the write failed.
     pub error: Option<hplugin::error::FixesNotWrittenWhy>,
 }
 
 impl WriteBackOnFailure {
-    /// The write-back failed (I7): the error line, and `WriteFailed` in the
-    /// fixes, so a streamed run's failure still says so (U43).
+    /// For a write-back that failed. The fixes hold `WriteFailed` beside the
+    /// error line, because the failure of a streamed run is shown without its
+    /// box and must still say that no fixes were written.
     fn write_failed(e: &anyhow::Error) -> Self {
         Self {
             fixes: Some(hplugin::error::FailureFixes::NotWritten(
@@ -1928,10 +1886,10 @@ impl WriteBackOnFailure {
     }
 }
 
-/// The moved-source guard's refusal (I5): an `in_place` source changed while
-/// the run read it. Typed so a failed run's write-back can tell it from the
-/// guard failing to run at all — listing the inputs, re-reading one, a
-/// cancellation — which is a failed write (I7), not a moved source.
+/// An `in_place` source changed while the run read it, so the write-back is
+/// refused. It is a type of its own because the check itself can also fail: when
+/// it lists the inputs, when it reads one again, or on a cancellation. A failed
+/// run's write-back reports those as a failed write.
 #[derive(Debug)]
 struct MovedSourceError(String);
 
@@ -1943,20 +1901,20 @@ impl std::fmt::Display for MovedSourceError {
 
 impl std::error::Error for MovedSourceError {}
 
-/// What a failed run's write-back single flight did, when this frame's
-/// closure is the one that ran. See
+/// The result of a failed run's write-back, which runs once for all callers.
+/// This frame has it only when its own closure is the one that ran. See
 /// [`Engine::materialize_codegen_on_failure`].
 #[derive(Debug)]
 enum FailureWriteBackRan {
     Written(WrittenPaths),
-    /// The moved-source guard refused.
+    /// Refused, because a source changed during the run.
     Refused(anyhow::Error),
-    /// The guard could not run, or the write failed.
+    /// The check of the sources could not run, or the write failed.
     Failed(anyhow::Error),
 }
 
 impl FailureWriteBackRan {
-    /// The guard's error: a refusal only when a source really moved.
+    /// From an error of the check. It is a refusal only when a source changed.
     fn from_guard(e: anyhow::Error) -> Self {
         if e.downcast_ref::<MovedSourceError>().is_some() {
             Self::Refused(e)
@@ -1965,8 +1923,8 @@ impl FailureWriteBackRan {
         }
     }
 
-    /// `root` is the workspace root the fixes were written under; `scrub`
-    /// is what the `warn` of a failed write is scrubbed of (P21).
+    /// `root` is the workspace root that the fixes were written under. `scrub`
+    /// holds what must not appear in the `warn` of a failed write.
     fn report(
         &self,
         addr: &Addr,
@@ -2004,8 +1962,8 @@ impl FailureWriteBackRan {
     }
 }
 
-/// A failed run's write-back failed: the scrubbed line at `warn`, the raw
-/// chain at `debug` only (P21).
+/// Logs that a failed run's write-back failed. Only the scrubbed line is at
+/// `warn`. The raw error chain can hold secrets, so it is at `debug`.
 fn log_write_back_failed(
     addr: &Addr,
     e: &anyhow::Error,
@@ -2019,15 +1977,15 @@ fn log_write_back_failed(
     tracing::debug!(addr = %addr, error = %format!("{e:#}"), "in_place write-back on failure (raw)");
 }
 
-/// An `@heph/fs` input's per-path hashouts in the form a dependent's `hashin`
-/// folds them (see `Engine::input_hashout`): sorted, comma-joined.
+/// The per-path hashouts of an `@heph/fs` input, sorted and joined with commas.
+/// A dependent's `hashin` uses this form (see `Engine::input_hashout`).
 fn joined_sorted_hashouts(entries: &rustc_hash::FxHashMap<std::path::PathBuf, String>) -> String {
     let mut hashouts: Vec<&str> = entries.values().map(String::as_str).collect();
     hashouts.sort_unstable();
     hashouts.join(",")
 }
 
-/// Why [`Engine::fixpoint_describes_this_run`] refused to file a recomputed
+/// Why [`Engine::fixpoint_describes_this_run`] refused to store a recomputed
 /// fixpoint key: what differed, in which input, at which path.
 #[derive(Debug)]
 struct FixpointRefusal {
@@ -2040,9 +1998,9 @@ struct FixpointRefusal {
 
 #[derive(Debug)]
 enum FixpointRefusalKind {
-    /// The target's def (or driver) hashed differently on the recompute.
+    /// The second computation gave another hash for the target's def or driver.
     DefChanged,
-    /// The recompute expanded a different set of hashed inputs.
+    /// The second computation found a different set of hashed inputs.
     InputSetChanged,
     /// A non-fs input's hashout, or an unwritten file's bytes, changed.
     Changed,
@@ -2050,12 +2008,12 @@ enum FixpointRefusalKind {
     Removed,
     /// A file the run did not read appeared, and the write-back did not create it.
     Appeared,
-    /// A written file no longer holds the bytes the write-back put there.
+    /// A written file does not hold the bytes that the write-back put there.
     WrittenButDiverged,
-    /// The write-back recreated a symlink, whose target bytes it cannot vouch for.
+    /// The write-back made a symlink. It does not know the bytes of its target.
     WrittenSymlink,
-    /// An `@heph/fs` input's per-path files do not add up to the hashout its
-    /// dependent's `hashin` folds, so comparing them would prove nothing.
+    /// The per-path files of an `@heph/fs` input do not give the hashout that is
+    /// in the dependent's `hashin`, so comparing them would prove nothing.
     EntriesInconsistent,
 }
 
@@ -2085,18 +2043,16 @@ impl FixpointRefusal {
     }
 }
 
-/// Build an [`EResult`] from produced artifacts, filtering by output group and
-/// type. The artifacts are **unguarded**: this is the memoized form, and
-/// [`guard_eresult`] attaches the read lock per caller (see [`GuardSlot`]).
+/// Build an [`EResult`] from the artifacts of the requested output groups. The
+/// artifacts hold no lock: this is the memoized form, and [`guard_eresult`]
+/// attaches the read lock per caller (see [`GuardSlot`]).
 fn build_eresult(
     produced: Vec<ResultArtifact>,
     artifacts_meta: Arc<[ArtifactMeta]>,
     outputs: &[String],
 ) -> EResult {
-    // Support files are gated by the same rule the cached read path uses, so a
-    // caller is handed the same set whether this revision was just built or read
-    // back from the cache. Left ungated, a freshly-executed target would stage
-    // support files into a caller that a cache hit would not.
+    // The same rule as when reading from the cache. Without it, a caller would
+    // get support files from a target that just ran, but not from a cache hit.
     let support_needed = crate::engine::local_cache::support_files_needed_for(
         produced
             .iter()
@@ -2135,14 +2091,16 @@ fn result_artifact_output(a: &ResultArtifact) -> OutputRow<'_> {
         group: &a.group,
         r#type: &a.r#type,
         size: a.content.byte_size(),
-        // Stored on every artifact that reaches here (a cache artifact's
-        // manifest entry, a passthrough's expected hash): no read.
+        // This reads no file. Every artifact here stores its hash: in the
+        // manifest entry of a cache artifact, or as a passthrough's expected
+        // hash.
         hash: a.content.hashout().ok(),
     }
 }
 
-/// `ResultOutputs`' groups: the `Output` artifacts by group, in name order.
-/// A group of one artifact carries its hash; sizes add up, unknown if any is.
+/// The groups of `ResultOutputs`: the `Output` artifacts by group, in name
+/// order. Only a group of one artifact has a hash. The size of a group is the
+/// sum of its artifacts, and unknown if one of them is unknown.
 fn summarize_outputs<'a>(
     rows: impl Iterator<Item = OutputRow<'a>>,
 ) -> Vec<hcore::events::OutputGroupSummary> {
@@ -2169,8 +2127,8 @@ fn summarize_outputs<'a>(
     groups.into_values().collect()
 }
 
-/// A caller's copy of a memoized `eresult`, every artifact carrying `read` —
-/// the read lock on the revision — for as long as that artifact is alive.
+/// A caller's copy of a memoized `eresult`. Every artifact in it holds the read
+/// lock on the revision for as long as that artifact is alive.
 fn guard_eresult(eresult: &EResult, held: &Held) -> EResult {
     let wrap = |content: &Arc<dyn Content>| -> Arc<dyn Content> {
         Arc::new(GuardedArtifact {
@@ -2185,10 +2143,10 @@ fn guard_eresult(eresult: &EResult, held: &Held) -> EResult {
     }
 }
 
-/// Stamp the codegen-provenance xattr on a written-back `copy` output. Set
-/// only, never read by the engine (the codegen index decides exclusion); kept
-/// until v1.1.0 so a rollback still sees its stamps, and best effort: a
-/// filesystem without extended attributes loses nothing the index needs.
+/// Set the codegen xattr on a written `copy` output. The engine never reads it,
+/// because the codegen index decides what is excluded. It stays until v1.1.0,
+/// for users who go back to an older heph that reads it. A failure is ignored:
+/// the index needs nothing from a filesystem without extended attributes.
 fn stamp_codegen_xattr(path: &std::path::Path, value: &str) -> anyhow::Result<()> {
     if let Err(e) = xattr::set(path, hbuiltins::pluginfs::CODEGEN_XATTR, value.as_bytes()) {
         tracing::debug!(path = %path.display(), error = %e, "codegen xattr not set");
@@ -2208,16 +2166,16 @@ pub type InteractiveInner = Box<
         + Send,
 >;
 
-/// What an [`InteractiveInner`] tells the wrapper that ran it, once the run
+/// What an [`InteractiveInner`] tells the wrapper that ran it, after the run
 /// returned and before the wrapper hands the terminal back.
 ///
-/// `exec_failure` is set when the run's process failed (an exit, a signal, a
-/// timeout; never a stop): the addr, the exit and the timeout as the
-/// failure's record will hold them, and nothing else. A wrapper whose run
-/// streamed prints its one line from it while it still holds the terminal
-/// (`✗ //t · exit status 1 · heph log //t`, D6.1c), and every renderer
-/// leaves that failure's box out ([`hcore::failure::FailureRecord::told_streamed`]),
-/// telling only what failed after the exit, in lines of its own (U43).
+/// `exec_failure` is set when the run's process failed: an exit, a signal or a
+/// timeout, never a stop. It holds the addr, the exit and the timeout as the
+/// failure's record will hold them, and nothing else. If the run streamed, the
+/// wrapper prints one line from it while it still holds the terminal
+/// (`✗ //t · exit status 1 · heph log //t`). Every renderer then leaves out the
+/// box of that failure ([`hcore::failure::FailureRecord::told_streamed`]). It
+/// prints only what failed after the exit, in separate lines.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunEnd {
     pub exec_failure: Option<Box<hcore::failure::FailureRecord>>,
@@ -2225,10 +2183,10 @@ pub struct RunEnd {
 
 /// What an [`InteractiveWrapper`] reports about the run it wrapped.
 ///
-/// `streamed` is a fact about the bytes, never about the target: the wrapper
-/// wrote at least one byte of the target's output to a terminal. A target
-/// that printed nothing, or whose output went to a file or a pipe, did not
-/// stream, however it was requested (D6.1). It reaches no hash (E9).
+/// `streamed` means that the wrapper wrote at least one byte of the target's
+/// output to a terminal. A target that printed nothing, or whose output went to
+/// a file or a pipe, did not stream, whatever the user requested. It reaches no
+/// hash.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TerminalUse {
     pub streamed: bool,
@@ -2245,33 +2203,27 @@ pub struct ResultOptions {
     pub force: bool,
     pub shell: bool,
     pub interactive: Option<InteractiveWrapper>,
-    /// `--frozen`: verify codegen targets' generated output matches the tree
-    /// without writing. A mismatch surfaces a [`FrozenCheckError`].
+    /// `--frozen`: check that the output of codegen targets matches the tree,
+    /// and write nothing. A mismatch gives a [`FrozenCheckError`].
     pub frozen: bool,
     /// `--no-scratch`: run every scratch cache against a fresh, empty directory
-    /// instead of its stored contents. **Deletes nothing** — the stored cache is
-    /// not touched, read or emptied, and a later ordinary build finds it exactly
-    /// as it left it.
+    /// instead of its stored contents. **Deletes nothing**: the stored cache is
+    /// not read or changed, and a later ordinary build finds it as it was.
     ///
-    /// A request option and not engine config, for the same reason `force` is:
-    /// it is something you do to *one run* to check a target, never a state a
-    /// workspace sits in. One engine can serve an audit request and an ordinary
-    /// one, and the flag has a single source of truth.
+    /// Like `force`, this is an option of one request and not engine config,
+    /// because it checks a target in one run. One engine can serve such a check
+    /// and an ordinary request.
     ///
-    /// **Implies `force`**, and the implication is applied in the engine rather
-    /// than at each call site so no command can forget it. It has to hold: the
-    /// point is to check that a target produces the same outputs without its
-    /// carried-over state, and a cached result was produced *with* it. Serving
-    /// one back would make the audit vacuous — it would pass by reading exactly
-    /// the answer it is supposed to be re-deriving. Note this changes no cache
-    /// key: scratch never reaches `hashin`, so a divergence surfaces as a
-    /// rebuilt-`hashout` mismatch rather than as two unrelated entries.
+    /// **Implies `force`**. The engine applies that, so no command can forget
+    /// it. The purpose is to check that a target produces the same outputs
+    /// without its stored state, and a cached result was produced with that
+    /// state, so serving it would check nothing. Scratch never reaches `hashin`,
+    /// so a difference shows as another `hashout` under the same key.
     pub no_scratch: bool,
-    /// What [`Engine::result`]'s selector walk does with a candidate it cannot
-    /// resolve. Read by `Engine::result` alone; a single-addr resolution has no
-    /// walk. Defaults to [`Discovery::Complete`], today's all-or-nothing walk,
-    /// so an API caller that does not ask for keep-going does not get a
-    /// silently partial batch.
+    /// What the selector walk of [`Engine::result`] does with a candidate it
+    /// cannot resolve. A resolution of a single addr has no walk and does not
+    /// read it. The default is [`Discovery::Complete`], where every candidate
+    /// has to resolve, so an API caller gets a partial batch only on request.
     pub discovery: Discovery,
 }
 
@@ -2299,15 +2251,15 @@ struct ExecuteOptions<'a> {
     /// [`ResultMeta::realize`](crate::engine::meta::ResultMeta): what must
     /// have run here before this target runs or hands out files.
     realize: &'a Arc<[Addr]>,
-    /// Shared, not borrowed plainly: the memoizer closures below need owned,
-    /// `'static` copies, and an `Arc::clone` is all that costs.
+    /// An `Arc`, because the memoizer closures below need owned, `'static`
+    /// copies.
     spec: &'a Arc<TargetSpec>,
     def: &'a Arc<LinkedTargetDef>,
     force: bool,
     interactive: Option<InteractiveWrapper>,
     shell: bool,
-    /// See [`ResultOptions::no_scratch`]. Not inert on the shared cell: it
-    /// decides whether the execute below gets the stored cache or a throwaway
+    /// See [`ResultOptions::no_scratch`]. It also affects the shared memo cell:
+    /// it decides whether the execute below gets the stored cache or a temporary
     /// directory.
     no_scratch: bool,
 }
@@ -2319,9 +2271,9 @@ pub(crate) enum Probe {
     /// A manifest whose declared host paths all exist, within its target's
     /// `max_age_local` if it has one: a local hit.
     Live(Arc<ResolvedManifest>),
-    /// A manifest that may not be served: a miss with a reason. The manifest
-    /// rides along so a re-run can tell whether its outputs differ from the
-    /// entry it replaces.
+    /// A manifest that may not be served: a miss with a reason. The manifest is
+    /// kept so that a re-run can tell whether its outputs differ from the entry
+    /// it replaces.
     Stale {
         reason: StaleReason,
         manifest: Arc<ResolvedManifest>,
@@ -2331,9 +2283,9 @@ pub(crate) enum Probe {
 /// Why a local entry is [`Probe::Stale`].
 #[derive(Debug, Clone)]
 pub(crate) enum StaleReason {
-    /// A host path the entry declares is gone (I3, I5).
+    /// A host path that the entry declares does not exist.
     HostPathGone { path: String },
-    /// The entry is too old for its target's `max_age_local` (D17, D27).
+    /// The entry is too old for its target's `max_age_local`.
     MaxAgeLocal {
         expired: crate::engine::max_age_local::Expired,
         max_age: hplugin::driver::MaxAgeLocal,
@@ -2341,7 +2293,7 @@ pub(crate) enum StaleReason {
 }
 
 impl StaleReason {
-    /// The `CacheOutcome` miss's reason (D28).
+    /// The reason in the `CacheOutcome` of the miss.
     fn message(&self) -> String {
         match self {
             Self::HostPathGone { path } => crate::engine::host_paths::stale_reason(path),
@@ -2351,7 +2303,7 @@ impl StaleReason {
         }
     }
 
-    /// The gone host path, for `CacheOutcome.stale_host_path`.
+    /// The missing host path, for `CacheOutcome.stale_host_path`.
     fn host_path(&self) -> Option<&str> {
         match self {
             Self::HostPathGone { path } => Some(path),
@@ -2360,17 +2312,17 @@ impl StaleReason {
     }
 }
 
-/// I5, Decision 12: a stale entry's re-run whose outputs differ from those of
-/// the entry it replaced is logged at `info` and named in the run summary
-/// (`StaleOutputChanged`). Its dependents rebuild; a nix re-run of a pinned
-/// ref is expected to come back unchanged, while one of an unlocked ref may
-/// resolve it again and differ.
+/// Reports a re-run of a stale entry whose outputs differ from those of the
+/// entry it replaced. It is logged at `info` and named in the run summary
+/// (`StaleOutputChanged`), because its dependents rebuild. A nix re-run of a
+/// pinned ref should give the same outputs. One of an unlocked ref may resolve
+/// the ref again and give others.
 ///
-/// The log names each output group and kind whose entries moved (D8): what
-/// a dependent's key reads, so what makes it rebuild.
+/// The log names each output group and kind whose entries changed. A dependent's
+/// key reads those, so they are what makes it rebuild.
 ///
-/// The dependents of a `cache.key_on = "inputs"` target do not rebuild: it is a warning then,
-/// and no event says they do (H5).
+/// The dependents of a `cache.key_on = "inputs"` target do not rebuild. That is
+/// logged as a warning, and no event is sent.
 fn report_stale_rebuild(
     rs: &RequestState,
     target: &TargetDef,
@@ -2396,12 +2348,12 @@ fn report_stale_rebuild(
     }
 }
 
-/// H5: the output of `addr`, an "inputs" target, `changed` in a re-run, and
-/// nothing else will say that its dependents do not follow. `path` is the gone
-/// host path that made it run again, if one did.
+/// Warns that the output of `addr`, a `key_on = "inputs"` target, `changed` in a
+/// re-run while its dependents keep their results. Nothing else reports that.
+/// `path` is the missing host path that made it run again, if there is one.
 ///
-/// Its author may never have written `"inputs"`, which a driver can default
-/// to, so the warning says what the mode does and does not blame them for it.
+/// A driver can make `"inputs"` the default, so the author may not know the
+/// mode. The warning therefore says what it does.
 fn warn_dependents_kept(addr: &str, path: Option<&str>, changed: &str) {
     tracing::warn!(
         addr = %addr,
@@ -2427,69 +2379,64 @@ fn changed_outputs(old: &Manifest, new: &[ArtifactMeta]) -> Option<String> {
     Some(changed.join(", "))
 }
 
-/// Output-independent result of the per-addr lock dance, single-flighted by
-/// `mem_locked_result` (keyed by `Addr` alone). Every `(outputs, is_top)`
-/// memoizer cell of one addr awaits the same cell and shares its single riding
-/// read, so two sibling computations can never both contend the non-reentrant
-/// per-addr result lock — the self-deadlock this prevents.
+/// What one addr's resolution under the per-addr result lock gave, for any
+/// requested outputs. `mem_locked_result`, keyed by `Addr` alone, computes it
+/// once. Every `(outputs, is_top)` memoizer cell of the addr awaits that one cell
+/// and shares its read lock. The result lock is not reentrant, so two cells that
+/// each took it would deadlock.
 pub(crate) struct LockedResolution {
-    /// The riding read on this revision, shared by all callers — held only
+    /// The read lock on this revision, shared by all callers. It is held only
     /// while some caller's artifacts are alive (see [`GuardSlot`]), never for
-    /// the request's lifetime. `None` only for a shell run or a cache-off target
-    /// (ephemeral artifacts, no long-lived read); a forced run of a cacheable
-    /// target rewrote the durable entry and rides a read like any other.
+    /// the whole request. `None` only for a shell run or a target without cache,
+    /// whose artifacts are temporary. A forced run of a cacheable target
+    /// rewrites the stored entry, so it holds a read lock like any other.
     guard: Option<Arc<GuardSlot>>,
-    /// `Some(full set)` when THIS cell produced the artifacts (cacheable execute,
-    /// or the force/shell branch); [`build_eresult`] filters it to each caller's
-    /// outputs. `None` on a pre-existing cache hit — callers then read only THEIR
-    /// own outputs from the local cache under the shared `guard`, so a partial /
-    /// remote cache pulls just the blobs each caller asked for rather than every
-    /// output group (the lazy-pull invariant this preserves).
+    /// All the artifacts, when this cell produced them: by a cacheable execute,
+    /// or by a force or shell run. [`build_eresult`] filters them to each
+    /// caller's outputs. `None` on a cache hit. Each caller then reads only its
+    /// own outputs from the local cache under the shared `guard`, so only the
+    /// blobs that somebody asked for are pulled from a remote.
     executed: Option<Arc<ExecutedArtifacts>>,
-    /// The [`Manifest::artifacts_meta`] of a pre-existing hit's manifest, which
-    /// `guard` holds: the revision's contribution to its dependents' keys,
-    /// built once and shared by every caller rather than rebuilt per
-    /// `(outputs, is_top)` cell. `Some` exactly when `executed` is `None`.
+    /// On a cache hit, the [`Manifest::artifacts_meta`] of the manifest that
+    /// `guard` protects. It is what the revision adds to its dependents' keys.
+    /// It is built once and shared by every caller. `Some` exactly when
+    /// `executed` is `None`.
     manifest_meta: Option<Arc<[ArtifactMeta]>>,
-    /// The remote revision this hit's blobs can be pulled from — resolved
-    /// **lazily**, by the first caller that finds a blob it needs is not local.
+    /// The remote revision that this hit's blobs can be pulled from. The first
+    /// caller that needs a blob which is not local resolves it.
     ///
-    /// A locally-mirrored manifest names blobs that were never downloaded, so
-    /// "is this revision still on a remote?" used to be answered eagerly by the
-    /// presence-probe: one manifest GET plus one prefix LIST per addr per run,
-    /// under the per-addr lock, to prove bytes were obtainable that — for an
-    /// interior node of a cached graph — nobody was ever going to read. Deferring
-    /// it to the first caller that actually wants bytes makes the hashout-only
-    /// path free, and it makes a hashout-only build survive a remote outage
-    /// outright (a tripped breaker answers "absent", which the eager probe turned
-    /// into a miss and a rebuild).
+    /// A manifest copied from a remote names blobs that were never downloaded.
+    /// To check at once that a remote still has them would cost one manifest GET
+    /// and one prefix LIST per addr per run, under the per-addr lock. For most
+    /// nodes of a cached graph, nobody reads those bytes. A build that needs only
+    /// hashouts also keeps working when the remote is down. An early check would
+    /// get "absent" from the tripped breaker, and turn the hit into a rebuild.
     ///
-    /// Initialized eagerly only where the answer is already in hand: `Some(rev)`
-    /// when this cell mirrored the manifest off a remote itself, `None` when there
-    /// is no manifest to serve (executed / force / shell).
+    /// It is set from the start only where the answer is known: `Some(rev)` when
+    /// this cell copied the manifest from a remote itself, `None` when there is
+    /// no manifest to serve (executed, force or shell).
     ///
-    /// The cell is keyed by `Addr` alone, like the `LockedResolution` that holds
-    /// it. Nothing per-caller may enter it: the value is a property of the
-    /// revision ("where can its bytes be fetched from"), never of what one caller
-    /// asked for — see [`Engine::locate_remote_revision`].
+    /// The cell is keyed by `Addr` alone, like this struct, so its value must not
+    /// depend on what one caller asked for. It says only where the bytes of the
+    /// revision can be fetched. See [`Engine::locate_remote_revision`].
     remote: RemoteCell,
-    /// Which tier this cell's `CacheOutcome` **announced** as a hit: `Some`
-    /// only when that outcome was actually emitted. `None` when it executed,
-    /// never consulted the cache, or hit under a hash-only request (which
-    /// emits no outcome). Read by the rebuild branch of [`execute_and_cache`]
-    /// to say which hit it takes back, so a `CacheHitRebuilt` never takes back
-    /// a hit nobody announced.
+    /// The cache tier that this cell's `CacheOutcome` **announced** as a hit.
+    /// `Some` only when that outcome was emitted. `None` when the cell executed,
+    /// never read the cache, or hit under a hash-only request, which emits no
+    /// outcome. The rebuild branch of [`execute_and_cache`] reads it, so that a
+    /// `CacheHitRebuilt` never takes back a hit that was not announced.
     hit: Option<hcore::events::CacheHitKind>,
-    /// Set by the first caller that rebuilds this hit, so `CacheHitRebuilt` is
-    /// emitted once per addr per request however many `(outputs, is_top)`
-    /// callers find the blobs gone. A swap, not a load-then-store: two callers
-    /// race here. `Relaxed` is enough — the flag orders nothing but itself.
+    /// Set by the first caller that rebuilds this hit. `CacheHitRebuilt` is then
+    /// emitted once per addr per request, however many `(outputs, is_top)`
+    /// callers find the blobs gone. It needs a swap and not a load and a store,
+    /// because callers race here. `Relaxed` is enough: the flag orders no other
+    /// memory.
     rebuilt: std::sync::atomic::AtomicBool,
 }
 
 impl LockedResolution {
-    /// Take the hit back, once: the hit tier the first time a caller calls this
-    /// on a hit cell, `None` on every later call and on a cell that executed.
+    /// Take the hit back, once. Returns the hit tier on the first call for a
+    /// hit, and `None` on every later call and for a cell that executed.
     fn take_rebuilt(&self) -> Option<hcore::events::CacheHitKind> {
         let was = self.hit?;
         (!self
@@ -2499,51 +2446,52 @@ impl LockedResolution {
     }
 }
 
-/// One revision's riding read, as the per-request memoizers keep it: **weakly**.
+/// The read lock on one revision, as the per-request memoizers keep it:
+/// **weakly**.
 ///
 /// A read guard protects a revision while its artifacts are in use, and only
-/// then. The memoizers holding a resolution live as long as the request, and a
-/// request can live as long as its process — a `heph run` of a server, an LSP,
-/// a daemon. A strong guard in a memoized value would pin the revision for all
-/// of that, keeping every `heph clean` and GC of it from deleting it
-/// machine-wide, long after the last artifact was dropped. So the memoized side keeps a `Weak`,
-/// and the strong guard lives only in the artifacts handed out
-/// ([`GuardedArtifact`]): the read is released when the last one drops.
+/// then. A memoized value lives as long as its request, and a request can live
+/// as long as its process: a `heph run` of a server, an LSP, a daemon. A strong
+/// guard in a memoized value would keep every `heph clean` and GC on the machine
+/// from deleting the revision, long after the last artifact was dropped. So the
+/// memoizers keep a `Weak`. Only the artifacts handed out hold the strong guard
+/// ([`GuardedArtifact`]), and the last one to drop releases the read lock.
 ///
-/// **No memoized value holds a strong guard, not even briefly.** A strong guard
-/// parked in a cell "until its first claimer takes it" is a pin for the
-/// request's lifetime whenever that claimer never comes — a fail-fast sibling
-/// dropped mid-flight, a `mem_result` task aborted between its resolution and
-/// its claim. Instead the strong guard leaves the memoizer *beside* the value,
-/// through a [`Handoff`] owned by the caller that created the cell: the
-/// computation stores the guard it ran under, and that caller takes it the
-/// moment `once` returns. Nobody else can see it, and if that caller is gone
-/// the hand-off is dropped with the finished computation. So the common path —
-/// one caller resolves, then uses the result — never releases the read between
-/// "resolved under it" and "artifacts carry it", and costs nothing extra.
+/// **No memoized value holds a strong guard, not even briefly.** A cell that
+/// kept one for its first caller would hold it for the whole request if that
+/// caller never came. That happens when fail-fast drops a sibling, or when a
+/// `mem_result` task is aborted before it claims its result. Instead, the strong
+/// guard leaves the memoizer beside the value, through a [`Handoff`] that the
+/// creator of the cell owns. The computation stores its guard there, and the
+/// creator takes it as soon as `once` returns. If the creator is gone, the guard
+/// is dropped with the finished computation. The common case is one caller that
+/// resolves and then uses the result. It never releases the read lock in
+/// between, and pays nothing extra.
 ///
-/// Every other caller (one that joined an existing cell, or came back to it
-/// later in the request) goes through [`hold`](Self::hold): it upgrades the
-/// `Weak` when some guard from this slot is still alive — then the revision has
-/// been read-locked continuously since it was checked, so none of its blobs can
-/// have been deleted — and otherwise **re-acquires and rechecks**.
+/// Every other caller goes through [`hold`](Self::hold): one that joined an
+/// existing cell, or came back to it later. If a guard from this slot is still
+/// alive, `hold` upgrades the `Weak`. The revision has then been locked since it
+/// was checked, so none of its blobs can have been deleted. Otherwise `hold`
+/// **acquires the lock again and checks again**.
 ///
-/// The read keeps blobs from being deleted, and nothing else: a rebuild takes
-/// no notice of it. It stores its outputs under names of their own and replaces
-/// the manifest, so what this request resolved stays readable beside it. While
-/// no read was held, though, the revision may have been `clean`ed, or rebuilt
-/// and its replaced blobs deleted. [`recheck`](Self::recheck) decides, from the
-/// durable manifest and under the new read, whether the resolved bytes are
-/// still there, whether another write of the same outputs can stand in for them
-/// ([`Held::current`] then points the artifacts at it), or neither, which is
-/// [`RevisionChangedError`]. (A caller about to read a hit builds one that is
-/// gone again instead: [`hold_unless_gone`](Self::hold_unless_gone).)
+/// The read lock only keeps blobs from being deleted. A rebuild ignores it: it
+/// stores its outputs under other names and replaces the manifest, so what this
+/// request resolved stays readable. But while no lock was held, a `clean` may
+/// have deleted the revision, or a rebuild may have replaced its blobs and
+/// deleted them. [`recheck`](Self::recheck) reads the stored manifest under the
+/// new lock and finds one of three cases:
 ///
-/// The cost of that choice: a caller that finds the read lapsed pays a `flock`
-/// plus one manifest read. That is the joiner whose creator already let go, and
-/// the request that comes back to a target after dropping it — not the
-/// resolve-then-use path, and never a meta-only edge (see
-/// [`MemoResult::claim`]).
+/// - The resolved bytes are still there.
+/// - Another write of the same outputs can replace them. [`Held::current`] then
+///   points the artifacts at it.
+/// - Neither, which is a [`RevisionChangedError`]. A caller that is about to
+///   read a hit uses [`hold_unless_gone`](Self::hold_unless_gone) instead, and
+///   builds a revision that is gone again.
+///
+/// A caller that finds no live guard pays for a `flock` and one manifest read.
+/// That is a caller that joined after the creator let go, or a request that
+/// comes back to a target after dropping it. An edge that needs only hashouts
+/// never pays it (see [`MemoResult::claim`]).
 pub(crate) struct GuardSlot {
     addr: Addr,
     hashin: String,
@@ -2553,31 +2501,32 @@ pub(crate) struct GuardSlot {
     last: parking_lot::Mutex<LastRead>,
 }
 
-/// The last read a [`GuardSlot`] took, and the manifest whose blobs it covers:
-/// the resolved one, or a later write of the same outputs this request adopted
-/// in its place, which is then what the next recheck starts from.
+/// The last read lock that a [`GuardSlot`] took, and the manifest whose blobs it
+/// covers. That is the resolved manifest, or a later write of the same outputs
+/// that this request adopted in its place. The next recheck starts from it.
 struct LastRead {
     read: Weak<ResultReadGuard>,
     manifest: Arc<ResolvedManifest>,
 }
 
-/// A strong read on a revision, and where its bytes are now.
+/// A strong read lock on a revision, and where its bytes are.
 struct Held {
     read: Arc<ResultReadGuard>,
     addr: Addr,
     hashin: String,
     /// The manifest whose blobs `read` covers (see [`LastRead`]).
     manifest: Arc<ResolvedManifest>,
-    /// `manifest` is another write of the outputs than the one the request
-    /// resolved, so its blobs have other names than the memoized artifacts'.
+    /// `manifest` comes from a later write than the one the request resolved, so
+    /// its blobs have other names than those of the memoized artifacts.
     adopted: bool,
     cache: Arc<dyn crate::engine::local_cache::LocalCache>,
 }
 
 impl Held {
     /// `content`, read from the revision's current blob when a rebuild gave it
-    /// another name. Matched by hashout, which is what says two blobs hold the
-    /// same content; anything the manifest does not name is left as it is.
+    /// another name. It is matched by hashout, because two blobs with the same
+    /// hashout hold the same content. What the manifest does not name is
+    /// returned as it is.
     fn current(&self, content: &Arc<dyn Content>) -> Arc<dyn Content> {
         if !self.adopted {
             return Arc::clone(content);
@@ -2603,20 +2552,21 @@ impl Held {
     }
 }
 
-/// A strong read guard on its way out of a memoizer cell to the caller that
-/// created the cell, outside the memoized value. See [`GuardSlot`].
+/// Carries a strong read guard from a memoizer cell to the caller that created
+/// the cell, outside the memoized value. See [`GuardSlot`].
 type Handoff = Arc<parking_lot::Mutex<Option<Arc<ResultReadGuard>>>>;
 
-/// One artifact a dependent can have folded into its key: its type, its output
-/// group and its hashout.
+/// One artifact that can be in a dependent's key: its type, its output group and
+/// its hashout.
 type DependentOutput<'a> = (&'a ManifestArtifactType, &'a str, &'a str);
 
-/// The outputs of a revision as its dependents see them, sorted: two writes of
-/// a revision that agree on this are interchangeable. Logs reach no dependent.
+/// The outputs of a revision as its dependents see them, sorted. If two writes
+/// of a revision agree on this, one can replace the other. Logs reach no
+/// dependent.
 ///
-/// The group is part of it. By hashout alone, a rebuild that only swapped which
-/// group holds which bytes would pass, and a dependent reading one group would
-/// get other bytes under an unchanged key.
+/// The group is part of it. With the hashout alone, a rebuild that swapped the
+/// bytes of two groups would pass. A dependent that reads one group would then
+/// get other bytes under the same key.
 fn dependent_outputs<'a>(
     outputs: impl Iterator<Item = DependentOutput<'a>>,
 ) -> Vec<DependentOutput<'a>> {
@@ -2635,7 +2585,7 @@ fn manifest_outputs(manifest: &Manifest) -> Vec<DependentOutput<'_>> {
     )
 }
 
-/// Whether both manifests name the same blobs, holding the same content.
+/// Whether both manifests name the same blobs with the same content.
 fn same_blobs(a: &Manifest, b: &Manifest) -> bool {
     fn blobs(m: &Manifest) -> std::collections::BTreeSet<[&str; 3]> {
         m.artifacts
@@ -2683,8 +2633,8 @@ impl GuardSlot {
         }
     }
 
-    /// Record `read`, taken before `manifest` was found or written, as the last
-    /// one, for later callers to share.
+    /// Record `read` as the last read lock, for later callers to share. It must
+    /// have been taken before `manifest` was found or written.
     fn keep(
         &self,
         engine: &Engine,
@@ -2699,7 +2649,8 @@ impl GuardSlot {
         self.held(engine, read, manifest)
     }
 
-    /// The manifest this request reads the revision by (see [`LastRead`]).
+    /// The manifest that this request reads the revision with (see
+    /// [`LastRead`]).
     fn manifest(&self) -> Arc<ResolvedManifest> {
         Arc::clone(&self.last.lock().manifest)
     }
@@ -2711,16 +2662,17 @@ impl GuardSlot {
         }
     }
 
-    /// A strong read on the revision: one some caller still holds, else a fresh
-    /// acquire, validated against what this request already handed out.
+    /// A strong read lock on the revision: one that some caller still holds, else
+    /// a new one. A new one is checked against what this request already handed
+    /// out.
     async fn hold(&self, engine: &Engine, rs: &Arc<RequestState>) -> anyhow::Result<Held> {
         self.hold_unless_gone(engine, rs)
             .await?
             .ok_or_else(|| self.changed().into())
     }
 
-    /// [`hold`](Self::hold) for a caller that can build a revision which is
-    /// gone again: `None` then, with no read held.
+    /// [`hold`](Self::hold) for a caller that can build the revision again.
+    /// `None` when the revision is gone, and then no read lock is held.
     async fn hold_unless_gone(
         &self,
         engine: &Engine,
@@ -2747,24 +2699,24 @@ impl GuardSlot {
             )
             .await
             .with_context(|| format!("re-acquiring read lock for {}", self.addr))?;
-        // Under the new read: no blob found now can be deleted from here on, so
-        // one check settles it for as long as this guard lives.
+        // Under the new read lock, no blob found here can be deleted, so one
+        // check is enough for as long as this guard lives.
         let manifest = self.recheck(engine).await?;
         Ok(manifest.map(|manifest| self.keep(engine, read, manifest)))
     }
 
-    /// The manifest to read this revision by from now on, under a read just
-    /// taken: the one this request already reads it by, or a later write of the
-    /// same outputs. `None` when the revision is gone, and
-    /// [`RevisionChangedError`] when it holds other outputs now.
+    /// The manifest to read this revision with, under a read lock just taken. It
+    /// is the one that this request already uses, or a later write of the same
+    /// outputs. `None` when the revision is gone, and [`RevisionChangedError`]
+    /// when it holds other outputs.
     async fn recheck(&self, engine: &Engine) -> anyhow::Result<Option<Arc<ResolvedManifest>>> {
         let ours = self.manifest();
         let current = engine
             .read_resolved_manifest_blocking(&self.addr, &self.hashin)
             .await
             .with_context(|| format!("revalidating {} {}", self.addr, self.hashin))?;
-        // Still ours. Its blobs may be absent: a remote hit's are pulled when
-        // something reads them.
+        // Still ours. Its blobs may be absent, because the blobs of a remote hit
+        // are pulled when something reads them.
         if current.as_ref().is_some_and(|m| same_blobs(m, &ours)) {
             return Ok(Some(ours));
         }
@@ -2779,9 +2731,9 @@ impl GuardSlot {
         }
     }
 
-    /// Whether every blob of `manifest` a dependent can read is still stored,
-    /// under a name only its own write ever used. An older heph's name says
-    /// nothing: that heph rebuilds over it in place.
+    /// Whether every blob of `manifest` that a dependent can read is still
+    /// stored, under a name that only its own write used. A name written by an
+    /// older heph proves nothing, because that heph writes a rebuild over it.
     async fn blobs_remain(
         &self,
         engine: &Engine,
@@ -2805,8 +2757,8 @@ impl GuardSlot {
         );
         hcore::blocking::run(move || {
             for name in &names {
-                // The durable tier: a blob another process deleted may still be
-                // in memory, and gone from there by the time it is read.
+                // Ask the disk, not the memory tier. A blob that another process
+                // deleted may still be in memory, and be gone when it is read.
                 if !cache
                     .exists_durable(&addr, &hashin, name)
                     .with_context(|| format!("looking for blob {name} of {addr} {hashin}"))?
@@ -2820,23 +2772,25 @@ impl GuardSlot {
     }
 }
 
-/// The value a `mem_result` cell keeps: the caller-filtered result with its
-/// artifacts **unguarded**, plus how to guard them. [`claim`](Self::claim)
-/// hands each caller an [`EResult`] whose artifacts carry a strong read — so
-/// the cell itself never keeps the revision locked. See [`GuardSlot`].
+/// The value that a `mem_result` cell keeps: the result for the requested
+/// outputs, whose artifacts hold no lock, and the slot to lock them with.
+/// [`claim`](Self::claim) gives each caller an [`EResult`] whose artifacts hold a
+/// strong read lock. The cell itself never keeps the revision locked. See
+/// [`GuardSlot`].
 pub(crate) struct MemoResult {
     eresult: Arc<EResult>,
     slot: Option<Arc<GuardSlot>>,
 }
 
 impl MemoResult {
-    /// This caller's copy of the result. `handed` is the read the computation
-    /// ran under, when this caller created the cell (see [`Handoff`]).
+    /// This caller's copy of the result. `handed` is the read lock that the
+    /// computation ran under, when this caller created the cell (see
+    /// [`Handoff`]).
     ///
-    /// A result with no artifacts — a meta edge (`OutputMatcher::None`), which
-    /// wants only the hashouts — has nothing for a read to protect, so it takes
-    /// no lock at all and shares the memoized value as is. That is most edges
-    /// of a build, so it must stay free.
+    /// An edge that needs only hashouts (`OutputMatcher::None`) gets a result
+    /// with no artifacts. A read lock would protect nothing, so it takes none and
+    /// shares the memoized value. Most edges of a build are like this, so this
+    /// case must stay free.
     async fn claim(
         &self,
         engine: &Engine,
@@ -2860,39 +2814,37 @@ impl MemoResult {
     }
 }
 
-/// Lazily-resolved home of a hit's blobs: `Some(rev)` if a remote can still serve
-/// the revision, `None` if none can (no readable cache, the target opted out of
-/// remote, or the revision is gone). Once it *answers* the answer is shared by
-/// every caller of the addr; an init that errors (cancelled, transport failure)
-/// leaves the cell unset so the next caller retries rather than inheriting one
-/// caller's bad luck. See [`LockedResolution::remote`].
+/// Where the blobs of a hit can be pulled from, resolved when first needed.
+/// `Some(rev)` if a remote can still serve the revision. `None` if none can: no
+/// readable cache, a target that opted out of remote, or a revision that is
+/// gone. Every caller of the addr shares the answer. An error (a cancellation, a
+/// failed transfer) leaves the cell unset, so the next caller tries again. See
+/// [`LockedResolution::remote`].
 type RemoteCell = tokio::sync::OnceCell<Option<Arc<RemoteRevision>>>;
 
-/// A [`RemoteCell`] whose answer is already known — the executed / force / shell
-/// paths (no manifest, so nothing to pull) and the freshly-mirrored remote hit.
+/// A [`RemoteCell`] whose answer is already known. A run that executed (also
+/// with force or shell) has no manifest, so nothing to pull. A remote hit whose
+/// manifest was just copied knows its revision.
 fn known_remote(rev: Option<Arc<RemoteRevision>>) -> RemoteCell {
     RemoteCell::new_with(Some(rev))
 }
 
-/// Check that rebuilding a revision whose bytes turned out to be unavailable
-/// reproduced the `hashout`s its manifest promised.
+/// Check that the rebuild of a revision whose bytes were not available gave the
+/// `hashout`s in its manifest.
 ///
-/// Presence is decided at the manifest level, so by the time a read discovers the
-/// bytes are gone the revision has already been published as a hit: a dependent
-/// may have folded these `hashout`s into its own `hashin` and cached artifacts
-/// under it. If the rebuild yields different ones, that dependent's cache key
-/// describes a version of this target that no longer exists anywhere — a silent
-/// wrong build that outlives the run, in the shared cache. Failing the run is the
-/// only honest outcome; the cause is a non-reproducible target, not a cache bug,
-/// and the message says so.
+/// The manifest alone decides a hit. When a read finds that the bytes are gone, a
+/// dependent may already have these `hashout`s in its own `hashin`, and cached
+/// artifacts under it. If the rebuild gives other ones, that dependent's key
+/// describes a version of this target that does not exist. The shared cache would
+/// then hold a wrong build after the run ends, so the run must fail. The cause is
+/// a target that is not reproducible, not a cache bug, and the message says so.
 ///
-/// Compared as sorted multisets: manifest order is not part of the contract, and
-/// a dependent's key folds the hashouts sorted anyway (`Engine::inner_meta` sorts
-/// before hashing), so a pure re-ordering changes nothing downstream.
+/// The hashouts are compared in sorted order. The order in a manifest has no
+/// meaning, and `Engine::inner_meta` sorts them before hashing a dependent's key.
 ///
-/// Another request that resolved the same revision is not this function's
-/// business: it reads the bytes it resolved, or finds out in
-/// [`GuardSlot::recheck`] that they are gone.
+/// This does not check other requests that resolved the same revision. Such a
+/// request reads the bytes it resolved, or finds in [`GuardSlot::recheck`] that
+/// they are gone.
 fn reconcile_rebuilt_hashouts(
     addr: &Addr,
     hashin: &str,
@@ -2900,8 +2852,8 @@ fn reconcile_rebuilt_hashouts(
     produced: &[ResultArtifact],
 ) -> anyhow::Result<()> {
     let promised = manifest_outputs(manifest);
-    // Owned first: `hashout()` yields a `String` per artifact, which the borrowed
-    // comparison tuples below then point into.
+    // `hashout()` returns a `String` per artifact, and the tuples compared below
+    // borrow from it.
     let rebuilt_owned: Vec<(&ManifestArtifactType, &str, String)> = produced
         .iter()
         .filter(|a| a.r#type.reaches_dependents())
@@ -2918,10 +2870,9 @@ fn reconcile_rebuilt_hashouts(
     if promised == rebuilt {
         return Ok(());
     }
-    // The first line is what a one-line renderer (the TUI) shows, cut from the
-    // right after the addr it already prints — and the target-failure context
-    // names the addr again — so it leads with the action and repeats no addr.
-    // The rest is the account.
+    // A renderer with one line (the TUI) shows only the first line, after the
+    // addr, and cuts it on the right. So that line starts with the action and
+    // does not repeat the addr. The other lines explain the failure.
     anyhow::bail!(
         "re-run to continue: the rebuild differs from cached revision {hashin}\n\
          The revision was used as a cache hit, then its blobs turned out to be unavailable \
@@ -2938,10 +2889,10 @@ fn reconcile_rebuilt_hashouts(
     )
 }
 
-/// Pull one blob of `rev` into the local cache. A free function taking every
-/// capture by value so the memoizer cell it feeds
+/// Pull one blob of `rev` into the local cache. It takes everything by value,
+/// because its memoizer cell
 /// ([`RequestStateData::mem_remote_blob`](crate::engine::request_state::RequestStateData))
-/// gets a plain `'static` future.
+/// needs a `'static` future.
 async fn pull_one_remote_blob(
     engine: Arc<Engine>,
     rs: Arc<RequestState>,
@@ -2956,7 +2907,7 @@ async fn pull_one_remote_blob(
         .await
 }
 
-/// What one caller of [`Engine::execute_and_cache`] is served.
+/// What [`Engine::execute_and_cache`] gives to one caller.
 struct Served {
     cached: Vec<ResultArtifact>,
     meta: Arc<[ArtifactMeta]>,
@@ -2967,9 +2918,9 @@ struct Served {
     revision: Option<Arc<ResolvedManifest>>,
 }
 
-/// The full freshly-produced artifact set of an executing [`LockedResolution`]
-/// cell (every output group), shared across all `(outputs, is_top)` callers and
-/// filtered per caller by [`build_eresult`].
+/// All the artifacts that an executing [`LockedResolution`] cell produced, in
+/// every output group. All `(outputs, is_top)` callers share them, and
+/// [`build_eresult`] filters them per caller.
 #[derive(Clone)]
 pub(crate) struct ExecutedArtifacts {
     cached: Vec<ResultArtifact>,
@@ -2978,14 +2929,15 @@ pub(crate) struct ExecutedArtifacts {
     /// The manifest this run wrote, naming its cached blobs. `None` when it
     /// stored no revision a later run can read (uncacheable, forced shell).
     manifest: Option<Arc<ResolvedManifest>>,
-    /// The run wrote some of its output to the user's terminal (D6.1). A
-    /// failure after the memoized execute, the codegen write-back, records it
-    /// from here, as the cache store records it inside. Reaches no hash (E9).
+    /// The run wrote some of its output to the user's terminal. A failure of the
+    /// codegen write-back, which comes after the memoized execute, records it
+    /// from here. The cache store records it inside the execute. It reaches no
+    /// hash.
     streamed: bool,
 }
 
 impl ExecutedArtifacts {
-    /// The manifest of a durable run, which always stored one.
+    /// The manifest of a cacheable run, which always stores one.
     fn stored(&self, addr: &Addr) -> anyhow::Result<Arc<ResolvedManifest>> {
         self.manifest
             .clone()
@@ -2993,12 +2945,12 @@ impl ExecutedArtifacts {
     }
 }
 
-/// The refusal for `--shell=ADDR` asked for when the client has no terminal.
+/// The error for `--shell=ADDR` when the client has no terminal.
 ///
-/// The addressed form's terminal rides on the request rather than on `opts`
-/// (see `ShellTarget`), so both entry points check it alongside the bare form —
-/// and it must be a refusal, not a silent plain build, or `--shell=ADDR` would
-/// be discarded exactly the way this feature exists to stop.
+/// The terminal of this form is on the request and not on `opts` (see
+/// `ShellTarget`), so both entry points check it beside the form without an
+/// address. It must be an error. Otherwise heph would ignore `--shell=ADDR` and
+/// do an ordinary build without a message.
 fn shell_target_without_terminal(rs: &RequestState) -> Option<ShellNeedsSingleTarget> {
     rs.shell_target()
         .filter(|target| target.terminal.is_none())
@@ -3007,14 +2959,13 @@ fn shell_target_without_terminal(rs: &RequestState) -> Option<ShellNeedsSingleTa
         })
 }
 
-/// Whether this frame actually receives the terminal. The one rule: the
-/// terminal chokepoint in `inner_result_addr` hands out `ExecuteOptions` from
-/// it.
+/// Whether this frame gets the terminal. This is the only rule for it:
+/// `inner_result_addr` builds its `ExecuteOptions` from the answer.
 ///
-/// `opts.interactive` alone answers the wrong question once `--shell=ADDR` is
-/// in play: the terminal is then the request's, and only the named addr gets
-/// it. It decides who *gets* the terminal, never whether output reached it:
-/// that is the wrapper's [`TerminalUse`], recorded from the bytes it wrote.
+/// `opts.interactive` alone is not enough. With `--shell=ADDR` the terminal
+/// belongs to the request, and only the named addr gets it. Whether output
+/// reached the terminal is another question. The [`TerminalUse`] of the wrapper
+/// answers that one, from the bytes it wrote.
 fn frame_gets_terminal(rs: &RequestState, addr: &Addr, opts: &ResultOptions) -> bool {
     match rs.shell_target() {
         Some(target) => target.addr == *addr,
@@ -3022,22 +2973,22 @@ fn frame_gets_terminal(rs: &RequestState, addr: &Addr, opts: &ResultOptions) -> 
     }
 }
 
-/// Single classifier chokepoint for any target error.
+/// Classifies every target error.
 ///
-/// Decides whether an error is this target's **own** failure (record it once in
-/// the per-request registry, return a fresh `UpstreamFailed{root: addr}`) or
-/// merely collateral from a failing dependency (propagate a fresh
-/// `UpstreamFailed{root}` without recording). Cancellation is propagated as-is.
+/// If the error is this target's **own** failure, it is recorded once in the
+/// registry of the request, and a new `UpstreamFailed{root: addr}` is returned.
+/// If a dependency failed, a new `UpstreamFailed{root}` is returned and nothing
+/// is recorded. A cancellation stays a cancellation.
 ///
-/// Every collateral hop replaces (never wraps) its incoming error with a fresh
-/// `UpstreamFailed`, so chain depth stays O(1) on any graph.
+/// Each target on the way up replaces the error with a new `UpstreamFailed`, and
+/// never wraps it. The error chain therefore stays short on any graph.
 fn classify_failure(rs: &RequestState, addr: &Addr, e: anyhow::Error) -> anyhow::Error {
     classify_failure_fresh(rs, addr, e).0
 }
 
-/// [`classify_failure`], also saying whether this call recorded the failure:
-/// false for collateral, a propagated error, or an own failure another
-/// caller recorded first.
+/// [`classify_failure`], which also returns whether this call recorded the
+/// failure. False for the failure of a dependency, for a propagated error, and
+/// for an own failure that another caller recorded first.
 fn classify_failure_fresh(
     rs: &RequestState,
     addr: &Addr,
@@ -3067,10 +3018,10 @@ fn classify_failure_fresh(
     record_culprit(rs, addr, e, culprit, entry)
 }
 
-/// On the chain of a stop, the target it stopped: put there as that target's
-/// result scope ends ([`mark_stopped`]), so what waited for it names it as
-/// its cause. Its `Display` is empty, as a [`FailureSlot`]'s is: no message
-/// shows it.
+/// Marks, on the error chain of a stop, the target that was stopped. It is added
+/// when that target's result scope ends ([`mark_stopped`]), so that a target
+/// which waited for it names it as the cause. Its `Display` is empty, like that
+/// of [`FailureSlot`], so no message shows it.
 ///
 /// [`FailureSlot`]: crate::engine::failure_slot::FailureSlot
 #[derive(Debug)]
@@ -3086,10 +3037,10 @@ impl std::fmt::Display for StoppedAt {
 
 impl std::error::Error for StoppedAt {}
 
-/// `e`, the error `addr`'s result scope ends with, naming `addr` as the
-/// target that was stopped when `e` is a stop that names none yet. Only a
-/// scope does this: any other address (a group, a target the stop kept from
-/// starting) has no end for a consumer to look up.
+/// Adds `addr` to `e`, the error that `addr`'s result scope ends with, as the
+/// target that was stopped. It does so when `e` is a stop that names no target
+/// yet. Only a scope may do this. Any other address (a group, or a target that
+/// never started because of the stop) has no end that a consumer can look up.
 fn mark_stopped(addr: &Addr, e: anyhow::Error) -> anyhow::Error {
     if hplugin::error::is_cancelled(&e) && hcore::hmemoizer::find::<StoppedAt>(&e).is_none() {
         return e.context(StoppedAt { addr: addr.clone() });
@@ -3097,11 +3048,11 @@ fn mark_stopped(addr: &Addr, e: anyhow::Error) -> anyhow::Error {
     e
 }
 
-/// A keep-going fan-out's aggregate with each member shared, as an
-/// expansion's are (D1.f): the classifier can then hand a member on owned,
-/// recording each against its own culprit, or a broken file's diagnostic
-/// once ([`first_member`]). Anything but a bare aggregate (a sole error,
-/// whatever it wraps) is unchanged.
+/// Makes each member of a keep-going aggregate a shared error, as the members
+/// of a dep expansion already are. The classifier can then take a member as an
+/// owned error. It records each member against its own culprit, or the
+/// diagnostic of a broken file once ([`first_member`]). Any error that is not a
+/// bare aggregate is unchanged.
 fn shared_members(e: anyhow::Error) -> anyhow::Error {
     // A context over an aggregate is a chain of two: downcasting it by value
     // would drop the context.
@@ -3127,12 +3078,12 @@ fn shared_members(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// A file culprit's error as one member: when `e` aggregates several, every
-/// one blames the file (else [`failure_fate`] would not have), each through
-/// its own entry, and each says the same evaluation error. Recording them all
-/// printed the file's diagnostic once per entry; the first one says it once,
-/// as the record's entry is the first member's. `e` itself when it holds no
-/// aggregate, or when no member can be had owned.
+/// The first member of `e`, an error that blames a file. When `e` holds several
+/// members, all of them blame that file ([`failure_fate`] checks that), each
+/// through its own entry, and all report the same evaluation error. To record
+/// all of them would print the file's diagnostic once per entry. The entry of
+/// the record is that of the first member too. Returns `e` when it holds no
+/// aggregate, or when no member can be taken as an owned error.
 fn first_member(e: anyhow::Error) -> anyhow::Error {
     let Some(multi) = downcast_chain_ref::<MultiError>(&e) else {
         return e;
@@ -3155,30 +3106,31 @@ fn first_member(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Where in `culprit`'s declaring call its failure `e` points, for a record
-/// that has no location of its own: the option the error is about (a field
-/// the driver's spec parse refused, an unknown option, the `driver` no plugin
-/// registered), else the call itself for a failure to parse the spec. `None`
-/// for any other failure: a run, a link or a cache failure is not about the
-/// declaration, even when its chain happens to name an option. Credential
-/// failures carry the option they are about, typed, at any stage: a
-/// credential's `present` naming what it does not have, the `sources` of the
-/// credential closing a credential loop, and a target listed under
-/// `credentials` that is none.
+/// Where in `culprit`'s declaring call its failure `e` points, for a record that
+/// has no location of its own.
+///
+/// - The option that the error is about: a field that the driver's spec parse
+///   refused, an unknown option, or a `driver` that no plugin registered.
+/// - Otherwise, for a failure to parse the spec, the call itself.
+/// - An error with a type of its own carries its location at any stage, e.g. a
+///   credential's `present` or the `sources` that close a credential loop.
+///
+/// `None` for any other failure. A run, link or cache failure is not about the
+/// declaration, even when its error chain names an option.
 fn culprit_location(
     rs: &RequestState,
     culprit: &Addr,
     e: &anyhow::Error,
     stage: hcore::diagnostic::Stage,
 ) -> Option<hplugin::provider::DeclAt> {
-    // A credential's `present` naming what it does not have: located where
-    // the presentation failed, at that credential's `present`.
+    // A credential's `present` names something that the credential does not have:
+    // at that `present`.
     if let Some(d) = hcore::hmemoizer::find::<crate::engine::credential::PresentDefect>(e)
         && &d.credential == culprit
     {
         return d.at.clone();
     }
-    // A credential loop: at the closing credential's `sources`.
+    // A credential loop: at the `sources` of the credential that closes it.
     if let Some(l) = hcore::hmemoizer::find::<crate::engine::credential::CredentialLoop>(e)
         && &l.closing == culprit
     {
@@ -3190,7 +3142,8 @@ fn culprit_location(
     {
         return c.at.clone();
     }
-    // An input selecting a group its dep does not declare: at that option.
+    // An input that selects a group which its dep does not declare: at that
+    // option.
     if let Some(u) = hcore::hmemoizer::find::<crate::engine::expand::UndeclaredOutputGroup>(e)
         && &u.consumer == culprit
     {
@@ -3202,7 +3155,7 @@ fn culprit_location(
     {
         return r.at.clone();
     }
-    // A runner whose dependents are keyed on its `hashin`: likewise.
+    // A runner whose dependents are keyed on its `hashin`: also at `runner`.
     if let Some(r) = hcore::hmemoizer::find::<crate::engine::expand::HashinRunner>(e)
         && r.consumer.as_ref() == Some(culprit)
     {
@@ -3212,7 +3165,7 @@ fn culprit_location(
     if stage != hcore::diagnostic::Stage::Parse && !no_driver {
         return None;
     }
-    // A target listed under `credentials` that is none: at that option.
+    // A target under `credentials` that is not a credential: at that option.
     if let Some(n) = downcast_chain_ref::<crate::engine::credential::NotACredential>(e)
         && &n.consumer == culprit
     {
@@ -3224,12 +3177,12 @@ fn culprit_location(
     rs.loaded_decl_field_loc(culprit, field)
 }
 
-/// The diagnostic for a spec parse that refused an option `driver` does not
-/// know (D4): "unknown option `dep` for driver `bash`", the nearest options
-/// and the valid ones as hints. Inside a nested option it names that option
-/// too (`` in `cache` ``). `None` when `e` is not about an unknown option, or
-/// came from a cdylib driver, whose error is text only (its text carries the
-/// same suggestion).
+/// The diagnostic for a spec parse that refused an option which `driver` does
+/// not know: "unknown option `dep` for driver `bash`". Its hints are the nearest
+/// options and the valid ones. Inside a nested option it names that option too
+/// (`` in `cache` ``). `None` when `e` is not about an unknown option, or comes
+/// from the driver of a loaded plugin. That error is only text, which already
+/// holds the same suggestion.
 fn unknown_option_diagnostic(
     e: &anyhow::Error,
     driver: &str,
@@ -3245,10 +3198,10 @@ fn unknown_option_diagnostic(
     );
     let mut d = hplugin::diagnostic::Diagnostic::new(hcore::diagnostic::Stage::Parse, message);
     d.hints = unknown.hints();
-    // The diagnostic restates the chain under it, so no frame of it reaches
-    // the record as a cause: the driver's own
-    // words around the refusal (where such an option does belong) are kept
-    // as hints, after the suggestions.
+    // The diagnostic repeats the error chain under it, so no frame of the chain
+    // becomes a cause in the record. The driver's own text around the refusal,
+    // which can say where the option belongs, is kept as hints after the
+    // suggestions.
     d.hints.extend(
         hcore::hmemoizer::frames(e)
             .into_iter()
@@ -3271,12 +3224,14 @@ fn unknown_option_diagnostic(
     Some(d)
 }
 
-/// Lists the package of each not-found in `e` whose record the classifier is
-/// about to make, so [`not_found::suggest`](crate::engine::not_found::suggest)
-/// finds the names (D4). Only for a target culprit nobody has claimed yet: a
-/// not-found that is control flow (a `skip_unresolvable` candidate), a
-/// collateral marker or a record already made lists nothing. Error path
-/// only, and every caller awaits it right before it classifies `e`.
+/// Lists the package of each not-found target in `e` that the classifier is
+/// about to record. [`not_found::suggest`](crate::engine::not_found::suggest)
+/// needs those names for its suggestions.
+///
+/// It lists only for a target culprit that has no record yet. It does nothing
+/// for a not-found that is control flow (a `skip_unresolvable` candidate), for
+/// the failure of a dependency, or for a failure already recorded. It runs only
+/// on errors, and every caller awaits it right before it classifies `e`.
 async fn prime_not_found(
     engine: &Arc<Engine>,
     rs: &Arc<RequestState>,
@@ -3308,13 +3263,14 @@ async fn prime_not_found(
     }
     pkgs.dedup();
     for pkg in pkgs {
-        // Boxed: every result future would otherwise hold the listing's.
+        // Boxed, because every result future would otherwise include the future
+        // of the listing.
         Box::pin(engine.load_not_found(rs, pkg)).await;
     }
 }
 
-/// `fut`, a scope's work, with [`prime_not_found`] on its error: inside the
-/// scope, before the scope's `on_error` classifies it.
+/// Runs `fut`, the work of a scope, and calls [`prime_not_found`] on its error.
+/// That happens inside the scope, before its `on_error` classifies the error.
 async fn primed<T>(
     fut: impl Future<Output = anyhow::Result<T>>,
     engine: &Arc<Engine>,
@@ -3328,9 +3284,9 @@ async fn primed<T>(
     out
 }
 
-/// `e`'s record against `culprit`, entered through `entry` and reached by
-/// `path`: compacted, with its suggestions and its declaration's location, as
-/// every box and `--json` read it.
+/// The record of `e` against `culprit`, entered through `entry` and reached by
+/// `path`. It is compacted, and has its suggestions and the location of its
+/// declaration. Every failure box and `--json` read this form.
 fn culprit_record(
     rs: &RequestState,
     e: &anyhow::Error,
@@ -3343,12 +3299,12 @@ fn culprit_record(
     if let Culprit::Target(c) = culprit {
         record = crate::engine::not_found::suggest(rs, record, c, e, &scrub);
     }
-    // An address `heph run` requested itself, refused for its params (a
-    // family left unbound, an undeclared arg), is told to bind with
-    // `--param`; a dependency keeps the address form its dependent can
-    // write. Requested itself: its path from a requested target is itself
-    // alone (`culprit_path`); `entry` is where the failure was met, which
-    // for a dependency on a family is the family too.
+    // A target can be refused for its params: a family with an unbound param, or
+    // an undeclared arg. If `heph run` requested that address itself, the hint
+    // says to use `--param`. For a dependency, the hint keeps the address form,
+    // which its dependent can write. The path tells them apart: a requested
+    // address is alone on its path (`culprit_path`). `entry` cannot, because for
+    // a dependency on a family it is the family too.
     if rs.run_param() && culprit.target() == Some(entry) && path == std::slice::from_ref(entry) {
         use crate::engine::params::{ParamError, refusal};
         use hplugin::error::{BindForm, FamilyUnbound};
@@ -3367,18 +3323,19 @@ fn culprit_record(
         && let Culprit::Target(c) = culprit
         && let Some(at) = culprit_location(rs, c, e, record.diagnostic.stage)
     {
-        // A location the text may no longer be at says so, in the
-        // message both renderers show, within the caps `compact` kept.
+        // If the file may have changed since, `locate` says so in the message,
+        // which both renderers show. It keeps the size limits of `compact`.
         crate::engine::failure_record::locate(&mut record, at);
     }
     record
 }
 
-/// The record `heph run` draws its box from, for `e`, a failure a walk met
-/// at `addr` outside [`Engine::result`] (`heph validate`'s checks): blamed,
-/// compacted, suggested, located and given its path from a target
-/// [`RequestState::mark_requested`] named, as a recorded failure is. It is
-/// recorded nowhere: no registry claim, no failure slot, no event.
+/// The record for `e`, a failure that a walk met at `addr` outside
+/// [`Engine::result`], such as a check of `heph validate`. It is built like the
+/// record of a recorded failure, which `heph run` draws its box from: with a
+/// culprit, suggestions, a location, and the path from a target that
+/// [`RequestState::mark_requested`] named. It is recorded nowhere: no registry
+/// claim, no failure slot, no event.
 pub async fn failure_record_of(
     engine: &Arc<Engine>,
     rs: &Arc<RequestState>,
@@ -3391,11 +3348,11 @@ pub async fn failure_record_of(
     culprit_record(rs, e, &culprit, &entry, &path)
 }
 
-/// [`failure_record_of`] for a failure a walk met at no target: scanning a
-/// package (`heph validate`'s complete walk, EVAL-11). Blamed only on the
-/// culprit its chain names, as a keep-going walk's skip of no target is
-/// ([`gap_record`]), and given no path: no target led into it. `None` when
-/// the chain names no culprit. Recorded nowhere.
+/// [`failure_record_of`] for a failure that a walk met at no target, while it
+/// scanned a package (the complete walk of `heph validate`). Only a culprit
+/// that the error chain names is blamed, as in [`gap_record`]. The record has no
+/// path, because no target led into the failure. `None` when the chain names no
+/// culprit. It is recorded nowhere.
 pub fn walk_failure_record(
     rs: &RequestState,
     e: &anyhow::Error,
@@ -3404,14 +3361,16 @@ pub fn walk_failure_record(
     Some(gap_record(rs, None, e).0)
 }
 
-/// The record a keep-going walk keeps for `e`, which skipped the target
-/// `at`, or a package or a provider's listing (`None`), with whether the
-/// failure is the skipped scope's own (S1): what the incomplete-selection
-/// block draws for an example, with the box's own rows. Blamed as a box's
-/// record is ([`blame`]); a skip of no target is blamed only on what its
-/// chain names ([`culprit_on_chain`]), and with nothing named the record
-/// is the error alone, the scope's own. Recorded nowhere, and given no path:
-/// the block's first column says what was reached.
+/// The record a keep-going walk keeps for `e`, and whether the failure is the
+/// skipped scope's own. `e` made the walk skip the target `at`, or a package or
+/// a provider's listing (`None`). The report of an incomplete selection draws
+/// its examples from this record, with the rows of a failure box.
+///
+/// The skip of a target is blamed as a box's record is ([`blame`]). Any other
+/// skip is blamed only on what its chain names ([`culprit_on_chain`]). If the
+/// chain names nothing, the record is the error alone, and the failure is the
+/// scope's own. The record is recorded nowhere. It has no path, because the
+/// first column of the report says what was reached.
 pub(crate) fn gap_record(
     rs: &RequestState,
     at: Option<&Addr>,
@@ -3434,8 +3393,8 @@ pub(crate) fn gap_record(
     }
 }
 
-/// Records `e` against `culprit`, entered through `entry`, and returns the
-/// marker naming it, with whether this call's record won the claim.
+/// Records `e` against `culprit`, entered through `entry`. Returns the marker
+/// that names the culprit, and whether this call's record won the claim.
 fn record_culprit(
     rs: &RequestState,
     addr: &Addr,
@@ -3446,8 +3405,8 @@ fn record_culprit(
     record_culprit_ref(rs, addr, &e, culprit, entry)
 }
 
-/// [`record_culprit`] for a failure borrowed out of a larger error (one
-/// member of an aggregate: [`the_cycle`]).
+/// [`record_culprit`] for a failure borrowed from a larger error, such as one
+/// member of an aggregate ([`the_cycle`]).
 fn record_culprit_ref(
     rs: &RequestState,
     addr: &Addr,
@@ -3455,36 +3414,37 @@ fn record_culprit_ref(
     culprit: Culprit,
     entry: Addr,
 ) -> (anyhow::Error, bool) {
-    // A culprit's failure — this target's own, an input whose def failed, a
-    // declarer naming a missing dep, a source file that did not evaluate:
-    // record the rich diagnostic once against the culprit (first-writer-wins)
-    // and propagate a cheap marker naming it. This target, when it is not the
-    // culprit, is skipped.
-    // The log and its tail are always kept (D6.1): whether the output already
-    // streamed to the user's terminal is recorded beside them, from what the
-    // wrapper wrote, and each renderer decides what to show.
-    // The path alone: an in-memory tail (credential material) reaches
-    // renderers scrubbed, through the record's `LogRef` (E2).
+    // The culprit is this target, an input whose def failed, a declarer that
+    // names a missing dep, or a source file that did not evaluate. The full
+    // diagnostic is recorded once against it (the first writer wins), and a
+    // cheap marker that names it is propagated. If this target is not the
+    // culprit, it is skipped.
+    //
+    // The log is always kept, even when the output already streamed to the
+    // user's terminal. What streamed is recorded beside it, and each renderer
+    // decides what to show.
+    // Only the path is kept here. An in-memory tail (credential material)
+    // reaches renderers scrubbed, through the record's `LogRef`.
     let log = failure_slot_log(e).map(|l| l.without_memory());
     let outputs = failure_slot_out(e);
     let slot = downcast_chain_ref::<crate::engine::failure_slot::FailureSlot>(e);
     let fixes = slot.and_then(|s| s.fixes.clone());
     let sandbox = slot.and_then(|s| s.sandbox.clone());
-    // The run's slot the claim's diagnostic joins, and whether it is
-    // credential material's, which gets none (a lead decision: see
-    // `write_claim_for`).
+    // The claim's diagnostic goes into the slot of the run, except for
+    // credential material, which gets none (see `write_claim_for`).
     let slot_fill = slot.and_then(|s| s.fill_id.clone());
     let material = slot.is_some_and(|s| s.material);
-    // The run wrote nothing (RUN-19): its slot says so, or the failure
-    // another request recorded and this one surfaces.
+    // Whether the run wrote nothing to its log. Its slot says so, or the
+    // failure that another request recorded and this one surfaces.
     let wrote_nothing = match slot {
         Some(s) => s.wrote_nothing,
         None => downcast_chain_ref::<TargetFailure>(e).is_some_and(|f| f.wrote_nothing),
     };
     let streamed = crate::engine::failure_slot::RunStreamed::on(e);
-    // Walked before the claim, never under the failures lock (`dep_dag`
-    // stays a leaf). Skipped when another caller already holds the claim:
-    // this record would be dropped.
+    // The path is walked before the claim, because the walk locks `dep_dag`,
+    // which must never happen under the failures lock. It is not walked when
+    // another caller already holds the claim, because this record would be
+    // dropped.
     let unclaimed = rs.get_culprit_failure(&culprit).is_none();
     let path = if unclaimed {
         rs.culprit_path(&entry)
@@ -3492,12 +3452,13 @@ fn record_culprit_ref(
         Vec::new()
     };
     // A culprit that is not this target has no scope of its own to announce
-    // it (an input whose def failed, a declarer reached through a group or a
-    // transitive dep, a source file): the claim's winner announces it, so
-    // every live view sees the failure once. This target's own failure is
-    // announced by its caller (its scope's end, or `fail_unscoped`), except
-    // under a cache credential's fetch: that end is the fetch's, and the run
-    // announces the failure when a target of its own fails for it.
+    // it: an input whose def failed, a declarer reached through a group or a
+    // transitive dep, or a source file. The claim's winner announces it, so
+    // every live view sees the failure once.
+    // This target's own failure is announced by its caller (the end of its
+    // scope, or `fail_unscoped`), except under the fetch of a cache credential.
+    // That end belongs to the fetch, and the run announces the failure when one
+    // of its own targets fails for it.
     let fetch = rs.fetch_scope();
     let own = matches!(&culprit, Culprit::Target(c) if c == addr);
     let announce = (unclaimed && (fetch.is_some() || !own)).then(|| {
@@ -3507,8 +3468,8 @@ fn record_culprit_ref(
             entry.clone(),
         )
     });
-    // Compacted once, here, for the claim's winner only: the one choke point
-    // where a failure is scrubbed and bounded (D7b, I7).
+    // This is the one place where a recorded failure is scrubbed of secrets and
+    // limited in size. It happens once, for the claim's winner only.
     let record = unclaimed.then(|| {
         let mut record = culprit_record(rs, e, &culprit, &entry, &path);
         if let Some(fetch) = &fetch
@@ -3528,13 +3489,13 @@ fn record_culprit_ref(
             culprit: culprit.clone(),
             record: Arc::clone(r),
             fill_id: slot_fill,
-            // The package of the target that led into the file (the path
-            // ends there too, so it names no other).
+            // The package of the target that led into the file. The path ends
+            // at that target too, so it names no other package.
             packages: match &culprit {
                 Culprit::File(_) => vec![entry.package.as_str().to_owned()],
                 Culprit::Target(_) => Vec::new(),
             },
-            // The provider whose `get` evaluated the file (H-M3).
+            // The provider whose `get` evaluated the file.
             provider: match &culprit {
                 Culprit::File(_) => {
                     hcore::hmemoizer::innermost::<crate::engine::discovery::InProvider>(e)
@@ -3585,11 +3546,11 @@ fn record_culprit_ref(
     (UpstreamFailed { root: culprit }.into(), fresh)
 }
 
-/// The target whose own failure is why `credential` could not be fetched
-/// under `rs`, a remote cache credential's fetch: a tool, or what a tool
-/// needs, already kept by its own scope, or the target that produces the
-/// credential, kept here. `None` when the credential itself failed (its
-/// command, its session).
+/// The target whose failure is the reason that `credential` could not be
+/// fetched. `rs` is the fetch of a remote cache credential. The target is a
+/// tool, or something a tool needs, whose own scope already kept the failure.
+/// Or it is the target that produces the credential, whose failure is kept here.
+/// `None` when the credential itself failed (its command, its session).
 pub(crate) fn failed_target(
     rs: &RequestState,
     credential: &Addr,
@@ -3608,10 +3569,10 @@ pub(crate) fn failed_target(
     Some(culprit)
 }
 
-/// A target of the run fails for `root`: when `root` failed under a remote
-/// cache credential's fetch, its failure becomes the run's own here, once,
-/// however many targets fail for it. Nothing for any other root, whose
-/// failure is recorded already, nor under the fetch itself.
+/// Called when a target of the run fails for `root`. If `root` failed under the
+/// fetch of a remote cache credential, its failure becomes the run's own here,
+/// once, however many targets fail for it. Does nothing for any other root,
+/// whose failure is recorded already, and nothing under the fetch itself.
 fn promote_fetch_failure(rs: &RequestState, root: &Culprit) {
     let Some(kept) = rs.take_fetch_failure(root) else {
         return;
@@ -3623,17 +3584,17 @@ fn promote_fetch_failure(rs: &RequestState, root: &Culprit) {
     announce_culprit(rs, root, &failure.addr, kept.detail, &failure.path);
 }
 
-/// Whether to ask if `heph log` can read the recorded culprit `addr`'s log,
-/// for its `log:` row: not when its run wrote nothing (RUN-19), whose record
-/// then has no log and no `log_readable`, so no row points at a log with
-/// nothing in it. `heph log` may still find that run's empty log; the
-/// question is not asked, rather than answered "no" (`none kept`).
+/// Whether to ask if `heph log` can read the log of the recorded culprit
+/// `addr`, for its `log:` row. The answer is no when its run wrote nothing.
+/// The record then has no log and no `log_readable`, so no row points at an
+/// empty log. `heph log` may still find that empty log, so an answer of "no"
+/// (`none kept`) would be wrong.
 fn asks_log_readable(rs: &RequestState, addr: &Addr) -> bool {
     !rs.get_failure(addr).is_some_and(|f| f.wrote_nothing)
 }
 
-/// The revision that changed under the request, when `e` is that failure:
-/// on its chain, or on a failure another request recorded and surfaced.
+/// The revision that changed under the request, when `e` is that failure. It is
+/// on the chain of `e`, or on a failure that another request recorded.
 fn revision_changed(e: &anyhow::Error) -> Option<RevisionChangedError> {
     downcast_chain_ref::<RevisionChangedError>(e)
         .cloned()
@@ -3642,15 +3603,15 @@ fn revision_changed(e: &anyhow::Error) -> Option<RevisionChangedError> {
         })
 }
 
-/// A fresh claim's record into its culprit's failure slot, in the
-/// background, counted on `bg_pending` ([`failure_slot::write_claim`]).
+/// Writes the record of a fresh claim into the failure slot of its culprit, in
+/// the background, counted on `bg_pending` ([`failure_slot::write_claim`]).
 ///
-/// Not for credential material: a run whose outputs are material keeps no
-/// log on disk, and its record keeps none either (a lead decision). A
-/// material target that fails before it runs has no slot on the chain to
-/// say so and still gets a slot holding only `diagnostic.json`, already
-/// scrubbed. Not for a record another request surfaced (`surface_top`):
-/// that request wrote it.
+/// The caller makes no claim for credential material: a run whose outputs are
+/// material keeps no log on disk, and no record either. A material target that
+/// fails before it runs has no slot on the chain that says so. It still gets a
+/// slot, which holds only `diagnostic.json`, already scrubbed. The caller also
+/// makes no claim for a record that another request surfaced (`surface_top`),
+/// because that request wrote it.
 ///
 /// [`failure_slot::write_claim`]: crate::engine::failure_slot::write_claim
 pub(crate) fn write_claim_for(rs: &RequestState, claim: crate::engine::failure_slot::ClaimWrite) {
@@ -3660,15 +3621,15 @@ pub(crate) fn write_claim_for(rs: &RequestState, claim: crate::engine::failure_s
     crate::engine::failure_slot::write_claim(engine, rs.bg_pending(), claim);
 }
 
-/// [`FailureFate::Each`]: each culprit's members recorded against it, and a
-/// marker naming the lead `culprit` returned. Fresh when the lead's record
-/// was this call's.
+/// Handles [`FailureFate::Each`]: records the members of each culprit against
+/// it, and returns a marker that names `lead`. The second value is whether this
+/// call made the record of `lead`.
 ///
-/// A culprit with one member goes back through the chokepoint, which sees a
-/// strictly smaller error (a member, never this aggregate). One with several
-/// is recorded directly against the culprit, through its first member's
-/// entry, as an aggregate: classifying that aggregate again would ask
-/// [`failure_fate`] the question this call is answering.
+/// A culprit with one member goes back through [`classify_failure_fresh`], which
+/// sees a strictly smaller error: a member, never this aggregate. A culprit with
+/// several is recorded directly, as an aggregate, through the entry of its first
+/// member. To classify that aggregate again would ask [`failure_fate`] the
+/// question that this call answers.
 fn classify_each(
     rs: &RequestState,
     addr: &Addr,
@@ -3690,8 +3651,8 @@ fn classify_each(
     for (culprit, entry, mut errs) in by_culprit {
         let recorded = match errs.pop() {
             Some(sole) if errs.is_empty() => classify_failure_fresh(rs, addr, sole).1,
-            // A file says its evaluation error once, through its first
-            // member's entry (see `first_member`).
+            // The evaluation error of a file is reported once, through the
+            // entry of its first member (see `first_member`).
             Some(last) if matches!(culprit, Culprit::File(_)) => {
                 let first = errs.into_iter().next().unwrap_or(last);
                 record_culprit(rs, addr, first, culprit.clone(), entry).1
@@ -3708,11 +3669,11 @@ fn classify_each(
     (UpstreamFailed { root: lead }.into(), fresh)
 }
 
-/// The event that announces a culprit with no scope of its own, sent once by
-/// the claim's winner: a `FileFailed` for a source file that did not evaluate
-/// (a path never goes in an address field), else a synthetic
-/// `ResultStart`/`ResultEnd` pair for the culprit target, or only the
-/// `ResultEnd` when the target's own scope already opened.
+/// Announces a culprit that has no scope of its own. The claim's winner calls
+/// it once. A source file that did not evaluate gets a `FileFailed`, because a
+/// path never goes in an address field. A target gets a synthetic
+/// `ResultStart`/`ResultEnd` pair, or only the `ResultEnd` when its own scope
+/// already opened.
 fn announce_culprit(
     rs: &RequestState,
     culprit: &Culprit,
@@ -3722,7 +3683,7 @@ fn announce_culprit(
 ) {
     use crate::engine::event::BuildEventKind;
     let path = path.iter().map(Addr::format).collect();
-    // Announced by the claim's winner, after the claim: the record is there.
+    // The claim's winner announces after the claim, so the record is there.
     let record = rs
         .get_culprit_failure(culprit)
         .map(|f| Arc::clone(&f.record));
@@ -3738,12 +3699,12 @@ fn announce_culprit(
             failure: record.map(|r| Box::new((*r).clone())),
         }),
         Culprit::Target(addr) => {
-            // A culprit whose own scope already opened (its locked
-            // resolution is done: a target blamed for the `transitive` its
-            // consumer merged, after it built) has its row: a second
-            // `ResultStart` would reopen a row that already ended. Only
-            // the End, which a consumer that missed the failure (the JSON
-            // fold's culprit record) still needs.
+            // The culprit's own scope may already have opened, and its locked
+            // resolution is then done. An example is a target blamed, after it
+            // built, for the `transitive` that its consumer merged. A second
+            // `ResultStart` would reopen a row that already ended. So only the
+            // `ResultEnd` is sent, which a consumer that missed the failure
+            // still needs (the culprit record of the JSON output).
             let opened = rs
                 .data
                 .mem_locked_result
@@ -3765,14 +3726,16 @@ fn announce_culprit(
     }
 }
 
-/// A selection's walk failing on a source file that did not evaluate (a
-/// requested target's package probed during matcher resolution): recorded
-/// against the file (U2), through the same registry as every other culprit,
-/// so it is one failure however many requested targets the file holds, and
-/// the run reports it like any other. The record's address is the requested
-/// one that led into the file. Any other walk error, one from a matcher that
-/// names no address (a package pattern), and one from a walk of a package no
-/// named address is in, is returned unchanged.
+/// Blames a source file that did not evaluate for the failed walk of a
+/// selection, as when matcher resolution probes the package of a requested
+/// target. The failure is recorded against the file, in the same registry as
+/// every other culprit. So it is one failure, however many requested targets the
+/// file holds, and the run reports it like any other. The record's address is
+/// the requested one that led into the file.
+///
+/// Three errors are returned unchanged: any other walk error, an error from a
+/// matcher that names no address (a package pattern), and an error from the walk
+/// of a package that holds no named address.
 fn blame_walk_failure(rs: &RequestState, matcher: &Matcher, e: anyhow::Error) -> anyhow::Error {
     let Some(file) = downcast_chain_ref::<FileEvalFailed>(&e) else {
         return e;
@@ -3780,13 +3743,13 @@ fn blame_walk_failure(rs: &RequestState, matcher: &Matcher, e: anyhow::Error) ->
     if hplugin::error::is_cancelled(&e) {
         return e;
     }
-    // The package the walk was scanning: the broken file may be any file
-    // the provider read for it (e.g. one a BUILD file loads), anywhere in
-    // the tree. The
-    // file's own directory only when the walk did not say (a confirm's
-    // resolution, which names its target's package anyway).
-    // A scanned package no named address is in was walked for a package
-    // pattern: none of them led into the file.
+    // Use the package that the walk scanned. The broken file may be any file
+    // that the provider read for it (e.g. one a BUILD file loads), anywhere in
+    // the tree. Use the file's own directory only when the walk did not name
+    // its package, as in the resolution of a confirm, which names its target's
+    // package anyway.
+    // A scanned package that holds no named address was walked for a package
+    // pattern, so no named address led into the file.
     let (pkg, any) = match downcast_chain_ref::<crate::engine::discovery::WalkedPackage>(&e) {
         Some(w) => (w.package.as_str(), false),
         None => (
@@ -3800,14 +3763,14 @@ fn blame_walk_failure(rs: &RequestState, matcher: &Matcher, e: anyhow::Error) ->
     let Some(entry) = walk_entry(matcher, pkg, any) else {
         return e;
     };
-    // Named by the selection, so requested though its match never resolved:
-    // the record's path is `[entry]`.
+    // The selection names it, so it is requested, although its match never
+    // resolved. The record's path is then `[entry]`.
     rs.mark_requested(&entry);
     classify_failure_fresh(rs, &entry, e).0
 }
 
-/// The matcher's first named address in package `pkg`, else (when `any`)
-/// its first named address: what a failed walk of `pkg` was resolving for.
+/// The address that a failed walk of `pkg` was resolving: the first one the
+/// matcher names in package `pkg`, else (when `any`) the first one it names.
 fn walk_entry(matcher: &Matcher, pkg: &str, any: bool) -> Option<Addr> {
     let mut addrs = Vec::new();
     named_addrs(matcher, &mut addrs);
@@ -3818,7 +3781,8 @@ fn walk_entry(matcher: &Matcher, pkg: &str, any: bool) -> Option<Addr> {
         .map(|a| (*a).clone())
 }
 
-/// The addresses `m` selects by name, in its order. One it excludes is not.
+/// The addresses that `m` selects by name, in its order, without those it
+/// excludes.
 fn named_addrs<'m>(m: &'m Matcher, out: &mut Vec<&'m Addr>) {
     match m {
         Matcher::Addr(a) => out.push(a),
@@ -3832,9 +3796,9 @@ fn named_addrs<'m>(m: &'m Matcher, out: &mut Vec<&'m Addr>) {
     }
 }
 
-/// The address a collateral end names as `upstream_of` for `root`: the
-/// culprit target, or for a file the address that led into it (read from
-/// its record). A path never goes in an address field.
+/// The address that the end of a skipped target names as `upstream_of` for
+/// `root`. It is the culprit target, or for a file the address that led into it,
+/// read from its record. A path never goes in an address field.
 fn upstream_addr(rs: &RequestState, root: &Culprit) -> Option<String> {
     match root {
         Culprit::Target(addr) => Some(addr.format()),
@@ -3842,20 +3806,21 @@ fn upstream_addr(rs: &RequestState, root: &Culprit) -> Option<String> {
     }
 }
 
-/// The `error` an event carries for a culprit whose record rides it: the
-/// record's message, compacted and scrubbed (I7). `None` when it is empty.
+/// The `error` of an event that carries the culprit's record: the record's
+/// message, already compacted and scrubbed of secrets. `None` when it is empty.
 fn record_message(r: &hcore::failure::FailureRecord) -> Option<String> {
     let m = &r.diagnostic.message;
     (!m.trim().is_empty()).then(|| m.clone())
 }
 
-/// `addr`'s `ResultEnd`, for its result scope and for a failure
-/// [`Engine::fail_unscoped`] reports outside one: one builder, so the two
-/// cannot disagree on what a consumer learns. `upstream_of` is
-/// [`failure_fate`]'s root, never read off the error: the chain hides a
-/// marker behind the memoizer's shared wrapper (a `meta:` context over a
-/// dependency's failure) or inside an aggregation, and an end that missed it
-/// called collateral damage a root failure.
+/// The `ResultEnd` of `addr`, for its result scope and for a failure that
+/// [`Engine::fail_unscoped`] reports outside one. Both use this builder, so they
+/// cannot disagree on what a consumer learns.
+///
+/// `upstream_of` is the root that [`failure_fate`] found, and is never read from
+/// the error. The chain can hide a marker behind the memoizer's shared wrapper
+/// (a `meta:` context over a dependency's failure) or inside an aggregate. An
+/// end that missed the marker would report a skipped target as a root failure.
 fn result_end_event(
     rs: &RequestState,
     addr: &Addr,
@@ -3868,7 +3833,7 @@ fn result_end_event(
             d.upstream_of = None;
             let duplicate = matches!(blame, EndBlame::Duplicate { .. });
             let (upstream_file, path, record) = match blame {
-                // One that is withheld has no end.
+                // A withheld target gets no end.
                 EndBlame::Unknown | EndBlame::Withheld => (None, Vec::new(), None),
                 EndBlame::Duplicate { file } => (file, Vec::new(), None),
                 EndBlame::Skipped { of, file } => {
@@ -3883,10 +3848,11 @@ fn result_end_event(
             };
             let addr_str = addr.format();
             let cancelled = rs.end_is_cancelled(&addr_str, &d);
-            // The record is the culprit's box: a stop is no failure to box.
-            // It answers whether the log is readable as the end does, as
-            // `take_failures_with_logs_where` makes the exit's record answer:
-            // the box reads only the record (`log: none kept`).
+            // The culprit's box is drawn from the record, and a stop gets no box.
+            // The box reads only the record (`log: none kept`), so the record
+            // must say whether the log is readable, as the end does.
+            // `take_failures_with_logs_where` does the same for the record that
+            // is reported at exit.
             let failure = record.filter(|_| !cancelled).map(|r| {
                 let mut r = (*r).clone();
                 if log_readable.is_some() {
@@ -3894,9 +3860,10 @@ fn result_end_event(
                 }
                 Box::new(r)
             });
-            // A culprit's `error` is its record's message, the one its box
-            // leads with, compacted and scrubbed once (I7); any other end's
-            // was scrubbed when its detail was built (`for_event`).
+            // The `error` of a culprit is the message of its record, which its
+            // box starts with. It is already compacted and scrubbed of secrets.
+            // The message of any other end was scrubbed when its detail was
+            // built (`for_event`).
             let message = match failure.as_deref().map(record_message) {
                 Some(Some(m)) => m,
                 _ => d.message,
@@ -3916,9 +3883,9 @@ fn result_end_event(
                 path,
                 exit_status: d.exit_status,
                 exit_code: d.exit_code,
-                // Never the text (P13): the record names the log
-                // (`failure.log`), and a reader streams it from the slot.
-                // Kept on the wire, `None`, for an older reader.
+                // An event never carries the text of a log. The record names the
+                // log (`failure.log`), and a reader streams it from the slot.
+                // The field stays, as `None`, for older readers.
                 log_tail: None,
                 timed_out: d.timed_out,
                 cancelled,
@@ -3938,8 +3905,8 @@ pub(crate) fn never_built(addr: Addr) -> crate::engine::event::BuildEventKind {
     bare_end(addr, Some(why.to_owned()))
 }
 
-/// The `ResultEnd` of a target that did not fail: `not_built` says why there is
-/// nothing of it, if there is not.
+/// The `ResultEnd` of a target that did not fail. `not_built` gives the reason
+/// when the target has no result.
 pub(crate) fn bare_end(
     addr: Addr,
     not_built: Option<String>,
@@ -3962,47 +3929,48 @@ pub(crate) fn bare_end(
 }
 
 /// What a failed `ResultEnd` says about blame, decided by [`failure_fate`]
-/// when the scope fails (D1.e): a skipped end names its root and never a
-/// path; a culprit's own end carries its path from a requested target.
+/// when the scope fails. The end of a skipped target names its root and never a
+/// path. The end of a culprit carries its path from a requested target.
 #[derive(Debug, Default)]
 enum EndBlame {
-    /// Neither (a stop, a cycle, a request-shape error, or a success).
+    /// Neither skipped nor a culprit: a stop, a cycle, a request-shape error, or
+    /// a success.
     #[default]
     Unknown,
     /// Skipped because `of` failed: the culprit target, or the address that
     /// led into `file`, a source file that did not evaluate.
     Skipped { of: String, file: Option<String> },
-    /// Stopped while it waited for `of`, the target the stop ended. Apart
-    /// from [`Skipped`](Self::Skipped): nothing failed, and a requested group
-    /// gets no end for it ([`Engine::fail_unscoped`]).
+    /// Stopped while it waited for `of`, the target that the stop ended. It
+    /// differs from [`Skipped`](Self::Skipped): nothing failed, and a requested
+    /// group gets no end for it ([`Engine::fail_unscoped`]).
     Stopped { of: String },
-    /// This end is the culprit's: the shortest path from a requested target,
-    /// inclusive, and its record once the claim is decided
-    /// ([`with_record`](Self::with_record)): what the end carries as
-    /// `failure`.
+    /// This is the end of the culprit. `path` is the shortest path from a
+    /// requested target, both ends included. `record` is what the end carries as
+    /// `failure`. It is set once the claim is decided
+    /// ([`with_record`](Self::with_record)).
     Culprit {
         path: Vec<String>,
         record: Option<Arc<hplugin::error::FailureRecord>>,
     },
-    /// A culprit's own end that lost the claim (another end, a synthetic
-    /// pair or a `FileFailed` announced the culprit first): it closes the
-    /// row, flagged so no consumer boxes or counts it (D1.d). `file` is set
-    /// when the culprit is a source file `addr` itself lives in: the end
-    /// names it in `upstream_file`, so a consumer can tell the target was
-    /// skipped because of its own file.
+    /// The end of a culprit that lost the claim: another end, a synthetic pair
+    /// or a `FileFailed` announced the culprit first. This end closes the row,
+    /// and is flagged so that no consumer draws a box for it or counts it.
+    /// `file` is set when the culprit is the source file that `addr` itself
+    /// lives in. The end names it in `upstream_file`, so a consumer can tell
+    /// that the target was skipped because of its own file.
     Duplicate { file: Option<String> },
-    /// None yet ([`RequestState::withhold_end`]): it failed for a cycle met
-    /// under a query's look. The query skips its candidate for that and says
-    /// so; nobody's build failed, and whoever needs this target builds it
-    /// again. (A scope that is dropped is withheld too, as
-    /// [`ScopeEnd::Dropped`]: it has no failure to decide this by.)
+    /// There is no end yet ([`RequestState::withhold_end`]). The target failed
+    /// for a cycle met while a query looked at it. The query skips its candidate
+    /// for that and says so. No build failed, and whoever needs this target
+    /// builds it again. A scope that is dropped is withheld too, but as
+    /// [`ScopeEnd::Dropped`], because it has no failure to decide this by.
     Withheld,
 }
 
 impl EndBlame {
-    /// A culprit end with `addr`'s recorded failure attached, read once the
-    /// claim is decided (after `classify_failure_fresh`): the record the
-    /// end's `failure` carries. Every other end is returned unchanged.
+    /// Attaches the recorded failure of `addr` to a culprit's end, which carries
+    /// it as `failure`. Call it once the claim is decided, after
+    /// `classify_failure_fresh`. Every other end is returned unchanged.
     fn with_record(self, rs: &RequestState, addr: &Addr) -> Self {
         match self {
             Self::Culprit { path, record: None } => Self::Culprit {
@@ -4013,8 +3981,8 @@ impl EndBlame {
         }
     }
 
-    /// The end `fate` gives `addr`. Walks the request's `DepDag` for a
-    /// culprit's path: never call it holding the failures lock.
+    /// The end that `fate` gives `addr`. It walks the request's `DepDag` for a
+    /// culprit's path, so never call it while you hold the failures lock.
     fn of(rs: &RequestState, addr: &Addr, fate: &FailureFate<'_>) -> Self {
         match fate {
             FailureFate::Upstream(root) => match upstream_addr(rs, root) {
@@ -4032,8 +4000,8 @@ impl EndBlame {
                     file: culprit.file().map(str::to_owned),
                 }
             }
-            // A broken file reached through `addr` itself: the file's box is
-            // its `FileFailed`, announced by the claim's winner.
+            // A broken file reached through `addr` itself. The file's box comes
+            // from its `FileFailed`, which the claim's winner announces.
             FailureFate::Blame {
                 culprit: Culprit::File(file),
                 ..
@@ -4056,36 +4024,36 @@ impl EndBlame {
     }
 }
 
-/// What [`classify_failure`] does with an error, decided on a borrow so the
-/// end of a target's scope can ask too (whether to learn if its log can be
-/// read) without taking the error.
+/// What [`classify_failure`] does with an error. It is decided on a borrow, so
+/// the end of a target's scope can ask without taking the error, to learn
+/// whether it must ask if the log can be read.
 enum FailureFate<'a> {
-    /// Not a target's failure (a stop, a cycle, a request-shape error):
-    /// propagated unchanged, never recorded.
+    /// Not a target's failure (a stop, a cycle, a request-shape error). It is
+    /// propagated unchanged and never recorded.
     Propagate,
-    /// An aggregate of nothing but stops: surfaced as a fresh
-    /// `CancelledError`, so a Ctrl-C during deps never reads as a failure of
-    /// this target.
+    /// An aggregate of only stops. It is surfaced as a fresh `CancelledError`,
+    /// so a Ctrl-C during deps never reads as a failure of this target.
     Cancelled,
-    /// A stop that ended another target this one waited for (the first, in
-    /// input order, of several): surfaced as a fresh `CancelledError` that
-    /// still names it.
+    /// A stop that ended another target this one waited for (of several, the
+    /// first in input order). It is surfaced as a fresh `CancelledError` that
+    /// still names that target.
     Stopped(&'a Addr),
-    /// Collateral: a fresh marker naming the root, never recorded.
+    /// This target is skipped for another failure. It is surfaced as a fresh
+    /// marker that names the root, and never recorded.
     Upstream(Culprit),
     /// A request-shape error aggregated with its identical siblings,
     /// surfaced alone.
     Shell(&'a ShellNeedsSingleTarget),
-    /// A culprit's failure: recorded against `culprit`, with `entry` as the
-    /// record's address (the culprit target, or for a file the address that
-    /// led into it). This target's own when `culprit` is `Target(addr)`;
-    /// otherwise this target is skipped.
+    /// A culprit's failure, recorded against `culprit`. `entry` is the record's
+    /// address: the culprit target, or for a file the address that led into it.
+    /// The failure is this target's own when `culprit` is `Target(addr)`.
+    /// Otherwise this target is skipped.
     Blame { culprit: Culprit, entry: Addr },
-    /// An expansion's failures (D1.f) blaming several culprits: each member
-    /// is recorded against its own, those sharing one together. `culprit`
-    /// and `entry` are the lead's, which this target's end reads as it
-    /// would a `Blame`'s: this target's own when one member blames it, else
-    /// the first member's.
+    /// The failures of an expansion that blame several culprits. Each member is
+    /// recorded against its own culprit, and members that share one are recorded
+    /// together. `culprit` and `entry` belong to the lead, and this target's end
+    /// reads them as those of a `Blame`. The lead is this target when a member
+    /// blames it, else the culprit of the first member.
     Each {
         members: &'a MultiError,
         culprit: Culprit,
@@ -4104,9 +4072,9 @@ impl FailureFate<'_> {
     }
 }
 
-/// The members of an aggregate that are failures: neither a stop (a
-/// sibling `--fail-fast` or the user stopped, never a culprit; U39) nor an
-/// already-recorded marker.
+/// The members of an aggregate that are failures still to record. A marker is
+/// recorded already. A stop is never a culprit: it is a sibling that
+/// `--fail-fast` or the user stopped.
 fn unrecorded(multi: &MultiError) -> impl Iterator<Item = &anyhow::Error> {
     failed(multi).filter(|inner| downcast_chain_ref::<UpstreamFailed>(inner).is_none())
 }
@@ -4119,10 +4087,11 @@ fn failed(multi: &MultiError) -> impl Iterator<Item = &anyhow::Error> {
         .filter(|inner| !hplugin::error::is_cancelled(inner))
 }
 
-/// `e` without the stops of the aggregate it is (U39): the one failure left
-/// as itself, else an aggregate of those left. `e` unchanged when it is not
-/// a bare aggregate (a context over one would be lost by value), or holds
-/// no stop, or nothing else.
+/// `e` without the stops among its members, because a stop is not a failure to
+/// report. One failure left is returned as itself, several as an aggregate. `e`
+/// is returned unchanged when it holds no stop, or only stops. It is also
+/// unchanged when it is not a bare aggregate, because taking the members out
+/// would lose the context over them.
 fn without_stops(e: anyhow::Error) -> anyhow::Error {
     let Some(multi) = e.downcast_ref::<MultiError>() else {
         return e;
@@ -4154,30 +4123,35 @@ fn without_stops(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// The culprit of a failure that is not a marker, a stop or a request
-/// error (D1.c rules 4–6), and the address its record carries.
+/// The culprit of a failure that is not a marker, a stop or a request error,
+/// and the address its record carries.
 ///
 /// Walks every frame of the chain, outermost first, through the memoizer's
-/// shared wrappers ([`hcore::hmemoizer::frames`]; an aggregate's members are
-/// not entered), and keeps the innermost frame of each kind:
-/// - a [`MissingDep`] blames its declarer;
-/// - else the innermost [`InputDefFailed`] input, or `get spec:` /
-///   `get_def:` [`StageFrame`] address, is the target whose own spec or def
-///   raised the error — or, when a [`FileEvalFailed`] is on the chain, that
-///   file, entered through it; a credential whose `present` names what it
-///   does not have ([`PresentDefect`](crate::engine::credential::PresentDefect))
-///   counts as such a frame: its declaration's defect, not its consumer's;
-///   so does the credential whose source closes a credential loop
-///   ([`CredentialLoop`](crate::engine::credential::CredentialLoop)), and
-///   a credential's producer target whose run failed
-///   ([`ProducerRunFailed`](crate::engine::credential::ProducerRunFailed)):
-///   its exit is its own, as a failing dependency's is, never its consumer's;
-/// - else the error is `addr`'s own (or its file's, for a requested target
-///   in a source file that did not evaluate).
+/// shared wrappers ([`hcore::hmemoizer::frames`]). It does not enter the members
+/// of an aggregate. It keeps the innermost frame of each kind, then decides in
+/// this order:
+/// 1. A [`MissingDep`] blames its declarer.
+/// 2. Else the innermost frame that names a target blames that target. When a
+///    [`FileEvalFailed`] is on the chain, it blames that file instead, entered
+///    through the target.
+/// 3. Else the error belongs to `addr`, or to its file when `addr` is a requested
+///    target in a source file that did not evaluate.
 ///
-/// Only the spec and def boundaries name whose error it is: `link`, `meta`,
-/// `execute` and `run` frames are added by the target doing the work, over
-/// errors that may be an input's, which the frames above already name.
+/// These frames name a target:
+/// - An [`InputDefFailed`], or a `get spec:` or `get_def:` [`StageFrame`]: the
+///   target whose own spec or def raised the error.
+/// - A [`PresentDefect`](crate::engine::credential::PresentDefect): a credential
+///   whose `present` names something it does not have. The defect is in its
+///   declaration, not in its consumer.
+/// - A [`CredentialLoop`](crate::engine::credential::CredentialLoop): the
+///   credential whose source closes the loop.
+/// - A [`ProducerRunFailed`](crate::engine::credential::ProducerRunFailed): the
+///   target that produces a credential and whose run failed. Like the failure of
+///   a dependency, it is never blamed on the consumer.
+///
+/// Of the stage frames, only the spec and def ones name whose error it is. The
+/// target doing the work adds the `link`, `meta`, `execute` and `run` frames,
+/// over errors that may belong to an input. The frames above already name it.
 fn blame(addr: &Addr, e: &anyhow::Error) -> (Culprit, Addr) {
     let ChainBlame {
         missing,
@@ -4194,8 +4168,8 @@ fn blame(addr: &Addr, e: &anyhow::Error) -> (Culprit, Addr) {
     }
 }
 
-/// What the frames of a failure say about whose it is, innermost of each
-/// kind: the walk [`blame`] decides from.
+/// What the frames of a failure say about whose it is: the innermost frame of
+/// each kind. [`blame`] decides from it.
 struct ChainBlame<'a> {
     missing: Option<&'a MissingDep>,
     frame: Option<&'a Addr>,
@@ -4236,17 +4210,17 @@ fn chain_blame(e: &anyhow::Error) -> ChainBlame<'_> {
     out
 }
 
-/// The culprit [`blame`] gives `e` when its chain names one: a missing
-/// dep's declarer, a file that did not evaluate, or the innermost target
-/// whose spec or def raised it. `None` for an error that names no target,
-/// which [`blame`] puts on the target that hit it.
+/// The culprit that [`blame`] gives `e` when its chain names one: the declarer
+/// of a missing dep, a file that did not evaluate, or the innermost target that
+/// a frame names. `None` for an error that names no culprit, which [`blame`]
+/// puts on the target that hit it.
 pub fn culprit_on_chain(e: &anyhow::Error) -> Option<Culprit> {
     named_culprit(e).0
 }
 
-/// [`culprit_on_chain`], with the target the failure was entered through
-/// when the chain names one: the declarer of a missing dep, else the
-/// innermost spec or def frame.
+/// [`culprit_on_chain`], with the target that the failure was entered through
+/// when the chain names one: the declarer of a missing dep, else the innermost
+/// target that a frame names.
 fn named_culprit(e: &anyhow::Error) -> (Option<Culprit>, Option<&Addr>) {
     let ChainBlame {
         missing,
@@ -4263,9 +4237,9 @@ fn named_culprit(e: &anyhow::Error) -> (Option<Culprit>, Option<&Addr>) {
 }
 
 fn failure_fate<'a>(addr: &Addr, e: &'a anyhow::Error) -> FailureFate<'a> {
-    // Cancellation (every member a cancel, U39): never recorded. On the
-    // chain, propagated unchanged; an aggregate of nothing but stops, a
-    // fresh `CancelledError`.
+    // A stop is never recorded. An aggregate is a stop only when every member
+    // is one, and it then becomes a fresh `CancelledError`. A stop on the chain
+    // itself is propagated unchanged.
     if hplugin::error::is_cancelled(e) {
         if let Some(at) = hcore::hmemoizer::find::<StoppedAt>(e)
             && at.addr != *addr
@@ -4281,38 +4255,38 @@ fn failure_fate<'a>(addr: &Addr, e: &'a anyhow::Error) -> FailureFate<'a> {
         };
     }
 
-    // Cyclic dependency: a structural error detected at potentially many nodes
-    // of the cycle, not a single target's own work failing. Propagate unchanged
-    // so the cycle surfaces directly to the caller (and never gets masked behind
-    // an `UpstreamFailed` marker or duplicated into the failure registry).
-    // The requested target it reaches records it once ([`top_cycle`]).
-    // Looked for through the walker, so a cycle that rides one member of an
-    // aggregate (keep-going, beside another failing input) is found too:
-    // regrouping that aggregate into culprits would record the cycle as a
-    // target's failure, or drop it.
+    // A dependency cycle is an error of the graph, which many targets of the
+    // cycle can detect. It is not the failed work of one target. Propagate it
+    // unchanged, so that the caller sees it directly. It must not be hidden
+    // behind an `UpstreamFailed` marker or recorded several times. The requested
+    // target that it reaches records it once ([`top_cycle`]).
+    //
+    // `find` also enters the members of an aggregate, as when a keep-going run
+    // meets the cycle beside another failing input. To regroup that aggregate
+    // into culprits would record the cycle as a target's failure, or drop it.
     if hcore::hmemoizer::find::<CycleError>(e).is_some() {
         return FailureFate::Propagate;
     }
 
-    // "This hash-only request may not build" is a property of the request, not a
-    // failure of the target. Nothing is wrong with the dep; we simply declined to
-    // build it. Propagate unchanged so the caller can recognise it — the fixpoint
-    // recompute treats it as "skip", and the in_place write-back guard needs to
-    // say "could not confirm", not "dependency failed".
+    // A hash-only request may not build. That is a property of the request, not a
+    // failure of the target, and nothing is wrong with the dep. Propagate the
+    // error unchanged so that the caller can recognise it. The fixpoint recompute
+    // skips on it, and the guard of the `in_place` write-back must say "could not
+    // confirm", not "dependency failed".
     if downcast_chain_ref::<HashUnknownError>(e).is_some() {
         return FailureFate::Propagate;
     }
 
     // "--shell needs one target" is a property of the request, not a failure of
-    // the target that raised it — nothing ran. Propagate unchanged so a group
-    // nested inside a single-member group doesn't record the user's own input
-    // error as a failed target and render a failure box for something that never
-    // executed.
+    // the target that raised it, because nothing ran. Propagate it unchanged.
+    // Otherwise a group nested in a single-member group would record the user's
+    // input error as a failed target, and a failure box would be drawn for
+    // something that never ran.
     if downcast_chain_ref::<ShellNeedsSingleTarget>(e).is_some() {
         return FailureFate::Propagate;
     }
 
-    // Already a collateral marker: reuse the existing root, do not record.
+    // Already a marker: reuse its root and record nothing.
     if let Some(uf) = downcast_chain_ref::<UpstreamFailed>(e) {
         return FailureFate::Upstream(uf.root.clone());
     }
@@ -4320,34 +4294,33 @@ fn failure_fate<'a>(addr: &Addr, e: &'a anyhow::Error) -> FailureFate<'a> {
     // Aggregation of child failures.
     if let Some(multi) = downcast_chain_ref::<MultiError>(e) {
         // A request-shape error aggregated with `fail_fast = false` is still a
-        // request error, not this target's failure. Surface it alone: every
-        // sibling raised the identical one.
+        // request error, not this target's failure. Surface it alone, because
+        // every sibling raised the same one.
         for inner in &multi.0 {
             if let Some(shell) = downcast_chain_ref::<ShellNeedsSingleTarget>(inner) {
                 return FailureFate::Shell(shell);
             }
         }
-        // A stop beside a failure (a sibling `--fail-fast` stopped) is no
-        // culprit and no failure (U39): every rule below reads the members
-        // that failed. An aggregate of nothing but stops was a cancel above.
+        // A stop beside a failure, such as a sibling that `--fail-fast` stopped,
+        // is no culprit and no failure. So every rule below reads only the
+        // members that failed. An aggregate of only stops returned above.
         //
-        // Every failed child already a recorded marker: the real causes live
-        // in the registry downstream, so collapse to a cheap marker naming
-        // one.
+        // When every failed member is already a marker, the real causes are in
+        // the registry, so return a cheap marker that names the first one.
         let markers: Option<Vec<&Culprit>> = failed(multi)
             .map(|inner| downcast_chain_ref::<UpstreamFailed>(inner).map(|u| &u.root))
             .collect();
         if let Some(first) = markers.and_then(|m| m.first().copied().cloned()) {
             return FailureFate::Upstream(first);
         }
-        // Unrecorded causes (an input's def failing in `link`/`meta`, which
-        // never passes through its `result_addr`): when every one of them
-        // blames the same culprit, that culprit, entered through the first
-        // member's entry; otherwise the aggregation is recorded against this
-        // target, so no broken input is lost. Culprits alone are compared:
-        // one broken file reached through two of its targets is one culprit
-        // with two entries, and comparing entries too sent it to `Each`,
-        // whose regrouping met the same aggregate again.
+        // Some causes are not recorded yet, such as an input whose def fails in
+        // `link` or `meta`, which never passes through its `result_addr`. When
+        // all of them blame the same culprit, blame that culprit, entered
+        // through the first member's entry.
+        // Compare only the culprits. One broken file reached through two of its
+        // targets is one culprit with two entries. If the entries were compared
+        // too, it would go to `Each`, whose regrouping meets the same aggregate
+        // again.
         let mut blamed = unrecorded(multi).map(|inner| blame(addr, inner));
         if let Some(first) = blamed.next()
             && blamed.all(|(culprit, _)| culprit == first.0)
@@ -4355,9 +4328,10 @@ fn failure_fate<'a>(addr: &Addr, e: &'a anyhow::Error) -> FailureFate<'a> {
             let (culprit, entry) = first;
             return FailureFate::Blame { culprit, entry };
         }
-        // An expansion's members are shared (D1.f), so each can be recorded
-        // against its own culprit; the lead is this target when one of them
-        // blames it.
+        // The members of an expansion are shared errors, so each can be recorded
+        // against its own culprit. The lead is this target when one of them
+        // blames it. An aggregate whose members are not shared is recorded
+        // against this target, so that no broken input is lost.
         if unrecorded(multi).all(hcore::hmemoizer::is_shared) {
             let mut blamed = unrecorded(multi).map(|inner| blame(addr, inner));
             if let Some(first) = blamed.next() {
@@ -4382,9 +4356,9 @@ fn failure_fate<'a>(addr: &Addr, e: &'a anyhow::Error) -> FailureFate<'a> {
     FailureFate::Blame { culprit, entry }
 }
 
-/// `ResultEnd`'s `left_behind`: what the failure slot holds, plus whether the
-/// log can be read when that was asked. The log's path is kept whether or not
-/// the output streamed: a streamed box points at it (D6.1).
+/// The `left_behind` of a `ResultEnd`: what the failure slot holds, and whether
+/// the log can be read, when that was asked. The path of the log is kept even
+/// when the output streamed, because the box of a streamed failure points at it.
 fn left_behind(
     slot: Option<hcore::events::LeftBehindData>,
     log_readable: Option<bool>,
@@ -4397,9 +4371,10 @@ fn left_behind(
     Some(Box::new(left))
 }
 
-/// The log `execute` kept for this failure: its [`FailureSlot`] on the chain,
-/// put there once per run however many callers classify it. The driver's own
-/// `Log` artifact is never read here — the slot is the copy.
+/// The log that `execute` kept for this failure. It comes from the
+/// [`FailureSlot`] on the chain, which is put there once per run, however many
+/// callers classify the failure. The driver's own `Log` artifact is never read
+/// here, because the slot holds a copy.
 ///
 /// [`FailureSlot`]: crate::engine::failure_slot::FailureSlot
 fn failure_slot_log(e: &anyhow::Error) -> Option<hplugin::error::FailureLog> {
@@ -4408,28 +4383,28 @@ fn failure_slot_log(e: &anyhow::Error) -> Option<hplugin::error::FailureLog> {
         .clone()
 }
 
-/// The `out/` of the failure slot `execute` filled for this failure, when the
-/// run's `failure_out` matches were kept there.
+/// The `out/` directory of the failure slot that `execute` filled for this
+/// failure, when the run's `failure_out` matches were kept there.
 fn failure_slot_out(e: &anyhow::Error) -> Option<std::path::PathBuf> {
     downcast_chain_ref::<crate::engine::failure_slot::FailureSlot>(e)?
         .out
         .clone()
 }
 
-/// A dependency cycle reaching a requested target's own frame (D8,
-/// GRAPH-07). [`failure_fate`] propagates a cycle through every frame of it
-/// unrecorded, so it is reported once: here, at the top, where the request
-/// meets it. Found through the walker, as [`failure_fate`] finds it: a cycle
-/// riding one member of an aggregate (beside another failing input) is
-/// still the requested target's to record. Not when the error is only a
-/// stop (U39): a cancel is never recorded.
+/// Whether `e` is a dependency cycle that reached the frame of a requested
+/// target. [`failure_fate`] propagates a cycle through every frame without
+/// recording it. So it is reported once, at the top, where the request meets it.
+/// A cycle in one member of an aggregate, beside another failing input, counts
+/// too, as in [`failure_fate`]. An error that is only a stop does not, because a
+/// stop is never recorded.
 fn top_cycle(is_top: bool, e: &anyhow::Error) -> bool {
     is_top && hcore::hmemoizer::find::<CycleError>(e).is_some() && !hplugin::error::is_cancelled(e)
 }
 
-/// Record a [`top_cycle`] as the requested target's own failure: the one
-/// root of the cycle the request reports, counted and boxed like any other.
-/// The caller announces it (the scope's end, or `fail_unscoped`'s pair).
+/// Records a [`top_cycle`] as the requested target's own failure. It is the one
+/// failure that the request reports for the cycle, counted and drawn like any
+/// other. The caller announces it (the scope's end, or the pair of
+/// `fail_unscoped`).
 fn record_cycle(rs: &RequestState, addr: &Addr, e: anyhow::Error) -> (anyhow::Error, bool) {
     record_culprit_ref(
         rs,
@@ -4440,12 +4415,12 @@ fn record_cycle(rs: &RequestState, addr: &Addr, e: anyhow::Error) -> (anyhow::Er
     )
 }
 
-/// The failure in `e` that carries the cycle, taken alone, so the cycle's
-/// record is the cycle: in an aggregate (the cycle beside another failing
-/// input), its siblings are other culprits' failures, recorded against
-/// them, or stops. The first one in walk order when the cycle rides
-/// several members (reached through two inputs), through nested and
-/// shared aggregates. `e` itself when no aggregate holds it.
+/// The failure in `e` that carries the cycle, without its siblings, so that the
+/// record describes only the cycle. In an aggregate, the siblings are stops, or
+/// failures recorded against other culprits. The walk also enters nested and
+/// shared aggregates. When several members carry the cycle, as when two inputs
+/// reach it, this is the first in walk order. When no aggregate holds the cycle,
+/// this is `e` itself.
 fn the_cycle(e: &anyhow::Error) -> &anyhow::Error {
     hcore::hmemoizer::walk(e, &mut |f| match f.downcast_ref::<CycleError>() {
         Some(_) => std::ops::ControlFlow::Break(f.level()),
@@ -4455,12 +4430,12 @@ fn the_cycle(e: &anyhow::Error) -> &anyhow::Error {
     .unwrap_or(e)
 }
 
-/// At the outermost `result_addr` frame (the directly-requested target, with no
-/// parent), replace the lightweight `UpstreamFailed` marker with a clone of the
-/// rich recorded `TargetFailure` so direct API/library consumers get the real
-/// root cause rather than "dependency failed". The CLI renders from the registry
-/// instead, so this is purely about the value returned to direct callers. No-op
-/// for inner frames and for non-marker errors (cancellation, cycles, …).
+/// Replaces an `UpstreamFailed` marker with a clone of the recorded
+/// `TargetFailure`, at the outermost `result_addr` frame (the requested target,
+/// which has no parent). A direct caller of the API then gets the root cause
+/// instead of "dependency failed". The CLI does not need this, because it renders
+/// from the registry. Does nothing for inner frames and for errors that are not
+/// markers, such as a stop or a cycle.
 pub(crate) fn surface_top(is_top: bool, rs: &RequestState, e: anyhow::Error) -> anyhow::Error {
     // A cycle in an aggregate is propagated as itself (see `failure_fate`),
     // so it is not a marker to swap for a recorded failure either.
@@ -4472,19 +4447,19 @@ pub(crate) fn surface_top(is_top: bool, rs: &RequestState, e: anyhow::Error) -> 
     if !is_marker {
         return e;
     }
-    // A requested target that failed first under a cache credential's fetch.
+    // The root may have failed first under the fetch of a cache credential.
     if let Some(uf) = downcast_chain_ref::<UpstreamFailed>(&e) {
         promote_fetch_failure(rs, &uf.root);
     }
-    // Prefer the rich failure for the marker's named root.
+    // Prefer the recorded failure of the root that the marker names.
     if let Some(tf) =
         downcast_chain_ref::<UpstreamFailed>(&e).and_then(|uf| rs.get_culprit_failure(&uf.root))
     {
         return anyhow::Error::new((*tf).clone());
     }
-    // Named root wasn't recorded (e.g. a link-time resolution aggregation whose
-    // causes were recorded against the individual deps). Surface the first
-    // recorded root cause — there is always at least one for a real failure.
+    // No recorded root is named, e.g. for an aggregate of link-time failures
+    // whose causes were recorded against the individual deps. Surface the first
+    // recorded root cause. A real failure always has at least one.
     if let Some(tf) = rs.first_failure() {
         return anyhow::Error::new((*tf).clone());
     }
@@ -4494,12 +4469,12 @@ pub(crate) fn surface_top(is_top: bool, rs: &RequestState, e: anyhow::Error) -> 
 impl Engine {
     /// Resolve a target's result.
     ///
-    /// Every dependency-graph edge recurses through here. With task-backed
-    /// request memoizers each level is its own spawned task, so per-poll
-    /// stack depth is O(1) in graph depth (the two deep-chain tests pin this
-    /// on an explicit 2 MiB stack); the only remaining inline recursion is
-    /// the transparent-group re-inline, whose boxed frames are small (its
-    /// own pinned test covers 300 levels).
+    /// Every edge of the dependency graph recurses through here. The request
+    /// memoizers run each level as its own spawned task, so the stack depth of a
+    /// poll does not grow with the depth of the graph. Two deep-chain tests check
+    /// this on an explicit 2 MiB stack. The only inline recursion is the one into
+    /// nested transparent groups. Its boxed frames are small, and a test covers
+    /// 300 levels.
     pub fn result_addr<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -4508,9 +4483,9 @@ impl Engine {
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a> {
         crate::engine::credential_flight::debug_assert_no_producer_flight("result_addr", addr);
-        // A dependency resolved by address is only keyed or counted: its
-        // bytes are fetched where they are read (`result_for`), on a miss
-        // only, so a consumer's cache hit fetches nothing.
+        // A dependency resolved by address is only keyed or counted. Its bytes
+        // are fetched where they are read (`result_for`), and only on a miss, so
+        // a consumer's cache hit fetches nothing.
         if rs.parent().is_some() {
             return self.result_addr_impl(rs, addr, outputs, opts, false);
         }
@@ -4518,11 +4493,11 @@ impl Engine {
     }
 
     /// [`result_addr_impl`](Self::result_addr_impl) for a caller that reads or
-    /// materializes the files it is handed, so they are readable when it gets
-    /// them: a plugin asset nothing fetched yet, `addr`'s own or one a
-    /// transparent group collects, is fetched here. What a request asked for
-    /// (one target, or each of a selection's) and what a consumer reads of a
-    /// dep ([`result_for`](Self::result_for)) both come through here.
+    /// materializes the files, so they are readable when it gets them. A plugin
+    /// asset that nothing fetched yet is fetched here, whether it is `addr`'s own
+    /// or one that a transparent group collects. Both the targets of a request
+    /// and what a consumer reads of a dep ([`result_for`](Self::result_for)) come
+    /// through here.
     fn result_readable<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -4537,27 +4512,28 @@ impl Engine {
                 .await?;
             use crate::engine::execute::{await_pending, pending_of};
             let pending = pending_of(res.artifacts.iter().chain(&res.support_artifacts));
-            // A dep's reader waits for its files, not the dep.
+            // The target that waits for the files is the reader, not the dep.
             let reader = rs.parent().unwrap_or(addr);
             let what = || format!("reading the outputs of {addr}");
             await_pending(&rs, reader, pending, what)
                 .await
                 .map_err(|e| match rs.parent() {
                     None => surface_top(true, &rs, classify_failure(&rs, addr, e)),
-                    // The consumer's failure: it records and classifies it.
+                    // It is the consumer's failure, which the consumer
+                    // classifies and records.
                     Some(_) => e,
                 })?;
             Ok(res)
         })
     }
 
-    /// A dep's result as a consumer referencing it as `r` reads it (D2): the
-    /// group `r` selects, or every group when it names none
-    /// ([`crate::engine::meta::matcher_for`]). The one entry point for every
-    /// consumer-side read (staging, approval, `${read://}`, the runner host,
-    /// the transparent merge), so what a consumer can take from a dep is what
-    /// its key record holds (K1). `r`'s filters are the caller's to apply.
-    /// Its files are readable: a plugin asset is fetched first.
+    /// A dep's result, as a consumer that references it as `r` reads it: the
+    /// group that `r` selects, or every group when it names none
+    /// ([`crate::engine::meta::matcher_for`]). Every read of a dep by a consumer
+    /// goes through here: staging, approval, `${read://}`, the runner host and
+    /// the transparent merge. So a consumer can take from a dep only what the
+    /// consumer's key holds. The caller applies the filters of `r`. The files are
+    /// readable, because a plugin asset is fetched first.
     pub(crate) fn result_for<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -4568,10 +4544,10 @@ impl Engine {
         self.result_readable(rs, &r.r#ref, outputs, opts, false)
     }
 
-    /// [`result_for`](Self::result_for), the plugin assets in it not fetched,
-    /// for the two callers that hand the files on rather than read them:
-    /// staging, which waits for all its inputs at once, and the transparent
-    /// merge, whose result's reader waits.
+    /// [`result_for`](Self::result_for) without fetching the plugin assets. It is
+    /// for the two callers that pass the files on instead of reading them.
+    /// Staging waits for all its inputs at once. For the transparent merge, the
+    /// reader of its result waits.
     pub(crate) fn result_for_unfetched<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -4583,10 +4559,10 @@ impl Engine {
     }
 
     /// [`result_for`](Self::result_for) for the member `r` of a group that a
-    /// selection matched without naming it, and asks no files of: `r`, and the
-    /// members of a nested group, are resolved as if the selection had matched
-    /// them itself. Each is found cached or built, and its files are not
-    /// fetched.
+    /// selection matched without naming it, when the selection needs no files.
+    /// `r`, and the members of a nested group, are resolved as if the selection
+    /// had matched them itself. Each is found in the cache or built, and its
+    /// files are not fetched.
     pub(crate) fn result_for_no_files<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -4597,20 +4573,21 @@ impl Engine {
         self.result_addr_impl(rs, &r.r#ref, outputs, opts, true)
     }
 
-    /// [`classify_failure`] for a failure `result_addr` meets outside the
-    /// result scope `inner_result_addr` opens: the def that never resolved,
-    /// a transparent group's own failure. Without a scope nothing announced
-    /// it, so every live view (the TUI's rows and Log tab, the CI line's
-    /// block, a session, a hook) missed a failure the end-of-run report then
-    /// printed. When it is this target's own and this call recorded it, it
-    /// gets the `ResultStart`/`ResultEnd` pair the scope would have emitted;
-    /// a failure another caller recorded first was announced by that caller.
+    /// [`classify_failure`] for a failure that `result_addr` meets outside the
+    /// result scope that `inner_result_addr` opens: a def that did not resolve,
+    /// or a transparent group's own failure. Without a scope, nothing else
+    /// announces it. Every live view (the TUI's rows and Log tab, the CI output,
+    /// a session, a hook) would then miss a failure that the final report prints.
     ///
-    /// A requested target (`is_top`) skipped because of another culprit (a
-    /// dependency's broken source file, a group member's failure) gets the
-    /// pair too, with the skipped end its scope would have had: every
-    /// requested target ends (D5). Only the top frame announces it, so a
-    /// dependency reached by many callers is not announced once per caller.
+    /// When the failure is this target's own and this call recorded it, it gets
+    /// the `ResultStart`/`ResultEnd` pair that the scope would have emitted. If
+    /// another caller recorded it first, that caller announced it.
+    ///
+    /// Every requested target must get an end. So a requested target (`is_top`)
+    /// that is skipped because of another culprit gets the pair too, with the end
+    /// of a skipped target. Examples are a dependency's broken source file and
+    /// the failure of a group member. Only the top frame announces it, so a
+    /// dependency that many callers reach is not announced once per caller.
     pub(crate) async fn fail_unscoped(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -4618,9 +4595,10 @@ impl Engine {
         e: anyhow::Error,
         is_top: bool,
     ) -> anyhow::Error {
-        // Announced here when it is this target's own failure. Any other
+        // This function announces only this target's own failure. For any other
         // culprit (an input whose def failed, a source file that did not
-        // evaluate) is announced by `classify_failure_fresh`'s winner.
+        // evaluate), the call to `classify_failure_fresh` that wins the claim
+        // announces it.
         prime_not_found(self, rs, addr, &e).await;
         let fate = failure_fate(addr, &e);
         let cycle = top_cycle(is_top, &e);
@@ -4667,36 +4645,37 @@ impl Engine {
         e
     }
 
-    /// For a [probe](RequestState::probe), which starts no build: succeeds once
-    /// `addr` is built in this request. One that somebody else is building is
-    /// waited for: that starts nothing, and to refuse it would leave the
-    /// answer to which of the two came first. If that build waits for the
-    /// probe in turn, it is the probe that is given up ([`hand_up`]).
+    /// For a [probe](RequestState::probe), which starts no build. It succeeds
+    /// once `addr` is built in this request. If somebody else is building `addr`,
+    /// it waits for that build. The wait starts nothing, and without it the
+    /// answer would depend on which of the two came first. If that build waits
+    /// for the probe in turn, the probe is given up ([`hand_up`]).
     ///
-    /// Anything else gives up the probe, and fails with a cycle, as what is
-    /// skipped for one: a build that failed too, for that is not the probe's
-    /// to tell. So does one that was asked for, but whose own definition is
-    /// still being resolved: nothing says yet that it is to be built, as a
-    /// query may resolve a definition only to look at it.
+    /// In every other case the probe is given up and fails with a cycle, so its
+    /// candidate is skipped as for a cycle:
+    /// - The build of `addr` failed. The probe does not report that failure.
+    /// - `addr` was requested, but its definition is still being resolved. That
+    ///   does not yet mean it will be built, because a query may resolve a
+    ///   definition only to look at it.
     async fn built_for_probe(&self, rs: &Arc<RequestState>, addr: &Addr) -> anyhow::Result<()> {
         let key = AddrKey(addr.clone());
         let is_built = || matches!(rs.data.mem_locked_result.peek(&key), Some(Ok(_)));
         if is_built() {
             return Ok(());
         }
-        // A group is not built itself: each member comes through here.
+        // A group itself is not built. Each of its members comes through here.
         if let Some(Ok(def)) = rs.data.mem_def.peek(&key)
             && def.target_def.transparent
         {
             return Ok(());
         }
-        // Once the probe is over nothing more is of use to it, so the table is
-        // walked once per build it waits for, and once to give up.
+        // Once the probe is over it needs nothing more. So the table is walked
+        // once per build that the probe waits for, and once to give up.
         if !rs.under_handed_look() {
             let results = &rs.data.mem_result;
-            // Whatever outputs it was asked for.
+            // Any build of `addr` counts, whatever outputs it was asked for.
             for key in results.in_flight_keys(|(of, ..)| *of == key) {
-                // However it ends: `is_built` says what came of it.
+                // The result does not matter here: `is_built` reads it below.
                 drop(results.join(&key).await);
             }
         }
@@ -4707,9 +4686,10 @@ impl Engine {
         Err(CycleError::through(addr.clone()).into())
     }
 
-    /// `no_files`: whether the hashes of `outputs` are enough, so no files are
+    /// `no_files` says that the hashes of `outputs` are enough, so no files are
     /// fetched. A transparent group passes it on to its members
-    /// ([`result_for_no_files`]). An output the target lacks stays an error.
+    /// ([`result_for_no_files`]). An output that the target does not have is
+    /// still an error.
     ///
     /// [`result_for_no_files`]: Self::result_for_no_files
     #[async_recursion]
@@ -4728,30 +4708,28 @@ impl Engine {
             return Err(refusal.into());
         }
 
-        // Stop the moment the request is cancelled (Ctrl-C). Every queued
-        // target in a batch enters here; bailing before spec/def resolution
-        // and execution means a cancelled build doesn't start new work — it
-        // just unwinds. In-flight targets that are already past this point are
-        // aborted by their driver's cancellation handling.
+        // Stop as soon as the request is cancelled (Ctrl-C). Every queued target
+        // of a batch enters here, so a cancelled build starts no new work. Targets
+        // already past this point are stopped by the cancellation handling of
+        // their driver.
         if rs.ctoken().is_cancelled() {
             return Err(CancelledError.into());
         }
         let _resolving = self.resolving(&rs).await?;
 
-        // Announce worker capacity once per request. Covers the single-target
-        // entry (`run` of one addr) that bypasses `Engine::result`; the once-guard
-        // makes the dep recursion below a no-op.
+        // Announce the worker capacity once per request. `run` of one address
+        // does not go through `Engine::result`, so it is announced here too. A
+        // guard makes every later call do nothing.
         rs.announce_request_config(self.max_workers, opts.no_scratch, || {
             self.pool_announcement()
         });
 
-        // Single-target entry (`run` of one addr, which bypasses `Engine::result`):
-        // claim the matched stream and emit the set-of-one as already-complete
-        // (no `~`). The once-guard keeps this silent for dep recursion and for
-        // result_addr calls under a batch `result` (which already claimed) — only
-        // a genuine top-level single addr wins the claim here.
+        // `run` of one address does not go through `Engine::result`. Claim the
+        // matched stream here, and emit the one address as an already complete
+        // set (no `~`). Only the first call wins the claim, so this does nothing
+        // for a dependency or under a batch `result`, which already claimed it.
         if rs.claim_matched_stream() {
-            // Where a failure's path starts (D1.e).
+            // The path of a failure starts at a requested target.
             rs.mark_requested(addr);
             rs.emit(crate::engine::event::BuildEventKind::Matched {
                 addrs: vec![addr.format()],
@@ -4759,36 +4737,39 @@ impl Engine {
             });
         }
 
-        // Directly-requested target (no parent) — the outermost frame. Used below
-        // to surface the rich recorded failure to the caller instead of the
+        // The outermost frame is that of the requested target, which has no
+        // parent. It returns the recorded failure to the caller instead of the
         // internal `UpstreamFailed` marker.
         let is_top = rs.parent().is_none();
-        // `--frozen` is a property of the run, not of one frame: the `copy`
-        // write-back fires on dependency frames too, and those resolve with
-        // `ResultOptions::default()`. Record it from the only frame that carries
-        // the user's options, before it resolves anything beneath it.
+        // `--frozen` is a property of the run, not of one frame. The `copy`
+        // write-back also happens on dependency frames, which resolve with
+        // `ResultOptions::default()`. So record it from the only frame that has
+        // the user's options, before that frame resolves anything else.
         if is_top {
             rs.set_frozen(opts.frozen);
         }
 
-        // Cycle check: fires for every caller (including those awaiting an in-flight future)
-        // before the memoizer blocks, preventing memoizer deadlocks on dependency cycles.
+        // Check for a cycle before the memoizer blocks, for every caller, also one
+        // that waits for a computation in flight. Without this, a dependency cycle
+        // deadlocks in the memoizer.
         rs.track_build(addr).map_err(anyhow::Error::new)?;
         if rs.probing() {
             Box::pin(self.built_for_probe(&rs, addr)).await?;
         }
 
-        // Set addr as parent so all sub-calls carry the right context for cycle detection.
-        // Done outside the memoizer so context setup isn't buried in the deduplication boundary.
+        // Set `addr` as the parent, so that the cycle check of every call below
+        // knows which target made the call.
         let rs = rs.for_build(addr.clone(), self.has_credentialed_cache());
 
-        // Transparent targets (groups) never execute — inline their deps' results.
-        // Handled before the memoizer: nothing to deduplicate for groups, and calling
-        // result_addr recursively here is safe because #[async_recursion] boxes the future,
-        // breaking the Send inference cycle that would occur inside the memoizer closure.
+        // Transparent targets (groups) never execute. Their result is the results
+        // of their deps. They are handled before the memoizer, because a group has
+        // no work to deduplicate. The recursive call to `result_addr` compiles here
+        // because `#[async_recursion]` boxes the future. Inside the memoizer closure
+        // it would make a cycle in the inference of `Send`.
         //
-        // Use _no_track: result_addr just updated `parent → addr` above and set parent=addr;
-        // calling tracked get_def would try to record addr→addr (spurious self-cycle).
+        // Use `get_def_no_track`: `addr` is already recorded as a dependency of its
+        // parent, and is now the parent itself. The tracked `get_def` would record
+        // `addr` as its own dependency, which is a false cycle.
         let def = match Arc::clone(&self).get_def_no_track(rs.clone(), addr).await {
             Ok(def) => def,
             Err(e) => {
@@ -4805,33 +4786,34 @@ impl Engine {
             };
             return self.transparent_result(rs, addr, &def, read).await;
         }
-        // Below the group's: there `outputs` says which members are read.
+        // This comes after the return for a group, because for a group `outputs`
+        // says which members are read.
         let outputs = match no_files && outputs.declared_by(&def.target_def) {
             true => OutputMatcher::None,
             false => outputs,
         };
 
-        // Sort Exact output names so distinct caller-side orderings of the same
-        // logical output set share one memoizer entry.
+        // Sort the `Exact` output names, so that callers that list the same outputs
+        // in another order share one memoizer entry.
         let mut key_outputs = outputs.clone();
         if let OutputMatcher::Exact(names) = &mut key_outputs {
             names.sort();
         }
-        // `is_top` is part of the key: the same target can be reached both
-        // top-level (is_top=true) and as a transparent-group member (is_top=false)
-        // in one request, and a shared cell would have baked whichever frame won
-        // the race into the result.
+        // `is_top` is part of the key, because one request can reach the same
+        // target both as a requested target and as the member of a transparent
+        // group. With a shared cell, the frame that came first would decide the
+        // result for both.
         //
-        // What made the two frames differ was the codegen tree write-back, and it
-        // no longer does: the write-back is is_top-independent and single-flights
-        // on its own per-addr key (`materialize_codegen`). The key is kept
-        // conservative rather than collapsed — the second variant hits the on-disk
-        // cache (keyed by hashin, not is_top) so it costs a re-filter, not a
-        // re-execute. Collapsing it is a separate simplification.
+        // The codegen write-back is not a reason for this. It does not depend on
+        // `is_top`, and runs once per address under its own key
+        // (`materialize_codegen`). Two cells cost little: the second frame hits the
+        // on-disk cache, which is keyed by hashin. So it filters the outputs again
+        // but does not execute again.
         let key = (AddrKey(addr.clone()), key_outputs, is_top);
         let opts = opts.clone();
-        // Filled only if this call creates the cell: the read the computation
-        // ran under, passed beside the memoized value rather than inside it.
+        // The read lock that the computation ran under. It is passed beside the
+        // memoized value, not inside it, and is filled only if this call creates
+        // the cell.
         let handoff = Handoff::default();
         let res = rs
             .memoized(&rs.data.mem_result, key, || {
@@ -4849,19 +4831,22 @@ impl Engine {
             .map_err(unwrap_arc_err);
 
         match res {
-            // The cell keeps the result unguarded; this caller's copy carries
-            // the read for as long as its artifacts live. See `GuardSlot`.
+            // The cell keeps the result without a read lock. This caller's copy
+            // holds the read lock for as long as its artifacts live. See
+            // `GuardSlot`.
             Ok(v) => {
                 let handed = handoff.lock().take();
                 v.claim(&self, &rs, handed).await.map_err(|e| {
-                    // A failed claim (the revision changed under a lapsed read,
-                    // a cancelled re-acquire) is this addr's failure, classified
-                    // like the computation's own.
+                    // A failed claim is this target's failure, and is classified
+                    // like a failure of the computation. Either the revision
+                    // changed while no read lock was held, or taking the lock
+                    // again was cancelled.
                     surface_top(is_top, &rs, classify_failure(&rs, addr, e))
                 })
             }
-            // The scope's end already announced it (an own failure's end:
-            // no root named, not a stop); the record makes it the run's.
+            // The end of the scope already announced the cycle as this target's
+            // own failure: it names no root and is not a stop. This call records
+            // it, so that the run reports it.
             Err(e) if top_cycle(is_top, &e) => {
                 Err(surface_top(is_top, &rs, record_cycle(&rs, addr, e).0))
             }
@@ -4871,49 +4856,42 @@ impl Engine {
 
     /// How many matched addrs may have a live top-level task at once.
     ///
-    /// `Engine::result` used to spawn one task per matched addr as fast as the
-    /// matcher yielded them, with only a cancellation check as a brake, and
-    /// `result_semaphore` is acquired *inside* `execute` — downstream of spec,
-    /// def, link, hashin and probe, and only on a miss. So nothing bounded the
-    /// resolve pipeline itself: a hundred thousand targets meant a hundred
-    /// thousand live boxed `#[async_recursion]` state machines, a hundred
-    /// thousand jobs queued against the blocking pool's `2 * cores` threads, and
-    /// a hundred thousand wakers in one global mutex — all before a single target
-    /// was known to need building.
+    /// Without this limit, nothing bounds the resolve pipeline. The resource pools
+    /// admit a target only inside `execute`, after spec, def, link, hashin and
+    /// probe, and only on a miss. A selection of a hundred thousand targets would
+    /// then have a hundred thousand live `#[async_recursion]` futures, as many
+    /// jobs queued for the `2 * cores` threads of the blocking pool, and as many
+    /// wakers behind one global mutex. All of that comes before heph knows whether
+    /// any target needs a build.
     ///
-    /// **Sized against what is downstream, not against the target count.** The
-    /// work a resolution actually does is bounded elsewhere and none of those
-    /// bounds scale past a few dozen: the sqlite read pool and pipe budget are
-    /// `max(2 * parallelism, 64)`, the blocking pool is `2 * cores` threads, and
-    /// the remote cache has its own per-cache request split. Admitting far past
-    /// them does not buy concurrency, it buys queue — which is the thing being
-    /// fixed. Eight times the execute width leaves ample margin for slow
-    /// resolutions not to idle the execute permits (`Engine::labels`, the
-    /// adjacent stream-consuming walk, bounds at `2 * cores`), while staying in
-    /// the neighbourhood of the machinery underneath.
+    /// **The limit follows the resources that a resolution uses, not the number
+    /// of targets.** Those have limits of their own, of a few dozen each: the
+    /// sqlite read pool and pipe budget are `max(2 * parallelism, 64)`, the
+    /// blocking pool has `2 * cores` threads, and the remote cache splits its
+    /// requests per cache. To admit far more than that only makes the queues
+    /// longer. Eight times `fan_out` is enough that slow resolutions do not leave
+    /// the execute slots idle. For comparison, `Engine::labels` runs `2 * cores`
+    /// at once.
     ///
-    /// Clamped at both ends: the floor keeps a small `--jobs` from serialising
-    /// resolution, and the ceiling keeps a large one from handing
-    /// `Semaphore::new` an absurd number.
+    /// The minimum keeps a low parallelism from resolving targets one at a time.
+    /// The maximum keeps a high one from giving `Semaphore::new` a huge number.
     ///
-    /// This does **not** make request memory `O(limit)`. `query`'s `seen` set,
-    /// the `ok` batch, the `mem_result` cells and the recursive dep fan-out are
-    /// all structurally `O(matched)` — and so is the peak flock-fd count when
-    /// outputs are asked for, since the batch is handed out with a read guard on
-    /// each artifact, so this bounds the rate of acquisition and not the count.
-    /// What it
-    /// bounds is live *task* state, blocking-queue depth, and waker churn.
+    /// This does **not** make the memory of a request `O(limit)`. The `seen` set
+    /// of `query`, the `ok` batch, the `mem_result` cells and the recursive
+    /// fan-out over deps are all `O(matched)`. So is the peak number of open lock
+    /// files when outputs are requested, because the batch holds a read guard on
+    /// each artifact. The limit bounds how fast they are opened, not how many are.
+    /// It does bound the live task state, the depth of the blocking queue and the
+    /// number of wakers.
     pub(crate) fn top_level_spawn_limit(fan_out: usize) -> usize {
         fan_out.saturating_mul(8).clamp(16, 2048)
     }
 
-    /// Fold one finished top-level task into the batch's outcome.
+    /// Adds one finished top-level task to the outcome of the batch.
     ///
-    /// Shared by the reap inside the admission loop and the final drain, because
-    /// the two must not diverge: fail-fast semantics, the treatment of
-    /// cancellation as stop-fallout rather than a failure, and "the first
-    /// failure wins" are all decided here, and a second copy would be a second
-    /// place for them to drift.
+    /// The admission loop and the final drain both use it, so that they follow
+    /// the same rules. It decides what fail-fast does, that a cancellation is not
+    /// a failure, and that the first failure wins.
     fn classify_joined(
         joined: Result<(Addr, anyhow::Result<Arc<EResult>>), tokio::task::JoinError>,
         fail_fast: bool,
@@ -4924,9 +4902,9 @@ impl Engine {
     ) {
         let (addr, res) = match joined {
             Ok(pair) => pair,
-            // A task panicked (we never abort them). Capture it, signal stop, and
-            // let the caller keep draining the rest — never propagate via `?`,
-            // which would drop the JoinSet.
+            // A task panicked (tasks are never aborted). Keep the error, signal a
+            // stop, and let the caller drain the rest. To return with `?` would
+            // drop the `JoinSet`.
             Err(join_err) => {
                 if fatal.is_none() {
                     *fatal = Some(anyhow::Error::new(join_err).context("result task panicked"));
@@ -4938,16 +4916,17 @@ impl Engine {
         match res {
             Ok(v) => ok.push((addr, v)),
             Err(e) if hplugin::error::is_cancelled(&e) => {
-                // Cancellation is stop-fallout, not a genuine failure: the token
-                // is cancelled, so we surface a single `CancelledError` after
-                // draining rather than recording it per-addr.
+                // A cancellation is a result of the stop, not a failure. The token
+                // is cancelled, so the caller returns one `CancelledError` after
+                // the drain, and nothing is recorded per address.
             }
             Err(e) => {
                 if !fail_fast {
                     errors.push((addr, e));
                 } else if fatal.is_none() {
-                    // Fail-fast: tell everything to stop, then wait for it.
-                    // Failures landing after we signalled don't override it.
+                    // Fail-fast: tell every target to stop. The caller waits for
+                    // them. A failure that arrives after this does not replace
+                    // this one.
                     *fatal = Some(e);
                     rs.stop_for_fail_fast();
                 }
@@ -4955,35 +4934,32 @@ impl Engine {
         }
     }
 
-    /// Resolve every addr a matcher selects, admitting a bounded number at a
-    /// time (see `top_level_spawn_limit`).
+    /// Resolves every address that a matcher selects, and admits a bounded number
+    /// at a time (see `top_level_spawn_limit`).
     ///
-    /// # Two invariants keep the admission bound deadlock-free
+    /// # Two rules keep the limit free of deadlocks
     ///
-    /// Neither is enforced by the type system, and breaking either one wedges a
-    /// build rather than slowing it, so they are written down here:
+    /// The type system enforces neither. A build that breaks one hangs.
     ///
-    /// 1. **This function is only ever called from the top of a request** —
-    ///    today `src/commands/run.rs` and the testkit harness, and nothing
-    ///    else. It must never be reached from inside a running resolution (a
-    ///    plugin entry point, a batch-within-a-batch): a permit holder that
-    ///    re-entered here would be waiting for a permit it can only release by
-    ///    finishing, which is a deadlock with no diagnostic. Every re-entrant
-    ///    path goes to [`Engine::result_addr`] instead — provider callbacks via
-    ///    `EngineProviderExecutor::result`, dep fan-out via `execute.rs`, and
-    ///    the transparent-group re-inline — and none of them take a permit.
+    /// 1. **Only the top of a request calls this function**: the `run` command
+    ///    and the test and benchmark harnesses. A running resolution, such as a
+    ///    plugin entry point or a batch inside a batch, must never reach it. A
+    ///    caller that holds a permit would then wait for another one, and can
+    ///    release its own only when it finishes. That is a deadlock without any
+    ///    message. Everything inside a resolution calls [`Engine::result_addr`]
+    ///    instead, and takes no permit: the callbacks of providers
+    ///    (`EngineProviderExecutor::result`), the fan-out over deps
+    ///    (`execute.rs`), and nested transparent groups.
     ///
-    /// 2. **The permit is taken around the *spawn*, never lower.** Gating
-    ///    `result_addr` (or `execute`) on the same semaphore would put a permit
-    ///    holder behind a permit request. `result_semaphore` is deliberately
-    ///    acquired inside `execute` instead, for the diamond-deadlock reason
-    ///    documented there.
+    /// 2. **The permit is taken around the spawn, never lower.** If `result_addr`
+    ///    or `execute` took a permit of the same semaphore, a permit holder would
+    ///    wait for a permit. The admission to the resource pools is separate. It
+    ///    happens inside `execute`, for the reason given there.
     ///
-    /// Together these give the property the bound relies on: **no holder of a
-    /// permit is ever waiting for one.** A matched addr that is also some other
-    /// target's dep does *not* wait for its own admission — `hmemoizer::Cell`
-    /// elects a driver per poll, so the parent computes it inline in its own
-    /// task, and the admission loop later hits the same memoized cell.
+    /// So **no holder of a permit ever waits for one.** A matched address that is
+    /// also a dep of another target does not wait for its own admission. The
+    /// parent drives the computation of the shared `hmemoizer::Cell` itself, and
+    /// the admission loop later finds the same memoized cell.
     pub async fn result(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -4992,24 +4968,22 @@ impl Engine {
         opts: &ResultOptions,
     ) -> anyhow::Result<BatchResult> {
         let mut opts = opts.clone();
-        // Refused once, before anything resolves, rather than once per matched
-        // target by `result_addr_impl`.
+        // Refuse once, before anything resolves. `result_addr_impl` would refuse
+        // once per matched target.
         if let Some(refusal) = shell_target_without_terminal(&rs) {
             return Err(refusal.into());
         }
-        // First leg of the one-target rule: a selection is many targets, so no
-        // target gets the terminal (see the transparent-group gate in
-        // `result_addr_impl` for the full rationale). Bare `--shell` has nothing
-        // to attach to once it is gone, so refuse it here — once, naming the
-        // selection — rather than letting every matched target hit the
-        // "non-interactive mode" guard below and tell a user sitting at a
-        // terminal that they are not on one.
+        // Only one target can have the terminal. A selection is many targets, so
+        // none of them gets it. (A transparent group follows the same rule.) A
+        // bare `--shell` then has no terminal to attach to. Refuse it here, once,
+        // and name the selection. Otherwise every matched target would fail the
+        // check in `result_addr_impl`, which tells a user at a terminal that heph
+        // is not in interactive mode.
         //
-        // `--shell=ADDR` is the answer to that refusal and is not caught by it:
-        // it names the one target that gets the terminal, so the selection is no
-        // longer ambiguous. Clearing `opts.interactive` is still right — the
-        // shell target's terminal rides on the request, and every *other*
-        // matched target must remain non-interactive.
+        // `--shell=ADDR` is not refused, because it names the one target that
+        // gets the terminal. Clearing `opts.interactive` is still right: the
+        // request carries the terminal of the shell target, and every other
+        // matched target must stay non-interactive.
         if !matches!(matcher, Matcher::Addr(_)) {
             if opts.shell && opts.interactive.is_some() {
                 return Err(ShellNeedsSingleTarget::Selection {
@@ -5019,12 +4993,12 @@ impl Engine {
             }
             opts.interactive = None;
         }
-        // One hold for the batch: a target resolved for one selected target is
-        // staged by another later on.
+        // Hold this once for the whole batch, because a target resolved for one
+        // selected target can be staged later by another.
         let _resolving = self.resolving(&rs).await?;
 
-        // Announce worker capacity up front so the client can paint a fixed
-        // worker-slot indicator before any execute lands.
+        // Announce the worker capacity first, so that the client can draw a fixed
+        // number of worker slots before any target executes.
         rs.announce_request_config(self.max_workers, opts.no_scratch, || {
             self.pool_announcement()
         });
@@ -5032,14 +5006,14 @@ impl Engine {
         let fail_fast = rs.fail_fast();
         let mut set: JoinSet<(Addr, anyhow::Result<Arc<EResult>>)> = JoinSet::new();
 
-        // Only the first/top-level `result` streams the matched set. Inner
-        // invocations sharing this request's data stay silent — re-emitting
-        // would inflate the client's matched count and trip `complete` early.
+        // Only the first `result` of a request streams the matched set. If another
+        // one emitted it too, the client's matched count would be too high and
+        // `complete` would come too early.
         let owns_matched = rs.claim_matched_stream();
 
-        // Advertise the matched line up front (provisional, empty set) so the
-        // client paints "~0" the instant the query starts, instead of waiting
-        // for the first match to stream — the matcher walk can take a while.
+        // Emit an empty, provisional set first, so that the client shows "~0" as
+        // soon as the query starts. The walk can take a while to find the first
+        // match.
         if owns_matched {
             rs.emit(crate::engine::event::BuildEventKind::Matched {
                 addrs: Vec::new(),
@@ -5047,62 +5021,59 @@ impl Engine {
             });
         }
 
-        // Before the walk resolves anything: the walk itself can reach a
-        // selected target as a dependency (a provider's `get` building through
-        // it to answer a label check), and that first touch is the one that
-        // decides force. See `Selection`.
+        // Do this before the walk resolves anything. The walk itself can reach a
+        // selected target as a dependency, as when a provider's `get` builds it to
+        // answer a label check. That first use decides whether the target is
+        // forced. See `Selection`.
         if opts.force || opts.no_scratch {
             self.install_selection(&rs, matcher, &opts).await;
         }
 
-        // First genuine (non-cancellation) failure — from the matcher walk below
-        // or from a target. We never leave either loop by `?`: returning drops
-        // the `JoinSet`, and the futures the spawned tasks were driving live in
-        // this request's memoizers, which the tasks hold an `Arc` back into. The
-        // un-polled future keeps that cycle alive, so `RequestStateData::drop`
-        // never runs: children are never signalled, and their sandboxes are never
-        // enqueued for cleanup. Instead the first failure *signals* every other
-        // target to stop (cancelling the request token broadcasts SIGINT to
-        // running children) and we keep draining until they have all stopped by
-        // themselves, then return this error.
+        // The first failure that is not a cancellation, from the walk below or
+        // from a target. It signals every other target to stop: cancelling the
+        // request token sends SIGINT to the running children. The drain then waits
+        // until they have all stopped, and this error is returned.
+        //
+        // Never leave either loop with `?`, because that drops the `JoinSet`. The
+        // futures that the tasks drive live in the memoizers of this request, and
+        // hold an `Arc` back to it. A future that nobody polls keeps that cycle
+        // alive, so `RequestStateData::drop` never runs. The children would get no
+        // signal, and their sandboxes would never be queued for cleanup.
         let mut fatal: Option<anyhow::Error> = None;
         let mut ok: Vec<(Addr, Arc<EResult>)> = vec![];
         let mut errors: Vec<(Addr, anyhow::Error)> = vec![];
 
-        // See `top_level_spawn_limit`. A finished task's result stays in the
-        // `JoinSet` until the drain below, but its future — the expensive part —
-        // is dropped on completion, so the permit and the state machine are
-        // released together.
+        // See `top_level_spawn_limit`. The result of a finished task stays in the
+        // `JoinSet` until it is joined. Its future, which is the expensive part, is
+        // dropped when the task ends, together with the permit.
         let spawn_limit = Arc::new(tokio::sync::Semaphore::new(Self::top_level_spawn_limit(
             self.fan_out,
         )));
 
-        // The walk runs in its own task feeding a bounded channel, rather than
-        // being driven inline by the admission loop below.
+        // The walk runs in its own task and feeds a bounded channel. The admission
+        // loop below does not drive it.
         //
-        // `query` is a lazy stream with no producer of its own: polled from the
-        // same loop that parks on `spawn_limit`, the whole walk — package
-        // enumeration, `provider.list` (whole-package Starlark evaluation),
-        // `probe_segments` — stops dead every time admission is full. That
-        // silently re-couples two things that used to overlap, and it can stop
-        // the walk *indefinitely*: a permit holder sitting in `gate_approval` is
-        // waiting on a human. The `Matched` stream is emitted from the walk, so
-        // the client's "done X / ~N" denominator would freeze with it, showing a
-        // stalled count and no reason for it.
+        // `query` is a lazy stream, which does nothing unless it is polled. If the
+        // loop that waits on `spawn_limit` polled it, the whole walk (package
+        // enumeration, `provider.list`, `probe_segments`) would stop whenever
+        // admission is full. It could stop without limit, because a permit holder
+        // in `gate_approval` waits for a person. The walk also emits the `Matched`
+        // events, so the total in the client's "done X / ~N" would freeze without
+        // a visible reason.
         //
-        // The channel is what keeps admission bounded regardless: the walk may
-        // run ahead, but only by its capacity.
+        // The channel still keeps the work bounded: the walk can run ahead only by
+        // the capacity of the channel.
         let (matched_tx, mut matched_rx) = tokio::sync::mpsc::channel::<anyhow::Result<Addr>>(
             Self::top_level_spawn_limit(self.fan_out),
         );
-        // `spawn_with_cycle_ctx`, not bare `tokio::spawn`: the walk calls
-        // `Memoizer::once` (packages, `probe_segments`, the `MatchShrug`
-        // spec/def resolutions), and without the parent frame those calls get no
-        // wait-for edge — a cycle running through them would hang instead of
-        // reporting `MemoizerCycleError`.
-        // The families the walk skipped (I2). Read once the walk has ended.
+        // How many families the walk skipped. Read once the walk has ended.
         let families_skipped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let first_family: Arc<parking_lot::Mutex<Option<Addr>>> = Arc::default();
+        // Use `spawn_with_cycle_ctx`, not `tokio::spawn`. The walk calls
+        // `Memoizer::once` (for packages, `probe_segments`, and the specs and defs
+        // that a `MatchShrug` needs). Without the parent frame, those calls get no
+        // wait-for edge, and a cycle through them would hang instead of failing
+        // with `MemoizerCycleError`.
         let walk = hcore::hmemoizer::spawn_with_cycle_ctx(
             enclose!((self => engine, rs, owns_matched, families_skipped, first_family) {
                 let matcher = matcher.clone();
@@ -5110,37 +5081,37 @@ impl Engine {
                 let confirm_limit = Self::top_level_spawn_limit(engine.fan_out);
                 async move {
                     let gaps = discovery.gaps().cloned();
-                    // A match selected on its listed labels comes out of the walk
-                    // unresolved. It is resolved here, many at once, on the real
-                    // request state — exactly as an addr-selected run
-                    // (`heph r //a //b`) resolves its targets, since every
-                    // survivor is a top-level target this request builds anyway.
-                    // What the walk's speculative state guards against is a
-                    // *rejected* candidate leaving edges in the shared graph,
-                    // and a listed reject is never resolved.
+                    // The walk does not resolve a match that it selected on its
+                    // listed labels. It is resolved here, many at once, on the
+                    // real request state, because this request builds every match
+                    // as a top-level target anyway. The walk itself uses a
+                    // speculative state, so that a rejected candidate leaves no
+                    // edges in the shared graph. A candidate rejected on its
+                    // listed labels is never resolved.
                     //
-                    // Confirmed *before* it is announced or admitted: a provider
-                    // may list a target it cannot resolve (go lists `test` in
-                    // every package and only `go list` knows whether there are
-                    // tests), and such a phantom must neither inflate the
-                    // matched denominator nor fail the run — whether a label or
-                    // a package (`//pkg/...`) selected it. Only an addr named
-                    // outright skips the check. Confirmed in submission order
-                    // (`FuturesOrdered`), so the admission order is still the
-                    // walk's order.
+                    // A match is confirmed before it is announced or admitted. A
+                    // provider may list a target that it cannot resolve. For
+                    // example, go lists `test` in every package, and only
+                    // `go list` knows whether there are tests. Such a target must
+                    // not count as matched and must not fail the run, whether a
+                    // label or a package (`//pkg/...`) selected it. Only an
+                    // address named by itself skips the check. `FuturesOrdered`
+                    // confirms in the order of the walk, so the admission order is
+                    // the walk's order too.
                     //
-                    // A family is skipped here, before the entrypoint check
-                    // (I2), and counted for the summary.
+                    // A family (a target with a required param) is skipped here,
+                    // before the entrypoint check, and counted for the summary.
                     //
-                    // A confirmation is a provider `get`, which can build (go's
-                    // runs `go list`), so it is drained like a spawned target:
-                    // however the walk stops, the confirmations already in
-                    // flight finish under their own power — the request is
-                    // cancelled by then — before this task ends, and `result`
-                    // waits for this task. Dropped mid-poll, a `get` would
-                    // never be told to stop, and its child process would skip
-                    // `interrupt_child`'s SIGINT/grace.
-                    // Boxed so `drop(addrs)` below really drops the walk.
+                    // A confirmation is a provider's `get`, which can build (go's
+                    // runs `go list`). So it is drained like a spawned target:
+                    // however the walk stops, the confirmations in flight finish
+                    // before this task ends, and `result` waits for this task. By
+                    // then the request is cancelled. A `get` that is dropped while
+                    // it runs is never told to stop, and its child process misses
+                    // the SIGINT and the grace period of `interrupt_child`.
+                    //
+                    // The stream is boxed so that `drop(addrs)` below really drops
+                    // the walk.
                     let mut addrs = Box::pin(Arc::clone(&engine).query_families(
                         rs.clone(),
                         &matcher,
@@ -5155,20 +5126,20 @@ impl Engine {
                         }
                         tokio::select! {
                             biased;
-                            // The consumer stopped enqueuing (cancelled, or a
-                            // fatal landed): stop walking rather than keep
-                            // evaluating packages.
+                            // The admission loop stopped, for a cancellation or a
+                            // failure, so stop evaluating packages.
                             () = matched_tx.closed() => break,
                             Some(confirmed) = confirming.next(), if !confirming.is_empty() => {
                                 let confirmed: anyhow::Result<crate::engine::query::Confirmed> =
                                     confirmed;
                                 match confirmed {
                                     Ok(crate::engine::query::Confirmed::Selected(addr)) => {
-                                        // Announce each match as it resolves so the
-                                        // client can render a provisional "done X /
-                                        // ~N" that grows while the matcher streams.
+                                        // Announce each match as it resolves, so
+                                        // that the client can show a provisional
+                                        // "done X / ~N" that grows during the walk.
                                         if owns_matched {
-                                            // Where a failure's path starts (D1.e).
+                                            // The path of a failure starts at a
+                                            // requested target.
                                             rs.mark_requested(&addr);
                                             rs.emit(crate::engine::event::BuildEventKind::Matched {
                                                 addrs: vec![addr.format()],
@@ -5218,23 +5189,25 @@ impl Engine {
                             }
                         }
                     }
-                    // The walk itself is dropped, not drained: see the note
-                    // where `result` waits for this task.
+                    // The walk itself is dropped, not drained. The comment where
+                    // `result` waits for this task says why.
                     drop(addrs);
                     while confirming.next().await.is_some() {}
                 }
             }),
         );
 
-        // Built once, not per matched addr: `cancelled()` boxes a future and
-        // registers a waker in a shared map, and it resolves at most once.
+        // Built once, not per matched address, because `cancelled()` boxes a future
+        // and registers a waker in a shared map. It resolves at most once.
         let mut cancelled = rs.ctoken().cancelled();
-        // Whether the loop ended because the walk did, rather than by breaking.
+        // Whether the loop ended because the walk did, and not by a `break`.
         let mut walk_finished = false;
-        // How many matched addrs were admitted: the selection's size once the
-        // walk finished, which an entrypoint's refusal names (R18).
+        // How many matched addresses were admitted. Once the walk has finished,
+        // this is the size of the selection. The error that refuses an entrypoint
+        // in a selection names it.
         let mut admitted = 0usize;
-        // A group asked for by name has its files, a matched one does not.
+        // A group that is requested by name gets its files. A group that a pattern
+        // matched does not.
         let mut named = Vec::new();
         named_addrs(matcher, &mut named);
         let named: rustc_hash::FxHashSet<&Addr> = named.into_iter().collect();
@@ -5245,39 +5218,35 @@ impl Engine {
             };
             let addr = match next {
                 Ok(addr) => addr,
-                // The matcher walk itself failed. Stop enqueuing, signal the
-                // already-spawned targets, and fall through to the drain. A
-                // broken source file is the file's failure, recorded as one.
+                // The walk itself failed. Admit nothing more, signal the targets
+                // that already run, and go on to the drain. If a source file is
+                // broken, the failure is recorded against that file.
                 Err(e) => {
                     fatal = Some(blame_walk_failure(&rs, matcher, e));
                     rs.ctoken().cancel();
                     break;
                 }
             };
-            // Stop enqueuing new targets once cancelled — don't keep draining
-            // the matcher and spawning work that would immediately bail.
+            // Admit no new target once the request is cancelled, because its task
+            // would return at once.
             if rs.ctoken().is_cancelled() {
                 break;
             }
-            // Admission control. Deadlock-free because a permit is only ever
-            // taken by a *top-level* spawn: dep fan-out is resolved inline
-            // inside the parent's task, and a memoizer cell is driven by
-            // whichever awaiter polls it — so a matched addr that is also some
-            // other target's dep is computed inside that parent and never waits
-            // here. No holder of a permit is waiting for one.
+            // This cannot deadlock, because only a top-level spawn takes a permit.
+            // The doc comment of this function has the full reason.
             //
-            // Raced against cancellation rather than only checked before it: a
-            // permit holder can be parked on something slow (a human at
-            // `gate_approval`, a wedged network pull), and Ctrl-C must not have
-            // to wait for it to finish before this loop stops.
+            // The wait also ends on a cancellation. A permit holder can wait on
+            // something slow, such as a person at `gate_approval` or a network
+            // download that hangs. Ctrl-C must stop this loop without waiting for
+            // it.
             let permit = tokio::select! {
                 biased;
                 () = &mut cancelled => break,
                 permit = Arc::clone(&spawn_limit).acquire_owned() => match permit {
                     Ok(permit) => permit,
-                    // Only possible if the semaphore were closed, and nothing
-                    // closes it — but treat it like the matcher failing rather
-                    // than unwrapping: stop enqueuing, drain what is running.
+                    // This happens only if the semaphore is closed, and nothing
+                    // closes it. Handle it like a failed walk instead of
+                    // unwrapping: admit nothing more, and drain what runs.
                     Err(e) => {
                         fatal = Some(anyhow::Error::new(e).context("acquiring a resolution slot"));
                         rs.ctoken().cancel();
@@ -5285,16 +5254,14 @@ impl Engine {
                     }
                 },
             };
-            // Reap whatever finished while we waited for that permit — a permit
-            // only frees when a task ends, so by here at least one is joinable.
+            // Collect the tasks that finished during the wait for the permit.
             //
-            // This is what keeps fail-fast working. Admission is now gated on
-            // completions, so the drain below cannot start until the last addr
-            // has been admitted; leaving classification entirely to it would
-            // mean a target that failed at t=0 no longer stops the batch, and
-            // every remaining target gets built before anyone notices. It also
-            // holds the `JoinSet` at roughly the in-flight count instead of one
-            // entry per matched addr.
+            // Fail-fast depends on this. The drain below starts only after the
+            // last address is admitted, and admission waits for tasks to finish.
+            // If only the drain looked at results, a target that fails first would
+            // not stop the batch, and every other target would be built. This also
+            // keeps the `JoinSet` near the number of tasks in flight, instead of
+            // one entry per matched address.
             while let Some(joined) = set.try_join_next() {
                 Self::classify_joined(joined, fail_fast, &rs, &mut ok, &mut errors, &mut fatal);
             }
@@ -5302,7 +5269,7 @@ impl Engine {
                 break;
             }
             admitted += 1;
-            // Forcing a group, which `no_scratch` implies, reads its files.
+            // A forced group reads its files, and `no_scratch` implies force.
             let no_files = outputs == OutputMatcher::None
                 && !opts.force
                 && !opts.no_scratch
@@ -5312,8 +5279,8 @@ impl Engine {
                 enclose!((self => engine, rs, opts, addr, outputs) async move {
                     // Released when this task ends, however it ends.
                     let _permit = permit;
-                    // An entrypoint is invoked on its own, never as one of a
-                    // selection — refused before any of it builds (I8).
+                    // An entrypoint is invoked on its own, never as part of a
+                    // selection. It is refused before any of it builds.
                     let r = match engine.refuse_entrypoint_in_selection(&rs, &addr).await {
                         Err(e)
                             if downcast_chain_ref::<crate::engine::invoke::EntrypointNotBuildable>(
@@ -5323,11 +5290,12 @@ impl Engine {
                         {
                             Err(e)
                         }
-                        // A def that does not resolve is not known to be an
-                        // entrypoint: the build reports it, as it does for a
-                        // single addr (`heph run`), and `result_addr` announces
-                        // it with a `ResultEnd` the live views show. Returned
-                        // from here, it reached only the end-of-run report.
+                        // If the def does not resolve, nobody knows whether the
+                        // target is an entrypoint. The build reports that failure,
+                        // as it does for a single address, and `result_addr`
+                        // announces it with a `ResultEnd` that the live views
+                        // show. An error returned from here would reach only the
+                        // final report.
                         Ok(()) | Err(_) => {
                             engine
                                 .result_readable(rs, &addr, outputs, &opts, no_files)
@@ -5338,43 +5306,31 @@ impl Engine {
                 }),
             );
         }
-        // Closing the channel is how the walk task learns, if it broke early
-        // (cancelled, or a fatal landed), that its answer is no longer wanted.
+        // The closed channel tells the walk task that its answer is not needed any
+        // more, when the loop above stopped early.
         drop(matched_rx);
         {
-            // Waited for either way, and it ends promptly. On an early break the
-            // request is already cancelled: the task drops its walk and only
-            // drains the match confirmations it has in flight, each a provider
-            // `get` that sees the cancellation — drained for the same reason as
-            // the `JoinSet` below, so the *enqueue* side of Ctrl-C stays
-            // immediate. On a finished walk this only collects a panic, so that
-            // one is not reported as a cleanly-complete empty set.
+            // Wait for the walk task in every case. It ends soon. After an early
+            // stop the request is cancelled, so the task drops its walk and only
+            // drains the confirmations in flight. Each is a provider's `get`, which
+            // sees the cancellation. After a finished walk, this only collects a
+            // panic, which would otherwise look like a complete, empty set.
             //
-            // Read this precisely: dropping the walk stops its consumer, not the
-            // discovery fan-out. `Engine::query` runs each package as its own
-            // task and a dropped `JoinHandle` detaches rather than cancels, so up
-            // to K whole-package Starlark evaluations that were already in
-            // flight run to completion after this returns. Ctrl-C therefore
-            // stops *scheduling* new package work, not the work already started.
+            // Dropping the walk does not stop the package evaluations that already
+            // run. `Engine::query` runs each package as its own task, and a dropped
+            // `JoinHandle` detaches the task instead of cancelling it. So Ctrl-C
+            // stops new package work, but the evaluations in flight run to their
+            // end after this function returns. Their number is at most the
+            // concurrency of the walk, because the future of each package checks
+            // the token before it starts anything new.
             //
-            // That is deliberate, and it is the cheaper side of the trade: a
-            // detached package task drives its `mem_probe` cell to completion, so
-            // the cell releases its future and the `Arc<RequestState>` inside it,
-            // and the ≤K whole-package evaluations already paid for land in the
-            // memoizer instead of being thrown away. The residue is bounded at K
-            // because `query`'s per-package futures short-circuit on a cancelled
-            // token before starting anything new.
-            //
-            // Detaching is no longer what *rescues* those cells, only what
-            // happens to them. Before #241 a cell nobody polled kept its future
-            // forever — an Arc cycle through the `RequestStateData` that owns the
-            // memoizer, so the request never deregistered — and running the tasks
-            // out was the only way to avoid it. `Memoizer::process` now registers
-            // an interest per frame, and the last one to go on an incomplete cell
-            // evicts it and drops its future (`hmemoizer::cancel_abandoned`). So
-            // aborting the package tasks would be *safe* today; detaching is kept
-            // because it is the better trade, not because the alternative leaks.
-            // The `JoinSet` drain below stands on its own reasoning, not on this.
+            // To detach these tasks is a choice. Their results go into the
+            // `mem_probe` cells of the memoizer, so the work is not lost. To abort
+            // them would also be safe: when the last frame that waits on an
+            // incomplete cell goes away, the memoizer evicts the cell and drops its
+            // future (`hmemoizer::cancel_abandoned`). A cell that kept its future
+            // would keep the request alive for ever, through an `Arc` cycle:
+            // https://github.com/hephbuild/heph/pull/241.
             if let Err(join_err) = walk.await
                 && fatal.is_none()
             {
@@ -5383,8 +5339,8 @@ impl Engine {
             }
         }
 
-        // Keep-going's counterpart of the failed walk's blame: a named package
-        // whose source file did not evaluate is the file's failure, not a gap.
+        // A keep-going walk does not fail, but records a gap. If a source file of a
+        // named package did not evaluate, that is the file's failure, not a gap.
         if walk_finished
             && fatal.is_none()
             && let Some(gaps) = opts.discovery.gaps()
@@ -5395,16 +5351,16 @@ impl Engine {
             errors.extend(blamed);
         }
 
-        // Matcher fully resolved: mark the matched set final (drops the `~`).
-        // Not on a failed walk — the set never became final, so claiming it did
-        // would paint a wrong denominator over an aborting run.
+        // The walk found every match, so mark the matched set as final, which
+        // removes the `~`. After a failed walk the set is not final, and the client
+        // would show a wrong total.
         if owns_matched && walk_finished && fatal.is_none() {
             rs.emit(crate::engine::event::BuildEventKind::Matched {
                 addrs: Vec::new(),
                 complete: true,
             });
         }
-        // The walk task has been joined: nothing adds to it now.
+        // The walk task has ended, so nothing adds to this count any more.
         let families_skipped = families_skipped.load(std::sync::atomic::Ordering::Relaxed);
         if owns_matched && families_skipped > 0 {
             rs.emit(crate::engine::event::BuildEventKind::FamiliesSkipped {
@@ -5415,8 +5371,8 @@ impl Engine {
         while let Some(joined) = set.join_next().await {
             Self::classify_joined(joined, fail_fast, &rs, &mut ok, &mut errors, &mut fatal);
         }
-        // Every target settled: the credentialed caches' turn-offs and skips,
-        // for the end-of-run summary (D28).
+        // Every target has ended. Report which caches with credentials were turned
+        // off or skipped, for the summary at the end of the run.
         if owns_matched {
             self.report_cache_credentials(&rs);
         }
@@ -5432,10 +5388,10 @@ impl Engine {
         if let Some(e) = fatal {
             return Err(e);
         }
-        // A cancelled token (Ctrl-C, or a signalled stop) aborts the whole build
-        // regardless of `fail_fast`: surface it so the caller reports an abort, not
-        // success. Genuine failures collected before the stop remain in the
-        // request's failure registry for rich rendering.
+        // A cancelled token (Ctrl-C, or another stop) ends the whole build,
+        // whatever `fail_fast` says. Return it, so that the caller does not report
+        // success. The failures from before the stop stay in the request's failure
+        // registry, where the renderers find them.
         if rs.ctoken().is_cancelled() {
             return Err(CancelledError.into());
         }
@@ -5448,22 +5404,23 @@ impl Engine {
         })
     }
 
-    /// Keep-going's counterpart of [`blame_walk_failure`] (U2, D5).
+    /// Does for a keep-going walk what [`blame_walk_failure`] does for a failed
+    /// one.
     ///
-    /// A selection that names its targets by address only (`//d:t1
-    /// //d:t2`), whose walk could not probe a named package because a source
-    /// file did not evaluate, recorded that package as a gap, and nothing in
-    /// it ran. Every named address there is the file's. The file is recorded
-    /// once, entered through the first of them, and announced as
-    /// `FileFailed`. Each address is matched and ends as a target of a broken
-    /// file does when it is built: a duplicate end naming the file. The
-    /// package is then accounted for, so its gap is withdrawn.
+    /// It applies to a selection that names its targets only by address (`//d:t1
+    /// //d:t2`). If a source file of a named package did not evaluate, the walk
+    /// recorded the package as a gap, and nothing in it ran. Every named address
+    /// in that package fails because of the file. The file is recorded once,
+    /// entered through the first of them, and announced as `FileFailed`. Each
+    /// address is reported as matched, and gets the same end as when it is built:
+    /// a duplicate end that names the file. The gap of the package is then
+    /// removed, because every named address in it is reported.
     ///
-    /// Any other gap is left as the walk recorded it, and so is every gap of
-    /// a selection that names a label or a package: what else the package
-    /// held is unknown. Returns each blamed address with its marker, for the
-    /// batch's errors. The probe is memoized, so this evaluates nothing the
-    /// walk did not.
+    /// Any other gap stays as the walk recorded it. So does every gap of a
+    /// selection that names a label or a package, because nobody knows what else
+    /// the package holds. Returns each blamed address with its marker, for the
+    /// errors of the batch. The probe is memoized, so this evaluates nothing that
+    /// the walk did not.
     async fn blame_gapped_files(
         self: Arc<Self>,
         rs: &Arc<RequestState>,
@@ -5525,16 +5482,17 @@ impl Engine {
         blamed
     }
 
-    /// Scope this request's `--force` / `--no-scratch` to `matcher`. See
+    /// Limits the `--force` and `--no-scratch` of this request to `matcher`. See
     /// [`Selection`](crate::engine::request_state::Selection).
     ///
-    /// Reads the same memoized per-provider package lists the walk is about to
-    /// read, so it walks the workspace no more than the walk alone would. A
-    /// provider whose listing fails contributes no packages: none of its
-    /// targets is selected, and the walk reports the failure from the same
-    /// cell. Nothing here can fail, which is the point — an `Err` inside the
-    /// per-addr cell would have no good answer, and "not forced" is the
-    /// defect this exists to fix.
+    /// It reads the same memoized package lists of the providers as the walk, so
+    /// the workspace is not walked twice. If the listing of a provider fails, none
+    /// of its targets is selected, and the walk reports the failure from the same
+    /// cell.
+    ///
+    /// Nothing here can fail, and that is deliberate. An error in the cell of one
+    /// address would have no good answer: to treat it as "not forced" would
+    /// silently ignore `--force`.
     async fn install_selection(
         &self,
         rs: &Arc<RequestState>,
@@ -5565,16 +5523,15 @@ impl Engine {
         let addr_str = addr.format();
         let end_addr = addr.clone();
         let end_rs = Arc::clone(&rs);
-        // Whether `heph log` would find this target's log, asked when its own
-        // failure ends the scope: `ResultEnd` carries the answer, so a
-        // consumer printing the failure as it happens points at the log on
-        // the answer the end-of-run box would have used. Never on success, and
-        // never for collateral (a marker, thousands of them).
+        // Whether `heph log` can find this target's log. It is asked when the
+        // target's own failure ends the scope, and `ResultEnd` carries the answer.
+        // So a consumer that prints the failure at once shows the same `log:` row
+        // as the box at the end of the run. It is not asked on success, nor for a
+        // skipped target, because there can be thousands of those.
         let readable: Arc<std::sync::OnceLock<bool>> = Arc::default();
         let end_readable = Arc::clone(&readable);
-        // The root a collateral failure names, or a culprit's path, decided
-        // by the classifier's own rule when the scope fails, before its end
-        // is built.
+        // The root that a skipped target names, or the path of a culprit.
+        // `failure_fate` decides it when the scope fails, before the end is built.
         let blame: Arc<parking_lot::Mutex<EndBlame>> = Arc::default();
         let end_blame = Arc::clone(&blame);
         let fate_rs = Arc::clone(&rs);
@@ -5587,16 +5544,16 @@ impl Engine {
                     addr: addr_str.clone(),
                 }
             }),
-            // The one scope that carries structured detail: `ResultEnd` is where
-            // a consumer learns a target's outcome, so it is where `upstream_of`
-            // (root vs collateral), the exit status, the log tail and a timeout
-            // belong.
+            // Only this scope carries structured detail. A consumer learns the
+            // outcome of a target from `ResultEnd`, so the `upstream_of` of a
+            // skipped target, the exit status and a timeout belong there.
             move |end| {
                 let blame = std::mem::take(&mut *end_blame.lock());
                 let error = match end {
-                    // Dropped, it made nothing and failed no one: a look that
-                    // is given up drops the build its `get` had under way.
-                    // Whoever needs this target builds it again.
+                    // A dropped scope made nothing, and no build failed for it.
+                    // When a query gives up its look at a target, it drops the
+                    // build that the `get` had started. Whoever needs this target
+                    // builds it again.
                     ScopeEnd::Dropped => {
                         end_rs.withhold_end(end_addr);
                         return None;
@@ -5619,15 +5576,15 @@ impl Engine {
             |e| {
                 let withhold = only_cycles(&e) && fate_rs.under_a_targets_look();
                 let fate = failure_fate(addr, &e);
-                // A skipped target names its culprit's address (the culprit
-                // target, or the address that led into a broken file, with
-                // the file beside it); a culprit's own end, its path.
+                // The end of a skipped target names the address of its culprit:
+                // the culprit target, or the address that led into a broken file,
+                // together with the file. The end of a culprit has its path.
                 let end = EndBlame::of(&fate_rs, addr, &fate);
                 let own = fate.is_own(addr);
-                // Classified here, inside the scope, so its end knows whether
-                // this scope won the culprit's claim (D1.d): a culprit's own
-                // end that lost it (another scope of the same target, or a
-                // dependent that announced it first) closes non-announcing.
+                // Classify inside the scope, so that its end knows whether this
+                // scope won the claim for the culprit. The claim is lost when
+                // another scope of the same target, or a dependent, announced the
+                // culprit first. The end then closes the row as a duplicate.
                 let (e, fresh) = classify_failure_fresh(&fate_rs, addr, e);
                 let e = mark_stopped(addr, e);
                 *blame.lock() = if withhold {
@@ -5639,7 +5596,7 @@ impl Engine {
                 };
                 let more =
                     (own && fresh && asks_log_readable(&fate_rs, addr)).then_some(async move {
-                        // Set once: this scope ends once.
+                        // It is set only once, because this scope ends once.
                         let _first: Result<(), bool> =
                             readable.set(log_engine.log_readable(addr).await);
                     });
@@ -5647,18 +5604,19 @@ impl Engine {
             },
             primed(
                 async {
-                    // Use _no_track: result_addr set parent=addr before entering the memoizer,
-                    // so tracked variants would record addr→addr.
+                    // Use the `_no_track` variants. `result_addr` already set `addr` as
+                    // the parent, so the tracked ones would record `addr` as its own
+                    // dependency.
                     let spec = Arc::clone(&self)
                         .get_spec_no_track(rs.clone(), addr)
                         .await?;
                     let def = Arc::clone(&self).get_def_no_track(rs.clone(), addr).await?;
 
-                    // Computed once, here, and read from `ExecuteOptions` by both
-                    // places that decide cacheability — the per-addr cell and the
-                    // fixpoint check — so they cannot disagree. On a forced selector
-                    // run every caller of a selected addr gets the same answer,
-                    // whichever reaches the per-addr cell first; see `Selection`.
+                    // Computed once, here. Two places decide whether the cache may be
+                    // used: the cell of the address and the fixpoint check. Both read
+                    // this from `ExecuteOptions`, so they cannot disagree. When a
+                    // selector is forced, every caller of a selected address gets the
+                    // same answer, whichever reaches the cell first. See `Selection`.
                     let (force, no_scratch) = match rs.selection() {
                         Some(sel) => {
                             sel.effective(opts.force, opts.no_scratch, addr, &spec, &def.target_def)
@@ -5666,12 +5624,12 @@ impl Engine {
                         None => (opts.force, opts.no_scratch),
                     };
 
-                    // `link` and `meta` operate on disjoint data once `def` is known: link
-                    // resolves output names + filter checks across the input list; meta
-                    // recursively walks inputs to compute hashin. Run them concurrently
-                    // via `tokio::join!` so the shorter one isn't gated on the longer.
-                    // Uses `join!` (stack-pinned futures, no per-branch boxing) rather
-                    // than `try_join_all` — overhead is negligible on the hot path.
+                    // Once `def` is known, `link` and `meta` do not depend on each other,
+                    // so they run concurrently. `link` resolves the output names and
+                    // checks the filters of the inputs. `meta` walks the inputs
+                    // recursively to compute the hashin. `join!` does not box each
+                    // future, as `try_join_all` does, so it costs very little on this
+                    // hot path.
                     let link_fut = Arc::clone(&self).link(rs.clone(), def.target_def.clone());
                     let meta_fut = Arc::clone(&self).meta(rs.clone(), addr);
                     let (link_res, meta_res) = tokio::join!(link_fut, meta_fut);
@@ -5692,31 +5650,30 @@ impl Engine {
                         }
                     }?;
 
-                    // Who gets the terminal, and who is entered instead of run.
+                    // Decide which target gets the terminal, and which one gets a shell
+                    // instead of its run.
                     //
-                    // The single chokepoint: this is the only `ExecuteOptions` built
-                    // from a frame's options (`resolve_locked` only copies this
-                    // one into its memoized cell). Whether this frame holds the
-                    // terminal is `frame_gets_terminal`'s answer — the same call
-                    // `classify_failure` reads — so the two cannot drift.
+                    // Only this place builds an `ExecuteOptions` from the options of a
+                    // frame. (`resolve_locked` only copies it into its memoized cell.)
+                    // `frame_gets_terminal` decides whether this frame holds the
+                    // terminal.
                     //
-                    // Reading `--shell=ADDR` from the request rather than from `opts`
-                    // is what lets it reach a target that is only a *dependency*, and
-                    // what makes the answer independent of which frame won the
-                    // addr-keyed `mem_locked_result` race (see `ShellTarget`). When
-                    // one is named, no other addr may hold a terminal at all —
-                    // that is the at-most-one-terminal invariant, restated for the
-                    // form that names its target instead of inferring it.
+                    // `--shell=ADDR` is read from the request, not from `opts`. So it
+                    // also reaches a target that is only a dependency. The answer then
+                    // does not depend on which frame reached `mem_locked_result` first,
+                    // whose key is the address (see `ShellTarget`). At most one target
+                    // may hold the terminal, so when an address is named, no other
+                    // address gets it.
                     let gets_terminal = frame_gets_terminal(&rs, addr, opts);
                     let (shell, interactive) = match rs.shell_target() {
-                        // The addressed form: the terminal is the request's, and the
-                        // frame that holds it is the one entered.
+                        // `--shell=ADDR`: the terminal belongs to the request, and the
+                        // frame that holds it gets the shell.
                         Some(target) => (
                             gets_terminal,
                             target.terminal.clone().filter(|_| gets_terminal),
                         ),
-                        // The bare form: the frame's own options, which only the
-                        // selected target's frame carries.
+                        // Bare `--shell`, or no shell: the frame's own options, which
+                        // only the frame of the selected target has.
                         None => (
                             opts.shell,
                             opts.interactive.clone().filter(|_| gets_terminal),
@@ -5740,10 +5697,10 @@ impl Engine {
                         )
                         .await?;
 
-                    // Telemetry: artifact count + per-artifact sizes aren't on the
-                    // event stream, so record them here once the result is in hand.
-                    // Counts every resolved target across the process; the opt-out
-                    // only gates whether the snapshot is sent.
+                    // The event stream does not carry the number of artifacts or their
+                    // sizes, so record them for telemetry here. This counts every
+                    // resolved target of the process, also when the user opted out.
+                    // The opt-out only decides whether the snapshot is sent.
                     let artifacts = &result.0.eresult.artifacts;
                     htelemetry::telemetry::record_artifacts(
                         artifacts.len() as u64,
@@ -5760,14 +5717,14 @@ impl Engine {
         .await
     }
 
-    /// Acquire a lock guard, surfacing a "waiting on lock" notice (with the
-    /// holder's pid) if the wait outlasts [`RESULT_LOCK_NOTICE`]. The notice is
-    /// purely informational; the wait continues until acquired or cancelled.
+    /// Acquires a lock guard. If the wait takes longer than
+    /// [`RESULT_LOCK_NOTICE`], it shows a "waiting on lock" notice with the
+    /// holder's pid. The wait then continues until the lock is acquired or the
+    /// request is cancelled.
     ///
-    /// `hashin` names the revision the guard covers, when it covers one. With
-    /// no pid to name, it lets the notice say the wait is on *readers* of that
-    /// revision — another command still using its output — rather than on an
-    /// unknown holder.
+    /// `hashin` names the revision that the guard covers, when it covers one. When
+    /// no pid is known, the notice can then say that readers of that revision hold
+    /// the lock, i.e. another command that still uses its output.
     pub(crate) async fn acquire_with_notice<G>(
         &self,
         rs: &Arc<RequestState>,
@@ -5799,13 +5756,14 @@ impl Engine {
         }
     }
 
-    /// Parse the def's `resources` against the engine's pools into the
-    /// [`Demand`](hplugin::driver::Demand) admission reads: every declared pool
-    /// must be one the engine has, and each amount is parsed in its pool's
-    /// unit. Called from `get_def_inner` beside
-    /// [`validate_approval`](Self::validate_approval), so a bad declaration
-    /// fails at definition time, on every path. A pool at capacity 0 exists (a
-    /// run sets it), so it passes here and fails only at admission.
+    /// Parses the `resources` of a def into the
+    /// [`Demand`](hplugin::driver::Demand) that admission reads. Every declared
+    /// pool must be one that the engine has, and each amount is parsed in the unit
+    /// of its pool. `get_def_inner` calls it beside
+    /// [`validate_approval`](Self::validate_approval), so a bad declaration fails
+    /// when the def is resolved, on every path. A run can set the capacity of a
+    /// pool to 0. That pool still exists, so it passes here and fails only at
+    /// admission.
     pub(crate) fn validate_resources(
         &self,
         addr: &Addr,
@@ -5819,8 +5777,8 @@ impl Engine {
             .iter()
             .find(|(p, _)| crate::engine::resource_pool::is_engine_owned(p.as_str()))
         {
-            // Only `sandbox` is engine-owned (`is_engine_owned`), so the
-            // remedy names it literally.
+            // `sandbox` is the only pool that the engine owns
+            // (`is_engine_owned`), so the message names it literally.
             anyhow::bail!(
                 "{addr} declares resources.{pool}, but every managed run (exec, bash) takes one \
                  sandbox slot on its own, held until its sandbox is removed. Remove {pool} from \
@@ -5832,8 +5790,8 @@ impl Engine {
             .iter()
             .find(|(p, _)| !self.pools.is_pool(p.as_str()))
         {
-            // The entry to add, in the unit the amount is written in: a
-            // shorthand is a count, so `"8G"` needs `{unit: bytes, …}` spelled.
+            // The entry to add, in the unit of the declared amount. The short form
+            // is a count, so an amount such as `"8G"` needs `{unit: bytes, …}`.
             use hcore::capacity::Unit;
             let declare = [Unit::Count, Unit::Bytes, Unit::Cpu]
                 .into_iter()
@@ -5853,19 +5811,22 @@ impl Engine {
             .with_context(|| format!("{addr} declares resources"))
     }
 
-    /// Refuse a `${resource:<pool>}` that has no grant to substitute: one
-    /// whose name is pool-shaped (`[a-z][a-z0-9_]{0,63}`) but no configured
-    /// pool, with a "did you mean" hint, and one naming a pool the target does
-    /// not reserve (`cpu` is always reserved). A reference whose argument is
-    /// not pool-shaped (`${resource:CPU}`, bash's `${resource:-x}`) is not
-    /// heph's and passes untouched. The run could not do better, and only on
-    /// a miss; here it fails on every path, a cache hit and `heph validate`
-    /// included.
+    /// Refuses a `${resource:<pool>}` that has no granted amount to substitute:
+    /// - `<pool>` has the form of a pool name (`[a-z][a-z0-9_]{0,63}`) but is not a
+    ///   configured pool. The error has a "did you mean" hint.
+    /// - `<pool>` is a pool that the target does not reserve. `cpu` always counts as
+    ///   reserved.
     ///
-    /// `refs` are the config's references
-    /// ([`deferred_refs`](Self::deferred_refs)), whose typed runtime refs this
-    /// reads. A dependency's transitive env takes no reference at all; the
-    /// driver refuses one in `apply_transitive`.
+    /// A reference whose argument does not have that form (`${resource:CPU}`,
+    /// bash's `${resource:-x}`) does not belong to heph and passes unchanged.
+    ///
+    /// The run could make the same check, but only on a miss. Here it fails on
+    /// every path, also on a cache hit and in `heph validate`.
+    ///
+    /// `refs` are the references of the config
+    /// ([`deferred_refs`](Self::deferred_refs)). This reads their typed runtime
+    /// references. The transitive env of a dependency takes no reference at all:
+    /// the driver refuses one in `apply_transitive`.
     pub(crate) fn validate_resource_refs(
         &self,
         addr: &Addr,
@@ -5878,8 +5839,7 @@ impl Engine {
             for rr in &r.runtime {
                 let pool = match rr {
                     RuntimeRef::Resource(pool) => pool.as_str(),
-                    // Checked against the target's declared endpoints, not
-                    // its pools.
+                    // `validate_endpoint_refs` checks these.
                     RuntimeRef::Endpoint(_) => continue,
                 };
                 if crate::engine::resource_pool::is_engine_owned(pool) {
@@ -5915,15 +5875,17 @@ impl Engine {
         Ok(())
     }
 
-    /// EP2: refuse, naming the target, a non-entrypoint that declares
-    /// `endpoints` or whose config holds a claimed `${endpoint:…}` (ED19:
-    /// any field, a template's vars included, since the walk covers the whole
-    /// config); a `${endpoint:x}` with no `x` declared; and a declared
-    /// endpoint no field references (ED9).
+    /// Checks the endpoints of a target. It refuses these, with an error that names
+    /// the target:
+    /// - a target that is not an entrypoint, but declares `endpoints` or has an
+    ///   `${endpoint:…}` reference in any field of its config, including the vars
+    ///   of a template;
+    /// - an `${endpoint:x}` when the target declares no `x`;
+    /// - a declared endpoint that no field references.
     ///
-    /// `refs` are the config's references
-    /// ([`deferred_refs`](Self::deferred_refs)); a credential declaration's
-    /// are refused on their own ([`refuse_in_credential`]).
+    /// `refs` are the references of the config
+    /// ([`deferred_refs`](Self::deferred_refs)). Those of a credential declaration
+    /// are refused separately ([`refuse_in_credential`]).
     ///
     /// [`refuse_in_credential`]: crate::engine::deferred::refuse_in_credential
     pub(crate) fn validate_endpoint_refs(
@@ -5979,9 +5941,9 @@ impl Engine {
         Ok(())
     }
 
-    /// EP9's one engine check: an endpoint's `program` is one of the
-    /// target's `deps`, not the target itself, not a family, and has a
-    /// single output, a file.
+    /// Checks the `program` of each endpoint. It must be one of the target's
+    /// `deps`, not the target itself and not a family, and its only output must be
+    /// a single file.
     async fn validate_endpoint_programs(
         self: Arc<Self>,
         rs: &Arc<RequestState>,
@@ -6043,21 +6005,21 @@ impl Engine {
         Ok(())
     }
 
-    /// Thin per-`(outputs, is_top)` wrapper over [`resolve_locked`]. The lock
-    /// dance runs at most once per addr per request (single-flighted in
-    /// `resolve_locked`), producing one shared riding read.
+    /// Thin per-`(outputs, is_top)` wrapper over [`resolve_locked`], which
+    /// takes the locks. That runs at most once per addr per request, and
+    /// produces one shared riding read.
     ///
-    /// If that cell executed, it hands back the full freshly-produced set and we
-    /// filter it here. On a pre-existing cache hit it hands back only the shared
-    /// read, and we fetch *just this caller's* outputs from the local cache under
-    /// it — so a partial/remote cache pulls only the blobs each caller asked for,
-    /// never the whole output set.
+    /// If `resolve_locked` executed the target, it returns every output, and
+    /// this function filters them. On a cache hit it returns only the shared
+    /// read, and this function fetches *just this caller's* outputs from the
+    /// local cache under it. So a partial or remote cache pulls only the blobs
+    /// that each caller asked for, never the whole output set.
     ///
-    /// The codegen write-back is invoked from here — under this caller's shared
-    /// riding read, and with this caller's artifacts as its starting point — but it
-    /// is not *scoped* to this cell: it single-flights on its own per-addr key, so
-    /// it runs once however many `(outputs, is_top)` frames of the addr reach it.
-    /// See [`materialize_codegen`], which also carries the in_place write-back
+    /// The codegen write-back is called from here, under this caller's shared
+    /// riding read and with this caller's artifacts as its starting point. It
+    /// is single-flighted on its own per-addr key, so it runs once however many
+    /// `(outputs, is_top)` frames of the addr reach it. See
+    /// [`materialize_codegen`], which also holds the `in_place` write-back
     /// guard and the fixpoint registration.
     ///
     /// [`materialize_codegen`]: Self::materialize_codegen
@@ -6073,23 +6035,24 @@ impl Engine {
             .resolve_locked(rs.clone(), &outputs, opts)
             .await?;
         // This caller's riding read, held across everything below (output
-        // reads, codegen write-back) and handed on beside the result to the
-        // caller that created this cell — never kept by the memoized value.
+        // reads, codegen write-back). It is returned beside the result to the
+        // caller that created this cell. The memoized value never keeps it.
         //
-        // A caller asking for no output group reads no bytes below, so it needs
-        // no read: the hashouts it gets are the ones the resolution already
-        // validated. Taking one anyway would cost a meta edge a `flock` and a
-        // manifest read whenever the resolution's read had lapsed.
+        // A caller that asks for no output group reads no bytes below, so it
+        // needs no read: the resolution already validated the hashouts it gets.
+        // Taking one anyway would cost a meta edge a `flock` and a manifest
+        // read whenever the resolution's read had lapsed.
         //
-        // A hit found without some target it was keyed over having run here
-        // (H3) hands out no file before that target has (I5). Everything that
-        // executed realized before it did. A target asked for with no output
-        // group hands out none, so it costs nothing here: also one that has
-        // support files and no output, whose stager realizes for it
+        // The key of a hit can cover a target that has not run here. Such a hit
+        // hands out no file before that target has run. A target that executed
+        // realized its set first. A target asked for with no output group hands
+        // out no file, so it costs nothing here. That includes one that has
+        // support files and no output: its stager realizes for it
         // (`inputs_result_exec`).
         let unrealized = locked.executed.is_none() && rs.unrealized(opts.realize);
-        // A hit removed while no read of it was held, as when its set was
-        // realized: built again below, never read in part.
+        // Whether the hit was removed while no read of it was held, for example
+        // while its set was realized. It is then built again below, never read
+        // in part.
         let mut gone = false;
         let mut riding = match (&locked.guard, handed) {
             (Some(slot), Some(read)) => Some(slot.held(&self, read, Arc::clone(&slot.resolved))),
@@ -6141,11 +6104,11 @@ impl Engine {
                     revision,
                 }
             }
-            // Pre-existing hit: read only this caller's outputs under the shared
-            // riding read. Silent — the shared cell already emitted the addr's
-            // hit/miss event; re-emitting per caller would double-count. Reuse the
-            // manifest the probe already parsed (shared across all callers of this
-            // single-flight cell) instead of re-reading + re-deserializing it.
+            // A cache hit: read only this caller's outputs under the shared
+            // riding read. It emits nothing, because the shared cell already
+            // emitted the addr's hit/miss event, and one per caller would count
+            // twice. It reuses the manifest that the probe parsed, which all
+            // callers of this single-flight cell share.
             None => {
                 let (Some(slot), Some(meta)) = (&locked.guard, &locked.manifest_meta) else {
                     anyhow::bail!(
@@ -6179,19 +6142,19 @@ impl Engine {
                     // The entry was confirmed but its bytes are unavailable: a
                     // remote object expired before the read, a transfer failed, or
                     // a local blob went missing. Build the target instead of
-                    // failing the run — the same outcome a plain cache miss would
-                    // have had, just decided later. Debug, not warn: a shared cache
-                    // reclaiming an old revision mid-build is ordinary, and the
-                    // rebuild is the correct response.
+                    // failing the run, as a plain cache miss would. The log is
+                    // debug, not warn: a shared cache may well reclaim an old
+                    // revision during a build, and the rebuild is the correct
+                    // response.
                     None => {
                         // A hash-only request may hash, probe and read, but must
-                        // never build: the caller it is nested inside (the in_place
-                        // write-back guard, the fixpoint recompute) is holding
-                        // guards it cannot release until this returns. Building
+                        // never build. The caller it is nested in (the `in_place`
+                        // write-back guard, the fixpoint recompute) holds guards
+                        // that it cannot release until this returns. Building
                         // here would also write a revision, spawn a remote upload
-                        // and enqueue a GC on its behalf. The miss path guards this
-                        // at the lock acquire; this branch needs its own. Answer
-                        // "unknown" and let the caller decide.
+                        // and enqueue a GC for it. The miss path checks this at
+                        // the lock acquire, and this branch needs its own check.
+                        // Answer "unknown" and let the caller decide.
                         if rs.hash_only() {
                             return Err(HashUnknownError {
                                 addr: def.target.addr.clone(),
@@ -6212,26 +6175,26 @@ impl Engine {
             }
         };
 
-        // Codegen tree reconcile: not is_top-gated — what a codegen target says
-        // the tree should hold does not depend on how the run reached it. Runs on
-        // every path (a cache hit on an in_place fmt must still materialize),
-        // single-flighted per addr, and it fetches any codegen group this caller
-        // did not ask for, so it does not depend on which frame gets here first.
-        // Carries the write-back guard and the fixpoint registration, which belong
-        // with the write.
+        // The codegen write-back does not depend on `is_top`: what a codegen
+        // target says the tree should hold does not depend on how the run
+        // reached it. It runs on every path, because a cache hit on an
+        // `in_place` formatter must still write. It is single-flighted per addr
+        // and fetches any codegen group that this caller did not ask for, so it
+        // does not matter which frame gets here first. It also holds the
+        // write-back guard and the fixpoint registration.
         //
-        // It runs outside the memoized execute, so a write-back that fails
-        // after a run that streamed is marked so here, as the cache store's
-        // failure is inside it (D6.1c).
+        // It runs outside the memoized execute. So when it fails after a run
+        // whose output reached a terminal, the failure is marked as streamed
+        // here. The memoized execute marks a failure of the cache store.
         self.materialize_codegen(&rs, opts, &locked, &cached, revision, compared)
             .await
             .map_err(|e| crate::engine::failure_slot::RunStreamed::mark(e, streamed))?;
 
-        // Inside `inner_result_addr`'s scope, so it lands right before this
-        // target's `ResultEnd`. Every group the run produced, whichever this
-        // caller asked for. Only for a run that executed: a hit sends none, so
-        // a warm build pays nothing for it, and a reader that wants a hit's
-        // outputs asks `Engine::output_listing`.
+        // Inside `inner_result_addr`'s scope, so it comes right before this
+        // target's `ResultEnd`. It lists every group that the run produced,
+        // whichever this caller asked for. Only a run that executed sends it,
+        // so a warm build pays nothing. A reader that wants a hit's outputs
+        // asks `Engine::output_listing`.
         if let Some(ex) = &locked.executed
             && rs.has_listeners()
         {
@@ -6252,12 +6215,13 @@ impl Engine {
         ))
     }
 
-    /// Realize a hit's set with its read `riding` released, then take the read
-    /// again: nothing that waits on another target's build keeps the revision
-    /// locked. The new read is validated, so a revision another process
-    /// replaced meanwhile by other outputs fails with [`RevisionChangedError`]
-    /// rather than handing out bytes this request never resolved. `None` for
-    /// one it removed (a `clean`, a GC): the caller builds it again.
+    /// Release a hit's read `riding`, realize its set, then take the read
+    /// again. Nothing that waits for another target's build may keep the
+    /// revision locked. The new read is validated: if another process replaced
+    /// the revision with other outputs meanwhile, this fails with
+    /// [`RevisionChangedError`] and hands out no bytes that this request never
+    /// resolved. `None` if another process removed the revision (a `clean`, a
+    /// GC): the caller builds it again.
     async fn realize_released(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -6277,13 +6241,14 @@ impl Engine {
 
     /// What the codegen write-back of a hit whose set is not realized would
     /// find. When it [`Differs`](Compared::Differs) the write-back must wait
-    /// for the set (E5): it would change a file through an `in_place` output,
-    /// or, on a frozen run, report a difference. A `copy` output alone never
-    /// does, so a cold run over generated files realizes nothing.
+    /// for the set: it would change a file through an `in_place` output, or, on
+    /// a frozen run, report a difference. Outside a frozen run, a `copy` output
+    /// alone never needs the wait, so a cold run over generated files realizes
+    /// nothing.
     ///
-    /// Answers from the same bytes the write-back reads. Ones that cannot be
-    /// had now (it then writes nothing) answer that they differ: they may be
-    /// back by the time it looks.
+    /// It compares the same bytes that the write-back reads. If they are
+    /// unavailable, the write-back writes nothing, but the answer here is still
+    /// `Differs`: they may be back when the write-back looks.
     async fn compare_write_back(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -6292,7 +6257,7 @@ impl Engine {
     ) -> anyhow::Result<Compared> {
         use crate::engine::driver::targetdef::path::CodegenMode;
 
-        // As `materialize_codegen`, which then does nothing.
+        // `materialize_codegen` does nothing in these cases.
         if rs.hash_only() || rs.ctoken().is_cancelled() {
             return Ok(Compared::Same);
         }
@@ -6326,10 +6291,11 @@ impl Engine {
         .await
     }
 
-    /// `outputs` of a hit whose blobs are unavailable: as another build left
-    /// them meanwhile, else rebuilt. Under the target's gateway, like every
-    /// other build, and released before returning, so the caller's codegen
-    /// write-back runs outside it. The caller holds no read of the revision.
+    /// The `outputs` of a hit whose blobs are unavailable. If another build
+    /// stored them meanwhile, this reads them. Otherwise it rebuilds the target.
+    /// It holds the target's gateway, like every other build, and releases it
+    /// before it returns, so the caller's codegen write-back runs outside it.
+    /// The caller must hold no read of the revision.
     async fn rebuild_unavailable(
         self: Arc<Self>,
         rs: &Arc<RequestState>,
@@ -6344,9 +6310,9 @@ impl Engine {
             .guard
             .as_ref()
             .with_context(|| format!("{addr}: a cache hit with no revision to guard"))?;
-        // It is about to run, so what it was keyed over does first (H3), before
-        // the gateway (I3). Not realized yet only when support files alone were
-        // missing.
+        // The target is about to run, so every target its key covers must run
+        // first, and never while the gateway is held. The set is still
+        // unrealized here only when support files alone were missing.
         if rs.unrealized(opts.realize) {
             self.realize(rs, opts.realize).await?;
         }
@@ -6386,8 +6352,8 @@ impl Engine {
             hashin,
             "cache entry confirmed but its artifacts are unavailable; rebuilding",
         );
-        // This addr was already announced as a cache hit; take it back, once
-        // per addr however many callers land here. Every consumer (TUI, GHA,
+        // This addr was already announced as a cache hit. Correct that once per
+        // addr, however many callers get here. Every consumer (TUI, GHA,
         // telemetry) moves one count from `was` to misses.
         if let Some(was) = locked.take_rebuilt() {
             rs.emit(crate::engine::event::BuildEventKind::CacheHitRebuilt {
@@ -6406,8 +6372,8 @@ impl Engine {
         // The revision was already accepted as a hit before this rebuild, so a
         // dependent may already have folded the manifest's `hashout`s into its
         // own `hashin`. If the rebuild produced different ones, that
-        // dependent's key now describes bytes that never existed — a silent
-        // wrong build. Reconcile, and fail loudly if they diverge.
+        // dependent's key describes bytes that do not exist, which is a silent
+        // wrong build. So compare them, and fail if they differ.
         reconcile_rebuilt_hashouts(addr, hashin, &promised, &cached)?;
         let manifest =
             manifest.with_context(|| format!("{addr}: the rebuild stored no revision"))?;
@@ -6439,11 +6405,11 @@ impl Engine {
             .await
     }
 
-    /// The first fetch of a credentialed remote cache, for a target that would
-    /// look in it or write to it, or whose run would restore a scratch from it.
-    /// Before the gateway (D18). A credential that cannot be acquired disables
-    /// the cache, never the target; a target it needs that fails is this
-    /// one's failure too (I12).
+    /// The first fetch of the credentials of a remote cache, for a target that
+    /// would look in it or write to it, or whose run would restore a scratch
+    /// from it. It runs before the gateway is taken. A credential that cannot
+    /// be acquired disables the cache and does not fail the target. If a target
+    /// that the credential needs fails, this target fails too.
     async fn bootstrap_for_build(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -6463,12 +6429,11 @@ impl Engine {
     /// blobs they need that are not local. `None` when one is neither local nor
     /// obtainable: the entry was confirmed, then its bytes went away.
     ///
-    /// The residency token is the only way to get `Established`, and it means:
-    /// every blob this caller reads was just confirmed present or pulled, over
-    /// exactly the set the read walks (`needed_artifacts` defines both). So the
-    /// read skips its own probe — which would have nothing to learn, and on
-    /// freshly pulled keys would park a worker on the sqlite writer's next batch
-    /// commit.
+    /// The residency token `Established` means that every blob this caller reads
+    /// was just confirmed present or pulled. It covers exactly the set that the
+    /// read walks (`needed_artifacts` defines both), so the read skips its own
+    /// probe. That probe would learn nothing. On freshly pulled keys it would
+    /// also block a worker until the sqlite writer's next batch commit.
     async fn read_revision(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -6493,23 +6458,21 @@ impl Engine {
 
     /// Make every blob this caller reads local, and touch nothing else.
     ///
-    /// The materialization half of a cache hit: presence was decided from the
-    /// manifest alone, so residency is settled here, scoped to `outputs` (plus
-    /// support files) — which is why resolving a target purely for its `hashout`
-    /// probes nothing, transfers nothing, and makes no network call, even on a
-    /// revision whose manifest was mirrored from a remote. Runs under the riding
-    /// read lock.
+    /// A cache hit is decided from the manifest alone. Whether its blobs are
+    /// local is decided here, for `outputs` and the support files only. So
+    /// resolving a target only for its `hashout` probes nothing, transfers
+    /// nothing and makes no network call, even on a revision whose manifest was
+    /// mirrored from a remote. Runs under the riding read lock.
     ///
-    /// `None` when a needed blob is neither local nor obtainable — the caller
-    /// rebuilds the target rather than failing (see the `unavailable` branch of
-    /// [`execute_and_cache`](Self::execute_and_cache), which reconciles the
-    /// rebuilt `hashout`s against the manifest's).
+    /// `None` when a needed blob is neither local nor obtainable. The caller then
+    /// rebuilds the target instead of failing (see
+    /// [`execute_and_cache`](Self::execute_and_cache)). The rebuild compares its
+    /// `hashout`s with the manifest's.
     ///
-    /// Returns the [`BlobResidency`] token rather than a bool so that
-    /// `Established` cannot be claimed without coming through here: the read that
-    /// follows skips its own per-blob probe on the strength of this call having
-    /// walked exactly [`needed_artifacts`](Self::needed_artifacts) over the same
-    /// `outputs`, and a token is a harder thing to pass by accident than a `true`.
+    /// Returns the [`BlobResidency`] token, not a bool, so that a caller cannot
+    /// claim `Established` by accident. The read that follows skips its own
+    /// per-blob probe, because this call walked exactly
+    /// [`needed_artifacts`](Self::needed_artifacts) over the same `outputs`.
     async fn materialize_blobs(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -6527,15 +6490,16 @@ impl Engine {
             return Ok(Some(BlobResidency::Established));
         }
 
-        // Something this caller reads is not local. Only now is it worth asking
-        // where the revision's bytes live — once per addr, shared with every other
+        // Something this caller reads is not local, so ask where the bytes of
+        // the revision are. This runs once per addr, shared with every other
         // caller of this cell.
         let Some(rev) = self.remote_revision(rs, remote, def, hashin).await? else {
             return Ok(None);
         };
-        // The remote may hold another run's revision of this hashin by now, or
-        // the local manifest be a v1 an older heph mirrored, whose blobs the
-        // remote no longer has. Such a blob is unobtainable, not a bug: rebuild.
+        // The remote may hold another run's revision of this hashin. Or the
+        // local manifest is a v1 that an older heph mirrored, and the remote
+        // does not have its blobs. Such a blob is unobtainable, not a bug, so
+        // rebuild.
         let missing: std::collections::HashSet<&str> = missing.iter().map(String::as_str).collect();
         let mut blobs = Vec::with_capacity(missing.len());
         for artifact in &manifest.artifacts {
@@ -6559,14 +6523,13 @@ impl Engine {
             .then_some(BlobResidency::Established))
     }
 
-    /// The remote revision backing this hit, forcing the addr's [`RemoteCell`] if
-    /// no caller has yet. Runs the lookup once per answer, not once per caller —
-    /// but an errored lookup leaves the cell unset, so a later caller retries.
+    /// The remote revision of this hit. The first caller fills the addr's
+    /// [`RemoteCell`], and the others share its answer. A lookup that fails
+    /// leaves the cell unset, so a later caller retries.
     ///
-    /// Only the revision's own coordinates go in — never `outputs`, never
-    /// `is_top`. The cell is addr-keyed and shared, so a per-caller signal
-    /// entering it would let whichever caller happened to arrive first decide for
-    /// the rest.
+    /// It takes only what identifies the revision, never `outputs` or `is_top`.
+    /// The cell is keyed by addr and shared, so with a per-caller argument the
+    /// first caller would decide for the rest.
     async fn remote_revision<'a>(
         &self,
         rs: &Arc<RequestState>,
@@ -6580,14 +6543,15 @@ impl Engine {
         Ok(rev.as_ref())
     }
 
-    /// Locate `(addr, hashin)` on the readable remotes: the body forced into
-    /// [`LockedResolution::remote`], run at most once per addr per request.
+    /// Locate `(addr, hashin)` on the readable remotes. This fills
+    /// [`LockedResolution::remote`], so an answer is computed once per addr per
+    /// request.
     ///
-    /// `None` when no remote can serve it — no readable cache, the target opted
-    /// out of remote (`remote_enabled`; see the miss path in
-    /// [`resolve_locked_inner`](Self::resolve_locked_inner) for why the nix driver
-    /// sets it), or the revision is simply not there. A `None` here degrades the
-    /// hit to a rebuild, never to an error.
+    /// `None` when no remote can serve it: there is no readable cache, the
+    /// target opted out of remote (`remote_enabled`; the miss path in
+    /// [`resolve_locked_inner`](Self::resolve_locked_inner) says why the nix
+    /// driver sets it), or the revision is not there. A `None` here turns the
+    /// hit into a rebuild, never into an error.
     async fn locate_remote_revision(
         &self,
         rs: &Arc<RequestState>,
@@ -6610,8 +6574,8 @@ impl Engine {
     /// See [`pull_one_remote_blob`] for the per-blob body. Each blob is
     /// single-flighted per `(addr, hashin, name)` through the request, so two
     /// output groups needing the same support file download it once. The
-    /// `RemoteCacheRead` span is emitted only when something actually transfers, so
-    /// a `↓` op in the timeline always means real bytes.
+    /// `RemoteCacheRead` span is emitted only when something is transferred, so a
+    /// `↓` op in the timeline always means a download.
     ///
     /// `false` when the remote could not serve a blob it had advertised.
     async fn pull_missing_blobs(
@@ -6663,35 +6627,37 @@ impl Engine {
         .await
     }
 
-    /// Single-flight the per-addr result-lock + cache-fetch/execute, keyed by
-    /// `Addr` ALONE (not `outputs`/`is_top`). All `(outputs, is_top)` cells of
-    /// one addr await this one cell and share its single riding read, so two
-    /// sibling computations of the same addr can never both hold the
-    /// non-reentrant per-addr lock (the self-deadlock this prevents).
+    /// Single-flight the per-addr locking and the fetch from the cache or the
+    /// execution, keyed by `Addr` ALONE (not `outputs`/`is_top`). All
+    /// `(outputs, is_top)` cells of one addr await this one cell and share its
+    /// single riding read. Otherwise two computations of the same addr could
+    /// both take the per-addr lock, which is not reentrant, and deadlock.
     ///
-    /// Sound because the on-disk cache is keyed by `hashin` (independent of
-    /// `outputs`/`is_top`) and execution always produces the full output set:
-    /// the shared cell only decides build-vs-hit and hands back one riding read.
-    /// Each caller then materializes just its own outputs (see
+    /// This is sound because the on-disk cache is keyed by `hashin` (independent
+    /// of `outputs`/`is_top`) and execution always produces every output. The
+    /// shared cell only decides between a build and a hit, and returns one
+    /// riding read. Each caller then materializes just its own outputs (see
     /// [`execute_and_cache`](Self::execute_and_cache)), so the pull stays lazy.
     ///
-    /// Invariants preserved: cross-process serialization (still exactly one real
-    /// flock acquire here; other processes have their own `mem_locked_result`),
-    /// cross-request contention (the cell is per-`RequestStateData`), and
-    /// read-pinning while in use (the riding read is a real flock read —
-    /// `try_write_revision` fails while any artifact carrying it is alive, and succeeds
-    /// once the last one drops, even though the cell lives on; see
-    /// [`GuardSlot`]). Only the *duplicate* same-addr acquire is removed.
+    /// What still holds with the shared cell:
+    /// - Processes are serialized: this takes a real flock, and other processes
+    ///   have their own `mem_locked_result`.
+    /// - Requests contend with each other: the cell is per `RequestStateData`.
+    /// - A revision in use is not deleted: the riding read is a real flock read.
+    ///   `try_write_revision` fails while any artifact carrying it is alive, and
+    ///   succeeds once the last one drops, even though the cell lives on (see
+    ///   [`GuardSlot`]).
     ///
-    /// The cell's read is returned beside the resolution — never inside it — to
-    /// the caller that created the cell; every other caller gets `None` and
+    /// The cell's read is returned beside the resolution, never inside it, to
+    /// the caller that created the cell. Every other caller gets `None` and
     /// goes through [`GuardSlot::hold`].
     ///
-    /// `reads` is what the calling frame will read. Only the cell's creator's
-    /// counts, and it reaches one place: how a remote hit's blobs are proven
-    /// obtainable (see [`probe_remote_revision`](Self::probe_remote_revision)).
-    /// That can turn a hit into a miss when the remote lists a blob it cannot
-    /// serve. Either way every caller shares the one resolution.
+    /// `reads` is what the calling frame will read. Only the value of the
+    /// caller that creates the cell counts, and only for how a remote hit's
+    /// blobs are proven obtainable (see
+    /// [`probe_remote_revision`](Self::probe_remote_revision)). That can turn a
+    /// hit into a miss when the remote lists a blob it cannot serve. Either way
+    /// every caller shares the one resolution.
     async fn resolve_locked(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -6728,11 +6694,11 @@ impl Engine {
                 enclose!((
                     self => engine, rs, handoff, hashin, realize, spec, def_owned, interactive, reads
                 ) move || async move {
-                    // The shared cell is addr-keyed and output/is_top-agnostic: it
-                    // decides build-vs-hit and nothing else. The codegen write-back
-                    // and fixpoint storage are not here (they hang off
+                    // The shared cell is keyed by addr, whatever the outputs and
+                    // `is_top`: it only decides between a build and a hit. The
+                    // codegen write-back and the fixpoint storage are in
                     // `execute_and_cache`, single-flighted on their own per-addr
-                    // key), so the one frame-dependent thing this cell runs is
+                    // key. So the only thing here that depends on the frame is
                     // how a remote hit is proven (`reads`).
                     let opts = ExecuteOptions {
                         hashin: &hashin,
@@ -6756,9 +6722,10 @@ impl Engine {
         Ok((resolution, handed))
     }
 
-    /// A local hit under `read`, from either the optimistic probe (branch A) or
-    /// a miss that found the revision built while it waited for the target: the
-    /// resolution sharing `read`, and the strong guard for the cell's creator.
+    /// A local hit under `read`. It comes from the optimistic probe, or from a
+    /// miss that found the revision built while it waited for the target.
+    /// Returns the resolution sharing `read`, and the strong guard for the
+    /// caller that created the cell.
     async fn local_hit(
         &self,
         rs: &RequestState,
@@ -6767,7 +6734,8 @@ impl Engine {
         manifest: Arc<ResolvedManifest>,
         read: ResultReadGuard,
     ) -> (Arc<LockedResolution>, Option<Arc<ResultReadGuard>>) {
-        // The target resolved: its last failure is stale. Under the read.
+        // The target resolved, so its last failure is stale. Clear it while
+        // the read is held.
         rs.clear_failure(&self.failure_slots, addr).await;
         let meta = manifest.artifacts_meta();
         let (slot, read) = GuardSlot::new(addr, hashin, manifest, read);
@@ -6777,8 +6745,8 @@ impl Engine {
                 executed: None,
                 manifest_meta: Some(meta),
                 remote: RemoteCell::new(),
-                // Announced only outside a hash-only request (see
-                // `probe_cache_manifest`), so only then is it a hit to take back.
+                // A hash-only request announces no hit (see
+                // `probe_cache_manifest`), so it has none to correct later.
                 hit: (!rs.hash_only()).then_some(hcore::events::CacheHitKind::Local),
                 rebuilt: Default::default(),
             }),
@@ -6786,40 +6754,37 @@ impl Engine {
         )
     }
 
-    /// Body of the per-addr lock dance: the optimistic read → miss → drop →
-    /// gateway → re-check → execute → riding read → drop gateway sequence (and the
-    /// non-cacheable force/shell branch). Runs once per addr per request via
-    /// [`resolve_locked`].
+    /// The locking of one addr. The order is: optimistic read, miss, drop the
+    /// read, gateway, check again, execute, riding read, drop the gateway. The
+    /// non-cacheable branch (force, shell) is here too. Runs once per addr per
+    /// request via [`resolve_locked`].
     ///
-    /// Cache presence is decided at the **manifest** level, and the split must
-    /// stay intact. The one download made here is a remote revision's few small
-    /// blobs, for a caller about to read all of them (see
+    /// Cache presence is decided from the **manifest** alone, and it must stay
+    /// apart from moving bytes. The one download made here is a remote
+    /// revision's few small blobs, for a caller about to read all of them (see
     /// [`probe_remote_revision`](Self::probe_remote_revision)):
     ///
-    /// - *Presence (here):* a manifest — local, or fetched from a remote. Nothing
-    ///   more: presence deliberately does **not** establish that the blobs the
-    ///   manifest names are still obtainable, because proving that costs a remote
-    ///   round trip per addr per run for bytes most callers never read. A manifest
-    ///   carries every artifact's `hashout`, which is all a dependent needs to
-    ///   compute its own `hashin`, so this answers "has this addr been built?"
-    ///   while moving no output bytes. See
+    /// - *Presence (here):* a manifest, local or fetched from a remote. It does
+    ///   **not** prove that the blobs the manifest names are still obtainable.
+    ///   That would cost a remote round trip per addr per run, for bytes that
+    ///   most callers never read. A manifest has every artifact's `hashout`,
+    ///   which is all a dependent needs to compute its own `hashin`. So this
+    ///   answers "has this addr been built?" and moves no output bytes. See
     ///   [`probe_cache_manifest`](Self::probe_cache_manifest).
-    /// - *Materialization (per caller, in [`execute_and_cache`]):* where residency
-    ///   is settled and bytes actually move. Each caller probes and pulls only the
-    ///   output groups it asked for (plus support files), so a target resolved
-    ///   just to feed a dependent's hash — the common case in a fully-cached
-    ///   build — touches neither the disk nor the network beyond the manifest it
-    ///   already has. A caller that needs bytes that are gone degrades to a
-    ///   rebuild there, which is where the missing half of the old presence
-    ///   guarantee is now handled.
+    /// - *Materialization (per caller, in [`execute_and_cache`]):* each caller
+    ///   probes and pulls only the output groups it asked for, plus support
+    ///   files. In a fully cached build most targets are resolved only for a
+    ///   dependent's hash. Such a target touches neither the disk nor the
+    ///   network beyond the manifest it already has. A caller that needs bytes
+    ///   that are gone rebuilds the target there.
     /// - *Hazard:* that per-caller pull writes blobs into the local cache while
-    ///   holding only the riding **read** lock. The read excludes every delete
-    ///   (`try_write_revision` fails while it is alive), and a pulled blob is
-    ///   stored under a name only its own content is ever stored under, so a
-    ///   concurrent puller writes the same content; the FS backend renames into
-    ///   place and the SQLite backend writes in one transaction, so no reader
-    ///   ever observes a half-written blob. The exception is a revision an older
-    ///   heph stored under legacy names: one still sharing this home rebuilds
+    ///   it holds only the riding **read** lock. The read excludes every delete
+    ///   (`try_write_revision` fails while it is alive). A pulled blob is stored
+    ///   under a name that only its own content ever gets, so a concurrent
+    ///   puller writes the same content. The FS backend renames into place and
+    ///   the SQLite backend writes in one transaction, so no reader sees a
+    ///   half-written blob. The exception is a revision that an older heph
+    ///   stored under legacy names. An older heph that shares this home rebuilds
     ///   those in place, and a late pull can land over its bytes (see
     ///   `docs/CACHE_LOCKING.md`).
     async fn resolve_locked_inner(
@@ -6834,44 +6799,43 @@ impl Engine {
         let ctoken = rs.ctoken();
         let hashin = opts.hashin.as_str();
 
-        // Non-cacheable (force/shell): execute under the target's gateway —
-        // serializing per addr across requests/processes, and waiting for no
+        // Non-cacheable (force/shell): execute under the target's gateway. That
+        // serializes per addr across requests and processes, and waits for no
         // reader of the revision.
         //
         // A shell run, or a target with caching off, writes nowhere durable and
         // returns ephemeral artifacts with no long-lived read lock. A forced (or
-        // `--no-scratch`) run of a *cacheable* target is different: it rewrites
-        // the durable entry at the same `(addr, hashin)`, and on a forced
-        // selector run it is every selected target, wherever in the request it
-        // is first resolved (see `Selection`) — so a dependent folds this
-        // output's `hashout` into its own key and then stages the bytes. Another
-        // process forcing the same addr in between stores its bytes beside
-        // these; the riding read, taken before the gateway goes, exactly as on
-        // the miss path below, is what keeps these from being deleted.
+        // `--no-scratch`) run of a *cacheable* target rewrites the durable entry
+        // at the same `(addr, hashin)`. On a forced selector run, that is every
+        // selected target, wherever in the request it is first resolved (see
+        // `Selection`). So a dependent folds this output's `hashout` into its
+        // own key and then stages the bytes. Another process that forces the
+        // same addr in between stores its bytes beside these. The riding read
+        // keeps these from being deleted. It is taken before the gateway is
+        // released, as on the miss path below.
         //
         // That read covers the bytes while artifacts carrying it are alive, not
-        // the whole request: between the meta edge that folded the hashout and
-        // the exec edge that stages the bytes, it can lapse. The exec edge then
-        // re-acquires it and rechecks the revision ([`GuardSlot::hold`]): with
-        // this run's bytes gone and others in their place, the resolution fails
-        // with `RevisionChangedError` rather than staging bytes the key never
-        // named.
+        // the whole request. It can lapse between the meta edge that folded the
+        // hashout and the exec edge that stages the bytes. The exec edge then
+        // takes it again and checks the revision ([`GuardSlot::hold`]). If other
+        // bytes have replaced this run's, the resolution fails with
+        // `RevisionChangedError` and does not stage bytes the key never named.
         if !can_cache {
-            // It runs, whatever the cache holds: realize first (H3), before
-            // the gateway (I3).
+            // The target runs whatever the cache holds, so every target its key
+            // covers must run first, and never while the gateway is held.
             if rs.unrealized(opts.realize) {
                 Box::pin(self.realize(&rs, opts.realize)).await?;
             }
             let durable = def.target.cache.enabled && !opts.shell && !rs.hash_only();
-            // pluginfs targets are pure, ephemeral filesystem reads (cache off):
-            // no cross-process state to serialize and GC never touches them, so
-            // the per-addr lock is pure overhead. Skip it.
+            // pluginfs targets only read the filesystem, with the cache off.
+            // They have no cross-process state to serialize and GC never
+            // touches them, so they need no per-addr lock.
             // TODO(targetdef): expose this as an explicit flag on TargetDef
             // (e.g. `needs_lock`) instead of hardcoding the fs driver name here.
             let skip_lock = opts.spec.driver == hbuiltins::pluginfs::DRIVER_NAME;
             // This path looks in no remote cache, but its run may restore a
-            // scratch from one. Before the gateway, as on the miss path
-            // below (D18).
+            // scratch from one. Fetch the credentials before the gateway, as on
+            // the miss path below.
             let scratch = self
                 .wants_remote_scratch(&rs, addr, &def.target.inputs, opts.no_scratch)
                 .await;
@@ -6881,20 +6845,21 @@ impl Engine {
             } else {
                 self.refuse_build_cycle(&rs, addr).await?;
                 // A hash-only request may build here, unlike on the cacheable
-                // paths below: it carries neither `force` nor `no_scratch` (no
-                // `Selection` reaches it either), so only a cache-off or shell
-                // target lands in this branch, and running one stores nothing.
-                // The request it is nested in holds no gateway by then: every
-                // one is released before the codegen write-back that recomputes
-                // hashes. Refusing made the in_place write-back guard unable to
-                // verify any target whose meta chain crosses a cache-off dep
-                // (e.g. a toolchain reached through `//@heph/bin:*` — hostbin is
-                // cache-off), failing `r lint //...` on already-linted trees.
+                // paths below. It carries neither `force` nor `no_scratch`, and
+                // no `Selection` reaches it. So only a cache-off or shell target
+                // gets to this branch, and running one stores nothing. The
+                // request it is nested in holds no gateway by then: every one is
+                // released before the codegen write-back that recomputes hashes.
+                // If this refused, the `in_place` write-back guard could not
+                // verify a target whose meta chain crosses a cache-off dep, such
+                // as a toolchain reached through `//@heph/bin:*`. Then
+                // `r lint //...` would fail on trees that are already linted.
                 Some(self.lock_for_build(&rs, addr).await?)
             };
-            // This run looks for no hit, but others do meanwhile, and after it
-            // if it fails: a stale entry goes first here too. One that cannot
-            // be read is what `--force` may be here to replace.
+            // This run looks for no hit, but other runs do, during it and after
+            // it if it fails. So a stale entry is deleted first here too. An
+            // entry that cannot be read is no error: `--force` may be here to
+            // replace it.
             let mut old = None;
             if durable && gateway.is_some() {
                 let max_age = def.target.cache.max_age_local;
@@ -6917,7 +6882,7 @@ impl Engine {
                     .await?,
             );
             // The dependents of an "inputs" target are not keyed on its output,
-            // so nothing else would say that it moved (H5).
+            // so nothing else would say that the output changed.
             if def.target.dependents_key() == DependentsKey::Hashin
                 && let Some(changed) = old.and_then(|old| changed_outputs(&old, &executed.meta))
             {
@@ -6925,7 +6890,8 @@ impl Engine {
             }
             let (guard, handed) = match gateway {
                 Some(gateway) if durable => {
-                    // Same gap-free hand-off as the miss path below.
+                    // As on the miss path below, take the read before the
+                    // gateway is released, so no delete can come in between.
                     let manifest = executed.stored(addr)?;
                     let read = self
                         .result_lock()
@@ -6962,60 +6928,59 @@ impl Engine {
                 self.announce_if_blocked(&rs, addr, self.result_lock().read(addr, hashin, ctoken)),
             )
             .await?;
-        // A stale entry falls through as a miss: a hash-only request answers
-        // "unknown" below, running nothing and leaving the entry alone (I3),
-        // and anything else re-probes under the gateway and rebuilds.
+        // A stale entry falls through as a miss. A hash-only request answers
+        // "unknown" below, runs nothing and leaves the entry alone. Any other
+        // request probes again under the gateway and rebuilds.
         let max_age = def.target.cache.max_age_local;
         if let Probe::Live(manifest) = self
             .probe_cache_manifest(&rs, addr, hashin, max_age)
             .await?
         {
-            // A. Hit — share this read; each caller reads its own outputs under
-            // it and offers the codegen write-back / fixpoint in
-            // `execute_and_cache` (once per addr, under this riding read). The
-            // parsed manifest rides along so callers skip a second read+parse.
-            // Where its blobs live is left unresolved: a caller that needs bytes
-            // and hasn't got them forces the cell, and one that only needs
-            // hashouts never does.
+            // A. Hit: share this read. In `execute_and_cache`, each caller reads
+            // its own outputs under it, and the codegen write-back and fixpoint
+            // run once per addr. The parsed manifest is returned too, so callers
+            // do not read and parse it again. Where its blobs are is not
+            // resolved here: a caller that needs bytes that are not local
+            // resolves it, and one that only needs hashouts never does.
             return Ok(self.local_hit(&rs, addr, hashin, manifest, read).await);
         }
 
         // B. Miss: drop the read and take the target's gateway, which every
         //    build of it holds from here until its outputs are stored.
         //
-        //    Unless this is a hash-only request, which must not build: the
-        //    request it is nested inside only asked what the hash is. Answer
-        //    "unknown" and let the caller decide.
+        //    A hash-only request must not build: the request it is nested in
+        //    only asked what the hash is. Answer "unknown" and let the caller
+        //    decide.
         if rs.hash_only() {
             return Err(HashUnknownError { addr: addr.clone() }.into());
         }
         drop(read);
         self.bootstrap_for_build(&rs, def, opts.no_scratch).await?;
-        // A miss that is about to run first realizes its set (H3), and never
-        // under the gateway (I3): the first pass that settles on running drops
-        // it, realizes, and goes round once more, since the entry may have been
-        // built, or its host path brought back, meanwhile. The second pass
-        // finds the set realized, so there are at most two. What the first one
-        // learned is kept: a remote is asked once, and an entry seen stale is
-        // the reason of the miss and keeps the remote out of it (I6), also when
-        // it is gone by the second pass.
+        // A miss that is about to run first realizes its set, and never while
+        // it holds the gateway. So the first pass that decides to run releases
+        // the gateway, realizes, and loops once more, because the entry may have
+        // been built, or its host path brought back, meanwhile. The second pass
+        // finds the set realized, so there are at most two. The second pass
+        // keeps what the first one learned. A remote is asked once. An entry
+        // seen stale stays the reason of the miss and keeps this run from asking
+        // the remote, even when the entry is gone by the second pass.
         let (mut asked_remote, mut stale) = (false, None);
         let (gateway, executed, manifest, remote, hit) = loop {
             self.refuse_build_cycle(&rs, addr).await?;
             let gateway = self.lock_for_build(&rs, addr).await?;
 
-            // Re-check (manifest level) under the gateway: covers the drop window
-            // above and any build that stored the artifacts while we waited. The
-            // gateway excludes every other build and delete, so one re-check
-            // suffices. A miss that lost the race shares the winner's result here,
-            // whoever is still reading it (N10); otherwise we execute + cache the
-            // full set, which `build_eresult` filters per caller.
+            // Check the manifest again under the gateway: another build may have
+            // stored the artifacts since the read was dropped above. The gateway
+            // excludes every other build and delete, so one more check is enough.
+            // If another build did store them, this shares its result, whoever is
+            // still reading it. Otherwise this executes and caches the full set,
+            // which `build_eresult` filters per caller.
             let (executed, manifest, remote, hit) = match self
                 .probe_cache_manifest(&rs, addr, hashin, max_age)
                 .await
                 .with_context(|| format!("probing the local cache for {addr}"))?
             {
-                // Branch A, reached late.
+                // A hit, as in A above, found after the wait.
                 Probe::Live(manifest) => {
                     let read = self
                         .result_lock()
@@ -7026,9 +6991,10 @@ impl Engine {
                     return Ok(self.local_hit(&rs, addr, hashin, manifest, read).await);
                 }
                 probe @ (Probe::Absent | Probe::Stale { .. }) => {
-                    // A stale entry (I5, D27) is a miss with a reason, and is gone
-                    // before its re-run (see `delete_stale_entry`). Not on a pass that
-                    // realizes first: that may fail, or bring the path back.
+                    // A stale entry is a miss with a reason, and is deleted before
+                    // its re-run (see `delete_stale_entry`). A pass that realizes
+                    // first does not delete it: realizing may fail, or bring the
+                    // host path back.
                     let unrealized = rs.unrealized(opts.realize);
                     if let Probe::Stale { reason, manifest } = probe {
                         if !unrealized {
@@ -7036,18 +7002,18 @@ impl Engine {
                         }
                         stale = Some((reason, manifest));
                     }
-                    // The settled local miss: both probes came back empty, the last
-                    // under the gateway, so this fires exactly once per cold target — the
-                    // probe itself stays silent on a miss (see
-                    // `probe_cache_manifest`). Uncacheable targets never reach this
-                    // path (early return above), so the hit/miss stats cover only
-                    // targets that could have hit. A hash-only request returned
-                    // before the gateway, so none of the events below is one.
+                    // The final local miss: both probes found nothing, the last one
+                    // under the gateway. So this is emitted exactly once per cold
+                    // target. The probe itself emits nothing on a miss (see
+                    // `probe_cache_manifest`). Uncacheable targets return above, so
+                    // the hit/miss stats cover only targets that could have hit. A
+                    // hash-only request also returned above, so it emits none of
+                    // the events below.
                     //
-                    // Not settled on a pass that may realize and look again: then
-                    // it is emitted below, once the remote answered.
+                    // On a pass that may realize and look again, the miss is not
+                    // final yet. It is then emitted below, once the remote answered.
                     //
-                    // Formatted once for every event this branch emits.
+                    // The addr is formatted once for every event of this branch.
                     let addr_s = addr.format();
                     let local_miss = || {
                         rs.emit(crate::engine::event::BuildEventKind::LocalCacheMiss {
@@ -7066,22 +7032,23 @@ impl Engine {
                     // gateway, which excludes GC and other writers) and each caller pulls
                     // the groups it reads in `execute_and_cache`.
                     //
-                    // Bracket the pull with one `RemoteCacheRead` span per target
-                    // (only when a readable cache exists) so a slow download shows as
-                    // a single `↓` op in the per-target timeline — never one per
-                    // blob/cache.
-                    // Honor the target's `remote_enabled`: drivers whose output
-                    // embeds host-local paths (e.g. the nix driver bakes absolute
-                    // `/nix/store/...` wrapper paths) set it false so a wrapper built
-                    // on one machine is never pulled onto another that lacks that
-                    // store path — which would `exec` a missing path (status 127).
-                    // `remote()` is also false for a `max_age_local` target
-                    // (D17): the remote keeps no write time.
+                    // One `RemoteCacheRead` span per target covers the pull, only
+                    // when a readable cache exists. So a slow download shows as one
+                    // `↓` op in the per-target timeline, never one per blob or
+                    // cache.
                     //
-                    // After a stale miss the remote is skipped for this run
-                    // (I6): what it holds names no host path, so it is either
-                    // a revision built on another machine or the same stale
-                    // output, and neither is checked here.
+                    // The target's `remote_enabled` counts here. A driver whose
+                    // output holds host-local paths sets it to false. For example,
+                    // the nix driver writes absolute `/nix/store/...` paths into
+                    // its wrappers. On a machine without that store path, a pulled
+                    // wrapper would `exec` a missing path (status 127).
+                    // `remote()` is also false for a `max_age_local` target,
+                    // because the remote keeps no write time.
+                    //
+                    // After a stale miss this run does not ask the remote. What the
+                    // remote holds names no host path, so it is either a revision
+                    // built on another machine or the same stale output, and
+                    // neither is checked here.
                     let ask_remote = !asked_remote
                         && stale.is_none()
                         && def.target.cache.remote()
@@ -7092,12 +7059,12 @@ impl Engine {
                         // Every blob a caller of this addr could read must still be on
                         // the remote for the hit to stand (see `probe_remote_revision`).
                         let needed: Vec<String> = def.target.output_names();
-                        // A backend read error is not an error here: the remote
-                        // set reports it as absence (breaker), so the target is a
-                        // plain `Miss`. Only a local error the probe propagates
-                        // (storing a blob, mirroring the manifest) or a
-                        // cancellation returns here, before any outcome: the
-                        // resolution failed, nothing was settled.
+                        // A backend read error is not an error here: the circuit
+                        // breaker of the remote set reports it as absence, so the
+                        // target is a plain `Miss`. Only a cancellation, or a local
+                        // error (storing a blob, mirroring the manifest), returns
+                        // here. It returns before any outcome is emitted, because
+                        // the resolution failed.
                         crate::engine::event::emit_scope(
                             &rs,
                             crate::engine::event::BuildEventKind::RemoteCacheReadStart {
@@ -7121,8 +7088,8 @@ impl Engine {
                     };
                     if unrealized {
                         if located.is_none() {
-                            // Nobody has it: it runs. No lock is held while what
-                            // it was keyed over does (I3).
+                            // No cache has it, so it runs. The targets its key
+                            // covers run first, and no lock is held meanwhile.
                             drop(gateway);
                             Box::pin(self.realize(&rs, opts.realize)).await?;
                             continue;
@@ -7131,10 +7098,10 @@ impl Engine {
                     }
                     match located {
                         Some((manifest, rev)) => {
-                            // A revision located on the remote is a cache hit —
-                            // "already built elsewhere", execution skipped. Emit it so
-                            // the cached count (TUI, GHA, telemetry) reflects remote
-                            // hits, not just local ones.
+                            // A revision located on the remote is a cache hit: it was
+                            // built elsewhere, and nothing executes here. Emit it so
+                            // the cached count (TUI, GHA, telemetry) includes remote
+                            // hits.
                             rs.emit(crate::engine::event::BuildEventKind::RemoteCacheHit {
                                 addr: addr_s.clone(),
                                 cache: self.remote_caches.cache_name(&rev).map(str::to_owned),
@@ -7145,9 +7112,8 @@ impl Engine {
                                 reason: None,
                                 stale_host_path: None,
                             });
-                            // The one place the answer is already in hand: this cell
-                            // just located the revision, so the lazy cell starts
-                            // resolved and no caller re-fetches the manifest.
+                            // The revision was just located, so the lazy remote cell
+                            // starts resolved and no caller fetches the manifest again.
                             (
                                 None,
                                 Some(Arc::new(ResolvedManifest {
@@ -7160,16 +7126,16 @@ impl Engine {
                             )
                         }
                         None => {
-                            // Only a real remote lookup that came back empty is a
-                            // remote miss; skip the event when no readable remote was
-                            // consulted at all.
+                            // Only a remote lookup that found nothing is a remote
+                            // miss. When no remote was asked, there is no event.
                             if asked_remote {
                                 rs.emit(crate::engine::event::BuildEventKind::RemoteCacheMiss {
                                     addr: addr_s.clone(),
                                 });
                             }
-                            // The target's outcome, remote or not, and before the
-                            // build: a build that then fails still had to build.
+                            // The target's outcome, whether or not a remote was asked.
+                            // It is emitted before the build, because a build that
+                            // fails is a miss too.
                             rs.emit(crate::engine::event::BuildEventKind::CacheOutcome {
                                 addr: addr_s.clone(),
                                 outcome: hcore::events::CacheOutcomeKind::Miss,
@@ -7183,9 +7149,9 @@ impl Engine {
                                 .clone()
                                 .execute_and_cache_inner(rs.clone(), opts)
                                 .await?;
-                            // An expired entry's re-run is expected to differ
-                            // now and then (live state); only a gone host
-                            // path's is reported (I5).
+                            // The re-run of an expired entry may well differ,
+                            // because it reads live state. Only the re-run for a
+                            // host path that is gone is reported.
                             if let Some((StaleReason::HostPathGone { path }, old)) = &stale {
                                 report_stale_rebuild(&rs, &def.target, path, old, &executed.meta);
                             }
@@ -7197,15 +7163,15 @@ impl Engine {
             break (gateway, executed, manifest, remote, hit);
         };
 
-        // A hit after all, on the remote: the last failure is stale. Under the
-        // gateway. An execute cleared it itself.
+        // A hit on the remote: the last failure is stale. Clear it while the
+        // gateway is held. An execute clears it itself.
         if executed.is_none() {
             rs.clear_failure(&self.failure_slots, addr).await;
         }
 
-        // Take the read while still holding the gateway (gap-free: a delete
-        // needs the gateway too, so nothing can delete what we just confirmed or
-        // wrote), then release the gateway. The read rides with the artifacts.
+        // Take the read while the gateway is still held, then release the
+        // gateway. A delete needs the gateway too, so nothing can delete what was
+        // just confirmed or written. The read rides with the artifacts.
         let read = self
             .result_lock()
             .read(addr, hashin, ctoken)
@@ -7234,30 +7200,29 @@ impl Engine {
         ))
     }
 
-    /// Reconcile a codegen target's outputs with the tree, however the target was
+    /// Write a codegen target's outputs to the tree, however the target was
     /// reached.
     ///
-    /// A codegen target's contract is about the *tree*, not about the invocation:
-    /// `copy` says "this generated file lives here, and the provenance xattr keeps
-    /// `glob()` off it", `in_place` says "these committed files are the transform's
-    /// output". Neither claim is weaker because the run reached the target through
-    /// a dependent or a group instead of naming it — that only changes what the
-    /// user typed, not what the graph says the tree should hold. So this runs on
-    /// every frame that resolves the target: the top-level one, a dependent, and
-    /// the `meta` walk that only hashes it (the whole of a fully-cached build).
+    /// A codegen target says what the *tree* holds, whatever the command is.
+    /// `copy` says "this generated file lives here, and the codegen index keeps
+    /// `glob()` off it". `in_place` says "these committed files are the
+    /// transform's output". Both hold also when the run reaches the target
+    /// through a dependent or a group. So this runs on every frame that resolves
+    /// the target: the top-level one, a dependent, and the `meta` walk that only
+    /// hashes it (in a fully cached build, that is every frame).
     ///
     /// Single-flighted per addr per request, so the tree is written once however
-    /// many frames offer it — and so the guard below and the fixpoint registration,
-    /// which belong with the write, run once too.
+    /// many frames get here. The guard below and the fixpoint registration run
+    /// once too.
     ///
-    /// Skipped on a hash-only request: those are nested inside a live resolution
-    /// (the write-back guard, the fixpoint recompute) and must not touch the tree.
-    /// A frozen run does not write but still runs — that is where it diffs.
+    /// Skipped on a hash-only request. Such a request is nested in a live
+    /// resolution (the write-back guard, the fixpoint recompute) and must not
+    /// touch the tree. A frozen run does not write, but it makes its diff here.
     ///
     /// `compared` is what this frame found when it compared the same outputs.
-    /// On [`Compared::Same`] a frozen run has no more to do, and any other
+    /// On [`Compared::Same`] a frozen run has no more to do, and any other run
     /// writes the `copy` outputs alone. Those still go through the codegen
-    /// index, which records a file whether or not its bytes had to move.
+    /// index, which records a file even when its bytes did not change.
     async fn materialize_codegen(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -7330,10 +7295,10 @@ impl Engine {
         let groups = codegen_groups(def);
 
         // The calling frame's artifacts cover the codegen groups when it executed
-        // the target (that hands back the full output set) or asked for them
-        // itself. Otherwise fetch exactly what is missing: a dependent reads one
-        // group and the `meta` walk reads none at all — neither is a reason to
-        // leave the rest of the target's files unreconciled.
+        // the target (which returns every output) or asked for them itself.
+        // Otherwise fetch exactly what is missing. A dependent reads one group
+        // and the `meta` walk reads none, but the target's other files must
+        // still be written.
         let missing: Vec<String> = groups
             .iter()
             .filter(|g| {
@@ -7355,10 +7320,10 @@ impl Engine {
                     _read = Some(held);
                 }
                 // The revision is cached but its bytes are gone (evicted remote,
-                // failed transfer). The frame that actually reads those outputs
-                // rebuilds — see the `unavailable` branch of `execute_and_cache` —
-                // and this write-back rides the next resolution. Nothing to write
-                // is not a reason to fail a build that asked for something else.
+                // failed transfer). A frame that reads those outputs rebuilds
+                // (see `rebuild_unavailable`), and the next resolution does this
+                // write-back. A build that asked for something else must not fail
+                // because there is nothing to write.
                 None => {
                     tracing::debug!(
                         addr = %def.target.addr,
@@ -7370,11 +7335,11 @@ impl Engine {
             }
         }
 
-        // Guard the write against a tree that moved under us — an in_place target
-        // is about to overwrite the very files it hashed as inputs. It lives here,
-        // inside the single flight, because it exists to protect this write: one
-        // write, one guard, whichever frame got here first. No such write, no
-        // guard.
+        // Check that the tree did not change during the run: an `in_place`
+        // target is about to overwrite the files it hashed as inputs. The check
+        // is here, inside the single flight, so that it runs once for the one
+        // write, whichever frame gets here first. Without such a write there is
+        // no check.
         if !frozen && pending {
             Arc::clone(&self)
                 .check_in_place_inputs_unchanged(&rs, def)
@@ -7387,7 +7352,7 @@ impl Engine {
             let index = Arc::clone(&self.codegen_index);
             hcore::blocking::run(move || {
                 // The frozen check writes and records nothing and takes no
-                // lock; its snapshot only steers the `in_place` guard.
+                // lock. Only the `in_place` guard uses its snapshot.
                 let snap = index.snapshot()?;
                 Self::materialize_codegen_tree(
                     &target,
@@ -7406,20 +7371,20 @@ impl Engine {
             self.codegen_write_back(&rs, def, cached, pending).await?
         };
 
-        // Test-only seam: an edit landing here reaches the fixpoint recompute
-        // below but not the revision it would file. See
+        // For tests: an edit made here reaches the fixpoint recompute below but
+        // not the revision it would file. See
         // `Engine::set_codegen_written_hook`.
         #[cfg(any(test, feature = "test-support"))]
         if !frozen && let Some(hook) = &self.codegen_written_hook {
             hook(&def.target.addr);
         }
 
-        // Fixpoint registration: idempotent, and a no-op unless this is an in_place
-        // target whose tree just moved — when the write-back moved nothing, the
-        // guard above already established that the tree hashes to `hashin`, so the
-        // fixpoint would recompute that same key and early-return. Skipping it
-        // there saves a full input re-hash on the steady-state path (an
-        // already-formatted tree), which is the common case.
+        // Register the fixpoint. This is idempotent, and does nothing unless an
+        // `in_place` target just changed the tree. When the write-back wrote
+        // nothing, the guard above already found that the tree hashes to
+        // `hashin`, so the fixpoint would compute that same key and return. To
+        // skip it then saves hashing every input again in the common case, a
+        // tree that is already formatted.
         if !frozen
             && !written.is_empty()
             && let Some(source) = fixpoint_source
@@ -7430,20 +7395,21 @@ impl Engine {
         Ok(())
     }
 
-    /// A non-frozen write-back, under the codegen index's write protocol
-    /// (spec: Write protocol; J2, J5, J9).
+    /// A write-back that is not frozen, under the write protocol of the codegen
+    /// index:
     ///
-    /// 1. One blocking job, no lock: the [`Landing`](hwalk::codegen_index::Landing)
-    ///    of every `copy` entry (unchanged ones included) against a snapshot.
-    ///    Nothing to do — a warm run — returns here: no lock, no commit, no
-    ///    file. A target with `in_place` groups still runs the byte mover for
-    ///    them, its `copy` entries untouched.
-    /// 2. With no db yet, the import lock (async, cancellable) and
-    ///    `create_db` under it, released before the target lock.
-    /// 3. The target's codegen lock (async, cancellable: no blocking permit
-    ///    held while waiting); its guard moves into a second blocking job that
-    ///    marks the rows pending, moves only the selected bytes, and settles.
-    ///    A failed settle fails the write-back.
+    /// 1. One blocking job, with no lock, compares the
+    ///    [`Landing`](hwalk::codegen_index::Landing) of every `copy` entry
+    ///    (unchanged ones included) with a snapshot. If there is nothing to do,
+    ///    as on a warm run, it returns here: no lock, no commit, no file. A
+    ///    target with `in_place` groups still writes those, and leaves its
+    ///    `copy` entries alone.
+    /// 2. If there is no db yet, it takes the import lock (async, cancellable),
+    ///    runs `create_db` under it, and releases it before the target lock.
+    /// 3. It takes the target's codegen lock (async, cancellable, so no blocking
+    ///    permit is held while it waits). The guard moves into a second blocking
+    ///    job, which marks the rows pending, writes only the selected bytes, and
+    ///    settles the rows. A failed settle fails the write-back.
     ///
     /// `in_place`: whether to write the `in_place` groups, if there are any.
     async fn codegen_write_back(
@@ -7465,9 +7431,10 @@ impl Engine {
         let plan = if has_copy {
             hcore::blocking::run(enclose!((target, cached, root, index, addr) move || {
                 let landings = codegen_landings(&target, &cached, &root)?;
-                // Of an entry made on Linux: on a Mac the second file would
-                // replace the first in the user's tree. An `in_place` file is
-                // one of that tree's, which has no such pair.
+                // An entry made on Linux can hold two paths that differ only in
+                // case. On a Mac the second file would replace the first in the
+                // user's tree. An `in_place` file is already in that tree, which
+                // has no such pair.
                 if hcore::case_clash::refused_here() {
                     let paths = landings.iter().map(|l| l.path.as_slice());
                     output_case::check_restored(&target.addr, paths)?;
@@ -7491,7 +7458,7 @@ impl Engine {
             let import = self.codegen_locks.import(rs.ctoken()).await?;
             let idx = Arc::clone(&index);
             // The guard moves into the job and is released when it ends,
-            // before the target lock is taken (J9).
+            // before the target lock is taken.
             hcore::blocking::run(move || idx.create_db(&import).map(drop))
                 .await
                 .context("creating the codegen index")?;
@@ -7564,14 +7531,15 @@ impl Engine {
         Ok(written)
     }
 
-    /// The byte mover for a write-back that records nothing in the codegen
-    /// index: every `copy` entry is left alone, and the `in_place` guard
-    /// ([`in_place_skips`]) reads a fresh snapshot, so a path another target
-    /// recorded is left to its owner and one recorded for this target is
-    /// refused. `in_place` files are sources, not generated files, so the
-    /// index has nothing to record for them (docs/CODEGEN.md). Shared by a
-    /// passing write-back with no `copy` entry to write and by the write-back
-    /// of a failed run, so the two cannot drift.
+    /// Write the `in_place` outputs alone, and record nothing in the codegen
+    /// index. `in_place` files are sources, not generated files, so the index
+    /// has nothing to record for them (see `docs/CODEGEN.md`). Every `copy`
+    /// entry is left alone. The `in_place` guard ([`in_place_skips`]) reads a
+    /// fresh snapshot: a path that another target recorded is left to its
+    /// owner, and one recorded for this target is refused.
+    ///
+    /// A passing write-back with no `copy` entry to write and the write-back of
+    /// a failed run both use this, so they behave the same.
     async fn write_in_place_only(
         &self,
         target: Arc<crate::engine::driver::targetdef::TargetDef>,
@@ -7597,42 +7565,41 @@ impl Engine {
         .await
     }
 
-    /// Write a failed `in_place` run's fixes back over the tree (D12, D15,
-    /// D16), from the [`FailureWriteBack`] the managed layer attached to `err`.
-    /// The target still fails (D3): this only decides what reaches the tree,
-    /// and reports it for the failure box.
+    /// Write a failed `in_place` run's fixes back over the tree, from the
+    /// [`FailureWriteBack`] the managed layer attached to `err`. The target
+    /// still fails: this only decides what reaches the tree, and reports it for
+    /// the failure box.
     ///
-    /// The engine's half of the D16 predicate, re-checked here because the
-    /// managed layer cannot see `--frozen` and is not to be trusted with the
-    /// tree: a target with a `write_on_failure` path, a process exit behind
-    /// `err`, not `--shell`, not hash-only, not cancelled, not timed out (a
-    /// timeout stops the run as a signal does, and may cut a fixer off
-    /// mid-write, whatever exit the process reports after). Then:
-    /// `--frozen`, a signal, or an exit code of 128 and above write nothing
-    /// and say why; an exit code from 1 to 127 writes.
+    /// The engine checks the conditions itself, because the managed layer
+    /// cannot see `--frozen` and must not decide what is written to the tree.
+    /// The target needs a `write_on_failure` path, and `err` must come from a
+    /// process exit. The run must not be `--shell`, hash-only, cancelled or
+    /// timed out. A timeout stops the run as a signal does, and may stop a
+    /// fixer in the middle of a write, whatever exit code the process then
+    /// reports. After that, `--frozen`, a signal, or an exit code of 128 and
+    /// above write nothing and say why. An exit code from 1 to 127 writes.
     ///
-    /// Entered through the **same** `mem_codegen_tree` cell as a passing
-    /// write-back, so one addr is written once per request whichever frame
-    /// gets there first — the "unavailable, rebuild" branch of
-    /// `execute_and_cache` included: when a passing frame already wrote, this
-    /// writes nothing and reports nothing. Inside, the same moved-source guard
-    /// ([`Self::check_in_place_inputs_unchanged`]) runs first; then the same
-    /// byte mover as a passing `in_place` write-back
-    /// ([`Self::write_in_place_only`]) over the run's tars, whose guard reads
-    /// the codegen index. No cache write, no fixpoint and no index record: a
-    /// failed run recorded no revision (E1), and an `in_place` file is a
-    /// source, which the index never records.
+    /// It uses the **same** `mem_codegen_tree` cell as a passing write-back, so
+    /// one addr is written once per request, whichever frame gets there first.
+    /// That includes a rebuild of unavailable blobs in `execute_and_cache`.
+    /// When a passing frame already wrote, this writes and reports nothing.
+    /// Inside the cell, the same guard against changed sources
+    /// ([`Self::check_in_place_inputs_unchanged`]) runs first. Then
+    /// [`Self::write_in_place_only`] writes the run's tars, as it does for a
+    /// passing `in_place` write-back. There is no cache write, no fixpoint and
+    /// no index record: a failed run stores no revision, and an `in_place` file
+    /// is a source, which the index never records.
     ///
     /// Called from `execute`'s failure arm, after the sandbox was left for
     /// diagnostics (which keeps the directory, so the tars are still there)
     /// and before the slot is filled, which lists what was written in
     /// `fixes.txt`.
     ///
-    /// Never fails: a guard refusal — a source that really moved — is
-    /// [`FixesNotWritten::MovedSource`] plus the guard's message in
+    /// Never fails. When the guard refuses because a source changed, the result
+    /// is [`FixesNotWritten::MovedSource`] plus the guard's message in
     /// [`WriteBackOnFailure::error`], which the caller joins to the tool's
-    /// error (I5); a write error, or a guard that could not run, is a `warn!`,
-    /// [`FixesNotWritten::WriteFailed`] and the same error line (I7, U37).
+    /// error. A write error, or a guard that could not run, gives a `warn!`,
+    /// [`FixesNotWritten::WriteFailed`] and the same error line.
     ///
     /// [`FailureWriteBack`]: hplugin::error::FailureWriteBack
     /// [`FixesNotWritten::MovedSource`]: hplugin::error::FixesNotWritten::MovedSource
@@ -7674,12 +7641,12 @@ impl Engine {
             }
             hplugin::error::Exit::Code(_) => {}
         }
-        // Nothing collected (every declared path missing, or a driver that
-        // keeps no fixes): nothing to write, nothing to report. Unless the
-        // managed layer's collect failed (I7): its error already carries
-        // why, and the fixes say none were written (U43) — when no frame of
-        // this addr wrote the tree this request already, which the cell
-        // says, as it does below (HERM).
+        // Nothing was collected: every declared path is missing, or the driver
+        // keeps no fixes. Then there is nothing to write or report. But if the
+        // managed layer failed to collect, its error already says why, and the
+        // fixes report that none were written. That report is wrong if a frame
+        // of this addr already wrote the tree in this request, so check the
+        // cell first.
         let Some(write_back) = hplugin::error::failure_write_back(err) else {
             if hcore::hmemoizer::downcast_chain_ref::<hplugin::error::FixesNotWrittenWhy>(err)
                 .is_some()
@@ -7735,9 +7702,9 @@ impl Engine {
                     };
                     // The cell runs this closure at most once.
                     drop(ran.set(outcome));
-                    // Never an error in the cell: what a failed run's
-                    // write-back hit is reported on its own failure, not
-                    // replayed to a later frame of the same addr.
+                    // The cell never holds an error. An error of a failed run's
+                    // write-back is reported on that run's own failure, not to
+                    // a later frame of the same addr.
                     Ok(())
                 }),
             )
@@ -7774,9 +7741,8 @@ impl Engine {
         locked: &LockedResolution,
         outputs: &[String],
     ) -> anyhow::Result<Option<(Vec<ResultArtifact>, Held)>> {
-        // An execute hands back the *full* output set, so a caller that got
-        // here with something missing cannot exist, and there is nothing to
-        // read. A hit always has a guard.
+        // An execute returns *every* output, so its caller misses none and there
+        // is nothing to read here. A hit always has a guard.
         let (None, Some(slot)) = (&locked.executed, &locked.guard) else {
             return Ok(None);
         };
@@ -7790,28 +7756,26 @@ impl Engine {
         Ok(arts.map(|arts| (arts, held)))
     }
 
-    /// The byte-moving half of [`Self::materialize_codegen`]. For each codegen
-    /// output group:
+    /// The part of [`Self::materialize_codegen`] that compares and writes the
+    /// files. For each codegen output group:
     /// - `frozen`: build a unified diff between the generated bytes and the tree
-    ///   file, accumulate per-file diffs, and on any divergence return a
+    ///   file, collect the diffs of all files, and on any difference return a
     ///   [`FrozenCheckError`] without writing anything.
-    /// - otherwise: unpack the cached artifact into the workspace root (copy
-    ///   semantics). `Copy` (net-new) groups additionally stamp every written file
-    ///   with the codegen xattr so a later fs glob excludes them; `InPlace` groups
-    ///   are not stamped (they overwrite tracked source files).
+    /// - otherwise: copy the cached artifact into the workspace root. In a `Copy`
+    ///   group, every written file also gets the codegen xattr. Only an older
+    ///   heph reads it, to keep its globs off the file after a rollback. An
+    ///   `InPlace` group overwrites tracked source files, which get no xattr.
     ///
-    /// This walks every generated file, reads its bytes out of the cache, reads the
-    /// tree file back and (when frozen) diffs the two — the heaviest synchronous
-    /// read on the result path, and one that parks on any queued sqlite write to
-    /// the artifact it is walking. It does not belong on a runtime worker, so it is
-    /// synchronous and called only through `hcore::blocking::run`.
+    /// This walks every generated file, reads its bytes out of the cache, reads
+    /// the tree file and (when frozen) diffs the two. It is the heaviest
+    /// synchronous read on the result path, and it waits for any queued sqlite
+    /// write to the artifact it walks. That must not block a runtime worker, so
+    /// it is called only through `hcore::blocking::run`.
     ///
-    /// A pool job outliving a cancelled caller is the accepted cost: a run
-    /// cancelled mid write-back reports cancelled while the job finishes rewriting
-    /// the tree. Stopping half way would be worse — the write-back is per-file and
-    /// the tree is the user's source, so an abandoned job leaves a *partial*
-    /// codegen tree either way, and letting it finish at least leaves a consistent
-    /// one.
+    /// The job can outlive a cancelled caller: a run cancelled during the
+    /// write-back reports cancelled while the job finishes writing the tree.
+    /// This is deliberate. The write-back goes file by file over the user's
+    /// source, so stopping half way would leave a *partial* codegen tree.
     fn materialize_codegen_tree(
         target: &crate::engine::driver::targetdef::TargetDef,
         cached: &[ResultArtifact],
@@ -7822,29 +7786,29 @@ impl Engine {
         let frozen = w.frozen;
         let addr = target.addr.format();
 
-        // The root-relative paths this call actually moved, each with the
-        // content hashout (`hwalk::bytes_hashout`) it now holds. Content
-        // writes, exec-bit reconciles and symlink recreates all count; the
-        // codegen xattr does not (it is metadata, outside the `@heph/fs`
-        // content+exec-bit hash). Empty therefore means the tree still hashes
-        // exactly as it did before this call — which is what lets the caller
-        // skip the fixpoint recompute — and the fixpoint check uses the map
-        // itself: these are the only paths whose bytes may differ between what
-        // the run read and what the recompute reads, and only to these hashes.
+        // The root-relative paths this call changed, each with the content
+        // hashout (`hwalk::bytes_hashout`) it holds after the write. A content
+        // write, an exec-bit change and a recreated symlink all count. The
+        // codegen xattr does not: it is outside the `@heph/fs` hash of content
+        // and exec bit. So when the map is empty, the tree hashes as it did
+        // before this call, and the caller skips the fixpoint recompute. The
+        // fixpoint check uses the map itself. Only these paths may differ
+        // between what the run read and what the recompute reads, and only to
+        // these hashes.
         //
-        // The hash is computed from the bytes in memory, never re-read from
-        // disk: a re-read could see an edit that landed after the write, which
-        // is exactly what the check must catch. A recreated symlink maps to
-        // `None` — the fs walker follows links, and the write-back does not
-        // know the bytes behind one — so a written symlink refuses the fixpoint.
+        // The hash is computed from the bytes in memory, never read again from
+        // disk. A second read could see an edit made after the write, which is
+        // what the check must catch. A recreated symlink maps to `None`, because
+        // the fs walker follows links and the write-back does not know the bytes
+        // behind one. So a written symlink refuses the fixpoint.
         let mut written = WrittenPaths::default();
         let mut frozen_diff = hcore::failure::FrozenDiff::default();
 
         // Map each codegen output group to its declared mode (first non-None
-        // path wins). One group can back MULTIPLE cached Output artifacts (e.g.
-        // several `out` entries sharing a group), so the loop below is driven off
-        // the cached artifacts and looks the mode up per artifact — covering every
-        // artifact, and exactly once.
+        // path wins). One group can have MULTIPLE cached Output artifacts (e.g.
+        // several `out` entries sharing a group). So the loop below goes over the
+        // cached artifacts and looks up the mode of each, which covers every
+        // artifact exactly once.
         let group_mode = codegen_group_modes(target);
 
         for artifact in cached {
@@ -7871,10 +7835,10 @@ impl Engine {
                     if matches!(entry.kind, WalkEntryKind::Symlink { .. }) {
                         continue;
                     }
-                    // Symmetric with the write-back guard below: an `in_place`
-                    // target never touches a copy-owned tree file, so a
-                    // divergence there is not drift this target would reconcile —
-                    // don't flag it in the frozen check.
+                    // As in the write-back guard below, an `in_place` target
+                    // never touches a tree file that another target's `copy`
+                    // output owns. This target would not write a difference
+                    // there, so the frozen check does not report it.
                     if matches!(mode, CodegenMode::InPlace { .. })
                         && in_place_skips(w.snapshot, &addr, &codegen_rel(root, &entry.path)?)?
                     {
@@ -7891,7 +7855,8 @@ impl Engine {
                         let new = String::from_utf8_lossy(&bytes);
                         push_unified_diff(&mut frozen_diff, &path_label, &old, &new);
                     }
-                    // Real drift too: the non-frozen run would write it back.
+                    // This is a difference too: a run that is not frozen would
+                    // write it.
                     if differs.exec {
                         let want = if x { "executable" } else { "non-executable" };
                         frozen_diff.push(
@@ -7901,14 +7866,13 @@ impl Engine {
                     }
                 }
             } else {
-                // Materialize the generated tree into the workspace root, but
-                // write a file's bytes ONLY when they differ from what's on disk
-                // (and reconcile its exec bit separately, below). `@heph/fs`
-                // hashes inputs by (content, exec-bit), so re-reading an
-                // unchanged file yields the same hash and an idempotent in_place
-                // target hits the fixpoint cache instead of re-executing.
-                // Skipping identical writes also avoids needless source-control
-                // churn and pointless mtime bumps.
+                // Copy the generated tree into the workspace root, but write a
+                // file's bytes ONLY when they differ from the bytes on disk. The
+                // exec bit is handled separately, below. `@heph/fs` hashes inputs
+                // by (content, exec-bit), so an unchanged file keeps its hash,
+                // and an idempotent `in_place` target hits the fixpoint cache
+                // instead of running again. Skipping identical writes also keeps
+                // the mtime.
                 let stamp = target.addr.format();
                 let walker = artifact
                     .content
@@ -7918,19 +7882,18 @@ impl Engine {
                     let WalkEntry { path, kind } = entry
                         .with_context(|| format!("read codegen entry for write-back: {group}"))?;
                     let dest = root.join(&path);
-                    // An `in_place` target must not write back into a tree file
-                    // that another `codegen = "copy"` target owns (stamped with
-                    // the codegen xattr) — doing so would clobber the copy
-                    // target's output and leave the provenance pointing at the
-                    // wrong producer. Leave such files to their owner.
+                    // An `in_place` target must not write to a tree file that the
+                    // codegen index records for another `codegen = "copy"`
+                    // target. That would overwrite the other target's output, and
+                    // the index would name the wrong producer.
                     let rel = codegen_rel(root, &path)?;
                     if matches!(mode, CodegenMode::InPlace { .. })
                         && in_place_skips(w.snapshot, &addr, &rel)?
                     {
                         continue;
                     }
-                    // A `copy` entry is written only when the write protocol
-                    // selected it (step 2); the rest are already recorded.
+                    // A `copy` entry is written only when `codegen_write_back`
+                    // selected it. The rest are already recorded.
                     if matches!(mode, CodegenMode::Copy)
                         && w.copy_writes.is_some_and(|s| !s.contains(&rel))
                     {
@@ -7943,7 +7906,7 @@ impl Engine {
                             bytes: new_bytes,
                             x,
                         } => {
-                            // Whether this entry moved the tree: its bytes, its
+                            // Whether this entry changed the tree: its bytes, its
                             // exec bit, or both. Recorded once, below, with the
                             // hash of the final (bytes, `x`).
                             let mut moved = false;
@@ -7952,16 +7915,15 @@ impl Engine {
                                     .with_context(|| format!("write codegen file {:?}", dest))?;
                                 moved = true;
                             }
-                            // The exec bit is part of the `@heph/fs` (content,
-                            // exec-bit) input hash, so reconcile it to the
-                            // generated artifact's `x` even when the bytes are
-                            // unchanged — otherwise a target that only flips +x
-                            // would never land on disk and the recomputed
-                            // fixpoint key would disagree with what ran. Touch
-                            // only the exec bits, and only when the boolean
-                            // actually differs, so other mode bits stay put and
-                            // an already-correct file sees no spurious churn. Read
-                            // again here: a file just written has a new mode.
+                            // The exec bit is part of the `@heph/fs` input hash.
+                            // So set it to the generated artifact's `x` even
+                            // when the bytes are unchanged. Otherwise the change
+                            // of a target that only sets +x would never reach
+                            // the disk, and the recomputed fixpoint key would
+                            // not match what ran. Only the exec bits change, and
+                            // only when they differ, so the other mode bits stay
+                            // as they are. The mode is read again here, because
+                            // a file just written has a new one.
                             if differs.any() {
                                 use std::os::unix::fs::PermissionsExt;
                                 if let Ok(meta) = std::fs::metadata(&dest) {
@@ -7979,19 +7941,18 @@ impl Engine {
                                     }
                                 }
                             }
-                            // Stamp net-new (Copy) outputs so a later fs glob
-                            // excludes them. InPlace outputs overwrite tracked
-                            // sources and stay unstamped. (xattr is file metadata,
-                            // not content, so it does not perturb the content+x
-                            // fs hash.)
+                            // An older heph reads this xattr to keep its fs globs
+                            // off `Copy` outputs. `InPlace` outputs overwrite
+                            // tracked sources and do not get it. The xattr is not
+                            // in the fs hash, which covers only the content and
+                            // the exec bit.
                             if matches!(mode, CodegenMode::Copy) {
                                 stamp_codegen_xattr(&dest, &stamp)?;
                             }
-                            // The artifact's `x` is what the tree should now
-                            // carry. Had the reconcile above been skipped (its
-                            // metadata read failed), the tree's bit may differ,
-                            // the hashes then disagree, and the fixpoint check
-                            // refuses — the safe outcome.
+                            // The tree should have the artifact's `x`. If the
+                            // metadata read above failed, the exec bit was not
+                            // set and may differ. Then the hashes disagree and
+                            // the fixpoint check refuses, which is safe.
                             if moved {
                                 written.insert(path, Some(hwalk::bytes_hashout(&new_bytes, x)));
                             }
@@ -8017,8 +7978,8 @@ impl Engine {
                                     // here; `None` refuses the fixpoint.
                                     written.insert(path, None);
                                 }
-                                // Stamp Copy symlink outputs too, so a later fs
-                                // glob excludes them like regular Copy files.
+                                // `Copy` symlinks get the xattr too, for the same
+                                // reason as regular `Copy` files.
                                 if matches!(mode, CodegenMode::Copy) {
                                     stamp_codegen_xattr(&dest, &stamp)?;
                                 }
@@ -8039,8 +8000,8 @@ impl Engine {
         Ok(written)
     }
 
-    // Memoized by addr:hashin — at most one execute+cache cycle runs per target per request,
-    // preventing double-execute when the same target is requested with different output matchers.
+    // Memoized by addr:hashin, so a target executes and is cached at most once per request, even
+    // when it is requested with different output matchers.
     async fn execute_and_cache_inner(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -8056,16 +8017,16 @@ impl Engine {
         let no_scratch = opts.no_scratch;
         let key = (AddrKey(addr.clone()), hashin.clone());
 
-        // Computed again only after a query's cycle. That is met while the
-        // target's inputs are resolved, never once its driver was called, so
-        // the target still runs once.
+        // Computed again only after a query's cycle. A cycle is found while the
+        // target's inputs are resolved, before its driver is called, so the
+        // target still runs once.
         rs.memoized(&rs.data.mem_execute_cache, key, || {
             enclose!((self => engine, rs, addr, spec, def, hashin, interactive) move || async move {
-                // Approval gate: an `approval`-required target pauses here for
-                // an explicit user decision (interactive Y/N, stdin prompt, or
-                // `--auto-approve`). In a cell of its own, so a target prompts
-                // at most once per request even when this one is computed
-                // again. Runs before the execute semaphore is acquired, so a
+                // A target that requires `approval` waits here for the user's
+                // decision (interactive Y/N, stdin prompt, or
+                // `--auto-approve`). This has its own cell, so a target prompts
+                // at most once per request even when the outer cell is computed
+                // again. It runs before the execute semaphore is acquired, so a
                 // waiting prompt holds no worker permit.
                 if spec.approval.required {
                     rs.memoized(
@@ -8080,10 +8041,10 @@ impl Engine {
                     .with_context(|| format!("approval {addr}"))?;
                 }
                 hcore::hmemoizer::set_phase("execute_cache:engine_execute");
-                // `_execute_guard` is held to the end of this closure, past
-                // `cache_locally`, which reads the outputs out of the sandbox
-                // — and `_live_log` too, since it reads the run's live log,
-                // which is unlinked once the entry holds it.
+                // `_execute_guard` and `_live_log` are held to the end of this
+                // closure, past `cache_locally`. That call reads the outputs out
+                // of the sandbox, and the run's live log, which is unlinked once
+                // the entry holds it.
                 let crate::engine::execute::Executed {
                     artifacts,
                     host_paths,
@@ -8137,10 +8098,11 @@ impl Engine {
                     .with_context(|| format!("read artifact metas for {addr}"))
                 {
                     // A run that writes no durable entry (caching off, a
-                    // shell) has nowhere to keep its host paths: ignored.
+                    // shell) has nowhere to keep its host paths, so they are
+                    // ignored.
                     Ok((metas, artifacts)) if use_tmp_cache => Ok((metas, artifacts, Vec::new())),
-                    // I6 and I8, before anything is written: a refused
-                    // list leaves no manifest behind.
+                    // Check the declared host paths before anything is
+                    // written, so that a refused list leaves no manifest.
                     Ok((metas, artifacts)) => crate::engine::host_paths::checked_for_entry(
                         &addr,
                         def.target.cache.remote(),
@@ -8153,16 +8115,16 @@ impl Engine {
                 let (artifacts_meta, artifacts, host_paths) = match checked {
                     Ok(checked) => checked,
                     Err(err) => {
-                        // A target failure, like any `Err` leaving the
-                        // execute: nothing reads the sandbox past this
-                        // point, so it is removed, its slot guards first
-                        // as on the completion path below; under
-                        // `--keep-failed-sandboxes` it stays on disk for
-                        // a post-mortem of the artifacts it failed to
-                        // hash, or of the host paths it declared. A bare
-                        // `?` here would fall into the drop path, which
-                        // reclaims — that path must mean cancellation
-                        // only.
+                        // This is a target failure, like any `Err` that
+                        // leaves the execute. Nothing reads the sandbox
+                        // after this point, so it is removed. Its slot
+                        // guards drop first, as on the completion path
+                        // below. Under `--keep-failed-sandboxes` it stays
+                        // on disk, so that the user can look at the
+                        // artifacts it failed to hash or the host paths it
+                        // declared. Do not use a bare `?` here: it would
+                        // take the drop path, which is for cancellation
+                        // and unwinding only.
                         drop(sandbox_guards);
                         let fate = if engine.cfg.keep_failed_sandboxes {
                             let kept = engine.sandbox_on_disk(sandbox_teardown.dir());
@@ -8173,9 +8135,9 @@ impl Engine {
                             sandbox_teardown.reclaim(upper);
                             hplugin::error::SandboxFate::Removed
                         };
-                        // No slot is filled for a failure past the run;
-                        // the box learns the sandbox's fate from an empty
-                        // one, for a run that had a tree.
+                        // No slot is filled for a failure after the run.
+                        // For a run that had a sandbox tree, an empty slot
+                        // tells the failure box what happened to it.
                         let managed = engine
                             .drivers_by_name
                             .get(&spec.driver)
@@ -8190,14 +8152,13 @@ impl Engine {
 
                 hcore::hmemoizer::set_phase("execute_cache:cache_locally");
 
-                // Partition produced outputs. A zero-copy passthrough (an
-                // uncached source file flagged by its producer — e.g.
-                // `@heph/fs:file`) skips the local cache entirely and is
-                // carried as its raw `OutputArtifact`, so the cache-write
-                // hot path does no file read, tar, or copy. Everything else
-                // is packed/stored by `cache_locally`. Order is irrelevant —
-                // `build_eresult` filters by (group, type), not position —
-                // so the two sets are simply concatenated below.
+                // Split the produced outputs in two. A zero-copy passthrough
+                // is an uncached source file marked by its producer, e.g.
+                // `@heph/fs:file`. It skips the local cache and stays a raw
+                // `OutputArtifact`, so it costs no file read, tar or copy.
+                // `cache_locally` packs and stores everything else. The two
+                // sets are joined below in any order, because
+                // `build_eresult` filters by (group, type), not position.
                 let mut passthrough: Vec<ResultArtifact> = Vec::new();
                 let mut to_cache: Vec<outputartifact::OutputArtifact> = Vec::new();
                 for artifact in artifacts {
@@ -8209,13 +8170,13 @@ impl Engine {
                 }
 
                 // Run `cache_locally` (and emit a LocalCacheWrite span)
-                // whenever the target is genuinely cacheable — even with
-                // zero outputs. Writing an empty manifest is what lets a
-                // no-output gate/check target (e.g. `go_lint_gate`,
-                // `go_format_check`) register a cache HIT on re-run; the
-                // read side already treats an empty-artifact manifest as a
-                // hit. Skip only the tmp/all-passthrough path
-                // (`use_tmp_cache`), which persists nothing.
+                // whenever the target is cacheable, even with zero outputs.
+                // Without the empty manifest, a check target with no output
+                // (e.g. `go_lint_gate`, `go_format_check`) would never be a
+                // cache HIT. The read side treats a manifest with no
+                // artifacts as a hit. Skip only the tmp path where every
+                // output is a passthrough (`use_tmp_cache`), which stores
+                // nothing.
                 let stored = if to_cache.is_empty() && use_tmp_cache {
                     Ok((Vec::new(), None))
                 } else {
@@ -8262,72 +8223,69 @@ impl Engine {
                         }
                     })
                     .with_context(|| format!("cache_locally {addr}"))
-                    // A store that failed after a run that streamed: the
-                    // failure says it streamed (D6.1c). A marker, not an
-                    // empty slot: a slot would make the failure "kept",
-                    // so a store failing under a cancel would be a stop
-                    // or a failure depending on whether a TTY was attached.
+                    // When the store fails after a run whose output reached
+                    // a terminal, the failure says so. This is a marker,
+                    // not an empty slot, because a slot would make the
+                    // failure "kept". A store that fails under a cancel
+                    // would then be a stop or a failure depending on
+                    // whether a TTY was attached.
                     .map_err(|e| {
                         crate::engine::failure_slot::RunStreamed::mark(e, streamed)
                     });
 
-                // Remote push: fire-and-forget on a background task (tracked
-                // by `bg_pending`, so the CLI/TUI stays open until it drains).
-                // Cacheable revisions only — tmp/uncacheable are never shared.
-                // `remote_enabled` gates it too: a target whose output embeds
-                // host-local paths (nix wrappers) must never be uploaded, or
-                // another machine pulls a wrapper pointing at a store path it
-                // doesn't have.
+                // Push to the remote on a background task that nothing here
+                // waits for. `bg_pending` tracks it, so the CLI/TUI stays open
+                // until it is done. Tmp and uncacheable revisions are never
+                // shared. `remote_enabled` counts too: output that holds
+                // host-local paths (nix wrappers) must never be uploaded.
+                // Otherwise another machine pulls a wrapper that points at a
+                // store path it does not have.
                 if out.is_ok() && !use_tmp_cache && def.target.cache.remote() {
                     engine.spawn_remote_upload(&rs, addr.clone(), hashin.clone());
                 }
 
-                // Post-write GC: record that this target's stale revisions
-                // are due a trim, skipping uncacheable/tmp entries which are
-                // ephemeral and would be dropped anyway.
+                // Record that this target's stale revisions are due a trim.
+                // Uncacheable and tmp entries are skipped, because they are
+                // ephemeral and dropped anyway.
                 //
-                // Recorded, not run: the trim needs the target lock, and
-                // this request is the builder holding it right here, so its
-                // `try_lock_target` could never succeed — exactly how
-                // `cache.history` came to be unenforced during a run.
-                // `RequestState::defer_trim` submits it later, onto the
-                // bookkeeping lane and still fire-and-forget.
+                // The trim does not run here. It needs the target lock, which
+                // this request holds as the builder, so its `try_lock_target`
+                // could never succeed and `cache.history` would not be
+                // enforced. `RequestState::defer_trim` submits it later, onto
+                // the bookkeeping lane, and nothing waits for it.
                 if out.is_ok() && !use_tmp_cache {
                     rs.defer_trim(&addr, def.target.cache.history, hashin);
                 }
 
                 // Completion path of the sandbox teardown. The teardown is
                 // an RAII guard armed in `Engine::execute` when the path
-                // was claimed, and every exit resolves it exactly once,
-                // three ways:
+                // was claimed. Every exit resolves it exactly once, in one
+                // of three ways:
                 //
-                // * Reaching this line enqueues the bridge-owned cleanup
-                //   closure, generation-guarded. That includes a *failed
+                // * This line enqueues the cleanup closure that the bridge
+                //   owns, with a generation check. That includes a *failed
                 //   cache write* (`out` is `Err` here after a successful
-                //   run) — deliberately, matching the old `defer!`: the
-                //   run itself succeeded, so there is no process log tail
-                //   riding on this sandbox's survival.
-                // * A *failing target* never gets here: the run error in
+                //   run). The run itself succeeded, so no process log
+                //   needs this sandbox to stay.
+                // * A *failing target* never gets here. The run error in
                 //   `Engine::execute` (once its failure slot is filled)
                 //   and the `artifacts_meta` error above both `reclaim`
-                //   the sandbox, or, under `--keep-failed-sandboxes`,
-                //   resolve as `leave_for_diagnostics` and keep it on
-                //   disk until the addr's next run.
-                // * A bare drop — cancellation or an unwind, and only
-                //   those — enqueues a generation-checked reclaim.
+                //   the sandbox. Under `--keep-failed-sandboxes` they
+                //   call `leave_for_diagnostics` and keep it on disk until
+                //   the addr's next run.
+                // * A bare drop, which only cancellation or an unwind
+                //   causes, enqueues a reclaim with a generation check.
                 //
-                // The old `defer!` here also enqueued at drop time in this
-                // window, but *unguarded*: with cancellation now routine
-                // (cancel-on-abandonment), that handed the cleaner a
-                // `remove_dir_all` at an arbitrarily later time, racing the
-                // next execute of the same addr as it recreates this very
-                // directory. The generation check is what makes drop-time
-                // teardown safe in every ordering.
+                // The generation check makes teardown at drop time safe in
+                // every order. Without it, the cleaner could run
+                // `remove_dir_all` at any later time, while the next
+                // execute of the same addr recreates this directory. An
+                // abandoned run is cancelled, so such drops are common.
                 //
-                // Runs after `cache_locally`, which reads from the sandbox
-                // (`project_sandbox_cleanup_ordering`). SlotGuards drop
-                // first, having lived across that read; the bridge closure
-                // knows whether to rm the plain dir or the FUSE upper.
+                // This runs after `cache_locally`, which reads from the
+                // sandbox. The slot guards live across that read and drop
+                // first. The bridge closure knows whether to remove the
+                // plain directory or the FUSE upper.
                 drop(sandbox_guards);
                 sandbox_teardown.complete(format!("{addr}"));
 
@@ -8339,53 +8297,45 @@ impl Engine {
         .map_err(unwrap_arc_err)
     }
 
-    /// Refuse to write an in_place target's tree back when the sources moved
-    /// under it.
+    /// Refuse to write an `in_place` target's outputs to the tree when its
+    /// sources changed during the run.
     ///
-    /// An in_place target (a formatter, a lint fixer) rewrites the very files it
-    /// took as inputs, and the rewrite is derived from the bytes those inputs
-    /// held when the run hashed them. Everything between that hash and this
-    /// write-back — resolving deps, staging, executing, reading the cache — is a
-    /// window in which the tree can move: an editor save, a `git checkout`, a
-    /// concurrent run, a *sibling* in_place target in this very run.
-    /// `materialize_codegen` writes unconditionally, so without this check the
-    /// newer bytes are silently replaced by (stale bytes + transform), with no
-    /// error and no diff.
+    /// An `in_place` target (a formatter, a lint fixer) rewrites the files it
+    /// took as inputs, from the bytes they held when the run hashed them. The
+    /// tree can change between that hash and this write-back: an editor save, a
+    /// `git checkout`, a concurrent run, or another `in_place` target of this
+    /// run. `materialize_codegen` does not check before it writes. So without
+    /// this check the newer bytes would be replaced by a transform of the old
+    /// ones, with no error and no diff.
     ///
-    /// # What is checked, and why it is this and not the whole `hashin`
+    /// # What is checked, and why not the whole `hashin`
     ///
-    /// The contract is "the files this target is about to overwrite still hold
-    /// the bytes it hashed". That is a question about *this target's in_place
-    /// output paths*, and it is answered by re-reading exactly the `@heph/fs`
-    /// inputs covering them — `O(files written)`, not `O(transitive closure)`.
+    /// The rule is "the files this target is about to overwrite still hold the
+    /// bytes it hashed". So this reads again only the `@heph/fs` inputs that
+    /// cover *this target's `in_place` output paths*. That costs `O(files
+    /// written)`, not `O(transitive closure)`.
     ///
-    /// It used to be answered by recomputing the whole `hashin` under a fresh
-    /// request. That worked, and it cost the entire graph: `hashin` folds every
-    /// dep's hashout, so reproducing it re-resolved every spec, def, package walk
-    /// and provider probe beneath the target, with all twelve request memoizers
-    /// empty. On a fully cached `run lint //go/large/...` over 2000 Go packages
-    /// that was 1831 such requests re-resolving 26,768 nodes each, and it took
-    /// the run from 8.8s to 45.5s — for a question about one file per target.
+    /// To recompute the whole `hashin` under a fresh request would cost the
+    /// entire graph. `hashin` folds every dep's hashout, so every spec, def,
+    /// package walk and provider probe below the target would be resolved again
+    /// with empty memoizers. On a fully cached `run lint //go/large/...` over
+    /// 2000 Go packages, that is 1831 requests of 26,768 nodes each, and the run
+    /// takes 45.5s instead of 8.8s.
     ///
-    /// The narrowed check is **more** sensitive where it applies, not less: a
-    /// change in a watched file now trips it directly, where before it had to
-    /// survive being folded into a digest alongside every other input, and a
-    /// def-level change could in principle compensate it back to the same value.
+    /// A *dependency's* hashout that changes during the run does not fail the
+    /// write-back. This is deliberate. The target does not overwrite its
+    /// dependency, so the result is a stale *output*, which the next run
+    /// computes again, and no data is lost. Only the files being overwritten
+    /// cannot be recovered.
     ///
-    /// It is **less** sensitive in one deliberate way: a *dependency's* hashout
-    /// moving mid-run no longer fails the write-back. That is the intended trade
-    /// — the target is not about to overwrite its dependency, so a moved dep is
-    /// a stale *output*, which the next run recomputes, and not the data loss
-    /// this guard exists to prevent. Only the files being overwritten are
-    /// irreplaceable.
+    /// Called from inside the write-back's single flight, so it runs as often as
+    /// the write it guards: once per addr per request, and never on a frozen
+    /// run, which writes nothing. It does nothing for a target with no
+    /// `in_place` output, because no other output overwrites the target's own
+    /// inputs.
     ///
-    /// Called from inside the write-back's single flight, so it is scoped exactly
-    /// like the write it guards: once per addr per request, never on a frozen run
-    /// (which writes nothing at all), and a no-op for a target with no in_place
-    /// output (nothing else overwrites its own inputs).
-    ///
-    /// A failure to re-read is *not* waved through: not being able to confirm the
-    /// tree is precisely the case where overwriting it is unsafe.
+    /// A failure to read an input again is an error: when the tree cannot be
+    /// confirmed, it is not safe to overwrite it.
     async fn check_in_place_inputs_unchanged(
         self: Arc<Self>,
         rs: &Arc<RequestState>,
@@ -8397,7 +8347,7 @@ impl Engine {
         }
 
         let addr = &def.target.addr;
-        // Memoized on this request — the run already expanded these.
+        // Memoized on this request: the run already expanded these.
         let inputs = Arc::clone(&self)
             .expanded_inputs_for(rs.clone(), addr)
             .await
@@ -8405,20 +8355,20 @@ impl Engine {
                 format!("listing the inputs of {addr} to guard its in-place write-back")
             })?;
         // Only inputs that are *hashed* and that read a path being overwritten.
-        // An in_place output the target never read is not something it
-        // transformed, so there is no stale-transform hazard to guard — writing
-        // it is the declared behaviour.
+        // An `in_place` output that the target never read is not a transform of
+        // old bytes, so there is nothing to guard. The target declares that it
+        // writes that file.
         let watched = in_place_watched_inputs(&def.target.outputs, &inputs)
             .with_context(|| format!("{addr}: guarding its in-place write-back"))?;
         if watched.is_empty() {
             return Ok(());
         }
 
-        // One fresh request for the whole check. It exists only so the `@heph/fs`
-        // reads below re-stat the tree instead of answering from this run's
+        // One fresh request for the whole check. With it, the `@heph/fs` reads
+        // below stat the tree again instead of answering from this run's
         // snapshot: `cached_glob_walk` is keyed by `request_id`, and
         // `CachedWalker::file_hash` revalidates. Nothing else is resolved under
-        // it, which is the entire difference from what this used to cost.
+        // it, which keeps the check cheap.
         let fresh = self.new_nested_hash_only_state(rs, addr.clone());
         for input_addr in watched {
             let before = Arc::clone(&self)
@@ -8428,10 +8378,9 @@ impl Engine {
             let after = Arc::clone(&self)
                 .input_hashout(fresh.clone(), &input_addr)
                 .await
-                // Sealed for the same reason the whole-`hashin` recompute was:
-                // the chain may carry request-property markers that
-                // `classify_failure` refuses to record, which would leave a
-                // non-zero exit with nothing printed.
+                // Flattened to text, because the chain may hold markers of the
+                // nested request that `classify_failure` refuses to record. Then
+                // the exit code would be non-zero with nothing printed.
                 .map_err(|e| anyhow::anyhow!("{e:#}"))
                 .with_context(|| {
                     format!(
@@ -8440,10 +8389,9 @@ impl Engine {
                     )
                 })?;
             if before != after {
-                // "changed while it ran" is asserted verbatim by
-                // `e2e::codegen_in_place::in_place_refuses_to_write_back_over_a_changed_source`
-                // — this is the sentence a user sees when their edit is what
-                // stopped the write-back, and it is pinned on purpose.
+                // A user sees this sentence when their own edit stopped the
+                // write-back. The words "changed while it ran" are asserted by
+                // `e2e::codegen_in_place::in_place_refuses_to_write_back_over_a_changed_source`.
                 return Err(MovedSourceError(format!(
                     "{addr} rewrites {input_addr} in place, and it changed while it ran \
                      (hash {before} → {after}). Its output was computed from the older bytes, \
@@ -8456,12 +8404,12 @@ impl Engine {
         Ok(())
     }
 
-    /// The combined hashout of an input, as this request sees it — what it
+    /// The combined hashout of an input, as this request sees it: what it
     /// contributes to a dependent's `hashin`.
     ///
-    /// Sorted and joined rather than compared as a set: an `@heph/fs` file addr
-    /// yields one artifact and a glob addr yields one per matched file, and for
-    /// a glob the *set* of files is as much a change as any file's bytes.
+    /// The hashouts are sorted and joined. An `@heph/fs` file addr yields one
+    /// artifact, and a glob addr yields one per matched file. So for a glob, a
+    /// file added or removed is a change, like a change of a file's bytes.
     async fn input_hashout(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -8481,8 +8429,8 @@ impl Engine {
 
     /// What `input`'s key record holds of its dep as this request resolves it:
     /// its [`keyed_entries`](crate::engine::meta::keyed_entries), sorted as
-    /// the record writes them. Cloned: only the fixpoint check, a cold path,
-    /// reads it.
+    /// the record writes them. They are cloned, because only the fixpoint
+    /// check, a cold path, reads them.
     async fn keyed_input_entries(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -8510,9 +8458,9 @@ impl Engine {
     /// The files of an `@heph/fs` input as this request sees them: each one's
     /// root-relative path and the hashout bound to it.
     ///
-    /// Keyed by path, unlike [`Self::input_hashout`]: a hashout is bound to its
+    /// Keyed by path, unlike [`Self::input_hashout`]. A hashout is bound to its
     /// path (`hwalk::fs_entry_hashout`), so hashouts alone cannot tell a file
-    /// whose bytes moved from a file that was replaced by another.
+    /// whose bytes changed from a file that was replaced by another.
     async fn fs_input_entries(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -8537,28 +8485,33 @@ impl Engine {
     }
 
     /// Whether the tree the fixpoint recompute (`fresh`) read is the tree this
-    /// run (`rs`) read, plus exactly what the write-back wrote — so that the key
-    /// recomputed from it describes the revision this run produced. `Ok(None)`
-    /// when it is; otherwise the first difference found.
+    /// run (`rs`) read, plus exactly what the write-back wrote. Only then does
+    /// the recomputed key describe the revision this run produced. `Ok(None)`
+    /// when it does; otherwise the first difference found.
     ///
     /// `hashin` folds the driver, the def hash and the hashout of every hashed
-    /// input the request expanded; each is compared. The def must hash the same
-    /// on both requests, and both must have expanded the same hashed inputs. A
-    /// non-fs input (a dependency) must hash the same on both. An `@heph/fs`
-    /// input is compared path by path, and only once its per-path files are
-    /// shown, on each request, to be exactly the hashout that request's
-    /// `hashin` folded: an unwritten path must keep its bytes; a written path
-    /// must hold exactly the bytes the write-back put there (a written symlink
-    /// refuses, its target's bytes being unknown); a path the run did not read
-    /// may appear only if the write-back created it, with those bytes; no path
-    /// the run read may be gone. Anything else is an edit that reached the
-    /// recomputed key but not the revision.
+    /// input the request expanded, and each is compared:
+    /// - The def must hash the same on both requests.
+    /// - Both requests must have expanded the same hashed inputs.
+    /// - A non-fs input (a dependency) must hash the same on both.
+    /// - An `@heph/fs` input is compared path by path. First its files must add
+    ///   up, on each request, to the hashout that the request's `hashin` folded.
     ///
-    /// Cheap where it matters: the run's side is memoized on `rs`, the fresh
-    /// side's expansion and input hashouts on `fresh` by the `meta` recompute
-    /// that preceded this, and an fs input's files are a per-request glob walk
-    /// the recompute already paid for. Only reached when the write-back moved
-    /// the tree.
+    /// For the paths of an `@heph/fs` input:
+    /// - A path that was not written must keep its bytes.
+    /// - A written path must hold exactly the bytes the write-back put there. A
+    ///   written symlink refuses, because the bytes of its target are unknown.
+    /// - A path that the run did not read may appear only if the write-back
+    ///   created it, with those bytes.
+    /// - Every path that the run read must still be there.
+    ///
+    /// Anything else is an edit that reached the recomputed key but not the
+    /// revision.
+    ///
+    /// This is cheap. The run's side is memoized on `rs`. The `meta` recompute
+    /// before this memoized the expansion and the input hashouts on `fresh`, and
+    /// already did the per-request glob walk that lists an fs input's files.
+    /// This runs only when the write-back changed the tree.
     async fn fixpoint_describes_this_run(
         self: Arc<Self>,
         rs: &Arc<RequestState>,
@@ -8591,9 +8544,9 @@ impl Engine {
             .with_context(|| format!("re-listing the inputs of {addr} for its fixpoint"))?;
         // `hashin` folds one record per hashed input of the request it ran on,
         // so the recompute must have expanded the same ones. Both expanded the
-        // same def (its hash is equal above), so they pair index by index; each
-        // pair must agree on the whole ref (selection and filters) and mode,
-        // which the record binds.
+        // same def (its hash is equal above), so they pair index by index. The
+        // record binds the whole ref (selection and filters) and the mode, so
+        // each pair must agree on both.
         fn hashed(inputs: &[Input]) -> Vec<&Input> {
             inputs.iter().filter(|i| i.hashed).collect()
         }
@@ -8626,7 +8579,7 @@ impl Engine {
                 continue;
             }
             // An `@heph/fs` input is compared path by path below, so only its
-            // keyed hashouts are set against its files.
+            // keyed hashouts are compared with its files.
             let joined_hashouts = |keyed: &[ArtifactMeta]| {
                 let mut hashouts: Vec<&str> = keyed.iter().map(|m| m.hashout.as_str()).collect();
                 hashouts.sort_unstable();
@@ -8644,11 +8597,12 @@ impl Engine {
                 .with_context(|| {
                     format!("re-reading the files of {input_addr} for the fixpoint of {addr}")
                 })?;
-            // The per-path maps stand for the hashouts the two keys folded only
-            // if they add up to them: a second read of the input (this one asks
-            // for its artifacts, `meta` did not) that saw another tree, two
-            // artifacts at one path, or one artifact spanning several would
-            // otherwise compare something other than what was hashed.
+            // The per-path maps must add up to the hashouts that the two keys
+            // folded. Otherwise the check below would compare something other
+            // than what was hashed. That happens when this second read of the
+            // input (which asks for its artifacts, unlike `meta`) saw another
+            // tree, when two artifacts have one path, or when one artifact has
+            // several.
             if joined_sorted_hashouts(&before) != before_hashout
                 || joined_sorted_hashouts(&after) != after_hashout
             {
@@ -8684,40 +8638,38 @@ impl Engine {
         Ok(None)
     }
 
-    /// Register the just-executed in_place target's cache entry under the key a
-    /// subsequent run will compute, so re-running an idempotent transform on the
-    /// already-transformed tree is a no-op cache hit.
+    /// Register an `in_place` target's cache entry also under the key that the
+    /// next run will compute. Then a second run of an idempotent transform, over
+    /// the tree it already transformed, is a cache hit.
     ///
-    /// Called only on the execute path, *after* `materialize_codegen` has written
-    /// the transformed files back to the tree. We recompute the target's `hashin`
-    /// against that post-write-back state using a *fresh* request (the `@heph/fs`
-    /// inputs are cache-off and memoized per request, so a new request re-reads
-    /// the just-written files and yields exactly the `hashin` the next run will
-    /// see), then duplicate `source`, the revision this run resolved and wrote
-    /// back, under it. Never the primary key read again: another run may have
-    /// replaced the revision there, with output this tree did not produce.
+    /// Called *after* `materialize_codegen` has written the transformed files to
+    /// the tree. It computes the target's `hashin` again from that tree with a
+    /// *fresh* request. The `@heph/fs` inputs are not cached and are memoized per
+    /// request, so a new request reads the files just written and gets the
+    /// `hashin` that the next run will get. Then it stores a copy of `source`,
+    /// the revision this run resolved and wrote back, under that key. It never
+    /// reads the primary key again, because another run may have replaced the
+    /// revision there with output that this tree did not produce.
     ///
-    /// This is faithful to how `@heph/fs` actually hashes inputs (content +
-    /// exec-bit): the key is derived from the real tree, not from output content
-    /// hashes that the next run would never reproduce. Because the hash tracks
-    /// content (and the write-back leaves an already-correct file byte-for-byte
-    /// identical), re-reading the post-write-back tree reproduces the same key,
-    /// so the hit is stable across repeated runs. Best-effort: any failure leaves
-    /// the primary entry intact and the next run simply re-executes.
+    /// The key comes from the real tree, as `@heph/fs` hashes it (content and
+    /// exec bit), not from the content hashes of the outputs, which the next run
+    /// would never reproduce. The write-back leaves a file that is already
+    /// correct as it is, so the hit is stable across repeated runs. A failure
+    /// here leaves the primary entry intact, and the next run executes again.
     ///
     /// The recomputed key is stored only when it describes the revision filed
     /// under it: the fresh request must have read exactly the tree this run read,
-    /// except that each path in `written` (the paths the write-back moved) holds
-    /// exactly what the write-back put there. See
+    /// except that each path in `written` (the paths the write-back changed)
+    /// holds exactly what the write-back put there. See
     /// [`Self::fixpoint_describes_this_run`].
     ///
-    /// **An `in_place` transform must be idempotent** (D23): the entry filed
-    /// here claims that running the target over its own output reproduces that
-    /// output. A non-idempotent tool is served a wrong hit, and, with codegen
-    /// off the def hash (D13), so is the same target switched to `copy` or no
-    /// codegen (E4). A failed run never reaches here: its write-back
-    /// ([`Self::materialize_codegen_on_failure`]) files no revision and
-    /// registers no fixpoint.
+    /// **An `in_place` transform must be idempotent.** The entry filed here
+    /// claims that running the target over its own output reproduces that
+    /// output. A tool that is not idempotent gets a wrong hit. The codegen mode
+    /// is not in the def hash, so the same target switched to `copy` or to no
+    /// codegen gets that wrong hit too. A failed run never reaches here: its
+    /// write-back ([`Self::materialize_codegen_on_failure`]) files no revision
+    /// and registers no fixpoint.
     async fn maybe_store_fixpoint(
         self: Arc<Self>,
         rs: &Arc<RequestState>,
@@ -8726,53 +8678,53 @@ impl Engine {
         written: &WrittenPaths,
         source: Arc<ResolvedManifest>,
     ) -> anyhow::Result<()> {
-        // The fresh request below runs on its own cancellation token (unlinked
-        // from this build), so refuse to start once the original build is
-        // cancelled — the fixpoint is a pure optimization and must never delay a
-        // Ctrl-C teardown.
+        // The fresh request below has its own cancellation token, not linked to
+        // this build. So do not start once this build is cancelled: the fixpoint
+        // is only an optimization and must never delay a Ctrl-C.
         if rs.ctoken().is_cancelled() {
             return Ok(());
         }
-        // Only in_place targets mutate their own inputs, so only they can reach a
-        // fixpoint. (Frozen runs never write, hence never get here.)
+        // Only `in_place` targets change their own inputs, so only they can
+        // reach a fixpoint. A frozen run never writes, so it never gets here.
         if !has_in_place_output(&def.target.outputs) {
             return Ok(());
         }
 
         let addr = def.target.addr.clone();
-        // Fresh request → fs inputs re-stat the post-write-back tree, yielding the
-        // exact hashin the NEXT run will compute.
+        // With a fresh request, the fs inputs stat the tree again after the
+        // write-back. That gives the exact hashin that the NEXT run will compute.
         let fresh = self.new_nested_hash_only_state(rs, addr.clone());
         let fixpoint = match Arc::clone(&self).meta(fresh.clone(), &addr).await {
             Ok(m) => m.hashin,
             Err(e) => {
-                // Optimization only: the primary entry is already cached.
+                // This is only an optimization: the primary entry is already
+                // cached.
                 //
-                // `HashUnknownError` lands here whenever a cacheable dep is not
-                // cached at its post-write-back inputs — which is exactly the
-                // shape whose fixpoint would be unsound anyway: the recomputed
-                // key folds that dep's NEW hashout, while the artifacts being
-                // filed under it were produced from the old one. Skipping is
-                // both the safe answer and the correct one.
+                // `HashUnknownError` comes here when a cacheable dep is not
+                // cached for the inputs it has after the write-back. A fixpoint
+                // would be wrong in that case. The recomputed key would fold that
+                // dep's NEW hashout, while the artifacts filed under it were
+                // produced from the old one.
                 tracing::debug!(error = %format!("{e:#}"), %addr, "fixpoint: meta recompute failed");
                 return Ok(());
             }
         };
         if fixpoint == hashin {
-            // Tree already at the fixpoint (idempotent run changed nothing).
+            // The tree is already at the fixpoint: the run changed nothing.
             return Ok(());
         }
         // The recomputed key describes the tree the fresh request read. The
         // revision about to be filed under it was produced from the tree *this
-        // run* read, plus what the write-back wrote — and nothing above makes
-        // those the same tree. An edit landing between the write-back guard and
-        // the recompute (a new file under an input glob, a changed byte in a file
-        // the write-back left alone) is folded into the key while the revision
-        // never processed it. Every later run would then hit a key that maps to
-        // an output it does not describe, and the write-back on that hit would
-        // put the revision's copy of the edited file back over the edit. So the
-        // key is stored only when the fresh tree is this run's tree plus the
-        // written paths, and nothing else (#544).
+        // run* read, plus what the write-back wrote. Nothing above makes those
+        // the same tree. An edit can come between the write-back guard and the
+        // recompute: a new file under an input glob, or a changed byte in a file
+        // the write-back left alone. The key then folds that edit, but the
+        // revision never processed it. Every later run would hit that key and
+        // get an output it does not describe. The write-back on that hit would
+        // put the revision's copy of the edited file over the edit. So the key
+        // is stored only when the fresh tree is this run's tree plus the written
+        // paths, and nothing else.
+        // https://github.com/hephbuild/heph/issues/544
         match Arc::clone(&self)
             .fixpoint_describes_this_run(rs, &fresh, &addr, written)
             .await
@@ -8793,12 +8745,13 @@ impl Engine {
                 return Ok(());
             }
         }
-        // Blob copy is synchronous IO — run it off the async poll like every
-        // other cache write (see `cache_artifact_locally`).
+        // The blob copy is synchronous IO, so it runs in a blocking job like
+        // every other cache write (see `cache_artifact_locally`).
         let primary = hashin.to_string();
-        // Under the gateway, like every durable write, and taken inside the job
-        // so that it covers the write even when this future is dropped. Never
-        // waited for: whoever builds the target meanwhile files its own.
+        // The write needs the gateway, like every durable write. The job takes
+        // it, so that it covers the write even when this future is dropped. The
+        // job does not wait for it: a run that builds the target meanwhile files
+        // its own fixpoint.
         let dup = hcore::blocking::run(enclose!(
             (self => engine, addr, fixpoint, primary) move || {
                 let gateway = engine
@@ -8820,9 +8773,9 @@ impl Engine {
             Ok(None) => {
                 tracing::debug!(%addr, "fixpoint: the target is being built; not stored");
             }
-            // Best-effort: the primary cache entry is already written, so a
-            // failure here just means the next run re-executes instead of
-            // hitting the fixpoint. Never fail a successful build over it.
+            // The primary cache entry is already written, so after a failure
+            // here the next run only executes again. That must not fail a
+            // successful build.
             Err(e) => {
                 tracing::debug!(error = %format!("{e:#}"), %addr, "fixpoint: duplicate cache revision failed");
             }
@@ -8831,66 +8784,66 @@ impl Engine {
     }
 
     /// Probe the **local** manifest for `(addr, hashin)` and decide whether it is
-    /// a usable hit, emitting `LocalCacheHit` and the target's `CacheOutcome`
-    /// on a hit. Returns the parsed
-    /// manifest so the per-caller output read in
-    /// [`execute_and_cache`](Self::execute_and_cache) reuses it instead of
-    /// re-reading + re-deserializing it from the cache backend.
+    /// a usable hit. On a hit, emit `LocalCacheHit` and the target's
+    /// `CacheOutcome`. Returns the parsed manifest, so that the per-caller output
+    /// read in [`execute_and_cache`](Self::execute_and_cache) does not read and
+    /// parse it again.
     ///
-    /// A miss emits **nothing** here: this runs twice per cold target (the
-    /// optimistic probe under the read lock, then the re-check under the
-    /// gateway), so emitting the miss inside the probe double-counted every cold
-    /// target in the hit/miss stats. The caller emits `LocalCacheMiss` exactly
-    /// once, at the settled miss under the gateway — see
-    /// [`resolve_locked_inner`](Self::resolve_locked_inner). Only one probe can
-    /// hit (a hit returns before the second probe runs), so the hit emission
-    /// stays here.
+    /// A miss emits **nothing** here. This runs twice per cold target: the
+    /// optimistic probe under the read lock, then the second one under the
+    /// gateway. An event from the probe would count every cold target twice in
+    /// the hit/miss stats. The caller emits `LocalCacheMiss` exactly once, at the
+    /// final miss under the gateway (see
+    /// [`resolve_locked_inner`](Self::resolve_locked_inner)). Only one probe can
+    /// hit, because a hit returns before the second probe runs. So the hit is
+    /// emitted here.
     ///
-    /// Neither event is emitted for a hash-only request. Those are nested
-    /// recomputes — the in_place write-back guard re-deriving a dep's `hashout`
-    /// (see [`Self::meta`]) — not resolutions a user asked for, and the same
-    /// addr is probed again by the real request that wraps them. They carry no
-    /// event sender, so the TUI and CI summaries never saw them either way, but
-    /// hooks (telemetry, the GHA summary) are dispatched regardless of the
-    /// sender and were counting each nested probe as another hit.
+    /// A hash-only request emits neither event. It is a nested recompute, for
+    /// example when the `in_place` write-back guard computes a dep's `hashout`
+    /// again (see [`Self::meta`]). The user did not ask for it, and the request
+    /// around it probes the same addr itself. It has no event sender, so the TUI
+    /// and CI summaries do not see its events. But hooks (telemetry, the GHA
+    /// summary) run without a sender, and would count each nested probe as
+    /// another hit.
     ///
-    /// A local manifest is not proof of residency: a revision whose manifest was
+    /// A local manifest does not prove that the blobs are local. A manifest
     /// mirrored from a remote (see
-    /// [`probe_remote_revision`](Self::probe_remote_revision)) may name blobs that
-    /// were never downloaded, because nothing has needed them yet. The probe does
-    /// **not** try to settle that here — it costs a manifest GET plus a prefix
-    /// LIST, per addr, per run, under the per-addr lock, and on an interior node
-    /// of a remote-served graph it proves the obtainability of bytes no caller
-    /// will ever open. Residency is settled per caller, over the blobs that caller
-    /// actually reads, in [`execute_and_cache`](Self::execute_and_cache):
+    /// [`probe_remote_revision`](Self::probe_remote_revision)) may name blobs
+    /// that nothing has needed yet, so they were never downloaded. The probe does
+    /// **not** check that. It would cost a manifest GET plus a prefix LIST, per
+    /// addr, per run, under the per-addr lock. For most targets inside a graph
+    /// served from a remote, no caller ever opens those bytes. Each caller checks
+    /// the blobs that it reads, in
+    /// [`execute_and_cache`](Self::execute_and_cache):
     ///
-    /// - **everything it needs is local** → served from the local cache, no
-    ///   network at all. A hashout-only caller is always in this case: it needs no
-    ///   blob (see [`needed_artifacts`](Self::needed_artifacts)).
-    /// - **something is missing** → force [`LockedResolution::remote`] and pull
+    /// - **Everything it needs is local**: served from the local cache, with no
+    ///   network. A caller that needs only hashouts is always in this case,
+    ///   because it needs no blob (see
+    ///   [`needed_artifacts`](Self::needed_artifacts)).
+    /// - **Something is missing**: resolve [`LockedResolution::remote`] and pull
     ///   just those blobs.
-    /// - **missing, and the remote answers "absent"** (no readable remote, remote
-    ///   opted out for this target, the revision is gone, or a transport error
-    ///   that `fetch_manifest`/`fetch_blob` reports as absence) → the read returns
-    ///   "unavailable" and the target is rebuilt, fail-soft, exactly as a plain
-    ///   miss would have been — with the freshly-produced `hashout`s reconciled
-    ///   against this manifest's, so a dependent that already folded the cached
-    ///   ones can never end up carrying a key for bytes that no longer exist.
+    /// - **Something is missing, and the remote answers "absent"**: there is no
+    ///   readable remote, the target opted out of remote, the revision is gone,
+    ///   or `fetch_manifest`/`fetch_blob` reports a transport error as absence.
+    ///   The read then returns "unavailable" and the target is rebuilt, like a
+    ///   plain miss. The rebuilt `hashout`s are compared with this manifest's. So
+    ///   a dependent that already folded the cached ones never keeps a key for
+    ///   bytes that do not exist.
     ///
-    /// Only *absence* is fail-soft. A transfer that starts and then errors, or a
-    /// temp-dir failure, propagates out of `pull_missing_blobs` and fails the run;
-    /// it is not turned into a rebuild.
+    /// Only *absence* leads to a rebuild. A transfer that starts and then errors,
+    /// or a temp-dir failure, propagates out of `pull_missing_blobs` and fails
+    /// the run.
     ///
-    /// **Liveness (I3, I4).** This is the one place a local hit is decided, so
-    /// it is where the host paths an entry declares are checked: one `stat`
-    /// each, in the manifest read's blocking job. An entry with a path gone is
-    /// [`Probe::Stale`], never a hit — before `LocalCacheHit` and before any
-    /// dependent folds its `hashout`. A stat error other than "gone" fails the
-    /// target.
+    /// **Host paths.** This is the one place a local hit is decided, so the host
+    /// paths that an entry declares are checked here: one `stat` each, in the
+    /// manifest read's blocking job. An entry with a path that is gone is
+    /// [`Probe::Stale`], never a hit. That is decided before `LocalCacheHit` and
+    /// before any dependent folds its `hashout`. A stat error other than "gone"
+    /// fails the target.
     ///
-    /// **Max age (D27).** Likewise for a target with `max_age_local`: an entry
-    /// older than it, measured from its `written_at` to the root request's
-    /// start, is [`Probe::Stale`]. Only such a target reads `written_at`.
+    /// **Max age.** For a target with `max_age_local`, an entry that is too old
+    /// is [`Probe::Stale`] too. Its age runs from its `written_at` to the start
+    /// of the root request. Only such a target reads `written_at`.
     async fn probe_cache_manifest(
         &self,
         rs: &Arc<RequestState>,
@@ -8900,10 +8853,10 @@ impl Engine {
     ) -> anyhow::Result<Probe> {
         let probe = self.probe_entry(rs, addr, hashin, max_age).await?;
         if matches!(probe, Probe::Live(_)) && !rs.hash_only() {
-            // Every `Live` returned here settles the cell as a local hit — the
-            // optimistic probe and the re-check under the gateway both return
-            // it straight away — so the target's outcome goes out with the tier
-            // event, once.
+            // Every `Live` returned here makes the cell a local hit: the
+            // optimistic probe and the second one under the gateway both return
+            // it at once. So the target's outcome is emitted here, once, with
+            // the event for the local cache.
             let addr_s = addr.format();
             rs.emit(crate::engine::event::BuildEventKind::LocalCacheHit {
                 addr: addr_s.clone(),
@@ -8918,8 +8871,7 @@ impl Engine {
         Ok(probe)
     }
 
-    /// [`probe_cache_manifest`](Self::probe_cache_manifest) without the events:
-    /// what the entry is, whoever asks.
+    /// [`probe_cache_manifest`](Self::probe_cache_manifest) without the events.
     async fn probe_entry(
         &self,
         rs: &RequestState,
@@ -8946,16 +8898,18 @@ impl Engine {
         )
     }
 
-    /// Delete a stale entry before its re-run (I5, D27), so that nothing takes
-    /// it for a hit again: a re-run may bring a host path back long before it
-    /// is done, or fail after it did, and an entry dated ahead of the clock
-    /// comes of age. Every manifest goes: an older one left behind would be
-    /// read next, and declares no host path. Oldest first, since they may not
-    /// go in one commit: the one that says why the entry is stale is read
-    /// until the others are gone.
+    /// Deletes a stale entry before its re-run, so that nothing takes it for a
+    /// hit again. A re-run may bring a host path back long before it is done,
+    /// or bring it back and then fail. An entry dated ahead of the clock
+    /// becomes valid when the clock reaches its date.
     ///
-    /// The caller holds the target's gateway, which is enough: the blobs stay,
-    /// for a request that already resolved the entry.
+    /// Every manifest is deleted, because an older one left behind would be
+    /// read next, and it declares no host path. The oldest goes first, because
+    /// they may not go in one commit: the manifest that says why the entry is
+    /// stale is then read until the others are gone.
+    ///
+    /// The caller holds the target's gateway. That is enough, because the blobs
+    /// stay for a request that already resolved the entry.
     async fn delete_stale_entry(&self, addr: &Addr, hashin: &str) -> anyhow::Result<()> {
         let mut oldest_first = crate::engine::local_cache::MANIFESTS;
         oldest_first.reverse();
@@ -8969,10 +8923,10 @@ impl Engine {
     /// before delegating to the memoizer. External callers (provider executor,
     /// query stream, `collect_transitive_deps`) use this.
     ///
-    /// Internal callers that have already done their own cycle tracking + parent
-    /// update (e.g. `result_addr`, `inner_result_addr`, `get_def_inner` resolving
-    /// its own spec) must call `get_def_no_track` instead to avoid a spurious
-    /// self-edge.
+    /// Internal callers that have already tracked the edge and updated the parent
+    /// (e.g. `result_addr`, `inner_result_addr`, `get_def_inner` resolving its
+    /// own spec) must call `get_def_no_track` instead. Otherwise `dep_dag` gets
+    /// an edge from the target to itself.
     #[async_recursion]
     pub async fn get_def(
         self: Arc<Self>,
@@ -9011,7 +8965,7 @@ impl Engine {
             .stage(Boundary::GetDef, addr)
     }
 
-    /// The driver `spec` names.
+    /// The driver that `spec` names.
     async fn spec_driver(
         &self,
         rs: &RequestState,
@@ -9021,7 +8975,8 @@ impl Engine {
         match self.drivers_by_name.get(&spec.driver) {
             Some(driver) => Ok(driver),
             None => {
-                // The failure points at the `driver` option: its index.
+                // The failure points at the `driver` option in the source file,
+                // which needs the source index.
                 rs.load_source_index(addr).await;
                 Err(self.driver_not_found(&spec.driver))
             }
@@ -9038,9 +8993,9 @@ impl Engine {
         spec: &EngineTargetSpec,
     ) -> anyhow::Result<ParsedDef> {
         let driver = self.spec_driver(rs, addr, spec).await?;
-        // heph reads its references, and refuses what it cannot, before the
-        // driver sees any: a driver is told which strings hold one. The one
-        // search of the options on the way to a def.
+        // heph reads its references before the driver sees any, and refuses
+        // those it cannot read. It tells the driver which strings hold one.
+        // This is the only search of the options on the way to a def.
         let crate::engine::deferred::SplitSpec {
             spec: target_spec,
             references,
@@ -9059,36 +9014,37 @@ impl Engine {
         let res = match parsed {
             Ok(res) => res,
             Err(e) => {
-                // A refused spec points at the option it names: its index.
-                // A cancelled parse shows no diagnostic, so loads none.
+                // A refusal points at the option it names, which needs the
+                // source index. A cancelled parse shows no diagnostic, so it
+                // loads no index.
                 if !crate::engine::discovery::is_cancellation(rs, &e) {
                     rs.load_source_index(addr).await;
                 }
                 return Err(match unknown_option_diagnostic(&e, &driver.name) {
-                    // The diagnostic says the refusal and keeps the driver's
-                    // words as hints: the chain is not shown again as causes.
+                    // The diagnostic states the refusal and keeps the driver's
+                    // words as hints, so the chain is not shown again as causes.
                     Some(d) => e.context(d),
                     None => e.context(format!("{} parse", driver.name)),
                 });
             }
         };
-        // On the driver's inputs alone, before the engine appends its own
-        // (deferred and credential edges carry no name and would read as
-        // mixed). Defs are memoized: one scan per def.
+        // The checks here see the driver's inputs alone, before the engine
+        // appends its own. Deferred and credential edges carry no name, so a
+        // def that names its deps would look mixed. Defs are memoized, so each
+        // is scanned once.
         let parsed_def = res.target_def;
-        // Here, so that no def without the check is ever kept: each way to a
-        // def, a query's too, is through this function.
+        // Every way to a def, a query's too, goes through this function. A
+        // check here means that no unchecked def is ever kept.
         if parsed_def.strict_references && any_ref {
             crate::engine::references::check_unknown(&spec.spec.config).map_err(|e| e.of(addr))?;
         }
         check_inputs(&parsed_def, &driver.name)?;
         let mut def = rewrite_query_inputs(parsed_def, addr, &spec.provider);
-        // Expand the engine-baked `//@heph/introspect:outputs` magic input into
-        // one `@heph/fs` input per declared output path of this target. Done
-        // here (the single seam where `def.inputs` is finalized) so transitive
-        // collection and every downstream consumer — hashing and execution
-        // alike — see the synthesized fs inputs and never the magic addr,
-        // which no provider serves.
+        // Expand the engine's special `//@heph/introspect:outputs` input into
+        // one `@heph/fs` input per declared output path of this target. It is
+        // done here so that everything later (the transitive collection,
+        // hashing and execution) sees the `@heph/fs` inputs. No provider serves
+        // the special addr.
         crate::engine::expand::expand_introspect_inputs(&mut def)
             .with_context(|| format!("{addr}: expanding its introspect:outputs input"))?;
         Ok(ParsedDef { def, references })
@@ -9100,18 +9056,19 @@ impl Engine {
         addr: &Addr,
         apply_transitive: bool,
     ) -> anyhow::Result<Arc<ExtendedTargetDef>> {
-        // Use _no_track: get_def (or get_direct_def) already updated parent=addr
-        // before invoking us. Tracked get_spec here would record addr→addr.
-        // A not-found's package is listed only once a record is made of it
-        // (`prime_not_found`): a candidate `skip_unresolvable` drops lists
-        // nothing.
+        // `get_def` (or `get_direct_def`) has already set the parent to `addr`,
+        // so the tracked `get_spec` would record an edge from `addr` to itself.
+        // The package of a not-found target is listed only when the failure is
+        // recorded (`prime_not_found`). A candidate that `skip_unresolvable`
+        // drops therefore lists nothing.
         let spec = Arc::clone(&self)
             .get_spec_no_track(rs.clone(), addr)
             .await?;
 
-        // A family has no def until its required params are bound (I2): here,
-        // so every way to a def (`result`, `invoke`, a dep, `${src://…}`)
-        // refuses it before the driver sees its unsubstituted config.
+        // A family has no def until its required params are bound. The check is
+        // here so that every way to a def (`result`, `invoke`, a dep,
+        // `${src://…}`) refuses it before the driver sees its unsubstituted
+        // config.
         if let Some(refused) = crate::engine::params::family_unbound(addr, spec.meta.as_deref()) {
             return Err(refused);
         }
@@ -9130,12 +9087,11 @@ impl Engine {
         // nesting depth, becomes a `hashed: true, runtime: false` input appended
         // to the def the driver just returned.
         //
-        // Here, and by the host, for the reason the module docs give: both of the
-        // obligations a driver could have had — collect the edges, substitute the
-        // values — fail silently, and a missed edge means the producer never
-        // builds and the value never enters the key. Appended *after* the driver
-        // computed `def.hash`, so the def hash never holds a value while the
-        // producer's content still reaches `hashin`.
+        // The host does this, not the driver. A driver that forgot to collect an
+        // edge or to substitute a value would fail silently: the producer would
+        // never build, and the value would never enter the key. The inputs are
+        // appended *after* the driver computed `def.hash`, so the def hash never
+        // holds a value, while the producer's content still reaches `hashin`.
         self.check_accepts(&spec.spec.addr, &spec.driver, &deferred_refs)?;
         def.inputs
             .extend(crate::engine::deferred::inputs_for(&deferred_refs));
@@ -9150,18 +9106,16 @@ impl Engine {
             (None, MergedTransitives::default())
         };
 
-        // The entrypoint attribute is the parse's (R13): carried across
-        // `apply_transitive` — a driver, or a plugin across the ABI, that does
-        // not echo it back must not turn an entrypoint into a buildable,
-        // cacheable target — and a transitive form that names a different one
-        // is refused rather than believed.
+        // `parse` alone decides the entrypoint attribute, so it is carried across
+        // `apply_transitive`. A driver that does not return it must not turn an
+        // entrypoint into a buildable, cacheable target. A driver that returns a
+        // different one is refused.
         let parsed_entrypoint = def.entrypoint;
-        // `resources` likewise: what a target reserves is its config's, and a
-        // driver that rebuilds its def in `apply_transitive` (a cdylib across
-        // the ABI) must not drop the declaration or its lowered default. And
-        // `timeout`: a driver that does not echo it back must not lift the
-        // limit, nor one that rewrites it move it. `strict_references` was
-        // heard above; the def keeps saying what was.
+        // The config alone decides `resources` and `timeout` too. A driver that
+        // rebuilds its def in `apply_transitive` must not drop the declared
+        // resources or their default, and must not remove or change the time
+        // limit. `strict_references` was applied when the def was parsed, and
+        // the def keeps the value that was applied.
         let mut def = match &all_transitive {
             Some(sb) if !sb.empty() => {
                 let parsed_resources = def.resources.clone();
@@ -9207,22 +9161,22 @@ impl Engine {
             _ => def,
         };
 
-        // In-place codegen persists TWO cache revisions per logical input state:
-        // the primary (keyed over the pre-transform tree) and the fixpoint (keyed
-        // over the post-write-back tree). Double the GC history so `cache.history`
-        // still retains that many input *states*, not half as many. Applied here,
-        // on the final def, so BOTH GC paths that read `def.cache.history` — the
-        // post-write trim and the `heph gc` sweep — inherit it. The exec hash does
-        // not include `cache`, so this never invalidates existing cache entries.
+        // In-place codegen stores two cache revisions per input state: the primary
+        // (keyed over the tree before the transform) and the fixpoint (keyed over
+        // the tree after the write-back). Double the GC history, so that
+        // `cache.history` still keeps that many input *states*, not half as many.
+        // It is done on the final def, because both GC paths read
+        // `def.cache.history`: the trim after a write and the `heph gc` sweep.
+        // The exec hash does not include `cache`, so this never invalidates an
+        // existing cache entry.
         if def.cache.history > 0 && has_in_place_output(&def.outputs) {
             def.cache.history = def.cache.history.saturating_mul(2);
         }
 
         // An entrypoint is never cached, whatever its driver's parse said and
-        // whatever default reached it. Forced here, from the def's attribute,
-        // because every cache decision downstream reads `def.cache` before
-        // anything executes — a zero-output remote "hit" must never make
-        // `go test` a no-op (I6, D43).
+        // whatever default reached it. It is forced here because every later
+        // cache decision reads `def.cache` before anything executes. Otherwise a
+        // remote "hit" with no outputs would make `go test` do nothing.
         if def.entrypoint.is_some() {
             def.cache = crate::engine::driver::targetdef::CacheConfig::off();
         }
@@ -9230,9 +9184,9 @@ impl Engine {
         if def.hash.is_empty() {
             anyhow::bail!("missing hash");
         }
-        // On the final def: what a dep's `transitive` brings in, and what the
-        // engine appended, can go against "inputs" as well as what the driver
-        // parsed.
+        // The check runs on the final def. What a dep's `transitive` brings in and
+        // what the engine appended can conflict with "inputs", as what the driver
+        // parsed can.
         crate::engine::hashin_mode::check(
             &def,
             all_transitive.as_ref(),
@@ -9241,42 +9195,40 @@ impl Engine {
         )
         .with_context(|| addr.format())?;
 
-        // Scratch references: resolve each to its declaration and reject an
-        // incoherent set (a non-scratch addr, two claiming one env var, two
-        // mounting over each other). Done here, on the finalized def, so every
-        // driver gets the checks and a BUILD-file mistake surfaces at `get_def`
-        // — where the author is still looking at the file — rather than as a
-        // mount that quietly does nothing much later.
+        // Scratch references: resolve each to its declaration and reject a set
+        // that conflicts (a non-scratch addr, two claiming one env var, two
+        // mounting over each other). It is done here, on the final def, so that
+        // every driver gets the checks. A mistake in the config then fails at
+        // `get_def`, not later as a mount that does nothing.
         //
         // Returns immediately for a target with no references, which is nearly
         // all of them.
         self.resolve_scratch(&rs, addr, &def.inputs).await?;
 
-        // Credential references: same seam, same reasoning. Resolving here means
-        // a reference to the wrong kind of target, or two credentials claiming
-        // one environment variable, is reported by `heph query` and
-        // `heph inspect def` — where the author is still looking at the BUILD
-        // file — rather than only when something eventually executes. It
-        // acquires nothing: the chain walk and the material live behind
-        // `execute`, which a cache hit never reaches.
+        // Credential references are resolved here for the same reason. A
+        // reference to the wrong kind of target, or two credentials claiming one
+        // environment variable, is then reported by `heph query` and
+        // `heph inspect def`, not only when something executes. This acquires no
+        // credential: that happens behind `execute`, which a cache hit never
+        // reaches.
         let resolved_credentials = self.resolve_credentials(&rs, addr, &def.inputs).await?;
         // A deferred value a *credential declaration* names becomes an input on
         // this target, not on the credential.
         //
-        // A credential's own `get_def` is never called on a build path — a
-        // reference resolves through `get_spec` + `parse_declaration` — so an edge
-        // appended to its def would never be resolved and would reach no key at
-        // all. A value that shapes a run and moves no cache key is the
-        // silently-wrong-build direction; carrying it here makes the producer an
-        // ordinary hashed dependency of the thing that actually uses it.
+        // A build never calls a credential's own `get_def`: a reference resolves
+        // through `get_spec` and `parse_declaration`. An edge appended to its def
+        // would never be resolved and would reach no key. A value that shapes a
+        // run but moves no cache key gives a silently wrong build. Here, the
+        // producer becomes an ordinary hashed dependency of the target that uses
+        // the value.
         def.inputs
             .extend(crate::engine::deferred::inputs_through_credentials(
                 resolved_credentials.iter().map(|rc| rc.deferred.as_slice()),
             ));
 
-        // On the finalized def, at definition time — before any result
-        // resolution or execution — so what an entrypoint would ignore, or a
-        // notice naming no input, fails fast and identically on every path.
+        // Checked on the final def, before any result is resolved or anything
+        // executes. A field that an entrypoint would ignore, or a notice that
+        // names no input, then fails early and in the same way on every path.
         crate::engine::entrypoint_fields::validate(&spec, spec.meta.as_deref(), &def)?;
         Self::validate_approval(
             &spec,
@@ -9286,13 +9238,14 @@ impl Engine {
                 .map(|i| crate::engine::approval::notice_name(&i.dep_name, i.origin)),
         )
         .with_context(|| "approval")?;
-        // Same seam for `resources`: a pool the engine does not have fails at
-        // definition time, on every path, and so in `heph validate`.
+        // `resources` too: a pool that the engine does not have fails here, on
+        // every path, and so in `heph validate`.
         def.demand = self.validate_resources(addr, &def.resources)?;
         self.validate_resource_refs(addr, &deferred_refs, &def.demand)?;
-        // EP2, after cache is forced off above: endpoints are an entrypoint's
-        // alone, every reference names a declared one and every declared one
-        // is referenced. Read from the one walk's typed refs.
+        // Only an entrypoint may declare endpoints. Every reference must name a
+        // declared endpoint, and every declared endpoint must be referenced. The
+        // references are the typed ones that the parse found. This runs after
+        // the cache is forced off above.
         let endpoints = spec.meta.as_deref().map_or(&[][..], |m| &m.endpoints[..]);
         Self::validate_endpoint_refs(addr, &deferred_refs, endpoints, def.entrypoint.is_some())?;
         if endpoints.iter().any(|e| e.program.is_some()) {
@@ -9313,24 +9266,24 @@ impl Engine {
         }))
     }
 
-    /// The deps' `transitive`s merged into one sandbox, and who declared
-    /// each entry of it. Also a credential's fetch sandbox's, for its
-    /// source's tools (`credential_tools_transitive`).
+    /// The deps' `transitive`s merged into one sandbox, and who declared each
+    /// entry of it. `credential_tools_transitive` also uses it, for the tools of
+    /// a credential's source in its fetch sandbox.
     pub(crate) async fn collect_transitive_deps(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         declarer: &Addr,
         inputs: &[Input],
     ) -> anyhow::Result<(Sandbox, MergedTransitives)> {
-        // Hash-only inputs (`hash_deps`) don't participate in the runtime
-        // sandbox, so their transitive sandbox state must not leak in either.
+        // Hash-only inputs (`hash_deps`) are not in the runtime sandbox, so their
+        // transitive sandbox state must not enter it either.
         //
-        // A `${src://x:y}` edge is the third case: staged, so `runtime: true`,
-        // but excluded here. Writing it asks for a *path*; it does not ask to
-        // inherit the producer's `transitive` tools, deps and env — which
-        // `apply_transitive` would fold into this target's def hash from
-        // `std::env::var`, so a consumer's key would move with the host
-        // environment of a target it only wanted a filename from.
+        // A `${src://x:y}` edge is staged, so it has `runtime: true`, but it is
+        // excluded here too. It asks for a *path*, not for the producer's
+        // `transitive` tools, deps and env. `apply_transitive` would put that env
+        // into this target's def hash from `std::env::var`. The consumer's key
+        // would then move with the host environment of a target from which it
+        // only wants a filename.
         let futures = inputs
             .iter()
             .filter(|i| {
@@ -9347,8 +9300,9 @@ impl Engine {
                     let spec = match Arc::clone(&engine).get_spec(rs.clone(), dep).await {
                         Ok(spec) => spec,
                         Err(e) => {
-                            // Boxed, as in `input_def`: an edge's future holds
-                            // a pointer for this failure-only path (FQ round 2 N-1).
+                            // Boxed, as in `input_def`: the future of an edge
+                            // then holds only a pointer for this path, which
+                            // runs on failure alone.
                             return Err(Box::pin(rs.missing_dep_or(
                                 e,
                                 dep,
@@ -9361,11 +9315,11 @@ impl Engine {
                         }
                     };
 
-                    // What a target of a forwarding driver hands down is what its
-                    // def merged from its own deps, so its def is built here, by
-                    // the tracked `get_def`: a cycle through such targets is its
-                    // `CycleError`, not a wait on the def being built. Any other
-                    // dep needs its spec alone, so its def is not asked for.
+                    // A target of a forwarding driver hands down what its def
+                    // merged from its own deps, so its def is built here. The
+                    // tracked `get_def` builds it: a cycle through such targets
+                    // is then a `CycleError`, not a wait on the def being built.
+                    // Any other dep needs only its spec, so its def is not built.
                     let forwards = engine
                         .drivers_by_name
                         .get(&spec.driver)
@@ -9385,15 +9339,12 @@ impl Engine {
                     let forwarded = forwarding.filter(|def| def.applied_transitive.is_some());
                     // The target's own, whether or not it forwards.
                     let own = if spec.transitive.empty() {
-                        // Nothing to contribute. Checked before the clone because
-                        // `transitive` is an opt-in BUILD-file feature
-                        // (`target(..., transitive = {...})`) that most targets never
-                        // use — every Go target builds its spec with an empty one — so
-                        // this is the common case on every dependency edge in the
-                        // graph, which is the largest per-run count in the engine.
-                        // Merging an empty sandbox is a no-op, so skipping it here
-                        // reaches the same `sb` while dropping the clone and, below,
-                        // the `id` that only a merge would ever have read.
+                        // Most targets declare no `transitive`, for example every
+                        // Go target. This code runs on every dependency edge of
+                        // the graph, the largest count per run in the engine.
+                        // Merging an empty sandbox changes nothing, so the check
+                        // saves the clone and, below, the `id` that only a merge
+                        // reads.
                         None
                     } else {
                         Some(spec.transitive.clone())
@@ -9402,8 +9353,8 @@ impl Engine {
                     if forwarded.is_none() && own.is_none() {
                         return anyhow::Ok(None);
                     }
-                    // `hash_str` digests the whole addr and formats it, so build
-                    // the id only once something will actually merge under it.
+                    // `hash_str` hashes the whole addr and formats it, so the id
+                    // is built only when something merges under it.
                     let hash = spec.addr.hash_str();
                     let id = crate::engine::expand::transitive_id(&hash, i);
                     anyhow::Ok(Some((id, forwarded, own, spec)))
@@ -9417,8 +9368,9 @@ impl Engine {
         let mut sb = Sandbox::default();
         let mut merged = MergedTransitives::default();
         for (id, forwarded, own, spec) in results.into_iter().flatten() {
-            // The deps declared what a forwarding target merged: its def's
-            // record says which. Its own comes after, so it wins a variable.
+            // The deps of a forwarding target declared what it merged, and the
+            // record in its def says which dep declared what. The target's own
+            // `transitive` is merged after that, so its value of a variable wins.
             if let Some(def) = &forwarded
                 && let Some(transitive) = def.applied_transitive.clone()
             {
@@ -9433,11 +9385,11 @@ impl Engine {
         Ok((sb, merged))
     }
 
-    /// For `heph query <addr>` (D5): resolve `addr`'s spec and, when it fails
-    /// because a source file the provider read for it did not evaluate, record
-    /// that file as the request's culprit, as `run` does (its box, exit 1),
-    /// and return true. Any other outcome records nothing and returns false:
-    /// the walk reports it as it always did.
+    /// For `heph query <addr>`: resolves `addr`'s spec. When that fails because a
+    /// source file the provider read for it did not evaluate, records that file
+    /// as the request's culprit, as `run` does (its box, exit 1), and returns
+    /// true. Any other outcome records nothing and returns false, and the walk
+    /// reports it.
     pub async fn record_file_culprit(self: Arc<Self>, rs: Arc<RequestState>, addr: &Addr) -> bool {
         let Err(e) = Arc::clone(&self).get_spec(rs.clone(), addr).await else {
             return false;
@@ -9452,8 +9404,8 @@ impl Engine {
     /// Public, tracked. Records `parent → addr` in `dep_dag` and updates `parent`
     /// before delegating to the memoizer. External callers use this.
     ///
-    /// Internal callers that have already done their own cycle tracking + parent
-    /// update must call `get_spec_no_track` instead.
+    /// Internal callers that have already tracked the edge and updated the parent
+    /// must call `get_spec_no_track` instead.
     pub async fn get_spec(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -9476,11 +9428,10 @@ impl Engine {
         })
         .await
         .map_err(|arc| {
-            // Preserve typed errors so callers can downcast_ref to them even when
-            // the Arc is shared across concurrent memoizer waiters.
-            // Reconstruct TargetNotFoundError here (rather than via the chain wrapper)
-            // because callers in deeper code use `e.downcast_ref::<TargetNotFoundError>()`
-            // at the top level.
+            // The `Arc` can be shared by several memoizer waiters, and the chain
+            // wrapper would then hide the type. `TargetNotFoundError` is made
+            // again here, because callers look for it at the top level with
+            // `e.downcast_ref::<TargetNotFoundError>()`.
             if arc.downcast_ref::<TargetNotFoundError>().is_some() {
                 TargetNotFoundError { addr: addr.clone() }.into()
             } else {
@@ -9489,18 +9440,12 @@ impl Engine {
         })
     }
 
-    /// Probe every registered provider for every parent package of `pkg`, accumulating
-    /// the returned `State`s. Mirrors the Go `ProbeSegments` flow.
-    ///
-    /// Outer memoize per `pkg` (so repeat callers within a request share the result),
-    /// inner memoize per `(provider_name, probe_pkg)` so a given provider is probed at
-    /// most once per package per request.
     /// One provider's probe of one package, memoized per request.
     ///
-    /// The only place a `mem_probe_inner` cell is filled — `probe_segments` and
-    /// `states_under` both come through here — so a cell's value, and the
-    /// error a keep-going walk groups by provider, never depend on which
-    /// caller got there first.
+    /// This is the only place that fills a `mem_probe_inner` cell: both
+    /// `probe_segments` and `states_under` call it. The value of a cell, and the
+    /// error that a keep-going walk groups by provider, therefore never depend
+    /// on which caller came first.
     pub(crate) async fn probe_one(
         rs: &Arc<RequestState>,
         provider: &Arc<crate::engine::engine::Provider>,
@@ -9521,7 +9466,7 @@ impl Engine {
                             rs.ctoken(),
                         )
                         .await
-                        // Built on failure only: a healthy walk probes every
+                        // Built on failure only, because a walk probes every
                         // (provider, package) pair.
                         .map_err(|e| {
                             e.context(InProvider {
@@ -9537,15 +9482,20 @@ impl Engine {
             .map_err(unwrap_arc_err)
     }
 
+    /// Probes every registered provider for `pkg` and each of its parent
+    /// packages, and collects the `State`s they return.
+    ///
+    /// The result is memoized per `pkg`, so that callers in one request share
+    /// it. [`probe_one`](Self::probe_one) also memoizes per provider and
+    /// package, so a provider is probed at most once per package per request.
     pub async fn probe_segments(
         self: Arc<Self>,
         rs: &Arc<RequestState>,
         pkg: &PkgBuf,
     ) -> anyhow::Result<Arc<Vec<State>>> {
-        // Single chokepoint for every provider-dispatch path (get/probe/list all
-        // route through here), so the function registry is sealed before any
-        // BUILD eval reads it — and so the codegen index is open before any
-        // BUILD eval looks it up.
+        // Every call to a provider (get, probe, list) comes through here. The
+        // function registry is therefore sealed, and the codegen index open,
+        // before any BUILD evaluation reads them.
         self.seal_functions();
         self.open_codegen_index(rs).await?;
         rs.data
@@ -9573,18 +9523,18 @@ impl Engine {
         addr: &Addr,
     ) -> anyhow::Result<Arc<EngineTargetSpec>> {
         let states = Arc::clone(&self).probe_segments(rs, &addr.package).await?;
-        // A provider whose `get()` cycles doesn't preclude a later provider
-        // resolving the same addr acyclically (e.g. the go provider over-claims a
-        // buildfile codegen target in a Go package dir and drags `go list` into a
-        // cycle; the buildfile provider resolves it cleanly). Skip the cyclic
-        // provider and keep going; surface the cycle only if NO provider succeeds
-        // — never deadlock, never silently drop a resolvable target.
+        // When the `get()` of one provider ends in a cycle, a later provider may
+        // still resolve the same addr without one. For example, the go provider
+        // claims a buildfile codegen target in a Go package directory, and its
+        // `go list` then leads to a cycle, but the buildfile provider resolves
+        // the target. So a provider that cycles is skipped, and the cycle is
+        // reported only if no provider succeeds.
         let mut pending_cycle: Option<anyhow::Error> = None;
-        // The cycle that ended a look this runs under, once a provider was
-        // told of it. That provider was failed for the look's sake, so if
-        // anything but the cycle comes of it (it goes on without what it
-        // asked for, or another provider answers in its place) that is not
-        // what the target is.
+        // The cycle that ended a look this runs under, set when a provider was
+        // told of it. That provider got a failure only because the look ended.
+        // It may continue without what it asked for, or another provider may
+        // answer in its place. Such an answer is not what the target is, so only
+        // the cycle may come out of here.
         let mut handed: Option<CycleError> = None;
         let mut went_on = false;
         let not_kept = |cycle: CycleError| {
@@ -9629,24 +9579,23 @@ impl Engine {
                     went_on |= told.is_some();
                     continue;
                 }
-                // Return e directly (not bail!(e)) to preserve typed-error downcast
-                // through the anyhow::Error chain — required for CycleError handling.
+                // Returns `e` itself, not `bail!(e)`: the handling of `CycleError`
+                // needs the typed errors in the chain.
                 Err(GetError::Other(e)) => {
                     let e = refused_wait_as_cycle(e, Some(addr));
                     if only_cycles(&e) {
                         pending_cycle = Some(e);
                         continue;
                     }
-                    // A plugin that made text of the cycle, for one.
+                    // For example, a plugin turned the cycle into text.
                     if let Some(cycle) = handed {
                         return Err(not_kept(cycle));
                     }
-                    // Attach the target so the failure is traceable even in
-                    // non-tui output, where the addr isn't otherwise shown. The
-                    // context wraps but preserves the chain, so downstream typed
-                    // downcasts still work. Typed, so a keep-going walk can say
-                    // which provider's `get` failed: past the plugin boundary
-                    // the cause itself is a flattened string.
+                    // Name the target, because output without the TUI shows the
+                    // addr nowhere else. The context is typed, so that a
+                    // keep-going walk can say which provider's `get` failed. The
+                    // cause cannot say it: from a loaded plugin it is only text.
+                    // The chain is kept, so later downcasts still work.
                     return Err(e.context(InProvider {
                         provider: provider.name.clone(),
                         what: format!("resolving target `{addr}`"),
@@ -9654,10 +9603,11 @@ impl Engine {
                     }));
                 }
             };
-            // Every provider's spec, not only a BUILD file's `target()`: a
-            // cdylib provider never runs that check, and a name is a directory
-            // of the cache (`__target_<name>`), where a `/` nests one target
-            // inside another and `x/../../../y` climbs out of `<home>/cache`.
+            // This checks the spec of every provider. A BUILD file's `target()`
+            // has the check too, but a cdylib provider never runs that one. A
+            // name is a directory of the cache (`__target_<name>`): a `/` would
+            // put one target inside another, and `x/../../../y` would leave
+            // `<home>/cache`.
             if let Err(e) = hmodel::htaddr::check_name(&spec.addr.name) {
                 return Err(e.context(InProvider {
                     provider: provider.name.clone(),
@@ -9665,13 +9615,13 @@ impl Engine {
                     target: Some(addr.clone()),
                 }));
             }
-            // Every target's args checked against its params and its
-            // provider's address args; for one that declares params,
-            // `${param:…}` substituted (I4). One without is moved through
-            // untouched.
-            // The schema lookup is the deferred walk's (`deferred_refs`).
-            // With no driver by that name no option is deferrable, so any
-            // refusal past the lookup is the unknown driver's, said as such.
+            // Checks the args of every target against its params and the address
+            // args of its provider. It substitutes `${param:…}` for a target that
+            // declares params, and changes nothing in one that declares none.
+            // The schema lookup is the one of the deferred walk
+            // (`deferred_refs`). When no driver has that name, no option is
+            // deferrable, so any refusal after the lookup is reported as the
+            // unknown driver.
             let mut no_driver = None;
             let spec = crate::engine::params::apply(
                 spec,
@@ -9704,8 +9654,8 @@ impl Engine {
         if went_on && let Some(cycle) = handed {
             return Err(not_kept(cycle));
         }
-        // No provider produced a spec. If one cycled, that's the meaningful
-        // failure (hard fail, loud); otherwise the addr is genuinely unknown.
+        // No provider produced a spec. If one ended in a cycle, the cycle is the
+        // failure. Otherwise the addr is unknown.
         if let Some(e) = pending_cycle {
             return Err(e);
         }
@@ -9716,15 +9666,15 @@ impl Engine {
 /// Refuses a parsed def with an input that has no [`Input::origin_id`]: the
 /// cache key could not say where the run reads it.
 ///
-/// D13: also one whose dep names group expansion could not read one way. Any
-/// def may name its deps ([`Input::dep_name`]), but a transparent one names every dep or none, so `|x` on it has one meaning; its names are
-/// its inputs' distinct names
-/// ([`dep_names`](crate::engine::group_select::dep_names)). Enforced here
-/// rather than left to the group driver, since any driver can return a
-/// transparent def.
+/// Also refuses a transparent def that names some of its deps and not others.
+/// Any def may name its deps ([`Input::dep_name`]), but a transparent one names
+/// every dep or none, so that `|x` on it has one meaning. Its names are the
+/// distinct names of its inputs
+/// ([`dep_names`](crate::engine::group_select::dep_names)). The check is here
+/// and not in the group driver, because any driver can return a transparent def.
 ///
-/// Runs on the driver's inputs alone: the engine appends deferred and
-/// credential edges, unnamed, after it.
+/// It runs on the driver's inputs alone. The engine appends deferred and
+/// credential edges after it, and those have no name.
 fn check_inputs(def: &TargetDef, driver: &str) -> anyhow::Result<()> {
     if let Some(i) = def.inputs.iter().find(|i| i.origin_id.is_empty()) {
         let addr = &def.addr;
@@ -9749,12 +9699,13 @@ fn check_inputs(def: &TargetDef, driver: &str) -> anyhow::Result<()> {
 }
 
 /// Refuses a def after `apply_transitive` when an input the driver merged into
-/// it has no [`Input::origin_id`], or one of the target's own inputs' ids: the
-/// key could not tell what the target declares from what it inherits.
+/// it has no [`Input::origin_id`], or has the id of one of the target's own
+/// inputs. The key could not tell what the target declares from what it
+/// inherits.
 ///
-/// `parsed` holds the ids of the `parsed_len` inputs the def had before. A
-/// driver hands those back beside the merged ones, so more inputs than that
-/// under their ids means a merged one took one.
+/// `parsed` holds the ids of the `parsed_len` inputs that the def had before. A
+/// driver returns those beside the merged ones. If more than `parsed_len` inputs
+/// have such an id, a merged input took one.
 fn check_merged_inputs(
     def: &TargetDef,
     driver: &str,
@@ -9855,8 +9806,8 @@ mod dep_name_check_tests {
         check_inputs(d, driver).expect_err("refused").to_string()
     }
 
-    /// A transparent def names every dep or none; the mixed refusal lists
-    /// the names its deps carry, sorted, each once.
+    /// A transparent def names every dep or none. The refusal of a mixed one
+    /// lists the names its deps carry, sorted, each once.
     #[test]
     fn transparent_mixed_dep_names_refused() {
         let err = refusal(
@@ -9885,19 +9836,18 @@ mod dep_name_check_tests {
         check_inputs(&def(true, vec![]), "group").expect("no deps");
     }
 
-    /// A def that is not transparent names any of its deps, or none: nobody
-    /// selects by them. The check sees the driver's inputs only: the engine
-    /// appends its unnamed deferred and credential edges after it
-    /// (`get_def_inner`), so a named transparent def plus those is not taken
-    /// for mixed.
+    /// A def that is not transparent may name any of its deps, because nobody
+    /// selects by those names. The check sees only the driver's inputs. The
+    /// engine appends its unnamed deferred and credential edges later
+    /// (`get_def_inner`), so they do not make a named transparent def mixed.
     #[test]
     fn only_a_transparent_def_names_all_or_none() {
         let mixed = vec![dep("//p:a", "lib"), dep("//p:b", "")];
         check_inputs(&def(false, mixed), "exec").expect("mixed is fine");
         check_inputs(&def(false, vec![dep("//p:a", "")]), "exec").expect("unnamed is fine");
 
-        // What the engine appends after the check: an unnamed edge would read
-        // as mixed, which is why the check runs before it.
+        // The engine appends an unnamed edge after the check. Before the check,
+        // that edge would make the def mixed.
         let mut parsed = def(true, vec![dep("//p:a", "lib")]);
         check_inputs(&parsed, "group").expect("named transparent def");
         parsed.inputs.push(dep("//p:read", ""));
@@ -9905,32 +9855,30 @@ mod dep_name_check_tests {
     }
 }
 
-/// Stamp `_origin = dest.hash_str()` (and, when known, `exclude_provider =
-/// dest_provider`) onto any input whose ref points at a query target.
+/// Adds `_origin = dest.hash_str()` (and, when known, `exclude_provider =
+/// dest_provider`) to the args of any input whose ref points at a query target.
 ///
-/// `_origin` makes each requesting target get its own per-dest variant of the
-/// query addr so distinct `mem_spec` cells are computed per dest — the
-/// engine-level cycle detector then trips per dest instead of poisoning a
-/// shared cell.
+/// `_origin` gives each requesting target its own variant of the query addr, and
+/// so its own `mem_spec` cell. The engine then finds a cycle for one requesting
+/// target without putting that error in a cell that others share.
 ///
-/// `exclude_provider` ensures the query resolution skips the dest's own
-/// provider when iterating candidates. Without it, a provider-emitted target
-/// carrying a query input would force the engine to re-iterate the same
-/// provider's `list(pkg)` during query resolution, dragging unrelated targets'
-/// spec computations into the call stack and opening the door to same-task
-/// memoizer re-entrance deadlocks (see `pluginquery::PACKAGE`). User-supplied
-/// `exclude_provider` values are not overwritten.
+/// `exclude_provider` makes the query skip the provider of `dest` when it lists
+/// candidates. Without it, a target with a query input would make the engine run
+/// the `list(pkg)` of the same provider again while it resolves the query. That
+/// would compute the specs of unrelated targets inside this call, and one task
+/// could then wait on its own memoizer cell forever (see `pluginquery::PACKAGE`).
+/// An `exclude_provider` that the user wrote is not overwritten.
 ///
-/// The stamps reach no key. The driver has made its def hash by now, and a
-/// query is expanded into its matches, whose content the key covers. They are
-/// pure functions of `def.addr` + `dest_provider`: same dest ⇒ same stamp;
-/// different dests live in distinct `mem_def` cells already keyed by addr.
+/// The added args reach no key. The driver has already made its def hash, and a
+/// query is expanded into its matches, whose content the key covers. The args
+/// depend only on `def.addr` and `dest_provider`, so one `dest` always gets the
+/// same args. Each `dest` has its own `mem_def` cell, keyed by addr.
 fn rewrite_query_inputs(
     mut def: crate::engine::driver::targetdef::TargetDef,
     dest: &Addr,
     dest_provider: &str,
 ) -> crate::engine::driver::targetdef::TargetDef {
-    // Hashed on the first query input: almost no target has one.
+    // Computed at the first query input, because almost no target has one.
     let mut origin: Option<String> = None;
     for input in &mut def.inputs {
         let r = &input.r#ref.r#ref;
@@ -9960,9 +9908,9 @@ mod frozen_diff_tests {
     use super::push_unified_diff;
     use hcore::failure::{DiffLine, DiffOp, FrozenDiff};
 
-    /// Each line carries the op the diff gave it, whatever its text looks
-    /// like: a removed `-- x` and an added `++ y` are a removal and an
-    /// addition, not file headers. A missing final newline is a note.
+    /// Each line carries the op that the diff gave it, whatever its text looks
+    /// like. A removed `-- x` and an added `++ y` are a removal and an addition,
+    /// not file headers. A missing final newline is a note.
     #[test]
     fn lines_carry_their_op_from_the_diff() {
         let mut out = FrozenDiff::default();
@@ -9991,13 +9939,14 @@ mod frozen_diff_tests {
     }
 }
 
-/// [`failure_fate`]'s rule order (D1.c) and the D1.b adversarial table, on
-/// chains built the way the engine's sites build them (`MissingDep::wrap_or`
-/// with an `InputDefFailed` fallback, one memoizer level per `get_def`).
+/// The order of the rules in [`failure_fate`], and which target or file a
+/// failure blames. The error chains are built as the engine builds them:
+/// `MissingDep::wrap_or` with an `InputDefFailed` fallback, and one memoizer
+/// level per `get_def`.
 ///
-/// Below every non-test item, as the file's other test modules are:
-/// `tests/root/cache_tier_gate.rs` reads a file's production code as what
-/// comes before its first `#[cfg(test)] mod`.
+/// `tests/root/cache_tier_gate.rs` reads the source of this crate as text. It
+/// skips a module as test code only when `#[cfg(test)]` is on the line directly
+/// above a top-level `mod`.
 #[cfg(test)]
 mod failure_fate_tests {
     use super::*;
@@ -10011,8 +9960,8 @@ mod failure_fate_tests {
         TargetNotFoundError { addr: a(dep) }.into()
     }
 
-    /// What `input_defs` makes of `e`, the def failure of `input` declared
-    /// by `declarer` under `origin`.
+    /// What `input_defs` makes of `e`, when the def of `input` failed with it.
+    /// `declarer` declares `input` under `origin`.
     fn at_input(
         e: anyhow::Error,
         input: &str,
@@ -10036,7 +9985,7 @@ mod failure_fate_tests {
         )
     }
 
-    /// `e` handed back through a memoizer cell another waiter also holds.
+    /// `e` as it comes out of a memoizer cell that another waiter also holds.
     fn shared(e: anyhow::Error) -> (anyhow::Error, Arc<anyhow::Error>) {
         let arc = Arc::new(e);
         let other = Arc::clone(&arc);
@@ -10069,11 +10018,12 @@ mod failure_fate_tests {
         assert_eq!(entry, a(culprit), "{e:#}");
     }
 
-    // --- D1.b: who a not-found blames ---------------------------------------
+    // --- Who a not-found blames ---------------------------------------------
 
-    /// `//c:y` declares `//d:missing`; `d/BUILD` evaluates.
+    /// `//c:y` declares `//d:missing`, and `d/BUILD` evaluates. The culprit is
+    /// `//c:y`.
     #[test]
-    fn d1b_attribution_declarer_of_missing_dep() {
+    fn attribution_declarer_of_missing_dep() {
         let e = at_input(not_found("//d:missing"), "//d:missing", "//c:y", "deps");
         let e = at_input(e, "//c:y", "//b:x", "deps");
         let e = at_input(e, "//b:x", "//a:root", "deps");
@@ -10082,18 +10032,20 @@ mod failure_fate_tests {
         assert_eq!(m.dep, a("//d:missing"));
     }
 
-    /// `//c:y` → `//d:t`, which declares `//e:missing`: `//d:t`.
+    /// `//c:y` depends on `//d:t`, which declares `//e:missing`. The culprit is
+    /// `//d:t`.
     #[test]
-    fn d1b_attribution_deeper_declarer() {
+    fn attribution_deeper_declarer() {
         let e = at_input(not_found("//e:missing"), "//e:missing", "//d:t", "deps");
         let e = at_input(e, "//d:t", "//c:y", "deps");
         blames_target("//c:y", &e, "//d:t");
     }
 
-    /// The same, `//d:t`'s failure reaching `//c:y` through a memoizer cell
-    /// shared with another waiter (`SharedAnyhow`): still `//d:t`.
+    /// As above, but the failure of `//d:t` reaches `//c:y` through a memoizer
+    /// cell that another waiter shares (`SharedAnyhow`). The culprit is still
+    /// `//d:t`.
     #[test]
-    fn d1b_attribution_shared_anyhow_flattened() {
+    fn attribution_shared_anyhow_flattened() {
         let e = at_input(not_found("//e:missing"), "//e:missing", "//d:t", "deps");
         let (e, _other) = shared(e);
         let e = at_input(e, "//d:t", "//c:y", "deps");
@@ -10101,10 +10053,10 @@ mod failure_fate_tests {
         blames_target("//c:y", &e, "//d:t");
     }
 
-    /// `//c:y` declares `//p:ab`; the not-found raised deeper names `//p:a`
-    /// (declared by `//p:ab`): never `//c:y`.
+    /// `//c:y` declares `//p:ab`, which declares the missing `//p:a`. The culprit
+    /// is `//p:ab`, although the two names are similar.
     #[test]
-    fn d1b_attribution_near_miss_name() {
+    fn attribution_near_miss_name() {
         let e = at_input(not_found("//p:a"), "//p:a", "//p:ab", "deps");
         let e = at_input(e, "//p:ab", "//c:y", "deps");
         blames_target("//c:y", &e, "//p:ab");
@@ -10115,10 +10067,10 @@ mod failure_fate_tests {
         blames_target("//c:y", &e, "//p:ab");
     }
 
-    /// `//c:y` → `//d:t`; `d/BUILD` does not evaluate: the file, entered
-    /// through `//d:t`.
+    /// `//c:y` depends on `//d:t`, and `d/BUILD` does not evaluate. The culprit
+    /// is the file, entered through `//d:t`.
     #[test]
-    fn d1b_attribution_broken_file() {
+    fn attribution_broken_file() {
         let e =
             hplugin::diagnostic::with_stage(broken_file("d/BUILD"), Boundary::GetSpec, &a("//d:t"));
         let e = at_input(e, "//d:t", "//c:y", "deps");
@@ -10129,19 +10081,19 @@ mod failure_fate_tests {
         assert_eq!(entry, a("//d:t"), "{e:#}");
     }
 
-    /// `//a:x` → group `//g:grp`, whose member `//d:missing` is missing:
-    /// the group, which named it.
+    /// `//a:x` depends on the group `//g:grp`, whose member `//d:missing` is
+    /// missing. The culprit is the group, which names it.
     #[test]
-    fn d1b_attribution_group_member() {
+    fn attribution_group_member() {
         let e = at_input(not_found("//d:missing"), "//d:missing", "//g:grp", "dep||0");
         let e = at_input(e, "//g:grp", "//a:x", "deps");
         blames_target("//a:x", &e, "//g:grp");
     }
 
-    /// `//c:y` declares `//d:t|out` and `//d:t` is missing: `//c:y`, the ref
-    /// compared without its output group.
+    /// `//c:y` declares `//d:t|out`, and `//d:t` is missing. The culprit is
+    /// `//c:y`: the ref is compared without its output group.
     #[test]
-    fn d1b_attribution_output_group() {
+    fn attribution_output_group() {
         let r = crate::engine::driver::TargetAddr::parse("//d:t|out", &a("//c:y").package)
             .expect("ref");
         let e = at_input(not_found("//d:t"), &r.r#ref.format(), "//c:y", "deps");
@@ -10149,9 +10101,10 @@ mod failure_fate_tests {
         blames_target("//a:x", &e, "//c:y");
     }
 
-    /// `${read://p:missing}` in `//c:y`: `//c:y`, under `${read://}`.
+    /// `//c:y` holds `${read://p:missing}`. The culprit is `//c:y`, and the
+    /// option is `${read://}`.
     #[test]
-    fn d1b_attribution_read_producer() {
+    fn attribution_read_producer() {
         let e = at_input(
             not_found("//p:missing"),
             "//p:missing",
@@ -10164,18 +10117,18 @@ mod failure_fate_tests {
         assert_eq!(m.option, Some("${read://}"));
     }
 
-    /// A `CancelledError` and a not-found in one `MultiError`: the not-found
-    /// is the failure (U39, an error is a cancel only if every member is),
-    /// blamed on its declarer; the stop is no culprit.
+    /// A `CancelledError` and a not-found in one `MultiError`. An aggregate is a
+    /// cancellation only if every member is, so the not-found is the failure.
+    /// Its declarer is the culprit.
     #[test]
-    fn d1b_attribution_cancel_and_not_found() {
+    fn attribution_cancel_and_not_found() {
         let missing = at_input(not_found("//d:missing"), "//d:missing", "//c:y", "deps");
         let e: anyhow::Error = MultiError(vec![anyhow::Error::new(CancelledError), missing]).into();
         blames_target("//c:y", &e, "//c:y");
     }
 
-    /// A stop beside a marker: the marker's root, as if the stop were not
-    /// there (U39).
+    /// A stop beside an `UpstreamFailed` marker gives the root of the marker, as
+    /// if the stop were not there.
     #[test]
     fn failure_fate_cancel_beside_a_marker_is_upstream() {
         let root = Culprit::Target(a("//d:t"));
@@ -10192,8 +10145,8 @@ mod failure_fate_tests {
         }
     }
 
-    /// A run the stop ended keeps its own error under a
-    /// `.context(CancelledError)`: still a stop, on its own or as every
+    /// A run that a stop ended keeps its own error under a
+    /// `.context(CancelledError)`. That is still a stop, alone or as every
     /// member of an aggregate.
     #[test]
     fn failure_fate_cancel_as_a_context_is_a_stop() {
@@ -10218,9 +10171,9 @@ mod failure_fate_tests {
         );
     }
 
-    /// Two shared failures blaming two culprits beside a stop: each is
-    /// recorded against its own culprit and the stop against none, so the
-    /// stop never reads as a failure.
+    /// Two shared failures with two culprits, beside a stop. Each failure is
+    /// recorded against its own culprit, and the stop against none, so the stop
+    /// is never shown as a failure.
     #[test]
     fn failure_fate_each_leaves_a_stop_out() {
         let one = at_input(not_found("//d:missing"), "//d:missing", "//c:y", "deps");
@@ -10244,9 +10197,9 @@ mod failure_fate_tests {
         }
     }
 
-    // --- D1.c rule order ----------------------------------------------------
+    // --- Rule order ---------------------------------------------------------
 
-    /// A stop on the chain is propagated, whatever blame sits above it.
+    /// A stop on the chain is propagated, whatever blame is above it.
     #[test]
     fn failure_fate_top_level_cancel_propagates() {
         let e = at_input(anyhow::Error::new(CancelledError), "//d:t", "//c:y", "deps");
@@ -10262,8 +10215,8 @@ mod failure_fate_tests {
         );
     }
 
-    /// Every member a stop: a cancellation, never `UpstreamFailed` naming
-    /// this target (RUN-22).
+    /// An aggregate whose members are all stops is a cancellation, never an
+    /// `UpstreamFailed` that names this target.
     #[test]
     fn failure_fate_all_cancelled_multi_is_cancelled() {
         let e: anyhow::Error = MultiError(vec![
@@ -10277,7 +10230,7 @@ mod failure_fate_tests {
         );
     }
 
-    /// A cycle is structural: propagated, even under an input frame.
+    /// A cycle is propagated, even under an input frame.
     #[test]
     fn failure_fate_cycle_under_input_def_propagates() {
         let cycle: anyhow::Error = CycleError {
@@ -10292,7 +10245,7 @@ mod failure_fate_tests {
     }
 
     /// A cycle in one member of an aggregate, shared or not, beside another
-    /// failing input: still a cycle, never regrouped into culprits.
+    /// failing input. It is still a cycle, and is never split into culprits.
     #[test]
     fn failure_fate_cycle_in_an_aggregate_propagates() {
         for share in [false, true] {
@@ -10315,11 +10268,11 @@ mod failure_fate_tests {
         }
     }
 
-    /// `top_cycle` finds a cycle as `failure_fate` does, through an
-    /// aggregate's shared members, and a stop is a stop only when it is
-    /// all the error is (U39): a cycle beside a cancel is the requested
-    /// target's to record, a cancelled cycle is not. `the_cycle` keeps the
-    /// cycle's member alone, out of nested aggregates.
+    /// `top_cycle` finds a cycle as `failure_fate` does, through the shared
+    /// members of an aggregate. An aggregate is a stop only when every member is
+    /// one. The requested target therefore records a cycle beside a cancel, but
+    /// not a cancelled cycle. `the_cycle` returns only the member with the cycle,
+    /// out of nested aggregates.
     #[test]
     fn top_cycle_finds_a_cycle_in_an_aggregate() {
         let cycle = || -> anyhow::Error {
@@ -10359,7 +10312,8 @@ mod failure_fate_tests {
         assert!(std::ptr::eq(the_cycle(&none), &none), "no cycle: itself");
     }
 
-    /// A marker is collateral: its root, never this target, never recorded.
+    /// An `UpstreamFailed` marker gives its root as the culprit, never this
+    /// target, and is never recorded.
     #[test]
     fn failure_fate_marker_is_upstream() {
         let root = Culprit::File(Arc::from("d/BUILD"));
@@ -10375,7 +10329,7 @@ mod failure_fate_tests {
         }
     }
 
-    /// A requested target in a broken file: the file, entered through the
+    /// A requested target in a broken file blames the file, entered through the
     /// target itself.
     #[test]
     fn failure_fate_file_eval_on_own_spec_blames_file() {
@@ -10385,9 +10339,9 @@ mod failure_fate_tests {
         assert_eq!(entry, a("//d:t"));
     }
 
-    /// One broken file reached through two of its targets, shared or not:
-    /// one culprit, entered through the first member, never `Each` (whose
-    /// regrouping of the two met this aggregate again, without end).
+    /// One broken file reached through two of its targets, shared or not, is one
+    /// culprit, entered through the first member. It is never `Each`: that would
+    /// group the two into this same aggregate again, without end.
     #[test]
     fn failure_fate_one_file_two_entries_blames_the_file() {
         for share in [false, true] {
@@ -10413,8 +10367,8 @@ pub(super) mod tests {
     use super::*;
     use crate::engine::Config;
 
-    /// The parent vanishing between its creation and the write (another
-    /// write-back removing it as emptied) costs one retry, not the build.
+    /// Another write-back can remove the parent as empty between its creation and
+    /// the write. That costs one retry and does not fail the build.
     #[test]
     fn create_in_dir_recreates_a_parent_removed_before_the_write() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10503,9 +10457,9 @@ pub(super) mod tests {
         }
     }
 
-    /// Passthrough is gated two ways: only on the uncached (`tmp`) path, and only
-    /// for a producer-flagged `Content::File`. A cacheable revision, an unflagged
-    /// file, or any non-file content is never a passthrough — it must be packed.
+    /// An artifact is a passthrough only on the uncached (`tmp`) path, and only if
+    /// it is a `Content::File` that the producer flagged. A cacheable revision, an
+    /// unflagged file or any other content must be packed.
     #[test]
     fn is_passthrough_gates_on_tmp_and_producer_flag() {
         let flagged = file_output("/ws/go.mod", "go.mod", true, "h").content;
@@ -10525,11 +10479,11 @@ pub(super) mod tests {
         assert!(!is_passthrough(true, &raw), "non-file must pack");
     }
 
-    /// A passthrough `ResultArtifact` is the raw `OutputArtifact` as `Content`: it
-    /// never becomes a `CacheArtifact`, carries no cache blob, and `walk()` yields
-    /// the single source file at its `out_path`, read directly from the durable
-    /// `source_path`. `seekable_reader`/`file_path` stay `None` so the FUSE
-    /// tar-index path is bypassed and consumers materialize via generic unpack.
+    /// A passthrough `ResultArtifact` is the raw `OutputArtifact` as `Content`. It
+    /// never becomes a `CacheArtifact` and has no cache blob. `walk()` yields the
+    /// one source file at its `out_path`, read directly from `source_path`.
+    /// `seekable_reader` and `file_path` stay `None`, so that the FUSE tar index is
+    /// not used and consumers write the file out with the generic unpack.
     #[tokio::test]
     async fn passthrough_result_artifact_reads_source_without_cache() {
         let dir = tempdir().expect("tempdir");
@@ -10564,21 +10518,21 @@ pub(super) mod tests {
         assert_eq!(buf, b"module example\n");
     }
 
-    /// A passthrough file is referenced by path and read live, never snapshotted
-    /// into the cache. If the workspace file is modified between hashing and
-    /// consume, its content no longer matches the recorded `hashout` — which is
-    /// folded into the cache key — so reading it to EOF must fail explicitly
-    /// rather than silently feed divergent bytes into a downstream cache entry.
+    /// A passthrough file is read from its path and never copied into the cache.
+    /// If the workspace file changes after it is hashed, its content does not
+    /// match the recorded `hashout`, which is part of the cache key. Reading it
+    /// to EOF must then fail. Otherwise the wrong bytes would silently reach the
+    /// cache entry of a consumer.
     #[tokio::test]
     async fn passthrough_read_fails_when_source_modified_after_hashing() {
         let dir = tempdir().expect("tempdir");
         let source_path = dir.path().join("go.mod");
         std::fs::write(&source_path, b"module example\n").expect("write");
 
-        // Hash recorded at input-hashing time.
+        // The hash recorded when the inputs are hashed.
         let hashout = hwalk::file_hashout(&source_path, false).expect("hash");
 
-        // File mutated after hashing, before the consumer reads it.
+        // The file changes after hashing, before the consumer reads it.
         std::fs::write(&source_path, b"module tampered\n").expect("rewrite");
 
         let oa = file_output(
@@ -10603,11 +10557,10 @@ pub(super) mod tests {
         assert!(msg.contains("go.mod"), "msg names the file: {msg}");
     }
 
-    /// An `fs` source file (`fs:file` or a glob entry) records its hashout bound
-    /// to its `out_path` ([`hwalk::fs_entry_hashout`]), not the bare content
-    /// hash. The verifier must accept that form for unmodified bytes and still
-    /// reject it once the file changes after hashing — and must not accept it
-    /// bound to another path.
+    /// An `fs` source file (`fs:file` or a glob entry) records a hashout bound to
+    /// its `out_path` ([`hwalk::fs_entry_hashout`]), not only the content hash.
+    /// The verifier must accept that form for unmodified bytes. It must reject it
+    /// when the file changes after hashing, or when it is bound to another path.
     #[tokio::test]
     async fn passthrough_verifies_a_path_bound_fs_entry_hashout() {
         let dir = tempdir().expect("tempdir");
@@ -10637,15 +10590,15 @@ pub(super) mod tests {
         assert!(err.to_string().contains("modified after it was hashed"));
     }
 
-    /// The verifying reader computes byte-for-byte the same digest as
-    /// [`hwalk::file_hashout`], streamed over the reader's own chunks. Reading
-    /// an unmodified file through the reader (with the canonical hash as
-    /// `expected`) succeeds; with any other `expected` it fails.
+    /// The verifying reader computes the same digest as [`hwalk::file_hashout`],
+    /// over its own chunks. Reading an unmodified file succeeds when `expected` is
+    /// that hash, and fails with any other `expected`.
     #[tokio::test]
     async fn passthrough_reader_matches_file_hashout() {
         let dir = tempdir().expect("tempdir");
         let source_path = dir.path().join("blob.bin");
-        // Larger than the reader's chunking to exercise multiple `update`s.
+        // Larger than one chunk of the reader, so that it calls `update` several
+        // times.
         let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&source_path, &bytes).expect("write");
 
@@ -10663,7 +10616,7 @@ pub(super) mod tests {
             .expect("read");
         assert_eq!(buf, bytes, "bytes pass through unchanged");
 
-        // Same content, wrong expected → the reader rejects at EOF.
+        // With the same content and a wrong `expected`, the reader fails at EOF.
         let mut sink = Vec::new();
         std::io::Read::read_to_end(
             &mut pc(&format!("{canonical}0")).reader().expect("reader"),
@@ -10672,7 +10625,8 @@ pub(super) mod tests {
         .expect_err("wrong expected hash must fail");
     }
 
-    /// Minimal [`Content`] for guard-lifetime tests; carries no real bytes.
+    /// A minimal [`Content`] with no bytes, for the tests of how long a guard
+    /// lives.
     struct DummyContent;
     impl Content for DummyContent {
         fn reader(&self) -> anyhow::Result<Box<dyn std::io::Read>> {
@@ -10686,11 +10640,10 @@ pub(super) mod tests {
         }
     }
 
-    /// A [`Content`] whose fast paths are answerable and *differ* from what the
-    /// trait defaults would produce: `entry_paths` reports a name `walk` never
-    /// yields, and `file_path` names a real file whose bytes `reader` refuses to
-    /// serve. Standing in for a `CacheArtifact`, whose overrides are exactly
-    /// these two.
+    /// A [`Content`] whose fast paths answer something *different* from the trait
+    /// defaults. `entry_paths` reports a name that `walk` never yields, and
+    /// `file_path` names a real file whose bytes `reader` refuses to serve. It
+    /// stands for a `CacheArtifact`, which overrides exactly these two.
     struct FastPathContent {
         path: std::path::PathBuf,
     }
@@ -10718,13 +10671,12 @@ pub(super) mod tests {
         }
     }
 
-    /// `GuardedArtifact` wraps *every* cacheable result artifact, so a `Content`
-    /// method it leaves to the trait default is that method's fast path switched
-    /// off product-wide — the inner artifact's implementation unreachable, and
-    /// nothing failing to show it. Both defaults are silent: `file_path` reports
-    /// "not a file" for an on-disk cache blob (the stable-ABI seam then streams
-    /// it 64 KiB at a time instead of opening it), and `entry_paths` falls back
-    /// to a `walk` that reads every byte instead of the tar header scan.
+    /// `GuardedArtifact` wraps *every* cacheable result artifact. If it leaves a
+    /// `Content` method to the trait default, the fast path of the inner artifact
+    /// is never used, and nothing fails to show it. The default `file_path`
+    /// reports "not a file" for a cache blob on disk, which a plugin then gets as
+    /// a stream of 64 KiB chunks instead of opening it. The default `entry_paths`
+    /// uses `walk`, which reads every byte and not only the tar headers.
     ///
     /// Asserted through `&dyn Content`, which is how every consumer sees it.
     #[tokio::test]
@@ -10745,16 +10697,16 @@ pub(super) mod tests {
             _lock: SArc::new(read),
         });
 
-        // The direct-open path reaches the consumer: it gets the cache file, not
-        // `None`, and the bytes are readable without going near `reader()`.
+        // The consumer gets the cache file, not `None`, and can read the bytes
+        // without `reader()`.
         let path = guarded
             .file_path()
             .expect("the wrapper must not hide the artifact's on-disk path");
         assert_eq!(path, blob);
         assert_eq!(std::fs::read(&path).expect("read"), b"artifact bytes");
 
-        // The header-scan enumeration reaches the consumer too — the walk-based
-        // default would answer `from-walk`.
+        // The consumer gets the inner `entry_paths` too. The default, which uses
+        // `walk`, would answer `from-walk`.
         assert_eq!(
             guarded.entry_paths().expect("entry_paths"),
             vec![std::path::PathBuf::from("from-index")],
@@ -10762,11 +10714,11 @@ pub(super) mod tests {
         );
     }
 
-    /// The read lock travels with the artifact, not the `EResult`: it stays held
-    /// as long as *any* handle to the artifact is alive — including a handle
-    /// cloned into a dependent's sandbox input (or a group target's merged
-    /// result) after the producing `EResult` has dropped — and releases only when
-    /// the last handle drops.
+    /// The read lock belongs to the artifact, not to the `EResult`. It is held
+    /// while *any* handle to the artifact is alive, and released when the last
+    /// one drops. A handle cloned into the sandbox input of a dependent, or into
+    /// the merged result of a group target, can outlive the `EResult` that
+    /// produced it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn guarded_artifact_holds_read_lock_until_all_handles_drop() {
         let dir = tempdir().expect("tempdir");
@@ -10788,7 +10740,7 @@ pub(super) mod tests {
         let deletable = || lock.try_write(&addr, "h").expect("try").is_some();
         assert!(!deletable(), "deletable while the artifact is alive");
 
-        // Producer's EResult drops, but the dependent still holds `cloned`.
+        // The producer's `EResult` drops, but the dependent still holds `cloned`.
         drop(guarded);
         assert!(!deletable(), "the cloned handle keeps the read lock alive");
 
@@ -10828,9 +10780,9 @@ pub(super) mod tests {
             'a,
             anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<ListPackageResponse>> + Send>>,
         > {
-            // One package, so a query that reaches this provider calls `list`:
-            // a zero `list_calls` then means it was skipped, not that there
-            // was nothing to list.
+            // One package, so that a query that reaches this provider calls
+            // `list`. A `list_calls` of zero then means that the provider was
+            // skipped, not that there was nothing to list.
             Box::pin(async {
                 Ok(Box::new(std::iter::once(Ok(ListPackageResponse {
                     pkg: PkgBuf::from("any"),
@@ -10853,9 +10805,9 @@ pub(super) mod tests {
         }
     }
 
-    /// Provider that emits a `State` from every package it's probed for, and
-    /// records every `GetRequest.states` it observes. Used to verify
-    /// `probe_segments` walks parent packages and feeds the result into `get`.
+    /// A provider that returns a `State` for every package it is probed for, and
+    /// records every `GetRequest.states` it gets. It shows that `probe_segments`
+    /// walks the parent packages and that `get` receives the result.
     struct ProbeRecorder {
         name: String,
         get_states: SArc<std::sync::Mutex<Vec<Vec<State>>>>,
@@ -10953,7 +10905,7 @@ pub(super) mod tests {
             assert_eq!(s.provider, "rec");
         }
 
-        // get_spec should also forward the accumulated states.
+        // `get_spec` must pass the collected states on.
         let addr = Addr::new(PkgBuf::from("a/b/c"), "t".to_string(), Default::default());
         let _ = SArc::clone(&engine).get_spec(rs, &addr).await;
         let recorded = get_states.lock().unwrap();
@@ -10966,8 +10918,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A provider over a fixed package set whose `probe` is slow, with a
-    /// per-package delay the test picks. Tracks peak in-flight probes.
+    /// A provider over a fixed set of packages whose `probe` is slow. The test
+    /// picks the delay for each package. It records the highest number of probes
+    /// in flight.
     struct SlowProbe {
         pkgs: Vec<String>,
         delay: SArc<dyn Fn(usize) -> Duration + Send + Sync>,
@@ -11023,8 +10976,9 @@ pub(super) mod tests {
             _ctoken: &'a (dyn Cancellable + Send + Sync),
         ) -> BoxFuture<'a, anyhow::Result<ProbeResponse>> {
             let pkg = req.package.clone();
-            // Packages this provider does not own (the always-on built-in
-            // `@heph/fs`) cost nothing and declare nothing.
+            // A package that this provider does not own, such as the `@heph/fs`
+            // of the builtin that is always on, costs nothing and declares
+            // nothing.
             let Some(idx) = self.pkgs.iter().position(|p| p == pkg.as_str()) else {
                 return Box::pin(async { Ok(ProbeResponse { states: vec![] }) });
             };
@@ -11101,7 +11055,7 @@ pub(super) mod tests {
     }
 
     /// A provider named `name` declaring one state in each of `pkgs`, whose
-    /// `k` is its position there: a package named twice declares two.
+    /// `k` is its position there. A package named twice declares two.
     fn declares(name: &'static str, pkgs: &[&str]) -> crate::engine::fault_provider::Faults {
         crate::engine::fault_provider::Faults {
             name: Some(name),
@@ -11129,9 +11083,9 @@ pub(super) mod tests {
             .collect())
     }
 
-    /// `states_at(pkg)` probes `pkg` alone: its parent and its child both fail
-    /// to probe, and neither fails the call. The states come in
-    /// provider-registration order, here not the alphabetical one.
+    /// `states_at(pkg)` probes `pkg` alone: the probes of its parent and its child
+    /// both fail, and neither fails the call. The states come in the order in
+    /// which the providers were registered, which here is not alphabetical.
     #[tokio::test]
     async fn states_at_probes_only_the_package_in_registration_order() -> anyhow::Result<()> {
         let mut zeta = declares("zeta", &["foo"]);
@@ -11147,7 +11101,7 @@ pub(super) mod tests {
             declared_at(&engine, "foo").await?,
             [at_foo("zeta"), at_foo("alpha")]
         );
-        // The package's own failure is still one.
+        // A failure to probe the package itself still fails the call.
         let err = declared_at(&engine, "foo/deep").await.expect_err("broken");
         assert!(
             format!("{err:#}").contains("probing package `//foo/deep`"),
@@ -11156,9 +11110,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `states_at(p)` is `states_under(p)` kept to `p`, value for value and in
-    /// the same order: providers in registration order, each one's states in
-    /// declaration order.
+    /// `states_at(p)` gives the states of `states_under(p)` that belong to `p`,
+    /// with the same values and in the same order. Providers come in registration
+    /// order, and the states of one provider in declaration order.
     #[tokio::test]
     async fn states_at_equals_states_under_kept_to_the_package() -> anyhow::Result<()> {
         let declared = ["foo", "foo/child", "foo"];
@@ -11195,17 +11149,18 @@ pub(super) mod tests {
             ]
         );
 
-        // From a request of its own, so no probe is answered by the walk's.
+        // A new request, so that no probe is answered from the memo of the walk.
         let rs = engine.new_state();
         let at = seen(states_under_of(&engine, &rs).states_at(&foo).await?);
         assert_eq!(at, kept);
         Ok(())
     }
 
-    /// Two kinds of package declare nothing, though a provider probed for one
-    /// would answer: one `fs.skip` excludes, by directory or by glob, and a
-    /// path that is not a package's, which a provider would join onto the root
-    /// and leave the workspace. Any other is probed, listed by a walk or not.
+    /// Two kinds of package declare nothing, although a provider would answer a
+    /// probe of them. One is a package that `fs.skip` excludes, by directory or by
+    /// glob. The other is a path that no package has: a provider would join it
+    /// onto the root and leave the workspace. Any other package is probed, whether
+    /// a walk lists it or not.
     #[tokio::test]
     async fn states_at_answers_nothing_for_a_skipped_or_malformed_package() -> anyhow::Result<()> {
         let refused = [
@@ -11233,8 +11188,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Invariant 1: `states_under` never reads listed facts — lying facts give
-    /// the same states as honest ones, under either trust.
+    /// `states_under` never reads listed facts. Wrong facts give the same states
+    /// as no facts, whether the request trusts listed facts or not.
     #[tokio::test]
     async fn states_under_ignores_listed_facts() -> anyhow::Result<()> {
         use crate::engine::fault_provider::{FactsFn, FaultProvider, Faults};
@@ -11291,14 +11246,13 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `states_under`'s output order is a build input, not a display detail:
-    /// plugin-go feeds it straight into `variant::build_universe`, which walks it
-    /// in order to build the module variant universe, which fixes the order its
-    /// `list` emits library addrs in — and that reaches a def hash.
+    /// The output order of `states_under` reaches a def hash. plugin-go passes it
+    /// to `variant::build_universe`, which walks it in order. That fixes the order
+    /// in which its `list` emits library addrs, and the def hash holds that order.
     ///
-    /// So the fan-out must be `buffered`, never `buffer_unordered`. The delays
-    /// here make the probes complete in the exact reverse of listing order, so a
-    /// `buffer_unordered` implementation returns the reverse sequence.
+    /// The fan-out must therefore be `buffered`, never `buffer_unordered`. The
+    /// delays here make the probes complete in the reverse of the listing order,
+    /// so `buffer_unordered` would return the reverse sequence.
     #[tokio::test]
     async fn states_under_returns_states_in_package_order_not_completion_order()
     -> anyhow::Result<()> {
@@ -11306,7 +11260,7 @@ pub(super) mod tests {
         let pkgs: Vec<String> = (0..N).map(|i| format!("p{i:02}")).collect();
         let (engine, _root) = slow_probe_engine(
             pkgs.clone(),
-            // First package probed sleeps longest, last sleeps least.
+            // The first package probed sleeps longest, and the last one least.
             |i| Duration::from_millis(((N - i) * 15) as u64),
             SArc::new(AtomicUsize::new(0)),
             SArc::new(AtomicUsize::new(0)),
@@ -11330,25 +11284,19 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The same walk, overlapped: `for pkg { for provider { probe.await } }` paid
-    /// the sum of every probe. plugin-go calls this for a whole module root
-    /// before it can emit a single addr, so it sits on the critical path of a
-    /// Go workspace's discovery.
-    /// `states_under(prefix)` means "the packages at or under `prefix`" — and a
-    /// probe is not cheap: `pluginbuildfile::probe` is `run_pkg`, a whole-package
-    /// Starlark evaluation holding a `PKG_EVAL_SLOTS` permit.
+    /// `states_under(prefix)` probes only the packages at or under `prefix`. A
+    /// probe is expensive: `pluginbuildfile::probe` is `run_pkg`, a Starlark
+    /// evaluation of the whole package that holds a `PKG_EVAL_SLOTS` permit.
     ///
-    /// It used to probe the *whole workspace* for any prefix. `list_packages`'s
-    /// prefix is only a hint — the buildfile provider ignores it, as the fake
-    /// here does — and this walk, unlike `Engine::query`, never re-pruned what
-    /// came back. plugin-go calls it once per first-party library package with
-    /// the module root, so a `heph run <label> //some/dir/...` in a workspace
-    /// with a root-level module paid a full-workspace evaluation per library.
-    /// `Engine::packages` now applies the matcher itself, which is what bounds
-    /// this to the subtree.
+    /// The prefix given to `list_packages` is only a hint. The buildfile provider
+    /// ignores it, as the fake here does, so `Engine::packages` applies the
+    /// matcher itself. Without that, every call evaluates the whole workspace.
+    /// plugin-go makes one call per first-party library package, with the module
+    /// root as the prefix.
     #[tokio::test]
     async fn states_under_probes_only_packages_under_the_prefix() -> anyhow::Result<()> {
-        /// Records every package it is asked to probe; ignores the list prefix.
+        /// Records every package it is asked to probe, and ignores the prefix
+        /// given to `list_packages`.
         struct RecordingProbe {
             pkgs: Vec<String>,
             probed: SArc<std::sync::Mutex<Vec<String>>>,
@@ -11443,8 +11391,8 @@ pub(super) mod tests {
 
         let mut got = probed.lock().expect("probed").clone();
         got.sort();
-        // `foobar` is not under `foo` — the scope is a package prefix, not a
-        // string one.
+        // `foobar` is not under `foo`: the scope is a package prefix, not a
+        // string prefix.
         assert_eq!(got, vec!["foo".to_string(), "foo/deep".to_string()]);
         let declared: Vec<&str> = states.iter().map(|s| s.package.as_str()).collect();
         assert_eq!(declared, vec!["foo", "foo/deep"]);
@@ -11453,25 +11401,22 @@ pub(super) mod tests {
 
     /// A failed `states_under` walk must stop probing.
     ///
-    /// `Buffered` refills its queue from the underlying iterator on *every*
-    /// poll, so `while probes.next().await.is_some() {}` walks the entire
-    /// remaining `(package, provider)` sequence rather than the K in flight.
-    /// Without the `stop` flag each of those pulls runs a real probe — and
-    /// `pluginbuildfile::probe` is `run_pkg`, a whole-package Starlark
-    /// evaluation holding a `PKG_EVAL_SLOTS` permit. The observable difference
-    /// is stark: the whole workspace gets evaluated *after* the walk has
-    /// already failed.
+    /// `Buffered` refills its queue from the iterator on *every* poll. So
+    /// `while probes.next().await.is_some() {}` walks every remaining
+    /// `(package, provider)` pair, not only the K in flight. Without the `stop`
+    /// flag, each of those pairs runs a real probe, and the whole workspace is
+    /// evaluated *after* the walk has failed. `pluginbuildfile::probe` is
+    /// `run_pkg`, a Starlark evaluation of the whole package that holds a
+    /// `PKG_EVAL_SLOTS` permit.
     ///
-    /// The drain itself stays — it finishes this request's in-flight probes
-    /// before the error escapes, rather than tearing them down from inside the
-    /// `mem_states_under` cell they run under. (Since #241 dropping them would
-    /// not *leak*: an abandoned cell now evicts itself and drops its future. The
-    /// drain is about ordering, not liveness.) What the flag buys is that the
-    /// drain costs a cheap poll per remaining pair instead of a package
-    /// evaluation per remaining pair.
+    /// The drain finishes the probes in flight before the error leaves, instead of
+    /// dropping them inside the `mem_states_under` cell they run under. Dropping
+    /// them would not leak, because an abandoned cell evicts itself and drops its
+    /// future: the drain is there for the order. With the flag, it costs one cheap
+    /// poll per remaining pair and not a package evaluation.
     #[tokio::test]
     async fn failed_states_under_walk_stops_probing() -> anyhow::Result<()> {
-        /// Counts real probes; the first package it is asked about fails.
+        /// Counts real probes. The probe of the first package fails.
         struct CountingFailProbe {
             pkgs: Vec<String>,
             probes: SArc<AtomicUsize>,
@@ -11533,10 +11478,10 @@ pub(super) mod tests {
                 let probes = SArc::clone(&self.probes);
                 Box::pin(async move {
                     probes.fetch_add(1, Ordering::SeqCst);
-                    // Yield so the fan-out actually fills before the first
-                    // result is consumed — otherwise a single-threaded runtime
-                    // could complete pair 0 before any sibling starts and the
-                    // test would prove nothing about the drain.
+                    // Yield, so that the fan-out fills before the first result is
+                    // consumed. Otherwise a single-threaded runtime could complete
+                    // pair 0 before any other pair starts, and the test would
+                    // prove nothing about the drain.
                     tokio::task::yield_now().await;
                     if idx == 0 {
                         anyhow::bail!("probe blew up on package 0");
@@ -11552,8 +11497,8 @@ pub(super) mod tests {
             }
         }
 
-        // Large enough that "bounded" and "the whole workspace" cannot be
-        // confused on any core count.
+        // Large enough to tell a bounded count from the whole workspace on any
+        // number of cores.
         const N: usize = 400;
         let pkgs: Vec<String> = (0..N).map(|i| format!("p{i:04}")).collect();
         let probes = SArc::new(AtomicUsize::new(0));
@@ -11578,10 +11523,9 @@ pub(super) mod tests {
             "expected the probe's error, got: {err:#}"
         );
 
-        // Package 0 is the first pair submitted, so `buffered` surfaces its
-        // error before anything later. Everything already in flight when that
-        // lands still counts — the bound is K-ish, not 1 — but the ~N-K pairs
-        // behind it must cost nothing.
+        // Package 0 is the first pair submitted, so `buffered` returns its error
+        // first. The probes in flight at that moment still count, so the bound is
+        // about K and not 1. The other N-K pairs must run no probe.
         let ran = probes.load(Ordering::SeqCst);
         let k = crate::engine::fanout::discovery_concurrency();
         assert!(
@@ -11593,6 +11537,8 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// `states_under` overlaps its probes. A serial walk costs the sum of every
+    /// probe, and plugin-go walks a whole module root before it can emit one addr.
     #[tokio::test]
     async fn states_under_overlaps_probes() -> anyhow::Result<()> {
         const N: usize = 8;
@@ -11618,19 +11564,18 @@ pub(super) mod tests {
             states.iter().filter(|s| s.provider == "slowprobe").count(),
             N
         );
-        // A serial `for pkg { for provider { probe.await } }` peaks at exactly
-        // one in-flight probe, on every machine.
+        // A serial `for pkg { for provider { probe.await } }` never has more than
+        // one probe in flight, on any machine.
         assert!(
             peak.load(Ordering::SeqCst) > 1,
             "probes must overlap; serial discovery peaks at 1 in-flight probe"
         );
-        // The buffer interleaves this provider's slow probes with the built-in
-        // `fs` provider's instant ones, so only about K/2 slow probes are live
-        // at once. At K=2 — a 1-CPU cgroup, where `available_parallelism`
-        // reports 1 — that is ~1, and no wall-clock bound can distinguish
-        // overlapped from serial. Rather than assert something vacuous there,
-        // the timing claim is made only where it means something; `peak > 1`
-        // above is the machine-independent half and carries the test either way.
+        // The buffer mixes the slow probes of this provider with the instant ones
+        // of the builtin `fs` provider, so only about K/2 slow probes run at once.
+        // At K=2 (a cgroup with one CPU, where `available_parallelism` reports 1)
+        // that is about one, and the elapsed time cannot tell overlapped from
+        // serial. The time is therefore checked only for a larger K. The check of
+        // `peak` above holds on every machine.
         let k = crate::engine::fanout::discovery_concurrency();
         if k >= 4 {
             assert!(
@@ -11644,8 +11589,7 @@ pub(super) mod tests {
     }
 
     /// `heph inspect functions` prints `<plugin>.<signature>`, sorted by plugin
-    /// then function. Moving functions from providers to plugins moved no
-    /// line: every function-bearing plugin's name was its provider's.
+    /// and then by function.
     #[test]
     fn inspect_functions_output_unchanged() {
         let root = tempdir().unwrap();
@@ -11692,17 +11636,15 @@ pub(super) mod tests {
         );
     }
 
-    // Repro: `//...` (PackagePrefix("")) must surface targets in the ROOT
-    // package's BUILD file, not just nested packages.
+    // `//...` (`PackagePrefix("")`) must include the targets of the BUILD file in
+    // the root package, not only those of nested packages.
     #[tokio::test]
     async fn query_recursive_includes_root_build_file() -> anyhow::Result<()> {
         let root = tempdir()?;
-        // Root-package BUILD.
         std::fs::write(
             root.path().join("BUILD"),
             r#"target(name = "root_t", driver = "d")"#,
         )?;
-        // Nested-package BUILD.
         std::fs::create_dir_all(root.path().join("sub"))?;
         std::fs::write(
             root.path().join("sub").join("BUILD"),
@@ -11746,10 +11688,9 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn engine_wires_plugin_functions_into_buildfile() -> anyhow::Result<()> {
-        // End-to-end: the engine's sealed registry carries the `fs` plugin's
-        // `glob` function, and the buildfile provider reads it through the slot
-        // in its `PluginInit`, so a BUILD calling `heph.fs.glob` resolves at
-        // spec time.
+        // The engine's sealed registry holds the `glob` function of the `fs`
+        // plugin. The buildfile provider reads it through the slot in its
+        // `PluginInit`, so a BUILD file that calls `heph.fs.glob` resolves.
         let root = tempdir()?;
         std::fs::write(root.path().join("a.txt"), "")?;
         std::fs::write(root.path().join("b.txt"), "")?;
@@ -11825,9 +11766,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The `get` executor builds its skipping state only on the first callback,
-    /// and that state still skips its own provider and inherits every skip from
-    /// the state it was derived from — here, an outer `get`'s.
+    /// The executor of a `get` builds the state for its callbacks only at the first
+    /// callback. That state still skips its own provider, and it inherits every
+    /// skip of the state it comes from, here that of an outer `get`.
     #[tokio::test]
     async fn for_get_executor_skips_lazily_and_inherits_skips() -> anyhow::Result<()> {
         let root = tempdir()?;
@@ -11882,8 +11823,8 @@ pub(super) mod tests {
             "the nested query must skip both the outer and the inner provider"
         );
 
-        // Control: without a skip, the same query lists through both, so the
-        // zeros above are the skip's doing.
+        // Without a skip, the same query lists through both providers, so the
+        // skip is the reason for the zeros above.
         EngineProviderExecutor::new(SArc::downgrade(&engine), engine.new_state())
             .query(&Matcher::Package(PkgBuf::from("any")), &[])
             .await?;
@@ -11955,14 +11896,13 @@ pub(super) mod tests {
         }
     }
 
-    /// I1, I9: a consumer's def hash covers the `${runtime_read://…}` text,
-    /// never the producer's value, and its def has the reference for the key.
-    /// A `${runtime_read}` that heph takes for text is no reference there.
+    /// The def hash of a consumer covers the text `${runtime_read://…}`, never the
+    /// value of the producer, and its def holds the reference for the key. A
+    /// `${runtime_read}` that heph reads as plain text is not such a reference.
     #[tokio::test]
     async fn runtime_read_text_in_def_hash_and_reference_on_the_def() -> anyhow::Result<()> {
-        // The consumer's def hash, and the references on its def, with
-        // `//pkg:c` running `consumer` and the producer `//pkg:p` running
-        // `producer`.
+        // The def hash of the consumer `//pkg:c`, which runs `consumer`, and the
+        // references on its def. The producer `//pkg:p` runs `producer`.
         async fn hash(consumer: &str, producer: &str) -> anyhow::Result<(Vec<u8>, String)> {
             let engine = engine_with(vec![
                 run_target("//pkg:p", &[], producer),
@@ -11977,9 +11917,9 @@ pub(super) mod tests {
         let rr = "echo ${runtime_read://pkg:p}";
         let v1 = hash(rr, "echo v1 > out").await?;
         assert_eq!(v1.1, "${runtime_read://pkg:p}");
-        // The producer changing — its command, and so its value — moves nothing.
+        // Another command in the producer, and so another value, moves nothing.
         assert_eq!(v1, hash(rr, "echo v2 > out").await?);
-        // The reference text does.
+        // Another reference text moves the hash.
         for other in [
             "echo ${runtime_read://pkg:p} ",
             "echo ${runtime_read://pkg:p|g}",
@@ -12017,10 +11957,9 @@ pub(super) mod tests {
         }
     }
 
-    /// Target with a named codegen-tree output. Used to exercise matchers
-    /// (like `TreeOutputTo`) that only resolve at def level — those force the
-    /// executor's query to call `get_def(candidate)`, which is the path the
-    /// dep_dag cycle detector guards.
+    /// Target with a named output that codegen writes to the tree. A matcher such
+    /// as `TreeOutputTo` needs the def to answer, so the executor's query calls
+    /// `get_def(candidate)`. The cycle check of `dep_dag` guards that path.
     fn codegen_target(
         addr: &str,
         labels: &[&str],
@@ -12059,9 +11998,9 @@ pub(super) mod tests {
         Ok(Arc::new(engine))
     }
 
-    /// Every target of every build goes this way, a cache hit included: its
-    /// options are searched for references once, also if a query target looked
-    /// at its definition first.
+    /// The options of a target are searched for references only once, even if a
+    /// query target looked at its def first. Every target of every build is
+    /// searched, also on a cache hit.
     #[tokio::test]
     async fn a_target_is_searched_for_references_once() -> anyhow::Result<()> {
         let _rt = crate::engine::test_rt_enter();
@@ -12071,7 +12010,8 @@ pub(super) mod tests {
             ("ref", "echo ${read://dep:v}", 1),
         ] {
             for looked_at in [false, true] {
-                // A package of this test alone: the count is the process's.
+                // Only this test uses the package, because the count covers the
+                // whole process.
                 let addr = format!("//searched_once/{looked_at}:{name}");
                 let engine = engine_with(vec![pluginstatictarget::Target {
                     addr: addr.clone(),
@@ -12100,10 +12040,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Like [`engine_with_home`] but wired to a read+write remote cache at
-    /// `remote_uri` (a `file://` dir). Used to assert the per-target
-    /// `remote_enabled` gate on remote upload/download. The returned `TempDir`
-    /// backs the engine's home/lock dirs and must be held alive for the test.
+    /// Like [`engine_with_home`], with a remote cache at `remote_uri` (a `file://`
+    /// directory) that it reads and writes. The returned `TempDir` holds the home
+    /// and the locks of the engine, so the test must keep it alive.
     fn engine_with_remote(
         targets: Vec<pluginstatictarget::Target>,
         remote_uri: &str,
@@ -12131,9 +12070,9 @@ pub(super) mod tests {
         Ok((Arc::new(engine), root))
     }
 
-    /// Exec target that keeps local caching on but disables the remote cache
-    /// (`cache = {enabled: true, remote: false}`) — the shape the nix driver
-    /// emits because its output embeds host-local `/nix/store` paths.
+    /// Exec target with the local cache on and the remote cache off
+    /// (`cache = {enabled: true, remote: false}`). The nix driver emits such
+    /// targets, because its output holds `/nix/store` paths of the host.
     fn no_remote_target(addr: &str) -> pluginstatictarget::Target {
         pluginstatictarget::Target {
             addr: addr.to_string(),
@@ -12147,8 +12086,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Count regular files under `dir`, recursively. An empty count means the
-    /// remote cache received nothing.
+    /// Count regular files under `dir`, recursively. Zero means that the remote
+    /// cache received nothing.
     fn count_files(dir: &std::path::Path) -> usize {
         let mut n = 0;
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -12165,16 +12104,16 @@ pub(super) mod tests {
         n
     }
 
-    /// Drain background uploads tracked by the request's `bg_pending` counter so
-    /// the remote-cache assertions observe a settled state.
+    /// Waits until the background uploads that the request counts in `bg_pending`
+    /// are done, so that a test can check the remote cache.
     async fn drain_bg(rs: Arc<crate::engine::request_state::RequestState>) {
         let bg = rs.bg_pending();
-        // Takes the request by value and releases it before waiting. Some
-        // background work is only *submitted* when the request state drops (the
-        // post-write cache trim) and holds a slot until then, so a waiter that
-        // keeps `rs` alive waits on a counter that cannot reach zero. `heph run`
-        // unwinds in this order too — the drain loop runs after the app future,
-        // which owns the request, has returned.
+        // Takes the request by value and drops it before waiting. Some background
+        // work (the cache trim after a write) is only *submitted* when the request
+        // state drops, and it holds a slot until then. A waiter that keeps `rs`
+        // alive would wait on a counter that cannot reach zero. `heph run` uses
+        // this order too: it waits after the app future, which owns the request,
+        // has returned.
         drop(rs);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while bg.load(Ordering::Acquire) > 0 {
@@ -12187,15 +12126,16 @@ pub(super) mod tests {
     }
 
     /// A target that disables its remote cache (`remote_enabled = false`) must
-    /// never be uploaded to the remote — otherwise another machine pulls an
-    /// artifact whose host-local paths it lacks (the nix-wrapper `exit 127`
-    /// bug). The control target (remote on) proves the path is otherwise live.
+    /// never be uploaded to the remote. Otherwise another machine pulls an
+    /// artifact that names paths it does not have, and a nix wrapper then fails
+    /// with `exit 127`. A second target, with the remote on, proves that uploads
+    /// work.
     #[tokio::test]
     async fn remote_upload_honors_per_target_remote_enabled() -> anyhow::Result<()> {
         let remote = tempdir()?;
         let remote_uri = format!("file://{}", remote.path().display());
 
-        // Remote-disabled target: must leave the remote empty.
+        // A target with the remote off must leave the remote empty.
         let (engine, _home) = engine_with_remote(vec![no_remote_target("//pkg:off")], &remote_uri)?;
         let addr_off = hmodel::htaddr::parse_addr("//pkg:off")?;
         let rs = engine.new_state();
@@ -12215,8 +12155,8 @@ pub(super) mod tests {
             "remote_enabled=false target must not be uploaded to the remote cache"
         );
 
-        // Control: a default (remote-on) target with the same shape DOES upload,
-        // proving the assertion above is the gate doing its job, not a dead path.
+        // The same target with the default config (remote on) does upload, so
+        // `remote_enabled` is what kept the remote empty above.
         let remote_on = tempdir()?;
         let remote_on_uri = format!("file://{}", remote_on.path().display());
         let (engine, _home) =
@@ -12240,11 +12180,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The symmetric download gate: even when the remote *has* a matching
-    /// revision, a `remote_enabled = false` target must execute locally rather
-    /// than pull it — pulling would land an artifact whose host-local paths this
-    /// machine lacks. Exec's def hash excludes the cache config, so the on/off
-    /// targets share a `hashin` and the seeded entry is a genuine candidate.
+    /// A target with `remote_enabled = false` must execute locally even when the
+    /// remote *has* a matching revision. The artifact in the remote can name paths
+    /// that this machine does not have. The def hash of exec excludes the cache
+    /// config, so the targets with the remote on and off share a `hashin`, and the
+    /// seeded entry does match.
     #[tokio::test]
     async fn remote_download_honors_per_target_remote_enabled() -> anyhow::Result<()> {
         let remote = tempdir()?;
@@ -12270,7 +12210,8 @@ pub(super) mod tests {
             "seed must populate the remote"
         );
 
-        // Cold engine, same addr but remote disabled: must execute, never pull.
+        // An engine with an empty cache and the same addr, with the remote off,
+        // must execute and never pull.
         let (off, _off_home) = engine_with_remote(vec![no_remote_target("//pkg:t")], &remote_uri)?;
         let (res, events) = resolve_collecting_events(&off, &addr).await;
         res.expect("remote-off target must resolve");
@@ -12288,8 +12229,8 @@ pub(super) mod tests {
             "remote-off target must not attempt a remote pull: {events:?}"
         );
 
-        // Control: cold engine, default target, same addr — pulls the seeded
-        // entry instead of executing, proving the entry was a live candidate.
+        // An engine with an empty cache and the default target pulls the seeded
+        // entry and does not execute, so the entry did match above.
         let (on, _on_home) =
             engine_with_remote(vec![static_target("//pkg:t", &[], &[])], &remote_uri)?;
         let (res, events) = resolve_collecting_events(&on, &addr).await;
@@ -12310,9 +12251,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Bash target that actually writes an output, so a cache hit has a blob to
-    /// materialize — a no-output target has nothing to pull and would never reach
-    /// the lazy path.
+    /// Bash target that writes an output, so that a cache hit has a blob to pull.
+    /// A target with no output would never reach the code that pulls lazily.
     fn out_target(addr: &str) -> pluginstatictarget::Target {
         pluginstatictarget::Target {
             addr: addr.to_string(),
@@ -12326,8 +12266,8 @@ pub(super) mod tests {
         }
     }
 
-    /// [`engine_with_remote`] wired to the bash driver, for targets that need a
-    /// shell to produce an output.
+    /// [`engine_with_remote`] with the bash driver, for targets that need a shell
+    /// to produce an output.
     fn engine_with_remote_bash(
         targets: Vec<pluginstatictarget::Target>,
         remote_uri: &str,
@@ -12355,12 +12295,12 @@ pub(super) mod tests {
         Ok((Arc::new(engine), root))
     }
 
-    /// Object store that still advertises every object but can only serve
-    /// manifests — a revision whose blobs were reclaimed after their manifest was
-    /// written, or a backend erroring on blob reads only.
+    /// An object store that lists every object but can serve only manifests. It
+    /// stands for a revision whose blobs were deleted after its manifest was
+    /// written, or for a backend that fails only on blob reads.
     struct EvictedBlobBackend {
-        /// Directory of a `file://` remote seeded by a real engine, so the
-        /// manifest it serves is the genuine one for the target's `hashin`.
+        /// The directory of a `file://` remote that a real engine filled, so the
+        /// manifest is the real one for the `hashin` of the target.
         root: std::path::PathBuf,
     }
 
@@ -12371,7 +12311,7 @@ pub(super) mod tests {
             key: &str,
         ) -> anyhow::Result<Option<Pin<Box<dyn tokio::io::AsyncRead + Send>>>> {
             if !key.ends_with(crate::engine::remote_cache::REMOTE_MANIFEST) {
-                // The blob is gone, even though `exists` still claims otherwise.
+                // The blob is gone, although `exists` says that it is there.
                 return Ok(None);
             }
             match std::fs::read(self.root.join(key)) {
@@ -12386,14 +12326,14 @@ pub(super) mod tests {
         ) -> anyhow::Result<Pin<Box<dyn tokio::io::AsyncWrite + Send>>> {
             anyhow::bail!("read-only stub backend")
         }
-        /// Still advertised: this is what makes the pull, not the probe, discover
-        /// that the bytes are gone.
+        /// Always true, so that the pull finds that the bytes are gone, and not the
+        /// probe.
         async fn exists(&self, _key: &str) -> anyhow::Result<bool> {
             Ok(true)
         }
-        /// Also still advertised — the presence check lists the revision, and the
-        /// seeded `file://` tree really does hold every object. Only `open_read`
-        /// lies, which is the point: the loss is discovered mid-read.
+        /// Lists every object, because the presence check lists the revision and the
+        /// seeded `file://` tree does hold them all. Only `open_read` finds nothing,
+        /// so the loss is found during the read.
         async fn list_names(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
             let dir = self.root.join(prefix);
             let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -12406,17 +12346,16 @@ pub(super) mod tests {
         }
     }
 
-    /// A revision the remote advertised but cannot actually serve must rebuild the
-    /// target, not fail the run.
+    /// A revision that the remote lists but cannot serve must rebuild the target,
+    /// not fail the run.
     ///
-    /// The hit is decided from the manifest plus a presence check, so the bytes can
-    /// still disappear before the read: an object expired in that window, or the
-    /// blob GET failed. That leaves the engine holding a confirmed "already built"
-    /// entry with nothing behind it — which must degrade to executing the target,
-    /// exactly as a plain cache miss would have.
+    /// The manifest and a presence check decide the hit, so the bytes can still
+    /// disappear before the read: an object expires in between, or the GET of a
+    /// blob fails. The engine then has a hit with no bytes, and must execute the
+    /// target as on a plain cache miss.
     ///
-    /// The caller reads one group of two: one reading all of them would find the
-    /// loss before the hit is announced (see
+    /// The caller reads one group of two. A caller that reads all of them would
+    /// find the loss before the hit is announced (see
     /// `an_expired_blob_found_by_the_download_is_a_plain_miss`).
     #[tokio::test]
     async fn unservable_remote_blob_rebuilds_instead_of_failing() -> anyhow::Result<()> {
@@ -12432,7 +12371,7 @@ pub(super) mod tests {
             ..out_target("//pkg:t")
         };
 
-        // Seed the remote for real, so the stub serves a genuine manifest.
+        // A real engine fills the remote, so that the stub serves a real manifest.
         let (seeder, _seeder_home) = engine_with_remote_bash(vec![target()], &remote_uri)?;
         let seed_rs = seeder.new_state();
         seeder
@@ -12446,8 +12385,8 @@ pub(super) mod tests {
             .await?;
         drain_bg(seed_rs).await;
 
-        // Cold engine whose remote serves the manifest, claims the blobs exist,
-        // and then cannot produce them.
+        // An engine with an empty cache. Its remote serves the manifest and says
+        // that the blobs exist, but cannot serve them.
         let (engine, _home) = engine_with_remote_bash(vec![target()], &remote_uri)?;
         let mut engine = engine;
         let home = engine.home.to_path_buf();
@@ -12474,8 +12413,9 @@ pub(super) mod tests {
             ),
             "the target must be rebuilt when its advertised blobs cannot be served: {events:?}"
         );
-        // The hit was announced once, and taken back once, before the rebuild ran:
-        // a consumer folding the stream moves the one remote hit to a miss.
+        // The hit is announced once and taken back once, before the rebuild runs. A
+        // consumer that counts the events then turns the one remote hit into a
+        // miss.
         assert_eq!(
             count_kind(&events, |e| matches!(
                 e,
@@ -12514,13 +12454,14 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A local `manifest-v1.borsh` whose blobs are not resident, over a remote
-    /// that holds a v2 revision of the same hashin, must rebuild, not fail.
+    /// A local `manifest-v1.borsh` whose blobs are not in the local cache, with a
+    /// remote that holds a v2 revision of the same hashin, must rebuild, not fail.
     ///
-    /// The upgrade path: an older heph mirrored the remote manifest lazily (v1,
-    /// bare blob names, no blobs), and the remote now holds this version's v2
-    /// revision under suffixed names. The remote cannot serve a bare name, so
-    /// the hit degrades to a rebuild like any other unobtainable blob.
+    /// This happens after an upgrade. An older heph copied the remote manifest
+    /// without its blobs (v1, names with no suffix). The remote then got the v2
+    /// revision of this version, whose names have a suffix. It cannot serve a name
+    /// with no suffix, so the target is rebuilt, as for any blob that cannot be
+    /// pulled.
     #[tokio::test]
     async fn local_v1_manifest_over_a_v2_remote_rebuilds() -> anyhow::Result<()> {
         use crate::engine::local_cache::{MANIFEST_V1, ManifestV2};
@@ -12549,8 +12490,8 @@ pub(super) mod tests {
         let seeded = Engine::read_manifest_from(&seeder.local_cache, &addr, hashin)?
             .expect("the seeder wrote a manifest");
 
-        // What an older heph's lazy mirror left behind: a v1 manifest with the
-        // same hashouts, bare names, raw encoding, and no blobs.
+        // What an older heph leaves: a v1 manifest with the same hashouts, names
+        // with no suffix, raw encoding, and no blobs.
         let v1 = ManifestV2 {
             version: "1.0.0".to_string(),
             target: seeded.target.clone(),
@@ -12589,21 +12530,21 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Serves a seeded `file://` tree faithfully while counting every request,
-    /// split the way the object stores bill them: metadata (GET of a small
-    /// object, HEAD, LIST) versus blob transfers.
+    /// Serves a seeded `file://` tree and counts every request. It counts metadata
+    /// requests (GET of a small object, HEAD, LIST) and blob transfers separately,
+    /// as object stores bill them.
     ///
-    /// Writes are accepted and discarded — a rebuild mid-test re-uploads, and the
-    /// fixture must not mutate underneath the assertions.
+    /// Writes are accepted and discarded. A rebuild during a test uploads again,
+    /// and that must not change the tree that the test checks.
     #[derive(Default)]
     struct CountingRemoteBackend {
         root: std::path::PathBuf,
-        /// GETs of the manifest object, HEADs, and revision LISTs — the requests
-        /// a presence check costs.
+        /// GETs of the manifest object, HEADs, and revision LISTs: the requests
+        /// that a presence check costs.
         metadata: AtomicUsize,
         /// The revision LISTs among `metadata`.
         lists: AtomicUsize,
-        /// GETs of a blob object: real bytes moving.
+        /// GETs of a blob object.
         blobs: AtomicUsize,
         /// Milliseconds each blob GET waits before answering, so concurrent
         /// readers overlap.
@@ -12678,8 +12619,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Bash target with an output and (optionally) deps, so a graph can be built
-    /// whose interior node is only ever resolved for its `hashout`.
+    /// Bash target with an output and optional deps. A test can build a graph with
+    /// it whose interior node is resolved only for its `hashout`.
     fn out_target_with_deps(addr: &str, deps: &[&str]) -> pluginstatictarget::Target {
         let mut deps_map = HashMap::new();
         if !deps.is_empty() {
@@ -12726,15 +12667,15 @@ pub(super) mod tests {
         h
     }
 
-    /// A remote-served graph must cost nothing on the second run.
+    /// The second run over a graph that the remote serves must send no metadata
+    /// request.
     ///
-    /// Run 1 mirrors each revision's manifest into the local cache and pulls only
-    /// the blobs the top-level target reads; the interior node is resolved for its
-    /// `hashout` alone, so none of its bytes ever land. A mirrored manifest names
-    /// blobs that are not resident, which used to make every later run re-prove
-    /// they were still obtainable — one manifest GET plus one revision LIST per
-    /// interior node, per run, under the per-addr lock. Nothing reads those bytes,
-    /// so nothing may pay for them.
+    /// Run 1 copies the manifest of each revision into the local cache, and pulls
+    /// only the blobs that the top-level target reads. The interior node is
+    /// resolved only for its `hashout`, so its blobs are never pulled, although the
+    /// local manifest names them. A later run must not check that the remote still
+    /// has them, because nothing reads them. That check costs one manifest GET and
+    /// one revision LIST per interior node and run, under the per-addr lock.
     #[tokio::test]
     async fn a_second_run_over_a_remote_served_graph_issues_no_metadata_requests()
     -> anyhow::Result<()> {
@@ -12748,7 +12689,7 @@ pub(super) mod tests {
             ]
         };
 
-        // Seed the remote for real: both revisions, uploaded by a live engine.
+        // A real engine uploads both revisions to the remote.
         let (seeder, _seeder_home) = engine_with_remote_bash(targets(), &remote_uri)?;
         let seed_rs = seeder.new_state();
         resolve(&seeder, &seed_rs, &app, OutputMatcher::All).await?;
@@ -12758,13 +12699,13 @@ pub(super) mod tests {
         let (engine, _home) = engine_with_remote_bash(targets(), &remote_uri)?;
         let engine = with_counting_remote(engine, backend.clone());
 
-        // Run 1: cold local cache, so both manifests are fetched and mirrored.
+        // Run 1: the local cache is empty, so both manifests are fetched and copied
+        // into it.
         let rs1 = engine.new_state();
         resolve(&engine, &rs1, &app, OutputMatcher::All).await?;
-        // A run ends by dropping its state — which releases the riding read locks
-        // its results hold. Run 2 must start from the same footing a fresh process
-        // would. `drain_bg` takes the state by value and drops it before waiting,
-        // so handing it over *is* that drop.
+        // A run ends when its state drops, which releases the read locks that its
+        // results hold. Run 2 must start as a new process would. `drain_bg` takes
+        // the state by value and drops it before it waits.
         drain_bg(rs1).await;
         let after_run1 = backend.metadata();
         assert!(
@@ -12776,7 +12717,7 @@ pub(super) mod tests {
             "run 1 must pull the requested target's bytes"
         );
 
-        // Run 2: every manifest is local and every blob anyone reads is local.
+        // Run 2: every manifest is local, and so is every blob that is read.
         let rs2 = engine.new_state();
         resolve(&engine, &rs2, &app, OutputMatcher::All).await?;
         drain_bg(rs2).await;
@@ -12788,9 +12729,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A remote hit is proven by one LIST, except for a caller about to read
-    /// every output of a small revision: its downloads are the proof. Either
-    /// way it is one announced hit that runs nothing.
+    /// One LIST proves a remote hit, except when the caller is about to read every
+    /// output of a small revision. Then its downloads are the proof. In both cases
+    /// one hit is announced and nothing runs.
     #[tokio::test]
     async fn a_remote_hit_lists_only_what_the_caller_does_not_download() -> anyhow::Result<()> {
         let two_outputs = |run: &str| pluginstatictarget::Target {
@@ -12802,7 +12743,7 @@ pub(super) mod tests {
             ..out_target("//pkg:t")
         };
         let small = "echo a > $OUT_A; echo b > $OUT_B";
-        // Compresses to nothing: the limit is on the decoded size.
+        // This compresses to almost nothing, but the limit is on the decoded size.
         let large = "head -c 5000000 /dev/zero > $OUT_A; echo b > $OUT_B";
         let exact = |groups: &[&str]| {
             OutputMatcher::Exact(groups.iter().map(|g| (*g).to_string()).collect())
@@ -12855,8 +12796,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A blob the remote expired, found out by the download that stands in for
-    /// the listing, is an ordinary miss: the target runs, and no hit is
+    /// When the download replaces the listing and finds that the remote expired a
+    /// blob, the result is an ordinary miss. The target runs, and no hit is
     /// announced and taken back.
     #[tokio::test]
     async fn an_expired_blob_found_by_the_download_is_a_plain_miss() -> anyhow::Result<()> {
@@ -12868,8 +12809,8 @@ pub(super) mod tests {
         let seed_rs = seeder.new_state();
         resolve(&seeder, &seed_rs, &addr, OutputMatcher::All).await?;
         drain_bg(seed_rs).await;
-        // A recorded hashout the rebuild does not reproduce: had the manifest
-        // been published as a hit first, the run would fail on it.
+        // The rebuild does not reproduce this recorded hashout. If the manifest
+        // were published as a hit first, the run would fail on it.
         retag_remote_hashouts(remote.path(), "deadbeefdeadbeef");
         assert!(evict_remote_blobs(remote.path()) > 0);
 
@@ -12904,9 +12845,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// An open right after a remote hit, while the mirrored manifest is still
-    /// a queued sqlite write: the listing misses it, so `open_log` lets the
-    /// queue commit and looks again instead of answering "no log".
+    /// Right after a remote hit, the local copy of its manifest can still be a
+    /// queued sqlite write, which the listing does not see. `open_log` then waits
+    /// for the queue to commit and looks again. It does not answer "no log".
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn open_log_after_a_remote_hit_waits_for_the_queued_manifest() -> anyhow::Result<()> {
         let remote = tempdir()?;
@@ -12923,8 +12864,8 @@ pub(super) mod tests {
         drain_bg(seed_rs).await;
 
         let (engine, _home) = engine_with_remote_bash(vec![target()], &remote_uri)?;
-        // The writer stays shut, so the mirrored manifest is queued, not
-        // listed, when the open starts.
+        // The cache writes are held, so the manifest is queued and not listed when
+        // the open starts.
         let hold = engine.hold_local_cache_writes();
         let hit = resolve_until_manifest_queued(&engine, &seeder, &addr).await?;
 
@@ -12939,7 +12880,7 @@ pub(super) mod tests {
                 engine.open_log(&addr, &opts).await
             }
         });
-        // Long enough for the open's first look to have missed.
+        // Long enough for the first look of the open to find nothing.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         drop(hold);
         let log = tokio::time::timeout(std::time::Duration::from_secs(30), opener)
@@ -12957,9 +12898,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Resolve `addr`, a remote hit `seeder` uploaded, in a task, and return
-    /// once its mirrored manifest is queued. With the writer shut the task
-    /// stays there: a hit is answered only once its manifest landed.
+    /// Resolves `addr`, a remote hit that `seeder` uploaded, in a task. Returns
+    /// when the write of its manifest is queued. While the cache writes are held,
+    /// the task waits there, because a hit is answered only once its manifest is
+    /// written.
     async fn resolve_until_manifest_queued(
         engine: &Arc<Engine>,
         seeder: &Engine,
@@ -12992,10 +12934,9 @@ pub(super) mod tests {
         Ok(hit)
     }
 
-    /// The last-line column's open (no `fetch_remote`) never waits on the
-    /// sqlite write queue: with the writer shut and a remote hit's manifest
-    /// still queued, its miss answers at once instead of waiting for every
-    /// queued write to commit.
+    /// An open without `fetch_remote`, which the last-line column uses, never waits
+    /// on the queue of sqlite writes. While the writes are held and the manifest of
+    /// a remote hit is still queued, it answers with a miss at once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn open_log_without_fetch_does_not_wait_on_queued_writes() -> anyhow::Result<()> {
         let remote = tempdir()?;
@@ -13028,8 +12969,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Two readers open a remote hit's log at once (a `heph log` and the
-    /// TUI's pane): the blob is pulled once, and both read it.
+    /// Two readers open the log of a remote hit at once, for example `heph log` and
+    /// the log pane of the TUI. The blob is pulled once, and both read it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_opens_of_a_remote_log_fetch_its_blob_once() -> anyhow::Result<()> {
         let remote = tempdir()?;
@@ -13048,16 +12989,16 @@ pub(super) mod tests {
         let backend = Arc::new(CountingRemoteBackend::new(remote.path()));
         let (engine, _home) = engine_with_remote_bash(vec![target()], &remote_uri)?;
         let engine = with_counting_remote(engine, backend.clone());
-        // A remote hit for the hashout only: the manifest is mirrored, the
-        // log's blob stays remote.
+        // A remote hit for the hashout only: the manifest is copied here, and the
+        // blob of the log stays in the remote.
         let rs = engine.new_state();
         resolve(&engine, &rs, &addr, OutputMatcher::None).await?;
         drain_bg(rs).await;
-        // The mirrored manifest is a queued write until the writer commits
-        // it, and `list_target_entries`, which `open_log` finds entries by,
-        // does not wait on the queue (see
+        // The manifest is a queued write until the writer commits it. `open_log`
+        // finds entries with `list_target_entries`, which does not wait on the
+        // queue (see
         // `a_queued_revision_is_invisible_to_list_target_entries_and_awaited_by_exists`).
-        // A slow commit (linux/amd64 CI) left the entry unlisted.
+        // Without this wait, a slow commit leaves the entry out of the list.
         engine.sqlite_writes.drain_queued_writes().await;
 
         let before = backend.blobs();
@@ -13085,11 +13026,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// An entry that an older heph uploaded, under a key without a format name
-    /// and with blobs named by no digest, still gives `heph log` the log of
-    /// the mirror that heph left here. A build never asks for such an entry:
-    /// every key it looks up says the format of today, even where the old key
-    /// has the same digits.
+    /// An older heph uploaded entries under a key with no format name, and with
+    /// blobs whose names have no digest. `heph log` can still read the log of such
+    /// an entry through the manifest that the older heph left in the local cache.
+    /// A build never asks for such an entry: every key it looks up has the current
+    /// format name, even when the old key has the same digits.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_older_hephs_remote_entry_serves_its_log_and_no_build() -> anyhow::Result<()> {
         use crate::engine::cache_codec::parse_remote_entry_name;
@@ -13116,7 +13057,8 @@ pub(super) mod tests {
             panic!("expected one seeded revision, got {hashins:?}");
         };
 
-        // The remote revision as an older heph's: 16 hex digits, plain names.
+        // The remote revision as an older heph writes it: 16 hex digits, and names
+        // with no digest.
         let old = hashin.rsplit('-').next().expect("the key's digits");
         assert_eq!(old.len(), 16, "{hashin}");
         let target_dir = remote.path().join("pkg/t");
@@ -13134,7 +13076,7 @@ pub(super) mod tests {
         }
         std::fs::write(&manifest_path, borsh::to_vec(&uploaded)?)?;
 
-        // What that heph's remote hit left here: the manifest, and no blob.
+        // A remote hit of that heph leaves the manifest here, and no blob.
         let backend = Arc::new(CountingRemoteBackend::new(remote.path()));
         let (engine, _home) = engine_with_remote_bash(vec![target()], &remote_uri)?;
         let engine = with_counting_remote(engine, backend.clone());
@@ -13199,15 +13141,15 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The trace the lazy remote lookup has to survive: a manifest mirrored with
-    /// none of its blobs, the remote's copies gone, a dependent that folds the
-    /// `hashout` and only *then* needs the bytes.
+    /// The local cache has a manifest and none of its blobs, and the remote has lost
+    /// its blobs. A dependent puts the `hashout` in its cache key, and only *then*
+    /// needs the bytes.
     ///
-    /// The hashout-only leg must not touch the network — that is the whole point,
-    /// and it means a build that only needs hashouts rides out a remote outage.
-    /// The leg that wants bytes must then look the revision up for itself, find it
-    /// unservable, rebuild — and reproduce exactly the `hashout`s the first leg
-    /// already folded into its cache key.
+    /// The step that needs only the hashout must send no request, so that such a
+    /// build works while the remote is down. The step that needs the bytes must
+    /// look the revision up, find that the remote cannot serve it, and rebuild. The
+    /// rebuild must reproduce exactly the `hashout`s that the first step put in the
+    /// cache key.
     #[tokio::test]
     async fn a_folded_hashout_survives_the_bytes_going_away() -> anyhow::Result<()> {
         let remote = tempdir()?;
@@ -13224,12 +13166,13 @@ pub(super) mod tests {
         let (engine, _home) = engine_with_remote_bash(vec![out_target("//pkg:t")], &remote_uri)?;
         let engine = with_counting_remote(engine, backend.clone());
 
-        // Run 1 — hashout only. The manifest is mirrored; no blob is pulled.
+        // Run 1 needs only the hashout. The manifest is copied here, and no blob is
+        // pulled.
         let rs1 = engine.new_state();
         let folded = resolve(&engine, &rs1, &addr, OutputMatcher::None).await?;
-        // End of run 1: `drain_bg` takes the state by value and drops it before
-        // waiting, which is what releases its riding read locks — so run 2 starts
-        // from the same footing a fresh process would.
+        // End of run 1: `drain_bg` takes the state by value and drops it before it
+        // waits. That releases the read locks of the run, so run 2 starts as a new
+        // process would.
         drain_bg(rs1).await;
         let promised = hashouts(&folded);
         assert!(
@@ -13241,17 +13184,16 @@ pub(super) mod tests {
             "a hashout-only resolve must carry no artifact"
         );
         assert_eq!(backend.blobs(), 0, "no byte may move for a hashout");
-        // The result carries the riding read guards too, so it has to go as well.
+        // The result holds read guards too, so it must also drop.
         drop(folded);
 
-        // The remote loses the bytes but keeps the manifest — an object-store
-        // lifecycle rule expiring blobs is exactly this.
+        // The remote loses the blobs but keeps the manifest, as when a lifecycle
+        // rule of the object store expires blobs.
         let removed = evict_remote_blobs(remote.path());
         assert!(removed > 0, "the test must actually evict a blob");
 
-        // Run 2, leg 1 — the dependent folds the hashout again. The manifest is
-        // local now, so this must be answered without a single request, expired
-        // blobs or not.
+        // Run 2, step 1: the dependent needs the hashout again. The manifest is
+        // local, so this must send no request, whether the blobs expired or not.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let rs2 = engine.new_state_with_events(true, Some(tx));
         let before = backend.metadata();
@@ -13263,9 +13205,9 @@ pub(super) mod tests {
             "a hashout-only hit on a mirrored manifest must not consult the remote"
         );
 
-        // Run 2, leg 2 — now someone wants the bytes. Same addr, same shared
-        // resolution cell, which so far has never looked for a remote. It must
-        // look now, find the revision unservable, and rebuild.
+        // Run 2, step 2: a caller needs the bytes of the same addr. It shares the
+        // resolution cell of step 1, which has not asked the remote yet. It must
+        // ask here, find that the remote cannot serve the revision, and rebuild.
         let full = resolve(&engine, &rs2, &addr, OutputMatcher::All).await?;
         assert_eq!(full.artifacts.len(), 1, "the outputs must be served");
         assert!(
@@ -13291,14 +13233,14 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Same trace, but the revision's recorded `hashout` no longer matches what
-    /// the target produces — a non-reproducible target, forced here by rewriting
-    /// the remote manifest before it is mirrored.
+    /// As above, but the target does not reproduce the recorded `hashout` of the
+    /// revision. The test rewrites the remote manifest before it is copied here, to
+    /// stand for a target that is not reproducible.
     ///
-    /// The dependent has already folded the recorded `hashout` into its own key by
-    /// the time the rebuild happens, so silently accepting the new one publishes a
-    /// cache entry describing outputs that never existed. It has to fail, and the
-    /// message has to name the target and both hashouts.
+    /// When the rebuild runs, the dependent has already put the recorded `hashout`
+    /// in its own key. Accepting the new one would publish a cache entry for outputs
+    /// that never existed. The run must fail, and the message must name the target
+    /// and both hashouts.
     #[tokio::test]
     async fn a_rebuild_that_changes_the_hashout_fails_loudly() -> anyhow::Result<()> {
         let remote = tempdir()?;
@@ -13318,19 +13260,20 @@ pub(super) mod tests {
         let (engine, _home) = engine_with_remote_bash(vec![out_target("//pkg:t")], &remote_uri)?;
         let engine = with_counting_remote(engine, backend.clone());
 
-        // A dependent folds the (now wrong) hashout, mirroring the manifest.
+        // A dependent needs the hashout, which is wrong, and the manifest is copied
+        // here.
         let rs1 = engine.new_state();
         let folded = resolve(&engine, &rs1, &addr, OutputMatcher::None).await?;
-        // Takes the state by value and drops it before waiting — that drop is
-        // what releases the run's riding read locks.
+        // Takes the state by value and drops it before it waits. That drop releases
+        // the read locks of the run.
         drain_bg(rs1).await;
         assert_eq!(hashouts(&folded), vec!["deadbeefdeadbeef".to_string()]);
-        // The result carries the riding read guards too, so it has to go as well.
+        // The result holds read guards too, so it must also drop.
         drop(folded);
 
         assert!(evict_remote_blobs(remote.path()) > 0);
 
-        // Asking for the bytes rebuilds — and the rebuild disagrees.
+        // A request for the bytes rebuilds the target, which gives another hashout.
         let rs2 = engine.new_state();
         let Err(err) = resolve(&engine, &rs2, &addr, OutputMatcher::All).await else {
             panic!("a rebuild that changes the hashout must not be accepted");
@@ -13344,9 +13287,9 @@ pub(super) mod tests {
         for h in &real {
             assert!(msg.contains(h), "must name the rebuilt hashout: {msg}");
         }
-        // The target-failure context already names the addr; the reconcile's
-        // own first line — all a one-line renderer shows after it — must lead
-        // with what to do.
+        // The context of the target failure already names the addr. After it, a
+        // renderer with one line shows only the first line of this error, so that
+        // line must start with what to do.
         let own = err.root_cause().to_string();
         assert!(
             own.lines()
@@ -13357,8 +13300,8 @@ pub(super) mod tests {
         drop(err);
         drain_bg(rs2).await;
 
-        // What the message promises: the rebuild replaced the cached revision, so
-        // the next run is served the rebuilt outputs, from the cache, and succeeds.
+        // As the message says, the rebuild replaced the cached revision. The next
+        // run gets the rebuilt outputs from the cache and succeeds.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let rs3 = engine.new_state_with_events(true, Some(tx));
         let healed = resolve(&engine, &rs3, &addr, OutputMatcher::All).await?;
@@ -13383,8 +13326,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Delete every blob object under a seeded remote, keeping the manifests —
-    /// what an object-store lifecycle rule does. Returns how many were removed.
+    /// Deletes every blob object of a remote and keeps the manifests, as a lifecycle
+    /// rule of an object store does. Returns how many it removed.
     fn evict_remote_blobs(dir: &std::path::Path) -> usize {
         let mut removed = 0;
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -13404,9 +13347,9 @@ pub(super) mod tests {
         removed
     }
 
-    /// Rewrite every `hashout` in every remote manifest under `dir` to `tag`,
-    /// returning the ones replaced. Fakes a revision whose recorded outputs do not
-    /// match what the target actually builds.
+    /// Rewrites every `hashout` in every remote manifest under `dir` to `tag`, and
+    /// returns the ones it replaced. The recorded outputs of such a revision do not
+    /// match what the target builds.
     fn retag_remote_hashouts(dir: &std::path::Path, tag: &str) -> Vec<String> {
         let mut replaced = Vec::new();
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -13434,18 +13377,18 @@ pub(super) mod tests {
         replaced
     }
 
-    /// A remote pull that lands a revision must emit `RemoteCacheHit` (not just
-    /// the `RemoteCacheRead` span) so the cached count downstream — TUI header,
-    /// GHA summary, telemetry — includes remote hits, not only local ones. A
-    /// remote lookup that comes back empty must emit `RemoteCacheMiss`.
+    /// A successful remote pull must emit `RemoteCacheHit`, not only the
+    /// `RemoteCacheRead` span. Otherwise the cached count in the TUI header, the
+    /// GitHub Actions summary and the telemetry leaves out remote hits. A remote
+    /// lookup that finds nothing must emit `RemoteCacheMiss`.
     #[tokio::test]
     async fn remote_hit_and_miss_emit_cache_events() -> anyhow::Result<()> {
         let remote = tempdir()?;
         let remote_uri = format!("file://{}", remote.path().display());
         let addr = hmodel::htaddr::parse_addr("//pkg:t")?;
 
-        // Cold engine, empty remote: the pull misses, so a `RemoteCacheMiss`
-        // fires and the target executes.
+        // The local cache and the remote are empty, so the pull misses. A
+        // `RemoteCacheMiss` is emitted and the target executes.
         let (miss_engine, _miss_home) =
             engine_with_remote(vec![static_target("//pkg:t", &[], &[])], &remote_uri)?;
         let (res, events) = resolve_collecting_events(&miss_engine, &addr).await;
@@ -13458,8 +13401,8 @@ pub(super) mod tests {
             1,
             "empty remote must emit exactly one RemoteCacheMiss: {events:?}"
         );
-        // The remote lookup only runs after the local miss settles under the
-        // write lock, and that miss is emitted once — not once per probe.
+        // The remote lookup runs only after the local miss is final, under the
+        // write lock. That miss is emitted once, not once per probe.
         assert_eq!(
             count_kind(
                 &events,
@@ -13475,8 +13418,8 @@ pub(super) mod tests {
             "a miss must not emit RemoteCacheHit: {events:?}"
         );
 
-        // Seed the remote deterministically: a fresh engine sharing the remote
-        // executes and uploads, guaranteeing the revision is present to pull.
+        // Another engine with the same remote executes and uploads, so that the
+        // remote is sure to have the revision.
         let (seeder, _seeder_home) =
             engine_with_remote(vec![static_target("//pkg:t", &[], &[])], &remote_uri)?;
         let seed_rs = seeder.new_state();
@@ -13495,8 +13438,8 @@ pub(super) mod tests {
             "seed must populate the remote"
         );
 
-        // Cold engine against the seeded remote: the pull hits, emitting
-        // `RemoteCacheHit` and skipping execution.
+        // An engine with an empty local cache pulls from that remote. The pull hits,
+        // emits `RemoteCacheHit` and skips the execution.
         let (hit_engine, _hit_home) =
             engine_with_remote(vec![static_target("//pkg:t", &[], &[])], &remote_uri)?;
         let (res, events) = resolve_collecting_events(&hit_engine, &addr).await;
@@ -13509,8 +13452,8 @@ pub(super) mod tests {
             1,
             "a remote pull must emit exactly one RemoteCacheHit: {events:?}"
         );
-        // A remote-served target is a local miss exactly once — the shape the
-        // TUI/telemetry summaries render on a remote-backed cold run.
+        // A target that the remote serves is a local miss exactly once. The
+        // summaries of the TUI and the telemetry depend on that.
         assert_eq!(
             count_kind(
                 &events,
@@ -13538,13 +13481,13 @@ pub(super) mod tests {
         let addr_b = hmodel::htaddr::parse_addr("//pkg:b")?;
         let rs = engine.new_state();
 
-        // a→b: succeeds, records edge.
+        // `a` → `b` succeeds and records the edge.
         engine
             .clone()
             .get_spec(rs.with_parent(addr_a.clone()), &addr_b)
             .await?;
 
-        // b→a: would close the cycle. Cycle check fires before memoizer.
+        // `b` → `a` would close the cycle. The cycle check runs before the memoizer.
         let err = engine
             .clone()
             .get_spec(rs.with_parent(addr_b.clone()), &addr_a)
@@ -13588,13 +13531,11 @@ pub(super) mod tests {
 
     /// Provider whose `get` fails for one addr (and `NotFound` otherwise).
     ///
-    /// With `fail_kind = Cycle` it raises a typed `CycleError` — modeling a
-    /// provider that over-claims a name and induces a cycle deep in resolution
-    /// (like the go provider over-claiming a buildfile codegen target), used to
-    /// verify the engine *contains* the cycle by falling through to the next
-    /// provider. With `fail_kind = Typed` it raises a plain typed error, the
-    /// ordinary "this provider blew up" path that must surface with the addr
-    /// attached.
+    /// With `fail_kind = Cycle` it returns a typed `CycleError`. It stands for a
+    /// provider that claims a name it does not own and so causes a cycle, as the go
+    /// provider can do for a buildfile codegen target. The engine must then try the
+    /// next provider. With `fail_kind = Typed` it returns another typed error, which
+    /// must reach the caller with the addr attached.
     struct CyclingProvider {
         name: String,
         cycles_for: String,
@@ -13604,15 +13545,16 @@ pub(super) mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FailKind {
         Cycle,
-        /// Two cycles at once, as a build it asked for reports with keep-going.
+        /// Two cycles at once, as a keep-going build that the provider asked for
+        /// can report.
         TwoCycles,
         /// A cycle beside another failure.
         CycleAndTyped,
         Typed,
     }
 
-    /// A typed error carried out of a provider's `get`, so a test can assert the
-    /// chain still downcasts after the engine attaches addr context.
+    /// A typed error from the `get` of a provider. A test checks with it that the
+    /// chain still downcasts after the engine attaches the addr.
     #[derive(Debug)]
     struct ProviderBlewUp;
     impl std::fmt::Display for ProviderBlewUp {
@@ -13712,7 +13654,8 @@ pub(super) mod tests {
         engine.register_managed_driver(|_| {
             Box::new(hplugin_exec::pluginexec::Driver::new_exec().with_host_path())
         })?;
-        // Cycling provider FIRST, so `get_spec` hits it before the static one.
+        // The cycling provider comes first, so `get_spec` asks it before the static
+        // one.
         let cycles_for = cycles_for.to_string();
         engine.register_provider(move |_| {
             Box::new(CyclingProvider {
@@ -13728,10 +13671,9 @@ pub(super) mod tests {
         Ok(Arc::new(engine))
     }
 
-    // A provider whose `get` cycles must not abort `get_spec`: the engine falls
-    // through to the next provider that resolves the addr acyclically. This is
-    // the engine-level containment that makes `q <label> .` find a buildfile
-    // target even when the go provider (registered first) over-claims it.
+    // A provider whose `get` ends in a cycle must not fail `get_spec`: the engine
+    // tries the next provider. Without this, `heph query <label> .` would not find
+    // a buildfile target that the go provider, registered first, claims.
     #[tokio::test]
     async fn get_spec_falls_through_a_cyclic_provider_to_the_next() -> anyhow::Result<()> {
         let engine = engine_with_cycling("//pkg:t", vec![static_target("//pkg:t", &["lbl"], &[])])?;
@@ -13761,8 +13703,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Everywhere a selection resolves a candidate: one that fails with two
-    /// cycles is skipped as with one, and a failure beside a cycle fails it.
+    /// In every place where a selection resolves a candidate, one that fails with
+    /// two cycles is skipped, as with one cycle. A candidate that fails with a cycle
+    /// and another failure fails the selection.
     #[tokio::test]
     async fn a_selection_skips_two_cycles_but_not_a_failure_beside_one() -> anyhow::Result<()> {
         use crate::engine::discovery::Discovery;
@@ -13777,7 +13720,8 @@ pub(super) mod tests {
             (FailKind::TwoCycles, true),
             (FailKind::CycleAndTyped, false),
         ] {
-            // `listed`: whether `//pkg:bad` is a candidate, or a dep of one.
+            // With `listed`, `//pkg:bad` is a candidate. Otherwise it is a dep of
+            // one.
             let engine = |listed: bool| -> anyhow::Result<Arc<Engine>> {
                 let mut targets = vec![static_target("//pkg:ok", &["lbl"], &["//pkg:dep"])];
                 targets.push(static_target("//pkg:dep", &[], &[]));
@@ -13832,8 +13776,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    // When the ONLY provider serving an addr cycles, `get_spec` hard-fails with
-    // the typed `CycleError` (loud) — never deadlocks, never silently NotFound.
+    // When the only provider that serves an addr ends in a cycle, `get_spec` fails
+    // with the typed `CycleError`. It must not deadlock or report "not found".
     #[tokio::test]
     async fn get_spec_hard_fails_when_every_provider_cycles() -> anyhow::Result<()> {
         let engine = engine_with_cycling("//pkg:t", vec![])?;
@@ -13851,10 +13795,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    // A provider `get` failure must name the target it was resolving — without
-    // it, non-tui output shows only the provider's own message with no clue
-    // which addr triggered it. The context must wrap, not replace: the typed
-    // error still has to downcast out of the chain.
+    // A failure of a provider's `get` must name the target it was resolving.
+    // Without that, output without the TUI shows only the provider's own message,
+    // and not the addr. The context must keep the chain, so that the typed error
+    // still downcasts.
     #[tokio::test]
     async fn get_spec_error_names_the_target_and_keeps_the_chain() -> anyhow::Result<()> {
         let engine = engine_with_failing("//pkg:t", FailKind::Typed, vec![])?;
@@ -13885,9 +13829,9 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn cancelled_request_bails_before_executing() -> anyhow::Result<()> {
-        // A request whose token is already cancelled must not resolve or
-        // execute the target — it returns CancelledError immediately so a
-        // ctrl-c'd build stops starting new work.
+        // A request whose token is already cancelled must not resolve or execute the
+        // target. It returns `CancelledError` at once, so that a build stopped with
+        // ctrl-c starts no new work.
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
         let addr_a = hmodel::htaddr::parse_addr("//pkg:a")?;
         let rs = engine.new_state();
@@ -13935,8 +13879,8 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn query_input_annotated_with_exclude_provider() -> anyhow::Result<()> {
-        // Auto-injection: the dest's producing provider must be stamped onto
-        // query inputs so they can't re-iterate that provider's targets.
+        // The engine must add the provider of the requesting target to its query
+        // inputs, so that the query does not list the targets of that provider again.
         let engine = engine_with(vec![static_target(
             "//pkg:a",
             &[],
@@ -13956,7 +13900,7 @@ pub(super) mod tests {
             .args
             .get("exclude_provider")
             .expect("query input must be annotated with exclude_provider");
-        // engine_with registers pluginstatictarget under that name.
+        // `engine_with` registers the provider under this name.
         assert_eq!(stamped, "pluginstatictarget");
         Ok(())
     }
@@ -13998,18 +13942,16 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn query_with_cyclic_candidate_skips_and_completes() -> anyhow::Result<()> {
-        // //pkg:a is a codegen target whose output tree matches the query's
-        // tree_output_to. The matcher resolves only at def level, so the
-        // executor's query must call get_def(a). a's def transitively re-asks
-        // for the same (per-dest annotated) query → cycle → a must be skipped
-        // from its own query result. b is a sibling codegen target with no
-        // query dep, so it has no cycle and is included.
+        // `//pkg:a` is a codegen target whose output tree matches the `tree_output`
+        // of the query. That matcher needs the def, so the executor's query must
+        // call `get_def(a)`. The def of `a` asks for the same query again, which is
+        // a cycle, so `a` must be left out of its own query result. `//pkg:b` is
+        // also a codegen target but has no query dep, so it is included.
         //
-        // `exclude_provider=__none__` opts out of the auto-injected
-        // exclusion of the dest's own provider — we want intra-provider
-        // candidate enumeration here.
-        // Matcher pkg is `pkg/gen` because the codegen output of a target at
-        // `//pkg:*` with DirPath `gen/` lands in package `pkg/gen`.
+        // `exclude_provider=__none__` turns off the exclusion that the engine adds.
+        // Here, the query must list candidates of the provider that serves `a`.
+        // The matcher names `pkg/gen` because a target at `//pkg:*` with the output
+        // directory `gen/` writes into the package `pkg/gen`.
         let q = "//@heph/query:q@expr=tree_output(pkg/gen),exclude_provider=__none__";
         let engine = engine_with(vec![
             codegen_target("//pkg:a", &[], "gen", &[q]),
@@ -14018,8 +13960,8 @@ pub(super) mod tests {
         let addr_a = hmodel::htaddr::parse_addr("//pkg:a")?;
         let rs = engine.new_state();
 
-        // Must not hang. Pre-fix this either deadlocked or surfaced
-        // MemoizerCycleError (when HEPH_DEBUG_MEMOIZER_CYCLE=1).
+        // Without the skip, this deadlocks, or fails with `MemoizerCycleError` when
+        // `HEPH_DEBUG_MEMOIZER_CYCLE=1`.
         let def_a = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             engine.clone().get_def(rs.clone(), &addr_a),
@@ -14027,8 +13969,8 @@ pub(super) mod tests {
         .await
         .expect("get_def hung — cycle detection failed")?;
 
-        // Pull the annotated query input out of a's def, then call get_spec on it
-        // and assert a is excluded from the query result.
+        // The query input in the def of `a` has the args that the engine added. Its
+        // spec must leave `a` out of the query result.
         let q_addr = def_a
             .target_def
             .inputs
@@ -14061,9 +14003,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Generators of one directory that each query for the others: whoever is
-    /// asked first gets the rest. Each resolves, in every order, at once, and
-    /// where a query of another target's looked at them first.
+    /// Generators of one directory that each query for the others: the one that
+    /// is asked first gets the rest. Each resolves in every order, when all are
+    /// asked at once, and when the query of another target looks at them first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn generators_that_query_for_each_other_all_resolve() -> anyhow::Result<()> {
         let q = "//@heph/query:q@expr=tree_output(pkg/gen),exclude_provider=__none__";
@@ -14106,14 +14048,15 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn query_with_two_dests_returns_per_target_results() -> anyhow::Result<()> {
-        // Two codegen targets both depending on the tree_output_to query. Per-
-        // dest _origin annotation gives each its own mem_spec cell — a's query
-        // excludes a but includes b, b's excludes b but includes a. Pre-fix
-        // (shared cell) the first to compute would cache a result missing
-        // itself, and the second target would see wrong data.
+        // Two codegen targets that both depend on the `tree_output` query. The
+        // `_origin` arg names the requesting target, so each one has its own
+        // `mem_spec` cell: the query of `a` leaves out `a` but includes `b`, and
+        // the query of `b` does the reverse. With a shared cell, the first query
+        // would cache a result without its own target, and the second target
+        // would get that wrong result.
         //
-        // `exclude_provider=__none__` opts out of the auto-injected exclusion
-        // — we want both same-provider candidates to be enumerable.
+        // `exclude_provider=__none__` turns off the exclusion that the engine
+        // adds, so that the query lists both candidates of the same provider.
         let q = "//@heph/query:q@expr=tree_output(pkg/gen),exclude_provider=__none__";
         let engine = engine_with(vec![
             codegen_target("//pkg:a", &[], "gen", &[q]),
@@ -14194,9 +14137,8 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn result_fail_fast_on_bails_on_first_failure() -> anyhow::Result<()> {
-        // Three targets in `pkg` each depending on a missing target. With
-        // fail_fast=true (default), Engine::result must surface Err — no
-        // BatchResult is returned.
+        // Each target in `pkg` depends on a missing target. With `fail_fast`, the
+        // default, `Engine::result` must return an error and no `BatchResult`.
         let engine = engine_with(vec![
             static_target("//pkg:a", &[], &["//missing:x"]),
             static_target("//pkg:b", &[], &["//missing:y"]),
@@ -14216,8 +14158,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Counts `get` calls — cumulative and concurrent — and parks each one
-    /// until released.
+    /// Counts all `get` calls and the concurrent ones, and holds each call until
+    /// the test releases it.
     struct AdmissionGate {
         inner: pluginstatictarget::Provider,
         entered: SArc<AtomicUsize>,
@@ -14259,8 +14201,9 @@ pub(super) mod tests {
                 self.entered.fetch_add(1, Ordering::SeqCst);
                 let n = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
                 self.peak.fetch_max(n, Ordering::SeqCst);
-                // Park here until the test lets go, so every admitted task
-                // is simultaneously in flight and the count is the plateau.
+                // Wait here until the test releases a permit. Every admitted
+                // task is then in flight at the same time, so the count reaches
+                // the limit and stays there.
                 let permit = self.gate.acquire().await;
                 self.inflight.fetch_sub(1, Ordering::SeqCst);
                 drop(permit);
@@ -14276,20 +14219,19 @@ pub(super) mod tests {
         }
     }
 
-    /// `Engine::result` used to spawn one task per matched addr as fast as the
-    /// matcher yielded them. The execute semaphore is taken *inside* `execute` —
-    /// downstream of spec, def, link, hashin and probe, and only on a miss — so
-    /// nothing bounded the resolve pipeline itself, and a selection of a hundred
-    /// thousand meant a hundred thousand live state machines, queued blocking
-    /// jobs, wakers and flock fds before a single target was known to need
-    /// building.
+    /// `Engine::result` must limit how many matched addrs it resolves at once.
+    /// The execute semaphore does not limit that. `execute` takes it after the
+    /// spec, def, link, hashin and probe steps, and only on a miss. Without a
+    /// limit, a selection of 100,000 targets has 100,000 live state machines,
+    /// queued blocking jobs, wakers and lock file descriptors before the engine
+    /// knows that one target needs a build.
     ///
-    /// Gates the provider's `get` so every spawned task parks in the same place,
-    /// then asserts the in-flight count plateaus at the limit rather than at the
-    /// selection size.
+    /// The test holds every spawned task in the `get` of the provider. It then
+    /// asserts that the in-flight count stops at the limit, not at the size of
+    /// the selection.
     #[tokio::test]
     async fn top_level_resolution_is_admission_controlled() -> anyhow::Result<()> {
-        // parallelism 1 keeps the limit small enough to overshoot cheaply.
+        // A parallelism of 1 gives a small limit, so a small selection exceeds it.
         let root = tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: Some(1),
@@ -14332,7 +14274,7 @@ pub(super) mod tests {
                 .await
         }));
 
-        // Wait for the plateau: every permit taken, every holder parked in `get`.
+        // Wait until every permit is taken and every holder waits in `get`.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         while inflight.load(Ordering::SeqCst) < limit {
             assert!(
@@ -14342,7 +14284,7 @@ pub(super) mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        // Give an unbounded spawn loop room to overshoot if it is going to.
+        // Give a spawn loop without a limit the time to exceed it.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let observed = peak.load(Ordering::SeqCst);
         assert_eq!(
@@ -14350,10 +14292,9 @@ pub(super) mod tests {
             "top-level resolution must plateau at the limit, not at the {selected} matched",
         );
 
-        // Admission must be coupled to *completion*, not to elapsed time: an
-        // implementation that merely spawned slowly would have passed the
-        // plateau check above. Releasing exactly one holder must admit exactly
-        // one more.
+        // Admission must depend on completion, not on elapsed time. Code that only
+        // spawns slowly passes the check above. When exactly one holder is
+        // released, exactly one more task must be admitted.
         gate.add_permits(1);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         while entered.load(Ordering::SeqCst) < limit + 1 {
@@ -14365,24 +14306,24 @@ pub(super) mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
 
-        // Cancelling while the enqueue loop is parked on a permit must return,
-        // not wait out the slowest in-flight target.
+        // After a cancel, the enqueue loop that waits for a permit must return. It
+        // must not wait for the slowest in-flight target.
         rs.ctoken().cancel();
         let res = tokio::time::timeout(std::time::Duration::from_secs(30), batch)
             .await
             .expect("a cancelled batch must not hang on the admission permit")
             .expect("join");
-        // Release the parked holders so the engine's teardown isn't left with
-        // tasks blocked inside the provider.
+        // Release the holders, so that no task is blocked inside the provider when
+        // the engine is dropped.
         gate.add_permits(selected);
         drop(res);
         Ok(())
     }
 
-    /// The bound must not drop the tail. A selection larger than the limit has to
-    /// resolve *every* matched addr — a `break` on the wrong branch or a leaked
-    /// permit would wedge the loop after exactly `limit` and every other batch
-    /// test in this file uses two or three targets, so none of them would notice.
+    /// A selection larger than the limit must resolve every matched addr. A
+    /// `break` in the wrong branch, or a permit that is never returned, would stop
+    /// the loop after exactly `limit` targets. The other batch tests in this file
+    /// use two or three targets, so they cannot find that.
     #[tokio::test]
     async fn a_selection_larger_than_the_limit_resolves_every_target() -> anyhow::Result<()> {
         let (engine, _root) = engine_with_parallelism(1, |fan_out| {
@@ -14413,16 +14354,16 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The deadlock-freedom argument, exercised rather than asserted in a
-    /// comment.
+    /// The limit on top-level tasks must not cause a deadlock.
     ///
-    /// A permit is only ever taken by a *top-level* spawn: dep fan-out resolves
-    /// inline inside the parent's task, and a memoizer cell is driven by
-    /// whichever awaiter polls it, so a dep never needs a task of its own to be
-    /// scheduled. The shape that would break it if that stopped holding is this
-    /// one — the first `limit` matched addrs all depend on an addr the matcher
-    /// yields *last*, so every permit is held by something waiting on a target
-    /// that could never be admitted.
+    /// Only a top-level spawn takes a permit. A parent resolves its deps inside its
+    /// own task, and any awaiter that polls a memoizer cell drives it, so a dep
+    /// never needs a task of its own.
+    ///
+    /// This test has the graph that deadlocks when that is not true. The first
+    /// `limit` matched addrs all depend on the addr that the matcher yields last.
+    /// Every permit is then held by a task that waits for a target that cannot be
+    /// admitted.
     #[tokio::test]
     async fn matched_targets_depending_on_a_late_matched_target_do_not_deadlock()
     -> anyhow::Result<()> {
@@ -14454,27 +14395,25 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The limit is a sizing decision, so it gets a test rather than living only
-    /// in a doc comment — otherwise the multiplier can be changed to anything and
-    /// every test stays green.
+    /// Without this test, a change of the multiplier or of a bound fails no test.
     #[test]
     fn the_spawn_limit_is_clamped_at_both_ends() {
-        // Floor: a small `--jobs` must not serialise resolution behind execution.
+        // The minimum: a small `--jobs` must not make targets resolve one at a time.
         assert_eq!(Engine::top_level_spawn_limit(0), 16);
         assert_eq!(Engine::top_level_spawn_limit(1), 16);
         assert_eq!(Engine::top_level_spawn_limit(2), 16);
         // Eight times the execute width in the ordinary range.
         assert_eq!(Engine::top_level_spawn_limit(20), 160);
-        // Ceiling: a large `--jobs` must not hand `Semaphore::new` an absurd
-        // number, and `saturating_mul` alone would not stop it.
+        // The maximum: a large `--jobs` must not give `Semaphore::new` a huge
+        // number. `saturating_mul` alone does not prevent that.
         assert_eq!(Engine::top_level_spawn_limit(usize::MAX), 2048);
     }
 
     #[tokio::test]
     async fn cancelled_batch_returns_cancelled_not_success() -> anyhow::Result<()> {
-        // A cancelled fail-fast batch must abort with CancelledError, not
-        // silently report success. The matcher loop stops enqueuing, the
-        // JoinSet drains, and the post-drain token check surfaces the abort.
+        // A cancelled fail-fast batch must fail with `CancelledError`, not report
+        // success. The matcher loop stops adding tasks, the `JoinSet` drains, and
+        // the check of the token after the drain returns the error.
         let engine = engine_with(vec![
             static_target("//pkg:a", &[], &[]),
             static_target("//pkg:b", &[], &[]),
@@ -14503,26 +14442,25 @@ pub(super) mod tests {
     /// Package listed after the real one, whose `list` is the failing step.
     const LATE_PKG: &str = "zzz";
 
-    /// Reproduces "a provider dies mid-walk, after `Engine::result` already
-    /// spawned tasks for the addrs it did yield" — deterministically.
+    /// A provider that fails in the middle of a walk, after `Engine::result` has
+    /// spawned tasks for the addrs that the walk yielded.
     ///
-    /// `get` parks every spawned task inside its `mem_spec` cell (waking only on
-    /// cancellation) and counts it in; the `list` of the trailing [`LATE_PKG`]
-    /// waits for that count before failing. So by the time the query stream
-    /// errors, every spawned task is guaranteed to be parked in a memoizer cell —
-    /// which is the state the `JoinSet` must not be dropped in.
+    /// `get` counts every spawned task and holds it inside its `mem_spec` cell
+    /// until cancellation. The `list` of [`LATE_PKG`], the last package, waits for
+    /// that count before it fails. When the query stream fails, every spawned task
+    /// therefore waits in a memoizer cell. The `JoinSet` must not be dropped in
+    /// that state.
     struct GateProvider {
         inner: pluginstatictarget::Provider,
         parked: SArc<AtomicUsize>,
         expect_parked: usize,
-        /// Held with **zero** permits until the test hands them out, so a task
-        /// that wakes on cancellation cannot finish on its own. That is what makes
-        /// the drain observable as an *ordering* rather than a count: while this
-        /// is shut, a `result` that is genuinely draining cannot return, and one
-        /// that dropped its `JoinSet` returns anyway.
+        /// Has zero permits until the test adds them, so a task that wakes on
+        /// cancellation cannot finish on its own. Until then, a `result` that
+        /// drains its tasks cannot return, and one that dropped its `JoinSet`
+        /// returns.
         release: SArc<tokio::sync::Semaphore>,
-        /// Parked tasks that were let go — resumed after cancellation *and* after
-        /// the release, so their `get` returned instead of being dropped mid-poll.
+        /// Counts the tasks that continued after the cancellation and the release.
+        /// The `get` of such a task returned and was not dropped during a poll.
         resumed: SArc<AtomicUsize>,
     }
 
@@ -14545,9 +14483,8 @@ pub(super) mod tests {
                 let deadline = std::time::Instant::now() + Duration::from_secs(30);
                 while self.parked.load(Ordering::SeqCst) < self.expect_parked {
                     if std::time::Instant::now() >= deadline {
-                        // Distinct message: the test asserts on WALK_BLEW_UP, so a
-                        // gate that never opened fails loudly instead of passing
-                        // for the wrong reason.
+                        // The message differs from `WALK_BLEW_UP`, which the test
+                        // asserts. A gate that never opens then fails the test.
                         anyhow::bail!("gate timed out before every target parked");
                     }
                     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -14578,12 +14515,12 @@ pub(super) mod tests {
         ) -> BoxFuture<'a, Result<GetResponse, GetError>> {
             Box::pin(async move {
                 self.parked.fetch_add(1, Ordering::SeqCst);
-                // Park until the request is cancelled, then wait for the test to
-                // let go. Both waits matter, and for different regressions: an
-                // early return that skips `ctoken().cancel()` never gets past the
-                // first, and one that cancels *and then* returns is caught by the
-                // second — its tasks are still held here, so `result` returning is
-                // proof it abandoned them rather than waiting.
+                // Wait until the request is cancelled, then until the test releases
+                // the task. Each wait finds a different bug. If `result` returns
+                // early without `ctoken().cancel()`, the task never passes the
+                // first wait. If `result` cancels and then returns early, the
+                // second wait still holds its tasks, so the return proves that
+                // `result` did not wait for them.
                 ctoken.cancelled().await;
                 let permit = self.release.acquire().await;
                 self.resumed.fetch_add(1, Ordering::SeqCst);
@@ -14600,40 +14537,29 @@ pub(super) mod tests {
         }
     }
 
-    /// A failing matcher walk must surface its error *through the drain*, not by
-    /// returning early. Returning drops the `JoinSet`, so every spawned task is
-    /// aborted where it stands: an in-flight target is never told to stop and
-    /// never gets to unwind — its child process is not taken through
-    /// `interrupt_child`'s SIGINT/grace/SIGKILL, and whatever cleanup its
-    /// destructors enqueue lands *after* `result` returned, outside the
-    /// `bg_pending` wait the caller uses to know the run is over.
+    /// When a matcher walk fails, `result` must drain its tasks before it returns
+    /// the error. An early return drops the `JoinSet`, which aborts every spawned
+    /// task. An in-flight target is then never told to stop:
     ///
-    /// **The assertion moved, and the old one was vacuous.** This test used to
-    /// prove the drain indirectly: the un-polled futures the dropped `JoinSet`
-    /// left behind held an `Arc<RequestState>` back into the memoizer that owned
-    /// them, that cycle pinned `RequestStateData` forever, and so finding the
-    /// request deregistered proved the cycle was never formed. #241 removed the
-    /// cycle at the source — an abandoned memoizer cell now evicts itself and
-    /// drops its in-flight future — so the request is released either way.
-    /// Verified: with `result` restored to the pre-fix early return, the
-    /// registry assertion **passes**. It had stopped being able to catch the
-    /// regression, while still being able to fail spuriously on a loaded runner
-    /// (linux/arm64, CI run 30435613380), which is the worst of both.
+    /// - `interrupt_child` does not take its child process through SIGINT, the
+    ///   grace period and SIGKILL.
+    /// - The cleanup that its destructors enqueue comes after `result` returned.
+    ///   The caller waits for `bg_pending` to know that the run is over, and that
+    ///   wait misses the cleanup.
     ///
-    /// So the drain is now asserted where it happens, and as an **ordering**
-    /// rather than a count. `GateProvider::get` parks, waits for cancellation,
-    /// and then blocks on a semaphore this test holds shut. A `result` that is
-    /// draining is inside `join_next`, waiting on tasks it cannot get — so it
-    /// *cannot* return while the gate is shut. One that dropped its `JoinSet` has
-    /// nothing to wait for and returns anyway. A resumed-count alone would not
-    /// have been enough: the half-fixed shape that cancels the token and *then*
-    /// returns early wakes all three tasks, and on a multi-core runner they can
-    /// reach the counter before the abort lands.
+    /// The test asserts an order, not a count. `GateProvider::get` waits for the
+    /// cancellation, and then for a semaphore that this test keeps closed. A
+    /// `result` that drains waits in `join_next`, so it cannot return while the
+    /// semaphore is closed. One that dropped its `JoinSet` returns.
     ///
-    /// The registry check is kept as a bounded wait, downgraded to what it now
-    /// covers — that a request carrying real in-flight work is released rather
-    /// than leaked. It no longer discriminates this regression; the assertion
-    /// above does.
+    /// A count of the resumed tasks alone is not enough. If `result` cancels the
+    /// token and then returns early, all three tasks wake. On several cores they
+    /// can reach the counter before the abort.
+    ///
+    /// The check of the request registry does not prove the drain: it also passes
+    /// with an early return, because an abandoned memoizer cell evicts itself and
+    /// drops its future. It proves only that a request with in-flight work is
+    /// released. See https://github.com/hephbuild/heph/pull/241.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn failed_matcher_walk_drains_instead_of_dropping_the_joinset() -> anyhow::Result<()> {
         let root = tempdir()?;
@@ -14656,8 +14582,8 @@ pub(super) mod tests {
         );
         let parked = SArc::new(AtomicUsize::new(0));
         let resumed = SArc::new(AtomicUsize::new(0));
-        // Starts shut. Every parked task blocks here after cancellation, so
-        // nothing can finish until this test says so.
+        // Starts with no permits. Every task blocks here after the cancellation, so
+        // none can finish until this test adds permits.
         let release = SArc::new(tokio::sync::Semaphore::new(0));
         let inner = pluginstatictarget::Provider::new(targets)?;
         engine.register_provider(
@@ -14673,8 +14599,8 @@ pub(super) mod tests {
 
         let rs = engine.new_state();
 
-        // Driven from a task so the drain can be observed *while it is happening*
-        // rather than inferred afterwards.
+        // A separate task runs it, so that this test can observe the drain while it
+        // happens.
         let mut run = tokio::spawn(enclose!((engine, rs) async move {
             engine
                 .result(
@@ -14686,8 +14612,8 @@ pub(super) mod tests {
                 .await
         }));
 
-        // The gate in `list` only fails the walk once every target has parked, so
-        // reaching this means the walk has blown up (or is about to).
+        // `list` fails the walk only when every target waits in `get`. After this
+        // loop, the walk has failed or is about to fail.
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while parked.load(Ordering::SeqCst) < expect_parked {
             assert!(
@@ -14697,17 +14623,13 @@ pub(super) mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
 
-        // **The drain, asserted as an ordering rather than a count.** Every
-        // spawned task is parked behind `release`, so a `result` that is draining
-        // *cannot* return: it is inside `join_next`, waiting for tasks this test
-        // is holding. One that dropped its `JoinSet` has nothing to wait for and
-        // returns immediately — including the half-fixed shape that cancels the
-        // token and *then* returns early, where a bare resumed-count would race
-        // the abort and could pass.
+        // `release` holds every spawned task, so a `result` that drains cannot
+        // return: it waits for those tasks in `join_next`. One that dropped its
+        // `JoinSet` returns at once, also when it cancelled the token first.
         //
-        // No wall-clock dependence on the green path: correct code cannot finish
-        // in any window, so the timeout always elapses. The window only bounds how
-        // long a *broken* build gets, and a broken one returns in microseconds.
+        // The length of the timeout cannot fail correct code, which never finishes
+        // here, so the timeout always elapses. It only limits how long wrong code
+        // has to return, and wrong code returns in microseconds.
         assert!(
             tokio::time::timeout(Duration::from_millis(500), &mut run)
                 .await
@@ -14728,11 +14650,10 @@ pub(super) mod tests {
             "the walk failure must be what surfaces, got: {err:#}"
         );
 
-        // Every parked task got to the far side of the gate under its own power.
-        // Reads 0 under both regression shapes; it would also read 0 if the
-        // memoizer wait ever gained a cancellation race that drops the provider
-        // `get` future mid-poll, so a failure here means *either* the JoinSet was
-        // dropped *or* that race was introduced.
+        // Every held task ran to the end of its `get`. The count is 0 when the
+        // `JoinSet` was dropped. It is also 0 when a cancellation makes the
+        // memoizer drop the `get` future of the provider during a poll. A failure
+        // here means one of the two.
         let resumed = resumed.load(Ordering::SeqCst);
         assert_eq!(
             resumed,
@@ -14744,23 +14665,18 @@ pub(super) mod tests {
 
         drain_bg(rs).await;
 
-        // A weaker invariant than it looks, and deliberately kept anyway: **this
-        // no longer discriminates the drain regression** (see the doc comment —
-        // with `result` restored to the early return it passes). What it still
-        // freezes is that a request carrying real in-flight work — three spawned
-        // tasks, a walk task that stopped early, live memoizer cells — is
-        // released rather than leaked. Nothing else covers that;
-        // `test_request_state_tracking` drops a request that never ran anything.
+        // This does not prove the drain: it also passes when `result` returns early.
+        // It proves that a request with in-flight work is released: three spawned
+        // tasks, a walk task that stopped early, and live memoizer cells. No other
+        // test covers that. `test_request_state_tracking` drops a request that
+        // never ran anything.
         //
-        // Bounded rather than instantaneous because deregistration is not
-        // synchronous with `result` returning: the walk's per-package tasks are
-        // detached, not awaited (the comment where `result` waits for the walk
-        // task says why — one may be deep inside a whole-package Starlark
-        // evaluation, and Ctrl-C must not wait it out), so the runtime releases
-        // the `Arc`s they captured at some later point of its choosing. Asserting otherwise is what made this
-        // test fail on a loaded linux/arm64 runner while the machinery was working
-        // correctly. A genuine leak is permanent, not slow, so the bound needs no
-        // tuning.
+        // The request can leave the registry after `result` returns, so the check
+        // waits. `result` does not await the per-package tasks of the walk: one may
+        // be in the evaluation of a whole package, and Ctrl-C must not wait for
+        // that. The runtime releases the `Arc`s of those tasks later, and on a
+        // loaded machine that takes time. A real leak is permanent, so the exact
+        // length of the wait does not matter.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !engine.requests.lock().expect("requests lock").is_empty() {
             assert!(
@@ -14775,22 +14691,20 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The deep `MatchShrug` arm — the one that shrugs *again* at spec level and
-    /// so reaches `get_def` + `matcher_target::match_target`.
+    /// Covers a matcher that returns `MatchShrug` for the addr and again for the
+    /// spec, so the walk calls `get_def` and `matcher_target::match_target`.
     ///
-    /// This arm is the entire justification for the shape of this walk
-    /// (enumeration overlapped, matcher evaluation serial in the consumer), and
-    /// the change physically moved it: it used to run inside the per-provider
-    /// loop, interleaved with that provider's listing, and now runs after every
-    /// provider for a package has listed, while K other packages are mid-`list`.
-    /// `label(...)` does not reach it — that resolves at `match_spec` —
-    /// so without a `TreeOutputTo` case the deepest path has no coverage at all.
+    /// That case is the reason for the design of the walk: packages are listed
+    /// concurrently, and the consumer evaluates the matcher one addr at a time. It
+    /// runs after every provider has listed the package, while other packages are
+    /// still in `list`. `label(...)` does not reach it, because `match_spec`
+    /// decides it. Only a `TreeOutputTo` matcher covers this path.
     #[tokio::test]
     async fn query_tree_output_matcher_resolves_through_get_def() -> anyhow::Result<()> {
-        // Both targets live in `gen`, so both survive the addr-level cheap
-        // reject (which needs the two packages to be prefix-related) and both
-        // shrug all the way down. Only `//gen:a`'s codegen tree actually lands
-        // in `gen/dst`, and deciding that needs the def, not the spec.
+        // Both targets are in `gen`. The check of the addr rejects only a package
+        // that is neither a parent nor a child of the wanted one, so it rejects
+        // neither target, and the spec does not decide either. Only the codegen
+        // tree of `//gen:a` goes to `gen/dst`, and only the def shows that.
         let engine = engine_with(vec![
             codegen_target("//gen:a", &[], "dst", &[]),
             codegen_target("//gen:b", &[], "other", &[]),
@@ -14812,8 +14726,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The same arm through `EngineProviderExecutor::query` — a second, separately
-    /// edited copy of the loop, and the one `pluginquery` actually drives.
+    /// The same case through `EngineProviderExecutor::query`. That is a second copy
+    /// of the loop, and the one that `pluginquery` uses.
     #[tokio::test]
     async fn executor_query_tree_output_matcher_resolves_through_get_def() -> anyhow::Result<()> {
         let engine = engine_with(vec![
@@ -14831,8 +14745,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Models the `PKG_EVAL_SLOTS` shape: `probe` takes a permit and holds it
-    /// across a yield, `get` (reached from the shrug arm) needs one too.
+    /// Uses permits as `PKG_EVAL_SLOTS` does. `probe` takes a permit and holds it
+    /// across an await, and `get`, which the consumer of the walk calls, needs one
+    /// too.
     struct PermitProvider {
         pkgs: Vec<String>,
         slots: SArc<tokio::sync::Semaphore>,
@@ -14890,8 +14805,8 @@ pub(super) mod tests {
             let slots = SArc::clone(&self.slots);
             let addr = req.addr.clone();
             Box::pin(async move {
-                // The consumer's shrug arm lands here and needs a permit —
-                // the ones the fan-out is holding.
+                // The consumer calls this and needs one of the permits that the
+                // fan-out holds.
                 let _permit = slots
                     .acquire()
                     .await
@@ -14918,8 +14833,8 @@ pub(super) mod tests {
             }
             let slots = SArc::clone(&self.slots);
             Box::pin(async move {
-                // Mirrors `run_pkg`: permit acquired in async-land, then held
-                // across a yield point.
+                // Like `run_pkg`: takes the permit in async code, then holds it
+                // across an await.
                 let _permit = slots.acquire().await.context("permit")?;
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 Ok(ProbeResponse { states: vec![] })
@@ -14927,22 +14842,20 @@ pub(super) mod tests {
         }
     }
 
-    /// The discovery fan-out must not be able to starve its own consumer.
+    /// The fan-out of discovery must not block its own consumer.
     ///
-    /// `pluginbuildfile`'s `probe`/`list` reach `run_pkg`, which holds a
-    /// `PKG_EVAL_SLOTS` permit — a global semaphore sized `cores` — across an
-    /// await. The consumer of the fan-out then awaits `get_spec`/`get_def` in the
-    /// `MatchShrug` arm, which can need a permit for a *different* package. If
-    /// the fan-out's futures are only advanced by the consumer polling them, the
-    /// permit holders are unpollable exactly while the consumer needs a permit,
-    /// and `Semaphore` is FIFO: deadlock.
+    /// In `pluginbuildfile`, `probe` and `list` call `run_pkg`. It awaits a permit of
+    /// `PKG_EVAL_SLOTS`, a global semaphore sized by the number of cores. A future
+    /// that was given a permit keeps it until it is polled again. On `MatchShrug`, the consumer of the fan-out awaits `get_spec` or
+    /// `get_def`, which can need a permit for another package. If only the
+    /// consumer polls the futures of the fan-out, nothing polls the holders of the
+    /// permits while the consumer waits for one. `Semaphore` is FIFO, so that is a
+    /// deadlock.
     ///
-    /// Modelled here with the provider's own semaphore rather than
-    /// `PKG_EVAL_SLOTS` (which is buildfile-internal): `probe` takes a permit and
-    /// holds it across a yield, `get` — reached from the shrug arm via a `Label`
-    /// matcher — needs one too, and there are more in-flight packages than
-    /// permits. Fails by timing out rather than by assertion, which is the only
-    /// honest way to test a deadlock.
+    /// `PKG_EVAL_SLOTS` is private to the buildfile plugin, so the provider here has
+    /// a semaphore of its own. `probe` holds a permit across an await, `get` needs
+    /// one too, and more packages are in flight than there are permits. A deadlock
+    /// fails the test through its timeout.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn discovery_fanout_does_not_starve_the_matcher_consumer() -> anyhow::Result<()> {
         let k = crate::engine::fanout::discovery_concurrency();
@@ -14962,8 +14875,8 @@ pub(super) mod tests {
         let engine = SArc::new(engine);
         let rs = engine.new_state();
 
-        // A `Label` matcher shrugs at `matches_addr` for every candidate, so the
-        // consumer awaits `get_spec` — and therefore a permit — between batches.
+        // `matches_addr` cannot decide a `Label` matcher, so for every candidate the
+        // consumer awaits `get_spec`, and so a permit, between batches.
         let matcher = Matcher::Label("nope".to_string());
         let walk = SArc::clone(&engine)
             .query(rs, &matcher, Discovery::Complete)
@@ -14976,17 +14889,17 @@ pub(super) mod tests {
                  consumer's MatchShrug arm waited for one, and the holders were \
                  only pollable by the consumer",
             )??;
-        // No target carries the label, so nothing matches — the point is that it
-        // terminated.
+        // No target has the label, so nothing matches. What this test proves is that
+        // the walk ends.
         assert!(addrs.is_empty(), "no target has this label, got {addrs:?}");
         Ok(())
     }
 
-    /// The same starvation through `EngineProviderExecutor::query` — a separate
-    /// copy of the loop, and the one behind every BUILD-file `query(...)` and
-    /// every `//@heph/query:q@expr=` target. It is also the *nested* case: this
-    /// walk runs inside `pluginquery::get`, reachable from `Engine::query`'s own
-    /// shrug arm, so before the fix an outer walk could deadlock through it.
+    /// The same deadlock through `EngineProviderExecutor::query`. That is a separate
+    /// copy of the loop, used for every `query(...)` in a BUILD file and every
+    /// `//@heph/query:q@expr=` target. It is also the nested case: this walk runs
+    /// inside `pluginquery::get`, which `Engine::query` can call on `MatchShrug`, so
+    /// an outer walk can deadlock through it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn executor_query_fanout_does_not_starve_its_consumer() -> anyhow::Result<()> {
         let k = crate::engine::fanout::discovery_concurrency();
@@ -15019,12 +14932,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A `list()` implementation that calls back into `req.executor.query()` —
-    /// exactly the reentrant call the `for_list` executor flag exists to catch
-    /// (see `EngineProviderExecutor::for_list`). No in-tree provider does this,
-    /// but nothing stopped a third-party or out-of-process one from nesting a
-    /// second K-wide walk under the one already dispatching this `list()` call,
-    /// silently, with no diagnostic. Must fail loudly instead.
+    /// A `list()` that calls `req.executor.query()` must fail. Otherwise it starts a
+    /// second walk, as wide as the fan-out, inside the one that called `list()`,
+    /// without any message. The flag that `EngineProviderExecutor::for_list` sets
+    /// catches it. No provider in this repository makes that call, but one from a
+    /// third party can.
     #[tokio::test]
     async fn list_calling_back_into_query_is_rejected() -> anyhow::Result<()> {
         struct ReentrantQueryProvider {
@@ -15046,8 +14958,8 @@ pub(super) mod tests {
                 anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<ListResponse>> + Send>>,
             > {
                 Box::pin(async move {
-                    // Incorrect provider behaviour: calling back into `query()`
-                    // from inside `list()`. This must error, not nest.
+                    // Wrong for a provider: `list()` calls `query()`. This must
+                    // fail, not start a nested walk.
                     req.executor
                         .query(&Matcher::PackagePrefix(PkgBuf::from("")), &[])
                         .await?;
@@ -15117,16 +15029,12 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The same reentrant `query()`, but issued from a `tokio::spawn`ed task
-    /// inside `list()` — the shape a plugin-side runtime gives every provider
-    /// body once `list` futures are spawned rather than polled inline.
+    /// The same `query()` call, but from a task that `list()` spawns. The runtime of
+    /// a loaded plugin spawns the futures of its providers like this.
     ///
-    /// This is the case the instance-carried flag exists for: the previous
-    /// task-local guard was scoped to the poll chain awaiting `list()`, so a
-    /// spawn severed it and the nested walk went undetected. The flag rides on
-    /// the executor the provider was handed, so it survives any spawn —
-    /// including across the plugin ABI seam, where the guest cannot see host
-    /// task-locals even in principle.
+    /// This is why the flag is on the executor that the provider receives. A
+    /// task-local value covers only the task that awaits `list()`, so a spawn loses
+    /// it, and a loaded plugin cannot see the task-locals of the host at all.
     #[tokio::test]
     async fn list_calling_back_into_query_from_spawned_task_is_rejected() -> anyhow::Result<()> {
         struct SpawnedReentrantQueryProvider {
@@ -15148,8 +15056,8 @@ pub(super) mod tests {
                 anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<ListResponse>> + Send>>,
             > {
                 Box::pin(async move {
-                    // Incorrect provider behaviour, from a task the host did not
-                    // poll into: the guard must still trip.
+                    // Wrong for a provider, and from a task that the host does not
+                    // poll. The call must still fail.
                     let executor = SArc::clone(&req.executor);
                     tokio::spawn(async move {
                         executor
@@ -15224,17 +15132,15 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Cancelling a walk must stop it *starting* packages it has not reached.
+    /// A cancelled walk must not start packages that it has not reached.
     ///
-    /// Discovery is overlapped now, so an abandoned walk is abandoned with up to
-    /// K package futures in flight. Those cannot be un-started — but everything
-    /// behind them can, and must be: without the short-circuit the walk keeps
-    /// evaluating whole BUILD files, one per remaining package, for a request
-    /// whose answer nobody wants. On a 20k-package workspace that is the entire
-    /// workspace evaluated after Ctrl-C.
+    /// Discovery lists packages concurrently, so some package futures are in flight
+    /// at the cancel, and those cannot be stopped. Without the check, the walk also
+    /// evaluates the BUILD file of every remaining package. In a workspace of
+    /// 20,000 packages, that is the whole workspace after Ctrl-C.
     ///
-    /// The provider counts `list` calls. Slow, non-cancellation-aware packages
-    /// hold the fan-out open long enough for the cancel to land mid-walk.
+    /// The provider counts `list` calls. Its `list` is slow and ignores the cancel,
+    /// so the cancel comes in the middle of the walk.
     #[tokio::test]
     async fn cancelling_a_walk_stops_starting_new_packages() -> anyhow::Result<()> {
         struct CountingSlowList {
@@ -15262,8 +15168,8 @@ pub(super) mod tests {
                 let lists = SArc::clone(&self.lists);
                 Box::pin(async move {
                     lists.fetch_add(1, Ordering::SeqCst);
-                    // Deliberately not cancellation-aware: a whole-package
-                    // Starlark evaluation does not stop early either.
+                    // Ignores the cancel, as the Starlark evaluation of a whole
+                    // package does.
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     Ok(Box::new(std::iter::empty()) as Box<_>)
                 })
@@ -15306,8 +15212,8 @@ pub(super) mod tests {
         }
 
         let k = crate::engine::fanout::discovery_concurrency();
-        // Far more packages than the buffer, so an un-short-circuited walk has
-        // plenty left to start after the cancel lands.
+        // Many more packages than the buffer holds, so a walk that ignores the
+        // cancel has many left to start.
         let n = k * 8;
         let root = tempdir()?;
         let lists = SArc::new(AtomicUsize::new(0));
@@ -15327,7 +15233,8 @@ pub(super) mod tests {
         let stream = SArc::clone(&engine).query(rs.clone(), &matcher, Discovery::Complete);
         tokio::pin!(stream);
 
-        // Let one buffer-load get under way, then cancel and keep draining.
+        // Let the first full buffer of packages start, then cancel and keep reading
+        // the walk.
         let drain = async {
             tokio::time::sleep(Duration::from_millis(60)).await;
             rs.ctoken().cancel();
@@ -15348,12 +15255,11 @@ pub(super) mod tests {
             started < n,
             "a cancelled walk must stop starting packages: it listed {started} of {n}"
         );
-        // And it must *say so*. Returning `Ok(vec![])` for the packages it
-        // skipped would let the walk complete normally with a short answer —
-        // and that answer becomes `pluginquery`'s `deps`, folded in order into
-        // `plugingroup`'s def hash. A Ctrl-C during discovery would then write a
-        // cache entry keyed on a graph whose size depends on when the cancel
-        // landed, and that entry outlives the run that was abandoned.
+        // The walk must also fail. If it returned `Ok(vec![])` for the packages that
+        // it skipped, it would end normally with an incomplete answer. That answer
+        // becomes the `deps` of `pluginquery`, and `plugingroup` puts their number in
+        // its def hash. A Ctrl-C during discovery would then write a cache entry whose key
+        // depends on the moment of the cancel, and that entry stays after the run.
         let err = err.expect("a cancelled walk must surface an error, not a short answer");
         assert!(
             downcast_chain_ref::<CancelledError>(&err).is_some(),
@@ -15364,11 +15270,10 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn fail_fast_failure_signals_cancellation_to_siblings() -> anyhow::Result<()> {
-        // The user contract: a fail-fast failure does not short-circuit the
-        // JoinSet. It signals every other in-flight target to stop (cancels
-        // the request token → broadcasts SIGINT) and drains, then surfaces the
-        // error. We assert the signal was sent (token cancelled) and the build
-        // still returned the failure.
+        // A fail-fast failure does not drop the `JoinSet`. It cancels the token of
+        // the request, which sends SIGINT to every other in-flight target, and
+        // drains. Then it returns the error. The test asserts that the token is
+        // cancelled and that the build returns the failure.
         let engine = engine_with(vec![
             static_target("//pkg:a", &[], &["//missing:x"]),
             static_target("//pkg:b", &[], &[]),
@@ -15395,9 +15300,8 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn result_fail_fast_off_collects_all_target_failures() -> anyhow::Result<()> {
-        // Same setup, fail_fast=false. Every target must be attempted and
-        // every per-target error must surface in BatchResult.errors keyed by
-        // its own addr — no error is dropped, no early bail.
+        // Without `fail_fast`, the engine must try every target. `BatchResult.errors`
+        // must hold the error of each one under its own addr.
         let engine = engine_with(vec![
             static_target("//pkg:a", &[], &["//missing:x"]),
             static_target("//pkg:b", &[], &["//missing:y"]),
@@ -15425,14 +15329,12 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn nested_fail_fast_off_records_aggregated_input_failures() -> anyhow::Result<()> {
-        // A parent target with multiple bad inputs (each referencing a missing
-        // target). Input *def* resolution happens in link/meta via get_def — not
-        // result_addr — so the missing targets never get per-dep registry
-        // entries. With fail_fast=false the fanout drives every input to
-        // completion and aggregates into a MultiError of unrecorded causes; that
-        // aggregation is recorded once against the parent (whose input-resolution
-        // work failed), preserving every broken input. The direct caller gets the
-        // rich diagnostic via boundary surfacing, never the bare marker.
+        // The inputs of the parent are missing targets. Link and meta resolve the
+        // def of an input through `get_def`, not `result_addr`, so no failure is
+        // recorded for a missing target itself. Without `fail_fast`, every input
+        // runs to its end, and their errors form one `MultiError`. That error is
+        // recorded once, for the parent, and names every broken input. The direct
+        // caller gets the full diagnostic, never the bare marker.
         use crate::engine::error::{TargetFailure, UpstreamFailed};
 
         let engine = engine_with(vec![static_target(
@@ -15458,7 +15360,7 @@ pub(super) mod tests {
         );
         let surfaced = downcast_chain_ref::<TargetFailure>(&err)
             .expect("expected a surfaced TargetFailure at the boundary");
-        // The aggregate's members are the record's causes (D7b).
+        // Each member of the `MultiError` is a cause in the record.
         let rendered = format!("{err:#}\n{}", surfaced.record.causes.join("\n"));
         assert!(
             rendered.contains("missing:a") && rendered.contains("missing:b"),
@@ -15477,12 +15379,12 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn diamond_failure_recorded_once_at_root() -> anyhow::Result<()> {
-        // top → leaf1, leaf2 → base; base fails (its own work errors). Both
-        // leaves and top are collateral (they failed only because base did) and
-        // must NOT be recorded — only the root cause `base`, exactly once.
-        // (The lib harness can't spawn subprocesses, so base fails at exec spawn;
-        // the dedup contract is what this exercises — see the e2e suite for real
-        // process failures.)
+        // top → leaf1, leaf2 → base, and `base` fails. The leaves and `top` fail
+        // only because `base` did, so they must not be recorded. Only `base` is,
+        // exactly once.
+        //
+        // The tests of this crate cannot spawn a subprocess, so `base` fails when
+        // it spawns. The e2e suite covers real process failures.
         use crate::engine::error::TargetFailure;
 
         let engine = engine_with(vec![
@@ -15512,25 +15414,24 @@ pub(super) mod tests {
             "only the root cause is recorded, not the collateral leaves/top"
         );
         assert_eq!(failures[0].addr.format(), "//d:base");
-        // base is recorded as its OWN failure (a genuine cause, not a marker).
+        // The record of `base` holds its own failure, not the marker of a failed dep.
         let message = &failures[0].record.diagnostic.message;
         assert!(
             !message.contains("dependency failed"),
             "root cause must be a genuine failure, not an UpstreamFailed marker: {message}"
         );
-        // The boundary surfaces a rich diagnostic to the direct caller.
+        // The direct caller gets the full diagnostic.
         assert!(downcast_chain_ref::<TargetFailure>(&err).is_some());
         Ok(())
     }
 
     /// Deeply nested transparent groups complete on a 2 MiB stack.
     ///
-    /// Transparent targets are inlined BEFORE the memoizer (`result_addr`'s
-    /// group path recurses via `#[async_recursion]` without a task hop), so
-    /// their descent is the one place a poll still nests one frame per level
-    /// after the task-cell flip. Group frames are boxed and small (~KBs, not
-    /// the ~100KiB memoized frames), but "small enough" is measured here, on
-    /// a pinned 2 MiB thread — this is the gate that lets `GrowStack` go.
+    /// Transparent targets are inlined before the memoizer: the group path of
+    /// `result_addr` recurses through `#[async_recursion]`, without a task of its
+    /// own for each level. One poll therefore nests one frame per level. Those
+    /// frames are boxed and small, but without `GrowStack` 300 levels overflow the
+    /// stack in a debug build. The thread has an explicit size of 2 MiB.
     #[test]
     fn deep_transparent_group_chain_completes_on_a_2mib_stack() {
         std::thread::Builder::new()
@@ -15542,8 +15443,8 @@ pub(super) mod tests {
                     .expect("runtime");
                 rt.block_on(async {
                     const N: usize = 300;
-                    // g0 → g1 → … → g299 → leaf, every gN a transparent group
-                    // of one member (a *name*, inlined without a task hop).
+                    // g0 → g1 → … → g299 → leaf. Every gN is a transparent group
+                    // of one member.
                     let mut targets = Vec::with_capacity(N + 1);
                     for i in 0..N {
                         targets.push(pluginstatictarget::Target {
@@ -15574,16 +15475,14 @@ pub(super) mod tests {
             .expect("group-chain thread panicked");
     }
 
-    /// A deep, fully-warm descent completes on a 2 MiB stack.
+    /// A deep chain of cache hits completes on a 2 MiB stack.
     ///
-    /// The poll-cell model descended a warm chain synchronously in one poll
-    /// (~100 KiB per level — the overflow `GrowStack` exists for). With
-    /// task-backed request memoizers every level is its own task, so per-poll
-    /// stack depth is O(1) regardless of graph depth. Pinned to a 2 MiB
-    /// thread (explicitly, because `RUST_MIN_STACK` makes the default
-    /// unfalsifiable) so a regression back to deep synchronous polling fails
-    /// here rather than on a user's monorepo. This is the regression gate for
-    /// deleting `GrowStack`.
+    /// The memoizer polls the body of each level inline, at about 100 KiB of stack
+    /// per level. It grows the stack when little is left (`INLINE_RED_ZONE` in
+    /// `hmemoizer::task_cell`). Without that, a deep graph overflows the stack.
+    ///
+    /// The thread sets its stack size explicitly, because `RUST_MIN_STACK` can make
+    /// the default so large that this test cannot fail.
     #[test]
     fn deep_warm_chain_completes_on_a_2mib_stack() {
         std::thread::Builder::new()
@@ -15604,8 +15503,8 @@ pub(super) mod tests {
                             targets.push(run_target(&addrs[i], &[], "true"));
                         }
                     }
-                    // `engine_with_home`: the TempDir must outlive both runs —
-                    // the warm run reads the lock dir and cache under it.
+                    // The `TempDir` must outlive both runs, because the warm run
+                    // reads the lock directory and the cache under it.
                     let (engine, _home) = engine_with_home(targets).expect("engine");
                     let head = hmodel::htaddr::parse_addr(&addrs[0]).expect("addr");
 
@@ -15617,8 +15516,8 @@ pub(super) mod tests {
                         .await
                         .expect("cold run");
 
-                    // Warm run, fresh request state: the full-hit descent that
-                    // used to be one synchronous poll per chain.
+                    // The warm run has a fresh request state, so every level is a
+                    // cache hit and none comes from a memoizer.
                     let rs = engine.new_state();
                     engine
                         .clone()
@@ -15634,16 +15533,15 @@ pub(super) mod tests {
 
     #[test]
     fn deep_chain_failure_has_bounded_error_depth() {
-        // A linear chain a0→a1→…→aN where only the tail fails. The error
-        // propagated to the caller must NOT accumulate one frame per hop — each
-        // collateral hop replaces (never wraps) its incoming error with a fresh
-        // marker, so the chain stays O(1). Proven by comparing two very different
-        // chain lengths: the surfaced error's depth must be identical, and only
-        // the tail is recorded.
+        // In a linear chain a0→a1→…→aN, only the last target fails. The error that
+        // the caller gets must not grow by one layer per target. Each target that
+        // fails because of its dep replaces the error with a fresh marker and never
+        // wraps it. The test compares two chains of very different lengths: the
+        // depth of the error must be the same, and only the last target is recorded.
         //
-        // Run on a large-stack thread with its own runtime: the engine's `meta`
-        // walk recurses once per hop and overflows the 2MB default test stack
-        // well before the depths exercised here.
+        // The test runs on a thread with a large stack and its own runtime. The
+        // `meta` walk of the engine recurses once per target, and overflows the
+        // default test stack of 2 MB before it reaches the depth used here.
         use crate::engine::error::TargetFailure;
 
         std::thread::Builder::new()
@@ -15713,20 +15611,20 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn classify_attaches_process_log_tail_to_recorded_failure() -> anyhow::Result<()> {
-        // When a target's own failure carries a `ProcessFailed` (anywhere in the
-        // chain), the recorded `TargetFailure` must surface its log tail. Driven
-        // directly through `classify_failure` so it's deterministic and doesn't
-        // depend on spawning a real subprocess (the lib harness can't; the e2e
-        // suite covers the live path). `last_n_lines` itself is unit-tested in
-        // `engine::error`.
+        // When the failure of a target has a `ProcessFailed` anywhere in its chain,
+        // the recorded `TargetFailure` must hold the tail of its log.
+        //
+        // The test calls `classify_failure` directly, because the tests of this
+        // crate cannot spawn a subprocess. The e2e suite covers a real one.
+        // `last_n_lines` has its own unit test in `engine::error`.
         use crate::engine::error::UpstreamFailed;
 
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
         let rs = engine.new_state();
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
 
-        // A 1012-line log, default tail of 1000 → lines 13..=1012 with
-        // start_line 13.
+        // The log has 1012 lines and the default tail is 1000 lines, so the tail
+        // holds lines 13 to 1012 and its `start_line` is 13.
         let dir = tempfile::tempdir().expect("tempdir");
         let log_path = dir.path().join("log.txt");
         let full: String = (1..=1012).map(|i| format!("line{i}\n")).collect();
@@ -15738,10 +15636,10 @@ pub(super) mod tests {
             .context("execute //pkg:a");
 
         let out = classify_failure(&rs, &addr, e);
-        // Own failure → cheap marker propagated upward.
+        // The caller gets only the marker.
         assert!(downcast_chain_ref::<UpstreamFailed>(&out).is_some());
-        // …and the rich record carries the last 1000 lines read from the log
-        // file, tagged with the real starting line number.
+        // The record holds the last 1000 lines of the log file, and the number of
+        // the first of them in the file.
         let recorded = rs.get_failure(&addr).expect("failure must be recorded");
         let tail = recorded_tail(&recorded).expect("log tail");
         let want: Vec<String> = (13..=1012).map(|i| format!("line{i}")).collect();
@@ -15752,10 +15650,10 @@ pub(super) mod tests {
     }
 
     /// A target whose output streamed to the terminal keeps its log, its tail
-    /// and its log path (D6.1): the fact that it streamed rides beside them,
-    /// on the recorded failure and on `ResultEnd`, and a renderer decides what
-    /// to show. Who got the terminal plays no part; only the slot's
-    /// `streamed`, which the run recorded from the bytes its wrapper wrote.
+    /// and its log path. The recorded failure and `ResultEnd` also say that it
+    /// streamed, and a renderer decides what to show. That fact comes only from
+    /// `streamed` of the slot, which the run sets from the bytes that its wrapper
+    /// wrote. It does not depend on which target got the terminal.
     #[tokio::test]
     async fn classify_keeps_log_tail_of_a_streamed_target() -> anyhow::Result<()> {
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
@@ -15794,7 +15692,7 @@ pub(super) mod tests {
         else {
             panic!("not a ResultEnd: {end:?}");
         };
-        assert!(log_tail.is_none(), "ResultEnd never carries the text (P13)");
+        assert!(log_tail.is_none(), "ResultEnd never carries the text");
         assert!(
             left_behind.and_then(|l| l.log_path).is_some(),
             "and keeps the log's path"
@@ -15813,8 +15711,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A recorded failure's log tail as a renderer reads it: through its
-    /// record's reference (the in-memory tail, else the slot's file).
+    /// The log tail of a recorded failure, read as a renderer reads it: through the
+    /// log reference of the record. That is the tail in memory, else the file of
+    /// the slot.
     fn recorded_tail(f: &TargetFailure) -> Option<hcore::failure_log::LogTail> {
         hcore::failure_log::read_tail(
             f.record.log.as_ref()?,
@@ -15832,8 +15731,9 @@ pub(super) mod tests {
         )
     }
 
-    /// `e` as `execute`'s failure arm leaves it: its log kept in `addr`'s slot,
-    /// and the slot on the chain. `sandbox` is where the log may be.
+    /// Returns `e` as `execute` returns the failure of a run: the slot of `addr`
+    /// keeps the log, and the error chain holds the slot. The log must be under
+    /// `sandbox`.
     async fn slotted(
         engine: &Engine,
         rs: &RequestState,
@@ -15858,10 +15758,10 @@ pub(super) mod tests {
         e.context(slot)
     }
 
-    /// `classify_failure` reads the slot's copy, not the driver's file: once
-    /// the slot is filled, the driver's log can change or go and the tail
-    /// stays what the run wrote. With no slot on the chain there is no tail,
-    /// whatever `Log` artifact the error carries.
+    /// `classify_failure` reads the copy in the slot, not the file of the driver.
+    /// When the slot is filled, the log of the driver can change or disappear, and
+    /// the tail is still what the run wrote. Without a slot on the chain there is
+    /// no tail, whatever `Log` artifact the error has.
     #[tokio::test]
     async fn classify_reads_failure_slot_log() -> anyhow::Result<()> {
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
@@ -15900,11 +15800,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A fresh claim's `diagnostic.json` lands in the background, counted on
-    /// the request's `bg_pending` from the moment the claim is won: the
-    /// process, which waits for that count, never exits before it lands.
-    /// It joins the slot the run filled, under that fill's id, and the
-    /// record names the log by the same id.
+    /// The first claim of a failure writes `diagnostic.json` in the background. The
+    /// `bg_pending` count of the request includes that write from the moment of the
+    /// claim. The process waits for that count, so it never exits before the write
+    /// ends. The file goes into the slot that the run filled, under the id of that
+    /// fill, and the record names the log by the same id.
     #[tokio::test]
     async fn process_waits_for_the_write() -> anyhow::Result<()> {
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
@@ -15923,7 +15823,7 @@ pub(super) mod tests {
         .await;
         let slot = engine.failure_slots.slot_dir(&addr);
         let _ = classify_failure(&rs, &addr, e);
-        // Nothing has yielded since the claim: the write is registered, not
+        // Nothing has yielded since the claim, so the write is counted but not
         // done.
         assert!(rs.bg_pending().load(Ordering::Acquire) > 0);
         assert!(!slot.join(hcore::failure_log::DIAGNOSTIC).exists());
@@ -15941,16 +15841,16 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A failure before the run (no slot on the chain) gets a slot of its
-    /// own, and a clear of it that comes right after the claim waits for the
-    /// write and then removes it: the write never lands after the clear.
+    /// A failure before the run has no slot on its chain, so it gets a slot of its
+    /// own. A clear right after the claim waits for the write and then removes the
+    /// slot. Otherwise the write could come after the clear.
     #[tokio::test]
     async fn clear_waits_for_a_pending_write() -> anyhow::Result<()> {
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
         let slot = engine.failure_slots.slot_dir(&addr);
 
-        // The control: left alone, the write builds the slot.
+        // Without a clear, the write creates the slot.
         let rs = engine.new_state();
         let _ = classify_failure(&rs, &addr, anyhow::anyhow!("def failed"));
         engine.failure_slots.writes_drained().await;
@@ -15962,8 +15862,8 @@ pub(super) mod tests {
         engine.failure_slots.clear(&addr, || None).await;
         assert!(!slot.exists());
 
-        // An engine that has listed `failures/` (empty) and has not seen the
-        // write land: the clear must still wait for it.
+        // The engine has listed `failures/` when it was empty, and has not seen the
+        // write end. The clear must still wait for the write.
         let rs = engine.new_state();
         let _ = classify_failure(&rs, &addr, anyhow::anyhow!("def failed again"));
         engine.failure_slots.clear(&addr, || None).await;
@@ -15972,8 +15872,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A fill of the slot that comes right after a claim's write waits for
-    /// it: the slot left is the fill's, never the write's over it.
+    /// A fill of the slot right after a claim waits for the write of that claim.
+    /// The slot then holds what the fill wrote. Otherwise the write could replace
+    /// it.
     #[tokio::test]
     async fn fill_waits_for_a_pending_write() -> anyhow::Result<()> {
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
@@ -16010,8 +15911,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The recorded failure's `outputs` is the slot's `out/` when the run's
-    /// `failure_out` was kept, and absent with no slot on the chain.
+    /// `outputs` of the recorded failure is the `out/` directory of the slot when
+    /// the `failure_out` of the run was kept. It is absent when the chain has no
+    /// slot.
     #[tokio::test]
     async fn classify_reads_failure_slot_out() -> anyhow::Result<()> {
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
@@ -16025,7 +15927,7 @@ pub(super) mod tests {
         let tar_path = tar_path.to_str().expect("utf-8").to_owned();
         let failed = || {
             let mut kept = hplugin::error::failure_out_artifact(tar_path.clone(), String::new());
-            // Read twice below: the driver keeps it.
+            // The test reads the file twice, so the artifact must not own it.
             if let hplugin::driver::outputartifact::Content::TarPath(t) = &mut kept.content {
                 t.owned = false;
             }
@@ -16047,10 +15949,10 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn classify_reads_the_log_tail_of_a_remote_process_failure() -> anyhow::Result<()> {
-        // A cdylib driver's failure crosses the seam as a `RemoteProcessFailed`
-        // with its log artifact rebuilt beside it; the box renders that log's
-        // tail exactly as for an in-process `ProcessFailed`, even with non-UTF-8
-        // bytes in it.
+        // The failure of a driver in a loaded plugin arrives as a
+        // `RemoteProcessFailed`, with its log artifact beside it. The tail of that
+        // log is read as for an in-process `ProcessFailed`, even when the log has
+        // bytes that are not UTF-8.
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
         let rs = engine.new_state();
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
@@ -16069,8 +15971,8 @@ pub(super) mod tests {
         .context("driver run");
         let e = slotted(&engine, &rs, &addr, dir.path(), e).await;
 
-        // The status `ResultEnd` carries, and the code `run --json` reports
-        // as `exit_code`, read structured rather than parsed from the text.
+        // `ResultEnd` holds the status, and `run --json` reports the code as
+        // `exit_code`. Both come from typed fields, not from the text of the error.
         let detail = crate::engine::event::ErrorDetail::from_error(&e);
         assert_eq!(detail.exit_status.as_deref(), Some("exit status: 1"));
         let end = result_end_event(&rs, &addr, Some(detail), EndBlame::Unknown, None);
@@ -16088,9 +15990,9 @@ pub(super) mod tests {
         );
         assert_eq!(tail.start_line, 1);
 
-        // A status is spelled alike on both sides of the seam: std's own
-        // display of a local child (`signal: 9 (SIGKILL)`, maybe `(core
-        // dumped)`) does not leak into the field.
+        // A status has the same text for a loaded plugin and for a local child. The
+        // text that std prints for a local child, `signal: 9 (SIGKILL)` with
+        // sometimes `(core dumped)`, must not reach the field.
         use std::os::unix::process::ExitStatusExt as _;
         for (raw, exit, status, code) in [
             (
@@ -16118,9 +16020,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The failure's artifacts are found under the layers the engine puts on
-    /// an error on its way up: contexts, and a memoizer's shared wrapper (an
-    /// `Arc` with more than one holder), more than once.
+    /// The artifacts of a failure are found under the layers that the engine adds
+    /// to an error. Those are contexts and the shared wrapper of a memoizer, an
+    /// `Arc` with more than one holder. Each can occur more than once.
     #[tokio::test]
     async fn failure_artifacts_found_through_memoizer_wrapper() -> anyhow::Result<()> {
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
@@ -16136,7 +16038,7 @@ pub(super) mod tests {
         let once = hcore::hmemoizer::unwrap_arc_err(Arc::clone(&inner)).context("execute //pkg:a");
         let outer = Arc::new(once);
         let e = hcore::hmemoizer::unwrap_arc_err(Arc::clone(&outer)).context("result //pkg:a");
-        // Not findable by a plain chain walk: the reason for the accessor.
+        // A plain walk of the chain does not find them, so the accessor is needed.
         assert!(
             e.chain()
                 .find_map(|c| c.downcast_ref::<hplugin::error::FailureArtifacts>())
@@ -16154,8 +16056,9 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn cancellation_is_not_recorded_as_failure() -> anyhow::Result<()> {
-        // A pre-cancelled request bails with CancelledError before doing work;
-        // cancellation is not a target failure and must not be recorded.
+        // A request that is already cancelled returns `CancelledError` before it
+        // does any work. That is not a failure of the target, so it must not be
+        // recorded.
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
         let rs = engine.new_state();
@@ -16187,10 +16090,9 @@ pub(super) mod tests {
             ..Config::for_tests(root.path())
         })?);
         let addr = Addr::new(PkgBuf::from("p"), "t".to_string(), Default::default());
-        // Pre-populate dag with addr→addr already there is overkill; just call result_addr
-        // twice with the same parent set, but result_addr sets parent via with_parent so the
-        // second invocation inside the same parent chain triggers cycle. Simulate by manually
-        // making addr the parent before calling result_addr(addr).
+        // `result_addr` sets the parent of the requests for its deps. A target that is
+        // its own parent is therefore a cycle, so the test sets `addr` as the parent
+        // and then asks for `addr`.
         let rs = engine.new_state().with_parent(addr.clone());
         let result = engine
             .clone()
@@ -16220,9 +16122,9 @@ pub(super) mod tests {
         }
     }
 
-    /// [`engine_with_home`] with an explicit `parallelism`, and targets built
-    /// from the resulting `fan_out` — so a test can size a selection against
-    /// [`Engine::top_level_spawn_limit`] without hardcoding the machine.
+    /// [`engine_with_home`] with an explicit `parallelism`. `targets` gets the
+    /// resulting `fan_out`, so that a test can choose the size of a selection from
+    /// [`Engine::top_level_spawn_limit`], whatever the machine.
     fn engine_with_parallelism(
         parallelism: usize,
         targets: impl FnOnce(usize) -> Vec<pluginstatictarget::Target>,
@@ -16240,9 +16142,9 @@ pub(super) mod tests {
         Ok((Arc::new(engine), root))
     }
 
-    /// Engine + the `TempDir` backing its `home`/cache. The caller must hold the
-    /// returned `TempDir` alive for the duration of the test so the on-disk cache
-    /// survives across resolves (warm-cache assertions read it back).
+    /// Returns an engine and the `TempDir` that holds its home and cache. The caller
+    /// must keep the `TempDir` until the end of the test, so that a later resolve
+    /// can read the cache on disk.
     fn engine_with_home(
         targets: Vec<pluginstatictarget::Target>,
     ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
@@ -16259,9 +16161,8 @@ pub(super) mod tests {
         Ok((Arc::new(engine), root))
     }
 
-    /// How many collected events match `pred`. Cache hit/miss assertions want a
-    /// *count*, not an `any` — the bug these tests pin was one event emitted
-    /// twice for one target, which every `any` in the suite happily accepted.
+    /// How many collected events match `pred`. An assertion on cache hits or misses
+    /// needs a count: `any` also accepts an event that is sent twice for one target.
     fn count_kind(events: &[BuildEvent], pred: impl Fn(&BuildEventKind) -> bool) -> usize {
         events.iter().filter(|e| pred(&e.kind)).count()
     }
@@ -16274,8 +16175,8 @@ pub(super) mod tests {
         )
     }
 
-    /// Resolve `addr` with a fresh event-collecting `RequestState`, then drop the
-    /// state (closing the sender) and drain every emitted event.
+    /// Resolves `addr` with a fresh `RequestState` that collects events. Then drops
+    /// the state, which closes the sender, and returns every event.
     async fn resolve_collecting_events(
         engine: &Arc<Engine>,
         addr: &Addr,
@@ -16321,9 +16222,9 @@ pub(super) mod tests {
             )),
             "expected ExecuteStart{{driver:exec, cache:true}}, got {events:?}"
         );
-        // Exactly one: the optimistic probe under the read lock stays silent on a
-        // miss, and only the settled re-check under the write lock emits — a cold
-        // target must not count as two misses in the hit/miss stats.
+        // Exactly one. The first probe, under the read lock, sends no event on a
+        // miss. Only the second check, under the write lock, does. Otherwise a cold
+        // target would count as two misses.
         assert_eq!(
             count_kind(
                 &events,
@@ -16347,7 +16248,7 @@ pub(super) mod tests {
             "expected ResultEnd{{error:None}}, got {events:?}"
         );
 
-        // Server-stamped: every event carries a non-zero wall-clock timestamp.
+        // The engine puts the wall-clock time on every event.
         for e in &events {
             assert!(e.at_unix_ms > 0, "event missing at_unix_ms stamp: {e:?}");
         }
@@ -16356,9 +16257,9 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn single_target_result_addr_announces_max_workers_once() -> anyhow::Result<()> {
-        // Regression: `run` of a single addr calls `result_addr` directly,
-        // bypassing `Engine::result`. The RequestConfig announcement must still fire
-        // (so the TUI paints the worker indicator), and exactly once.
+        // A `run` of one addr calls `result_addr` directly, not `Engine::result`.
+        // `RequestConfig` must still be sent, exactly once. Without it, the TUI does
+        // not show the number of workers.
         let (engine, _home) = engine_with_home(vec![static_target_run("//pkg:a", "true")])?;
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
 
@@ -16381,11 +16282,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// STAGE-18: `announce_request`, called as a request starts, sends its
-    /// `RequestConfig` before anything resolves: the entrypoint lookup `run`
-    /// makes first (a spec and a def, as slow as the provider) sends no
-    /// event of its own, so this is what a client's clock counts from. The
-    /// `result` call's own announcement is then a no-op.
+    /// `announce_request` is called when a request starts, and sends
+    /// `RequestConfig` before anything resolves. A client counts the time from that
+    /// event. `run` first looks up the entrypoint, which needs a spec and a def,
+    /// can be as slow as the provider, and sends no event. The later `result` call
+    /// does not send `RequestConfig` again.
     #[tokio::test]
     async fn announce_request_comes_before_resolution() -> anyhow::Result<()> {
         let (engine, _home) = engine_with_home(vec![static_target_run("//pkg:a", "true")])?;
@@ -16431,7 +16332,7 @@ pub(super) mod tests {
         let (engine, _home) = engine_with_home(vec![static_target_run("//pkg:a", "true")])?;
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
 
-        // First resolve populates the cache (same engine ⇒ same home/cache).
+        // The first resolve fills the cache.
         let (first, _) = resolve_collecting_events(&engine, &addr).await;
         first.expect("first resolve must succeed");
 
@@ -16440,7 +16341,7 @@ pub(super) mod tests {
         second.expect("second resolve must succeed");
 
         // Exactly one: a hit returns from the first probe, so the second probe
-        // never runs — and a warm target must not also count a miss.
+        // never runs. A warm target must not also count as a miss.
         assert_eq!(
             count_kind(
                 &events,
@@ -16470,26 +16371,24 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Two requests racing one cold addr produce **one** miss and **one** hit
-    /// between them — never a target counted as both.
+    /// Two requests that resolve one cold addr at the same time send one miss and
+    /// one hit in total.
     ///
-    /// This is the other half of the double-count bug. Both requests probe under
-    /// the read lock and both miss; one wins the write lock, executes and
-    /// caches, and the loser's re-probe under that same lock hits. When the probe
-    /// itself emitted the miss, the loser reported `Miss` *and* `Hit` for one
-    /// target — inflating the miss count and letting `built + cached` exceed the
-    /// target count. Only the winner's settled miss may be emitted.
+    /// Both requests probe under the read lock, and both miss. One gets the write
+    /// lock first, executes and caches. The other then probes again under the write
+    /// lock and hits. If the first probe sent its miss, the second request would
+    /// report a miss and a hit for one target. The miss count would be too high,
+    /// and `built + cached` could be more than the number of targets.
     ///
-    /// The winner is nondeterministic, but the totals across both streams are
-    /// not: whatever the interleaving (including the degenerate sequential one),
-    /// exactly one execute happens and exactly one of each event.
+    /// Either request can be first, but the totals are always the same: one execute,
+    /// one miss and one hit. That is also true when they run one after the other.
     #[tokio::test]
     async fn concurrent_cold_resolves_emit_one_miss_and_one_hit() -> anyhow::Result<()> {
         let (engine, _home) = engine_with_home(vec![static_target_run("//pkg:a", "true")])?;
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
 
-        // Separate `RequestState`s: the per-request memoizer dedups within a
-        // request, so only distinct requests can reach the lock protocol at all.
+        // Each call has its own `RequestState`. The memoizer of one request joins equal
+        // calls, so only different requests can compete for the locks.
         let (a, b) = tokio::join!(
             resolve_collecting_events(&engine, &addr),
             resolve_collecting_events(&engine, &addr),
@@ -16515,9 +16414,9 @@ pub(super) mod tests {
             "the write lock must let exactly one request execute, got {events:?}"
         );
 
-        // contended_late_hit_counts_once: the per-target outcome follows the same
-        // rule — the winner's request reports one `Miss`, the loser's late re-probe
-        // one `LocalHit`, and neither request reports the target twice.
+        // The outcome per target follows the same rule. The request that executes
+        // reports one `Miss`, the other reports one `LocalHit`, and neither reports
+        // the target twice.
         assert_eq!(
             count_outcome(&events, "//pkg:a", hcore::events::CacheOutcomeKind::Miss),
             1,
@@ -16536,10 +16435,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A `cache = False` target can never hit, so it must not show up in the
-    /// hit/miss stats at all — every consumer (TUI, CI summary, GHA, telemetry)
-    /// folds these events, and counting a target that *cannot* be cached as a
-    /// "miss" misreports cache effectiveness on every run.
+    /// A `cache = False` target can never hit, so it must send no hit and no miss.
+    /// The TUI, the CI summary, GitHub Actions and telemetry all count these
+    /// events. A miss for a target that cannot be cached makes the cache look less
+    /// effective than it is.
     #[tokio::test]
     async fn uncacheable_target_emits_no_cache_hit_or_miss_events() -> anyhow::Result<()> {
         let target = pluginstatictarget::Target {
@@ -16549,8 +16448,8 @@ pub(super) mod tests {
         let (engine, _home) = engine_with_home(vec![target])?;
         let addr = hmodel::htaddr::parse_addr("//pkg:nocache")?;
 
-        // Resolve twice: neither the cold nor the repeat run may emit any
-        // cache hit/miss event for an uncacheable target.
+        // Neither the first nor the second run may send a cache hit or miss for a
+        // target that cannot be cached.
         for pass in ["cold", "repeat"] {
             let (res, events) = resolve_collecting_events(&engine, &addr).await;
             res.unwrap_or_else(|e| panic!("{pass} resolve must succeed: {e:#}"));
@@ -16566,8 +16465,8 @@ pub(super) mod tests {
                 )),
                 "{pass}: uncacheable target must emit no cache events, got {events:?}"
             );
-            // It executes every time, announced with `cache: false` so views can
-            // tell an uncacheable execute from a cache-miss execute.
+            // It executes every time. The event has `cache: false`, so that a view
+            // can tell this execute from one after a cache miss.
             assert!(
                 events.iter().any(|e| matches!(
                     &e.kind,
@@ -16577,10 +16476,9 @@ pub(super) mod tests {
             );
         }
 
-        // `--force` is the other way a resolution becomes uncacheable, and it
-        // shares the same early return today. Pin it separately so splitting
-        // that branch (e.g. teaching force to probe the cache in order to
-        // invalidate it) cannot silently put forced targets back in the stats.
+        // `--force` also makes a resolution uncacheable, through the same early
+        // return. It has its own check, because a change that gives `--force` a
+        // branch of its own could count forced targets as hits or misses.
         let (forced_engine, _forced_home) =
             engine_with_home(vec![static_target_run("//pkg:forced", "true")])?;
         let forced_addr = hmodel::htaddr::parse_addr("//pkg:forced")?;
@@ -16620,8 +16518,7 @@ pub(super) mod tests {
 
     // ─── Per-target cache outcome (`CacheOutcome` / `CacheHitRebuilt`) ───────
 
-    /// Resolve `addr` with `outputs` and `opts` on a fresh event-collecting
-    /// request; the general form of [`resolve_collecting_events`].
+    /// Like [`resolve_collecting_events`], with explicit `outputs` and `opts`.
     async fn resolve_collecting_events_with(
         engine: &Arc<Engine>,
         addr: &Addr,
@@ -16665,9 +16562,9 @@ pub(super) mod tests {
         )
     }
 
-    /// Bash target with two output groups (`a`, `b`) and a slow, deterministic
-    /// build — so two callers asking for different groups of one addr overlap
-    /// in the rebuild, and the rebuild reproduces the recorded hashouts.
+    /// A bash target with two output groups, `a` and `b`. Its build is slow, so two
+    /// callers that ask for different groups overlap in the rebuild. It is
+    /// deterministic, so the rebuild gives the recorded hashouts.
     fn slow_two_group_target(addr: &str) -> pluginstatictarget::Target {
         pluginstatictarget::Target {
             addr: addr.to_string(),
@@ -16681,8 +16578,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Resolve `addr` twice concurrently in ONE request, once per output group,
-    /// and collect the request's events.
+    /// Resolves `addr` twice at the same time in one request, once per output group,
+    /// and collects the events of the request.
     async fn resolve_both_groups_concurrently(
         engine: &Arc<Engine>,
         addr: &Addr,
@@ -16713,16 +16610,16 @@ pub(super) mod tests {
         events
     }
 
-    /// A hit whose blobs prove unreadable is taken back once per addr per
-    /// request, however many output variants of it find the bytes gone — for
-    /// both hit tiers.
+    /// When the blobs of a hit cannot be read, the hit is taken back once per addr
+    /// and request, however many output variants find the bytes gone. This holds
+    /// for a local and for a remote hit.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn gone_blobs_rebuild_once() -> anyhow::Result<()> {
         use hcore::events::{CacheHitKind, CacheOutcomeKind};
         let addr = hmodel::htaddr::parse_addr("//pkg:t")?;
         let targets = || vec![slow_two_group_target("//pkg:t")];
 
-        // ── was: Remote — the remote advertises blobs it cannot serve.
+        // `was: Remote`: the remote has a manifest, but not its blobs.
         {
             let remote = tempdir()?;
             let remote_uri = format!("file://{}", remote.path().display());
@@ -16758,8 +16655,8 @@ pub(super) mod tests {
             assert_eq!(count_rebuilt(&events, CacheHitKind::Local), 0);
         }
 
-        // ── was: Local — a locally-mirrored manifest whose blobs were never
-        // downloaded, and are then evicted from the remote too.
+        // `was: Local`: the manifest was copied to the local cache, but its blobs
+        // were never downloaded, and then the remote loses them too.
         {
             let remote = tempdir()?;
             let remote_uri = format!("file://{}", remote.path().display());
@@ -16769,7 +16666,8 @@ pub(super) mod tests {
             drain_bg(seed_rs).await;
 
             let (engine, _home) = engine_with_remote_bash(targets(), &remote_uri)?;
-            // Hashout only: mirrors the manifest locally, pulls no blob.
+            // Only the hashout is asked for, so the engine copies the manifest to
+            // the local cache and downloads no blob.
             let rs1 = engine.new_state();
             let folded = resolve(&engine, &rs1, &addr, OutputMatcher::None).await?;
             drain_bg(rs1).await;
@@ -16794,8 +16692,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A target that opts out of the remote is still a cacheable target: it
-    /// misses once, and no remote lookup is reported for it.
+    /// A target that does not use the remote is still cacheable: it misses once, and
+    /// no remote lookup is reported for it.
     #[tokio::test]
     async fn remote_disabled_target_misses_once() -> anyhow::Result<()> {
         let remote = tempdir()?;
@@ -16822,8 +16720,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The outcome is settled before the build: a build that then fails still
-    /// had to build, and counts as exactly one miss.
+    /// The outcome is decided before the build. A build that then fails still counts
+    /// as exactly one miss.
     #[tokio::test]
     async fn failed_build_is_one_miss() -> anyhow::Result<()> {
         let (engine, _home) = engine_with_home(vec![static_target_run("//pkg:a", "false")])?;
@@ -16840,8 +16738,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `--force` skips the cache, so a forced run of a warm, cacheable target
-    /// has no outcome — not a hit (it executed), not a miss (it never looked).
+    /// `--force` skips the cache, so a forced run of a cached target has no outcome.
+    /// It is not a hit, because the target ran. It is not a miss, because the engine
+    /// did not look in the cache.
     #[tokio::test]
     async fn forced_run_emits_no_outcome() -> anyhow::Result<()> {
         let (engine, _home) = engine_with_home(vec![static_target_run("//pkg:a", "true")])?;
@@ -16879,7 +16778,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Remote store whose every read errors — a remote that is down.
+    /// A remote store where every read fails, like a remote that is down.
     struct ErroringRemoteBackend;
 
     #[async_trait::async_trait]
@@ -16904,10 +16803,9 @@ pub(super) mod tests {
         }
     }
 
-    /// A remote whose manifest lookup errors does not fail the resolution:
-    /// `fetch_manifest` records the error against the cache's breaker and
-    /// answers "absent", so the target is an ordinary miss — one `Miss`
-    /// outcome, never a hit and never two outcomes.
+    /// When the manifest lookup in a remote fails, the resolution does not fail.
+    /// `fetch_manifest` reports the error to the circuit breaker of the cache and
+    /// answers "absent". The target is then a normal miss, with one `Miss` outcome.
     #[tokio::test]
     async fn remote_probe_error_is_one_miss() -> anyhow::Result<()> {
         let remote = tempdir()?;
@@ -16933,8 +16831,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The outcome is per request: two sequential requests over a warm cache
-    /// each report their own hit.
+    /// The outcome is per request: two requests, one after the other, on a warm
+    /// cache each report a hit.
     #[tokio::test]
     async fn two_requests_each_count() -> anyhow::Result<()> {
         let (engine, _home) = engine_with_home(vec![static_target_run("//pkg:a", "true")])?;
@@ -16959,7 +16857,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The rebuild guard hands the hit tier back exactly once, and never on a
+    /// `take_rebuilt` returns the kind of the hit exactly once, and nothing for a
     /// cell that did not hit.
     #[test]
     fn take_rebuilt_swaps_once() {
@@ -17012,20 +16910,22 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `execute` decides once whether a failed run is a stop, before filling
-    /// its failure slot. A cancel landing after that decision — fail-fast
-    /// reaping another root while this one's slot fills — leaves it a
-    /// failure: `ResultEnd` says so, the request does not remember it as a
-    /// stop, and its failure is recorded. The hook cancels the request
-    /// synchronously on the failed `ExecuteEnd`, which is dispatched after
-    /// the decision and before `ResultEnd`: the race, every time.
+    /// `execute` decides once, before it fills the failure slot, whether a failed run
+    /// was stopped by a cancel. A cancel after that decision leaves the run a
+    /// failure. That happens when fail-fast stops this target for another root while
+    /// its slot fills. `ResultEnd` then reports a failure, the request does not
+    /// remember the target as stopped, and the failure is recorded.
+    ///
+    /// The hook cancels the request during the failed `ExecuteEnd`. The engine
+    /// dispatches that event after the decision and before `ResultEnd`, so the test
+    /// has this order every time.
     #[tokio::test]
     async fn a_failure_execute_kept_stays_one_when_the_request_is_cancelled_after()
     -> anyhow::Result<()> {
         use crate::engine::hook::Hook;
         use hcore::hasync::StdCancellationToken;
 
-        /// Cancels the token it holds on `//pkg:a`'s failed `ExecuteEnd`.
+        /// Cancels its token when it gets the failed `ExecuteEnd` of `//pkg:a`.
         #[derive(Default)]
         struct CancelOnExecuteEnd(std::sync::OnceLock<StdCancellationToken>);
         impl Hook for CancelOnExecuteEnd {
@@ -17125,8 +17025,7 @@ pub(super) mod tests {
             events.push(ev);
         }
 
-        // The matched set streams incrementally (one event per match) and is
-        // followed by a final `complete` marker.
+        // Each match sends one event, and a last event has `complete` set.
         let mut matched: Vec<String> = Vec::new();
         let mut saw_complete = false;
         for e in &events {
@@ -17147,9 +17046,9 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn result_emits_provisional_zero_matched_up_front() -> anyhow::Result<()> {
-        // The matched line is advertised the instant the query starts: the first
-        // Matched event carries an empty set with complete=false (provisional
-        // "~0"), before any match has streamed.
+        // The first `Matched` event is sent when the query starts, before any match.
+        // Its set is empty and `complete` is false, so a client can show "~0" at
+        // once.
         let (engine, _home) = engine_with_home(vec![
             static_target_run("//pkg:a", "true"),
             static_target_run("//pkg:b", "true"),
@@ -17189,8 +17088,8 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn single_addr_result_addr_emits_matched_complete() -> anyhow::Result<()> {
-        // The single-addr entry (run of one addr) goes straight to
-        // `result_addr`, which must announce the set-of-one as complete.
+        // A run of one addr calls `result_addr` directly, which must report a
+        // complete set of one target.
         let (engine, _home) = engine_with_home(vec![static_target_run("//pkg:a", "true")])?;
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
 
@@ -17222,9 +17121,10 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn inner_result_does_not_re_emit_matched() -> anyhow::Result<()> {
-        // Only the first/top-level `result` owns the matched stream. A second
-        // `result` sharing the same request data (the "inner" case) must stay
-        // silent so it can't inflate the matched count or trip `complete`.
+        // Only the first `result` of a request sends `Matched` events. A second one
+        // with the same request data, such as a nested call, must send none.
+        // Otherwise the matched count would be too high, or `complete` would come
+        // too early.
         let (engine, _home) = engine_with_home(vec![
             static_target_run("//pkg:a", "true"),
             static_target_run("//pkg:b", "true"),
@@ -17233,7 +17133,7 @@ pub(super) mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let rs = engine.new_state_with_events(true, Some(tx));
 
-        // First call claims the stream and emits Matched.
+        // The first call sends the `Matched` events.
         engine
             .clone()
             .result(
@@ -17244,10 +17144,10 @@ pub(super) mod tests {
             )
             .await?;
 
-        // Drain everything the first call emitted.
+        // Discard the events of the first call.
         while rx.try_recv().is_ok() {}
 
-        // Second call on the same request data must not emit any Matched event.
+        // The second call has the same request data and must send no `Matched`.
         engine
             .clone()
             .result(
@@ -17273,7 +17173,8 @@ pub(super) mod tests {
     }
 
     // ----------------------------------------------------------------------
-    // Per-addr result-lock self-deadlock regression (mem_locked_result).
+    // A request must not deadlock on its own result lock of an addr
+    // (`mem_locked_result`).
     // ----------------------------------------------------------------------
 
     use crate::engine::driver::targetdef::{CacheConfig, Output};
@@ -17284,23 +17185,22 @@ pub(super) mod tests {
     };
     use async_trait::async_trait;
 
-    /// Raw driver whose `run` produces one cacheable Raw output per `(group,
-    /// name)` in `outputs` and counts executions. Lets the per-addr result-lock
-    /// paths be exercised without spawning a subprocess or writing real files.
+    /// A raw driver that counts its runs. Each run returns one cacheable raw output
+    /// for each `(group, name)` in `outputs`. A test can use it to cover the result
+    /// lock of an addr without a subprocess and without real files.
     struct BlockingDriver {
         exec_count: SArc<AtomicUsize>,
         /// `(output group, artifact name)` pairs this target emits.
         outputs: SArc<Vec<(String, String)>>,
-        /// When set, `run` hands `execute_cache` a sandbox-cleanup job (the way a
-        /// real sandboxing bridge does) whose body records the name of the thread
-        /// it ran on. That name is the only direct evidence of which background
-        /// lane the rmdir was routed to.
+        /// When set, `run` gives `execute_cache` a job that cleans up the sandbox, as
+        /// a driver with a real sandbox does. The job records the name of its
+        /// thread. Only that name shows which background lane ran the cleanup.
         cleanup_thread: Option<SArc<std::sync::OnceLock<String>>>,
-        /// When set, every output is this file as a borrowed `TarPath` instead
-        /// of a raw `hi` — the shape whose storage the content scan decides.
+        /// When set, every output is this file as a borrowed `TarPath`, not a raw
+        /// `hi`. For a `TarPath`, the scan of the content decides how it is stored.
         container: Option<SArc<std::path::PathBuf>>,
-        /// When set, `run` notifies it, waits for its token and returns a bare
-        /// `"cancelled"`, as exec does when the cancel lands after its spawn.
+        /// When set, `run` notifies it, waits for its token and returns an untyped
+        /// `"cancelled"` error, as exec does for a cancel after its spawn.
         bare_cancel: Option<SArc<tokio::sync::Notify>>,
     }
 
@@ -17401,7 +17301,7 @@ pub(super) mod tests {
         }
     }
 
-    /// Provider serving exactly one `TargetSpec` (driven by `blocking`).
+    /// A provider of exactly one `TargetSpec`, whose driver is `blocking`.
     struct OneTargetProvider {
         spec: TargetSpec,
     }
@@ -17459,7 +17359,7 @@ pub(super) mod tests {
         }
     }
 
-    /// [`OneTargetProvider`] whose `get` also answers `meta`.
+    /// Like [`OneTargetProvider`], but its `get` also returns `meta`.
     struct MetaTargetProvider {
         inner: OneTargetProvider,
         meta: Option<SArc<hplugin::provider::TargetMeta>>,
@@ -17533,8 +17433,8 @@ pub(super) mod tests {
         Ok(spec.meta.clone())
     }
 
-    /// The engine memoizes the provider's own `Arc` beside the spec, and a
-    /// target with no meta stays a bare `None`: nothing is allocated for it.
+    /// The engine memoizes the `Arc` of the provider beside the spec. A target with
+    /// no meta stays `None`, so nothing is allocated for it.
     #[tokio::test]
     async fn get_without_meta_allocates_nothing() -> anyhow::Result<()> {
         assert!(spec_meta_of(None).await?.is_none());
@@ -17555,16 +17455,17 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Engine with the `blocking` driver + a single cacheable target `//pkg:a`.
-    /// Holds the cache/lock dirs in the returned `TempDir` (kept alive by caller).
+    /// An engine with the `blocking` driver and one cacheable target, `//pkg:a`. The
+    /// returned `TempDir` holds the cache and lock directories, so the caller must
+    /// keep it.
     fn blocking_engine(
         exec_count: SArc<AtomicUsize>,
     ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir, Addr)> {
         blocking_engine_outputs(exec_count, vec![("main".to_string(), "out".to_string())])
     }
 
-    /// Like [`blocking_engine`] but with a custom set of `(group, name)` outputs,
-    /// for exercising multi-output / partial-cache behavior.
+    /// Like [`blocking_engine`], with explicit `(group, name)` outputs. For tests
+    /// with several outputs or a cache entry that lacks some.
     fn blocking_engine_outputs(
         exec_count: SArc<AtomicUsize>,
         outputs: Vec<(String, String)>,
@@ -17572,18 +17473,16 @@ pub(super) mod tests {
         blocking_engine_full(exec_count, outputs, "a", None, None)
     }
 
-    /// Full form.
-    ///
-    /// `target_name` names the single target under `//pkg`. `cleanup_thread`
-    /// makes the driver hand back a sandbox-cleanup job that records the thread
-    /// it ran on. `wrap_cache` wraps the engine's `LocalCache`, which is how a
-    /// test observes the thread the post-write trim ran on.
-    /// Decorates the engine's `LocalCache` — how a test observes the thread the
-    /// post-write trim ran on.
+    /// Wraps the `LocalCache` of the engine. A test uses it to see which thread runs
+    /// the trim after a cache write.
     type CacheWrapper<'a> = &'a dyn Fn(
         SArc<dyn crate::engine::local_cache::LocalCache>,
     ) -> SArc<dyn crate::engine::local_cache::LocalCache>;
 
+    /// Like [`blocking_engine_outputs`], with more options. `target_name` names the
+    /// one target in `//pkg`. With `cleanup_thread`, the driver returns a job that
+    /// cleans up the sandbox and records its thread. `wrap_cache` wraps the
+    /// `LocalCache` of the engine.
     fn blocking_engine_full(
         exec_count: SArc<AtomicUsize>,
         outputs: Vec<(String, String)>,
@@ -17594,9 +17493,9 @@ pub(super) mod tests {
         let dir = tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
-            // sqlite-direct (no in-memory layer) so `list_target_entries` /
-            // `delete` reflect writes synchronously — the partial-cache test
-            // discovers the hashin and drops a blob by name deterministically.
+            // Without the cache layer in memory, `list_target_entries` and `delete`
+            // see a write at once. The test of a partial cache entry needs that to
+            // find the hashin and delete one blob by name.
             mem_cache: crate::engine::MemCacheOptions {
                 capacity_bytes: 0,
                 ..Default::default()
@@ -17629,12 +17528,11 @@ pub(super) mod tests {
         Ok((Arc::new(engine), dir, addr))
     }
 
-    /// A Ctrl-C that lands while the driver runs is a cancellation, even when
-    /// the driver reports it as an error of its own (exec's bare
-    /// "cancelled"): typed, so the CLI reports an abort, and not recorded as
-    /// the target's failure. Before, only a cancel that landed before the
-    /// spawn came back typed, and `run_json_entries_cancelled` lost the race
-    /// on CI.
+    /// A Ctrl-C while the driver runs is a cancellation, even when the driver returns
+    /// an error of its own, such as the untyped "cancelled" of exec. The engine
+    /// returns a typed error, so the CLI reports an abort, and records no failure of
+    /// the target. If only a cancel before the spawn gave a typed error,
+    /// `run_json_entries_cancelled` would pass or fail depending on timing.
     #[tokio::test]
     async fn a_cancel_during_the_run_is_a_cancellation_whatever_the_driver_says()
     -> anyhow::Result<()> {
@@ -17690,25 +17588,26 @@ pub(super) mod tests {
     }
 
     // ----------------------------------------------------------------------
-    // Declared host paths: the write check (I6, I8) and the stale miss (I4, I5).
+    // Declared host paths: the check when an entry is written, and the miss when a
+    // path of an entry is gone.
     // ----------------------------------------------------------------------
 
-    /// Raw driver whose run declares `paths` as host paths. They are kept raw
-    /// and turned into `HostPath`s inside `run`, so a path of the wrong shape
-    /// fails the run the way it fails a real driver's.
+    /// A raw driver whose run declares `paths` as host paths. `run` converts them to
+    /// `HostPath`, so an invalid path fails the run, as it does for a real driver.
     struct HostPathDriver {
         exec_count: SArc<AtomicUsize>,
         paths: Vec<std::path::PathBuf>,
         cache: CacheConfig,
-        /// Each run's output is `out-<n>`, `n` the run's index, instead of a
-        /// constant: a re-run's `hashout` differs from the entry it replaces.
+        /// The output of each run is `out-<n>`, where `n` is the index of the run,
+        /// not a constant. The `hashout` of a second run then differs from that of
+        /// the entry it replaces.
         vary_hashout: bool,
-        /// `run` creates every declared path before declaring it, the way a
-        /// rebuild brings a collected store path back.
+        /// `run` creates every declared path before it declares it, as a rebuild
+        /// restores a store path that was garbage-collected.
         create: bool,
-        /// Every run after the first also returns a second artifact whose
-        /// container does not exist: the cache write commits `out`'s blob,
-        /// then fails before the manifest.
+        /// Every run after the first also returns a second artifact whose container
+        /// does not exist. The cache write then commits the blob of `out` and fails
+        /// before the manifest.
         broken_rerun: bool,
     }
 
@@ -17820,8 +17719,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Engine whose single target `//pkg:a` is driven by `driver`, over a
-    /// sqlite-direct cache so a test reads back exactly what was written.
+    /// An engine with one target, `//pkg:a`, that `driver` runs. Its cache has no
+    /// layer in memory, so a test reads exactly what was written.
     fn host_path_engine(
         driver: HostPathDriver,
     ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir, Addr)> {
@@ -17845,7 +17744,7 @@ pub(super) mod tests {
         Ok((Arc::new(engine), dir, addr))
     }
 
-    /// One request for `addr`, its result dropped at once.
+    /// Requests `addr` once and drops the result at once.
     async fn run_host_path_target(
         engine: &Arc<Engine>,
         rs: Arc<RequestState>,
@@ -17873,9 +17772,8 @@ pub(super) mod tests {
         p.to_str().expect("utf-8 tempdir").to_owned()
     }
 
-    /// I8's adversarial table, and I6: every refused list fails the run and
-    /// leaves no manifest; every accepted one is stored deduplicated, sorted
-    /// and normalized.
+    /// A list with an invalid host path fails the run and leaves no manifest. An
+    /// accepted list is stored sorted, normalized and without duplicates.
     #[tokio::test]
     async fn host_paths_refused() -> anyhow::Result<()> {
         use std::os::unix::ffi::OsStrExt as _;
@@ -17932,7 +17830,8 @@ pub(super) mod tests {
                 ),
             ),
             (
-                // ENAMETOOLONG on Linux and macOS (NAME_MAX 255): not "does not exist".
+                // Fails with ENAMETOOLONG on Linux and macOS (NAME_MAX is 255), not
+                // because the path does not exist.
                 "unstattable at write",
                 vec![dir.path().join("n".repeat(300))],
                 false,
@@ -18006,7 +17905,7 @@ pub(super) mod tests {
             let manifests = manifests_of(&engine, &addr)?;
             assert_eq!(manifests.len(), 1, "{case}: one entry");
             assert_eq!(manifests[0].host_paths, stored, "{case}");
-            // And the entry is live: a second request hits.
+            // The entry is usable: a second request hits.
             run_host_path_target(&engine, engine.new_state(), &addr).await?;
             assert_eq!(
                 count.load(Ordering::SeqCst),
@@ -18017,9 +17916,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// I4: a declared path the engine cannot stat (`EACCES`, here a parent
-    /// directory with no permissions) fails the target on a warm run rather
-    /// than calling the entry stale and rebuilding it on every run.
+    /// When the engine cannot stat a declared path, a warm run fails the target.
+    /// Here the error is `EACCES`, from a parent directory without permissions. If
+    /// the engine took the entry for stale, it would rebuild it on every run.
     #[tokio::test]
     async fn host_path_stat_error_fails() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
@@ -18030,8 +17929,8 @@ pub(super) mod tests {
             return Ok(());
         }
 
-        /// Gives the locked directory its permissions back before the
-        /// `TempDir` holding it is removed, even when an assertion fails.
+        /// Restores the permissions of the directory before the `TempDir` around it
+        /// is removed, even when an assertion fails.
         struct Unlock(std::path::PathBuf);
         impl Drop for Unlock {
             fn drop(&mut self) {
@@ -18071,14 +17970,14 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Run `fut` with a thread-local subscriber at `info` capturing into the
-    /// returned string. A `#[tokio::test]` runtime is current-thread, so every
-    /// engine task is polled, and logs, on this thread.
+    /// Runs `fut` and returns what it logs at `info`. The subscriber is local to the
+    /// thread. That is enough, because a `#[tokio::test]` runtime polls every engine
+    /// task on this one thread.
     async fn capture_info_logs<F: std::future::Future>(fut: F) -> (F::Output, String) {
         capture_logs(tracing_subscriber::filter::LevelFilter::INFO, fut).await
     }
 
-    /// [`capture_info_logs`], at `level`.
+    /// Like [`capture_info_logs`], at `level`.
     pub(in crate::engine) async fn capture_logs<F: std::future::Future>(
         level: tracing_subscriber::filter::LevelFilter,
         fut: F,
@@ -18101,9 +18000,9 @@ pub(super) mod tests {
         let log = Captured::default();
         let writer = log.clone();
         let out = {
-            // A second live dispatcher keeps tracing from caching a callsite's
-            // interest from whichever dispatcher saw it first, as in
-            // `crates/e2e`'s `capture_logs`.
+            // `tracing` caches the interest of a callsite from the first dispatcher
+            // that sees it. A second live dispatcher prevents that. `capture_logs`
+            // in `crates/e2e` does the same.
             let _second = hcore::blocking::set_default(&tracing_subscriber::registry().into());
             let _guard = hcore::blocking::set_default(
                 &tracing_subscriber::fmt()
@@ -18119,10 +18018,9 @@ pub(super) mod tests {
         (out, text)
     }
 
-    /// I5, Decision 12: a stale entry is a miss with its reason, its re-run
-    /// overwrites it, and a re-run whose `hashout` differs from the entry it
-    /// replaced logs at `info` and emits `StaleOutputChanged`. One whose
-    /// `hashout` is unchanged does neither.
+    /// A stale entry is a miss that reports its reason, and the new run replaces the
+    /// entry. If the `hashout` of the new run differs, the engine logs that at
+    /// `info` and sends `StaleOutputChanged`. If it is the same, it does neither.
     #[tokio::test]
     async fn rerun_hashout_change_logs_info() -> anyhow::Result<()> {
         const CHANGED: &str = "rebuilt a stale cache entry and its output changed";
@@ -18185,17 +18083,18 @@ pub(super) mod tests {
                 "vary_hashout={vary_hashout}: {log}"
             );
 
-            // The re-run overwrote the entry, and its path exists again: a hit.
+            // The second run replaced the entry and its path exists again, so this
+            // is a hit.
             run_host_path_target(&engine, engine.new_state(), &addr).await?;
             assert_eq!(count.load(Ordering::SeqCst), 2, "the rewritten entry hits");
         }
         Ok(())
     }
 
-    /// H5: an "inputs" target that runs again, forced or because a host path is
-    /// gone, and whose output changed warns once that its dependents keep
-    /// their results; nothing says that they rebuild. Unchanged, or in the
-    /// default mode when forced, it says nothing.
+    /// A target with `key_on = "inputs"` can run again, forced or because a host path
+    /// is gone. If its output changed, it warns once that its dependents keep their
+    /// results, and nothing says that they rebuild. It gives no warning when the
+    /// output is the same, or when a target in the default mode is forced.
     #[tokio::test]
     async fn a_hashin_rerun_whose_output_changed_warns() -> anyhow::Result<()> {
         const KEPT: &str = "its dependents keep their results";
@@ -18248,7 +18147,7 @@ pub(super) mod tests {
                 assert!(log.contains("addr=//pkg:a"), "{case}: {log}");
                 assert!(log.contains("changed=output|main"), "{case}: {log}");
                 assert_eq!(log.contains("path="), !forced, "{case}: {log}");
-                // What to do, whoever chose the mode.
+                // The warning says what to do, whoever chose the mode.
                 assert!(
                     log.contains("Run them with `--force`"),
                     "{case}: no next step: {log}"
@@ -18269,9 +18168,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A stale entry another request is still reading (its result held, so a
-    /// riding read on the entry) is rebuilt at once, and that request goes on
-    /// reading the bytes it was given.
+    /// Another request can still read a stale entry: it holds the result, and so a
+    /// read lock on the entry. The engine rebuilds the entry at once, and that
+    /// request continues to read the bytes that it got.
     #[tokio::test]
     async fn a_stale_entry_is_rebuilt_while_it_is_read() -> anyhow::Result<()> {
         let store = tempdir()?;
@@ -18311,9 +18210,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// I5: a stale entry is deleted before its re-run, forced or not. A re-run
-    /// that brings the path back and then fails leaves the entry absent, so the
-    /// next run misses instead of taking the old entry for a hit.
+    /// A stale entry is deleted before its target runs again, forced or not. If that
+    /// run restores the path and then fails, there is no entry, so the next run
+    /// misses. Otherwise the next run would take the old entry for a hit.
     #[tokio::test]
     async fn stale_rerun_failing_after_a_blob_leaves_no_entry() -> anyhow::Result<()> {
         for (force, older, expired) in [
@@ -18330,9 +18229,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `older`: an older heph wrote the revision as well, in a manifest that
-    /// declares no host path. `expired`: the entry is stale for its
-    /// `max_age_local`, and its host path is there all along.
+    /// `older`: an older heph also wrote the revision, in a manifest that declares no
+    /// host path. `expired`: the entry is stale because of its `max_age_local`, and
+    /// its host path never disappears.
     async fn stale_rerun_leaves_no_entry(
         force: bool,
         older: bool,
@@ -18355,8 +18254,8 @@ pub(super) mod tests {
                 Some(hplugin::driver::MaxAgeLocal::from_millis(3_600_000)?);
         }
         let (mut engine, _home, addr) = host_path_engine(driver)?;
-        // The deletes may land in more than one commit. Between two of them a
-        // lookup must still find the manifest that says the entry is stale.
+        // The deletes can be in more than one commit. Between two commits, a lookup
+        // must still find the manifest that says that the entry is stale.
         let cache = engine.local_cache.clone();
         let deleted = SArc::new(AtomicUsize::new(0));
         let hooked =
@@ -18415,15 +18314,15 @@ pub(super) mod tests {
             "the stale manifest is gone and the failed re-run committed none"
         );
 
-        // Absent, not live: the next run misses and runs again.
+        // There is no entry, so the next run misses and runs the target again.
         drop(run_host_path_target(&engine, engine.new_state(), &addr).await);
         assert_eq!(count.load(Ordering::SeqCst), 3, "the next run missed");
         Ok(())
     }
 
-    /// I5: a rebuild elsewhere deletes the stale entry and brings its host path
-    /// back between a lookup's read of the manifest and its look at the path.
-    /// The entry it read is not a hit.
+    /// A lookup reads the manifest of a stale entry and then checks the host path.
+    /// Between the two, a rebuild elsewhere can delete the entry and restore the
+    /// path. The entry that the lookup read must not be a hit.
     #[tokio::test]
     async fn an_entry_deleted_between_its_read_and_its_path_check_is_not_a_hit()
     -> anyhow::Result<()> {
@@ -18460,9 +18359,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A rebuild elsewhere replaces the manifest between a lookup's read of it
-    /// and its look at the host path: the lookup takes the new one, and judges
-    /// it as it would have judged the first.
+    /// A lookup reads a manifest and then checks its host path. If a rebuild
+    /// elsewhere replaces the manifest between the two, the lookup takes the new
+    /// manifest and checks it in the same way as the first.
     #[tokio::test]
     async fn an_entry_replaced_between_its_read_and_its_path_check_is_judged_anew()
     -> anyhow::Result<()> {
@@ -18507,7 +18406,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `--force` replaces an entry nothing can read.
+    /// `--force` replaces an entry whose manifest cannot be read.
     #[tokio::test]
     async fn a_forced_run_replaces_an_unreadable_manifest() -> anyhow::Result<()> {
         use crate::engine::local_cache::MANIFEST_V3;
@@ -18538,21 +18437,18 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// What the target of [`resolve_one_artifact_at_spill`] emits.
+    /// The output of the target of [`resolve_one_artifact_at_spill`].
     enum SpillOutput {
-        /// A container the content scan stores as is (a 2 MiB tar of gzip
-        /// payload): the only kind of blob a consumer can open as a file.
+        /// A 2 MiB tar with gzip content, which the scan of the content stores as it
+        /// is. A consumer can open only this kind of blob as a file.
         Verbatim,
         /// The raw `hi`, which heph packs itself and always compresses.
         Compressed,
     }
 
-    /// Resolve one cacheable target through the **real** production cache stack
-    /// (`Mem(Spill(SQLite, FS))`, mem tier at its default) at the given spill
-    /// threshold, and hand back its single result artifact. Held `TempDir` is
-    /// returned because the cache lives under it.
-    ///
-    /// See [`SpillOutput`] for what the target emits.
+    /// Resolves one cacheable target through the cache layers of production,
+    /// `Mem(Spill(SQLite, FS))`, with the default memory layer and the given spill
+    /// threshold. Returns its one artifact, and the `TempDir` that holds the cache.
     async fn resolve_one_artifact_at_spill(
         spill_threshold_bytes: u64,
         output: SpillOutput,
@@ -18610,20 +18506,18 @@ pub(super) mod tests {
         (Arc::clone(&r.artifacts[0]), dir)
     }
 
-    /// The direct-open fast path, end to end through the real cache stack.
+    /// A consumer can open the blob file of a cached artifact directly, through the
+    /// cache layers of production.
     ///
-    /// Every tier has to answer for a consumer to get anything: the artifact is
-    /// a `GuardedArtifact` over a `CacheArtifact` over `Mem(Spill(SQLite, FS))`,
-    /// and a single tier defaulting to `None` — as all of them did — turns the
-    /// whole path off with nothing failing. The unit tests pin the tiers; this
-    /// pins that they compose, which is the property that was actually broken.
+    /// The artifact is a `GuardedArtifact` over a `CacheArtifact` over
+    /// `Mem(Spill(SQLite, FS))`, and every layer must pass the path on. If one layer
+    /// returns the default `None`, no consumer gets a path and nothing fails. The
+    /// unit tests cover each layer, and this test covers all of them together.
     ///
-    /// The spill threshold is lowered to 64 bytes so the 2 MiB container lands
-    /// in the FS blob store (at the default 8 MiB it would stay in sqlite). The
-    /// mem tier is left at
-    /// its default — it is what production runs, and it is the tier sitting on
-    /// top of the answer. The container is one stored verbatim: a compressed
-    /// blob has no file of decoded bytes to hand out (see the test below).
+    /// The spill threshold is 64 bytes, so that the 2 MiB container goes to the blob
+    /// store on disk. With the default of 8 MiB it would stay in SQLite. The memory
+    /// layer has its default size, as in production. The container is stored as it
+    /// is, because a compressed blob has no file with the decoded bytes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cached_artifact_exposes_its_blob_file_for_direct_open() {
         let (artifact, _dir) = resolve_one_artifact_at_spill(64, SpillOutput::Verbatim).await;
@@ -18634,8 +18528,7 @@ pub(super) mod tests {
         let via_path = std::fs::read(&path).expect("open the cache blob directly");
         assert!(!via_path.is_empty(), "the path must name the real blob");
 
-        // Same bytes either way — the fast path is a different route to the
-        // artifact, not a different artifact.
+        // The file and the stream must give the same bytes.
         let mut via_stream = Vec::new();
         std::io::Read::read_to_end(&mut artifact.reader().expect("reader"), &mut via_stream)
             .expect("stream the artifact");
@@ -18645,11 +18538,9 @@ pub(super) mod tests {
         );
     }
 
-    /// The other half of the direct-open contract: a compressed blob reports
-    /// no file even when it is spilled to one, because that file holds zstd
-    /// bytes, not the artifact — a consumer that opened it would read garbage
-    /// as a tar. It must still stream the decoded artifact, and its seekable
-    /// reader serves the decoded tar too.
+    /// A compressed blob reports no file, even when it is spilled to one. That file
+    /// holds zstd bytes, so a consumer that opens it as a tar reads garbage. The
+    /// stream and the seekable reader must both still give the decoded tar.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_compressed_cached_artifact_reports_no_file_and_streams_decoded() {
         let (artifact, _dir) = resolve_one_artifact_at_spill(1, SpillOutput::Compressed).await;
@@ -18677,16 +18568,15 @@ pub(super) mod tests {
         assert_eq!(index.entry_paths(), entries, "the index sees the same tar");
     }
 
-    /// The property that makes handing out a bare `PathBuf` safe at all: an fd
-    /// opened from it keeps serving the bytes it was opened on, even after the
-    /// same cache key is rewritten underneath it.
+    /// A file descriptor opened from the path keeps reading the same bytes, even when
+    /// the same cache key is written again. Without that, the cache could not safely
+    /// return a plain `PathBuf`: a consumer could read a mix of two revisions.
     ///
-    /// This is the half of the safety argument that is not about locking.
-    /// `AtomicFileWriter` finishes by `rename`ing over the destination, so a
-    /// rewrite (a lazy remote-cache pull, a rebuild) swaps the *inode* the path
-    /// names while an already-open fd keeps the old one alive — POSIX unlink
-    /// semantics, identical on all three supported targets. Without that, a
-    /// consumer that opened the file could observe a torn mix of two revisions.
+    /// This does not depend on locks. `AtomicFileWriter` ends with a `rename` over
+    /// the destination. A new write, such as a lazy pull from the remote cache or a
+    /// rebuild, therefore gives the path another inode. A descriptor that is already
+    /// open keeps the old inode, by the POSIX rules for unlink, on all three
+    /// supported targets.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_fd_opened_from_the_path_survives_the_blob_being_rewritten() {
         let (artifact, _dir) = resolve_one_artifact_at_spill(64, SpillOutput::Verbatim).await;
@@ -18695,7 +18585,7 @@ pub(super) mod tests {
         let mut fd = std::fs::File::open(&path).expect("open before the rewrite");
         let original = std::fs::read(&path).expect("read blob");
 
-        // Replace the blob the way the cache does — write a sibling, rename over.
+        // Replace the blob as the cache does: write a file beside it, then rename.
         let tmp = path.with_extension("rewrite");
         std::fs::write(&tmp, b"a completely different revision").expect("write");
         std::fs::rename(&tmp, &path).expect("rename over the live blob");
@@ -18713,20 +18603,19 @@ pub(super) mod tests {
         );
     }
 
-    /// The shape ~every production artifact actually has, which the test above
-    /// does not cover: at the **default** spill threshold a small artifact is a
-    /// sqlite row with no file anywhere, so the honest answer is `None` and the
-    /// consumer must fall back to the byte stream.
+    /// At the default spill threshold, a small artifact is a row in SQLite and has no
+    /// file. The cache must then return `None`, and the consumer reads the stream.
+    /// Almost every artifact in production is like this.
     ///
-    /// This is the direction that turns a working read into a hard error if it
-    /// regresses — a consumer opens what it is handed and never falls back — and
-    /// it is exactly what a well-meaning "optimization" in the mem tier (answer
-    /// from residency!) would break, with every other test in this area still
-    /// green. `_golist`, the only artifact plugin-go reads across the seam, takes
-    /// this branch and never the one above.
+    /// A wrong path here is a hard error, because a consumer opens the path that it
+    /// gets and does not fall back to the stream. A memory layer that returns a path
+    /// for every blob it holds would cause that, and no other test here would fail.
+    /// `_golist`, the only artifact that plugin-go reads from the host, is small and
+    /// takes this path.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_small_cached_artifact_reports_no_file_and_still_streams() {
-        // Verbatim, so the only reason there is no file is the threshold.
+        // The output is stored as it is, so only the threshold can be the reason that
+        // there is no file.
         let (artifact, _dir) = resolve_one_artifact_at_spill(
             crate::engine::config::DEFAULT_SPILL_THRESHOLD_BYTES,
             SpillOutput::Verbatim,
@@ -18747,18 +18636,17 @@ pub(super) mod tests {
         );
     }
 
-    /// P6.2: each background job class must reach its own lane.
+    /// Each kind of background job must run on its own lane.
     ///
-    /// The two `Lane::` literals — the sandbox rmdir in `execute_cache`'s
-    /// `defer!` and the batched post-write trim in `DeferredTrims::drop` — are the
-    /// whole of the routing decision, and every other lane test drives `enqueue`
-    /// with a lane the test itself supplies. Swap those two literals and the lanes
-    /// invert while the rest of the suite stays green.
+    /// Two `Lane::` literals decide that: one for the removal of the sandbox, in the
+    /// `defer!` of `execute_cache`, and one for the trims after cache writes, in
+    /// `DeferredTrims::drop`. Every other lane test gives `enqueue` a lane of its
+    /// own, so only this test fails when the two literals are swapped.
     ///
-    /// Asserted on the *thread each job actually ran on*, not on the argument
-    /// passed to `enqueue`, so a `sender()` that ignored its lane would fail here
-    /// too. `Thread::name` reports the requested name on every supported target
-    /// (Linux's 16-byte `PR_SET_NAME` truncation affects `/proc`, not this).
+    /// The test checks the thread that each job ran on, not the argument of
+    /// `enqueue`, so it also fails when `sender()` ignores the lane. `Thread::name`
+    /// returns the full name on every supported target. Linux cuts a thread name to
+    /// 16 bytes (`PR_SET_NAME`), but only in `/proc`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn each_background_job_class_runs_on_its_own_lane() {
         use crate::engine::local_cache_test_double::ForwardingCache;
@@ -18773,11 +18661,10 @@ pub(super) mod tests {
             "p62_lane_routing",
             Some(SArc::clone(&rmdir_thread)),
             Some(&|inner| {
-                // Records the thread of the first `list_target_entries` call.
-                // In this test that call can only come from
-                // `try_trim_after_write`, which starts with an unlocked
-                // revision count — so it is reached whether or not the trim
-                // goes on to take the write lock.
+                // Records the thread of the first `list_target_entries` call. In
+                // this test, only `try_trim_after_write` makes that call. It first
+                // counts the revisions without a lock, so it makes the call whether
+                // or not it then takes the write lock.
                 SArc::new(ForwardingCache::new(inner).on_list_target_entries({
                     let wrap_trim = SArc::clone(&wrap_trim);
                     move |_| {
@@ -18808,17 +18695,16 @@ pub(super) mod tests {
             .expect("cold build resolves");
         assert_eq!(exec_count.load(Ordering::SeqCst), 1, "target executed once");
 
-        // The trim is only *submitted* when the request state drops, so it cannot
-        // have run yet. This is the deferral the lane split has to compose with —
-        // if it ever regresses to running inline, the assertion below would be
-        // measuring the calling thread instead of a lane.
+        // The trim is submitted only when the request state drops, so it cannot have
+        // run yet. If the trim ran inline, the assertion below would check the
+        // calling thread and not a lane.
         assert!(
             trim_thread.get().is_none(),
             "post-write trim must not run before the request state drops"
         );
 
-        // Releases the request, which submits the trim batch, then waits for both
-        // lanes to drain through the counter they share.
+        // Drops the request, which submits the trims. Then waits until the counter
+        // that both lanes share is zero.
         drain_bg(rs).await;
 
         assert_eq!(
@@ -18835,14 +18721,14 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn same_addr_two_output_variants_resolve_concurrently_completes() {
-        // Reproduction. Two distinct `mem_result` cells for one addr — `All` and
-        // `Exact["main"]` — both keep the produced artifact and so both hold a
-        // riding read. On a cold cache the shared (memoized) meta wakes both at
-        // once; both take coexisting shared reads, both miss, both then contend
-        // the exclusive per-addr write. Pre-fix, the write-waiter blocks forever
-        // on the sibling's riding read (single-process self-deadlock). Post-fix,
-        // the addr-keyed `mem_locked_result` single-flight hands both callers one
-        // shared read, so they complete.
+        // `All` and `Exact["main"]` give two `mem_result` cells for one addr. Both
+        // keep the artifact, so both hold a read lock with their result.
+        //
+        // On a cold cache, the shared meta wakes both at once. Without
+        // `mem_locked_result`, both take a read lock, both miss, and both then want
+        // the write lock of the addr. The one that waits for it blocks forever on
+        // the read lock of the other, in the same process. `mem_locked_result` has
+        // the addr as its key and gives both callers one shared read lock.
         let exec_count = SArc::new(AtomicUsize::new(0));
         let (engine, _dir, addr) = blocking_engine(SArc::clone(&exec_count)).expect("engine");
         let rs = engine.new_state();
@@ -18886,11 +18772,10 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn distinct_requests_same_addr_share_cache_and_complete() {
-        // The single-flight is per-`RequestStateData`: two separate requests get
-        // separate `mem_locked_result` cells and still go through the real flock.
-        // That's legitimate cross-request serialization (not the self-deadlock):
-        // both complete, and the second hits the shared on-disk cache (keyed by
-        // hashin), so execute runs exactly once across the two requests.
+        // Each `RequestStateData` has its own `mem_locked_result`, so two requests get
+        // separate cells and use the real file lock. One waits for the other, which
+        // is correct and not a deadlock. The second request hits the cache on disk,
+        // whose key is the hashin, so the target runs exactly once.
         let exec_count = SArc::new(AtomicUsize::new(0));
         let (engine, _dir, addr) = blocking_engine(SArc::clone(&exec_count)).expect("engine");
 
@@ -18926,11 +18811,10 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn zero_output_cacheable_target_hits_cache_on_second_run() {
-        // Regression: a cacheable target that produces NO artifacts (a gate/check
-        // like `go_lint_gate` / `go_format_check`) must still write a manifest so
-        // a later run is a cache hit. Pre-fix, `execute_and_cache_inner` skipped
-        // `cache_locally` whenever there was nothing to store, so no manifest was
-        // ever written and every run re-executed ("0 cached").
+        // A cacheable target without artifacts, such as the checks `go_lint_gate` and
+        // `go_format_check`, must still write a manifest. If
+        // `execute_and_cache_inner` skipped `cache_locally` when there is nothing to
+        // store, there would be no manifest and the target would run every time.
         let exec_count = SArc::new(AtomicUsize::new(0));
         let (engine, _dir, addr) =
             blocking_engine_outputs(SArc::clone(&exec_count), vec![]).expect("engine");
@@ -18967,13 +18851,12 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cache_hit_pulls_only_requested_output_not_every_group() {
-        // Lazy-pull invariant: requesting one output group must NOT require the
-        // other groups' blobs to be present. A target with two outputs (`main`,
-        // `extra`) is built once; we then delete `extra`'s blob locally (the
-        // manifest stays — modelling a partial/remote cache that only pulled
-        // `main`). A fresh request for just `main` must hit the cache and return
-        // it WITHOUT re-executing. The earlier all-outputs resolution would have
-        // missed here (every group's blob required present) and re-run execute.
+        // A request for one output group must not need the blobs of the other groups.
+        //
+        // The test builds a target with the outputs `main` and `extra`, then deletes
+        // the blob of `extra` and keeps the manifest. A cache that pulled only `main`
+        // from the remote looks the same. A new request for `main` must hit and must
+        // not run the target again.
         let exec_count = SArc::new(AtomicUsize::new(0));
         let (engine, _dir, addr) = blocking_engine_outputs(
             SArc::clone(&exec_count),
@@ -18984,7 +18867,7 @@ pub(super) mod tests {
         )
         .expect("engine");
 
-        // Build everything once (both blobs + manifest now cached locally).
+        // Build once, so that the local cache holds both blobs and the manifest.
         let built = engine
             .clone()
             .result_addr(
@@ -18998,10 +18881,10 @@ pub(super) mod tests {
         assert_eq!(built.artifacts.len(), 2, "All surfaces both output groups");
         assert_eq!(exec_count.load(Ordering::SeqCst), 1);
 
-        // Drop the `extra` group's blob, keeping the manifest (partial cache).
-        // Derive the cache key from `meta` (the input hash — computed from inputs,
-        // no cache read) rather than enumerating the cache: the sqlite writer is
-        // async and a fresh read connection may not yet see the just-written rows.
+        // Delete the blob of `extra` and keep the manifest. The key comes from `meta`,
+        // which computes it from the inputs without a cache read. A list of the cache
+        // entries is not reliable here: the SQLite writer is async, so a new read
+        // connection may not see the new rows yet.
         let hashin = Arc::clone(&engine)
             .meta(engine.new_state(), &addr)
             .await
@@ -19012,7 +18895,7 @@ pub(super) mod tests {
             .delete(&addr, &hashin, "out_extra")
             .expect("delete extra blob");
 
-        // Request only `main` in a fresh request: must hit, not re-execute.
+        // A new request for `main` only must hit and not run the target.
         let r = engine
             .clone()
             .result_addr(
@@ -19038,19 +18921,18 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cache_hit_reads_manifest_once() {
-        // T1.1: on a full cache hit the manifest must be read + deserialized
-        // EXACTLY ONCE and reused for the per-caller output read. Pre-fix the
-        // presence-probe and the per-caller read each parsed the manifest (two
-        // backend reads per hit); now the probe stashes the parsed manifest on
-        // `LockedResolution` and the caller filters its outputs from it.
+        // On a full cache hit, the manifest must be read and parsed exactly once. The
+        // probe keeps the parsed manifest in `LockedResolution`, and each caller
+        // takes its outputs from there. Without that, every hit reads the manifest
+        // twice: once for the probe and once for the caller.
         use crate::engine::local_cache::is_manifest_name;
         use crate::engine::local_cache_test_double::ForwardingCache;
 
         let dir = tempdir().expect("tempdir");
         let mut engine = Engine::new(Config {
             parallelism: None,
-            // sqlite-direct (no in-memory tier) so every manifest read reaches the
-            // counter instead of being served from an LRU on the second touch.
+            // The cache has no layer in memory, so the counter sees every read of the
+            // manifest. Otherwise an LRU would serve the second one.
             mem_cache: crate::engine::MemCacheOptions {
                 capacity_bytes: 0,
                 ..Default::default()
@@ -19062,7 +18944,7 @@ pub(super) mod tests {
         engine.local_cache =
             SArc::new(ForwardingCache::new(engine.local_cache.clone()).on_reader({
                 let manifest_reads = SArc::clone(&manifest_reads);
-                // Every manifest name, misses included: a hit on a v2 revision
+                // Counts every manifest name, and misses too: a hit on a v2 revision
                 // must not also probe for a v1 manifest.
                 move |_, _, name| {
                     if is_manifest_name(name) {
@@ -19095,8 +18977,8 @@ pub(super) mod tests {
             .expect("provider");
         let engine = Arc::new(engine);
 
-        // Cold build: writes the manifest + blob. (Miss path reads happen here;
-        // we only assert on the subsequent hit.)
+        // The cold build writes the manifest and the blob. A miss reads manifests too,
+        // so the test checks only the count of the later hit.
         let cold_rs = engine.new_state();
         engine
             .clone()
@@ -19114,16 +18996,15 @@ pub(super) mod tests {
             "cold build executes once"
         );
 
-        // The cold build's cache write records a fire-and-forget history-trim GC
-        // on the background lane (see `try_trim_after_write`), which itself reads
-        // the manifest. Drain it before resetting the counter so that lagging read
-        // is never attributed to the hit below — otherwise the count races to 2.
-        // The trim is only *submitted* when the request state drops, and holds a
-        // background slot until then, so the request goes first.
+        // The cache write of the cold build queues a trim of old revisions in the
+        // background (`try_trim_after_write`), and that trim reads the manifest. The
+        // test waits for it before it resets the counter. Otherwise that read can
+        // count for the hit below, which gives 2. The trim is submitted only when the
+        // request state drops, so the request is dropped first.
         drain_bg(cold_rs).await;
 
-        // Fresh request → full cache hit. The manifest backing read must happen
-        // exactly once for the whole resolution.
+        // A new request is a full cache hit. The whole resolution must read the
+        // manifest exactly once.
         manifest_reads.store(0, Ordering::SeqCst);
         let r = engine
             .clone()
@@ -19150,18 +19031,18 @@ pub(super) mod tests {
 
     // ─── Codegen write-back / fixpoint / frozen ──────────────────────────────
 
-    /// Engine wired with the exec driver AND the `@heph/fs` provider+driver, so
-    /// the `//@heph/introspect:outputs` magic input resolves. Returns the engine
-    /// and the workspace-root `TempDir` (which doubles as the home/cache root).
+    /// Returns an engine with the bash driver and the provider and driver of
+    /// `@heph/fs`, so that the special input `//@heph/introspect:outputs` resolves.
+    /// The `TempDir` is the root of the workspace, and of the home and the cache.
     fn engine_with_home_fs(
         targets: Vec<pluginstatictarget::Target>,
     ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
         engine_with_home_fs_with(targets, |_, _| {})
     }
 
-    /// [`engine_with_home_fs`], with `configure` run over the engine and the
-    /// workspace root before the engine is shared — for a test-only hook that
-    /// needs `&mut Engine`.
+    /// Like [`engine_with_home_fs`], but calls `configure` with the engine and the
+    /// root of the workspace before the engine is shared. For a test hook that needs
+    /// `&mut Engine`.
     fn engine_with_home_fs_with(
         targets: Vec<pluginstatictarget::Target>,
         configure: impl FnOnce(&mut Engine, &std::path::Path),
@@ -19171,10 +19052,10 @@ pub(super) mod tests {
             parallelism: None,
             ..Config::for_tests(root.path())
         })?;
-        // `bash` driver wraps the `run` string into `bash -u -e -c <script>`,
-        // so codegen targets can run real shell. The `@heph/fs` provider+driver
-        // (auto-registered by `Engine::new`) resolves the synthesized
-        // introspect-outputs inputs.
+        // The `bash` driver runs the `run` string as `bash -u -e -c <script>`, so a
+        // codegen target can use a real shell script. `Engine::new` registers the
+        // provider and driver of `@heph/fs`, which resolve the inputs that come from
+        // `//@heph/introspect:outputs`.
         engine.register_managed_driver(|_| {
             Box::new(hplugin_exec::pluginexec::Driver::new_bash().with_host_path())
         })?;
@@ -19184,10 +19065,10 @@ pub(super) mod tests {
         Ok((Arc::new(engine), root))
     }
 
-    /// A codegen target: `out` group `""` over `paths`, the given `codegen` mode
-    /// (`"copy"`/`"in_place"`), depending on the magic introspect-outputs input
-    /// so its declared output paths become `@heph/fs` inputs. Runs under the
-    /// `bash` driver so `run` may be a shell script (cwd = sandbox `ws/<pkg>`).
+    /// A codegen target with `paths` in the output group `""` and the given `codegen`
+    /// mode, `"copy"` or `"in_place"`. It depends on `//@heph/introspect:outputs`, so
+    /// its declared output paths become `@heph/fs` inputs. The `bash` driver runs it,
+    /// so `run` can be a shell script. Its cwd is `ws/<pkg>` in the sandbox.
     fn codegen_run_target(
         addr: &str,
         codegen: &str,
@@ -19216,9 +19097,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Like [`codegen_run_target`] but with extra deps beyond the introspect
-    /// target — used to put a *cacheable* sibling in an in_place target's dep
-    /// closure.
+    /// Like [`codegen_run_target`], with more deps. For a test where an `in_place`
+    /// target depends on a cacheable target of the same package.
     fn codegen_run_target_with_deps(
         addr: &str,
         codegen: &str,
@@ -19233,8 +19113,8 @@ pub(super) mod tests {
         t
     }
 
-    /// Cacheable bash target that takes `deps` and does nothing else. Its `hashin`
-    /// therefore tracks those deps exactly.
+    /// A cacheable bash target that has `deps` and does nothing else, so its `hashin`
+    /// changes exactly when those deps change.
     fn bash_target(addr: &str, deps: &[&str]) -> pluginstatictarget::Target {
         let mut deps_map = HashMap::new();
         deps_map.insert(
@@ -19253,25 +19133,25 @@ pub(super) mod tests {
         }
     }
 
-    /// The invariant behind the fix, on its own: a hash-only request answers
-    /// `HashUnknownError` for a cacheable target it is not already cached for,
-    /// rather than taking the exclusive per-addr lock to build it.
+    /// A hash-only request returns `HashUnknownError` for a cacheable target that is
+    /// not cached. It does not take the gateway of the addr to build it.
     ///
-    /// This is what makes nesting one inside a live resolution safe — the nested
-    /// request shares the engine's single `ResultLock` with its caller but not
-    /// the `mem_locked_result` memoizer that makes per-addr acquisition
-    /// idempotent, so any write acquire is a self-deadlock.
+    /// Only for that reason can a hash-only request run inside another resolution.
+    /// Both use the one `ResultLock` of the engine. They do not share
+    /// `mem_locked_result`, which lets one request take the lock of an addr more than
+    /// once. The gateway is exclusive, so the inner request would wait forever for
+    /// one that the outer request holds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_hash_only_request_refuses_to_build_instead_of_locking() -> anyhow::Result<()> {
-        // `meta` hashes a target from its INPUTS, so the uncached cacheable
-        // target has to be a dep — that is the one a real recompute would build.
+        // `meta` hashes a target from its inputs, so the target that is not cached
+        // must be a dep. That is the one that a normal request would build.
         let (engine, _root) = engine_with_home(vec![
             static_target("//pkg:dep", &[], &[]),
             static_target("//pkg:top", &[], &["//pkg:dep"]),
         ])?;
         let addr = hmodel::htaddr::parse_addr("//pkg:top")?;
 
-        // Nothing is cached yet, so resolving for real would execute `//pkg:dep`.
+        // Nothing is cached yet, so a normal request would run `//pkg:dep`.
         let err = Arc::clone(&engine)
             .meta(
                 engine.new_hash_only_state(addr.clone(), Default::default()),
@@ -19285,8 +19165,8 @@ pub(super) mod tests {
             "expected HashUnknownError, got: {err:#}"
         );
 
-        // And it is not a blanket refusal: once the target IS cached, the same
-        // hash-only request answers from the cache under a shared read.
+        // When the target is cached, the same hash-only request answers from the cache
+        // under a read lock.
         let rs = engine.new_state();
         Arc::clone(&engine)
             .result_addr(
@@ -19310,17 +19190,17 @@ pub(super) mod tests {
 
     /// A hash-only probe that hits the cache must not report that hit.
     ///
-    /// These are nested recomputes (the in_place write-back guard and fixpoint
-    /// re-deriving a `hashin`), not resolutions anyone asked for, and the real
-    /// request wrapping them probes the same addrs itself. They carry no event
-    /// sender, so the TUI and the CI summary never saw them — but hooks are
-    /// dispatched regardless of the sender, so telemetry and the GHA summary
-    /// counted each nested probe as another cache hit.
+    /// The write-back guard and the fixpoint of `in_place` use such a probe to compute
+    /// a `hashin` again. Nobody asked for that resolution, and the request around it
+    /// probes the same addrs itself. The probe has no event sender, so the TUI and
+    /// the CI summary do not see it. Hooks get events without a sender too, so
+    /// telemetry and the GitHub Actions summary would count each probe as one more
+    /// hit.
     #[tokio::test]
     async fn hash_only_probes_do_not_report_cache_hits_to_hooks() -> anyhow::Result<()> {
         use crate::engine::hook::Hook;
 
-        /// Counts `LocalCacheHit` tier events and `CacheOutcome`s separately.
+        /// Counts the `LocalCacheHit` and the `CacheOutcome` events separately.
         #[derive(Default)]
         struct HitCounter(
             std::sync::atomic::AtomicUsize,
@@ -19352,9 +19232,9 @@ pub(super) mod tests {
         engine.register_managed_driver(|_| {
             Box::new(hplugin_exec::pluginexec::Driver::new_exec().with_host_path())
         })?;
-        // A dep is what makes the probe run at all: `meta` hashes a target from
-        // its inputs, so it resolves `//pkg:dep` for its `hashout` — and that
-        // resolution is what probes the cache under the hash-only request.
+        // Without a dep there is no probe. `meta` hashes a target from its inputs, so
+        // it resolves `//pkg:dep` for its `hashout`, and that resolution probes the
+        // cache for the hash-only request.
         let provider = pluginstatictarget::Provider::new(vec![
             static_target("//pkg:dep", &[], &[]),
             static_target("//pkg:top", &[], &["//pkg:dep"]),
@@ -19366,8 +19246,8 @@ pub(super) mod tests {
         let addr = hmodel::htaddr::parse_addr("//pkg:top")?;
         let outcomes = || counter.1.load(std::sync::atomic::Ordering::Relaxed);
 
-        // A hash-only probe on a cold engine: whatever it answers (it may well
-        // be "hash unknown"), it settles no target's cache outcome.
+        // On a cold engine, a hash-only probe can fail with an unknown hash. Whatever
+        // it returns, it reports no cache outcome.
         let _ = Arc::clone(&engine)
             .meta(
                 engine.new_hash_only_state(addr.clone(), Default::default()),
@@ -19380,7 +19260,7 @@ pub(super) mod tests {
             "a cold hash-only probe must not report a cache outcome"
         );
 
-        // Warm the cache; the cold run reports no hit.
+        // Fill the cache. The cold run reports no hit.
         let rs = engine.new_state();
         Arc::clone(&engine)
             .result_addr(
@@ -19396,7 +19276,7 @@ pub(super) mod tests {
         assert_eq!(hits(), 0, "a cold resolve reports no cache hit");
         assert_eq!(outcomes(), 2, "a cold resolve reports one miss per target");
 
-        // Hash-only probes hit the cache — and stay silent about it.
+        // Hash-only probes hit the cache and do not report it.
         for _ in 0..3 {
             Arc::clone(&engine)
                 .meta(
@@ -19413,7 +19293,7 @@ pub(super) mod tests {
             "hash-only probes must not report cache outcomes"
         );
 
-        // A real warm resolve still does — one per cached target it resolves.
+        // A normal warm resolve reports one hit per cached target that it resolves.
         let rs = engine.new_state();
         Arc::clone(&engine)
             .result_addr(
@@ -19438,20 +19318,19 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// An in_place target whose dep closure contains a **cacheable** target
-    /// hashing the same file it rewrites must not deadlock against itself.
+    /// An `in_place` target can depend on a cacheable target that hashes the same file
+    /// that the `in_place` target rewrites. It must not deadlock with itself.
     ///
-    /// `maybe_store_fixpoint` recomputes the target's `hashin` on a *fresh*
-    /// `RequestState` — deliberately, so the `@heph/fs` inputs re-read the
-    /// just-written tree. But the outer request is still holding a riding **read**
-    /// guard on every cacheable addr it resolved, including `//pkg:probe`. The
-    /// write-back changed `in.txt`, so on the fresh request `//pkg:probe` hashes
-    /// differently, misses, and asks for the exclusive **write** lock on an addr
-    /// the outer request will not release until this call returns. The fresh
-    /// request also runs on its own uncancelled token, so Ctrl-C cannot break it.
+    /// `maybe_store_fixpoint` computes the `hashin` of the target again on a new
+    /// `RequestState`, so that the `@heph/fs` inputs read the new tree. The outer
+    /// request still holds a read lock on every cacheable addr that it resolved,
+    /// `//pkg:probe` included. The write-back changed `in.txt`, so the new request
+    /// gets another hash for `//pkg:probe` and misses. If it then asked for the write
+    /// lock, it would wait for the outer request, which waits for it. The new request
+    /// has its own token, so Ctrl-C could not end that.
     ///
-    /// `go_lint_fix` is exactly this shape: an in_place fixer over the same files
-    /// its cacheable analyze dep hashes.
+    /// `go_lint_fix` is such a target: it fixes the files that its cacheable analyze
+    /// dep hashes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn in_place_fixpoint_does_not_deadlock_on_a_cacheable_dep_it_rewrote()
     -> anyhow::Result<()> {
@@ -19468,8 +19347,8 @@ pub(super) mod tests {
         ])?;
         let pkg_dir = root.path().join("pkg");
         std::fs::create_dir_all(&pkg_dir)?;
-        // Lowercase and newline-less, so run 1 provably changes the bytes — which
-        // is what moves `//pkg:probe`'s hashin on the fixpoint recompute.
+        // Lowercase and without a newline, so run 1 changes the bytes. That changes
+        // the hashin of `//pkg:probe` when the fixpoint computes it again.
         std::fs::write(pkg_dir.join("in.txt"), b"hello")?;
 
         let addr = hmodel::htaddr::parse_addr("//pkg:fmt")?;
@@ -19489,27 +19368,20 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A write-back-guard failure must land in the failure registry — not just
-    /// the event stream.
+    /// When the write-back guard fails, the failure must be recorded, not only sent as
+    /// an event. Otherwise the TUI lists a failed target, but the run ends with no
+    /// recorded failure and prints nothing. The guard must also leave the tree as it
+    /// is.
     ///
-    /// The bug this pins: a guard failure that showed in the TUI's failed tab
-    /// (events) while the run exited with an empty registry and nothing printed.
+    /// The guard checks only the files that the target is about to overwrite
+    /// ([`Engine::check_in_place_inputs_unchanged`]), so this test edits the
+    /// `in_place` file itself. An edit to the input of a dep does not fail the guard:
+    /// see `a_moved_dependency_no_longer_blocks_the_write_back`.
     ///
-    /// The *trigger* changed with the guard's contract. It used to mutate a
-    /// cacheable **dependency's** input mid-run, which made the guard's whole-
-    /// `hashin` recompute fail with a `HashUnknownError` marker in its chain —
-    /// a marker `classify_failure` deliberately never records. The guard now
-    /// asks only about the files it is about to overwrite
-    /// ([`Engine::check_in_place_inputs_unchanged`]), so a moved *dep* no longer
-    /// fails it at all — see
-    /// `a_moved_dependency_no_longer_blocks_the_write_back`, which pins that
-    /// deliberate narrowing. So this mutates the in_place file itself, which is
-    /// what the guard is for, and still asserts the two things that were broken:
-    /// the failure is recorded, and the tree is not touched.
-    ///
-    /// The marker route is no longer reachable from here — the guard resolves
-    /// only cache-off `@heph/fs` targets now, and those never miss at a hash —
-    /// but the seal is kept in the guard as defence, not decoration.
+    /// `classify_failure` never records an error that has `HashUnknownError` in its
+    /// chain. The guard cannot get one here, because it resolves only `@heph/fs`
+    /// targets, which are not cached and always have a hash. The guard still removes
+    /// that marker, in case it ever gets one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn in_place_guard_failure_is_recorded_not_just_evented() -> anyhow::Result<()> {
         let escape = tempdir()?;
@@ -19517,7 +19389,7 @@ pub(super) mod tests {
         let release = escape.path().join("release");
         let src = hbuiltins::pluginfs::file_addr("pkg/other.txt").format();
         let (engine, root) = engine_with_home_fs(vec![
-            // Cacheable dep hashing a file the test mutates mid-run.
+            // A cacheable dep that hashes the file which the test edits during the run.
             bash_target("//pkg:probe", &[&src]),
             codegen_run_target_with_deps(
                 "//pkg:fmt",
@@ -19545,9 +19417,9 @@ pub(super) mod tests {
                 .await
         }));
 
-        // The run is provably in flight; move the very file the target is about
-        // to overwrite, then let it finish. The guard re-reads that file and
-        // sees a hash the run never transformed.
+        // Wait until the run has started, edit the file that the target is about to
+        // overwrite, then let the run finish. The guard reads that file again and
+        // finds content that the run did not process.
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !started.exists() {
             assert!(std::time::Instant::now() < deadline, "run never started");
@@ -19578,19 +19450,17 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A moved **dependency** no longer blocks an in_place write-back.
+    /// A dep that changes during the run does not block an `in_place` write-back.
     ///
-    /// This is the one behaviour the narrowed guard gives up, and it is given up
-    /// on purpose, so it is pinned rather than left to be rediscovered. The guard
-    /// protects the files a target is about to *overwrite*; a target does not
-    /// overwrite its dependency. A dep that moved mid-run makes this target's
-    /// output stale, which the next run recomputes — it does not destroy
-    /// anything, which is what the guard is for.
+    /// This is a deliberate limit of the guard. It protects the files that a target
+    /// is about to overwrite, and a target does not overwrite its dep. When a dep
+    /// changes during the run, the output is stale and the next run computes it
+    /// again. Nothing is lost.
     ///
-    /// The old whole-`hashin` recompute failed here, and paid for that by
-    /// re-resolving the target's entire transitive closure under a fresh request
-    /// on *every* in_place target of *every* run, cache hits included: 45.5s
-    /// against 8.8s on a fully cached 2000-package run.
+    /// To find such a change, the guard would have to compute the whole `hashin`
+    /// again. That resolves every transitive dep in a new request, for every
+    /// `in_place` target of every run, cache hits included. On a fully cached run of
+    /// 2000 packages, that takes 45.5s instead of 8.8s.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_moved_dependency_no_longer_blocks_the_write_back() -> anyhow::Result<()> {
         let escape = tempdir()?;
@@ -19630,7 +19500,7 @@ pub(super) mod tests {
             assert!(std::time::Instant::now() < deadline, "run never started");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // The dep's input moves — NOT the file being overwritten.
+        // Edit the input of the dep, not the file that the target overwrites.
         std::fs::write(pkg_dir.join("other.txt"), b"v2")?;
         std::fs::write(&release, b"go")?;
 
@@ -19647,15 +19517,16 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// in_place does NOT restrict outputs to pre-existing inputs: a run that
-    /// creates a net-new file matching its output glob succeeds and the file is
-    /// written back to the tree. (The mode distinction is `copy` = generated /
-    /// gitignored / glob-excluded vs `in_place` = committed / globbable — not
-    /// "may only touch existing files".)
+    /// An `in_place` target can create new files. When a run creates a file that
+    /// matches its output glob, the run succeeds and the file is written to the tree.
+    ///
+    /// The codegen modes differ in something else. The files of `copy` are generated,
+    /// in `.gitignore` and left out of globs. The files of `in_place` are committed,
+    /// and globs find them.
     #[tokio::test]
     async fn in_place_allows_net_new_files() -> anyhow::Result<()> {
-        // out glob `pkg/*.txt`; nothing on disk → empty input set. The run script
-        // (cwd = ws_dir/pkg) creates `created.txt`, a net-new output file.
+        // The output glob is `pkg/*.txt` and no such file exists, so there are no
+        // inputs. The script runs in `pkg` and creates `created.txt`.
         let (engine, root) = engine_with_home_fs(vec![codegen_run_target(
             "//pkg:gen",
             "in_place",
@@ -19674,10 +19545,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The on-disk exec bit is part of the `@heph/fs` (content + exec-bit) input
-    /// hash, so the in_place write-back must apply the generated artifact's `x`
-    /// even when the bytes are unchanged — otherwise a `+x`-only change never
-    /// lands on disk and the recomputed fixpoint key would disagree with what ran.
+    /// `@heph/fs` hashes the content and the exec bit of a file. The `in_place`
+    /// write-back must therefore set the exec bit of the output even when the bytes
+    /// are the same. Otherwise a change of only that bit never reaches the disk, and
+    /// the fixpoint key does not match what ran.
     #[cfg(unix)]
     #[tokio::test]
     async fn write_back_applies_exec_bit_on_unchanged_content() -> anyhow::Result<()> {
@@ -19686,13 +19557,12 @@ pub(super) mod tests {
             "//pkg:mkexec",
             "in_place",
             &["*.sh"],
-            // Rewrite identical bytes, then mark the file executable in the
-            // sandbox. The bytes match what's already on disk, so write-back
-            // takes the unchanged path; only the exec bit differs and must be
-            // reconciled onto the tree.
+            // Write the same bytes, then make the file executable in the sandbox.
+            // Only the exec bit differs from the file on disk, and the write-back
+            // must set it there.
             "printf 'echo hi\\n' > run.sh && chmod +x run.sh",
         )])?;
-        // Seed the exact bytes the run produces, but non-executable.
+        // Write the exact bytes that the run produces, but not executable.
         let pkg_dir = root.path().join("pkg");
         std::fs::create_dir_all(&pkg_dir)?;
         let script = pkg_dir.join("run.sh");
@@ -19711,14 +19581,14 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The hash the fixpoint check expects for a written path folds the exec
-    /// bit the write-back set, not only the bytes: a transform that rewrites a
-    /// script and marks it executable keeps its fixpoint.
+    /// For a written path, the fixpoint check expects a hash of the bytes and of the
+    /// exec bit that the write-back set. A transform that rewrites a script and makes
+    /// it executable therefore keeps its fixpoint.
     ///
-    /// The content changes too, and with it the size, on purpose: `@heph/fs`
-    /// revalidates a file by `(size, mtime)`, so a chmod-only write would be
-    /// re-read from the walker's cache with the old bit, the recompute would
-    /// land on the primary key, and the check under test would never run.
+    /// The content and its size change too, on purpose. `@heph/fs` detects a changed
+    /// file by `(size, mtime)`. After a chmod alone, the cache of the walker would
+    /// return the old bit, the new key would equal the primary key, and the check
+    /// would never run.
     #[cfg(unix)]
     #[tokio::test]
     async fn fixpoint_folds_the_exec_bit_the_write_back_set() -> anyhow::Result<()> {
@@ -19746,8 +19616,8 @@ pub(super) mod tests {
             "write-back must set the exec bit (mode {mode:o})"
         );
 
-        // The tree no longer hashes to the primary key, so only a stored
-        // fixpoint can make this run a hit.
+        // The hash of the tree is not the primary key, so only a stored fixpoint can
+        // make this run a hit.
         let (second, ev2) = resolve_collecting_events(&engine, &addr).await;
         second?;
         assert_eq!(
@@ -19758,35 +19628,30 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The headline guarantee: re-running an idempotent in_place transform over
-    /// the already-transformed tree is a no-op cache hit (no re-execution).
+    /// When an idempotent `in_place` transform runs again over its own output, that is
+    /// a cache hit and the target does not run.
     ///
-    /// Run 1 normalizes a lowercase, newline-less source into uppercase-with-
-    /// trailing-newline, writes it back, and registers a fixpoint cache revision
-    /// keyed on the post-write-back tree state. Run 2 reads the now-normalized
-    /// tree and must HIT the cache — the `fmt` target emits no `ExecuteStart`.
-    /// (The `@heph/fs` *inputs* are still re-read each run, so we assert
-    /// specifically that the `fmt` target did not execute.)
+    /// Run 1 changes `hello` to `HELLO\n`, writes it to the tree, and stores a
+    /// fixpoint: a cache revision whose key comes from the tree after the write-back.
+    /// Run 2 reads that tree and must hit, so `fmt` sends no `ExecuteStart`. The
+    /// `@heph/fs` inputs are read again in each run, so the test checks only `fmt`.
     ///
-    /// The transform changes the file CONTENT on run 1 (`hello` → `HELLO\n`), so
-    /// the fixpoint key provably differs from the primary key — `@heph/fs` hashes
-    /// by (content, exec-bit), and the changed bytes alone separate the two keys.
-    /// This makes the stored fixpoint revision observable (≥ 2 cache revisions).
+    /// `@heph/fs` hashes the content and the exec bit. Run 1 changes the content, so
+    /// the fixpoint key differs from the primary key.
     #[tokio::test]
     async fn fixpoint_hit() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs(vec![codegen_run_target(
             "//pkg:fmt",
             "in_place",
-            // Package-relative; stored as `FilePath(pkg/in.txt)`.
+            // Relative to the package. It is stored as `FilePath(pkg/in.txt)`.
             &["in.txt"],
-            // cwd = ws/pkg. Uppercase + ensure exactly one trailing newline. The
-            // command substitution strips trailing newlines, `printf '%s\n'`
-            // re-adds one, so f(f(x)) == f(x); on the FIRST run over a newline-
-            // less lowercase seed it also changes the content.
+            // Makes the text uppercase, with exactly one newline at the end. The
+            // command substitution removes the newlines at the end and
+            // `printf '%s\n'` adds one, so the transform is idempotent.
             "printf '%s\\n' \"$(tr a-z A-Z < in.txt)\" > in.txt.tmp && mv in.txt.tmp in.txt",
         )])?;
-        // Seed a lowercase, newline-less source → run 1 yields "HELLO\n", a
-        // guaranteed content change (case + trailing newline).
+        // The source is lowercase and has no newline, so run 1 changes it to
+        // "HELLO\n".
         let pkg_dir = root.path().join("pkg");
         std::fs::create_dir_all(&pkg_dir)?;
         std::fs::write(pkg_dir.join("in.txt"), b"hello")?;
@@ -19799,7 +19664,7 @@ pub(super) mod tests {
             )
         };
 
-        // Run 1: executes, writes back the normalized file, stores the fixpoint.
+        // Run 1 executes, writes the new file to the tree and stores the fixpoint.
         let (first, ev1) = resolve_collecting_events(&engine, &addr).await;
         first.expect("first resolve must succeed");
         assert!(fmt_executed(&ev1), "first run must execute, got {ev1:?}");
@@ -19808,13 +19673,11 @@ pub(super) mod tests {
             b"HELLO\n",
             "in_place run 1 must transform the tree file"
         );
-        // Run 2: reads the already-transformed tree → fixpoint cache hit.
-        // Because the transform changed the file CONTENT, run 2's hashin (over the
-        // uppercased bytes) can only match the fixpoint revision, never the
-        // primary (which is keyed over the lowercase seed). So "no execute on run
-        // 2" is proof that the fixpoint revision was stored — no need to count
-        // cache entries (the background GC may legitimately reclaim the now-stale
-        // primary once the fixpoint exists).
+        // Run 2 reads the changed tree. Its hashin can match only the fixpoint, because
+        // the key of the primary revision comes from the lowercase source. If run 2
+        // does not execute, the fixpoint was stored. A count of the cache entries
+        // would prove less: the background trim can delete the primary revision when
+        // the fixpoint exists.
         let (second, ev2) = resolve_collecting_events(&engine, &addr).await;
         second.expect("second resolve must succeed");
         assert!(
@@ -19826,33 +19689,35 @@ pub(super) mod tests {
                 .any(|e| matches!(&e.kind, BuildEventKind::LocalCacheHit { addr } if *addr == fmt)),
             "second run must record a local cache hit for fmt, got {ev2:?}"
         );
-        // The tree is unchanged by the no-op second run.
+        // The second run leaves the tree as it is.
         assert_eq!(std::fs::read(pkg_dir.join("in.txt"))?, b"HELLO\n");
         Ok(())
     }
 
-    /// D6: the fixpoint compares each input's keyed record, as the key does.
+    /// The fixpoint check compares what the key holds about each input, and nothing
+    /// else.
     ///
-    /// `//pkg:fmt` (in_place, over `@heph/fs` input `in.txt`) depends on
-    /// `//pkg:dep|x`, a cache-off dep whose groups `x` and `y` copy two files
-    /// from outside the workspace, so the fixpoint's fresh request re-runs it
-    /// and sees an edit landing after the write-back. An edit to the
-    /// unselected `y` moves no key, so the fixpoint still describes the run:
-    /// it is stored, and run 2 hits it, its `@heph/fs` input included (the
-    /// transform changed `in.txt`, so only the fixpoint can be hit). An edit
-    /// to the selected `x` moves the key: the fixpoint is refused and run 2
-    /// executes.
+    /// `//pkg:fmt` is `in_place` over `in.txt` and depends on `//pkg:dep|x`. `dep` is
+    /// not cached, and its groups `x` and `y` copy two files from outside the
+    /// workspace. The new request of the fixpoint therefore runs `dep` again and sees
+    /// an edit that comes after the write-back.
     ///
-    /// And through a named group (D13): `fmt` depends on `//pkg:G|lib`, and an
-    /// edit after the write-back rewrites `G`. Moving `lib`'s member from
-    /// `dep|x` to `dep|y` changes the inputs `fmt` expands, though not its def
-    /// hash (which holds `G|lib` as written): the fixpoint is refused. Adding
-    /// `dep|y` under another name leaves `lib`'s selection as it ran: the
-    /// fixpoint holds.
+    /// - An edit to `y`, which `fmt` does not select, changes no key. The fixpoint is
+    ///   stored and run 2 hits it. The transform changed `in.txt`, so run 2 can hit
+    ///   only the fixpoint.
+    /// - An edit to `x` changes the key. No fixpoint is stored, and run 2 executes.
+    ///
+    /// The same holds when `fmt` depends on `//pkg:G|lib`, a name in a group, and an
+    /// edit after the write-back changes `G`:
+    ///
+    /// - `lib` changes from `dep|x` to `dep|y`. The inputs of `fmt` change, but not
+    ///   its def hash, which holds `G|lib` as written. No fixpoint is stored.
+    /// - `G` gets `dep|y` under another name. `lib` selects the same as before, so the
+    ///   fixpoint is stored.
     #[tokio::test]
     async fn fixpoint_uses_keyed_records() -> anyhow::Result<()> {
-        /// Run `//pkg:fmt` twice, editing `edited` (`x` or `y`) after run 1's
-        /// write-back; the number of times run 2 executed `fmt`.
+        /// Runs `//pkg:fmt` twice, and edits `edited` (`x` or `y`) after the
+        /// write-back of run 1. Returns how many times run 2 executed `fmt`.
         async fn run_2_executions(edited: &str) -> anyhow::Result<usize> {
             let state = tempfile::tempdir()?;
             let (x, y) = (state.path().join("x"), state.path().join("y"));
@@ -19925,11 +19790,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Serves `//pkg:G` and nothing else, from a provider the test swaps.
+    /// Serves only `//pkg:G`, from a provider that the test can replace.
     struct SwappedGroup(SArc<std::sync::Mutex<SArc<pluginstatictarget::Provider>>>);
 
     impl SwappedGroup {
-        /// `G` with `deps` (each name's refs).
+        /// `G` with `deps`: each name and its refs.
         fn group(deps: &[(&str, &[&str])]) -> anyhow::Result<SArc<pluginstatictarget::Provider>> {
             Ok(SArc::new(pluginstatictarget::Provider::new(vec![
                 pluginstatictarget::Target {
@@ -20004,10 +19869,10 @@ pub(super) mod tests {
         }
     }
 
-    /// [`fixpoint_uses_keyed_records`] through `//pkg:G`, named
-    /// `{"lib": ["//pkg:dep|x"]}`: `//pkg:fmt` depends on `//pkg:G|lib`, and
-    /// after run 1's write-back `G` becomes `after`. The number of times run 2
-    /// executed `fmt`.
+    /// The part of [`fixpoint_uses_keyed_records`] with a group. `//pkg:G` starts as
+    /// `{"lib": ["//pkg:dep|x"]}`, and `//pkg:fmt` depends on `//pkg:G|lib`. After the
+    /// write-back of run 1, `G` becomes `after`. Returns how many times run 2 executed
+    /// `fmt`.
     async fn run_2_executions_regrouped(after: &[(&str, &[&str])]) -> anyhow::Result<usize> {
         let dep = pluginstatictarget::Target {
             addr: "//pkg:dep".to_string(),
@@ -20054,23 +19919,23 @@ pub(super) mod tests {
         Ok(executions(&ev2, "//pkg:fmt"))
     }
 
-    /// The transform of [`fixpoint_hit`] over every `*.txt` in the package:
-    /// uppercase, exactly one trailing newline, idempotent.
+    /// The idempotent transform of [`fixpoint_hit`], for every `*.txt` in the package:
+    /// uppercase, with exactly one newline at the end.
     const UPPERCASE_TXT: &str = "for f in *.txt; do \
         printf '%s\\n' \"$(tr a-z A-Z < \"$f\")\" > \"$f.tmp\" && mv \"$f.tmp\" \"$f\"; \
         done";
 
-    /// A hook for [`Engine::set_codegen_written_hook`] that runs `edit` on the
-    /// first write-back only: the next run's write-back (a cache hit still
-    /// reconciles the tree) must not re-apply the edit under test.
+    /// A hook for [`Engine::set_codegen_written_hook`] that runs `edit` only on the
+    /// first write-back. The next run has a write-back too, even on a cache hit, and
+    /// must not make the edit again.
     fn once_after_write_back(
         edit: impl Fn() + Send + Sync + 'static,
     ) -> impl Fn(&Addr) + Send + Sync + 'static {
         on_nth_write_back(1, edit)
     }
 
-    /// A hook that runs `edit` on the `n`th write-back (1-based) and on no
-    /// other: for an edit that must land in a later run's window.
+    /// A hook that runs `edit` only on write-back number `n`, counted from 1. For an
+    /// edit that must come after the write-back of a later run.
     fn on_nth_write_back(
         n: usize,
         edit: impl Fn() + Send + Sync + 'static,
@@ -20083,12 +19948,12 @@ pub(super) mod tests {
         }
     }
 
-    /// A file that appears under an in_place target's input glob after the
-    /// write-back guard ran and before the fixpoint recompute re-read the tree
-    /// is folded into the recomputed key, although the revision stored under
-    /// that key never processed it. Stored, every later run would hit it and
-    /// never format the new file (#544). So no fixpoint is stored: the next run
-    /// executes, and formats it.
+    /// A new file can match the input glob of an `in_place` target after the write-back
+    /// guard ran and before the fixpoint reads the tree again. The new key then
+    /// includes the file, but the run never processed it. With a stored fixpoint,
+    /// every later run would hit and never format the file. So no fixpoint is stored,
+    /// and the next run executes and formats it.
+    /// See https://github.com/hephbuild/heph/issues/544.
     #[tokio::test]
     async fn no_fixpoint_when_an_input_appears_before_the_recompute() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs_with(
@@ -20120,8 +19985,8 @@ pub(super) mod tests {
             "new.txt landed after the write-back, unformatted"
         );
 
-        // The tree now hashes to the key run 1 recomputed. Only a stored
-        // fixpoint could make this run a hit.
+        // The hash of the tree is the key that run 1 computed for its fixpoint. Only a
+        // stored fixpoint could make this run a hit.
         let (second, ev2) = resolve_collecting_events(&engine, &addr).await;
         second?;
         assert_eq!(
@@ -20133,9 +19998,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The fixpoint files the revision the run resolved, not whatever its key
-    /// holds by then: another process taking the manifest away in between
-    /// changes nothing, since the blobs it named are still the run's.
+    /// The fixpoint stores the revision that the run resolved, not what its key holds
+    /// at that moment. If another process deletes the manifest in between, nothing
+    /// changes, because the blobs that it named are still those of the run.
     #[tokio::test]
     async fn the_fixpoint_does_not_read_the_primary_key_again() -> anyhow::Result<()> {
         let removed = SArc::new(AtomicUsize::new(0));
@@ -20189,9 +20054,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `//pkg:fmt` over `pkg/a.txt`, whose first run is over when `between` has
-    /// run between its write-back and its fixpoint copy, with another engine on
-    /// the same home and the key of the revision just written.
+    /// Runs `//pkg:fmt` over `pkg/a.txt` once. Between the write-back and the copy of
+    /// the fixpoint, it calls `between` with another engine on the same home and the
+    /// key of the revision that the run wrote.
     async fn first_fmt_run_with(
         between: impl Fn(&Arc<Engine>, &str) + Send + Sync + 'static,
     ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
@@ -20230,9 +20095,9 @@ pub(super) mod tests {
         hmodel::htaddr::parse_addr("//pkg:fmt").expect("addr")
     }
 
-    /// Another process rebuilds the source key, to other bytes, before the
-    /// fixpoint is copied from it: what is filed is still this run's output, so
-    /// the next run hits it and leaves the tree alone.
+    /// Before the fixpoint is copied, another process rebuilds the entry it is copied
+    /// from, with other bytes. The fixpoint must still hold the output of this run, so
+    /// that the next run hits it and leaves the tree as it is.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_fixpoint_copied_beside_a_rebuild_of_its_source_holds_this_runs_bytes()
     -> anyhow::Result<()> {
@@ -20248,7 +20113,8 @@ pub(super) mod tests {
                 }),
                 hashout: "theirs".to_string(),
             };
-            // The hook is sync, on a runtime's thread.
+            // The hook is sync and runs on a thread of the runtime, so it needs
+            // another thread to block on async code.
             std::thread::scope(|s| {
                 s.spawn(|| {
                     let _gateway = other
@@ -20282,8 +20148,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// While another process builds the target, the fixpoint is neither waited
-    /// for nor written: the run ends, and the next one executes.
+    /// While another process builds the target, the run does not wait to store the
+    /// fixpoint. It ends without one, and the next run executes.
     #[tokio::test(flavor = "multi_thread")]
     async fn no_fixpoint_while_the_target_is_being_built() -> anyhow::Result<()> {
         let building = SArc::new(std::sync::Mutex::new(None));
@@ -20309,12 +20175,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Same window, different edit: a file the write-back left alone (already
-    /// formatted, so its bytes were not rewritten) is edited. The recomputed key
-    /// covers the edit; the revision under it holds the pre-edit bytes. Stored,
-    /// the next run would hit it and its write-back would put those bytes back
-    /// over the edit. So no fixpoint is stored: the next run executes, and
-    /// formats the edit instead of reverting it.
+    /// A file that is already formatted is not written by the write-back. Here it is
+    /// edited before the fixpoint reads the tree again. The new key includes the edit,
+    /// but the revision holds the bytes from before it. With a stored fixpoint, the
+    /// next run would hit, and its write-back would undo the edit. So no fixpoint is
+    /// stored, and the next run executes and formats the edit.
     #[tokio::test]
     async fn no_fixpoint_when_an_unwritten_input_changes_before_the_recompute() -> anyhow::Result<()>
     {
@@ -20335,8 +20200,8 @@ pub(super) mod tests {
         let pkg_dir = root.path().join("pkg");
         std::fs::create_dir_all(&pkg_dir)?;
         std::fs::write(pkg_dir.join("a.txt"), b"hello")?;
-        // Already at the fixpoint: the write-back finds identical bytes and
-        // leaves it alone.
+        // Already formatted, so the write-back finds the same bytes and does not write
+        // it.
         std::fs::write(pkg_dir.join("b.txt"), b"WORLD\n")?;
 
         let addr = hmodel::htaddr::parse_addr("//pkg:fmt")?;
@@ -20365,9 +20230,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The converse: a file the write-back *created* is not an edit from
-    /// outside. The revision holds it, so the recomputed key describes the
-    /// revision and the fixpoint is stored — the next run is a hit.
+    /// A file that the write-back created is not an edit from outside. The revision
+    /// holds it, so the new key describes the revision. The fixpoint is stored, and
+    /// the next run is a hit.
     #[tokio::test]
     async fn fixpoint_covers_a_file_the_write_back_created() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs(vec![codegen_run_target(
@@ -20397,12 +20262,12 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A path the write-back wrote is excused from the before/after comparison
-    /// only for the bytes the write-back put there. Edited after the write
-    /// (`HELLO\n` → `edited`) and before the recompute, its new bytes reach the
-    /// recomputed key while the revision holds `HELLO\n`. Stored, the next run
-    /// would hit it and its write-back would revert the edit. So no fixpoint is
-    /// stored: the next run executes, and formats the edit.
+    /// The fixpoint check allows a path to change only to the bytes that the write-back
+    /// wrote. Here the file is edited from `HELLO\n` to `edited` after the write-back
+    /// and before the fixpoint reads the tree again. The new key includes the edit,
+    /// but the revision holds `HELLO\n`. With a stored fixpoint, the next run would
+    /// hit, and its write-back would undo the edit. So no fixpoint is stored, and the
+    /// next run executes and formats the edit.
     #[tokio::test]
     async fn no_fixpoint_when_a_written_file_is_edited_before_the_recompute() -> anyhow::Result<()>
     {
@@ -20449,9 +20314,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// [`no_fixpoint_when_a_written_file_is_edited_before_the_recompute`] for a
-    /// file the write-back created rather than rewrote: being new to the tree
-    /// excuses its appearance, not whatever bytes it holds by the recompute.
+    /// Like [`no_fixpoint_when_a_written_file_is_edited_before_the_recompute`], for a
+    /// file that the write-back created. The check allows the file to be new, but only
+    /// with the bytes that the write-back wrote.
     #[tokio::test]
     async fn no_fixpoint_when_a_created_file_is_edited_before_the_recompute() -> anyhow::Result<()>
     {
@@ -20490,10 +20355,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// An input file the run read and the write-back left alone is removed
-    /// before the recompute. The recomputed key covers a tree without it; the
-    /// revision holds it. Stored, the next run would hit and its write-back
-    /// would bring the removed file back. So no fixpoint is stored.
+    /// An input file that the write-back did not write is removed before the fixpoint
+    /// reads the tree again. The new key describes a tree without the file, but the
+    /// revision holds it. With a stored fixpoint, the next run would hit, and its
+    /// write-back would restore the removed file. So no fixpoint is stored.
     #[tokio::test]
     async fn no_fixpoint_when_an_input_is_removed_before_the_recompute() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs_with(
@@ -20535,9 +20400,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The `@heph/fs:file` form of the fixpoint: literal output paths become
-    /// one `file()` input each instead of a glob, and the written path is
-    /// still recognised — the next run is a hit.
+    /// Each literal output path becomes a `@heph/fs:file` input, not a glob. The
+    /// fixpoint check must recognise a written path there too, so that the next run is
+    /// a hit.
     #[tokio::test]
     async fn fixpoint_hit_over_file_inputs() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs(vec![codegen_run_target(
@@ -20567,9 +20432,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// [`no_fixpoint_when_an_unwritten_input_changes_before_the_recompute`]
-    /// over `file()` inputs: the already-formatted `b.txt` is edited in the
-    /// window, so no fixpoint is stored and the next run formats the edit.
+    /// Like [`no_fixpoint_when_an_unwritten_input_changes_before_the_recompute`], with
+    /// `file()` inputs. `b.txt` is already formatted and is edited before the fixpoint
+    /// reads the tree again. No fixpoint is stored, and the next run formats the edit.
     #[tokio::test]
     async fn no_fixpoint_when_an_unwritten_file_input_changes_before_the_recompute()
     -> anyhow::Result<()> {
@@ -20609,11 +20474,12 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The write-back on a cache hit stores a fixpoint too, and is held to the
-    /// same check. Run 1 formats `a.txt` and stores its fixpoint; `a.txt` is
-    /// put back, so run 2 hits the primary key and writes `HELLO\n` back; an
-    /// edit to the unwritten `b.txt` lands in that second write-back's window.
-    /// Run 3 must execute rather than hit a key covering the edit.
+    /// The write-back of a cache hit stores a fixpoint too, with the same check.
+    ///
+    /// Run 1 formats `a.txt` and stores its fixpoint. Then the test restores `a.txt`,
+    /// so run 2 hits the primary key and writes `HELLO\n` to the tree. `b.txt`, which
+    /// that write-back does not write, is edited right after it. Run 3 must execute,
+    /// and not hit a key that includes the edit.
     #[tokio::test]
     async fn no_fixpoint_from_a_cache_hit_write_back_when_an_input_changes() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs_with(
@@ -20641,7 +20507,7 @@ pub(super) mod tests {
         assert_eq!(executions(&ev1, "//pkg:fmt"), 1, "{ev1:?}");
         assert_eq!(std::fs::read(pkg_dir.join("a.txt"))?, b"HELLO\n");
 
-        // Back to the tree run 1 read: the primary key.
+        // Restore the tree that run 1 read, whose hash is the primary key.
         std::fs::write(pkg_dir.join("a.txt"), b"hello")?;
         let (second, ev2) = resolve_collecting_events(&engine, &addr).await;
         second?;
@@ -20664,23 +20530,24 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The in_place write-back guard must survive an uncacheable (non-fs)
-    /// dependency in the target's meta chain.
+    /// The `in_place` write-back guard works when the target's meta chain has
+    /// an uncacheable dependency that is not an fs target.
     ///
-    /// The guard re-hashes the target on a fresh hash-only request. #193
-    /// forbade hash-only requests from taking the result lock and answered
-    /// `HashUnknownError` for EVERY non-fs target that would need it — but
-    /// the self-deadlock it closed requires the outer request to be riding a
-    /// read guard on the addr, and uncacheable resolutions hand out no guard
-    /// at all (`LockedResolution { guard: None }`). The blanket raise made
-    /// the guard structurally unable to verify any in_place target whose
-    /// meta chain crosses a cache-off dep — `heph r lint //...` over
-    /// toolchains reached through `//@heph/bin:*` (hostbin is cache-off)
-    /// failed on every already-linted target.
+    /// The guard hashes the target again on a new hash-only request. Such a
+    /// request must not build a cacheable target, and answers `HashUnknownError`
+    /// for it. It may run an uncacheable one: that stores nothing, and its
+    /// resolution holds no read guard (`LockedResolution { guard: None }`), so
+    /// the nested request cannot deadlock with the outer one. If it got the error
+    /// too, the guard would fail for every `in_place` target that reaches a
+    /// cache-off dep: `heph r lint //...` would fail on each already-linted
+    /// target whose toolchain comes from `//@heph/bin:*`.
+    ///
+    /// Why a hash-only request must not build:
+    /// https://github.com/hephbuild/heph/pull/193
     #[tokio::test]
     async fn in_place_write_back_survives_an_uncacheable_dep() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs(vec![
-            // A cache-off, non-fs dependency — the hostbin shape.
+            // A cache-off, non-fs dependency, as a hostbin target is.
             pluginstatictarget::Target {
                 addr: "//pkg:tool".to_string(),
                 driver: "bash".to_string(),
@@ -20715,22 +20582,17 @@ pub(super) mod tests {
             "the in_place transform must have been written back"
         );
 
-        // Second run: already-transformed tree — the cached-hit path runs the
-        // same guard (this is the `r lint //...` on an already-linted repo).
+        // Second run: the tree is already transformed, and the cache-hit path
+        // runs the same guard, as `r lint //...` does on an already-linted repo.
         let (res, _ev) = resolve_collecting_events(&engine, &fmt).await;
         res.with_context(|| "the guard must also pass on the cached re-run")?;
         Ok(())
     }
 
-    /// An `in_place` codegen target reached only as a DEPENDENCY still writes its
-    /// tree back. What a codegen target says the tree should hold does not depend
-    /// on whether the user named it or reached it through something else — the
-    /// same rule `copy` follows (see [`copy_dep_is_written_back_and_stamped`]).
-    ///
-    /// This used to assert the opposite, gated on `is_top`. The gate was never
-    /// justified in its commit, and it made tree state depend on how the run was
-    /// phrased: `heph run //pkg:fmt` formatted, `heph run //pkg:consumer` (which
-    /// depends on fmt) did not.
+    /// An `in_place` target writes to the tree even when it is only a dependency.
+    /// Otherwise the tree would depend on the command: `heph run //pkg:fmt` would
+    /// format the file, but `heph run //pkg:consumer` would not. `copy` follows
+    /// the same rule (see [`copy_dep_is_written_back_and_stamped`]).
     #[tokio::test]
     async fn in_place_dep_is_written_back() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs(vec![
@@ -20740,9 +20602,8 @@ pub(super) mod tests {
                 &["in.txt"],
                 "printf '%s\\n' \"$(tr a-z A-Z < in.txt)\" > in.txt.tmp && mv in.txt.tmp in.txt",
             ),
-            // A consumer that depends on the in_place target but is itself a
-            // plain (non-codegen) target. Uses the `bash` driver registered by
-            // engine_with_home_fs.
+            // A plain (non-codegen) target that depends on the in_place target.
+            // `engine_with_home_fs` registers its `bash` driver.
             pluginstatictarget::Target {
                 addr: "//pkg:consumer".to_string(),
                 driver: "bash".to_string(),
@@ -20769,8 +20630,8 @@ pub(super) mod tests {
             "an in_place target reached as a dependency must write its tree back"
         );
 
-        // And requesting fmt directly is now a no-op on an already-transformed
-        // tree — the fixpoint the dep frame registered, not a re-execution.
+        // The tree is already transformed, so a direct request for fmt changes
+        // nothing. It hits the fixpoint that the dep frame registered.
         let fmt = hmodel::htaddr::parse_addr("//pkg:fmt")?;
         let (res, _ev) = resolve_collecting_events(&engine, &fmt).await;
         res.expect("fmt must resolve");
@@ -20782,12 +20643,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A plain (non-codegen) consumer of a `copy` codegen target. The generated
-    /// file is the copy target's wherever the run reached it from, so building the
-    /// consumer must land it in the tree — stamped — even though the copy target
-    /// is only a dependency. The mirror image of
-    /// [`in_place_dep_is_not_written_back`], which pins the opposite rule for the
-    /// mode that rewrites tracked sources.
+    /// A `copy` codegen target and a plain (non-codegen) consumer of it. Building
+    /// the consumer must write the generated file to the tree and stamp it, even
+    /// though the copy target is only a dependency. [`in_place_dep_is_written_back`]
+    /// tests the same rule for `in_place`.
     fn copy_target_with_consumer() -> Vec<pluginstatictarget::Target> {
         vec![
             codegen_run_target("//pkg:cp", "copy", &["*.gen"], "echo generated > out.gen"),
@@ -20834,10 +20693,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The other way a copy target loses `is_top`: inlined as a transparent group
-    /// member. `heph run //pkg:all` resolves the member with the group as its
-    /// parent, so the member's own frame is not top-level — and its generated file
-    /// must land all the same.
+    /// A copy target that is a member of a transparent group still writes its file
+    /// to the tree. `heph run //pkg:all` resolves the member with the group as its
+    /// parent, so the member's own frame is not top-level.
     #[tokio::test]
     async fn copy_group_member_is_written_back_and_stamped() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs(vec![
@@ -20880,11 +20738,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The reported bug, in its dependency form: the copy target's output path
-    /// already holds an unstamped file (checked in, or generated before the target
-    /// owned it) and the bytes match, so there is nothing to write — only
-    /// provenance to record. It must be recorded anyway, or the file stays visible
-    /// to every glob that walks the package.
+    /// A copy target reached as a dependency claims a file that is already at its
+    /// output path with the same bytes (checked in, or generated before the target
+    /// owned it). There is nothing to write, but the write-back must still record
+    /// the file. Otherwise every glob that walks the package keeps seeing it.
     #[tokio::test]
     async fn copy_dep_stamps_a_preexisting_unstamped_file() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs(copy_target_with_consumer())?;
@@ -20909,17 +20766,16 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `--frozen` follows the write-back: it reports a codegen divergence reached
-    /// through a *dependency*, and still writes nothing.
+    /// `--frozen` reports a codegen divergence in a *dependency*, and writes
+    /// nothing.
     ///
-    /// This is what keeps `--frozen` meaning "this run would not touch the tree".
-    /// Once a dep frame materializes, a frozen check that only looked at top-level
-    /// frames would pass while the real run rewrote the tree underneath it — a CI
-    /// gate that reports clean on a dirty tree.
+    /// `--frozen` means "this run would not touch the tree", and a dependency
+    /// writes to the tree too. A check of only the top-level frames would pass in
+    /// CI on a tree that the real run rewrites.
     ///
-    /// `--frozen` reaches those frames through the request (they resolve with
-    /// `ResultOptions::default()`), which is why the flag is request-scoped rather
-    /// than per-call.
+    /// Dependency frames resolve with `ResultOptions::default()`, so `--frozen`
+    /// reaches them through the request. That is why the flag belongs to the
+    /// request and not to each call.
     #[tokio::test]
     async fn frozen_run_reports_a_dep_codegen_divergence_and_writes_nothing() -> anyhow::Result<()>
     {
@@ -20947,11 +20803,10 @@ pub(super) mod tests {
             }
             Err(e) => e,
         };
-        // Asserted on the rendered chain, not by downcast: the error crossed a
-        // dependency boundary, so `classify_failure` has already wrapped it as a
-        // recorded target failure and `downcast_chain_ref` (which walks only the
-        // memoizer's `SharedAnyhow` links) no longer reaches the typed error. The
-        // sentence is what the user sees either way.
+        // This checks the rendered chain because a downcast cannot reach the typed
+        // error. The error crossed a dependency boundary, where `classify_failure`
+        // wrapped it as a recorded target failure, and `downcast_chain_ref` walks
+        // only the memoizer's `SharedAnyhow` links.
         let rendered = format!("{err:#}");
         assert!(
             rendered.contains("frozen check failed: //pkg:cp"),
@@ -20965,9 +20820,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Multi-file in_place: a glob output covering several files transforms each
-    /// of them, and a re-run over the transformed tree is a no-op cache hit —
-    /// exercising the per-file write-back walk and the multi-file fixpoint.
+    /// An `in_place` target whose glob output covers several files transforms each
+    /// of them. A second run over the transformed tree is a cache hit that changes
+    /// nothing. This covers the per-file write-back walk and the fixpoint of
+    /// several files.
     #[tokio::test]
     async fn fixpoint_hit_multi_file() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs(vec![codegen_run_target(
@@ -21214,9 +21070,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A glob's root is its literal prefix *unescaped*: the write-back may
-    /// remove a directory emptied below `app/[slug]/gen`, never the package
-    /// directory itself nor anything outside it.
+    /// The root of a glob is its literal prefix, unescaped. The write-back may
+    /// remove an empty directory below `app/[slug]/gen`, but never that directory,
+    /// the package directory or anything outside it.
     #[test]
     fn copy_outputs_below_root_of_a_metachar_package_glob() -> anyhow::Result<()> {
         use crate::engine::driver::targetdef::Output;
@@ -21241,11 +21097,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// End-to-end provenance: after a `copy` codegen target writes a net-new
-    /// file, which its write-back records in the codegen index, a subsequent
-    /// `@heph/fs` glob over the same tree EXCLUDES it (so it is never
-    /// double-sourced), while an in_place output, never recorded, stays visible
-    /// to a glob.
+    /// The write-back of a `copy` codegen target records the new file in the
+    /// codegen index, so a later `@heph/fs` glob over the same tree excludes it.
+    /// Otherwise the file would have two sources: the glob and the target. An
+    /// `in_place` output is never recorded, so a glob still sees it.
     #[tokio::test]
     async fn recorded_copy_output_excluded_from_later_glob() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs(vec![
@@ -21296,26 +21151,25 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A net-new `copy` codegen target: after resolve the generated file is
-    /// materialized into the workspace root AND carries the codegen xattr (so a
-    /// later fs glob excludes it). An in_place target's re-emitted file exists
-    /// but is NOT stamped.
+    /// A new file from a `copy` codegen target is written to the workspace root
+    /// and carries the codegen xattr, which an older heph reads to exclude it from
+    /// fs globs. The file that an `in_place` target emits again is not stamped.
     #[tokio::test]
     async fn writeback_xattr() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs(vec![
-            // Copy: generates a net-new file. The introspect input is a glob
-            // (`pkg/*.gen`) so the not-yet-existing output doesn't error at
-            // input resolution the way a `file()` over a missing path would.
+            // Copy: generates a new file. The introspect input is a glob
+            // (`pkg/*.gen`) because a `file()` over the missing output would
+            // fail when the inputs are resolved.
             codegen_run_target("//pkg:cp", "copy", &["*.gen"], "echo generated > out.gen"),
-            // In-place: re-emits an existing tracked source file untouched.
+            // In-place: emits an existing source file again, unchanged.
             codegen_run_target("//pkg:ip", "in_place", &["src.txt"], "true"),
         ])?;
         let pkg_dir = root.path().join("pkg");
         std::fs::create_dir_all(&pkg_dir)?;
         std::fs::write(pkg_dir.join("src.txt"), b"src\n")?;
 
-        // Probe whether this filesystem actually persists xattrs; skip the
-        // assertions (not the run) if not, so a tmpfs can't make us flake.
+        // Skip the xattr assertions, but not the run, on a filesystem that does
+        // not keep xattrs (some tmpfs mounts).
         let probe = root.path().join(".xattr_probe");
         std::fs::write(&probe, b"x")?;
         let xattr_supported = xattr::set(&probe, hbuiltins::pluginfs::CODEGEN_XATTR, b"v").is_ok();
@@ -21352,10 +21206,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A `copy` codegen target whose output path already exists in the tree
-    /// unstamped (checked in, or generated before the target owned it) must take
-    /// ownership of it: the write-back stamps the provenance xattr even when the
-    /// bytes on disk already match, so a later fs glob stops double-sourcing it.
+    /// A `copy` codegen target takes ownership of an unstamped file that is already
+    /// at its output path (checked in, or generated before the target owned it).
+    /// The write-back sets the codegen xattr even when the bytes on disk already
+    /// match. Otherwise an older heph, which reads the xattr, keeps the file in its
+    /// fs globs.
     #[tokio::test]
     async fn writeback_stamps_a_preexisting_unstamped_file() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs(vec![codegen_run_target(
@@ -21366,8 +21221,8 @@ pub(super) mod tests {
         )])?;
         let pkg_dir = root.path().join("pkg");
         std::fs::create_dir_all(&pkg_dir)?;
-        // Pre-existing and unstamped, with exactly the bytes the target emits —
-        // the write-back has nothing to write, only provenance to record.
+        // Unstamped, with exactly the bytes that the target emits, so the
+        // write-back has nothing to write and only records the file.
         std::fs::write(pkg_dir.join("out.gen"), b"generated\n")?;
 
         let probe = root.path().join(".xattr_probe");
@@ -21388,15 +21243,15 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// An `in_place` target must NOT write back into a tree file that another
-    /// `copy` codegen target owns (stamped with the codegen xattr). Here `//pkg:cp`
-    /// generates+stamps `out.gen`; `//pkg:ip` (in_place) then regenerates `out.gen`
-    /// with different bytes. The guard leaves the copy-owned file untouched.
+    /// An `in_place` target must not write to a tree file that a `copy` codegen
+    /// target owns in the codegen index. Here `//pkg:cp` generates `out.gen`, then
+    /// `//pkg:ip` (in_place) generates it again with different bytes. The file
+    /// keeps the bytes of `//pkg:cp`.
     #[tokio::test]
     async fn in_place_does_not_clobber_copy_controlled_file() -> anyhow::Result<()> {
         let (engine, root) = engine_with_home_fs(vec![
             codegen_run_target("//pkg:cp", "copy", &["*.gen"], "echo copyowned > out.gen"),
-            // in_place over the same path, emitting DIFFERENT bytes.
+            // in_place over the same path, with different bytes.
             codegen_run_target(
                 "//pkg:ip",
                 "in_place",
@@ -21407,13 +21262,14 @@ pub(super) mod tests {
         let pkg_dir = root.path().join("pkg");
         std::fs::create_dir_all(&pkg_dir)?;
 
-        // Skip the guard assertion (not the run) on a filesystem without xattrs —
-        // without a stamp there is nothing to protect and no way to detect one.
+        // Skip the assertions, but not the run, on a filesystem without xattrs.
+        // Only the stamp assertion needs them: the guard reads the codegen index.
         let probe = root.path().join(".xattr_probe");
         std::fs::write(&probe, b"x")?;
         let xattr_supported = xattr::set(&probe, hbuiltins::pluginfs::CODEGEN_XATTR, b"v").is_ok();
 
-        // Copy first: writes+stamps out.gen. Then in_place tries to overwrite it.
+        // Copy first: it writes and stamps out.gen. Then in_place tries to
+        // overwrite it.
         resolve_collecting_events(&engine, &hmodel::htaddr::parse_addr("//pkg:cp")?)
             .await
             .0
@@ -21443,11 +21299,10 @@ pub(super) mod tests {
     /// nothing is written; once the tree matches, it succeeds.
     #[tokio::test]
     async fn frozen_fails_on_dirty() -> anyhow::Result<()> {
-        // The run script normalizes the input (uppercases) in place, so the
-        // generated output differs from a lowercase tree file but matches an
-        // already-uppercase one. Each scenario uses its OWN engine/root and runs
-        // the target exactly once — avoiding the sandbox reuse that a second
-        // execute on the same no-args addr would trigger.
+        // The run script uppercases the input in place, so the generated output
+        // differs from a lowercase tree file but matches an uppercase one. Each
+        // scenario has its own engine and root and runs the target once, because a
+        // second execute of the same addr without args would reuse the sandbox.
         let run = "tr a-z A-Z < in.txt > in.txt.tmp && mv in.txt.tmp in.txt";
         let addr = hmodel::htaddr::parse_addr("//pkg:fmt")?;
         let frozen_opts = ResultOptions {
@@ -21507,10 +21362,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `--frozen` must also catch an exec-bit-only divergence: the on-disk bytes
-    /// match the generated output but the exec bit differs. Since `@heph/fs` now
-    /// hashes (content + exec-bit), this is real drift a non-frozen run would
-    /// write back, so frozen must fail rather than report the tree clean.
+    /// `--frozen` fails when only the exec bit differs and the bytes on disk match
+    /// the generated output. `@heph/fs` hashes the content and the exec bit, so a
+    /// run without `--frozen` would write this difference back.
     #[cfg(unix)]
     #[tokio::test]
     async fn frozen_fails_on_exec_bit_drift() -> anyhow::Result<()> {
@@ -21558,10 +21412,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Mirror of `write_back_applies_exec_bit_on_unchanged_content` for the strip
-    /// direction: an in_place target that emits a NON-executable file over a
-    /// byte-identical executable tree file must clear the exec bit on write-back
-    /// (x=false is part of the hash identity just as x=true is).
+    /// An `in_place` target that emits a non-executable file over an executable tree
+    /// file with the same bytes must clear the exec bit on write-back, because the
+    /// hash covers the exec bit. `write_back_applies_exec_bit_on_unchanged_content`
+    /// tests the other direction.
     #[cfg(unix)]
     #[tokio::test]
     async fn write_back_strips_exec_bit_on_unchanged_content() -> anyhow::Result<()> {
@@ -21591,10 +21445,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A codegen target with MULTIPLE output groups must write back EVERY group's
-    /// artifact. The write-back loop is driven off the cached artifacts (looking
-    /// up each group's mode), so it covers all of them — not just the first one
-    /// found for a group.
+    /// A codegen target with several output groups writes back the artifacts of
+    /// every group. The write-back loops over the cached artifacts and looks up the
+    /// mode of each one's group.
     #[tokio::test]
     async fn multi_group_codegen_writes_all_groups() -> anyhow::Result<()> {
         let target = pluginstatictarget::Target {
@@ -21642,9 +21495,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// in_place targets persist two cache revisions per state (primary +
-    /// fixpoint), so their GC `history` is doubled at eval time (on the def both
-    /// GC paths read). copy / plain targets keep their declared history.
+    /// An `in_place` target stores two cache revisions per state, the primary and the
+    /// fixpoint. So its GC `history` is doubled when the def is built, and both GC
+    /// paths read that def. A `copy` or plain target keeps its declared history.
     #[tokio::test]
     async fn in_place_doubles_gc_history() -> anyhow::Result<()> {
         let (engine, _root) = engine_with_home_fs(vec![
@@ -21674,15 +21527,16 @@ pub(super) mod tests {
     // ----------------------------------------------------------------------
     // Terminal forwarding across transparent groups.
     //
-    // `TtyReader` (crates/tui/src/tui/tty.rs) owns fd 0 exclusively and the TUI
-    // pause is not refcounted, so at most one target per request may hold the
-    // terminal. These tests pin the rule that enforces it: a run is interactive
-    // only when it resolves to exactly one target that executes.
+    // At most one target per request may hold the terminal. Two `TtyReader`s
+    // (crates/tui/src/tui/tty.rs) would take keystrokes from one input queue, and
+    // the TUI does not count its pauses, so the first resume ends both. These
+    // tests cover the rule that ensures it: a run is interactive only when it
+    // resolves to exactly one target that executes.
     // ----------------------------------------------------------------------
 
-    /// Observes the [`InteractiveWrapper`] the way fd 0 experiences it: how many
-    /// targets asked for the terminal, and how many held it *at the same time*.
-    /// `max_live > 1` is the two-`TtyReader`s-on-one-fd bug.
+    /// Counts how many targets asked for the terminal through the
+    /// [`InteractiveWrapper`], and how many held it at the same time.
+    /// `max_live > 1` means that two `TtyReader`s would read one terminal.
     #[derive(Default)]
     struct TerminalProbe {
         calls: AtomicUsize,
@@ -21692,12 +21546,11 @@ pub(super) mod tests {
 
     /// Wrapper that records its own concurrency, then runs the target.
     ///
-    /// The assertions that matter are on `calls`, which is 0-or-1 by
-    /// construction and so deterministic. The sleep only sharpens `max_live`:
-    /// it is an await point every sibling reaches before any of them finishes,
-    /// so with enough execute-semaphore permits (hence `parallelism: Some(4)`)
-    /// a shared terminal reads as 2 rather than 1. It cannot turn a red
-    /// `calls` assertion green.
+    /// The assertions that matter are on `calls`, which does not depend on
+    /// timing. The sleep only makes `max_live` more reliable: every sibling
+    /// reaches it before any of them finishes, so a shared terminal reads as 2
+    /// and not 1. That needs enough execute permits, hence
+    /// `parallelism: Some(4)`. The sleep cannot hide a wrong `calls`.
     fn probe_wrapper(probe: SArc<TerminalProbe>) -> InteractiveWrapper {
         SArc::new(move |inner: InteractiveInner| {
             let probe = SArc::clone(&probe);
@@ -21722,31 +21575,32 @@ pub(super) mod tests {
         runs: SArc<AtomicUsize>,
         shell_runs: SArc<AtomicUsize>,
         log_path: std::path::PathBuf,
-        /// Set once a `wait` leaf's run has started: what a `fail_late`
-        /// leaf waits for, so the stop lands on a run in progress.
+        /// Set once a `wait` leaf's run has started. A `fail_late` leaf waits
+        /// for it, so that the stop reaches a run in progress.
         waiting: SArc<std::sync::atomic::AtomicBool>,
         /// Set when a `wait` leaf's run gave up on its stop (see
         /// [`TerminalDriver::wait_for_stop`]).
         never_stopped: SArc<std::sync::atomic::AtomicBool>,
     }
 
-    /// Label on a leaf whose `run` holds its thread until it is told to stop,
-    /// then reports the stop as a failure of its own (as exec reports the
-    /// signal it was killed by, and as its `block_in_place` output park on
-    /// macOS holds the thread): a run fail-fast stops.
+    /// Label on a leaf for a run that fail-fast stops. Its `run` holds its thread
+    /// until it is told to stop, as exec does on macOS when it waits for output in
+    /// `block_in_place`. Then it reports the stop as its own failure, as exec
+    /// reports the signal that killed the process.
     const WAIT_LABEL: &str = "terminal-test:wait";
     /// Label on a leaf that fails as `fail` does, once a `wait` leaf's run
     /// has started.
     const FAIL_LATE_LABEL: &str = "terminal-test:fail_late";
 
-    /// Label the driver stamps on a leaf whose `run` must fail; `TargetSpec`
-    /// config is not visible from `run`, so the marker rides on the `TargetDef`.
+    /// Label the driver puts on a leaf whose `run` must fail. `run` cannot see the
+    /// `TargetSpec` config, so the `TargetDef` carries the marker.
     const FAIL_LABEL: &str = "terminal-test:fail";
-    /// Label on a leaf whose `run` succeeds with two artifacts of one name, so
-    /// the cache store refuses them: a failure after a run that went fine.
+    /// Label on a leaf whose `run` succeeds with two artifacts of one name. The
+    /// cache store refuses them, so the target fails after a successful run.
     const DUP_LABEL: &str = "terminal-test:dup";
-    /// Label on a leaf whose `run` succeeds declaring a host path that does
-    /// not exist, refused before the entry is written: a failure past the run.
+    /// Label on a leaf whose `run` succeeds but declares a host path that does
+    /// not exist. The engine refuses it before it writes the entry, so the target
+    /// fails after a successful run.
     const BADOUT_LABEL: &str = "terminal-test:badout";
     /// Label on a leaf whose `run` leaves its artifact's hash out.
     const NOHASH_LABEL: &str = "terminal-test:nohash";
@@ -21906,8 +21760,8 @@ pub(super) mod tests {
             } else {
                 vec![out]
             };
-            // A host path that does not exist: refused before the entry is
-            // written, a failure past the run.
+            // A host path that does not exist. The engine refuses it after the
+            // run, before it writes the entry.
             let host_paths = if labelled(BADOUT_LABEL) {
                 vec![hplugin::driver::HostPath::new(
                     &req.sandbox_dir
@@ -21939,14 +21793,14 @@ pub(super) mod tests {
     }
 
     impl TerminalDriver {
-        /// A `wait` leaf's run: holds its thread until `ctoken` says stop, so
-        /// an abort of its task cannot land before it returns, then reports
-        /// the stop as the signal it died of.
+        /// The run of a `wait` leaf. It holds its thread until `ctoken` says
+        /// stop, so an abort of its task cannot take effect before it returns.
+        /// Then it reports the stop as the signal that killed it.
         ///
-        /// Gives up after 20s and says so in `never_stopped`: a run that is
-        /// never told to stop (one that held its caller's stack, so the
-        /// caller never heard the sibling fail) fails the test rather than
-        /// hanging it.
+        /// It gives up after 20s and sets `never_stopped`, so a run that is
+        /// never told to stop fails the test and does not hang it. That happens
+        /// if the run holds its caller's stack, because the caller then never
+        /// hears that the sibling failed.
         fn wait_for_stop(&self, ctoken: &(dyn Cancellable + Send + Sync)) -> anyhow::Error {
             self.waiting.store(true, Ordering::SeqCst);
             let started = std::time::Instant::now();
@@ -21967,8 +21821,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Provider serving a fixed set of `TargetSpec`s. Listable, so the batch
-    /// (matcher) path can be driven through it as well as `result_addr`.
+    /// Provider that serves a fixed set of `TargetSpec`s. It can list them, so
+    /// tests can use the batch (matcher) path as well as `result_addr`.
     struct SpecsProvider {
         targets: Vec<TargetSpec>,
     }
@@ -22073,7 +21927,7 @@ pub(super) mod tests {
         })
     }
 
-    /// An executable leaf with real (non-group) dependencies — the path
+    /// An executable leaf with real (non-group) dependencies, which
     /// `inputs_result_exec` resolves with `ResultOptions::default()`.
     fn leaf_with_deps_spec(addr: &str, deps: &[&str]) -> anyhow::Result<TargetSpec> {
         Ok(TargetSpec {
@@ -22116,9 +21970,9 @@ pub(super) mod tests {
         let runs = SArc::new(AtomicUsize::new(0));
         let shell_runs = SArc::new(AtomicUsize::new(0));
         let mut engine = Engine::new(Config {
-            // Enough workers that concurrent members are genuinely concurrent —
-            // otherwise the execute semaphore would serialize them and hide the
-            // shared-terminal overlap this suite is looking for.
+            // Enough workers for the members to run at the same time. Otherwise
+            // the execute semaphore runs them one by one, and the tests cannot
+            // see two of them share the terminal.
             parallelism: Some(4),
             ..Config::for_tests(root.path())
         })?;
@@ -22156,9 +22010,9 @@ pub(super) mod tests {
             }
         }
 
-        /// `--shell=addr`, as the CLI builds it: the address to enter plus the
-        /// terminal it gets — the same probe wrapper `opts` hands out, so both
-        /// forms are counted the same way.
+        /// `--shell=addr`, as the CLI builds it: the address to enter and the
+        /// terminal it gets. The terminal is the probe wrapper that `opts` hands
+        /// out, so both forms are counted the same way.
         fn shell_target(&self, addr: &str) -> anyhow::Result<ShellTarget> {
             Ok(ShellTarget {
                 addr: hmodel::htaddr::parse_addr(addr)?,
@@ -22188,11 +22042,10 @@ pub(super) mod tests {
         }
     }
 
-    /// Reproduction for the shared-tty bug: a group with two uncached members
-    /// used to propagate `interactive` to both, so both built a `TtyReader` on
-    /// fd 0, both paused/resumed the TUI, and whichever finished first restored
-    /// blocking mode on the fd its sibling was still reading. No member may get
-    /// the terminal — and in particular two of them may never hold it at once.
+    /// No member of a group with two uncached members gets the terminal. If the
+    /// group passed `interactive` to both, both would read the terminal and both
+    /// would pause and resume the TUI. The first to finish would restore the
+    /// terminal while its sibling still used it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn multi_member_group_forwards_the_terminal_to_no_member() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -22257,9 +22110,9 @@ pub(super) mod tests {
     }
 
     /// `--shell` on a group that is not a single target is refused at the group
-    /// frame, with a message naming the group, its members, and the command to
-    /// run instead. Previously the member frames bailed with "cannot use --shell
-    /// in non-interactive mode", which is false — the user *is* on a terminal.
+    /// frame. The message names the group, its members and the command to run
+    /// instead. A refusal from the member frames would say that there is no
+    /// terminal, which is false.
     #[tokio::test]
     async fn shell_on_multi_member_group_names_the_members() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -22285,8 +22138,8 @@ pub(super) mod tests {
             "msg: {msg}"
         );
         assert!(msg.contains("members: //pkg:a, //pkg:b"), "msg: {msg}");
-        // The action must be the form that actually resolves the ambiguity being
-        // reported — the flag value, applied to the run the user asked for.
+        // The suggested command must resolve the ambiguity: the same run, with a
+        // value for the flag.
         assert!(
             msg.contains("try: heph run --shell=//pkg:a //pkg:g"),
             "msg: {msg}"
@@ -22299,8 +22152,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// …and `--shell` on a single-member group shells into that member, because
-    /// an alias *is* its target.
+    /// `--shell` on a single-member group enters that member, because the group
+    /// is an alias of it.
     #[tokio::test]
     async fn shell_on_single_member_group_shells_into_the_member() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -22327,12 +22180,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `classify_failure` drops the captured log tail for interactive targets on
-    /// the grounds that their output already streamed to the terminal. A group
-    /// member never streamed anything, so while `interactive` was propagated to
-    /// members a failing one lost its log tail — `heph run //pkg:group` gave
-    /// *worse* diagnostics than `heph run //...`. Not forwarding the terminal
-    /// restores it.
+    /// A failing member of a group with several members keeps its log tail. It
+    /// gets no terminal, so the user has not seen its output. Without the tail,
+    /// `heph run //pkg:group` reports a failure with less detail than
+    /// `heph run //...`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn failing_member_of_multi_member_group_keeps_its_log_tail() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -22357,16 +22208,14 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The general rule the transparent-group gate is an instance of:
-    /// dependencies never inherit the terminal.
+    /// Dependencies never inherit the terminal. The rule for the members of a
+    /// transparent group is one case of this.
     ///
-    /// Characterization rather than a mutation-provable assertion —
-    /// deps are built by `meta` while computing the parent's `hashin`, and
-    /// `meta` is memoized per addr with no `opts` in scope, so there is no line
-    /// to flip. (Verified: deliberately handing the wrapper to
-    /// `inputs_result_exec` changes nothing, because by then every dep is
-    /// already a memoizer hit.) The test guards against a future refactor that
-    /// threads the caller's options into either path.
+    /// No single line of code makes this true. `meta` builds the deps while it
+    /// computes the parent's `hashin`, and it is memoized per addr and has no
+    /// `opts`. Even if `inputs_result_exec` passed the wrapper on, nothing would
+    /// change, because every dep is a memoizer hit by then. This test fails if
+    /// the caller's options ever reach the deps.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn deps_never_inherit_the_terminal() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -22391,8 +22240,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Third leg: a batch (matcher) request is many targets, so none of them
-    /// gets the terminal — `Engine::result` clears `interactive` up front.
+    /// A batch (matcher) request is many targets, so none of them gets the
+    /// terminal. `Engine::result` clears `interactive` before it starts them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn batch_matcher_forwards_the_terminal_to_nobody() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -22415,10 +22264,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The composition the commit claims to handle "at any nesting depth": the
-    /// terminal is forwarded through a single-member group and then dropped by
-    /// the multi-member group beneath it. This is the only path where the
-    /// `take()` runs on a wrapper that was actually forwarded.
+    /// A single-member group forwards the terminal, and the multi-member group
+    /// below it drops it. This is the only path where the `take()` runs on a
+    /// wrapper that a group forwarded.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn multi_member_group_under_single_member_group_drops_the_terminal() -> anyhow::Result<()>
     {
@@ -22444,12 +22292,12 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A group listing the same member twice (different output filters) is
-    /// still one executing target: both entries share the addr-keyed
-    /// `mem_locked_result` / `mem_execute_cache` cells, so there is exactly one
-    /// execute and exactly one terminal holder. Counting input *entries* rather
-    /// than distinct members would drop the terminal here and print "a group
-    /// with 2 members: //pkg:a, //pkg:a".
+    /// A group that lists one member twice, with different output filters, is
+    /// still one target that executes. Both entries share the cells of
+    /// `mem_locked_result` and `mem_execute_cache`, which are keyed by addr, so
+    /// there is one execute and one terminal holder. A count of input entries
+    /// instead of distinct members would drop the terminal here and print "a
+    /// group with 2 members: //pkg:a, //pkg:a".
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn group_listing_one_member_twice_is_still_a_single_target() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -22473,7 +22321,7 @@ pub(super) mod tests {
     }
 
     /// An empty group is legal (`group(name = "g")` with no `deps`). It runs
-    /// nothing, so it needs no terminal — and nothing may index `inputs[0]`.
+    /// nothing, so it needs no terminal, and no code may index `inputs[0]`.
     #[tokio::test]
     async fn empty_group_runs_nothing_and_takes_no_terminal() -> anyhow::Result<()> {
         let h = terminal_harness(vec![group_spec("//pkg:g", &[])?])?;
@@ -22489,8 +22337,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// …and `--shell` on it still says something actionable, even with no
-    /// member to name.
+    /// `--shell` on an empty group still tells the user what to do, although there
+    /// is no member to name.
     #[tokio::test]
     async fn shell_on_empty_group_reports_zero_members() -> anyhow::Result<()> {
         let h = terminal_harness(vec![group_spec("//pkg:g", &[])?])?;
@@ -22505,8 +22353,8 @@ pub(super) mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("is a group with 0 members"), "msg: {msg}");
         assert!(msg.contains("the group is empty"), "msg: {msg}");
-        // No member to name, so the action is discovery — and, like every other
-        // `try:` line, runnable verbatim rather than a template.
+        // There is no member to name, so the message suggests a query. Like every
+        // `try:` line, it is a command that the user can run as it is.
         assert!(
             msg.contains("try: heph query //pkg"),
             "an actionable message must still name an action: {msg}",
@@ -22514,11 +22362,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `--shell` on a group nested inside a single-member group is the *same*
-    /// user error as at the top, and must render the same way. It is a property
-    /// of the request, not a target failure: `classify_failure` propagates it
-    /// unchanged, so no failure is recorded and the CLI does not print a
-    /// failed-target box for a group that never executed.
+    /// `--shell` on a group inside a single-member group is the same user error
+    /// as on a top-level group, and must render the same way. The request is
+    /// wrong, no target failed. So `classify_failure` returns the error
+    /// unchanged and records no failure, and the CLI prints no failed-target box
+    /// for a group that never executed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shell_error_from_a_nested_group_is_not_recorded_as_a_target_failure()
     -> anyhow::Result<()> {
@@ -22555,9 +22403,9 @@ pub(super) mod tests {
         format!("{err:#}").contains(addr)
     }
 
-    /// `--shell` with a multi-target selection is refused once, naming the
-    /// selection — not once per matched target with "cannot use --shell in
-    /// non-interactive mode", which is false for a user sitting at a terminal.
+    /// `--shell` with a selection of several targets is refused once, with a
+    /// message that names the selection. A refusal per matched target would say
+    /// that there is no terminal, which is false.
     #[tokio::test]
     async fn shell_with_a_multi_target_selection_names_the_selection() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -22590,9 +22438,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `--shell` on a single target with no terminal attached is refused with
-    /// a typed error naming the addr and the next action — not a bare
-    /// `anyhow::bail!` string with neither.
+    /// `--shell` on a single target with no terminal attached is refused with a
+    /// typed error that names the addr and what to do next.
     #[tokio::test]
     async fn shell_without_a_terminal_names_the_addr_and_the_next_step() -> anyhow::Result<()> {
         let h = terminal_harness(vec![leaf_spec("//pkg:a", false)?])?;
@@ -22630,10 +22477,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The warm path: a single-member group whose member is already cached
-    /// executes nothing, so it takes no terminal — `probe.calls` counts
-    /// executes, and the whole suite rests on that. `--shell` still shells in,
-    /// because the shell path is never served from cache.
+    /// A single-member group whose member is already cached executes nothing, so
+    /// it takes no terminal. All the terminal tests rely on this: `probe.calls`
+    /// counts executes. `--shell` still enters the member, because a shell is
+    /// never served from the cache.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cached_single_member_group_takes_no_terminal_but_still_shells() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -22666,7 +22513,7 @@ pub(super) mod tests {
             "a cache hit needs no terminal",
         );
 
-        // …but `--shell` is never a cache hit.
+        // `--shell` is never a cache hit.
         let rs = h.engine.new_state();
         Arc::clone(&h.engine)
             .result_addr(rs, &addr, OutputMatcher::All, &h.opts(true))
@@ -22682,18 +22529,17 @@ pub(super) mod tests {
 
     /// The codegen write-back must not run on a tokio worker.
     ///
-    /// It is the heaviest synchronous read on the result path: it walks every
-    /// generated file, pulls its bytes out of the cache, reads the tree file back
-    /// and (when frozen) diffs the two. The cache read underneath additionally
-    /// parks the calling thread until any queued sqlite write to that artifact
-    /// has been committed — and the artifacts it walks come straight from
-    /// `cache_locally`, which queues them.
+    /// It is the heaviest synchronous read on the result path. For every generated
+    /// file it reads the bytes from the cache and the file in the tree, and on a
+    /// frozen run it diffs the two. The cache read also blocks the thread until
+    /// each queued sqlite write to that artifact is committed. The artifacts come
+    /// straight from `cache_locally`, which queues those writes.
     ///
-    /// The content records whether it was walked inside a `blocking::run` job
-    /// (`hcore::blocking::in_blocking_job` is the witness — tokio's blocking
-    /// threads carry no distinguishing name). Asserted positively: "not on a
-    /// worker" would pass vacuously, since `#[tokio::test]` runs the body on
-    /// the test thread.
+    /// The content records whether it was walked inside a `blocking::run` job.
+    /// It asks `hcore::blocking::in_blocking_job`, because tokio's blocking
+    /// threads have no name of their own. The test does not assert "not on a
+    /// worker", which would always pass: `#[tokio::test]` runs the body on the
+    /// test thread.
     #[tokio::test]
     async fn codegen_write_back_runs_off_the_runtime_workers() -> anyhow::Result<()> {
         use crate::engine::driver::targetdef::path;
@@ -22730,10 +22576,10 @@ pub(super) mod tests {
             ..Config::for_tests(root.path())
         })?);
 
-        // Both codegen modes go through one pass, so one witness covers both.
-        // `copy` is the one exercised here: `in_place` would also run the
-        // write-back guard, which re-resolves the target's inputs and needs a real
-        // provider behind the addr — beside the point of this test.
+        // Both codegen modes go through one pass, so a test of one covers both.
+        // This test uses `copy`, because `in_place` would also run the write-back
+        // guard, which resolves the target's inputs again and needs a real
+        // provider for the addr.
         let build = |mode: path::CodegenMode, name: &str| -> anyhow::Result<_> {
             let mut packer = hcore::hartifactcontent::tar::TarPacker::new();
             packer.create_raw(b"generated\n".to_vec(), name, false);
@@ -22767,7 +22613,7 @@ pub(super) mod tests {
             Ok((def, cached, in_job))
         };
 
-        // The artifacts are supplied, so the `LockedResolution` is never consulted.
+        // The test supplies the artifacts, so nothing reads the `LockedResolution`.
         let (def, cached, in_job) = build(path::CodegenMode::Copy, "gen.txt")?;
         let locked = LockedResolution {
             guard: None,
@@ -22803,10 +22649,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A frame whose own comparison found nothing to write has settled its
-    /// `in_place` outputs, or on a frozen run all of them: they are not
-    /// compared again, and an edit made since is left alone and not reported.
-    /// A `copy` output the tree already holds is still recorded in the index.
+    /// When the comparison of a frame finds nothing to write, its `in_place`
+    /// outputs are not compared again. On a frozen run that holds for all its
+    /// outputs. A later edit is left alone and not reported. A `copy` output that
+    /// the tree already holds is still recorded in the index.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_write_back_compares_an_in_place_output_once() -> anyhow::Result<()> {
         use crate::engine::driver::targetdef::{Output, path};
@@ -22967,10 +22813,10 @@ pub(super) mod tests {
         Ok((root, engine, def, err))
     }
 
-    /// Only a source that really moved reads as `MovedSource`. A guard that
-    /// could not run — here, listing the inputs of an addr no provider knows —
-    /// is a failed write: `WriteFailed` in the fixes (U37), and a context line
-    /// on the tool's error.
+    /// Only a source that really moved is reported as `MovedSource`. A guard that
+    /// could not run is a failed write: `WriteFailed` in the fixes, and a context
+    /// line on the tool's error. Here the guard fails because it lists the inputs
+    /// of an addr that no provider knows.
     #[tokio::test]
     async fn a_guard_that_cannot_run_is_not_a_moved_source() -> anyhow::Result<()> {
         let (root, engine, def, err) = failed_in_place_run()?;
@@ -23009,7 +22855,7 @@ pub(super) mod tests {
                 hplugin::error::FixesNotWritten::MovedSource
             ))
         );
-        // The guard's chain, frame by frame, never joined into one text.
+        // The guard's error chain is kept as separate frames, never as one text.
         assert!(
             matches!(
                 &moved.error,
@@ -23022,10 +22868,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// I7 / P21: a failed write-back's `warn` line is the scrubbed one-line
-    /// message; the raw chain, secret included, is logged at `debug` only.
-    /// The secret is handed to the request as the target's scrub, as a
-    /// credential's value is, and planted in the write's error.
+    /// The `warn` line of a failed write-back is the message on one line, with
+    /// secrets removed. The raw chain, secret included, is logged only at `debug`.
+    /// The test gives the secret to the request as the target's scrub, as for the
+    /// value of a credential, and puts it in the write's error.
     #[tokio::test]
     async fn warn_log_of_failure_is_scrubbed() -> anyhow::Result<()> {
         const SECRET: &str = "plantedS3cr3tT0kenValue";
@@ -23077,9 +22923,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Bare `--shell` on a plain single target enters it. The baseline the
-    /// addressed form is measured against: no group, no selection, nothing to
-    /// disambiguate.
+    /// Bare `--shell` on a plain single target enters it. There is no group and
+    /// no selection, so there is only one target to enter.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn bare_shell_on_a_single_target_enters_it() -> anyhow::Result<()> {
         let h = terminal_harness(vec![leaf_spec("//pkg:a", false)?])?;
@@ -23095,13 +22940,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `--shell=ADDR` is the answer to the multi-member group refusal: the group
-    /// still runs, and the named member is entered instead of run while its
-    /// sibling builds normally.
+    /// `--shell=ADDR` on a group with several members enters the named member
+    /// instead of running it, and its sibling builds as usual.
     ///
-    /// The refusal's own message names this command, so if the value were
-    /// discarded the guidance would be a lie: the run would build both members
-    /// and hand nobody a terminal.
+    /// The refusal of bare `--shell` suggests this command. If the value were
+    /// ignored, the run would build both members and give neither a terminal.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shell_target_picks_which_group_member_is_entered() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -23140,9 +22983,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Same for a multi-target selection, which bare `--shell` refuses outright.
-    /// The named target is entered; every other matched target builds with no
-    /// terminal at all, so the one-live-wrapper invariant holds unchanged.
+    /// `--shell=ADDR` on a selection of several targets, which bare `--shell`
+    /// refuses, enters the named target. Every other matched target builds with no
+    /// terminal, so at most one target holds the terminal here too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shell_target_picks_which_selected_target_is_entered() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -23179,11 +23022,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The case `ResultOptions` structurally cannot reach: a target that is only
-    /// a *dependency* of the run. `meta` has no `opts` in scope and
-    /// `inputs_result_exec` re-fetches with `ResultOptions::default()`, so a
-    /// per-frame shell flag would be gone by the time the dep resolves — which
-    /// is why the shell target rides on the request instead.
+    /// `--shell=ADDR` enters a target that is only a dependency of the run.
+    /// `ResultOptions` cannot reach it: `meta` has no `opts`, and
+    /// `inputs_result_exec` fetches again with `ResultOptions::default()`. That is
+    /// why the request holds the shell target, and not the options of a frame.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shell_target_reaches_a_dependency_of_the_run() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -23216,10 +23058,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The same through `Engine::invoke`: `--shell=<dep of an entrypoint>`
-    /// enters the dep as the entrypoint's closure builds, and the entrypoint
-    /// then runs as asked. The request records the entry, so `heph run` has no
-    /// "not part of this run" to say about a target that plainly was.
+    /// The same through `Engine::invoke`: `--shell=<dep of an entrypoint>` enters
+    /// the dep while the entrypoint's closure builds, and then the entrypoint
+    /// runs. The request records that the dep was entered, so `heph run` does not
+    /// warn that it was not part of the run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shell_target_reaches_a_dependency_of_an_entrypoint() -> anyhow::Result<()> {
         let mut tool = leaf_with_deps_spec("//pkg:tool", &["//pkg:lib"])?;
@@ -23261,10 +23103,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `--shell=ADDR` naming a group is refused where the members are in hand.
-    /// A transparent target never executes, so there is no sandbox to enter —
-    /// and the actionable answer is one of its members, which only this frame
-    /// knows.
+    /// `--shell=ADDR` with the address of a group is refused in the group's own
+    /// frame. A transparent target never executes, so there is no sandbox to
+    /// enter. The message suggests one of its members, and only this frame knows
+    /// them.
     #[tokio::test]
     async fn shell_target_naming_a_group_names_its_members_instead() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -23298,12 +23140,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// An address that exists but that nothing in the run resolves is **not
-    /// fatal**: `--shell` is an interactive convenience, and a target that turns
-    /// out not to be in the run is no reason to throw away a build that did
-    /// exactly what was asked. What it may never be is *silent*: the request
-    /// reports that nothing was entered, and `heph run` warns on that
-    /// (`commands::run`'s tests own the warning itself).
+    /// A shell target that exists but that nothing in the run resolves does not
+    /// fail the build, because the build still did what the user asked. The user
+    /// must still hear of it: the request reports that nothing was entered, and
+    /// `heph run` warns. The tests of `commands::run` cover the warning.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shell_target_outside_the_run_is_not_entered_and_the_build_still_succeeds()
     -> anyhow::Result<()> {
@@ -23333,8 +23173,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// …and the same on the batch path, where every matched target is `is_top`
-    /// and no single frame sees the whole run.
+    /// The same on the batch path, where every matched target is `is_top` and no
+    /// single frame sees the whole run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shell_target_outside_a_selection_is_not_entered() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -23363,9 +23203,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// An address no target has does not fail the build either: the engine
-    /// neither refuses it nor enters anything. (`heph run` looks it up before
-    /// the run and warns; that lookup is not the engine's.)
+    /// A shell target that does not exist does not fail the build either. The
+    /// engine does not refuse it and enters nothing. `heph run`, not the engine,
+    /// looks the address up before the run and warns.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shell_target_that_does_not_exist_does_not_fail_the_build() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -23389,14 +23229,14 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A `--shell=` refusal raised by one matched target must survive the batch.
+    /// When one matched target refuses `--shell=`, the caller of the batch gets
+    /// that refusal.
     ///
-    /// `fail_fast` is off by default, so that refusal lands in the batch's
-    /// `errors` rather than short-circuiting as `fatal` — and the shell target
-    /// (the group) is then never entered. It must still reach the caller as the
-    /// message that names the group's members and the exact command to run, so
-    /// that `heph run`, which warns about an unentered target only after a
-    /// successful run, sees a failed one here.
+    /// `fail_fast` is off by default, so the refusal goes to the batch's `errors`
+    /// and does not end the batch as `fatal`. The shell target (the group) is then
+    /// never entered. The caller must still get the message that names the group's
+    /// members and the command to run. `heph run` warns about a target that was
+    /// not entered only after a successful run, so this run must fail.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_shell_refusal_survives_a_batch_that_did_not_fail_fast() -> anyhow::Result<()> {
         let h = terminal_harness(vec![
@@ -23426,15 +23266,14 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The `Matcher::Addr` leg of `--shell=ADDR`: every target that is not the
-    /// shell target runs with no terminal, so a failing one must keep its
-    /// process-log tail.
+    /// With `--shell=ADDR` on a run of one address (`Matcher::Addr`), every target
+    /// that is not the shell target runs with no terminal. So a failing one must
+    /// keep the tail of its process log.
     ///
-    /// `classify_failure` drops the tail for interactive targets on the grounds
-    /// their output already streamed. Leaving the wrapper in `ResultOptions`
-    /// while the chokepoint withholds it from every non-shell frame told it the
-    /// opposite of the truth, and the failure box came out empty — the same
-    /// regression #225 fixed for group members.
+    /// `ResultOptions` can still hold the wrapper for a frame that does not get
+    /// the terminal. If the failure were treated as streamed because of that, its
+    /// box would show no output. Group members had the same problem:
+    /// https://github.com/hephbuild/heph/pull/225
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_failing_sibling_of_the_shell_target_keeps_its_log_tail() -> anyhow::Result<()> {
         // `root` fails; `lib` is the shell target, so `root` never streamed.
@@ -23470,8 +23309,8 @@ pub(super) mod tests {
         })
     }
 
-    /// A run that streamed and failed: the slot `execute` fills says so, and
-    /// the tail is kept all the same (D6.1). The same run that did not stream
+    /// When a run streams and fails, the slot that `execute` fills says that it
+    /// streamed, and the tail is still kept. The same run that did not stream
     /// records that it did not.
     #[tokio::test]
     async fn failed_run_records_whether_it_streamed() -> anyhow::Result<()> {
@@ -23498,11 +23337,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// D6.1c: the wrapper hears of a failed process while it still holds the
-    /// terminal, with the status the record then holds, and that record is
-    /// one every renderer leaves out once the run streamed
-    /// (`told_streamed`). A run that went fine, then failed past the run,
-    /// tells the wrapper nothing, and its record keeps its box.
+    /// The wrapper hears of a failed process while it still holds the terminal,
+    /// with the same status that the record gets. If the run streamed, every
+    /// renderer leaves that record out (`told_streamed`). When the process
+    /// succeeds and a later step fails, the wrapper hears nothing and the record
+    /// keeps its box.
     #[tokio::test]
     async fn wrapper_hears_of_a_failed_process_before_it_lets_go() -> anyhow::Result<()> {
         for fail_in_run in [true, false] {
@@ -23555,9 +23394,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A run that streamed and went fine, then a host path refused before
-    /// the entry is written (a failure past the run, on the slot that carries
-    /// the sandbox's fate): it records that the run streamed.
+    /// A run streams and succeeds, and then a host path is refused before the
+    /// entry is written. The failure records that the run streamed. It is on the
+    /// slot that also says what happened to the sandbox.
     #[tokio::test]
     async fn failure_past_a_streamed_run_records_streamed() -> anyhow::Result<()> {
         for streamed in [true, false] {
@@ -23590,11 +23429,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A run that streamed and went fine, then a cache store that failed
-    /// (D6.1c, "a later step failed"): the failure records that the run
-    /// streamed. The same run that did not stream records that it did not.
-    /// Either way the failure is not "kept" (no slot on its chain), so
-    /// whether it is a stop under a cancel cannot depend on a TTY.
+    /// A run streams and succeeds, and then the cache store fails. The failure
+    /// records that the run streamed. The same run that did not stream records
+    /// that it did not. In both cases the failure has no slot on its chain, so it
+    /// is not "kept". Otherwise, whether a cancel makes it a stop would depend on
+    /// a TTY.
     #[tokio::test]
     async fn cache_store_failure_after_a_streamed_run_records_streamed() -> anyhow::Result<()> {
         for streamed in [true, false] {
@@ -23630,9 +23469,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A dependent's key holds nothing but the hashout of what it reads, so
-    /// one that an in-process driver leaves out is computed before anything
-    /// is stored or keyed.
+    /// A dependent's key holds only the hashout of what it reads. So when an
+    /// in-process driver leaves a hashout out, the engine computes it before
+    /// anything is stored or keyed.
     #[tokio::test]
     async fn a_hash_the_driver_leaves_out_is_that_of_the_content() -> anyhow::Result<()> {
         let want = hdriver_support::driver_managed::content_hashout(
@@ -23663,14 +23502,14 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// U6, D6.1c "execution went fine, then a later step failed": a run that
-    /// streamed, then a cache store that refused its artifacts (`dup`), or a
-    /// declared host path that does not exist (`badout`, the missing-output
-    /// case). The wrapper is told of no failed process, so it prints no
-    /// one-liner; the record is a streamed one past the run, which every
-    /// renderer boxes (`told_streamed` false) with the pointer in place of
-    /// the log (`log_rows_follow_the_slot`, `ci_view_told_streamed_no_box_but_counted`,
-    /// `gather_drops_told_streamed_keeps_after_run`).
+    /// A run streams and succeeds, and then a later step fails: the cache store
+    /// refuses its artifacts (`dup`), or a declared host path does not exist
+    /// (`badout`, the missing-output case). The wrapper hears of no failed
+    /// process, so it prints no failure line. The record says that the run
+    /// streamed, but `told_streamed` is false, so every renderer shows a box, with
+    /// a pointer to the log instead of the log. The tests of the renderers are
+    /// `log_rows_follow_the_slot`, `ci_view_told_streamed_no_box_but_counted` and
+    /// `gather_drops_told_streamed_keeps_after_run`.
     #[tokio::test]
     async fn streamed_then_cache_store_fails_box_without_log() -> anyhow::Result<()> {
         for flag in ["dup", "badout"] {
@@ -23713,20 +23552,21 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// CQ-3: under fail-fast, a sibling fails while a run is in progress. The
-    /// stopped run reports its stop as a failure of its own (a signal), and
-    /// it is a stop all the same: its wrapper hears of no failed process (no
-    /// `✗ … exit status` line while it holds the terminal), and nothing is
-    /// kept for it. The run holds the terminal as `--shell=//pkg:wait` gives
-    /// it, the one way a target that is not the sole selection gets one.
-    /// Both shapes of the stop:
+    /// Under fail-fast, a sibling fails while a run is in progress. The stopped
+    /// run reports its stop as its own failure (a signal), but it still counts as
+    /// a stop. Its wrapper hears of no failed process, so it prints no
+    /// `✗ … exit status` line while it holds the terminal, and nothing is kept
+    /// for the run. The run gets the terminal from `--shell=//pkg:wait`, the only
+    /// way for a target that is not the whole selection.
     ///
-    /// - siblings of one selection (`root`): the request's token is
-    ///   cancelled, and the run is reported as stopped while running;
-    /// - two deps of one target (`dep`): the failing dep's error drops the
-    ///   other's caller, and its execute is abandoned with the request's
-    ///   token untouched. The line used to read the request's token alone, so
-    ///   this run was told as a failure while the keep judged it a stop.
+    /// The stop has two forms:
+    ///
+    /// - Siblings of one selection (`root`): the request's token is cancelled,
+    ///   and the run is reported as stopped while it ran.
+    /// - Two deps of one target (`dep`): the error of the failing dep drops the
+    ///   caller of the other one. Its execute is abandoned, and the request's
+    ///   token is not cancelled. So the code that prints the line must not look
+    ///   only at that token, or it reports this run as a failure.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn fail_fast_stopped_run_tells_no_line_and_is_a_stop() -> anyhow::Result<()> {
         for shape in ["root", "dep"] {
@@ -23792,8 +23632,8 @@ pub(super) mod tests {
                 "{shape}: the run was never told to stop",
             );
 
-            // An abandoned run goes on on its own task until it hears the
-            // stop: wait for it to come back to its wrapper.
+            // An abandoned run continues on its own task until it hears the
+            // stop. Wait for it to return to its wrapper.
             let started = std::time::Instant::now();
             while heard.lock().is_empty() {
                 assert!(
@@ -23802,8 +23642,8 @@ pub(super) mod tests {
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            // Again now it is back: a run that went on on its own task and
-            // gave up at 20s, never told to stop, came back too.
+            // Check again after the run returned, because a run that was never
+            // told to stop also returns, when it gives up after 20s.
             assert!(
                 !h.never_stopped.load(Ordering::SeqCst),
                 "{shape}: the run was never told to stop",
@@ -23839,8 +23679,8 @@ pub(super) mod tests {
         Ok(spec)
     }
 
-    /// How many consumers wait on a result of `//<pkg>:<name>` now, in any
-    /// request of this process: `pkg` is the test's own.
+    /// How many consumers wait on a result of `//<pkg>:<name>` at this moment, in
+    /// any request of this process. So each test needs a `pkg` of its own.
     fn consumers_waiting_on(pkg: &str, name: &str) -> usize {
         let (pkg, name) = (format!("{pkg:?}"), format!("{name:?}"));
         hcore::hmemoizer::inventory()
@@ -23872,7 +23712,7 @@ pub(super) mod tests {
     }
 
     /// Build `select`, all in package `pkg`, stop the request as Ctrl-C does
-    /// once `ready`, and return the [`failing_ends`]. Whatever they name, the
+    /// once `ready`, and return the [`failing_ends`]. It also checks that the
     /// build ends as a stop: no failure is recorded, and only the targets in
     /// `ran` ran.
     async fn stopped_ends(
@@ -23916,8 +23756,8 @@ pub(super) mod tests {
         (true, cause.map(str::to_owned))
     }
 
-    /// Ctrl-C while the lowest of three targets runs: both that waited for it
-    /// name it, the far one included, and not the one in between.
+    /// Ctrl-C while the lowest of three targets runs. Both targets that waited
+    /// for it name it. The top one does not name the one in between.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_stop_names_the_stopped_target_up_a_chain() -> anyhow::Result<()> {
         let ends = stopped_ends(
@@ -23942,8 +23782,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The same for a run that takes no lock file (`RunReach::Process`), as
-    /// that of a source file or glob.
+    /// The same for a run that takes no lock file (`RunReach::Process`), such as
+    /// the run of a source file or glob.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_stop_names_a_stopped_target_without_a_lock_file() -> anyhow::Result<()> {
         let mut low = wait_spec("//stop_free:low", &[])?;
@@ -23971,8 +23811,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Two paths to one stopped target: every one above it names it, `top`
-    /// too, whose two inputs both ended for it.
+    /// Two paths lead to one stopped target. Every target above it names it. That
+    /// includes `top`, whose two inputs both ended because of it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_stop_names_the_stopped_target_of_a_diamond() -> anyhow::Result<()> {
         let ends = stopped_ends(
@@ -24003,8 +23843,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A group is no target of its own: what waited for one names the member
-    /// that was stopped.
+    /// A target that waited for a group names the member that was stopped, not the
+    /// group, because a group runs nothing itself.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_stop_names_the_stopped_member_of_a_group() -> anyhow::Result<()> {
         let ends = stopped_ends(
@@ -24028,8 +23868,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Two targets running when the stop came, one of them with an input that
-    /// was done: nobody waited for anybody, so neither names a cause.
+    /// Two targets run when the stop comes, and the input of one of them is done.
+    /// Neither waits for another target, so neither names a cause.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_stopped_run_names_no_cause() -> anyhow::Result<()> {
         let ends = stopped_ends(
@@ -24053,9 +23893,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `--fail-fast`: the failure names no cause, the run it stopped neither,
-    /// and what waited for that run names the run, not the failure. The
-    /// report still counts it among the queued.
+    /// With `--fail-fast`, neither the failure nor the run that it stopped names a
+    /// cause. A target that waited for that run names the run, not the failure.
+    /// The report still counts that target as queued.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_fail_fast_stop_names_the_stopped_target() -> anyhow::Result<()> {
         let mut bad = leaf_spec("//stop_ff:bad", false)?;
@@ -24096,10 +23936,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// `--shell=ADDR` with no terminal to hand over is refused, not quietly
-    /// downgraded to a plain build. The bare form has had this guard since it
-    /// existed; the addressed form carries its terminal on the request, so it
-    /// needs its own.
+    /// `--shell=ADDR` with no terminal is refused. It must not become a plain
+    /// build without a message. The check of the bare form does not cover this
+    /// form, whose terminal is on the request.
     #[tokio::test]
     async fn shell_target_without_a_terminal_is_refused() -> anyhow::Result<()> {
         let h = terminal_harness(vec![leaf_spec("//pkg:a", false)?])?;
@@ -24127,9 +23966,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A timeout stops the run as a signal does: whatever exit the process
-    /// reported after it was cancelled, nothing is written back, and nothing
-    /// is reported as written.
+    /// A timeout stops the run as a signal does. Whatever exit status the process
+    /// reports after it is cancelled, nothing is written back, and nothing is
+    /// reported as written.
     #[tokio::test]
     async fn a_timed_out_run_writes_nothing_back() -> anyhow::Result<()> {
         let (root, engine, def, err) = failed_in_place_run()?;
@@ -24152,12 +23991,16 @@ pub(super) mod tests {
     mod forced_selection {
         use super::*;
 
-        /// How [`shaped_engine`] reshapes the static provider, spelled as
-        /// strings: packages it resolves but never lists (`hidden`), targets it
-        /// resolves but never lists inside a listed package (`unlisted`), a
-        /// `get` that builds another target first (`builds`), and a package
-        /// listing that fails (`fail_listing`). See
-        /// [`Faults`](crate::engine::fault_provider::Faults).
+        /// How [`shaped_engine`] changes the static provider, with addresses and
+        /// packages as strings:
+        ///
+        /// - `hidden`: packages it resolves but never lists.
+        /// - `unlisted`: targets it resolves but never lists, in a listed
+        ///   package.
+        /// - `builds`: a `get` that builds another target first.
+        /// - `fail_listing`: a package listing that fails.
+        ///
+        /// See [`Faults`](crate::engine::fault_provider::Faults).
         #[derive(Default)]
         pub(super) struct Shape<'a> {
             pub(super) hidden: &'a [&'a str],
@@ -24195,9 +24038,10 @@ pub(super) mod tests {
                     .iter()
                     .map(|a| hmodel::htaddr::parse_addr(a))
                     .collect::<anyhow::Result<_>>()?,
-                // A `get` that builds first is go resolving through `_golist`,
-                // and these tests are about what that resolve touches. A label
-                // walk only reaches it when the listing leaves labels unknown.
+                // The go provider has a `get` that builds first: it resolves
+                // through `_golist`. These tests are about what that resolve
+                // touches. A label walk reaches it only when the listing leaves
+                // labels unknown.
                 facts_unknown: shape.builds.is_some(),
                 builds,
                 fail_list_packages: shape.fail_listing,
@@ -24209,7 +24053,7 @@ pub(super) mod tests {
             Ok((Arc::new(engine), root, calls))
         }
 
-        /// An output-writing bash target carrying `labels`, so a dependent's
+        /// A bash target with `labels` that writes an output, so a dependent's
         /// `hashin` reads its `hashout`.
         pub(super) fn labelled(
             addr: &str,
@@ -24223,7 +24067,8 @@ pub(super) mod tests {
         }
 
         /// [`labelled`], but its output differs on every execution, so a
-        /// dependent's `hashin` moves exactly when this one re-executes.
+        /// dependent's `hashin` changes each time this one executes, and only
+        /// then.
         fn fresh(addr: &str, labels: &[&str], deps: &[&str]) -> pluginstatictarget::Target {
             pluginstatictarget::Target {
                 run: Some("echo $RANDOM$RANDOM$$ > $OUT".to_string()),
@@ -24231,9 +24076,9 @@ pub(super) mod tests {
             }
         }
 
-        /// Build `addr` and its graph into the cache, then let go of the
-        /// request and the result: a riding read guard kept alive across a
-        /// forced run would block its write lock.
+        /// Build `addr` and its graph into the cache, then drop the request and
+        /// the result, so the run under test starts while nothing holds a read
+        /// lock on them.
         async fn warm(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<()> {
             let addr = hmodel::htaddr::parse_addr(addr)?;
             let rs = engine.new_state();
@@ -24276,12 +24121,12 @@ pub(super) mod tests {
             Matcher::Label(l.to_string())
         }
 
-        /// `heph r x //... --force` in miniature. `//a:probe`'s `get` builds
-        /// `//c:c`, which depends on `//x:d` (label `x`). The walk reaches `d`
-        /// first as `c`'s dependency, while resolving `probe`'s spec for the
-        /// label check, and only afterwards as a match. That first touch is
-        /// unforced, and it used to settle `d`'s per-addr cell from cache, so
-        /// the forced top-level call found nothing left to run.
+        /// A small form of `heph r x //... --force`. The `get` of `//a:probe`
+        /// builds `//c:c`, which depends on `//x:d` (label `x`). So the walk
+        /// reaches `d` first as a dependency of `c`, when it resolves the spec of
+        /// `probe` for the label check, and only later as a match. The first
+        /// resolution must already be forced. Otherwise it fills the cell of `d`
+        /// from the cache, and the forced top-level call runs nothing.
         #[tokio::test]
         async fn force_reaches_a_selected_target_first_resolved_as_a_dependency()
         -> anyhow::Result<()> {
@@ -24315,8 +24160,8 @@ pub(super) mod tests {
             Ok(())
         }
 
-        /// `--no-scratch` implies force and has the same first-caller shape, so
-        /// it rides the same selection.
+        /// `--no-scratch` implies force, and there too the first caller decides,
+        /// so it uses the same selection.
         #[tokio::test]
         async fn no_scratch_reaches_a_selected_target_first_resolved_as_a_dependency()
         -> anyhow::Result<()> {
@@ -24416,8 +24261,8 @@ pub(super) mod tests {
             Ok(())
         }
 
-        /// Force does not cascade upward: a selected dependency whose output
-        /// comes out the same leaves its unselected dependents cache hits.
+        /// Force does not reach dependents. When a selected dependency produces
+        /// the same output again, its unselected dependents stay cache hits.
         #[tokio::test]
         async fn a_forced_dependency_with_stable_output_does_not_rebuild_its_dependents()
         -> anyhow::Result<()> {
@@ -24445,10 +24290,10 @@ pub(super) mod tests {
             Ok(())
         }
 
-        /// The selection is per package, not per listed target: inside a
-        /// package the walk lists, a matched target the provider resolves but
-        /// does not list is forced too (go's `_lint-analyze`, `_go_mod`). A
-        /// deliberate choice — see `Selection`.
+        /// The selection is per package, not per listed target. In a package that
+        /// the walk lists, a matched target that the provider resolves but does
+        /// not list is forced too (go's `_lint-analyze`, `_go_mod`). `Selection`
+        /// gives the reason.
         #[tokio::test]
         async fn force_reaches_unlisted_targets_in_listed_packages() -> anyhow::Result<()> {
             let (engine, _root, _) = shaped_engine(
@@ -24475,12 +24320,12 @@ pub(super) mod tests {
             Ok(())
         }
 
-        /// A forced run of a cacheable dependency rewrites its durable entry,
-        /// and its dependents fold that output's hashout into their own keys.
-        /// It keeps a riding read for as long as its artifacts live, like any
-        /// cache hit, so another process forcing the same addr cannot rename
-        /// different bytes over the ones the dependents are reading — and lets
-        /// it go when they drop, though the request lives on.
+        /// A forced run of a cacheable dependency replaces its cache entry, and
+        /// its dependents put the hashout of that output into their own keys.
+        /// Like any cache hit, it keeps a read lock for as long as its artifacts
+        /// live, so no other process can delete the revision while the
+        /// dependents read it. The lock is released when the artifacts drop, even
+        /// though the request lives on.
         #[tokio::test]
         async fn a_forced_target_keeps_a_read_lock_while_its_artifacts_live() -> anyhow::Result<()>
         {
@@ -24508,12 +24353,13 @@ pub(super) mod tests {
             Ok(())
         }
 
-        /// A `mem_result` computation that completes but is never claimed — a
-        /// fail-fast sibling dropped between its resolution and its claim —
-        /// must not pin the revision for the rest of the request. The memoized
-        /// value carries no strong read (neither does the `mem_locked_result`
-        /// cell behind it): only the hand-off beside it does, and that dies
-        /// with the caller. A later claim re-acquires, revalidates, and serves.
+        /// A `mem_result` computation can complete and never be claimed, for
+        /// example when fail-fast drops a sibling between its resolution and its
+        /// claim. It must not keep the read lock on the revision for the rest of
+        /// the request. Neither the memoized value nor the `mem_locked_result`
+        /// cell behind it holds the read lock. Only the hand-off beside the value
+        /// does, and it is dropped with the caller. A later claim takes the lock
+        /// again, checks the revision again, and serves it.
         #[tokio::test]
         async fn an_unclaimed_result_holds_no_read_lock() -> anyhow::Result<()> {
             let (engine, _root, _) =
@@ -24555,13 +24401,13 @@ pub(super) mod tests {
             Ok(())
         }
 
-        /// Smoke test for the forced read lock around in_place write-back: a
-        /// forced in_place target over a selected, cacheable dependency, both
-        /// now riding reads, still writes the tree back and completes. (The
-        /// write-back guard itself resolves only `@heph/fs` addrs on its
-        /// hash-only request, and a forced run stores no fixpoint, so neither
-        /// nested request reaches the dependency today; this pins that the
-        /// combination stays deadlock-free if one ever does.)
+        /// A forced `in_place` target over a selected, cacheable dependency writes
+        /// the tree back and completes, while both hold their read locks.
+        ///
+        /// No nested request reaches the dependency: the write-back guard
+        /// resolves only `@heph/fs` addrs on its hash-only request, and a forced
+        /// run stores no fixpoint. If one ever does, this test fails when the
+        /// two deadlock.
         #[tokio::test]
         async fn an_in_place_target_over_a_forced_dependency_completes() -> anyhow::Result<()> {
             let (engine, root) = engine_with_home_fs(vec![
@@ -24592,9 +24438,9 @@ pub(super) mod tests {
             Ok(())
         }
 
-        /// A forced in_place target writes the tree back but registers no
-        /// fixpoint revision: the fixpoint check reads the same effective
-        /// `force` the per-addr cell executed with.
+        /// A forced `in_place` target writes the tree back but registers no
+        /// fixpoint revision. The fixpoint check reads the same effective `force`
+        /// that the cell of the addr executed with.
         #[tokio::test]
         async fn a_forced_in_place_target_stores_no_fixpoint() -> anyhow::Result<()> {
             let (engine, root) = engine_with_home_fs(vec![codegen_run_target(
@@ -24613,7 +24459,7 @@ pub(super) mod tests {
             assert_eq!(executions(&events, "//pkg:fmt"), 1, "{events:?}");
             assert_eq!(std::fs::read(pkg_dir.join("in.txt"))?, b"HELLO\n");
 
-            // The tree now hashes to what a fixpoint would be keyed on. Only a
+            // The tree has the hash that a fixpoint would be keyed on. Only a
             // stored fixpoint could make this unforced run a hit.
             let addr = hmodel::htaddr::parse_addr("//pkg:fmt")?;
             let (second, ev2) = resolve_collecting_events(&engine, &addr).await;
@@ -24626,11 +24472,10 @@ pub(super) mod tests {
             Ok(())
         }
 
-        /// The deadlock-freedom argument in `resolve_locked_inner`'s forced
-        /// branch rests on this: a hash-only request is its own request data,
-        /// inherits no selection, and refuses one. If a selection ever reached
-        /// one, a forced cacheable dependency would take the write lock under
-        /// the outer request's riding read and hang.
+        /// A hash-only request has its own request data. It inherits no selection
+        /// and refuses one. The forced branch of `resolve_locked_inner` relies on
+        /// this. With a selection, a hash-only request would take that branch for
+        /// a cacheable dependency and build it, which it must never do.
         #[tokio::test]
         async fn hash_only_state_never_carries_the_selector() -> anyhow::Result<()> {
             let (engine, _root, _) =
@@ -24651,8 +24496,8 @@ pub(super) mod tests {
             Ok(())
         }
 
-        /// An unforced selector run installs nothing and adds no work: the
-        /// whole warm graph stays cache hits.
+        /// An unforced selector run installs no selection and adds no work. Every
+        /// target of the cached graph stays a cache hit.
         #[tokio::test]
         async fn an_unforced_selector_run_installs_nothing_and_executes_nothing()
         -> anyhow::Result<()> {
@@ -24698,8 +24543,8 @@ pub(super) mod tests {
         }
 
         /// A provider whose listing fails contributes no packages to the
-        /// selection, and the walk then fails on the very same memoized cell —
-        /// a forced run never succeeds unforced for that provider's targets.
+        /// selection, and the walk then fails on the same memoized cell. So a
+        /// forced run never succeeds without forcing that provider's targets.
         #[tokio::test]
         async fn a_failed_listing_under_force_fails_the_run_from_the_same_cell()
         -> anyhow::Result<()> {
@@ -24723,10 +24568,10 @@ pub(super) mod tests {
             Ok(())
         }
 
-        /// `Selection::selects` is a second copy of the walk's matching ladder.
-        /// Over every candidate the walk lists, the two must pick the same set,
-        /// or a top-level target and the same target reached as a dependency
-        /// would disagree about force again.
+        /// `Selection::selects` is a second copy of the walk's matching steps.
+        /// Both must pick the same set from the candidates that the walk lists.
+        /// Otherwise force could apply to a target at the top level but not to
+        /// the same target reached as a dependency.
         #[tokio::test]
         async fn the_selection_agrees_with_the_walk() -> anyhow::Result<()> {
             let targets = vec![
@@ -24799,10 +24644,10 @@ pub(super) mod tests {
         use super::forced_selection::{Shape, labelled, shaped_engine};
         use super::*;
 
-        /// The nested walk behind query targets has no keep-going mode, by
-        /// type: its output becomes `pluginquery`'s deps and reaches a def hash.
-        /// A top-level walk on the same request skips the candidate; the nested
-        /// one still fails on it.
+        /// The nested walk behind query targets has no keep-going mode, and its
+        /// type ensures that: its output becomes the deps of `pluginquery` and
+        /// reaches a def hash. A top-level walk on the same request skips the
+        /// failing candidate, but the nested one still fails on it.
         #[tokio::test]
         async fn provider_executor_query_stays_complete() -> anyhow::Result<()> {
             let engine = engine_with_failing(
@@ -24816,9 +24661,9 @@ pub(super) mod tests {
             let rs = engine.new_state();
             let x = Matcher::Label("x".to_string());
 
-            // `query_spec`, not `query`: the listing carries labels, so `query`
-            // trusts it and never resolves `bad`; `query_spec` resolves each
-            // match, and that is where a top-level walk skips it.
+            // This uses `query_spec` because the listing has labels, so `query`
+            // trusts it and never resolves `bad`. `query_spec` resolves each
+            // match, and there a top-level walk skips it.
             let gaps = crate::engine::Gaps::new("label(x)");
             let top: Vec<String> = SArc::clone(&engine)
                 .query_spec(rs.clone(), &x, Discovery::KeepGoing(gaps.clone()))
@@ -24837,10 +24682,10 @@ pub(super) mod tests {
             Ok(())
         }
 
-        /// A provider whose package listing fails is skipped by a keep-going
-        /// walk, and is still an `Err` for `states_under` on the same request:
-        /// the walk never writes a short list into the memoized cells, and go's
-        /// `list` reaches a def hash through what `states_under` returns.
+        /// A keep-going walk skips a provider whose package listing fails, but
+        /// `states_under` on the same request still returns an `Err` for it. The
+        /// walk never writes an incomplete list into the memoized cells, because
+        /// go's `list` reaches a def hash through what `states_under` returns.
         #[tokio::test]
         async fn states_under_stays_complete_under_a_keep_going_walk() -> anyhow::Result<()> {
             let (engine, _root, _) = shaped_engine(
@@ -24868,7 +24713,7 @@ pub(super) mod tests {
     }
 }
 
-/// What a request that let go of its read on a revision gets back.
+/// What a request gets back after it released its read lock on a revision.
 #[cfg(test)]
 #[path = "guard_slot_tests.rs"]
 mod guard_slot_tests;
@@ -24926,10 +24771,10 @@ mod build_lock_tests {
             .collect()
     }
 
-    /// Diagnosability (D1): a build waiting for another build of its target
-    /// past the notice threshold is announced once, and cleared when the wait
-    /// ends. A target nobody builds says nothing, and neither does one whose
-    /// revision is only being read: a build does not wait for readers.
+    /// When a build waits for another build of its target for longer than the
+    /// notice threshold, the wait is announced once, and cleared when it ends.
+    /// Nothing is announced when no other build runs or when the revision is only
+    /// being read, because a build does not wait for readers.
     #[tokio::test]
     async fn a_build_announces_its_wait_for_another_build_and_none_for_readers() {
         let _rt = crate::engine::test_rt_enter();

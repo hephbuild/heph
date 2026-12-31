@@ -1,22 +1,22 @@
-//! A URL as a message may quote it.
+//! Removes the secrets from a URL, so that a message can quote it.
 //!
-//! Here rather than in `hfetch` so a crate that only parses configuration
-//! (`hconfig`'s `plugins:` entries) words its errors the same way the
-//! fetching code does, without depending on an HTTP client.
+//! This is not in `hfetch`, because `hconfig` also needs it for the errors of
+//! `plugins:` entries, and it must not depend on an HTTP client.
 
 use std::borrow::Cow;
 
 /// `url` as a message may quote it: scheme, host, port and path, without the
 /// userinfo, the query or the fragment.
 ///
-/// The userinfo is credential material, and a presigned URL (an object
-/// store's signature, a CDN token, the URL a release asset redirects to)
-/// carries its credential in the query, so no error or log quotes a URL any
-/// other way (I7).
+/// Every error and log that quotes a URL must use this. The userinfo is
+/// credential material. A presigned URL has its credential in the query, for
+/// example the signature of an object store, the token of a CDN, or the URL
+/// that a release asset redirects to.
 ///
-/// What is not a URL with a host is `<redacted>`: nothing says which part of
-/// it is the secret. Only text with no scheme that holds none of `@`, `?` and
-/// `#` (a relative path, a `${read://…}` reference) is shown as written.
+/// Text that is not a URL with a host becomes `<redacted>`, because nothing
+/// says which part of it is the secret. The exception is text with no scheme
+/// and none of `@`, `?` and `#`, such as a relative path or a `${read://…}`
+/// reference. It is shown as written.
 pub fn redact_url(url: &str) -> Cow<'_, str> {
     use url::{ParseError, Position, Url};
     let mut parsed = match Url::parse(url) {
@@ -44,13 +44,13 @@ pub fn redact_url(url: &str) -> Cow<'_, str> {
     Cow::Owned(parsed.into())
 }
 
-/// Drop what [`redact_url`] drops, in place.
+/// Removes the userinfo, the query and the fragment from `url`, in place.
 pub fn strip_secrets(url: &mut url::Url) {
     url.set_query(None);
     url.set_fragment(None);
-    // Both refuse only a URL that has no host or cannot be a base (and
-    // `set_username` a `file:` one), none of which can carry userinfo: either
-    // outcome leaves none.
+    // Both calls fail only for a URL that has no host or cannot be a base, and
+    // `set_username` also for a `file:` URL. None of these can have userinfo, so
+    // an error is safe to ignore.
     let (Ok(()) | Err(())) = url.set_password(None);
     let (Ok(()) | Err(())) = url.set_username("");
 }
@@ -70,7 +70,7 @@ mod tests {
             ("https://h.example/a#tok=s3cr3t", "https://h.example/a"),
             ("https://u:s3cr3t@h.example/a", "https://h.example/a"),
             ("https://s3cr3t@h.example/a", "https://h.example/a"),
-            // An `@` in the path is no userinfo.
+            // An `@` in the path is not userinfo.
             ("https://h.example/@s/a?q=1", "https://h.example/@s/a"),
             ("https:/u:s3cr3t@h.example/a", "https://h.example/a"),
             ("st://u:s3cr3t@bucket/a?q=1", "st://bucket/a"),

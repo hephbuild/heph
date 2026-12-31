@@ -3,23 +3,24 @@
 //!
 //! `tracing`'s macros take a `'static` target, fixed at the call site, so the host
 //! cannot write `debug!(target: <string from the plugin>, ..)`. Re-emitting under
-//! one fixed target (`heph::plugin`, as this used to) breaks every per-crate
-//! directive: `HEPH_LOG=net_client=debug` never matches an event from a plugin's
-//! dependency `net_client`, and its debug events fall to the default `info` level.
+//! one fixed target (`heph::plugin`) would break every per-crate directive:
+//! `HEPH_LOG=net_client=debug` would never match an event from a plugin's
+//! dependency `net_client`, and its debug events would fall to the default `info`
+//! level.
 //!
 //! Instead each distinct `(target, level)` gets a callsite built at runtime and
-//! registered like a macro's static one, so `EnvFilter` (and every other layer)
+//! registered like a macro's static one. So `EnvFilter` (and every other layer)
 //! sees the plugin's module path exactly as if the crate were linked into the
-//! host. Callsites are leaked: `tracing` requires `'static` metadata, and the set
-//! is bounded by the targets compiled into the loaded plugins — capped regardless
-//! at [`MAX_TARGETS`] per level, past which events fall back to `heph::plugin`.
+//! host. Callsites are leaked, because `tracing` requires `'static` metadata. The
+//! targets compiled into the loaded plugins bound the set. It is also capped at
+//! [`MAX_TARGETS`] per level, past which events fall back to `heph::plugin`.
 //!
 //! The other direction: [`set_plugin_log_filter`] records the host's filter as a
-//! portable `pb::LogFilter`, which the loader hands each plugin so it can drop what
-//! the host would discard before formatting and forwarding it.
+//! portable `pb::LogFilter`. The loader hands it to each plugin, so that the plugin
+//! can drop what the host would discard before formatting and forwarding it.
 //!
 //! A plugin's lines reach the host unredacted, so the host scrubs each one of
-//! the credential material this process holds ([`add_log_redaction`], D14).
+//! the credential material this process holds ([`add_log_redaction`]).
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
@@ -39,8 +40,8 @@ use tracing_core::Kind;
 use tracing_core::callsite::Callsite;
 
 /// Distinct targets interned per level before falling back to [`FALLBACK_TARGET`].
-/// Generous for real plugins (module paths of the plugin and its deps); a bound
-/// on what a plugin sending made-up targets can leak.
+/// A real plugin (module paths of the plugin and its deps) stays far below it. It
+/// bounds what a plugin that sends made-up targets can leak.
 const MAX_TARGETS: usize = 4096;
 
 /// Target used once [`MAX_TARGETS`] is reached; the plugin's target is then
@@ -52,8 +53,8 @@ const FALLBACK_TARGET: &str = "heph::plugin";
 /// heph's own.
 const FIELDS: &[&str] = &["message", "plugin"];
 
-/// Metadata [`PluginCallsite::metadata`] returns if its own is unset, which the
-/// construction order rules out; it exists to keep that path panic-free.
+/// Metadata [`PluginCallsite::metadata`] returns if its own is unset. The
+/// construction order rules that out. This exists to keep that path panic-free.
 struct FallbackCallsite;
 static FALLBACK_CALLSITE: FallbackCallsite = FallbackCallsite;
 static FALLBACK_META: Metadata<'static> = tracing_core::metadata! {
@@ -74,8 +75,9 @@ impl Callsite for FallbackCallsite {
 }
 
 /// A runtime-built event callsite. `meta` is set once, right after the callsite
-/// is leaked (its `FieldSet` must name the callsite's own `'static` address), and
-/// before it is registered or published — so it is never observed unset.
+/// is leaked, because its `FieldSet` must name the callsite's own `'static`
+/// address. That is before the callsite is registered or published, so nobody
+/// sees it unset.
 struct PluginCallsite {
     meta: OnceLock<Metadata<'static>>,
 }
@@ -163,9 +165,9 @@ pub fn emit(level: Level, target: &str, message: &str) {
     if level > LevelFilter::current() {
         return;
     }
-    // Both of the event's fields: the message carries the plugin's own fields,
-    // which its SDK renders into the line before sending it, and the target is
-    // re-emitted as the `plugin` field and the callsite's target.
+    // Scrub both. The message carries the plugin's own fields, which its SDK
+    // renders into the line before sending it. The target is re-emitted as the
+    // `plugin` field and as the callsite's target.
     let needles = log_needles();
     let target = &*scrub(needles.as_ref(), target);
     let message = &*scrub(needles.as_ref(), message);
@@ -175,17 +177,17 @@ pub fn emit(level: Level, target: &str, message: &str) {
 /// The most fields of one event that are shown.
 const MOST_FIELDS: usize = 128;
 
-/// A field of an event that is not a line yet.
+/// A field of an event that is not rendered into a line yet.
 #[derive(Debug, Clone, Copy)]
 pub struct EventField<'a> {
     pub name: &'a str,
     pub value: &'a str,
-    /// It is no text, and is shown without quotes.
+    /// The value is not a text, and is shown without quotes.
     pub rendered: bool,
 }
 
-/// [`emit`] for an event whose fields arrive one by one. Each is scrubbed before it is quoted: a
-/// secret with a line break in it is not found any more in its quoted form.
+/// [`emit`] for an event whose fields arrive one by one. Each is scrubbed before it is quoted,
+/// because quoting changes a secret that has a line break in it.
 pub fn emit_event<'a>(
     level: Level,
     target: &str,
@@ -213,7 +215,7 @@ pub fn emit_event<'a>(
     show(level, &scrub(needles, target), &line);
 }
 
-/// Shows what is scrubbed already.
+/// Sends the event to the host's dispatcher. The caller has scrubbed `target` and `message`.
 fn show(level: Level, target: &str, message: &str) {
     let Some(meta) = intern(target, level) else {
         match level {
@@ -244,46 +246,47 @@ fn show(level: Level, target: &str, message: &str) {
     });
 }
 
-/// Most values the live redaction set holds. Past it the oldest is dropped:
-/// a set that only grew would hold every token a long-lived host (the
+/// Most values the live redaction set holds. Past it the oldest is dropped.
+/// A set that only grew would hold every token a long-lived host (the
 /// editor's language server) ever refreshed. A refresh replaces a value,
-/// so the one dropped is the one longest replaced. Each value is a secret of
-/// a kilobyte or so, so the set stays within a few megabytes, and its encoded
-/// forms, once an error or an event needs them, within a few tens.
+/// so the value dropped is the one that was replaced first. Each value is a
+/// secret of about a kilobyte, so the set stays within a few megabytes. Its
+/// encoded forms, which an error or an event needs, stay within a few tens of
+/// megabytes.
 const MAX_LOG_REDACTIONS: usize = 1024;
 
 /// The secret values every plugin log line is scrubbed of: the credential
-/// material this process has acquired or read from its store (D14).
+/// material this process has acquired or read from its store.
 ///
-/// Process-global, because a plugin's log sink is: a cdylib installs its
-/// forwarding subscriber once, and its lines carry no request or engine to
-/// look a request-scoped set up from. Nothing is removed when an engine is
-/// dropped, since another engine in the process may hold the same material;
+/// The set is process-global, because a plugin's log sink is. A cdylib installs
+/// its forwarding subscriber once, and its lines name no request or engine whose
+/// own set could be used. Nothing is removed when an engine is dropped, since
+/// another engine in the process may hold the same material.
 /// [`MAX_LOG_REDACTIONS`] is the bound instead.
 #[derive(Default)]
 struct LiveRedactions {
     /// Oldest first, for eviction.
     order: VecDeque<Arc<str>>,
     known: HashSet<Arc<str>>,
-    /// The [escaped forms](escaped_forms) of each of `order` that has any:
-    /// written once, when the value comes in, and gone with it.
+    /// The [escaped forms](escaped_forms) of each value of `order` that has any.
+    /// They are computed once, when the value is added, and removed with it.
     escaped: HashMap<Arc<str>, Vec<String>>,
-    /// The scrubber of log lines, over `order` and `escaped`; `None` when it is empty. Rebuilt on
-    /// each change, which is an acquire, never a log line.
+    /// The scrubber of log lines, over `order` and `escaped`; `None` when it is empty. It is
+    /// rebuilt on each change of the set, never for a log line.
     needles: Option<Arc<Needles>>,
-    /// [`all_needles`](Self::all_needles), once somebody has asked for it since the last change.
+    /// [`all_needles`](Self::all_needles), built on the first call after a change.
     all: OnceLock<Option<Arc<Needles>>>,
-    /// Which credential's materials hold each of `order`: every value comes
-    /// in attributed to the credential it is material of, and leaves only
-    /// once no kept material of any credential has it.
+    /// Which credential's materials hold each value of `order`. Every value is
+    /// recorded for the credential it is material of. It leaves only once no
+    /// kept material of any credential has it, or by eviction.
     history: MaterialHistory,
 }
 
 impl LiveRedactions {
     /// Add `values`, a material of the credential resolved under `key`
-    /// (acquired, read from a store or handed out), as that credential's
-    /// current one when it is not one of its kept materials already: a
-    /// value leaves the set only once no credential holding it keeps it.
+    /// (acquired, read from a store or handed out). It becomes that
+    /// credential's current material, unless it is one of its kept materials
+    /// already. A refresh removes a value only once no credential keeps it.
     /// Returns whether the set changed.
     fn add(&mut self, key: &str, values: &[&str], max: usize) -> bool {
         let rotated = self.history.rotate(key, [], values.iter().copied());
@@ -291,9 +294,10 @@ impl LiveRedactions {
     }
 
     /// Add `new`, the material that replaced `held` for the credential
-    /// resolved under `key`, and drop the values of that credential's
-    /// material [`KEPT_MATERIALS`] refreshes old that nothing else holds.
-    /// Returns whether the set changed.
+    /// resolved under `key`. The credential keeps its newest
+    /// [`KEPT_MATERIALS`] materials. The values of an older one are dropped,
+    /// unless a kept material of any credential has them. Returns whether the
+    /// set changed.
     fn rotate<'a>(
         &mut self,
         key: &str,
@@ -305,11 +309,11 @@ impl LiveRedactions {
         self.apply(&rotated.removed, new.iter().copied(), max)
     }
 
-    /// Drop `removed`, then add each of `values` at or over the floor
-    /// ([`REDACT_MIN_LEN`]; a shorter one cannot be scrubbed without
-    /// corrupting ordinary output) not in the set: one [`MAX_LOG_REDACTIONS`]
-    /// dropped is added back. Rebuilds the scrubber when the set changed,
-    /// and says whether it did.
+    /// Drop `removed`, then add each of `values` that is not in the set. A
+    /// value that [`MAX_LOG_REDACTIONS`] dropped is added back. A value shorter
+    /// than [`REDACT_MIN_LEN`] is skipped, because scrubbing it would corrupt
+    /// ordinary output. Rebuilds the scrubber when the set changed, and returns
+    /// whether it did.
     fn apply<'a>(
         &mut self,
         removed: &[Arc<str>],
@@ -354,8 +358,8 @@ impl LiveRedactions {
     }
 
     /// The scrubber of errors and events: each value and its [`encoded_forms`]. A text is searched
-    /// once for each form, so the many log lines go without base64. It is the same one until the next
-    /// change.
+    /// once for each form, so log lines, which are many, are not searched for base64. Every call
+    /// returns the same scrubber until the set changes.
     fn all_needles(&self) -> Option<Arc<Needles>> {
         let build = || {
             let encoded: Vec<String> = self.order.iter().flat_map(|v| encoded_forms(v)).collect();
@@ -374,8 +378,9 @@ impl LiveRedactions {
 }
 
 /// Every form that an error or an event is scrubbed of for `secret`, beside `secret` itself: escaped,
-/// as a part of a URL and in base64. None for one too short to be scrubbed ([`REDACT_MIN_LEN`]). The
-/// one place that says which, for the live redaction set and for what a request alone knows.
+/// as a part of a URL and in base64. Empty for a secret too short to be scrubbed
+/// ([`REDACT_MIN_LEN`]). Only this function decides the forms, both for the live redaction set and
+/// for the secrets that only one request knows.
 pub fn encoded_forms(secret: &str) -> Vec<String> {
     if secret.len() < REDACT_MIN_LEN {
         return Vec::new();
@@ -385,17 +390,17 @@ pub fn encoded_forms(secret: &str) -> Vec<String> {
     forms
 }
 
-/// `secret` as a log line may hold it between quotes, where that is not
-/// `secret` itself: as Rust's `Debug` writes it, which is how a plugin's SDK
-/// renders a text or debug field, and as JSON does, when that differs. And as a URL holds it, which
-/// an HTTP client's error quotes.
+/// The forms of `secret` that a log line may hold, where they differ from
+/// `secret` itself. They are: as Rust's `Debug` writes it, which is how a
+/// plugin's SDK renders a text or debug field; as JSON does, when that differs;
+/// and as a URL holds it, because an HTTP client's error quotes the URL.
 fn escaped_forms(secret: &str) -> Vec<String> {
     let unquoted = |quoted: String| -> Option<String> {
         let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
         (inner != secret).then(|| inner.to_owned())
     };
     let mut forms: Vec<String> = unquoted(format!("{secret:?}")).into_iter().collect();
-    // A string always encodes; were it ever not to, the other forms stand.
+    // A string always encodes. If it ever did not, the other forms would still be returned.
     if let Some(json) = serde_json::to_string(secret).ok().and_then(unquoted)
         && !forms.contains(&json)
     {
@@ -405,9 +410,9 @@ fn escaped_forms(secret: &str) -> Vec<String> {
     forms
 }
 
-/// `secret` as a part of a URL, with everything encoded that is not always plain there (RFC 3986,
-/// 2.3): in upper case, as most write it, and in lower case where that differs. Empty if nothing is
-/// encoded.
+/// `secret` as a part of a URL, with every byte percent-encoded that is not an unreserved character
+/// (RFC 3986, section 2.3). The codes are in upper case, as most clients write them, and in lower
+/// case where that differs. Empty if nothing is encoded.
 fn percent_encoded(secret: &str) -> Vec<String> {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
     if secret.bytes().all(plain) {
@@ -429,9 +434,9 @@ fn percent_encoded(secret: &str) -> Vec<String> {
     forms
 }
 
-/// What a text in base64 has of `secret`, wherever in the encoded text that begins: three bytes are
-/// four characters, so there are three ways to begin, each in two alphabets. The characters that have
-/// a bit of what is before or behind the secret are left out, since that is not known.
+/// The characters that `secret` gives in a base64 text, wherever in the text it begins. Three bytes
+/// are four characters, so there are three ways to begin, each in two alphabets. A character that
+/// also holds a bit of what is before or after the secret is left out, since that is not known.
 fn base64_forms(secret: &str) -> Vec<String> {
     let mut forms = Vec::with_capacity(6);
     for before in 0..3 {
@@ -454,22 +459,25 @@ fn live_redactions() -> &'static RwLock<LiveRedactions> {
 /// Scrub `values`, a material of the credential resolved under `key`, out
 /// of every plugin log line forwarded from now on.
 ///
-/// The engine calls this with each credential material's secrets as it
+/// The engine calls this with the secrets of each credential material when it
 /// acquires one or reads it from its store, before any plugin is handed it,
-/// and on every hand-out. The material is recorded as `key`'s current one
-/// unless it is one of `key`'s kept materials already, so a value stays
-/// scrubbed while any credential holding it keeps it: a refresh of another
-/// credential handed the same value does not take it out
+/// and on every hand-out. The material is recorded as `key`'s current one,
+/// unless it is one of `key`'s kept materials already. So a value stays
+/// scrubbed while any credential keeps it: a refresh of another credential
+/// that was handed the same value does not remove it
 /// ([`rotate_log_redaction`]).
 ///
-/// Best-effort, as the run log's tee is: each event is scrubbed whole, so a
-/// secret a plugin splits across two events, or transforms (base64), passes
-/// through. Three transforms do not: a value is also scrubbed as Rust's
-/// `Debug` escapes it, which is how the SDK renders a field, as JSON does,
-/// and percent-encoded, as a URL holds it, in either case. Base64 is only
-/// looked for in errors and events ([`live_needles`]), which are few. Escaped
-/// twice (the `Debug` of a JSON text holding it), it passes through. So does a
-/// line forwarded before the value was added, such as a source plugin logging the material it is about to return.
+/// This is best-effort, like the scrubbing of the run log. Each event is
+/// scrubbed on its own, for the value and three encoded forms of it: as Rust's
+/// `Debug` escapes it, which is how the SDK renders a field; as JSON does; and
+/// percent-encoded as in a URL, in upper or lower case. These pass through:
+///
+/// - a secret that a plugin splits across two events;
+/// - a secret in base64, which is only looked for in errors and events
+///   ([`live_needles`]), because they are few;
+/// - a secret escaped twice (the `Debug` of a JSON text that holds it);
+/// - a line forwarded before the value was added, such as a source plugin that
+///   logs the material it is about to return.
 pub fn add_log_redaction<'a>(key: &str, values: impl IntoIterator<Item = &'a str>) {
     let values: Vec<&str> = values.into_iter().collect();
     let set = live_redactions();
@@ -488,9 +496,9 @@ pub fn add_log_redaction<'a>(key: &str, values: impl IntoIterator<Item = &'a str
 
 /// Scrub `new`, the material that replaced `held` for the credential
 /// resolved under `key` (a refresh), out of every plugin log line forwarded
-/// from now on, and stop scrubbing the values of that credential's material
-/// [`KEPT_MATERIALS`] refreshes old that no other credential's kept material
-/// has. Within [`MAX_LOG_REDACTIONS`] still.
+/// from now on. The credential keeps its newest [`KEPT_MATERIALS`] materials.
+/// The values of an older one are not scrubbed any more, unless a kept material
+/// of any credential has them. The bound [`MAX_LOG_REDACTIONS`] still holds.
 ///
 /// [`KEPT_MATERIALS`]: hdriver_support::redact::KEPT_MATERIALS
 pub fn rotate_log_redaction<'a>(
@@ -505,8 +513,8 @@ pub fn rotate_log_redaction<'a>(
         .rotate(key, held, &new, MAX_LOG_REDACTIONS);
 }
 
-/// Record `values` as the material the credential resolved under `key` was
-/// handed to a run, when nothing has recorded one for it yet: a later
+/// Record `values` as the material that a run was handed for the credential
+/// resolved under `key`, when nothing has recorded one for it yet. A later
 /// [`rotate_log_redaction`] of another credential handed the same value
 /// then leaves it in the set while this one still holds it. Nothing is
 /// added to the set. [`add_log_redaction`] records the material under the
@@ -530,8 +538,8 @@ pub fn seed_log_redaction<'a>(key: &str, values: impl IntoIterator<Item = &'a st
         .seed(key, values);
 }
 
-/// Whether plugin log lines are scrubbed of `value` now: for a test of a
-/// caller that adds or rotates values.
+/// Whether plugin log lines are scrubbed of `value`. It is for the tests of
+/// callers that add or rotate values.
 #[doc(hidden)]
 pub fn log_redaction_holds(value: &str) -> bool {
     value.len() >= REDACT_MIN_LEN
@@ -543,9 +551,9 @@ pub fn log_redaction_holds(value: &str) -> bool {
 }
 
 /// The scrubber of errors and events over the live redaction set ([`add_log_redaction`]), `None` when
-/// it is empty. Its values are those that heph knows as secrets, whoever has them, so the engine
-/// blanks what it says of a failure with it too. It has more forms of each than a log line is searched
-/// for: base64 too. It is the same one until the set changes, and another one then.
+/// it is empty. Its values are all those that heph knows as secrets, whichever credential has them,
+/// so the engine also scrubs its reports of a failure with it. It searches for base64 too, which the
+/// scrubber of log lines does not. Every call returns the same scrubber until the set changes.
 pub fn live_needles() -> Option<Arc<Needles>> {
     live_redactions()
         .read()
@@ -570,9 +578,9 @@ fn scrub<'s>(needles: Option<&Arc<Needles>>, s: &'s str) -> Cow<'s, str> {
     }
 }
 
-/// `text` of a plugin's as part of one line that the user reads: scrubbed of the live redaction set,
-/// then escaped, a line break too, and only then cut to `cap` bytes. A cut before that could leave the
-/// first half of a secret, and an escape a form of it that is not found.
+/// `text` from a plugin as part of one line that the user reads. It is scrubbed of the live redaction
+/// set, then escaped, line breaks included, and only then cut to `cap` bytes. The order matters: a cut
+/// first could leave half of a secret, and an escape first could leave a form that is not found.
 pub(crate) fn shown_on_a_line(text: &str, cap: usize) -> String {
     let needles = live_needles();
     let line = scrub(needles.as_ref(), text).replace('\n', "\\n");
@@ -580,8 +588,8 @@ pub(crate) fn shown_on_a_line(text: &str, cap: usize) -> String {
 }
 
 /// The host's log filter, handed to each plugin at load ([`plugin_log_filter`]).
-/// `None` until the host sets one, and then no plugin is sent a filter — it
-/// forwards everything.
+/// `None` until the host sets one. A plugin loaded before that gets no filter
+/// and forwards everything.
 static LOG_FILTER: RwLock<Option<pb::LogFilter>> = RwLock::new(None);
 
 /// Record the host's log filter for every plugin loaded from now on. `directives`
@@ -601,10 +609,10 @@ pub(crate) fn plugin_log_filter() -> Option<pb::LogFilter> {
 }
 
 /// Express the host's filter in the portable `pb::LogFilter` shape. A plain
-/// `target=level` list maps over directive for directive. Anything else — span or
-/// field directives, which no plugin can evaluate, or syntax this reader is not
-/// sure it reads as `EnvFilter` does — becomes just the filter's overall maximum:
-/// over-forwarding is the safe direction, since the host filters again.
+/// `target=level` list is converted directive by directive. Anything else becomes
+/// just the filter's overall maximum: span or field directives, which no plugin
+/// can evaluate, and syntax that this reader may read differently from
+/// `EnvFilter`. A plugin may forward too much, since the host filters again.
 fn log_filter(directives: &str, max: Option<LevelFilter>) -> pb::LogFilter {
     plain_directives(directives).unwrap_or_else(|| pb::LogFilter {
         default_level: Some(pb_level(max.unwrap_or(LevelFilter::TRACE)).into()),
@@ -613,14 +621,15 @@ fn log_filter(directives: &str, max: Option<LevelFilter>) -> pb::LogFilter {
 }
 
 /// `directives` read as `EnvFilter` reads a plain list, or `None` if it is not
-/// one. Not `Targets::from_str`: that accepts some `EnvFilter` strings and reads
-/// them more narrowly — `info,` as ERROR, `x=` as `x` at ERROR, `[span]=trace` as
-/// a literal target — which would make a plugin drop what the host shows.
+/// one. `Targets::from_str` does not work here: it accepts some `EnvFilter` strings
+/// and reads them more narrowly, so a plugin would drop what the host shows. It
+/// reads `info,` as ERROR, `x=` as `x` at ERROR, and `[span]=trace` as a literal
+/// target.
 ///
 /// `EnvFilter`'s rules: empty pieces are skipped; a bare piece is the default
 /// level if it parses as one, else a target at TRACE; `target=` is TRACE. A
-/// repeated target or default keeps the most verbose level, never narrower than
-/// either reading of the repeat.
+/// repeated target or default keeps the most verbose level, so the result is never
+/// narrower than `EnvFilter`'s.
 fn plain_directives(directives: &str) -> Option<pb::LogFilter> {
     fn merge(slot: &mut Option<LevelFilter>, level: LevelFilter) {
         *slot = Some(slot.map_or(level, |l| l.max(level)));
@@ -713,14 +722,14 @@ mod filter_tests {
         );
     }
 
-    /// No bare level: `EnvFilter` drops whatever no directive names, so must the plugin.
+    /// Without a bare level, `EnvFilter` drops whatever no directive names, so the plugin must too.
     #[test]
     fn no_default_level_is_off() {
         let f = log_filter("net_client=debug", Some(LevelFilter::DEBUG));
         assert_eq!(f.default_level, level(L::Off));
     }
 
-    /// A span directive cannot be evaluated by a plugin: send only the maximum.
+    /// A plugin cannot evaluate a span directive, so it is sent only the maximum.
     #[test]
     fn span_directive_falls_back_to_the_maximum() {
         let f = log_filter("info,[build]=trace", Some(LevelFilter::TRACE));
@@ -750,10 +759,10 @@ mod filter_tests {
         level <= to_filter(allowed)
     }
 
-    /// The confirmed invariant — a plugin may forward more than the host shows,
-    /// never less — checked against the real `EnvFilter`: every event the host
-    /// shows, at every level, for every target, inside a span and out, is one the
-    /// filter sent to the plugin admits.
+    /// A plugin may forward more than the host shows, never less. This is checked
+    /// against the real `EnvFilter`: the filter sent to the plugin admits every
+    /// event the host shows, at every level, for every target, inside a span and
+    /// out.
     #[test]
     fn plugin_never_drops_what_the_host_shows() {
         use std::sync::{Arc, Mutex};
@@ -908,8 +917,8 @@ mod tests {
         seen.lock().expect("lock").clone()
     }
 
-    /// The reported bug: `RUST_LOG=info,net_client=debug` showed no `net_client`
-    /// line, because every plugin event was re-emitted as `heph::plugin`.
+    /// If every plugin event were re-emitted as `heph::plugin`,
+    /// `RUST_LOG=info,net_client=debug` would show no `net_client` line.
     #[test]
     fn per_crate_directive_matches_the_plugins_target() {
         let seen = capture("info,net_client=debug", || {
@@ -935,8 +944,8 @@ mod tests {
         );
     }
 
-    /// A target is interned once per level; a later subscriber with a different
-    /// filter still gets to decide for the already-interned callsite.
+    /// A target is interned once per level. A later subscriber with a different
+    /// filter still decides for the callsite that is interned already.
     #[test]
     fn interned_callsite_is_reused_under_a_different_filter() {
         let on = capture("plugtest_reuse=debug", || {
@@ -960,7 +969,7 @@ mod tests {
     }
 
     /// A value added after a plugin logged is scrubbed from its next line on:
-    /// the set is live, not fixed when the plugin loaded (E3).
+    /// the set is live, not fixed when the plugin loaded.
     #[test]
     fn a_secret_in_a_message_is_scrubbed_from_when_it_is_added() {
         let seen = capture("plugtest_redact_msg=info", || {
@@ -1028,7 +1037,7 @@ mod tests {
         );
     }
 
-    /// The first ones are shown, and the event with them.
+    /// An event with more fields is still shown, with its first 128.
     #[test]
     fn an_event_has_at_most_128_fields() {
         let names: Vec<_> = (0..129).map(|nth| format!("f{nth}")).collect();
@@ -1051,8 +1060,7 @@ mod tests {
     }
 
     /// One event whose message spans lines is scrubbed whole. A secret split
-    /// across two *events* is not: each is scrubbed on its own (best-effort,
-    /// as the run log's tee is for a value the tool split).
+    /// across two *events* is not found, because each is scrubbed on its own.
     #[test]
     fn a_secret_on_the_second_line_of_an_event_is_scrubbed() {
         super::add_log_redaction("plugtest-line2", ["tok-line2-0123456789"]);
@@ -1139,11 +1147,11 @@ mod tests {
         ]
     }
 
-    /// As an `Authorization: Basic` header has it, behind a user of any length. All that stays of the
-    /// base64 text are the characters that have a bit of what is around the secret.
+    /// An `Authorization: Basic` header holds the secret after a user name of any length. Only the
+    /// base64 characters that also hold a bit of what is around the secret stay.
     #[test]
     fn a_secret_in_base64_is_scrubbed_wherever_it_begins() {
-        // The first is another text in each alphabet.
+        // The first one gives a different text in each alphabet.
         for (n, secret) in ["~~~???~~~???", "8 bytes?", "ünïcödé-tök"]
             .into_iter()
             .enumerate()
@@ -1187,8 +1195,8 @@ mod tests {
         assert!(shown.starts_with("[redacted]"), "{shown}");
     }
 
-    /// A secret of the least length has forms of ten characters. They are in no text by chance, and one
-    /// that is shorter has none at all.
+    /// A secret of the minimum length has base64 forms of ten characters, too long to occur in a text
+    /// by chance. A shorter secret has no forms at all.
     #[test]
     fn ordinary_text_is_not_scrubbed_of_encoded_forms() {
         let mut set = super::LiveRedactions::default();
@@ -1210,7 +1218,8 @@ mod tests {
         assert_eq!(redact_str(&needles, &text), text);
     }
 
-    /// The engine takes a scrubber that is another one for a changed set, and builds its own anew then.
+    /// The engine rebuilds its own scrubber when this one is a different object, so the object must
+    /// change with the set, and only then.
     #[test]
     fn the_scrubber_of_errors_is_one_until_the_set_changes() {
         let mut set = super::LiveRedactions::default();
@@ -1236,8 +1245,8 @@ mod tests {
         assert!(shown.starts_with(&format!("{gone} [redacted]")), "{shown}");
     }
 
-    /// The escaped forms leave with their secret, evicted or rotated out,
-    /// and a secret that escaping does not change has none.
+    /// The escaped forms leave with their secret, whether it is evicted or
+    /// rotated out. A secret that escaping does not change has none.
     #[test]
     fn escaped_forms_leave_with_their_secret() {
         let mut set = super::LiveRedactions::default();
@@ -1297,9 +1306,9 @@ mod tests {
         );
     }
 
-    /// R-I11: a refreshed credential keeps its current material and the 4
-    /// before it; the one acquired first leaves at the fifth refresh, and
-    /// the scrubber with it. Another credential's value stays.
+    /// A refreshed credential keeps its current material and the 4 before it.
+    /// The material acquired first leaves the set and the scrubber at the
+    /// fifth refresh. Another credential's value stays.
     #[test]
     fn a_rotation_keeps_the_current_material_and_the_four_before_it() {
         use hdriver_support::redact::KEPT_MATERIALS;
@@ -1329,9 +1338,9 @@ mod tests {
         );
     }
 
-    /// HE2: two credentials acquired with the same value and seeded at a
-    /// run's spawn; one refreshes six times. The other never refreshes, so
-    /// the value stays scrubbed.
+    /// Two credentials are handed to a run with the same value, and one
+    /// refreshes six times. The other never refreshes, so the value stays
+    /// scrubbed.
     #[test]
     fn a_value_another_seeded_credential_holds_survives_six_rotations() {
         let mut set = super::LiveRedactions::default();
@@ -1350,10 +1359,10 @@ mod tests {
         assert!(!set.holds([tok(1).as_str()]));
     }
 
-    /// E7: two credentials acquire (or read from a store) the same value,
-    /// and no run seeds either. A refresh of one past it leaves it scrubbed
-    /// while the other holds it; once the other refreshes past it too, it
-    /// leaves the set.
+    /// Two credentials acquire (or read from a store) the same value, and no
+    /// run seeds either. When one has refreshed often enough to let the value
+    /// go, it stays scrubbed while the other holds it. When the other lets it
+    /// go too, it leaves the set.
     #[test]
     fn a_value_is_scrubbed_until_every_credential_adding_it_lets_it_go() {
         let mut set = super::LiveRedactions::default();

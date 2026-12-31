@@ -1,10 +1,10 @@
 use crate::engine::provider::TargetSpec;
 use hmodel::htmatcher::{MatchResult, Matcher};
 
-/// Resolve a matcher against an unparsed [`TargetSpec`]. Lives in the engine
-/// (not `htmatcher`) because it reads `TargetSpec`, an engine/provider type.
-/// `TreeOutputTo` shrugs here — output paths are only known post-`parse`
-/// (see [`crate::engine::matcher_target::match_target`]).
+/// Resolve a matcher against an unparsed [`TargetSpec`]. It is in the engine,
+/// not in `htmatcher`, because it reads `TargetSpec`, an engine/provider type.
+/// `TreeOutputTo` is a `MatchShrug` here: output paths are only known after
+/// `parse` (see [`crate::engine::matcher_target::match_target`]).
 pub fn match_spec(m: &Matcher, spec: &TargetSpec) -> MatchResult {
     match m {
         Matcher::Addr(_) | Matcher::Package(_) | Matcher::PackagePrefix(_) => {

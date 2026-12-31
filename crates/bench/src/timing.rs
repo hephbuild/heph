@@ -1,11 +1,8 @@
 //! Shared result schema for both tiers.
 //!
-//! Methodology mirrors the `perf-measurement` agent's doctrine: warm up
-//! first (discarded), then N measured reps, report the full spread rather
-//! than a single number — the `compare` step is what decides noise vs
-//! signal, not this one. Each tier drives its own timing loop (Tier A is
-//! async and in-process, Tier B spawns a child process per rep), so there is
-//! no shared loop here — just the result shape they both produce.
+//! Both tiers warm up first (discarded), then run N measured reps, and report
+//! every rep, not a single number. The `compare` step decides what is noise.
+//! This module holds only the result shape that both tiers produce.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +16,7 @@ pub struct ScenarioResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunResults {
-    /// "inprocess" or "dist" — which tier produced this file.
+    /// Which tier produced this file: "inprocess" or "dist".
     pub tier: String,
     pub scenarios: Vec<ScenarioResult>,
 }

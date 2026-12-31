@@ -5,18 +5,19 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use tokio::runtime::{Builder, Runtime};
 
 /// Worker threads of the [`backend_runtime`]. A backend's work is network IO
-/// on object_store/reqwest, which a worker per core (what the rest of a plugin
-/// gets) only padded with idle threads. Measured on an object-store remote hit of
-/// 400 blobs (darwin/arm64, interleaved): 4 workers keep the wall time of
-/// the per-core runtime and save ~2.5% CPU; 2 workers save ~4% CPU but add
-/// ~1.3% wall.
+/// on object_store/reqwest. With one worker per core, which the rest of a
+/// plugin gets, most of them would be idle.
+///
+/// Measured on an object-store remote hit of 400 blobs (darwin/arm64,
+/// interleaved runs): 4 workers take the same wall time as one per core and
+/// save ~2.5% CPU. 2 workers save ~4% CPU but add ~1.3% wall time.
 pub(crate) const BACKEND_WORKERS: usize = 4;
 
-/// Blocking threads of the [`backend_runtime`]: the `tokio::fs` calls that
-/// bracket a transfer (create, buffered write, open) and the resolver's
-/// `getaddrinfo`. Each is short and the host bounds the transfers in flight,
-/// so a small pool queues them briefly instead of growing a thread per call.
-/// Raising it to 64 measured no different.
+/// Blocking threads of the [`backend_runtime`]. They run the `tokio::fs` calls
+/// around a transfer (create, buffered write, open) and the resolver's
+/// `getaddrinfo`. Each call is short and the host limits the transfers in
+/// flight, so in a small pool a call waits only briefly. A pool of 64 measured
+/// the same.
 const BACKEND_BLOCKING_THREADS: usize = 8;
 
 static RT: OnceLock<Runtime> = OnceLock::new();
@@ -26,14 +27,16 @@ pub(crate) fn backend_runtime_if_built() -> Option<&'static Runtime> {
     RT.get()
 }
 
-/// The runtime every cache backend this cdylib opens runs on, built at the
-/// first `open` and shared by every instance after it. Separate from the
-/// plugin's other one so a backend-only plugin (a cloud object store) never pays
-/// for that one's per-core workers and wide blocking pool, and a plugin with
-/// both keeps its drivers' sizing. Each cdylib links its own tokio, so the
-/// three backend plugins cannot share one runtime between them.
+/// The runtime of every cache backend that this cdylib opens. The first `open`
+/// builds it, and all instances share it.
 ///
-/// A runtime that cannot be built (no thread to spawn) is the call's error,
+/// It is separate from the plugin's other runtime, which has a worker per core
+/// and a large blocking pool. A plugin that has only backends (a cloud object
+/// store) never starts that one, and in a plugin with both, the drivers keep it
+/// at its full size. Each cdylib links its own tokio, so two backend plugins
+/// cannot share a runtime.
+///
+/// If the runtime cannot be built (no thread can be spawned), the call fails,
 /// and a later call tries again.
 pub(crate) fn backend_runtime() -> anyhow::Result<&'static Runtime> {
     // `OnceLock` has no fallible init: two first calls must not build two.

@@ -12,8 +12,8 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use crate::fsutil::close_ensure_ro_fd;
 
-/// Describe what currently exists at `path` for error messages. Returns a
-/// short tag like "file", "dir", "symlink->/foo", or "<none>". Never errors.
+/// Says what exists at `path`, for error messages: "file(5 bytes)", "dir",
+/// "symlink->/foo" or "<none>". It never fails.
 fn describe_existing(path: &Path) -> String {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => "<none>".to_string(),
@@ -45,16 +45,15 @@ pub fn unpack(
     unpack_with_stop(content, dst, list_dst, should_unpack, &|| false)
 }
 
-/// [`unpack`], stopping with an error as soon as `stop` reads true.
+/// [`unpack`], but it stops with an error as soon as `stop` returns true.
 ///
-/// `stop` is polled before each entry and on every chunk of an entry's copy
-/// (see [`StopRead`]), so a cancelled unpack writes at most the remainder of
-/// one chunk after it is asked to stop. The entry being copied is left
-/// partial; the caller owns the tree and decides what that means.
+/// It calls `stop` before each entry and on every chunk of an entry's bytes (see
+/// [`StopRead`]). So after a cancellation it writes at most the rest of one chunk.
+/// The entry that it was copying stays incomplete, and the caller must handle that.
 ///
-/// This exists because an unpack runs as a blocking job that outlives its
-/// caller's future when that future is dropped: without a stop it keeps
-/// writing into a sandbox the next run of the same target may already own.
+/// An unpack runs as a blocking job, which continues when the future of its caller
+/// is dropped. Without `stop`, it would keep writing into a sandbox that the next
+/// run of the same target may already use.
 pub fn unpack_with_stop(
     content: &dyn Content,
     dst: &Path,
@@ -65,10 +64,9 @@ pub fn unpack_with_stop(
     unpack_inner(content, dst, list_dst, should_unpack, stop, Links::Create)
 }
 
-/// [`unpack`], writing only regular files: a symlink member is skipped with
-/// a `warn!`, never created. For a tree that must hold nothing but files,
-/// where a link member would let a later member (`l -> ..`, then `l/x`)
-/// write through it outside `dst`.
+/// [`unpack`], but it writes only regular files. It skips a symlink member with a
+/// `warn!`. This is for a tree that must hold only files. If the link were created,
+/// a later member could write through it outside `dst` (`l -> ..`, then `l/x`).
 pub fn unpack_files_only(
     content: &dyn Content,
     dst: &Path,
@@ -103,10 +101,10 @@ fn unpack_inner(
         None => None,
     };
 
-    // Many entries share a parent dir; `create_dir_all` per entry re-walks those
-    // ancestors every time (a measurable chunk of unpack — see ai-docs/PERFORMANCE.md).
-    // Skip dirs already created this unpack; only the first entry under a
-    // directory pays for its owned path.
+    // The parent directories that this unpack has created. Many entries share a
+    // parent, and one `create_dir_all` per entry takes a measurable part of the
+    // unpack time (see ai-docs/PERFORMANCE.md). Only the first entry of a directory
+    // allocates its path.
     let mut created_dirs: rustc_hash::FxHashSet<std::path::PathBuf> =
         rustc_hash::FxHashSet::default();
 
@@ -132,9 +130,9 @@ fn unpack_inner(
             tracing::warn!(path = %entry.path.display(), dst = %dst.display(), "symlink member not unpacked: only files are");
             continue;
         }
-        // Joined to `dst`, an absolute path replaces it and a `..` climbs out
-        // of it. No output needs either: `tar::Builder` refuses to pack them
-        // (but for a `..` past a path's first 100 bytes).
+        // `dst.join` of an absolute path drops `dst`, and a `..` can lead out of
+        // it. No output needs either: `tar::Builder` refuses to pack them, except
+        // for a `..` after the first 100 bytes of a path.
         if entry.path.components().any(|c| {
             matches!(
                 c,
@@ -179,9 +177,9 @@ fn unpack_inner(
                 {
                     match std::os::unix::fs::symlink(&*target, &dest) {
                         Ok(()) => {}
-                        // Inputs can overlap (multiple sources unpack into the
-                        // same ws). An identical symlink already in place is a
-                        // no-op; only a divergent target is an error.
+                        // Several inputs unpack into the same directory and may
+                        // hold the same symlink. Only a different target is an
+                        // error.
                         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                             let existing = fs::read_link(&dest).with_context(|| {
                                 format!(
@@ -248,8 +246,9 @@ fn unpack_inner(
                     perms.set_mode(perms.mode() | 0o111);
                     file.set_permissions(perms)
                         .with_context(|| format!("chmod +x {:?}", dest))?;
-                    // Executables may be exec'd immediately after unpack; ensure no
-                    // writable fd survives to avoid ETXTBSY (rust-lang/rust#114554).
+                    // The file may be executed right after the unpack. That fails
+                    // with `ETXTBSY` while any process has it open for writing:
+                    // https://github.com/rust-lang/rust/issues/114554
                     close_ensure_ro_fd(file, &dest)
                         .with_context(|| format!("ensure read-only fd for {:?}", dest))?;
                 }
@@ -311,7 +310,7 @@ mod tests {
         buf
     }
 
-    /// One file, `hi`, at whatever path it is given.
+    /// One file with the content `hi`, at the given path.
     struct OneFile(PathBuf);
 
     impl Content for OneFile {
@@ -333,8 +332,9 @@ mod tests {
         }
     }
 
-    /// An entry whose path leaves `dst` is refused before anything is made for
-    /// it. Every path here stays inside the test's own directory.
+    /// An entry whose path leaves `dst` is refused before anything is created for
+    /// it. Every path here stays inside the temp dir of the test, so a failure
+    /// writes nothing elsewhere.
     #[test]
     fn an_entry_that_leaves_the_destination_is_refused() {
         for escape in ["absolute", "..", "in/../.."] {
@@ -366,14 +366,13 @@ mod tests {
         let read_target = std::fs::read_link(&link_path).unwrap();
         assert_eq!(read_target, PathBuf::from("target.txt"));
 
-        // Symlink resolves to file with the expected content.
         let resolved = std::fs::read(&link_path).unwrap();
         assert_eq!(resolved, b"hello");
     }
 
-    /// Files in nested and shared directories all land, and the list file
-    /// holds one `<dest>\n` line per unpacked entry, in walk order, appended
-    /// after whatever it already held.
+    /// Files in nested and shared directories are all written. The list file gets
+    /// one `<dest>\n` line per unpacked entry, in walk order, after the lines that
+    /// it already had.
     #[test]
     fn unpack_nested_dirs_and_list_file_bytes() {
         let mut buf = Vec::new();
@@ -403,7 +402,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&list).unwrap(), want);
     }
 
-    /// `unpack_files_only` writes the files and skips the link member.
     #[test]
     fn unpack_files_only_skips_a_link() {
         let content = TarBytes(pack_with_symlink(false));
@@ -418,9 +416,8 @@ mod tests {
 
     #[test]
     fn unpack_executable_is_runnable() {
-        // A +x entry must come out executable, fully closed (no lingering
-        // writable fd), and immediately exec'able — see close_ensure_ro_fd /
-        // rust-lang/rust#114554.
+        // No writable descriptor of the file may stay open, or the exec fails with
+        // `ETXTBSY`. See [`close_ensure_ro_fd`].
         let mut packer = TarPacker::new();
         packer.create_raw(b"#!/bin/sh\necho ok\n".to_vec(), "script.sh", true);
         let mut buf = Vec::new();
@@ -449,8 +446,8 @@ mod tests {
 
     #[test]
     fn unpack_existing_identical_symlink_is_noop() {
-        // Overlapping inputs unpack into the same dir; re-creating an identical
-        // symlink must succeed (idempotent), not fail with EEXIST.
+        // Inputs that hold the same symlink unpack into the same directory. The
+        // second one must not fail with `EEXIST`.
         let buf = pack_with_symlink(false);
         let content = TarBytes(buf);
         let out = tempfile::tempdir().expect("out tempdir");
@@ -469,7 +466,6 @@ mod tests {
         let content = TarBytes(buf);
         let out = tempfile::tempdir().expect("out tempdir");
 
-        // Pre-create link.txt pointing elsewhere; unpack must reject divergence.
         symlink("other.txt", out.path().join("link.txt")).unwrap();
 
         let err = unpack(&content, out.path(), None, None).expect_err("expected error");
@@ -477,8 +473,8 @@ mod tests {
         assert!(msg.contains("divergent target"), "unexpected: {msg}");
     }
 
-    /// `n` one-byte files `f0..f{n-1}`, each yielding `data(i)` as its bytes;
-    /// walking entry `trip_at` sets `trip`.
+    /// `n` files, `f0` to `f{n-1}`. The bytes of file `i` are `data(i)`. The walk
+    /// sets `trip` when it reaches the entry `trip_at`.
     struct Synth<D: Fn(usize) -> Box<dyn Read> + Send + Sync> {
         n: usize,
         trip_at: usize,
@@ -510,8 +506,8 @@ mod tests {
         }
     }
 
-    /// A stop that reads true from entry `k` on writes exactly the entries
-    /// before it, and errors.
+    /// When `stop` returns true from one entry on, exactly the entries before it are
+    /// written, and the unpack fails.
     #[test]
     fn unpack_stops_between_entries() {
         let trip = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -532,13 +528,13 @@ mod tests {
         assert!(!out.path().join("f10").exists(), "nothing from the stop on");
     }
 
-    /// One long entry stops within a chunk of the stop, not at its end: the
-    /// copy polls it per read.
+    /// An unpack that is cancelled while it copies a long entry stops within one
+    /// chunk and does not run to the end of the entry.
     #[test]
     fn unpack_stops_inside_a_long_entry() {
         const TOTAL: u64 = 64 << 20;
         const TRIP_AFTER: u64 = 1 << 20;
-        /// Yields `TOTAL` bytes and sets `trip` once `TRIP_AFTER` have gone.
+        /// Gives `TOTAL` bytes, and sets `trip` after `TRIP_AFTER` of them.
         struct Tripwire {
             sent: u64,
             trip: std::sync::Arc<std::sync::atomic::AtomicBool>,

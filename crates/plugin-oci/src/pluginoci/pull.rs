@@ -1,35 +1,34 @@
 //! The `oci_pull` driver: pulls an image from a registry into a cacheable
 //! archive output.
 //!
-//! The image-world analogue of `http_fetch`: bytes come from the network (no
-//! target inputs), and the pulled archive is a cacheable target output — so a
-//! base image shared by many `docker_build` builds is pulled once and served from
-//! the local or remote cache thereafter.
+//! It is `http_fetch` for images: the bytes come from the network, not from
+//! target inputs, and the pulled archive is a cacheable target output. So a base
+//! image that many `docker_build` targets share is pulled once, and then served
+//! from the local or remote cache.
 //!
-//! To actually *be* that shared base, a pull needs `layout = True`: that writes
-//! an OCI layout directory, which `docker_build`'s `bases` wires to a buildx
-//! `--build-context <name>=oci-layout://…` so the Dockerfile can `FROM <name>`.
-//! Without it the pulled archive can only be pushed or loaded — a plain
+//! A pull needs `layout = True` to be such a base. It then writes an OCI layout
+//! directory, which `docker_build`'s `bases` passes to buildx as
+//! `--build-context <name>=oci-layout://…`, so the Dockerfile can `FROM <name>`.
+//! Without it, the pulled archive can only be pushed or loaded. A plain
 //! `FROM alpine:3.20` still goes to the network, unhashed, whatever this target
 //! pulled.
 //!
 //! Two things decide what a pull returns, and both are in the cache key:
 //!
 //! - the **ref**. Like `http_fetch` without a `sha256`, a **mutable tag** is
-//!   only as reproducible as the registry: heph keys on the ref string, so if
-//!   the tag later moves the stale archive is still served. The driver warns;
-//!   pin by `@sha256:` for reproducibility.
-//! - the **platform**. A registry ref usually names a manifest *list*, and both
-//!   tools pick one instance out of it. Left implicit that choice follows the
-//!   host — which would make an arm64 and an amd64 machine share one cache entry
-//!   for two different images, and would fail outright on macOS, where skopeo
-//!   would ask for a `darwin` instance no Linux image publishes. So the platform
-//!   is always resolved to a concrete `os/arch` and always hashed.
+//!   only as reproducible as the registry. heph keys on the ref string, so when
+//!   the tag moves, the stale archive is still served. The driver warns; pin by
+//!   `@sha256:` for reproducibility.
+//! - the **platform**. A registry ref usually names a manifest *list*, and a
+//!   pull selects instances out of it. An implicit choice would follow the host.
+//!   Then an arm64 and an amd64 machine would share one cache entry for two
+//!   different images, and macOS would ask for a `darwin` instance that no Linux
+//!   image publishes. So the platform is always resolved to a concrete `os/arch`
+//!   and always hashed.
 //!
-//!   `all_platforms = True` is the other half of that: it keeps the whole index
-//!   rather than selecting one instance, which is what a base image for a
-//!   **multi-platform** `docker_build` has to be — a one-instance layout has no
-//!   manifest for the architectures it was not pulled for.
+//!   `all_platforms = True` keeps the whole index instead of a selection. A base
+//!   image for a **multi-platform** `docker_build` needs an instance for each of
+//!   its platforms, and a one-instance layout has only one.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -57,19 +56,17 @@ struct OciPullSpec {
     #[spec(required, rename = "ref")]
     src: String,
     /// Write an OCI **layout directory** instead of a single archive file. This
-    /// is the form `docker_build`'s `bases` consumes — buildx's `oci-layout://`
+    /// is the form `docker_build`'s `bases` consumes: buildx's `oci-layout://`
     /// build context reads a layout tree, not a tar.
-    ///
-    /// This is the shape `docker_build`'s `bases` consumes.
     layout: bool,
     /// Which platforms to pull out of a multi-platform manifest list, as
     /// `os/arch` (e.g. `["linux/amd64", "linux/arm64"]`). One entry takes one
     /// instance; several keep an index holding exactly those.
     ///
-    /// Defaults to Linux on the host's architecture, and is always part of the
-    /// cache key — otherwise an arm64 and an amd64 machine would share one entry
+    /// Defaults to Linux on the host's architecture. It is always part of the
+    /// cache key: otherwise an arm64 and an amd64 machine would share one entry
     /// for two different images. A platform the registry does not publish is an
-    /// error naming what it does.
+    /// error that names the ones it does.
     ///
     /// Mutually exclusive with `all_platforms`.
     platforms: Vec<String>,
@@ -97,16 +94,15 @@ struct OciPullSpec {
     /// certificate validation off.
     insecure: bool,
     /// Credentials to pull with, as `credential` target addresses presented
-    /// with `heph.oci.docker([...])`. When set, the registry is authenticated
-    /// with these only — never with the host's own docker login — and a
-    /// registry none of them covers is an error. When empty, the pull is
-    /// anonymous unless `ambient_credentials` is set.
+    /// with `heph.oci.docker([...])`. When set, the pull authenticates with
+    /// these only, never with the host's own docker login, and a registry that
+    /// none of them covers is an error. When empty, the pull is anonymous
+    /// unless `ambient_credentials` is set.
     ///
-    /// Not an input: nothing about a credential reaches the cache key. So a
-    /// credential-gated pull is only as cacheable as its `ref` is
-    /// content-addressed — a tag resolves against the caller's identity, and two
-    /// identities behind one tag would share one entry. Pin by `@sha256:`, or
-    /// set `cache = False`.
+    /// Not an input: nothing about a credential reaches the cache key. A tag
+    /// resolves against the caller's identity, so two identities that pull one
+    /// tag would share one cache entry. Pin by `@sha256:`, or set
+    /// `cache = False`.
     credentials: Vec<String>,
     /// Pull with the host's own docker login (`~/.docker/config.json`, its
     /// `credsStore`/`credHelpers`, podman's `auth.json`). Off by default: a
@@ -126,8 +122,8 @@ struct OciPullSpec {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum PlatformSelect {
     /// The platforms named in `platforms`, or the host's own when it is empty.
-    /// Always concrete — never "whatever the client defaults to", which on a mac
-    /// is a `darwin` no Linux image publishes.
+    /// Always concrete, never the client's default: on a mac that is a `darwin`
+    /// instance, which no Linux image publishes.
     Only(Vec<String>),
     /// Every instance the registry has, index intact.
     All,
@@ -139,18 +135,16 @@ struct OciPullDef {
     /// Workspace-relative output archive (or layout directory) path.
     out: String,
     layout: bool,
-    /// Which instance of the manifest list is pulled. Never "whatever the host
-    /// is" — that is what makes the key honest.
+    /// Which instances of the manifest list are pulled. The host's own platform
+    /// is written out here, so that the key holds it.
     platform: PlatformSelect,
     insecure: bool,
     /// Who the pull runs as, not what it pulls: deliberately not hashed.
     ambient_credentials: bool,
 }
 
-/// v3: `all_platforms` pulls the whole index, so the platform selection is no
-/// longer a single `os/arch` string.
-/// v4: pulled in-process over the distribution protocol; `tool` and `format` are
-/// gone, so neither is in the key any more.
+/// The first value in the def hash of an `oci_pull`. A new number changes the
+/// cache key of every pull.
 const OCI_PULL_FORMAT_VERSION: u32 = 4;
 
 impl Hash for OciPullDef {
@@ -186,10 +180,10 @@ fn is_digest_pinned(image_ref: &str) -> bool {
 
 /// The parse-time warning for a `ref` that is not digest-pinned.
 ///
-/// Parse asks no registry, so it cannot name the digest the tag points at. It
-/// names the command that finds out instead: a forced run pulls, and the pull
-/// prints the pinned ref ([`resolved_ref_warning`]). A cache hit never pulls,
-/// so without `--force` that second warning would not appear.
+/// Parse asks no registry, so it cannot name the digest the tag points at. The
+/// warning names a command that does: a forced run pulls, and the pull prints
+/// the pinned ref ([`resolved_ref_warning`]). A cache hit never pulls, so
+/// without `--force` that second warning would not appear.
 fn unpinned_tag_warning(src: &str, addr: &str) -> String {
     // Quoted for a shell only when it needs it: an address with arguments can
     // carry a space in a value. A NUL byte cannot be quoted; print it as is.
@@ -207,8 +201,7 @@ fn resolved_ref_warning(src: &str, pinned_ref: &str) -> String {
     format!("oci_pull: {src:?} resolves to a digest. Pin it with: ref = \"{pinned_ref}\"")
 }
 
-/// Stateless: the registry client is built per pull from the target's own
-/// config, and there is no host binary left to point anywhere.
+/// Stateless: each pull builds its registry client from the target's own config.
 #[derive(Default)]
 pub struct Driver;
 
@@ -244,9 +237,8 @@ impl ManagedDriver for Driver {
                 spec.platforms
             ),
             (true, true) => PlatformSelect::All,
-            // Normalized and validated now rather than at run time: a malformed
-            // platform is a typo in the BUILD file, and parse is where the user
-            // finds out.
+            // Normalized and validated at parse, so that a typo in the BUILD file
+            // fails before anything runs.
             (false, true) => PlatformSelect::Only(vec![super::default_platform()]),
             (false, false) => PlatformSelect::Only(
                 spec.platforms
@@ -275,20 +267,18 @@ impl ManagedDriver for Driver {
 
         let cache: hplugin::driver::targetdef::CacheConfig = spec.cache.into();
 
-        // Fail open, but warn: an unpinned tag makes the cache key (the ref
-        // string) lie if the tag later moves — same tradeoff as an http_fetch
-        // without sha256. A `@` alone is not enough; require a real digest so
-        // `alpine@latest` (which is not a pin) still warns.
+        // An unpinned tag is allowed, with a warning: when the tag moves, the
+        // cache key (the ref string) stays the same and the old image is
+        // served. An `http_fetch` without a `sha256` has the same limit.
         if !is_digest_pinned(&spec.src) {
             tracing::warn!(
                 image = spec.src,
                 "{}",
                 unpinned_tag_warning(&spec.src, &addr.format())
             );
-            // The second axis of the same defect: behind a credential, a tag
-            // resolves against the caller's identity, and the key cannot see
-            // which identity that was — so a shared remote entry serves one
-            // identity's image to another.
+            // With a credential, a tag also resolves against the caller's
+            // identity. The key does not hold that identity, so a shared remote
+            // entry serves one identity's image to another.
             if (!spec.credentials.is_empty() || spec.ambient_credentials) && cache.enabled {
                 tracing::warn!(
                     image = spec.src,
@@ -324,9 +314,9 @@ impl ManagedDriver for Driver {
                 addr: addr.clone(),
                 labels: req.target_spec.labels.clone(),
                 raw_def: Arc::new(def),
-                // The bytes come from the registry, not from other targets — the
-                // one edge here is the shared blob store, which materializes
-                // nothing and never reaches this target's cache key.
+                // The bytes come from the registry, not from other targets. The
+                // edges here are the shared blob store and the credentials. They
+                // materialize nothing and never reach this target's cache key.
                 inputs: std::iter::once(super::platform::blobs_input())
                     .chain(credential_inputs)
                     .collect(),
@@ -377,9 +367,9 @@ impl ManagedDriver for Driver {
             .with_context(|| format!("out {:?} has no file name", def.out))?;
         let out_path = req.sandbox_pkg_dir.join(out_name);
 
-        // Blobs land in the shared store, so two images sharing a base layer
-        // download it once. It lives outside the package dir either way, so
-        // it is never collected as an output.
+        // Blobs go into the shared store, so two images that share a base layer
+        // download it once. Both directories below are outside the package dir,
+        // so the blobs are never collected as an output.
         let blob_dir = match req
             .request
             .scratch
@@ -387,10 +377,9 @@ impl ManagedDriver for Driver {
             .find(|m| m.env == super::platform::BLOBS_ENV)
         {
             Some(mount) => mount.dir.clone(),
-            // No mount: an older host that does not carry scratch mounts on
-            // `RunRequest`. Fall back to the per-sandbox directory this used to
-            // always use — re-downloading a shared base layer is slow, never
-            // wrong.
+            // An older host carries no scratch mounts on `RunRequest`. Use a
+            // directory of this sandbox: to download a shared base layer again
+            // is slow, never wrong.
             None => req.sandbox_dir.join("heph-oci-blobs"),
         };
         let creds = super::auth::RegistryCredentials::for_run(
@@ -414,13 +403,11 @@ impl ManagedDriver for Driver {
             pinned_ref,
         } = pulled;
 
-        // The parse-time warning can only say *that* the ref is mutable — the
-        // digest it currently points at is not known until the registry has been
-        // asked. This is that answer, and it is the whole remedy: paste it back
-        // into `src` and the pull becomes reproducible.
+        // The parse-time warning can only say that the ref is mutable. Only the
+        // registry knows the digest it points at, so this warning gives it. With
+        // that digest in `ref`, the pull is reproducible.
         //
-        // Only on a real pull, so it does not nag on a cache hit, where nothing
-        // was resolved and the recorded bytes are whatever the tag meant last.
+        // A cache hit resolves nothing, so it does not warn here.
         if !is_digest_pinned(&def.src) {
             tracing::warn!(
                 image = def.src,
@@ -478,7 +465,7 @@ mod tests {
             .expect("parse")
     }
 
-    /// A digest-pinned ref, 64 hex chars — the form `is_digest_pinned` accepts.
+    /// A digest-pinned ref, 64 hex chars: the form `is_digest_pinned` accepts.
     const PINNED: &str =
         "alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -549,9 +536,9 @@ mod tests {
         assert!(resp.target_def.cache.remote_enabled);
     }
 
-    /// A credential is an edge the cache key cannot see: annotated, neither
-    /// hashed nor materialized, and the def hash does not move — the same image
-    /// is the same image whoever was allowed to fetch it.
+    /// A credential is an edge that the cache key does not hold: annotated,
+    /// neither hashed nor materialized. The def hash does not move, because the
+    /// image does not depend on who pulls it.
     #[tokio::test]
     async fn credentials_are_unhashed_edges() {
         let without = parse(
@@ -582,8 +569,8 @@ mod tests {
         assert_eq!(with.target_def.hash, without.target_def.hash);
     }
 
-    /// Opting in to the host's login is who pulls, not what: the key holds
-    /// still. Combined with `credentials` it is refused at parse.
+    /// The host's login says who pulls, not what, so the key does not move.
+    /// Combined with `credentials` it is refused at parse.
     #[tokio::test]
     async fn ambient_credentials_is_unhashed_and_exclusive() {
         let without = parse(
@@ -645,8 +632,8 @@ mod tests {
         );
     }
 
-    /// An implicit pull records a concrete platform rather than leaving it to
-    /// whatever the host happens to be at run time.
+    /// A pull with no `platforms` records a concrete platform at parse, so the
+    /// key holds it.
     #[tokio::test]
     async fn parse_defaults_platform_to_linux_host_arch() {
         let resp = parse(
@@ -664,7 +651,7 @@ mod tests {
     }
 
     /// `layout = True` produces the OCI layout *directory* that `docker_build`'s
-    /// `bases` (buildx `oci-layout://`) can consume — a tar cannot be used there.
+    /// `bases` (buildx `oci-layout://`) consumes. A tar cannot be used there.
     #[tokio::test]
     async fn parse_layout_declares_a_directory_output() {
         let resp = parse(
@@ -681,8 +668,8 @@ mod tests {
         ));
     }
 
-    /// The multi-arch base recipe: an all-platforms layout, which is what a
-    /// `platforms = [...]` build needs from its `bases` entry.
+    /// An all-platforms layout is what a `docker_build` with several `platforms`
+    /// needs from its `bases` entry.
     #[tokio::test]
     async fn parse_all_platforms_selects_the_whole_index() {
         let resp = parse(
@@ -701,7 +688,7 @@ mod tests {
     }
 
     /// A one-instance archive and a full index are different bytes under the same
-    /// ref — they must not share a cache entry.
+    /// ref, so they must not share a cache entry.
     #[tokio::test]
     async fn parse_hash_differs_between_all_platforms_and_one() {
         let one = parse(
@@ -747,8 +734,8 @@ mod tests {
         }
     }
 
-    /// Asking for every instance *and* naming one is a contradiction; honouring
-    /// either silently would hand back an archive the BUILD file did not ask for.
+    /// `all_platforms` and `platforms` contradict each other. To follow either
+    /// one silently would give an archive the BUILD file did not ask for.
     #[tokio::test]
     async fn parse_all_platforms_and_platform_are_exclusive() {
         let err = Driver::new()

@@ -29,8 +29,8 @@ async fn asks(tells: Sender<String>, credentials: Vec<CredentialMount>) -> anyho
     Ok(())
 }
 
-/// The setting is one of the presenter's type, which is what a BUILD file is held to, and reaches the
-/// answer of the listener.
+/// The setting is part of the presenter's type, which heph checks a BUILD file against. Its value reaches
+/// the answer of the listener.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_presenter_with_only_a_listener_has_settings() {
     let home = hcore::fsutil::tempdir().expect("heph's home");

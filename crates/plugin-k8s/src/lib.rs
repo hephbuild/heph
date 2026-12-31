@@ -66,12 +66,11 @@ const ARGS_ENTRY: &str = "args";
 const EXEC_API_VERSION: &str = "client.authentication.k8s.io/v1beta1";
 
 /// The client-go `ExecCredential` object, through a users-only kubeconfig heph
-/// writes when the helper names a `user`. A kubeconfig is not purely a
-/// credential format — it also carries the cluster, which is the author's —
-/// so heph writes only the `users` half and the consumer lists the cluster's
-/// file after it in `KUBECONFIG`. Without a `user`, the author templates the
-/// kubeconfig and places the callback with `${helper:command}` /
-/// `${helper:args}`.
+/// writes when the helper names a `user`. A kubeconfig also holds the cluster,
+/// which is not a credential and belongs to the author. So heph writes only the
+/// `users` section, and the consumer lists the cluster's file after it in
+/// `KUBECONFIG`. Without a `user`, the author templates the kubeconfig and
+/// places the callback with `${helper:command}` / `${helper:args}`.
 #[derive(Debug)]
 pub struct Kubernetes;
 
@@ -257,8 +256,8 @@ impl CredentialPresenter for Kubernetes {
         })
     }
 
-    /// Pure format: heph knows nothing about Kubernetes beyond this shape and
-    /// the kubeconfig stanza that names it. kubectl caches the token until
+    /// Only formats: heph knows nothing about Kubernetes beyond this shape and
+    /// the kubeconfig entry that names it. kubectl caches the token until
     /// `expirationTimestamp` and then calls again.
     async fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         let m = &req.material;

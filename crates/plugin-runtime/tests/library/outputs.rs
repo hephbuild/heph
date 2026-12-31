@@ -7,15 +7,15 @@ use hcore::hmemoizer::find;
 use std::io::{self, Cursor, Read};
 use std::sync::{PoisonError, Weak};
 
-/// As heph's cache has it: an archive, and `guard` keeps it there.
+/// An artifact as heph's cache has it: an archive. `_guard` shows whether something still holds it.
 pub(super) struct Cached {
     archive: Vec<u8>,
     at: Option<PathBuf>,
     /// heph has it in another form, so it is packed again for the plugin.
     packed: bool,
-    /// Reading fails so where the archive ends.
+    /// The error with which reading fails where the archive ends.
     breaks: Option<fn() -> io::Error>,
-    /// How long heph's cache says that it is.
+    /// The size in bytes that heph's cache reports for it.
     size: usize,
     _guard: Arc<()>,
 }
@@ -66,7 +66,7 @@ impl Content for Cached {
     }
 }
 
-/// As heph has a source file: its bytes are the file's, and only a walk knows where it belongs.
+/// An artifact as heph has a source file. Its bytes are the file's, and only a walk gives its path.
 struct Source(&'static [u8]);
 
 impl Content for Source {
@@ -121,8 +121,8 @@ fn cached(archive: Vec<u8>) -> (Cached, Weak<()>) {
     (cached, guarded)
 }
 
-/// The same artifact twice: one that can only be read from its file, in `dir`, and one that can only
-/// be read by asking heph for it, since the file that it names is not there.
+/// The same artifact twice. The first can only be read from its file, in `dir`. The second can only be
+/// read by asking heph for it, because the file that it names does not exist.
 pub(super) fn in_a_file(bytes: usize, dir: &Path) -> (Cached, Cached) {
     let bytes = archive(bytes);
     let at = dir.join("archive");
@@ -134,7 +134,7 @@ pub(super) fn in_a_file(bytes: usize, dir: &Path) -> (Cached, Cached) {
     (by_path, by_open)
 }
 
-/// heph, that has built `outputs` for whoever asks first.
+/// Stands in for heph. It gives `outputs` to the first request for a result.
 struct Builds {
     outputs: Mutex<EResult>,
     hears: Hears,
@@ -190,8 +190,9 @@ async fn gone(guarded: &Weak<()>) {
     ends.await.expect("heph still keeps the artifact");
 }
 
-/// Out of a file, piece by piece, and packed: the same entries, each time that it is read. Only the one in a
-/// file can be read from any place. Each has its group, and a support file is not an output. Nothing keeps them once the call has ended.
+/// An artifact gives the same entries each time it is read, whether it comes from a file, piece by piece,
+/// or packed. Only the one in a file is seekable. Each output has its group, and a support file is not an
+/// output. Nothing holds the artifacts after the call has ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_reads_the_outputs_of_a_target() {
     let provider = provider();
@@ -200,7 +201,7 @@ async fn a_plugin_reads_the_outputs_of_a_target() {
     let bytes = archive(200_000);
     std::fs::write(&at, &bytes).expect("the archive");
     let (streamed, streams) = cached(bytes);
-    // Nothing of it can be read but the file.
+    // Only its file can be read: the bytes that heph would send are no archive.
     let (mut in_a_file, files) = cached(vec![0; 3]);
     in_a_file.at = Some(at);
     let (support, supports) = cached(archive(1));
@@ -237,7 +238,7 @@ async fn a_plugin_reads_the_outputs_of_a_target() {
     }
 }
 
-/// Notes the thread that reads it.
+/// Sends the name of each thread that reads it.
 struct Noted(Cached, Sender<String>);
 
 impl Content for Noted {
@@ -269,13 +270,13 @@ impl Content for Noted {
     }
 }
 
-/// A plugin reads the small results of thousands of targets in one build. Its own thread reads each of
-/// them, and only a long archive has a thread of heph's.
+/// A plugin reads the small results of thousands of targets in one build. So the plugin's own thread reads
+/// each of them, and only a long archive gets a thread of heph's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_short_archive_is_read_without_a_thread_for_it() {
     let provider = provider();
-    // At most one piece, or more: zeros after an archive's end are none of its entries. Of a thread that
-    // the plugin's library started, heph's `std` knows no name.
+    // The first two archives fit in one piece, and the third does not. Zeros after the end of an archive
+    // add no entries. heph's `std` has no name for a thread that the plugin's library started, hence "".
     let lengths = [
         (1, 2048, ""),
         (60_000, 65_536, ""),
@@ -305,7 +306,8 @@ async fn a_short_archive_is_read_without_a_thread_for_it() {
     }
 }
 
-/// The end is the end, however often a plugin asks, and also where nothing is before it.
+/// A reader at its end gives no more bytes, however often a plugin asks. This also holds for an empty
+/// artifact.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_stays_at_its_end() {
     let provider = provider();
@@ -319,8 +321,8 @@ async fn a_reader_stays_at_its_end() {
     }
 }
 
-/// A short archive that heph's cache can't give without a wait, for something that only ends once the
-/// plugin's other work goes on.
+/// A short archive that heph's cache cannot give without a wait. The wait ends only when other work of the
+/// plugin continues.
 struct Waits(Cached, Mutex<Receiver<String>>);
 
 impl Content for Waits {
@@ -348,8 +350,8 @@ impl Content for Waits {
     }
 }
 
-/// heph never waits on the plugin's worker, which the plugin's runtime doesn't know to be waiting: what
-/// it waits for may need that worker.
+/// heph never waits on the plugin's worker thread. The plugin's runtime would not know that the worker is
+/// blocked, and what heph waits for may need that worker.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_that_waits_does_not_hold_the_plugins_worker() {
     let provider = provider();
@@ -371,12 +373,12 @@ async fn a_read_that_waits_does_not_hold_the_plugins_worker() {
     gone(&guarded).await;
 }
 
-/// An archive that ends between two entries looks like a whole one with fewer, and one that is longer
-/// than heph's cache says may never end. Neither is read as if it were the artifact.
+/// An archive that ends between two entries looks like a whole archive with fewer entries. One that is
+/// longer than heph's cache says may never end. Reading either of them is an error.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_archive_of_another_size_than_the_cache_says_is_an_error() {
     let provider = provider();
-    // One entry without the archive's end is `cut` long.
+    // One entry without the archive's end is `cut` bytes long.
     for (bytes, cut) in [(1, 1024), (199_680, 200_192)] {
         for (size, says) in [
             (cut + 1024, format!("{cut} bytes")),
@@ -395,7 +397,7 @@ async fn an_archive_of_another_size_than_the_cache_says_is_an_error() {
     }
 }
 
-/// Its cache panics as it is asked for it.
+/// An artifact whose cache panics when it is read.
 struct Panicking(Cached);
 
 #[expect(
@@ -429,8 +431,8 @@ impl Content for Panicking {
     }
 }
 
-/// On the plugin's thread it goes no further than the call, and one on heph's own is not the end of the
-/// archive.
+/// A panic on the plugin's thread fails only the call. A panic on heph's own thread is not taken for the
+/// end of the archive.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panic_as_an_artifact_is_read_fails_the_call() {
     let provider = provider();
@@ -449,8 +451,8 @@ async fn a_panic_as_an_artifact_is_read_fails_the_call() {
     }
 }
 
-/// heph keeps no copy of a source file: the file in the user's tree is the artifact. A plugin that is given
-/// its path could write to it, and would take its bare bytes for an archive.
+/// heph keeps no copy of a source file: the file in the user's tree is the artifact. A plugin that got its
+/// path could write to it, and would read its plain bytes as an archive.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_source_read_in_place_has_no_path() {
     let root = hcore::fsutil::tempdir().expect("a workspace");
@@ -468,7 +470,7 @@ async fn a_source_read_in_place_has_no_path() {
     let [artifact] = &found.artifacts[..] else {
         panic!("{} artifacts", found.artifacts.len());
     };
-    // heph itself knows it, and reads it there.
+    // heph itself knows the path, and reads the file there.
     let Some(Origin::File { path, .. }) = artifact.origin() else {
         panic!("it is at {:?}", artifact.origin());
     };
@@ -485,12 +487,12 @@ async fn a_source_read_in_place_has_no_path() {
     let read = provider.get(request, &StdCancellationToken::new()).await;
     let read = read.expect("a target");
     let read = says(&read).expect("what it read");
-    // Neither the size of an archive nor a file to look around in, but the entry.
+    // The plugin gets the entry, but no archive size and no seekable file.
     assert!(read.ends_with(" , a/source false 2 3"), "{read}");
 }
 
-/// Paths cross as text. The plugin hears of none then, and not of another that is like it. The file is not
-/// there, as a disk may refuse such a name.
+/// Paths cross to the plugin as text. For a path that is not valid UTF-8, the plugin gets no path, and not a
+/// similar one. The test does not create the file, because a file system may refuse such a name.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_artifact_at_a_path_that_is_no_text_is_read_from_heph() {
     use std::os::unix::ffi::OsStrExt as _;
@@ -508,12 +510,12 @@ async fn an_artifact_at_a_path_that_is_no_text_is_read_from_heph() {
     let expected = expected.expect("a target");
     assert!(says(&expected).is_some_and(|says| says.contains("200000 200000")));
     assert_eq!(says(&found.expect("a target")), says(&expected));
-    // It would open the path if it had one.
+    // With a path that is text, the plugin opens it, and fails because no file is there.
     let there = read(Some(dir.path().join("text"))).await;
     assert!(there.is_err());
 }
 
-/// What a plugin fails with that reads one whole entry of an artifact, and then heph's reading fails.
+/// The error of a plugin that reads one whole entry of an artifact, after which heph's reading fails.
 async fn failed_read(
     (packed, length): (bool, usize),
     breaks: fn() -> io::Error,
@@ -531,11 +533,11 @@ async fn failed_read(
     why
 }
 
-/// Whether the archive is packed for the plugin, and how much is in it: a short one that isn't packed is
-/// read by the call itself.
+/// Whether the archive is packed for the plugin, and how many bytes are in it. The call itself reads a
+/// short archive that is not packed.
 const WAYS: [(bool, usize); 3] = [(false, 200_000), (true, 200_000), (false, 1000)];
 
-/// heph's cancel is not a failure of the target, however it was read.
+/// A cancel by heph is not a failure of the target, however the artifact is read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_that_is_cancelled_says_so() {
     let token = StdCancellationToken::new();
@@ -547,7 +549,7 @@ async fn a_read_that_is_cancelled_says_so() {
     }
 }
 
-/// With its path, also where one `io::Error` is inside of another.
+/// The error keeps the path of the cycle, also when one `io::Error` is inside another.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_that_is_in_a_cycle_says_so() {
     fn ring() -> Vec<Addr> {
@@ -564,13 +566,13 @@ async fn a_read_that_is_in_a_cycle_says_so() {
     }
 }
 
-/// What came before the failure is not all there is.
+/// The plugin must not take the bytes before the failure for the whole artifact.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_error_is_not_eof() {
     let breaks = || io::Error::other("the disk went away");
     for way in WAYS.into_iter().filter(|(packed, _)| !packed) {
         let why = failed_read(way, breaks, &StdCancellationToken::new()).await;
-        // In words, since it came through an `io::Error`.
+        // Compares the text, because the error came through an `io::Error`.
         let why = format!("{why:#}");
         let blames = "plugin `fixture`: host callback `read` failed: reading an artifact: ";
         assert!(why.contains(blames), "{way:?}: {why}");
@@ -578,7 +580,7 @@ async fn a_reader_error_is_not_eof() {
     }
 }
 
-/// The plugin has only a reader, and heph keeps the artifact until that is gone too.
+/// The plugin holds only a reader, and heph keeps the artifact until the plugin drops that reader.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_artifact_is_kept_until_its_reader_is_dropped() {
     let provider = provider();
@@ -589,13 +591,14 @@ async fn an_artifact_is_kept_until_its_reader_is_dropped() {
     assert_eq!(heard.recv_timeout(LONG).as_deref(), Ok("//a:holds"));
     assert_eq!(guarded.strong_count(), 1);
     token.cancel();
-    // This passes it on. The call goes on after it.
+    // This poll passes the cancel on to the plugin. The call continues after it.
     assert!(futures::poll!(&mut call).is_pending());
     assert_eq!(heard.recv_timeout(LONG).as_deref(), Ok("//a:let_go"));
     gone(&guarded).await;
 }
 
-/// The plugin has not let go of it, and has nothing left that could.
+/// The plugin has not released the artifact when the call is dropped, and nothing of the call is left to do
+/// it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_artifact_is_let_go_with_the_call() {
     let provider = provider();

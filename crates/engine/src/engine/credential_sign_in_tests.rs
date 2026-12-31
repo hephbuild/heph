@@ -60,9 +60,8 @@ fn declaration(sources: Vec<Value>) -> (hplugin::provider::TargetSpec, Credentia
     (spec, def)
 }
 
-/// §1: the predicate every "does this source sign in" site asks covers a
-/// component that signs in itself, as well as a source with `login` argvs,
-/// and nothing else.
+/// `has_sign_in` covers a component that signs in itself and a source with
+/// `login` argvs, and nothing else.
 #[tokio::test]
 async fn has_sign_in_covers_component_sources() {
     let (engine, _dir) = engine_with_fake();
@@ -123,8 +122,8 @@ async fn has_sign_in_covers_component_sources() {
 }
 
 /// Whether a source signs in is asked once per component and config, at the
-/// parse-time check, and every later reader has that answer: a live hold
-/// too, which reads it with no engine left. An error is no answer.
+/// parse-time check, and every later reader gets that answer. A live hold
+/// gets it too, even with no engine left. An error is not remembered.
 #[tokio::test]
 async fn an_ability_is_read_once() {
     use crate::engine::live_credential::{LiveCredential, LiveRun};
@@ -164,7 +163,7 @@ async fn an_ability_is_read_once() {
     }
     assert_eq!(asked(), 3, "asked once");
 
-    // The answer depends on the config: another one is another question.
+    // The answer depends on the config, so another config is asked about too.
     let (other_spec, other) = declaration(vec![account(&[("account", s("222"))])]);
     engine
         .check_declared_kinds(&other_spec.addr, &other)
@@ -207,8 +206,8 @@ async fn an_ability_is_read_once() {
     assert_eq!(asked(), 4);
 }
 
-/// §1: a dotted kind no plugin registers is refused by the parse-time
-/// check, naming the component, before any run.
+/// The parse-time check refuses a dotted kind that no plugin registers. Its
+/// error names the component, and comes before any run.
 #[tokio::test]
 async fn unregistered_component_refused_at_kind_check() {
     let (engine, _dir) = engine_with_fake();
@@ -231,8 +230,8 @@ async fn unregistered_component_refused_at_kind_check() {
         .expect("the registered component is accepted");
 }
 
-/// O6: a `pass_env` entry that is not a variable name is the declaration's
-/// error, at parse.
+/// A `pass_env` entry that is not a variable name is the declaration's error,
+/// at parse.
 #[tokio::test]
 async fn bad_pass_env_refused_at_kind_check() {
     let (engine, _dir) = engine_with_fake();
@@ -249,8 +248,8 @@ async fn bad_pass_env_refused_at_kind_check() {
     }
 }
 
-/// I3: a declared scope that is not a choice scope is the declaration's
-/// error, at parse.
+/// A declared scope that is not a choice scope is the declaration's error, at
+/// parse.
 #[tokio::test]
 async fn bad_scope_refused_at_kind_check() {
     let (engine, _dir) = engine_with_fake();
@@ -267,9 +266,9 @@ async fn bad_scope_refused_at_kind_check() {
     }
 }
 
-/// I3: the generation part of a store key. A declaration with no scopes
-/// keys on the session's alone, as before scopes; each declared scope
-/// follows in the declaration's order, `-` for one no login has moved.
+/// The generation part of a store key. A declaration with no scopes keys on
+/// the session's generation alone. Each declared scope follows, in the
+/// declaration's order. A scope that no login has moved has `-`.
 #[test]
 fn generation_key_shape() {
     let generations = Generations {
@@ -283,10 +282,10 @@ fn generation_key_shape() {
     );
 }
 
-/// I-S9: a sign-in command gets the acquire allowlist, the display set
-/// (`XDG_*` homes defaulted to the real HOME's), the tools' `transitive`
-/// env over both, the declaration's `pass_env` and its own `env` on top,
-/// each name once, and nothing else of the host's.
+/// A sign-in command gets the acquire allowlist and the display set, with the
+/// `XDG_*` homes defaulted to the real HOME's. The tools' `transitive` env
+/// goes over both, then the declaration's `pass_env`, then its own `env`.
+/// Each name appears once, and nothing else of the host's gets in.
 #[test]
 fn login_env_is_allowlist_plus_display() {
     let host = |name: &str| -> Option<OsString> {
@@ -348,8 +347,8 @@ fn login_env_is_allowlist_plus_display() {
     assert_eq!(names, got.len(), "each name once");
 }
 
-/// O6 at acquire: `pass_env` goes under the command's own `env`; unset is
-/// left out.
+/// At acquire, the command's own `env` wins over `pass_env`, and an unset
+/// variable is left out.
 #[test]
 fn pass_env_goes_under_own_env() {
     let host = |name: &str| match name {
@@ -376,14 +375,14 @@ fn pass_env_goes_under_own_env() {
     );
 }
 
-/// What no step here may take: each wait below is on work that holds no
-/// sign-in lock.
+/// The limit on each wait below. A step that takes this long is stuck on a
+/// lock.
 const NO_HANG: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// A sign-in holds its state's lock for the person's whole sign-in. A run of
-/// the same credential meanwhile does not wait on that lock: its generation
-/// read, its flight and its source's state reads take none. And the sign-in,
-/// let go, finishes: nothing it waits on under the lock waits on the run.
+/// the same credential does not wait on that lock: its generation read, its
+/// flight and its source's state reads take no lock. The sign-in then
+/// finishes too, because nothing it waits on under the lock waits on the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_while_a_sign_in_holds_the_state_lock_finishes() {
     let dir = hcore::fsutil::tempdir().expect("tempdir");
@@ -416,7 +415,8 @@ async fn a_run_while_a_sign_in_holds_the_state_lock_finishes() {
     .expect("the first sign-in");
     assert!(matches!(first, SourceLogin::SignedIn { .. }));
 
-    // A forced sign-in, held inside the source's login: under the lock.
+    // A forced sign-in, paused inside the source's login while it holds the
+    // lock.
     let hold = Arc::new(tokio::sync::Semaphore::new(0));
     *control.hold.lock() = Some(Arc::clone(&hold));
     let login = tokio::spawn({

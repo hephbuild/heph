@@ -208,9 +208,9 @@ fn identities<'p>(
     Ok(found)
 }
 
-/// Refuse two of the paths that are one file on a Mac, whose second copy would
-/// replace the first: of two targets, or of two outputs of one that was built on
-/// Linux.
+/// Refuse two paths that are one file on a Mac, because the second copy would
+/// replace the first. They can come from two targets, or from two outputs of one
+/// target that was built on Linux.
 fn refuse_one_file_on_a_mac(claimed: &BTreeMap<PathBuf, &Source>) -> anyhow::Result<()> {
     let paths = claimed.keys().map(|p| p.as_os_str().as_encoded_bytes());
     let Some(clash) = hcore::case_clash::find(paths) else {
@@ -280,8 +280,8 @@ mod tests {
         }
     }
 
-    /// On either system: the inner check of a Mac, which names both and whose
-    /// they are.
+    /// Calls the check that only a Mac runs, so that Linux tests it too. The
+    /// error names both paths and the target of each.
     #[test]
     fn two_names_of_one_file_on_a_mac_are_not_both_copied() {
         let content = Counted::default();

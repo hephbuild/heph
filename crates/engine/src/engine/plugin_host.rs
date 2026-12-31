@@ -1,23 +1,23 @@
 //! Plugin hosts: the component that turns a manifest plugin's entries into
 //! [`PluginParts`]. A host is registered by a plugin (`<plugin>.<local>`), a
-//! builtin one or one from a manifest, or is the engine's own `core.native`; the
+//! builtin one or one from a manifest, or is the engine's own `core.native`. The
 //! engine routes each manifest entry by its host's name alone, and knows no host
-//! language (I1).
+//! language.
 //!
 //! Loading the manifest plugins, once their manifests are parsed:
-//! 1. before any download, all that needs no host is checked: names, and each
-//!    start-up asset's variant for this platform;
-//! 2. each plugin is loaded as soon as the hosts that its manifest names are in,
-//!    whatever the config order ([`loading`]):
-//!    1. each host can produce the kinds of the entries it runs, and accepts
-//!       their `requires` ([`HostRegistry::agree`]);
-//!    2. the start-up assets are fetched into a [`PluginAssets`] tree;
-//!    3. each host's `instantiate` runs once, in bytewise host-name order,
-//!       stopping at the first failure; each must return exactly the kinds of
-//!       its own entries (I14, I23);
-//! 3. the merged parts of every plugin are checked, and those of the ones that
-//!    pass are inserted, both in `.hephconfig` order (I15). The engine keeps each
-//!    tree for the plugin's life (I5).
+//! 1. Before any download, everything that needs no host is checked: names, and
+//!    each start-up asset's variant for this platform.
+//! 2. Each plugin is loaded as soon as the hosts that its manifest names are
+//!    registered, whatever the config order ([`loading`]):
+//!    1. Each host can produce the kinds of the entries it runs, and accepts
+//!       their `requires` ([`HostRegistry::agree`]).
+//!    2. The start-up assets are fetched into a [`PluginAssets`] tree.
+//!    3. Each host's `instantiate` runs once, in bytewise host-name order,
+//!       stopping at the first failure. Each must return exactly the kinds of
+//!       its own entries.
+//! 3. The merged parts of every plugin are checked, and those of the plugins
+//!    that pass are inserted, both in `.hephconfig` order. The engine keeps each
+//!    tree for the plugin's life, so no `gc` removes an asset in use.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -57,7 +57,7 @@ struct Registered {
     name: String,
     host: Arc<dyn PluginHost>,
     chain: Chain,
-    /// Of its plugin, unless that is heph's own.
+    /// The version of its plugin. `None` for a plugin of heph's own.
     version: Option<String>,
 }
 
@@ -94,7 +94,8 @@ impl HostRegistry {
         }
     }
 
-    /// `core.native` holds back of this heph what `switches` says.
+    /// Makes `core.native` load plugins as if this heph lacked what `switches`
+    /// hold back.
     pub(crate) fn set_core(&mut self, switches: Switches) {
         for it in &mut self.hosts {
             if it.name == CORE_NATIVE {
@@ -148,9 +149,9 @@ impl HostRegistry {
         self.hosts.iter().map(|it| it.name.as_str())
     }
 
-    /// Whether each host that `m` runs on, all of them registered, agrees to
+    /// Checks that each host that `m` runs on, all of them registered, can run
     /// it: each entry's kind is one its host produces, then each host accepts
-    /// its `requires` (I14).
+    /// its `requires`.
     fn agree(&self, m: &Manifest) -> anyhow::Result<()> {
         let groups = m.hosts();
         for group in &groups {
@@ -184,7 +185,7 @@ impl HostRegistry {
                 if let Some((guest, why)) = on.guest(m).zip(err.downcast_ref()) {
                     match why {
                         RequiresError::Unmet(why) => anyhow::bail!(guest.unfit(why)),
-                        // As the host has it: it is about the manifest's text.
+                        // The host's own words, about the manifest's text.
                         RequiresError::Misshapen(shape) => {
                             let guest = guest.as_guest().unwrap_or_default();
                             anyhow::bail!("{guest}: {shape}")
@@ -194,7 +195,7 @@ impl HostRegistry {
                 if let Some(RequiresError::Misshapen(shape)) = err.downcast_ref() {
                     anyhow::bail!("{}: {shape}", manifest_source(m));
                 }
-                // Of the host's plugin, which gave no answer.
+                // The error is about the host's plugin, which gave no answer.
                 if err.is::<Refused>() {
                     return Err(err);
                 }
@@ -220,7 +221,7 @@ pub(crate) struct NamedHost {
 /// All hosts of one plugin.
 pub(crate) type NamedHosts = Vec<NamedHost>;
 
-/// The plugin that `host` is of, by its full name: `<plugin>.<local>`.
+/// The plugin that provides `host`, a full name: `<plugin>.<local>`.
 pub fn provider_of(host: &str) -> &str {
     host.split('.').next().unwrap_or_default()
 }
@@ -258,7 +259,7 @@ pub struct PendingPlugin {
     pub manifest: Manifest,
     pub base: ManifestBase,
     pub options: Options,
-    /// The entry's D30 opt-in: remote-cache writes stay on while this plugin has
+    /// The entry's opt-in: remote-cache writes stay on although this plugin has
     /// a `local` asset, and provides drivers, runners or the host of some.
     pub remote_cache_writes: bool,
 }
@@ -322,12 +323,14 @@ fn merge(into: &mut PluginParts, from: PluginParts) {
 }
 
 impl Engine {
-    /// Loads every manifest plugin, each once the hosts that it runs on are in,
-    /// whatever the order, and in parallel: checked before its download, then
-    /// fetched and instantiated. Then inserts them in `plugins`' order
-    /// (`.hephconfig` order, I15). One that fails stops no other but those that
-    /// run on it, and the error has every one that did: an engine whose load
-    /// fails is of no use. A refused one is left out if this engine does that
+    /// Loads every manifest plugin in parallel, each once the hosts that it runs
+    /// on are registered, whatever the order. Each is checked before its
+    /// download, then fetched and instantiated. Then inserts them in `plugins`'
+    /// order, which is `.hephconfig` order.
+    ///
+    /// A plugin that fails stops only those that run on it, and the error names
+    /// every one that failed. An engine whose load fails cannot be used. A
+    /// refused plugin is left out if this engine does that
     /// (`Engine::leave_out_refused_plugins`).
     pub fn load_manifest_plugins(
         &mut self,
@@ -370,8 +373,8 @@ impl Engine {
         let blocking = self.insert_loaded(&candidates, loaded, &mut not_loaded);
         self.end_load(not_loaded)?;
 
-        // Once every plugin is in: a failed load turns nothing off. Said once,
-        // and only when a configured write is lost.
+        // Only after every plugin is inserted: a failed load turns nothing off.
+        // The warning is given once, and only when a configured write is lost.
         if let Some(why) = why_writes_are_off(&blocking)
             && self.remote_caches.turn_uploads_off(why.clone())
         {
@@ -380,9 +383,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Everything about `p` that needs no host: its name, which none of `seen`
-    /// has; that it does not run on itself; then that each start-up asset, which
-    /// are returned, has a variant for this platform.
+    /// Checks everything about `p` that needs no host. Its name must not be in
+    /// `seen`, it must not run on itself, and each start-up asset must have a
+    /// variant for this platform. Returns those variants.
     fn check_pending<'p>(
         &self,
         p: &'p PendingPlugin,
@@ -459,8 +462,8 @@ fn load_candidate(
 }
 
 /// Runs each host of `m` once, in bytewise name order, stopping at the first
-/// failure; each must return exactly the kinds of its own entries (I14,
-/// I23). On failure, the parts already returned are dropped here.
+/// failure. Each must return exactly the kinds of its own entries. On failure,
+/// the parts already returned are dropped here.
 fn instantiate_hosts(
     hosts: &HostRegistry,
     init: &PluginInit,
@@ -492,7 +495,7 @@ fn instantiate_hosts(
             assets: Arc::clone(&assets),
         };
         let parts = on.host.instantiate(init, source).map_err(|why| {
-            // It names the plugin and its file itself.
+            // These errors name the plugin and its file themselves.
             if why.is::<Refused>() || why.is::<GuestFailed>() {
                 return why;
             }
@@ -513,7 +516,7 @@ fn instantiate_hosts(
                 m.src
             ),
         };
-        // Beside a component that is left out, a declaration is not alone.
+        // A component that is left out counts here: the declaration came with it.
         if returned.is_empty() && left_out.is_empty() && !parts.credential_decl.is_empty() {
             return Err(unlisted(
                 "only a credential declaration; a declaration rides with a component its entries \
@@ -521,8 +524,9 @@ fn instantiate_hosts(
             ));
         }
         let listed: BTreeSet<ComponentKind> = group.entries.iter().map(|e| e.kind).collect();
-        // Only kinds that both sides have on: one that is off is in neither set,
-        // or in `left_out`, and one that this heph does not know is not `listed`.
+        // Compares only the kinds that are on for both sides. A kind that is off
+        // is in neither set, or in `left_out`. A kind that this heph does not
+        // know is not in `listed`.
         let named = |kinds: &mut dyn Iterator<Item = &ComponentKind>| {
             let kinds: Vec<&str> = kinds.map(|kind| kind.key()).collect();
             (!kinds.is_empty()).then(|| kinds.join(", "))

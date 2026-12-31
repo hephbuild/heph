@@ -1,8 +1,8 @@
-//! A mistyped subcommand's suggestion (error-reporting D4, CLI-10).
+//! A mistyped subcommand's suggestion.
 //!
-//! clap ranks every name a subcommand answers to, its aliases included, so
-//! `heph rnu` and even `heph frobnicate` were told "a similar subcommand
-//! exists: 'r'". The suggestion is recomputed with the near-miss helper over
+//! clap ranks every name a subcommand answers to, its aliases included. For
+//! `heph rnu`, and even for `heph frobnicate`, it says "a similar subcommand
+//! exists: 'r'". So the suggestion is recomputed with the near-miss helper over
 //! the level's visible subcommand names only.
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
@@ -88,7 +88,7 @@ mod tests {
         (err, text)
     }
 
-    /// CLI-10: a typo gets the full name, an unrelated word no tip, and an
+    /// A typo gets the full name, an unrelated word no tip, and an
     /// alias is never the suggestion, at the top level or below it.
     #[test]
     fn subcommand_typo_never_suggests_alias() {

@@ -1,6 +1,6 @@
-//! Two builds of one revision, in the orders that matter: engines sharing a
-//! home, as two `heph` processes do. Each order is made with a [`Gate`] or an
-//! announced lock wait, never a sleep.
+//! Two builds of one revision, in the orders that matter. The engines share a
+//! home, as two `heph` processes do. A [`Gate`] or an announced lock wait makes
+//! each order, never a sleep.
 
 use super::*;
 use crate::engine::driver::targetdef::{CacheConfig, Output, path};
@@ -53,7 +53,7 @@ impl Gate {
 }
 
 /// The test's end of a [`Gate`]. Opens it when dropped, so a failed assertion
-/// strands nobody at it.
+/// leaves nobody waiting at it.
 struct GateKeeper(Arc<Gate>);
 
 impl GateKeeper {
@@ -81,9 +81,9 @@ impl Drop for GateKeeper {
     }
 }
 
-/// Outputs `<says>-<group>` in each of [`GROUPS`], under one def hash whatever
-/// it `says`: two engines that say different things build one revision
-/// differently.
+/// Outputs `<says>-<group>` in each of [`GROUPS`]. The def hash is the same
+/// whatever it `says`, so two engines that say different things build one
+/// revision differently.
 struct Saying {
     says: &'static str,
     /// Runs of the target, over every engine sharing the counter.
@@ -203,8 +203,8 @@ struct Setup<'a> {
     in_place: bool,
 }
 
-/// An engine on `home` whose [`TARGET`] is built by [`Saying`]. No memory
-/// tier, so it reads what is durable, as the other engines do.
+/// An engine on `home` whose [`TARGET`] is built by [`Saying`]. It has no
+/// memory tier, so it reads what is on disk, as the other engines do.
 fn engine(
     home: &std::path::Path,
     says: &'static str,
@@ -279,14 +279,14 @@ impl Build {
         }
     }
 
-    /// Until the request says it waits for the target's gateway. It has probed
-    /// the cache by then, and found no bytes to serve.
+    /// Waits until the request says it waits for the target's gateway. By then
+    /// it has probed the cache, and found no bytes to serve.
     async fn waits_for_the_gateway(&mut self) {
         self.waits_for_a_lock().await;
     }
 
-    /// Until the request says it waits for a lock of the target's: its gateway
-    /// or, past that, its execute lock.
+    /// Waits until the request says it waits for a lock of the target: its
+    /// gateway or, once it holds that, its execute lock.
     async fn waits_for_a_lock(&mut self) {
         within("no wait for a lock was announced", async {
             loop {
@@ -357,8 +357,8 @@ fn count(events: &[BuildEventKind], pred: impl Fn(&BuildEventKind) -> bool) -> u
     events.iter().filter(|e| pred(e)).count()
 }
 
-/// N10: a miss that waited for another build of the target shares its result,
-/// without running the target and without waiting for whoever reads it.
+/// A miss that waited for another build of the target shares its result. It does
+/// not run the target, and does not wait for whoever reads that result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_loser_of_a_miss_shares_the_result_the_winner_still_holds() -> anyhow::Result<()> {
     let home = hcore::fsutil::tempdir()?;
@@ -377,7 +377,7 @@ async fn the_loser_of_a_miss_shares_the_result_the_winner_still_holds() -> anyho
     lost.waits_for_the_gateway().await;
     running.open();
 
-    // Held until the end: the loser is served beside the winner's read.
+    // Held until the end: the loser is served while the winner still reads.
     let held = won.end().await.0?;
     let (shared, _) = lost.end().await;
     assert_eq!(files(&*shared?)?, said("one"), "the winner's bytes");
@@ -401,7 +401,7 @@ async fn a_request_cancelled_while_it_waits_for_another_build_ends() -> anyhow::
     let mut waiting = Build::start(&waiter, false);
     waiting.waits_for_the_gateway().await;
     waiting.rs.ctoken().cancel();
-    // While the gateway is still held: it is the cancel that ends the wait.
+    // The gateway is still held, so it is the cancel that ends the wait.
     let (res, _) = waiting.end().await;
     let err = res.err().context("a cancelled request succeeded")?;
     assert!(
@@ -417,8 +417,9 @@ async fn a_request_cancelled_while_it_waits_for_another_build_ends() -> anyhow::
     Ok(())
 }
 
-/// A rebuild cancelled with a new blob stored and its manifest not yet queued
-/// leaves the revision it was replacing: a hit, on its own bytes.
+/// A rebuild can be cancelled when a new blob is stored and its manifest is not
+/// yet queued. The revision it was replacing is then still a hit, on its own
+/// bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rebuild_cancelled_before_its_manifest_leaves_the_old_revision() -> anyhow::Result<()> {
     let home = hcore::fsutil::tempdir()?;
@@ -452,7 +453,7 @@ async fn a_rebuild_cancelled_before_its_manifest_leaves_the_old_revision() -> an
     );
 
     // Cancelled and abandoned. The token alone would not stop it: a store that
-    // has begun runs to its end while someone awaits it, and lands whole.
+    // has begun runs to its end while someone awaits it, and is then complete.
     cancelled.rs.ctoken().cancel();
     cancelled.task.abort();
     drop(cancelled);
@@ -473,10 +474,10 @@ async fn a_rebuild_cancelled_before_its_manifest_leaves_the_old_revision() -> an
     Ok(())
 }
 
-/// A revision whose blobs are gone, resolved by an engine that says "one"
-/// while another build of it, one that `says`, holds the gateway: what the
+/// Resolves a revision whose blobs are gone, on an engine that says "one", while
+/// a build by an engine that `says` holds the gateway. Returns what the
 /// resolution returned and emitted, and how often the target ran. Two runs are
-/// the first build and the other one; a third is the resolution's own.
+/// the first build and the other one. A third is the resolution's own.
 async fn resolve_unavailable_beside_a_build(
     says: &'static str,
 ) -> anyhow::Result<(
@@ -523,8 +524,8 @@ fn taken_back(events: &[BuildEventKind]) -> usize {
     })
 }
 
-/// The build it waited for restored the outputs: they are read from there, and
-/// the hit it announced stands.
+/// The build that the resolution waited for restored the outputs. They are read
+/// from there, and the hit it announced stays true.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unavailable_blobs_restored_by_another_build_are_a_hit() -> anyhow::Result<()> {
     let (res, events, runs) = resolve_unavailable_beside_a_build("one").await?;
@@ -534,8 +535,9 @@ async fn unavailable_blobs_restored_by_another_build_are_a_hit() -> anyhow::Resu
     Ok(())
 }
 
-/// The build it waited for stored other outputs. A dependent may have folded
-/// the ones this request announced, so it gets neither those nor a rebuild.
+/// The build that the resolution waited for stored other outputs. A dependent may
+/// already have the announced ones in its key, so the request gets neither the
+/// other outputs nor a rebuild.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unavailable_blobs_replaced_by_other_outputs_are_a_changed_revision() -> anyhow::Result<()>
 {
@@ -566,10 +568,10 @@ async fn build_to_the_end(engine: &Arc<Engine>, force: bool) -> anyhow::Result<(
     Ok(())
 }
 
-/// A manifest that lands after a rebuild replaced it, and after its blobs were
-/// deleted as superseded, names nothing that is there: what an engine that
-/// `says` then reads, and how often the target ran, with `remote` holding the
-/// first build or without one. Two runs are the first build, by an engine that
+/// Writes a manifest after a rebuild replaced it, and after its blobs were
+/// deleted as superseded, so it names nothing that is there. Returns what an
+/// engine that `says` then reads, and how often the target ran. `remote`, when
+/// given, holds the first build. Two runs are the first build, by an engine that
 /// says "one", and the rebuild.
 async fn resolve_after_a_late_manifest(
     says: &'static str,
@@ -611,8 +613,9 @@ async fn resolve_after_a_late_manifest(
     Ok((read, runs.load(Ordering::SeqCst)))
 }
 
-/// The engine that finds it reproduces the outputs it names: other ones would
-/// be a changed revision, as for any hit whose blobs are gone.
+/// The engine that finds the late manifest reproduces the outputs it names.
+/// Other outputs would be a changed revision, as for any hit whose blobs are
+/// gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_manifest_landing_after_its_blobs_were_reclaimed_is_rebuilt() -> anyhow::Result<()> {
     let (read, runs) = resolve_after_a_late_manifest("one", None).await?;
@@ -630,9 +633,10 @@ async fn a_manifest_landing_after_its_blobs_were_reclaimed_is_pulled() -> anyhow
     Ok(())
 }
 
-/// An approval stores a notice input held in memory under its target's gateway.
-/// While it waits for that, still reading the input, whoever holds the gateway
-/// builds the target to the end: the wait is not one that build waits for.
+/// An approval stores a notice input that is held in memory, and takes the
+/// gateway of the input's target to do so. While it waits for the gateway it
+/// still reads the input. The build that holds the gateway must not wait for
+/// that read, or the two would wait on each other forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn storing_a_notice_input_does_not_hold_up_a_build_of_it() -> anyhow::Result<()> {
     let home = hcore::fsutil::tempdir()?;
@@ -664,7 +668,7 @@ async fn storing_a_notice_input_does_not_hold_up_a_build_of_it() -> anyhow::Resu
     // Long enough for it to finish if nothing held it up.
     let early = tokio::time::timeout(Duration::from_millis(200), storing.as_mut()).await;
     assert!(early.is_err(), "stored without the gateway");
-    // The waiter is not polled meanwhile, so nothing it would do later helps.
+    // The waiter is not polled meanwhile, so it cannot help the build to end.
     running.open();
     let built = building.end().await.0?;
     assert_eq!(files(&built)?, said("two"));
@@ -755,10 +759,10 @@ fn read_leaf(engine: &Arc<Engine>, addr: &Addr) -> JoinHandle<anyhow::Result<Arc
     }))
 }
 
-/// A source file and a glob share nothing between processes: read while
-/// another process holds their execute lock (an older heph takes it), by two
-/// at once, leaving no lock file. The per-address directory is not theirs
-/// either: another worktree's live sandbox may be there.
+/// A source file and a glob share nothing between processes. Two processes read
+/// them at once, even while another process holds their execute lock, which an
+/// older heph takes. They leave no lock file. They do not touch the per-address
+/// directory either: another worktree's live sandbox may be there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn source_leaves_take_no_lock_file_and_touch_no_sandbox() -> anyhow::Result<()> {
     let home = hcore::fsutil::tempdir()?;
@@ -810,8 +814,9 @@ async fn source_leaves_take_no_lock_file_and_touch_no_sandbox() -> anyhow::Resul
     Ok(())
 }
 
-/// A leaf that fails fills the slot every process shares without a wait: the
-/// lock file's holder may be a long build in another worktree.
+/// A leaf that fails fills the failure slot that every process shares, without
+/// waiting for the lock file. Its holder may be a long build in another
+/// worktree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_leaf_fills_its_slot_while_another_process_runs() -> anyhow::Result<()> {
     let home = hcore::fsutil::tempdir()?;
@@ -828,9 +833,10 @@ async fn a_failed_leaf_fills_its_slot_while_another_process_runs() -> anyhow::Re
     Ok(())
 }
 
-/// A target that stores what it makes, or writes it over the tree, still runs
-/// once at a time over every process. Only the execute lock is held here: a
-/// whole build of the target would hold its gateway too, and order these alone.
+/// A target that stores what it makes, or writes it over the tree, runs once at
+/// a time over every process. The test holds only the execute lock. A whole
+/// build of the target would hold its gateway too, and the gateway alone would
+/// order the runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cached_or_in_place_target_waits_for_the_lock_file() -> anyhow::Result<()> {
     let in_place = Setup {

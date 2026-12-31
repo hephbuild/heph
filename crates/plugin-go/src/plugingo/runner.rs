@@ -1,25 +1,23 @@
 //! Exec-runner plumbing shared by the Go drivers.
 //!
-//! Every Go driver shells out to a tool — `go list`, `go tool compile`,
-//! `gofmt`, `heph-govet` — and each can run that tool inside an environment a
-//! runner target describes rather than on the bare host. The wiring is
-//! identical in all four, so it lives here rather than four times.
+//! Every Go driver runs a tool: `go list`, `go tool compile`, `gofmt` or
+//! `heph-govet`. Each can run it inside an environment that a runner target
+//! describes, rather than directly on the host. The code for that is the same in
+//! all of them, so it is here once.
 //!
-//! The shape mirrors the exec driver exactly, because the correctness argument
-//! is the same one:
+//! It follows the same rules as the exec driver:
 //!
 //! - The runner is a **hash dep** (`hashed: true, runtime: false`). Its hashout
-//!   folds into the consumer's `hashin`, so changing the environment re-keys the
-//!   compile; and nothing about it enters the sandbox, so the runner target's
-//!   own tools and env cannot leak into every Go target's inputs.
+//!   is part of the consumer's `hashin`, so a changed environment changes the
+//!   key of the compile. Nothing about it enters the sandbox, so the runner
+//!   target's own tools and env cannot leak into the inputs of a Go target.
 //! - The address is **not** in the driver's def hash. `hash_deps` are tracked
 //!   through their hashout alone (see
-//!   `test_parse_hash_deps_excluded_from_def_hash` in the exec driver), and
-//!   following that here means two runner targets describing the same
-//!   environment still share cache entries — and that adding the field
-//!   invalidates nothing for a workspace that does not use it.
-//! - `"local"` is the explicit opt-out, so a package can override a
-//!   workspace-wide default without a second knob.
+//!   `test_parse_hash_deps_excluded_from_def_hash` in the exec driver). So two
+//!   runner targets that describe the same environment share cache entries, and
+//!   a workspace without a runner keeps the keys it has.
+//! - `"local"` is the explicit opt-out. A package overrides a workspace-wide
+//!   default with it, and needs no second option.
 
 use hmodel::htpkg::PkgBuf;
 use hplugin::driver::targetdef::{Input, InputMode, InputOrigin};
@@ -64,9 +62,8 @@ pub(crate) fn parse_runner(
 /// names one, otherwise the driver-wide default from the plugin's `runner:`
 /// option in the config yaml.
 ///
-/// `"local"` means "spawn here" at either level, and a spec that says it beats
-/// a default — the field is the escape hatch from a workspace-wide setting,
-/// which is what makes turning that setting on safe.
+/// `"local"` means "spawn on the host" at either level. A spec that says it
+/// overrides the default, so one target can opt out of a workspace-wide setting.
 pub(crate) fn parse_runner_with_default(
     raw: &str,
     default: Option<&str>,
@@ -80,19 +77,19 @@ pub(crate) fn parse_runner_with_default(
     parse_runner(effective, pkg)
 }
 
-/// Read the plugin's `runner` option — the environment every Go tool runs in —
-/// from the config-yaml `options:` map.
+/// Read the plugin's `runner` option from the config-yaml `options:` map. It
+/// names the environment that every Go tool runs in.
 ///
-/// Deliberately **not** consumed. The provider reads the same key: some Go
-/// targets are `go_*` driver targets and take the runner as a driver default,
-/// and some are bash targets (the std install, the thirdparty download) that
-/// take it as a spec field. Both halves are required — see `Config::runner`.
+/// The option is **not** consumed, because the provider reads the same key.
+/// The `go_*` driver targets take the runner as a driver default. The bash
+/// targets (the std install, the thirdparty download) take it as a spec field.
+/// Both are required: see `Config::runner`.
 ///
-/// Split out so the config key itself is under test. A misspelling is caught by
-/// the provider's `deny_unknown`, but a *mismatch* between this key and the
-/// provider's would not be: it would move the bash targets into the environment
-/// and leave the compile drivers on the host, which is the object-version
-/// failure `Config::runner` describes.
+/// This is a separate function so that a test covers the config key itself. The
+/// provider's `deny_unknown` catches a misspelling, but not a *mismatch* between
+/// this key and the provider's. A mismatch would run the bash targets in the
+/// environment and the compile drivers on the host, which is the object-version
+/// failure that `Config::runner` describes.
 pub fn read_runner_option(options: &hplugin::config::Options) -> anyhow::Result<Option<String>> {
     Ok(hplugin::config::decode_opt::<String>(options, "go", "runner")?.filter(|r| !r.is_empty()))
 }
@@ -103,7 +100,8 @@ pub(crate) fn runner_ref<'a>(
     runner: Option<&'a TargetAddr>,
 ) -> hexecrunner::RunnerRef<'a> {
     match runner {
-        // Whole, `|group` included: the host refuses one (D3).
+        // Pass the whole address, with any `|group`: the host refuses a runner
+        // that names a group.
         Some(t) => hexecrunner::RunnerRef::target(req.run_id, t),
         None => hexecrunner::RunnerRef::local(),
     }
@@ -126,8 +124,9 @@ mod tests {
         }
     }
 
-    /// hashed so it keys the cache; not runtime so it never reaches the sandbox
-    /// and its transitives never merge into the Go target's.
+    /// The runner is hashed, so it is part of the cache key. It is not a runtime
+    /// input, so it never reaches the sandbox and its transitives never merge
+    /// into the Go target's.
     #[test]
     fn a_runner_is_a_hash_dep() {
         let (target, input) = parse_runner("//tools/devenv:runner", &pkg()).expect("parse");
@@ -141,15 +140,15 @@ mod tests {
         assert_eq!(input.origin_id, RUNNER_ORIGIN);
     }
 
-    /// Relative to the target's own package, like every other address in a
-    /// driver spec.
+    /// A runner address is relative to the target's own package, like every other
+    /// address in a driver spec.
     #[test]
     fn a_relative_address_resolves_against_the_package() {
         let (target, _) = parse_runner(":runner", &pkg()).expect("parse");
         assert_eq!(target.expect("target").r#ref.format(), "//some/pkg:runner");
     }
 
-    /// The driver-wide default applies only where the spec is silent.
+    /// The driver-wide default applies only where the spec names no runner.
     #[test]
     fn the_default_fills_in_for_a_spec_that_names_no_runner() {
         let (target, input) =
@@ -161,8 +160,8 @@ mod tests {
         assert!(input.expect("input").hashed);
     }
 
-    /// The spec wins over the default, so a hand-written Go target can name a
-    /// different environment than the workspace-wide one.
+    /// The spec overrides the default, so a hand-written Go target can name an
+    /// environment other than the workspace-wide one.
     #[test]
     fn a_spec_runner_beats_the_default() {
         let (target, _) = parse_runner_with_default(":own", Some("//tools/devenv:runner"), &pkg())
@@ -170,9 +169,8 @@ mod tests {
         assert_eq!(target.expect("target").r#ref.format(), "//some/pkg:own");
     }
 
-    /// **The escape hatch.** Without this a workspace-wide default would be
-    /// unopt-out-able for the one target that must not have it — which is what
-    /// makes turning the default on a safe thing to do.
+    /// Without this, a target that must not have the workspace-wide default
+    /// cannot opt out of it.
     #[test]
     fn a_spec_saying_local_escapes_the_default() {
         let (target, input) =
@@ -204,8 +202,8 @@ mod tests {
         o
     }
 
-    /// The config-yaml key the drivers are actually configured by, and that the
-    /// provider reads too — so it must survive being read here.
+    /// The provider reads the same config-yaml key after the drivers do, so
+    /// reading it here must not remove it.
     #[test]
     fn the_runner_option_is_read_and_left_for_the_provider() {
         let o = opts(&[("gotool", "host"), ("runner", "//tools/devenv:runner")]);
@@ -220,8 +218,8 @@ mod tests {
         );
     }
 
-    /// Absent and empty both mean "spawn on the host", so the option can be
-    /// blanked rather than deleted.
+    /// Absent and empty both mean "spawn on the host", so a user can empty the
+    /// option instead of deleting it.
     #[test]
     fn an_absent_or_empty_option_means_no_runner() {
         assert_eq!(read_runner_option(&opts(&[])).expect("decode"), None);

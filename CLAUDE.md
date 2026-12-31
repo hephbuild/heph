@@ -614,6 +614,8 @@ The next session starts from the hand-off's link, never from the conversation th
 - **Board**: the verdicts from `/board`, one line per agent and round. A design is not done until it has a design-stage verdict from every agent it triggers. A list of agent names is not a verdict. `/handoff` refuses to close the design phase without them: the label spec above went to implementation unreviewed, although it named its own triggered agents.
 - **Open**: the real remaining questions, each marked for the user or for implementation.
 
+The IDs of a spec (`I1`, `D30`, `T4`) stay in the spec and the PR description. Code, comments, test names and `docs/` state the rule itself (`.claude/writing.md`), and `lint` rejects an ID in a comment.
+
 **One implementation context per stack layer.** A stack built and review-fixed in one context grows it past 400k, and every call re-sends all of it: one two-layer session ran 299 calls to a 736k context and 136M input tokens, 67% of it above 150k. Build each layer in its own context — a `general-purpose` agent with `isolation: "worktree"` per layer, continued with `SendMessage` for that layer's review fixes, or end the turn at the layer boundary and `/compact`. The cost is each layer re-reading its own code, which at a small context is a fraction of carrying the other layer.
 
 **A subagent is not a free context.** It cannot `/compact`, so a brief that hands it a whole spec makes it the long session. On 2026-10-19 one implementation agent built an entire redesign in one context, 228 calls to 671k and 91M input, more than every main session of those two days but one. Brief one unit per agent (a stack layer, a PR, a stage of the spec), with a stop condition: commit, report branch, SHA, what is left. Then brief the next unit to a fresh agent.
@@ -689,6 +691,7 @@ Mechanical triggers — if the change touches it, consult. Not a judgment call.
   - Once, adding 40 crates bumped tokio and 200 other packages, and it broke an unrelated engine test on macOS only. It looked like a flake.
   - Check `git diff master -- Cargo.lock | grep -c '^-version'`. If existing pins moved, run `git checkout master -- Cargo.lock && cargo check --workspace` so that only what the new crates need changes.
 
+@.claude/writing.md
 @.claude/rust.md
 @.claude/testing.md
 @.claude/architecture.md

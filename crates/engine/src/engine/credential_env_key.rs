@@ -1,26 +1,26 @@
-//! The per-home key that env-derived material's digest is keyed with (D22).
+//! The per-home key that hides the digest of env-derived material.
 //!
 //! A source whose material derives from host environment values reports a
-//! digest of those values ([`Material::env_digest`]), and the host folds it
-//! into the resolution key the material is handed out under. That key reaches
+//! digest of those values ([`Material::env_digest`]). The host folds it into
+//! the resolution key the material is handed out under. That key reaches
 //! places a secret must not: the disk entries of credentials acquired through
-//! it, and `heph auth explain`. An unkeyed digest there lets anyone who reads
-//! one confirm a guess at the value (a short token, a known account id) by
-//! hashing it. So the host keys the reported digest with BLAKE3 under a
-//! secret that lives only in this home: a key printed or stored here says
-//! nothing about the values to anyone without the file.
+//! it, and `heph auth explain`. With an unkeyed digest there, anyone who reads
+//! it could confirm a guess at the value (a short token, a known account id) by
+//! hashing the guess. So the host keys the reported digest with BLAKE3 under a
+//! secret that exists only in this home. Without that file, a resolution key
+//! that is printed or stored says nothing about the values.
 //!
-//! The key file is `<home>/auth.key`, 32 random bytes at mode `0600`, beside
-//! the credential store rather than inside it, so clearing the store does not
-//! re-key the home. It is created once, atomically: the bytes go to a
-//! temporary sibling that is then linked into place without replacing, so two
-//! processes racing to create it both end up with the one that landed.
+//! The key file is `<home>/auth.key`, 32 random bytes at mode `0600`. It is
+//! beside the credential store rather than inside it, so clearing the store
+//! does not change the key. It is created once, atomically: the bytes go to a
+//! temporary sibling, which is then linked into place without replacing. Two
+//! processes that race to create it both use the file that got there first.
 //!
-//! Losing or corrupting the file costs nothing but cache reuse: env-derived
-//! material is never persisted, so a new key only moves the keys of the
-//! credentials acquired through it, and their old entries go unread. Hence
-//! nothing here fails a run: a file that cannot be read or written yields a
-//! key for this process alone.
+//! Losing or corrupting the file costs only cache reuse. Env-derived material
+//! is never persisted, so a new key only moves the keys of the credentials
+//! acquired through it, and their old entries go unread. So nothing here fails
+//! a run: a file that cannot be read or written yields a key for this process
+//! alone.
 //!
 //! [`Material::env_digest`]: hplugin::credential::Material::env_digest
 
@@ -65,8 +65,8 @@ fn try_load_or_create(home: &Path) -> anyhow::Result<[u8; KEY_LEN]> {
     match read(&path)? {
         Some(Ok(key)) => return Ok(key),
         Some(Err(len)) => {
-            // Replaced over the bad file: a process that read it in between
-            // holds a key nobody else will, which costs it reuse, not
+            // The new key replaces the bad file. Two processes that both do this
+            // can end up with different keys, which costs reuse, not
             // correctness.
             tracing::debug!(path = %path.display(), len, "env-digest key file is corrupt; regenerating");
             return write(&path, false);
@@ -134,9 +134,9 @@ fn write(path: &Path, exclusive: bool) -> anyhow::Result<[u8; KEY_LEN]> {
     }
 }
 
-/// 32 bytes from the OS's CSPRNG. Its failure is not survivable anywhere else
-/// in a process either (uuids, temp names), and a constant key would defeat
-/// the point, so it is the one thing here that panics.
+/// 32 bytes from the OS's CSPRNG. Its failure is the only one here that panics.
+/// The rest of the process cannot work without it either (uuids, temp names),
+/// and a constant key would protect nothing.
 fn fresh() -> [u8; KEY_LEN] {
     let mut key = [0u8; KEY_LEN];
     getrandom::fill(&mut key).expect("the OS random number generator failed");

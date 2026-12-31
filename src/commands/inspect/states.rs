@@ -31,9 +31,9 @@ pub struct Args {
     pub out: output::JsonArgs<PackageStatesRow<'static>>,
 }
 
-/// Render a state value as JSON. BUILD files spell booleans `True`, but every
-/// consumer of this output (a human grepping, an agent parsing) is better served
-/// by one unambiguous encoding than by a Starlark round-trip.
+/// Render a state value as JSON. BUILD files spell booleans `True`, but a person
+/// who greps this output and an agent that parses it both need one unambiguous
+/// encoding, not Starlark.
 fn value_to_json(v: &Value) -> serde_json::Value {
     match v {
         Value::String(s) => serde_json::Value::String(s.clone()),
@@ -48,7 +48,7 @@ fn value_to_json(v: &Value) -> serde_json::Value {
             .unwrap_or(serde_json::Value::Null),
         Value::Null() => serde_json::Value::Null,
         Value::List(l) => serde_json::Value::Array(l.iter().map(value_to_json).collect()),
-        // Sorted so repeat invocations diff cleanly — `state` is a HashMap.
+        // Sorted because `state` is a HashMap: two runs must print the same text.
         Value::Map(m) => {
             let mut obj = serde_json::Map::with_capacity(m.len());
             let mut keys: Vec<&String> = m.keys().collect();
@@ -75,9 +75,8 @@ fn fmt_pkg(pkg: &PkgBuf) -> String {
 }
 
 /// One block per package: a `//pkg` header, then one line per state. With
-/// `inherited`, each line is prefixed with the package that declared it — that
-/// column is the whole point of the mode, so it stays even when it repeats the
-/// header.
+/// `inherited`, each line starts with the package that declared it. That column
+/// stays even when it repeats the header, because the mode exists to show it.
 fn render_text(found: &[&PackageStates], inherited: bool) -> Vec<String> {
     let mut lines = Vec::new();
     for (i, ps) in found.iter().enumerate() {
@@ -197,8 +196,9 @@ async fn execute_async(
             let res = Arc::clone(&engine)
                 .states(rs.clone(), &matcher, &opts)
                 .await;
-            // A package with nothing to say is noise in a workspace-wide scan,
-            // and "absent" already reads as "no state here" for a single one.
+            // A package without a state is left out. In a scan of the workspace
+            // it is noise, and for one package an empty answer already means
+            // "no state here".
             fn declaring(found: &[PackageStates]) -> Vec<&PackageStates> {
                 found.iter().filter(|p| !p.states.is_empty()).collect()
             }

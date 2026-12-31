@@ -1,11 +1,11 @@
 //! Naming the session behind a lock holder's pid.
 //!
 //! The engine knows only the pid stamped on a lock it waits for. A viewer
-//! (`heph session list`/`show`) names it from the entries it already listed,
-//! through [`holder_session`]. A run's own progress view, and an attached one,
-//! name it through [`HolderNames`]: the backend's receiver resolves a pid off
-//! the reactor before it folds the event that first carries it, and the view
-//! only ever reads the answer.
+//! (`heph session list`/`show`) finds the session among the entries it already
+//! listed, through [`holder_session`]. A run's own progress view, and an attached
+//! one, find it through [`HolderNames`]. The backend's receiver resolves a pid off
+//! the reactor before it folds the event that first carries the pid. The view only
+//! reads the answer.
 
 use std::collections::HashMap;
 use std::io;
@@ -44,21 +44,21 @@ pub(crate) fn event_holder_pid(ev: &BuildEvent) -> Option<u32> {
 /// The session recorded for each lock holder's pid, as a run's progress view
 /// names it.
 ///
-/// A cheap handle: clones share one cache, so the backend that resolves and
-/// the view that renders see the same answers. [`resolve_blocking`] scans the
-/// sessions directory the first time a pid is asked about and keeps the answer
-/// — a session or none — for the rest of the run; it does IO, so the backend
-/// calls it off the reactor, never on it. [`get`] only reads the cache, so
-/// rendering never does IO. With no root (no `HOME`, or a view that was never
-/// given one) nothing is looked up. An unreadable directory is the same as no
-/// session: the notice falls back to the pid, and the build is never failed or
-/// held up by it.
+/// This is a cheap handle. Clones share one cache, so the backend that resolves
+/// and the view that renders see the same answers. [`resolve_blocking`] scans the
+/// sessions directory the first time it gets a pid. It keeps the answer, a session
+/// or none, for the rest of the run. It does IO, so the backend must call it off
+/// the reactor. [`get`] only reads the cache, so rendering never does IO.
 ///
-/// A pid is [`claim`]ed before its scan starts, and a claimed pid is never
-/// scanned again, even while its scan is still running: a scan that outlives
-/// the receiver's wait (a hung `~/.heph` on NFS) is not restarted on every
-/// later event. Its answer, if it ever comes, still lands in the cache, and
-/// names the pid from then on.
+/// With no root (no `HOME`, or a view that was never given one) nothing is looked
+/// up. An unreadable directory is the same as no session: the notice then shows the
+/// pid. It never fails or delays the build.
+///
+/// A pid is [`claim`]ed before its scan starts, and a claimed pid is never scanned
+/// again, even while its scan is still running. A scan can take longer than the
+/// receiver waits (a hung `~/.heph` on NFS), and it must not start again on every
+/// later event. If its answer comes later, it still goes into the cache, and names
+/// the pid from then on.
 ///
 /// [`resolve_blocking`]: Self::resolve_blocking
 /// [`get`]: Self::get
@@ -74,7 +74,7 @@ struct Inner {
     /// This process's own session, never named as a holder.
     own: Option<SessionId>,
     known: Mutex<HashMap<u32, Answer>>,
-    /// A test's stand-in for the directory scan.
+    /// Replaces the directory scan in a test.
     #[cfg(test)]
     fake: Option<FakeLookup>,
 }
@@ -82,14 +82,14 @@ struct Inner {
 /// What is known about one pid.
 #[derive(Debug, Clone, Copy)]
 enum Answer {
-    /// Its scan is running (or could not be started): not named, and not
+    /// Its scan is running, or could not be started. The pid has no name and is not
     /// scanned again.
     Resolving,
     /// Its scan finished: the session, or none.
     Found(Option<SessionId>),
 }
 
-/// A test's stand-in for the directory scan, so a test can make it slow.
+/// Replaces the directory scan in a test, so that a test can make it slow.
 #[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct FakeLookup(pub(crate) Arc<dyn Fn(u32) -> Option<SessionId> + Send + Sync>);
@@ -141,9 +141,9 @@ impl HolderNames {
         self.can_look() && !self.known().contains_key(&pid)
     }
 
-    /// Claim `pid`'s scan: true when it [`needs`](Self::needs) one, and from
-    /// then on it no longer does, whether or not the scan ever finishes.
-    /// Never does IO.
+    /// Claim `pid`'s scan. Returns true when the pid [`needs`](Self::needs) one.
+    /// After that call it needs none, even if the scan never finishes. Never does
+    /// IO.
     pub fn claim(&self, pid: u32) -> bool {
         if !self.can_look() {
             return false;
@@ -156,9 +156,9 @@ impl HolderNames {
         true
     }
 
-    /// The session holding for `pid`, scanning the sessions directory unless
-    /// this pid has been resolved already. Blocking: reads each session's
-    /// `meta.json` and probes the lock of the one whose pid matches, never
+    /// The live session whose process is `pid`. Scans the sessions directory unless
+    /// this pid is already resolved. This blocks: it reads each session's
+    /// `meta.json` and probes the lock of the one whose pid matches. It never reads
     /// `status.json` or `events.ndjson`.
     pub fn resolve_blocking(&self, pid: u32) -> Option<SessionId> {
         if let Some(Answer::Found(found)) = self.known().get(&pid) {
@@ -214,7 +214,7 @@ fn scan(root: &Path, pid: u32, own: Option<SessionId>) -> Option<SessionId> {
         }
     };
     entries.filter_map(Result::ok).find_map(|entry| {
-        // Not an id (a `.removing-…` tomb, anything else): not a session.
+        // A name that is not an id, such as a `.removing-…` tomb, is no session.
         let id = entry
             .file_name()
             .to_str()
@@ -228,7 +228,7 @@ fn scan(root: &Path, pid: u32, own: Option<SessionId>) -> Option<SessionId> {
         if meta.owner_pid != pid {
             return None;
         }
-        // Only a live session holds a lock; an ended one with a reused pid
+        // Only a live session holds its lock. An ended session whose pid was reused
         // does not.
         lockfile::is_held(&dir.join(files::LOCK))
             .ok()

@@ -1,10 +1,11 @@
-//! End-to-end coverage for the `relocate` driver: one dep's files re-exported
-//! at other paths, without copying their bytes.
+//! End-to-end coverage for the `relocate` driver, which re-exports the files of
+//! one dep at other paths, without copying their bytes.
 //!
-//! What no unit test can reach is frozen here: that a file lands at its new
-//! path inside a consuming target's sandbox, that the paths are in the
-//! consumer's cache key, that the dep reference selects what is relocated, and
-//! that what a dep hands down still arrives.
+//! These tests hold what no unit test can reach:
+//! - a file lands at its new path inside a consuming target's sandbox;
+//! - the paths are in the consumer's cache key;
+//! - the dep reference selects what is relocated;
+//! - what a dep hands down still arrives.
 
 #![expect(
     clippy::panic,
@@ -74,8 +75,8 @@ target(
     ws
 }
 
-/// The headline behaviour: a file produced at `build/out/server` is visible to
-/// a consumer at `lib/server`.
+/// A file produced at `build/out/server` is visible to a consumer at
+/// `lib/server`.
 #[tokio::test]
 async fn a_relocated_file_reaches_the_consumers_sandbox_at_the_new_path() -> anyhow::Result<()> {
     let ws = workspace(
@@ -140,8 +141,8 @@ async fn options_place_the_files_of_the_dep() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An option that applies to nothing fails the build, naming the target and
-/// the paths there are. A `[filter]` narrows what there is.
+/// An option that applies to nothing fails the build. The error names the target
+/// and the paths of the dep that a `[filter]` leaves.
 #[tokio::test]
 async fn an_option_that_applies_to_nothing_fails_with_the_paths_there_are() -> anyhow::Result<()> {
     for (args, want) in [
@@ -174,8 +175,8 @@ async fn an_option_that_applies_to_nothing_fails_with_the_paths_there_are() -> a
     Ok(())
 }
 
-/// A dep with several output groups, one of them selected: only that one is
-/// relocated.
+/// When the reference selects one of the dep's output groups, only that group
+/// is relocated.
 #[tokio::test]
 async fn a_selected_output_group_is_all_that_is_relocated() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -194,7 +195,7 @@ target(name = "all", driver = "relocate", dep = ":bin", strip_prefix = "reloc/ou
 }
 
 /// The path options of a target are in its consumers' keys, through a dep and
-/// through a tool reference alike, and nothing else of it moves them.
+/// through a tool reference alike. Nothing else of the target moves those keys.
 #[tokio::test]
 async fn the_paths_are_in_the_consumers_key() -> anyhow::Result<()> {
     for reference in ["deps", "tools"] {
@@ -221,7 +222,7 @@ async fn runs(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<Vec<String>> {
         common::run_drain_events(engine, &Matcher::Addr(parse_addr(addr)?)).await;
     let result = result?;
     assert!(result.errors.is_empty(), "{:?}", result.errors);
-    // Dropped here: it holds read locks that the next engine would wait on.
+    // The result holds read locks that the next engine would wait on.
     drop(result);
     let mut ran: Vec<String> = events
         .into_iter()
@@ -253,8 +254,8 @@ target(name = "consumer", driver = "bash", run = "cat ../x/reloc/notes.txt > $OU
     Ok(())
 }
 
-/// A group of relocates from several packages lines their files up in one
-/// tree, each under options of its own.
+/// A group of relocates from several packages puts their files in one tree. Each
+/// relocate has its own options.
 #[tokio::test]
 async fn a_group_of_relocates_makes_one_tree() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -287,8 +288,8 @@ target(
     Ok(())
 }
 
-/// A `group` counts as one dep: its members' files are one set, which every
-/// option applies to, and a name of it selects some of them.
+/// A `group` counts as one dep: its members' files are one set, and every option
+/// applies to that set. A name in the group selects some of the files.
 #[tokio::test]
 async fn a_groups_files_are_one_set() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -335,8 +336,8 @@ target(name = "members", driver = "relocate", dep = ":g", prefix = "etc")
     Ok(())
 }
 
-/// One file reached twice is one file: through one producer listed twice, and
-/// through two fs targets, which only expose the workspace.
+/// One file reached twice is not a collision. This holds for one producer listed
+/// twice, and for two fs targets, which only expose the workspace.
 #[tokio::test]
 async fn one_file_reached_twice_is_one_file() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -365,8 +366,8 @@ target(name = "consumer", driver = "bash", deps = [":dist"], out = "r.txt",
 }
 
 /// What a dep hands down in `transitive` reaches the consumer of its relocated
-/// files, at the paths it was given. The engine asks the driver
-/// (`Driver::forwards_transitive`): the target is no transparent one.
+/// files, at the paths it was given. A `relocate` is not a transparent target, so
+/// the engine asks its driver (`Driver::forwards_transitive`).
 #[tokio::test]
 async fn a_relocated_dep_hands_down_its_transitive_deps() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -398,9 +399,9 @@ target(
     Ok(())
 }
 
-/// A relocated tool is still the tool: what it needs beside it, the
-/// `transitive` tools and environment of the target that made it, comes along,
-/// through a second relocate too.
+/// A relocated tool still works as the tool. Its consumer also gets the
+/// `transitive` tools and environment of the target that made it, through a
+/// second relocate too.
 #[tokio::test]
 async fn a_relocated_tool_keeps_its_transitive_tools_and_env() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -427,8 +428,8 @@ target(name = "again", driver = "relocate", dep = ":moved", rename = "bin/again"
     Ok(())
 }
 
-/// A `transitive` on the forwarding target itself is an ordinary target's: its
-/// consumers get it beside what the deps hand down, through a second
+/// A `transitive` on the forwarding target itself works as on any other target.
+/// Its consumers get it in addition to what the deps hand down, through a second
 /// forwarding target too.
 #[tokio::test]
 async fn a_forwarding_targets_own_transitive_reaches_its_consumers() -> anyhow::Result<()> {
@@ -463,9 +464,9 @@ target(name = "again", driver = "group", deps = [":moved"])
     Ok(())
 }
 
-/// A dep hands `:h` down outside the key, and the forwarding target's own
-/// `transitive` lists it in the key: it is in the consumer's key. No BUILD file
-/// can say the first, a provider can.
+/// A dep hands `:h` down unhashed, and the forwarding target's own `transitive`
+/// lists `:h` hashed. `:h` must then be in the consumer's key. A BUILD file
+/// cannot declare the unhashed one, but a provider can.
 #[tokio::test]
 async fn a_dep_handed_down_unhashed_does_not_hide_the_same_one_hashed() -> anyhow::Result<()> {
     use heph::htpkg::PkgBuf;
@@ -526,8 +527,9 @@ async fn a_dep_handed_down_unhashed_does_not_hide_the_same_one_hashed() -> anyho
     Ok(())
 }
 
-/// Two relocates of each other: collecting what a dep hands down builds the
-/// dep's def, so the cycle must end in an error there rather than in a wait.
+/// Two relocates of each other are refused. To collect what a dep hands down,
+/// the engine builds the dep's def, so without the error the cycle would wait
+/// forever.
 #[tokio::test]
 async fn relocates_in_a_cycle_are_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -580,8 +582,8 @@ target(
     Ok(())
 }
 
-/// The compatibility guarantee for inline filters: an exact path keeps working
-/// exactly as it did before they became glob-aware.
+/// An inline filter is a glob, but BUILD files that name an exact path must keep
+/// working.
 #[tokio::test]
 async fn inline_dep_filters_still_accept_exact_paths() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -609,10 +611,10 @@ target(
     Ok(())
 }
 
-/// A relocate that emits one file is a tool like the target that produced the
-/// file: its declared output is a glob, so how many files it holds is known
-/// only once it has run, and linking must not count the declaration's
-/// `FilePath`s.
+/// A relocate that emits one file is a tool, like the target that produced the
+/// file. Its declared output is a glob, so the number of files is known only
+/// after it has run. Linking must therefore not count the `FilePath`s of the
+/// declaration.
 #[tokio::test]
 async fn a_relocate_of_one_file_is_a_tool() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -652,8 +654,8 @@ target(name = "r_prefix", driver = "relocate", dep = ":bin[reloc/tool]", prefix 
     Ok(())
 }
 
-/// The tool rule still holds once the count is known: one that emits three
-/// files is not one tool, and the run says so, naming it.
+/// The tool rule still holds once the count is known. A relocate that emits three
+/// files is not one tool, and the run fails with an error that names it.
 #[tokio::test]
 async fn a_relocate_of_several_files_is_not_a_tool() -> anyhow::Result<()> {
     let ws = workspace(
@@ -670,10 +672,9 @@ target(name = "use", driver = "bash", run = ["server > $OUT"], out = "out.txt", 
     Ok(())
 }
 
-/// A relocate over one group of a multi-group dep (`:bin|x`) is a real target
-/// keyed on that selection: an edit to `bin`'s other group leaves its key, and
-/// its consumer's, unchanged; an edit to `x` moves both and reruns the
-/// consumer.
+/// A relocate over one output group of a dep (`:bin|x`) is keyed on that
+/// selection. An edit to `bin`'s other group leaves its key and its consumer's
+/// key unchanged. An edit to `x` moves both keys and reruns the consumer.
 #[tokio::test]
 async fn a_relocates_key_is_scoped_to_the_selected_output_group() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -697,7 +698,7 @@ target(name = "consumer", driver = "bash", out = "result.txt",
         ),
     );
     let count = || std::fs::read_to_string(&runs).map_or(0, |s| s.lines().count());
-    // One `heph run` each: a fresh engine sees the edited sources.
+    // A fresh engine per build, like one `heph run` each, sees the edited sources.
     let build = async || {
         let engine = ws.reopen()?;
         let rs = engine.new_state();
@@ -723,8 +724,8 @@ target(name = "consumer", driver = "bash", out = "result.txt",
     let (out, first, dist_first) = build().await?;
     assert_eq!((out.as_str(), count()), ("x1", 1));
 
-    // The consumer would stay cached on the relocated bytes alone; the
-    // relocate's own key is what is scoped to `x`.
+    // The consumer would stay cached because the relocated bytes are the same.
+    // Only the relocate's own key shows that it is scoped to `x`.
     ws.write_file("reloc/y.src", "y2");
     let (_, second, dist_second) = build().await?;
     assert_eq!(dist_second, dist_first, "it selected x: y is off its key");

@@ -1,5 +1,6 @@
-//! The header itself: it compiles where the spec says it does, its layout and
-//! its text are frozen, and the Rust declarations are the same ones.
+//! The header itself: it compiles for every supported target and language
+//! standard, its layout and its text are frozen, and the Rust declarations are
+//! the same ones.
 
 use super::raw::*;
 use std::mem::{align_of, offset_of, size_of};
@@ -42,10 +43,10 @@ const TARGETS: [&str; 3] = [
     "arm64-apple-darwin",
 ];
 
-/// Every standard the spec lists, as C and as C++, the first header and a
-/// grown one, with the layout assertions of `layout.c`. The C ones run for all
-/// three targets on every host; so does the header alone as C++, since the
-/// full assertions need a C++ library, which only the host has.
+/// The first header and a grown one compile under every supported standard of C
+/// and C++, with the layout assertions of `layout.c`. The C ones run for all
+/// three targets on every host. As C++, only the header alone does: the full
+/// assertions need a C++ library, which only the host has.
 #[test]
 #[cfg_attr(miri, ignore = "starts processes")]
 fn header_compiles() {

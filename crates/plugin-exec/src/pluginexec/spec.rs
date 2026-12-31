@@ -33,7 +33,7 @@ impl Codegen {
 
 /// Exec-driver target config. `#[derive(Spec)]` generates `TargetSpec::from`
 /// (parser) and `TargetSpec::schema` (LSP schema) from these fields, so the two
-/// can never drift; doc comments below become the schema docs. `codegen` is a
+/// always agree. The doc comments below become the schema docs. `codegen` is a
 /// [`SpecEnum`](hplugin::htspec::SpecEnum); `cache` is the shared
 /// [`TargetSpecCache`] knob (a bool shorthand or a `{enabled, remote, history}`
 /// dict).
@@ -41,22 +41,22 @@ impl Codegen {
 pub(crate) struct TargetSpec {
     /// Command to execute, as an argv list. `$OUT`, `$SRC_<group>`, `$TOOL_<group>`, `$TOOL_<group>_ROOT` and declared env vars are available.
     ///
-    /// An element may carry a `${read://pkg:name}` reference — the contents of
-    /// that target's single output, resolved by the host before the command
-    /// runs — in **both** modes.
+    /// An element may carry a `${read://pkg:name}` reference, in **both** modes.
+    /// It is the contents of that target's single output, which the host
+    /// resolves before the command runs.
     ///
-    /// In exec mode it is the case with no workaround at all: there is no shell
-    /// to expand `$SRC_<GROUP>` in. In bash mode it coexists with the shell
-    /// because a reference names an *absolute address*: `${read://a:b}` is an
-    /// arithmetic error for a set `read` and the empty string for an unset one,
-    /// so nobody writes it on purpose, while every form bash actually uses —
-    /// `${src:0:3}`, `${src::3}`, `${FOO:-d}` — fails `template::claims` and is
-    /// reproduced byte for byte.
+    /// Exec mode has no other way to do this, because there is no shell to
+    /// expand `$SRC_<GROUP>`. In bash mode a reference cannot be confused with
+    /// the shell's own syntax, because it names an *absolute address*. To bash,
+    /// `${read://a:b}` is an arithmetic error when `read` is set and the empty
+    /// string when it is not, so nobody writes it on purpose. The forms bash
+    /// does use, such as `${src:0:3}`, `${src::3}` and `${FOO:-d}`, fail
+    /// `template::claims` and are kept byte for byte.
     ///
-    /// heph substitutes; it does not quote. In bash the value is spliced into a
-    /// shell program rather than filling one argv element, so a producer whose
-    /// output is `1.2.3; rm -rf /` runs it — and those bytes may have come from
-    /// the shared remote cache. See `docs/DEFERRED_VALUES.md`.
+    /// The host substitutes the value and does not quote it. In bash the value
+    /// becomes part of a shell program instead of one argv element. A producer
+    /// whose output is `1.2.3; rm -rf /` therefore runs it, and those bytes may
+    /// come from the shared remote cache. See `docs/DEFERRED_VALUES.md`.
     pub run: Vec<hplugin::driver::Deferred<String>>,
     /// Hashed + runtime dependencies, grouped by name → list of target addresses.
     pub deps: HashMap<String, Vec<String>>,
@@ -76,16 +76,15 @@ pub(crate) struct TargetSpec {
     /// materialized from artifacts and never affects this target's cache key.
     pub scratch: Vec<String>,
     /// Credentials this target needs, as a list of `credential` target addresses.
-    /// Each is acquired from whatever environment the build is running in and
-    /// presented in the shape its declaration names — environment variables,
-    /// `0600` files, or a callback helper.
+    /// Each is acquired from the environment the build runs in and presented in
+    /// the shape its declaration names: environment variables, `0600` files, or
+    /// a callback helper.
     ///
-    /// A credential is not an input: nothing about it reaches this target's cache
-    /// key, in either direction. The contract that makes that sound is that a
-    /// credential grants *access* and is not an *input* — this target's outputs
-    /// must be identical whichever identity satisfied the requirement. A target
-    /// whose output depends on *who* ran it is not cacheable, and says so with
-    /// `cache = False`.
+    /// A credential grants *access* and is not an *input*: nothing about it
+    /// reaches this target's cache key. This is only correct if the target's
+    /// outputs are identical whichever identity satisfied the requirement. A
+    /// target whose output depends on *who* ran it is not cacheable, and says so
+    /// with `cache = False`.
     pub credentials: Vec<String>,
     /// Build tools, grouped by name → list of target addresses. Each tool's
     /// outputs are put on `PATH` and listed in `$TOOL_<group>` (`$TOOL` for the
@@ -106,9 +105,9 @@ pub(crate) struct TargetSpec {
     /// `-trimpath`) to keep them reproducible.
     ///
     /// `$HEPH_TOOLS_DIR` is the directory every tool of the target is staged
-    /// under. It is the variable for a tool that is a launcher script finding
-    /// the files shipped beside it: the launcher runs as part of a target that
-    /// lists it in `tools`, so it sees the variable. Below it, a tool target's
+    /// under. Use it in a tool that is a launcher script, to find the files
+    /// shipped beside it: the launcher runs as part of a target that lists it
+    /// in `tools`, so it sees the variable. Below it, a tool target's
     /// outputs and `support_files` sit at `<its package>/<its path>` (the
     /// package without `//`; nothing in front for the root package), whichever
     /// group the tool is listed in and whatever else that group holds. A tool
@@ -194,13 +193,13 @@ pub(crate) struct TargetSpec {
     /// reference rebuilds when what it reads changes.
     pub runtime_env: HashMap<String, hplugin::driver::Deferred<String>>,
     /// Exec runner this command runs under: a target address producing a
-    /// `runner.json`. Absent (or the literal `"local"`) spawns on this host as
-    /// before. The runner is a hashed dependency, so changing it changes this
-    /// target's cache key.
+    /// `runner.json`. Absent (or the literal `"local"`) spawns on this host.
+    /// The runner is a hashed dependency, so changing it changes this target's
+    /// cache key.
     pub runner: String,
-    /// Make this target an entrypoint: `heph run` invokes it in the caller's
-    /// world — their cwd (or the workspace root), their environment, their
-    /// terminal — instead of building it. Never cached and never an input.
+    /// Make this target an entrypoint: `heph run` invokes it with the caller's
+    /// cwd (or the workspace root), environment and terminal, instead of
+    /// building it. Never cached and never an input.
     /// `deps`, `hash_deps`, `runtime_deps`, `read_only_deps`, `tools`, `env`,
     /// `credentials` and `run` keep their meaning: the closure is laid out as
     /// for a build, in a sandbox of the invocation's own removed when it
@@ -226,10 +225,10 @@ pub(crate) struct TargetSpec {
     /// onto the engine's def, never into exec's own. Refused on an entrypoint.
     pub resources: hplugin::driver::Resources,
     /// How long the run may take, e.g. `"10m"`, `"1h30m"`, or a number of
-    /// seconds. The clock covers staging inputs, the process and collecting
-    /// outputs. Past it heph cancels the run (the process group is killed;
-    /// for an entrypoint on the caller's terminal, only its direct child),
-    /// and the target fails as timed out; nothing is cached. Enforced by the
+    /// seconds. The clock covers the target's process only, not staging inputs
+    /// or collecting outputs. Past it heph cancels the run (the process group
+    /// is killed; for an entrypoint on the caller's terminal, only its direct
+    /// child), and the target fails as timed out; nothing is cached. Enforced by the
     /// engine, never hashed, never shown to the run: changing it does not
     /// rebuild. Not applied to `--shell`.
     pub timeout: Option<hplugin::driver::Timeout>,
@@ -238,8 +237,8 @@ pub(crate) struct TargetSpec {
 /// `failure_out` resolved against the target's package, one entry per group in
 /// group order, each path workspace-relative.
 ///
-/// Bound for the engine's def only: never exec's own def, its hash, its
-/// outputs, env, argv or sandbox (D19).
+/// It goes on the engine's def only. It must never reach exec's own def, its
+/// hash, its outputs, env, argv or sandbox.
 pub(crate) fn failure_outputs(
     failure_out: &HashMap<String, Vec<String>>,
     pkg: &str,
@@ -273,7 +272,7 @@ pub(crate) fn failure_outputs(
 /// Checked on the path as written, before the join: `join_rel_checked` would
 /// accept `/etc/x` as `<pkg>/etc/x` and `../sibling` as a path in the parent
 /// package. The package root (`.`, or a pattern of nothing but `*`/`**`) is
-/// refused too: it would sweep up the whole sandbox package dir.
+/// refused too: it would collect the whole sandbox package dir.
 fn failure_out_path(raw: &str, pkg: &str) -> anyhow::Result<Content> {
     if raw.starts_with('/') {
         anyhow::bail!(
@@ -303,11 +302,11 @@ fn failure_out_path(raw: &str, pkg: &str) -> anyhow::Result<Content> {
 ///
 /// Only `raw` is the user's pattern text: the kind is decided on `raw` alone,
 /// and a glob gets the package directory escaped in front of it
-/// (`escape_glob_literal`). Classifying the joined path instead made a
-/// package such as `app/[slug]` turn every path into a glob whose `[slug]` is
-/// a character class, which matched nothing. A package with no `? * [ ]`
-/// escapes to itself, so its patterns — and def hashes — are what they
-/// always were.
+/// (`escape_glob_literal`). If the joined path were classified instead, a
+/// package such as `app/[slug]` would turn every path into a glob whose
+/// `[slug]` is a character class, which matches nothing. A package with no
+/// `? * [ ]` escapes to itself, so escaping does not move the def hashes of
+/// its targets.
 pub(crate) fn path_content(raw: &str, pkg: &str) -> anyhow::Result<Content> {
     if raw.contains(['*', '?', '[']) {
         // `..` pops whole components and escaping never adds a `/`, so the
@@ -345,8 +344,7 @@ mod tests {
         let schema = TargetSpec::schema();
         let by_name: HashMap<&str, &DriverField> =
             schema.fields.iter().map(|f| (f.name.as_str(), f)).collect();
-        // Every config key TargetSpec::from understands must appear in the schema,
-        // so the two lists are caught drifting apart.
+        // Every config key TargetSpec::from understands must appear in the schema.
         for key in [
             "run",
             "out",
@@ -384,7 +382,7 @@ mod tests {
                 ParamType::map(str_or_list.clone()),
             ])
         );
-        // A dict only: a bare string names no variable (OPT-06).
+        // A dict only: a bare string names no variable.
         assert_eq!(by_name["env"].ty, ParamType::map(ParamType::String));
         // Same shape as `out`: a path, a list, or a group → list dict.
         assert_eq!(by_name["failure_out"].ty, by_name["out"].ty);
@@ -435,7 +433,7 @@ mod tests {
 
     #[test]
     fn test_cache_dict_partial_keys_use_defaults() {
-        // Only `remote` set — `enabled` and `history` fall back to defaults.
+        // Only `remote` is set: `enabled` and `history` fall back to defaults.
         let spec = make_spec([(
             "cache",
             Value::Map(HashMap::from([("remote".to_string(), Value::Bool(false))])),
@@ -770,8 +768,8 @@ mod tests {
         );
     }
 
-    /// D4: a failure output stays inside the package, and is never the
-    /// package itself. Checked on the path as written: `join_rel_checked`
+    /// A failure output stays inside the package, and is never the package
+    /// itself. The check is on the path as written: `join_rel_checked`
     /// alone would turn `/etc/x` into `app/etc/x` and accept `../x` as a file
     /// of the parent package.
     #[test]
@@ -832,7 +830,7 @@ mod tests {
             Ok(_) => panic!("expected error"),
             Err(e) => e,
         };
-        // `codegen` is now a `SpecEnum`: an unknown string lists the valid
+        // `codegen` is a `SpecEnum`: the error for an unknown string lists the valid
         // variants and the field name (from the `parse \`codegen\`` context).
         let msg = format!("{err:#}");
         assert!(msg.contains("codegen"), "{msg}");

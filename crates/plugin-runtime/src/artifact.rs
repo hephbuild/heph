@@ -18,8 +18,8 @@ use tokio::sync::mpsc;
 /// How much of an archive one answer has. Beside it, one more piece is ready and one is being made.
 const PIECE: usize = 64 * 1024;
 
-/// The answer to `executor.result`. Only the plugin's objects keep the contents, and what keeps
-/// their bytes in heph's cache. `stops` are those of the call that asks for the result.
+/// The answer to `executor.result`. Only the plugin's objects keep the contents, and the guards that
+/// keep their bytes in heph's cache. `stops` are those of the call that asks for the result.
 pub(crate) fn result_reply(
     result: &EResult,
     stops: &Stops,
@@ -90,14 +90,14 @@ impl Info {
     }
 }
 
-/// Whether the content's own bytes are the archive, as heph's cache has it. A source file's are the
-/// file's, and a view's size is that of what it is a view of.
+/// Whether the content's own bytes are the archive, as heph's cache has it. The bytes of a source file
+/// are the file's, and the size of a view is the size of the content under it.
 fn is_archive(content: &dyn Content) -> bool {
     matches!(content.origin(), Some(Origin::Cache { .. }))
 }
 
-/// An artifact that a plugin holds, and with it the cache's read guard. Nothing else of heph's keeps
-/// that for the plugin but a [`Reader`] that has not come to the end.
+/// An artifact that a plugin holds, and with it the cache's read guard. Only this and a [`Reader`] that
+/// has not come to the end keep that guard for the plugin.
 struct Artifact(Arc<dyn Content>, Stops);
 
 impl artifact::Artifact for Artifact {
@@ -122,8 +122,8 @@ impl artifact::Artifact for Artifact {
 /// A piece of the archive. An empty one is its end.
 type Piece = anyhow::Result<Bytes>;
 
-/// One reading of an artifact. A long one is by a thread of its own: a content's reader stays on the
-/// thread that opened it. The thread ends once nobody wants the next piece.
+/// One reading of an artifact. A long one has its own thread, because a content's reader stays on the
+/// thread that opened it. The thread ends when nobody wants the next piece.
 struct Reader(Mutex<Reading>, Stops);
 
 enum Reading {
@@ -147,9 +147,10 @@ impl Reader {
             .name("heph-artifact".to_owned())
             .spawn(move || {
                 let read = read(&*content, Pieces::new(&to));
-                // Whoever sees the end can count on it.
+                // Before the end is sent: a plugin that sees the end can rely on this reading
+                // holding the content no more.
                 drop(content);
-                // Nobody may be there to hear it.
+                // It fails when nobody reads any more.
                 let _unheard = to.blocking_send(read.map(|()| Bytes::default()).map_err(shown));
             })
             .context("starting to read an artifact")?;
@@ -191,11 +192,11 @@ impl reader::Reader for Reader {
 }
 
 /// An archive that is no longer than one piece, if heph's cache has it without a wait. A plugin reads
-/// thousands of these in one build, the results of small targets, and a thread for each cost more than all
-/// the rest of such a call.
+/// thousands of these in one build, the results of small targets. A thread for each would cost more than
+/// all the rest of such a call.
 ///
-/// This is on the plugin's thread, inside of its call. The plugin has only a few, and what a read waits for
-/// may need them.
+/// This runs on the plugin's thread, inside its call, so it must not wait. The plugin has only a few
+/// threads, and what a read waits for may need them.
 fn read_now(content: &dyn Content) -> Option<Piece> {
     let size = usize::try_from(content.byte_size()?).ok()?;
     if size > PIECE || !is_archive(content) {
@@ -207,8 +208,9 @@ fn read_now(content: &dyn Content) -> Option<Piece> {
     Some(read.map(|()| whole.into()))
 }
 
-/// `from`, which reads the archive `content`. One that stops between two entries looks like a whole one with
-/// fewer, and one that goes on could fill all memory: it has the size that heph's cache says, or is an error.
+/// Copies `from`, which reads the archive `content`. An archive of another size than heph's cache says is
+/// an error. One that stops between two entries looks like a whole one with fewer entries, and one that
+/// does not stop could fill all memory.
 fn copy_archive(
     content: &dyn Content,
     from: Box<dyn Read>,
@@ -237,9 +239,9 @@ fn read(content: &dyn Content, mut to: Pieces<'_>) -> anyhow::Result<()> {
     to.flush().context("reading an artifact")
 }
 
-/// `why`, with a cancel or a cycle that an `io::Error` hides as an error of its own, under the same
-/// texts: whoever asks a chain for its types never sees what an `io::Error` was made of, since its
-/// `source()` is already the one below that.
+/// `why`, with a cancel or a cycle that an `io::Error` hides turned into a separate error, under the
+/// same texts. A search of the chain by type never sees the error inside an `io::Error`, because
+/// `source()` of an `io::Error` gives the error below that one.
 fn shown(why: anyhow::Error) -> anyhow::Error {
     let mut above = Vec::new();
     for link in why.chain() {

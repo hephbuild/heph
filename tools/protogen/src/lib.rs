@@ -12,11 +12,11 @@
 //! ```
 //!
 //! [`load`] does the first six; [`seal::seal`] writes the ledger that the sixth reads. A generator
-//! takes the [`Protocol`] it returns and needs no check of its own: every rule listed under
-//! "Changing it" in the spec has failed by then. [`generate::checkout`] runs all of them. What they
-//! write is in no commit: `gen` writes it, and [`stamp`] tells a build when it has to run again.
+//! takes the [`Protocol`] it returns and needs no check of its own: a schema that breaks a rule is
+//! refused by then. [`generate::checkout`] runs all generators. What they write is in no commit:
+//! `gen` writes it, and [`stamp`] tells a build when it has to run again.
 //!
-//! What the model promises a generator is on the types in [`model`]; the short form:
+//! The types in [`model`] say what the model promises a generator. In short:
 //! - Elements are in the order of their numbers, messages and enums in the order of their names.
 //! - [`model::Life`] says from which number an element is live, up to which, and behind which
 //!   feature. An element that replaces a retired one already carries the feature it inherits.
@@ -90,8 +90,8 @@ pub struct Schema {
     pub marks: Marks,
 }
 
-/// Reads the schema of a heph checkout and `protocol/marks.txt`, and checks one against the other. What
-/// is merged is not looked at: [`load`] does that.
+/// Reads the schema of a heph checkout and `protocol/marks.txt`, and checks one against the other. It
+/// does not compare with what is merged: [`load`] does that.
 pub fn read_schema(root: &Path) -> anyhow::Result<Schema> {
     let set = descriptor::build(root, Path::new("proto/protocol"))?;
     let protocol = Protocol::read(&set, PACKAGE).context("reading the plugin protocol's schema")?;
@@ -117,8 +117,8 @@ pub fn load(root: &Path) -> anyhow::Result<Schema> {
     Ok(schema)
 }
 
-/// [`load`] for the generator: vectors may still be missing, as only the generated code can write
-/// them.
+/// [`load`] for the generator. Vectors may still be missing, because only the generated code can
+/// write them.
 pub(crate) fn load_unrecorded(root: &Path) -> anyhow::Result<Schema> {
     let schema = read_schema(root)?;
     let vectors = vectors::read(&root.join(REVS), &schema.protocol)?;

@@ -34,15 +34,18 @@ pub use provider::{
 use hplugin_runtime::parts::{PluginInit, PluginParts};
 use std::sync::Arc;
 
-/// The buildfile plugin, whole, from its `options:`, decoded once: the
-/// provider [`with_checks`](Provider::with_checks), the drivers that run the
-/// check targets it lists (`buildfile.lint_check`, `buildfile.format_check`
-/// and `buildfile.format`), and the host `buildfile.starlark`, which runs
-/// Starlark plugins' functions. [`Provider::new`] and
-/// [`Provider::from_options`] alone synthesize no check target.
+/// The whole buildfile plugin, from its `options:`, which are decoded once:
 ///
-/// The provider records in `shadowed` every check target a package's own
-/// target shadows (I2); the caller keeps a clone to read (`heph validate`).
+/// - the provider [`with_checks`](Provider::with_checks);
+/// - the drivers that run the check targets it lists (`buildfile.lint_check`,
+///   `buildfile.format_check` and `buildfile.format`);
+/// - the host `buildfile.starlark`, which runs Starlark plugins' functions.
+///
+/// [`Provider::new`] and [`Provider::from_options`] alone synthesize no check
+/// target.
+///
+/// The provider records in `shadowed` every check target that a package's own
+/// target shadows; the caller keeps a clone to read (`heph validate`).
 pub fn plugin_parts(
     init: &PluginInit,
     opts: &hplugin::config::Options,

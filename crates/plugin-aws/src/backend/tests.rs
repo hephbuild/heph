@@ -37,10 +37,9 @@ fn opts(endpoint: Option<&str>, region: Option<&str>) -> BTreeMap<String, String
 
 /// The store's `Debug`, which every layer down to the credential derives.
 ///
-/// Never embedded in an assertion message: the store holds whatever
-/// credential it was built with. `AwsCredential`'s `Debug` redacts the
-/// secret but not the key id, and these tests only ever hand it fake ones;
-/// keep the practice regardless — it costs nothing.
+/// Do not put it in an assertion message: the store holds the credential it
+/// was built with, and `AwsCredential`'s `Debug` redacts the secret but not
+/// the key id. These tests use only fake credentials, but keep to the rule.
 fn store_debug(req: &OpenRequest) -> String {
     let backend = build(req, None).expect("backend");
     format!("{:?}", backend.store())
@@ -190,9 +189,9 @@ fn s3a_builds_the_same_store() {
     assert!(format!("{:?}", backend.store()).contains("https://example.invalid/some-bucket"));
 }
 
-/// The host routes only `s3`/`s3a` here; anything else is a mistake upstream
-/// and must not be built into a store pointed somewhere the config does not
-/// say.
+/// The host routes only `s3`/`s3a` here. Any other URI is a mistake in the
+/// caller, and must not become a store that points somewhere the config does
+/// not say.
 #[test]
 fn a_uri_this_backend_does_not_serve_is_refused() {
     for uri in [
@@ -251,10 +250,9 @@ fn s3_endpoint_and_region_reach_the_built_store() {
     );
 }
 
-/// A plaintext endpoint (a store on the local network, a test double) is
-/// otherwise refused by object_store's `allow_http` guard on the first
-/// request — writing `http://` in the config is the opt-in, so nothing else
-/// has to be set.
+/// An `http://` endpoint in the config (a store on the local network, a test
+/// double) allows plaintext, with nothing else to set. Without this,
+/// object_store's `allow_http` guard refuses the first request.
 #[test]
 fn s3_http_endpoint_opts_into_plaintext() {
     let debug = store_debug(&OpenRequest {
@@ -271,8 +269,8 @@ fn s3_http_endpoint_opts_into_plaintext() {
     );
 }
 
-/// An https endpoint must NOT lift the guard — the opt-in is scoped to the
-/// scheme actually written, so a typo elsewhere can't silently downgrade a TLS
+/// An `https://` endpoint must not allow plaintext. Only the scheme written in
+/// the config does, so a typo elsewhere cannot silently downgrade a TLS
 /// connection.
 #[test]
 fn s3_https_endpoint_leaves_plaintext_blocked() {
@@ -288,9 +286,9 @@ fn s3_https_endpoint_leaves_plaintext_blocked() {
 
 // --- The environment namespaces ------------------------------------------
 
-/// The whole point of the namespace: one `HEPH_S3_*` variable takes the
-/// environment, it does not merge into it. Merging per-key is what leaks a
-/// stale `AWS_SESSION_TOKEN` into a static key pair meant for another store.
+/// One `HEPH_S3_*` variable replaces the ambient environment, and does not
+/// merge into it. A merge per key would add a stale `AWS_SESSION_TOKEN` to a
+/// static key pair meant for another store.
 #[test]
 fn one_scoped_var_replaces_the_whole_ambient_environment() {
     let split = SchemeEnv::split::<AmazonS3ConfigKey>(
@@ -315,8 +313,8 @@ fn one_scoped_var_replaces_the_whole_ambient_environment() {
     );
 }
 
-/// With nothing scoped, the ambient environment passes through untouched —
-/// the behaviour every existing cache relies on.
+/// With nothing scoped, the ambient environment passes through unchanged.
+/// Caches configured only by `AWS_*` variables rely on this.
 #[test]
 fn without_a_scoped_var_the_ambient_environment_passes_through() {
     let split = SchemeEnv::split::<AmazonS3ConfigKey>(
@@ -332,9 +330,9 @@ fn without_a_scoped_var_the_ambient_environment_passes_through() {
 }
 
 /// `HEPH_S3_` is heph's own namespace, so a name the store does not know is a
-/// typo, not an unrelated variable. Silently skipping it — the only option for
-/// the ambient environment — would surface much later as a missing credential
-/// with nothing pointing at the misspelling.
+/// typo, not an unrelated variable. If it were skipped, as unknown ambient
+/// variables are, the setting would silently have no effect, and nothing would
+/// point at the misspelling.
 #[test]
 fn an_unknown_scoped_setting_is_rejected_by_name() {
     let err = SchemeEnv::split::<AmazonS3ConfigKey>(
@@ -370,10 +368,9 @@ fn a_bare_prefix_is_rejected() {
         .expect_err("a bare prefix");
 }
 
-/// Environment variable names are conventionally uppercase but nothing
-/// enforces it; a lowercase spelling must not fall through to the ambient
-/// side, where it would be silently ignored *and* leave the real credentials
-/// in play.
+/// Environment variable names are uppercase by convention, but nothing
+/// enforces it. A lowercase spelling must not count as ambient: it would be
+/// silently ignored, and the ambient settings would configure the store.
 #[test]
 fn the_prefix_matches_case_insensitively() {
     let split = SchemeEnv::split::<AmazonS3ConfigKey>(
@@ -397,10 +394,10 @@ fn prefix_matching_survives_short_and_non_ascii_names() {
     assert_eq!(split.ambient.len(), 2);
 }
 
-/// Order is precedence. heph's fixed transfer settings outrank the ambient
-/// environment (an untargeted `TIMEOUT` must not chop a multi-GiB transfer),
-/// and the scoped namespace outranks both — it is an explicit statement about
-/// this cache.
+/// A later setting wins. heph's fixed transfer settings outrank the ambient
+/// environment, where a `TIMEOUT` meant for something else must not cut off a
+/// multi-GiB transfer. The scoped namespace outranks both, because it is set
+/// for this cache.
 #[test]
 fn opts_rank_scoped_over_transfer_defaults_over_ambient() {
     let opts = SchemeEnv {
@@ -430,10 +427,10 @@ fn opts_rank_scoped_over_transfer_defaults_over_ambient() {
     );
 }
 
-/// A key pair in heph's namespace on a cache naming no credential is refused
-/// when the store is built, typed and as a refused credential, naming the
-/// first such variable: it was set for heph on purpose, and only
-/// `credential:` signs. The ambient keys beside it do not step in.
+/// On a cache that names no credential, a key pair in heph's namespace is
+/// refused when the store is built. The error is typed, counts as a refused
+/// credential, and names the first such variable. The key was set for heph on
+/// purpose, but only `credential:` signs. Ambient keys are not used instead.
 #[test]
 fn s3_scoped_keys_without_a_credential_are_refused() {
     let e = build(
@@ -462,8 +459,9 @@ fn s3_scoped_keys_without_a_credential_are_refused() {
     );
 }
 
-/// The ambient `AWS_*` keys and session token the host hands the backend no
-/// longer reach the store: a cache naming no credential goes out unsigned.
+/// The ambient `AWS_*` keys and session token that the host hands the backend
+/// never reach the store: a cache that names no credential sends unsigned
+/// requests.
 #[test]
 fn s3_ambient_aws_credentials_never_reach_the_store() {
     let debug = store_debug(&request(&[
@@ -483,9 +481,9 @@ fn s3_ambient_aws_credentials_never_reach_the_store() {
     );
 }
 
-/// The endpoint is how an `s3://` URI reaches a non-AWS service, so it has to
-/// be settable from the namespace too — a machine whose cache endpoint is not
-/// the repo's business.
+/// The endpoint is how an `s3://` URI reaches a non-AWS service. The namespace
+/// can set it too, for a machine with an endpoint of its own that does not
+/// belong in the repo's config.
 #[test]
 fn s3_scoped_env_can_redirect_the_endpoint() {
     let debug = store_debug(&request(&[
@@ -501,8 +499,8 @@ fn s3_scoped_env_can_redirect_the_endpoint() {
     assert!(debug.contains("auto"));
 }
 
-/// The config file is the repo's own statement of where its cache lives, so it
-/// outranks the environment — the scoped namespace included.
+/// The config file is where the repo says where its cache is, so it outranks
+/// the whole environment, the scoped namespace included.
 #[test]
 fn config_endpoint_outranks_the_scoped_env() {
     let debug = store_debug(&OpenRequest {
@@ -525,8 +523,8 @@ fn with_cache_prefix(prefix: &str, vars: &[(&str, &str)]) -> OpenRequest {
     }
 }
 
-/// The whole point of the per-cache namespace: two `s3://` caches on two
-/// services, each located by its own settings, from one shell.
+/// From one shell, two `s3://` caches can be on two services, each located by
+/// the settings of its own namespace.
 #[test]
 fn each_cache_reads_its_own_namespace() {
     let shell = [
@@ -557,10 +555,9 @@ fn each_cache_reads_its_own_namespace() {
     }
 }
 
-/// Specificity decides, and only the winner applies: naming this cache beats
-/// naming its kind, which beats the ambient environment. The loser does not
-/// contribute leftovers: the kind's region does not ride along with the
-/// cache's endpoint.
+/// Only the most specific source applies: the cache's own namespace, then its
+/// kind's, then the ambient environment. The sources do not merge: the kind's
+/// region is not used with the cache's endpoint.
 #[test]
 fn the_most_specific_namespace_takes_the_store_alone() {
     let debug = store_debug(&with_cache_prefix(
@@ -585,8 +582,8 @@ fn the_most_specific_namespace_takes_the_store_alone() {
     );
 }
 
-/// A cache that says nothing about itself still falls back through the same
-/// ladder — the per-cache namespace is opt-in, not a wall.
+/// A cache with nothing set in its own namespace falls back to the namespace
+/// of its kind.
 #[test]
 fn a_cache_without_its_own_namespace_falls_back_to_the_kind() {
     let debug = store_debug(&with_cache_prefix(
@@ -607,8 +604,8 @@ fn a_cache_without_its_own_namespace_falls_back_to_the_kind() {
     assert!(!debug.contains("ambient.invalid"));
 }
 
-/// The namespace is heph's whichever prefix it arrived under, so a typo in the
-/// per-cache one is caught the same way.
+/// The per-cache namespace is heph's own too, so a typo in it is refused as
+/// one in `HEPH_S3_` is.
 #[test]
 fn an_unknown_setting_in_a_cache_namespace_is_rejected() {
     let req = with_cache_prefix(
@@ -736,8 +733,8 @@ macro_rules! s3_error_body {
 }
 
 /// An expired `AWS_SESSION_TOKEN` is a **400** `ExpiredToken`, not a 401/403,
-/// so it reaches us as an opaque store error. It must still be an auth
-/// failure, through every op that has a response body to read.
+/// so object_store reports an opaque error. It must still be an auth failure,
+/// through every op that has a response body to read.
 #[tokio::test]
 async fn an_expired_s3_session_token_is_an_auth_failure() {
     let endpoint = canned_http_server("400 Bad Request", s3_error_body!("ExpiredToken")).await;
@@ -797,9 +794,9 @@ fn s3_auth_code_matches_whole_codes_only() {
     assert!(is_auth_chain(&anyhow::Error::new(s3)));
 }
 
-/// A refused credential is asked once: retrying cannot change the answer. The
-/// retry budget is left open (3) so a retry would show, and a 503 proves the
-/// server counts the retries it is sent.
+/// A request refused for its credential is sent once, because a retry cannot
+/// change the answer. The store may retry 3 times here, so a retry would show.
+/// The 503 proves that the server counts the retries it is sent.
 #[tokio::test]
 async fn an_auth_refusal_is_sent_once() {
     for (status, body) in [
@@ -921,9 +918,9 @@ fn aws_material_maps_onto_the_signing_credential() {
     );
 }
 
-/// I14 on the backend's side, one row per scheme: a credential that yields
-/// bearer material cannot sign for an S3 cache. The refusal names the missing
-/// field and never a value, and no request reaches the store.
+/// A credential that yields bearer material cannot sign for an S3 cache,
+/// whichever scheme its URI has. The refusal names the missing field and never
+/// a value, and no request reaches the store.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cache_kind_must_fit_its_scheme() {
     let factories: [Arc<dyn CacheBackendFactory>; 2] = [Arc::new(S3Backend), linked()];
@@ -1000,7 +997,7 @@ async fn a_refused_material_request_keeps_its_kind() {
             .expect("open");
         let e = opened.backend.exists("k").await.expect_err("refused");
         assert_eq!(is_auth(&e), auth, "{kind:?}: {e:#}");
-        // D33: the host's skip comes back a skip, through the store.
+        // A skip from the host is still a skip after the store.
         let skip = BackendFailure::kind_of(&e) == FailureKind::Skip;
         assert_eq!(skip, kind == FailureKind::Skip, "{kind:?}: {e:#}");
         assert!(format!("{e:#}").contains("token expired"), "{e:#}");
@@ -1163,7 +1160,7 @@ fn linked() -> Arc<dyn CacheBackendFactory> {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_backend_round_trips_across_the_seam() {
     let loaded = linked();
-    // It stays with the plugin: heph reads nothing of it.
+    // `env_namespace` stays with the plugin: heph does not read it.
     let expected = BackendDecl {
         env_namespace: String::new(),
         ..S3Backend.declaration()
@@ -1202,10 +1199,9 @@ async fn round_trips_loaded(loaded: &dyn CacheBackendFactory) {
 
 // --- Caches naming no credential go out unsigned ---------------------------
 
-/// Every setting that would have signed an `s3://` cache before it took only
-/// its credential: the ambient `AWS_*` keys, session token and profile, and a
-/// shared credentials file where the AWS CLI writes it under the handed
-/// `HOME`. Its files live under `dir`.
+/// Every ambient setting that an AWS client could sign with: the `AWS_*` keys,
+/// session token and profile, and a shared credentials file where the AWS CLI
+/// writes it under the given `HOME`. The files are under `dir`.
 fn ambient_signing(dir: &Path) -> Vec<(String, String)> {
     let home = dir.join("home");
     let aws = home.join(".aws");
@@ -1500,8 +1496,8 @@ async fn requests_of(backend: &ObjStoreBackend, heads: &Mutex<Vec<String>>) -> V
     heads.lock().unwrap().iter().map(told).collect()
 }
 
-/// Nor does one that heph is told over the plugin interface: of an open
-/// that fails, and of each request to a store that refuses it.
+/// An error that heph gets over the plugin interface holds no secret either:
+/// not that of an open that fails, nor that of a request the store refuses.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_error_over_the_new_interface_holds_a_secret() {
     let backend = linked();
@@ -1534,10 +1530,10 @@ async fn no_error_over_the_new_interface_holds_a_secret() {
     }
 }
 
-/// An endpoint's query reaches the store as it always has: ahead of the
-/// object's path, since the client library appends that to the endpoint's
-/// text. A listing has a query of its own, which replaces it. A user part and
-/// a fragment reach nobody.
+/// An endpoint's query reaches the store ahead of the object's path, because
+/// the client library appends the path to the endpoint's text. A listing has
+/// a query of its own, which replaces it. A user part and a fragment are
+/// never sent.
 #[tokio::test]
 async fn an_endpoints_query_is_sent_as_written() {
     let (at, _, heads) =
@@ -1562,9 +1558,10 @@ async fn an_endpoints_query_is_sent_as_written() {
     );
 }
 
-/// The query is sent, and object_store quotes each request's URL, so it is
+/// The query is sent, and object_store quotes each request's URL. So it is
 /// hidden in the errors of a store that refuses, fails or is not there, and
-/// in the store's debug output. What it stood in stays, and so does the kind.
+/// in the store's debug output. The text around it and the failure's kind are
+/// kept.
 #[tokio::test]
 async fn no_error_holds_the_query_of_an_endpoint() {
     let quoted = "<Error><Code>AccessDenied</Code><Url>/?token=SECRETsig</Url></Error>";

@@ -58,10 +58,9 @@ struct PartialAnalysis {
 fn process_reader<R: BufRead>(pkg_label: &str, reader: R) -> std::io::Result<PartialAnalysis> {
     let mut result = PartialAnalysis::default();
 
-    // Comment/raw-string state carried across lines: a `/* … */` block or a
-    // backtick raw string can span multiple lines, and a `func Test…` sitting
-    // inside either must NOT be scanned as a real test (the bug: a commented-out
-    // `func TestDiblManual` at column 0 got pulled into testmain.go).
+    // Comment and raw-string state carried across lines. A `/* … */` block or a
+    // backtick raw string can span lines, and a `func Test…` inside either is not
+    // a test: the generated testmain.go would call a function that does not exist.
     let mut state = ScanState::default();
     for line in reader.lines() {
         let line = line?;
@@ -84,20 +83,21 @@ fn process_reader<R: BufRead>(pkg_label: &str, reader: R) -> std::io::Result<Par
 }
 
 /// Multi-line scanner state: inside a `/* … */` block comment, or inside a
-/// backtick raw string — both can span lines.
+/// backtick raw string. Both can span lines.
 #[derive(Default)]
 struct ScanState {
     in_block_comment: bool,
     in_raw_string: bool,
 }
 
-/// Return `line` with comment bytes blanked to spaces (column positions
-/// preserved so the column-0 `func ` check still holds), tracking block-comment
-/// and raw-string state across lines via `state`. Handles `//` line comments,
-/// `/* … */` block comments, `"…"`/`'…'` (with `\` escapes) and backtick raw
-/// strings so a `/*` or `func` *inside* a literal is not mistaken for code.
-/// Go block comments do not nest. Operates on bytes; only ASCII delimiters are
-/// inspected, non-ASCII bytes inside literals are preserved.
+/// Return `line` with the bytes of comments and raw strings blanked to spaces.
+/// Columns do not move, so the column-0 `func ` check still holds. `state`
+/// carries an open block comment or raw string from one line to the next.
+///
+/// Handles `//` line comments, `/* … */` block comments (which do not nest in
+/// Go), `"…"`/`'…'` (with `\` escapes) and backtick raw strings, so a `/*` or
+/// `func` *inside* a literal is not mistaken for code. Operates on bytes and
+/// inspects only ASCII delimiters; it keeps non-ASCII bytes inside literals.
 fn blank_comments(line: &str, state: &mut ScanState) -> String {
     // Bounds-checked accessor: blank one byte to a space if in range.
     fn blank(buf: &mut [u8], idx: usize) {
@@ -112,7 +112,7 @@ fn blank_comments(line: &str, state: &mut ScanState) -> String {
         let next = out.get(i + 1).copied();
         if state.in_raw_string {
             // Raw-string content (and its closing backtick) is a literal, not
-            // code — blank it so a `func Test…` on a line inside it is not scanned.
+            // code. Blank it so a `func Test…` on a line inside it is not scanned.
             if c == b'`' {
                 state.in_raw_string = false;
             }
@@ -234,11 +234,10 @@ fn is_test_name(name: &str, prefix: &str) -> bool {
 
 /// Returns true if the parameter list contains `*testing.T`, `*testing.B`, etc. for `type_char`.
 ///
-/// We accept either `*T` or `*testing.T` (the import alias can vary, but we only care about
-/// the selector name matching `type_char`).
+/// Accepts either `*T` (a dot import of `testing`) or `*testing.T`.
 fn params_match_type(params: &str, type_char: &str) -> bool {
-    // params looks like `(t *testing.T)` or `(t *T)` or `(m *testing.M)` etc.
-    // We just scan for `*T` or `*testing.T` anywhere inside.
+    // params looks like `(t *testing.T)` or `(t *T)` or `(m *testing.M)`. The type
+    // can be anywhere inside.
     params.contains(&format!("*testing.{}", type_char))
         || params.contains(&format!("*{}", type_char))
 }
@@ -247,9 +246,9 @@ fn params_match_type(params: &str, type_char: &str) -> bool {
 ///
 /// `files` is a slice of `(prefix, rel_name)` where `prefix` is `"_test"` (internal) or
 /// `"_xtest"` (external) and `rel_name` is the source file name relative to `base_dir`.
-/// `base_dir` is where the engine staged the inputs (e.g. `sandbox_pkg_dir`) — it is used
-/// only to locate files on disk and is never recorded in the returned `Analysis`, so
-/// caching downstream of this output remains hermetic.
+/// `base_dir` is where the engine staged the inputs (e.g. `sandbox_pkg_dir`). It only
+/// locates files on disk and is never recorded in the returned `Analysis`: a sandbox path
+/// in a cached output would make that output differ from run to run.
 pub fn analyze_test_main(
     import_path: &str,
     base_dir: &Path,
@@ -294,21 +293,21 @@ pub fn analyze_test_main(
 
 /// Generate the `testmain.go` source text from an [`Analysis`].
 ///
-/// Output follows the template in the reference Go implementation, plus
-/// D16's no-match check: a run whose filter matched nothing exits 1 instead
-/// of passing.
+/// Output follows the template in the reference Go implementation, plus a
+/// no-match check: a run whose filter matched nothing exits 1 instead of
+/// passing.
 ///
 /// `testing` does the matching, and the check reads what it did afterwards.
 /// Every entry of the `tests`, `examples` and `fuzzTargets` slices is wrapped
 /// to set `hephRanTest` when `testing` calls it, every benchmark to set
-/// `hephRanBench` (atomically: tests run in parallel, and the binary may be a
-/// race build). Once the run is over, `hephExit` reads the flags as `testing`
-/// parsed them; see [`POST_RUN_CHECK_GO`] for the rule.
+/// `hephRanBench`. The writes are atomic: tests run in parallel, and the
+/// binary may be a race build. Once the run is over, `hephExit` reads the
+/// flags as `testing` parsed them; see [`POST_RUN_CHECK_GO`] for the rule.
 ///
 /// With a `TestMain`, the check runs once it returns, on the code `m.Run()`
-/// left in `testing.M`. A `TestMain` that calls `os.Exit(m.Run())` itself
-/// exits before the check, so its package keeps Go's own behaviour: a filter
-/// that matches nothing passes (an accepted gap).
+/// left in `testing.M`. Limitation: a `TestMain` that calls `os.Exit(m.Run())`
+/// itself exits before the check. Its package keeps Go's own behaviour, where
+/// a filter that matches nothing passes.
 pub fn generate_testmain(analysis: &Analysis) -> String {
     let mut out = String::new();
 
@@ -420,10 +419,10 @@ pub fn generate_testmain(analysis: &Analysis) -> String {
 /// What the no-match message names the test binary by: the package's import
 /// path, with `_test` for a testmain that links only the external test package.
 ///
-/// Not the heph address: the testmain is a cached output whose def hash covers
-/// the package (`golist_origin_id` + mode), not the address that asked for it,
-/// so an address baked into it would be served to every other address that
-/// shares the def.
+/// Not the heph address. The testmain is a cached output whose def hash covers
+/// the package (`golist_origin_id` + mode), not the address that asked for it.
+/// An address written into it would be served to every other address that shares
+/// the def.
 fn testmain_binary_name(analysis: &Analysis) -> String {
     if analysis.import_xtest && !analysis.import_test {
         format!("{}_test", analysis.import_path)
@@ -432,10 +431,11 @@ fn testmain_binary_name(analysis: &Analysis) -> String {
     }
 }
 
-/// D16's check, run once the tests have: what `hephExit` decides from the
-/// marks the wrapped entries set and the flags as `testing` parsed them
-/// (`flag.Lookup`, nil for a flag this Go's `testing` lacks, which reads as
-/// unset). It applies only to a run that passed; a failed run keeps its code.
+/// The no-match check, which runs after the tests. `hephExit` decides from the
+/// marks the wrapped entries set and from the flags as `testing` parsed them.
+/// `flag.Lookup` is nil for a flag this Go's `testing` lacks, which reads as
+/// unset. The check applies only to a run that passed; a failed run keeps its
+/// code.
 ///
 /// - `-test.list` or `-test.fuzz` set: no check, the list and the fuzzer pick
 ///   their targets themselves.
@@ -451,9 +451,9 @@ fn testmain_binary_name(analysis: &Analysis) -> String {
 ///   exits 1 (`heph: -test.bench "<pattern>" matched no benchmark in …`).
 ///   `-test.bench` without `-test.run ^$` is never checked.
 ///
-/// `testing` does the matching, so the check agrees with it by construction:
-/// flag parsing, `--`, the last flag winning, the pattern's levels, and an
-/// invalid pattern (which `testing` reports and exits on before the check).
+/// `testing` does the matching, so the check cannot disagree with it on flag
+/// parsing, `--`, which of two flags wins, or the pattern's levels. `testing`
+/// reports an invalid pattern and exits before the check.
 const POST_RUN_CHECK_GO: &str = r#"
 // hephRanTest and hephRanBench are set when testing calls a test, example or
 // fuzz target, or a benchmark: hephExit reads them once the run is over.
@@ -508,9 +508,9 @@ mod tests {
 
     #[test]
     fn test_block_commented_func_is_ignored() {
-        // Regression: a `func Test…` at column 0 inside a `/* … */` block comment
-        // must not be scanned as a test (it produced an undefined reference in
-        // the generated testmain.go).
+        // A `func Test…` at column 0 inside a `/* … */` block comment is not a
+        // test. If the scan takes it, the generated testmain.go has an undefined
+        // reference.
         let source = "package pkg\n\n\
             /* for manual testing only\n\
             func TestDiblManual(tt *testing.T) {\n\
@@ -767,25 +767,27 @@ mod tests {
     /// Every `GO_TESTMAIN_FORMAT_VERSION` that shipped, with the digest of
     /// what `golden_analyses` rendered under it (`golden_testmain_digest`).
     ///
-    /// **Append-only.** A row is history: it is never edited or removed, and
-    /// a bump appends `(new version, new digest)`. The current version is the
-    /// last row and has exactly one digest.
+    /// **Append-only.** Never edit or remove a row. A bump appends
+    /// `(new version, new digest)`. The current version is the last row and has
+    /// exactly one digest.
     ///
     /// A version listed with more than one digest is **retired**: it shipped
     /// with different bytes under one key, so a cache can hold either, and
     /// no build may use that version again.
     ///
-    /// The digests are of `golden_analyses` as it stands: changing that set
-    /// moves every digest, so it is frozen; a new shape gets its own test.
+    /// The digests are of `golden_analyses` as it stands. Changing that set
+    /// moves every digest, so never change it: a new shape gets its own test.
     const SHIPPED_TESTMAIN_FORMATS: &[(u32, &[&str])] = &[
-        // Comment/string-aware scanner, no no-match guard (master before D16).
+        // No check for a filter that matches nothing.
         (1, &["b58f564a5d179f76"]),
-        // Retired: shipped with more than one digest. D16's `-test.run` guard,
-        // then the `-test.bench` guard changed the bytes without a bump.
+        // Retired: shipped with two digests. One has a no-match guard for
+        // `-test.run` only, the other also has one for `-test.bench`.
         (2, &["559328466f420d53", "b635ed5bfc204601"]),
-        // D16's guard covers `-test.run` and `-test.bench`, naming the pattern.
+        // The no-match guard covers `-test.run` and `-test.bench`, and names the
+        // pattern.
         (3, &["c0bdc9e063bb03cc"]),
-        // D16's check runs after the run, on what `testing` called and parsed.
+        // The no-match check runs after the run, on what `testing` called and
+        // parsed.
         (4, &["f86e28de2f1df56c"]),
     ];
 
@@ -803,12 +805,12 @@ mod tests {
 
     /// `generate_testmain`'s output is pinned to `GO_TESTMAIN_FORMAT_VERSION`.
     ///
-    /// The version is what keys the generated testmain (the def hash is
-    /// otherwise the golist input and the mode), so output that changes
-    /// without a bump is served stale from a cache, local or remote, that an
-    /// older heph filled. The current version must be the last row of
-    /// `SHIPPED_TESTMAIN_FORMATS` and its digest the one rendered now: a
-    /// change to the output fails here until a bump appends a row.
+    /// The version is what keys the generated testmain: the rest of the def hash
+    /// is the golist input and the mode. If the output changes without a bump, a
+    /// cache that an older heph filled, local or remote, serves the old bytes.
+    /// The current version must be the last row of `SHIPPED_TESTMAIN_FORMATS`,
+    /// with the digest of the output rendered here. So a change to the output
+    /// fails here until a bump appends a row.
     #[test]
     fn go_testmain_format_golden() {
         let version = crate::plugingo::driver_testmain::GO_TESTMAIN_FORMAT_VERSION;
@@ -842,9 +844,8 @@ mod tests {
         );
     }
 
-    /// The history only grows: versions strictly increase and every row
-    /// records at least one digest, so a row cannot be rewritten into place
-    /// or a version reused.
+    /// Versions strictly increase and every row records at least one digest, so
+    /// no version is used twice.
     #[test]
     fn shipped_testmain_formats_are_append_only() {
         for row in SHIPPED_TESTMAIN_FORMATS {
@@ -870,9 +871,9 @@ mod tests {
             .collect()
     }
 
-    /// D16's check knows what ran because every entry `testing` can call
-    /// marks it first: tests, examples and fuzz targets `hephRanTest`,
-    /// benchmarks `hephRanBench`, then the user's function with its argument.
+    /// The no-match check knows what ran because every entry `testing` can call
+    /// sets a mark before it calls the user's function. Tests, examples and fuzz
+    /// targets set `hephRanTest`, benchmarks set `hephRanBench`.
     #[test]
     fn testmain_marks_every_entry_before_calling_it() {
         let analyses = golden_analyses();
@@ -905,10 +906,10 @@ mod tests {
         assert!(out.contains("func hephMark(ran *int32) { atomic.StoreInt32(ran, 1) }"));
     }
 
-    /// The check runs after the run, on its code: `m.Run()`'s, or, with a
-    /// `TestMain`, the code it left in `testing.M` once it returns. It names
-    /// the binary by its import path (`_test` for the external package alone),
-    /// never a heph address.
+    /// The check runs after the run, on the code of `m.Run()`. With a
+    /// `TestMain`, that is the code left in `testing.M` once it returns. The
+    /// check names the binary by its import path (`_test` for the external
+    /// package alone), never by a heph address.
     #[test]
     fn testmain_checks_its_filter_after_the_run() {
         let [both, with_main, xtest_only, pre_118]: [Analysis; 4] =
@@ -955,8 +956,8 @@ mod tests {
         }
     }
 
-    /// Every package the generated testmain imports is in the importcfg the
-    /// provider gives its compile and link (`TESTMAIN_IMPORTS`), or the
+    /// Every package the generated testmain imports must be in the importcfg the
+    /// provider gives its compile and link (`TESTMAIN_IMPORTS`). Otherwise the
     /// compile fails on a missing import.
     #[test]
     fn testmain_imports_are_in_the_importcfg() {
@@ -1071,7 +1072,7 @@ var _ = "func TestInString(t *testing.T) {}"
         assert_eq!(pattern_names(corpus), scanned);
     }
 
-    /// The bench families' pattern (D23) finds the benchmarks the scan
+    /// The pattern of the bench families finds the benchmarks the scan
     /// registers, and nothing `-test.run` selects.
     #[test]
     fn plugin_go_bench_pattern_agrees_with_testmain_scan() {
@@ -1160,9 +1161,9 @@ func (s *suite) BenchmarkMethod(b *testing.B) {}
 
     #[test]
     fn pattern_diverges_on_a_multi_line_signature() {
-        // The parameter on its own line: missed by both (the scan sees no type
-        // on the `func` line, the pattern no `)` after it), so never in the
-        // testmain.
+        // The parameter on its own line is missed by both, so the test is never
+        // in the testmain. The scan sees no type on the `func` line, and the
+        // pattern sees no `)` after it.
         let src = "func TestWrapped(\n\tt *testing.T,\n) {}\n";
         assert!(scan_names(src).is_empty());
         assert!(pattern_names(src).is_empty());
@@ -1188,9 +1189,9 @@ func (s *suite) BenchmarkMethod(b *testing.B) {}
 
     #[test]
     fn pattern_diverges_on_an_unnamed_parameter_or_a_space_before_it() {
-        // Both valid Go `go test` accepts and gofmt keeps (the unnamed
-        // parameter) or rewrites (the space); the pattern wants `name *type`
-        // right after the name.
+        // `go test` accepts both. gofmt keeps the unnamed parameter and removes
+        // the space. The pattern wants `(name *type` right after the test's
+        // name.
         for (src, name) in [
             ("func TestUnnamed(*testing.T) {}\n", "TestUnnamed"),
             ("func TestSpace (t *testing.T) {}\n", "TestSpace"),

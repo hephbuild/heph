@@ -70,8 +70,8 @@ fn change(root: &Path, name: &str, old: &str, new: &str) {
 }
 
 /// Two runs in two processes, whose hash maps have other orders, and `gen`'s own, which CI ran on
-/// another platform than most of these tests. Nobody reviews this code any more, so whatever two
-/// machines would generate differently has to be red here.
+/// another platform than most of these tests. The generated code is in no commit, so nobody reviews
+/// it. If two machines would generate different code, this test has to fail.
 #[test]
 fn every_run_writes_the_same_bytes() {
     let (a, b) = (checkout(), checkout());

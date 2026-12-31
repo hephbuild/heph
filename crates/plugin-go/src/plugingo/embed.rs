@@ -72,17 +72,17 @@ impl<'a> PatternSeg<'a> {
 /// (package-relative, `/`-separated paths), mirroring Go's `cmd/go` embed
 /// resolution. Returns the files Go would embed for `pattern`.
 ///
-/// Used for the `go_embed_src` lane: those source files are *not* staged into
-/// `_golist`, so `go list` never resolves them. The integrated compile driver
-/// stages them and calls this to reproduce Go's `EmbedFiles` for the patterns
-/// `go list` reported but could not resolve.
+/// Used for the `go_embed_src` files: they are *not* staged into `_golist`, so
+/// `go list` never resolves them. The integrated compile driver stages them and
+/// calls this to reproduce Go's `EmbedFiles` for the patterns that `go list`
+/// reported but could not resolve.
 ///
-/// Rules (verified against real `go list`):
+/// Rules (`test_selector_matches_real_go_list` compares with real `go list`):
 /// - `all:` prefix disables the leading-`.`/`_` exclusion during directory
 ///   recursion (otherwise such entries are skipped).
 /// - The pattern is matched segment-by-segment via `path.Match` semantics (no
 ///   separator crossing). A `*` matches dot/underscore entries at the matched
-///   level — Go does too.
+///   level, as in Go.
 /// - A matched file is embedded directly. A matched directory is walked
 ///   recursively; entries whose name begins with `.` or `_` are skipped unless
 ///   `all:` was given. The matched directory's own name is exempt from that
@@ -122,9 +122,9 @@ pub fn select_pattern_files(pattern: &str, files: &[String]) -> Vec<String> {
             matched.push(f.clone());
         }
     }
-    // Directory roots: every ancestor path of a file, each a directory of the
-    // candidate set by construction. Track which we've checked so a dir shared
-    // by many files is matched (and walked) once. An ancestor deeper than the
+    // Directory roots: every ancestor path of a file is a directory of the
+    // candidate set. `checked_dirs` makes a dir shared by many files be matched
+    // (and walked) once. An ancestor deeper than the
     // pattern has more segments than it and cannot match, so the walk stops at
     // the pattern's depth.
     let mut checked_dirs: HashSet<String> = HashSet::new();
@@ -177,18 +177,17 @@ pub fn merge_embed_files(
 /// `embed_files` (from `go list EmbedFiles`) is Go's authoritative resolved
 /// file list. The `Patterns` map is built by grouping those files under each
 /// pattern via `files_matching_pattern`; the `Files` map is the same list as
-/// identity mappings. No filesystem access — keeps the embedcfg in sync with
-/// what downstream `build_lib` sandboxes stage (which also comes from
+/// identity mappings. This reads no filesystem, so the embedcfg stays in sync
+/// with what downstream `build_lib` sandboxes stage (which also comes from
 /// `EmbedFiles`).
 ///
-/// Every `//go:embed` pattern must resolve to at least one file — that is a Go
-/// language rule, not just a convention. If `go list` ran with `-e` and the
-/// embed source files were not staged (e.g. a package whose embed inputs were
-/// never wired into the heph go provider), it reports `EmbedPatterns` with an
-/// empty `EmbedFiles`, and emitting that cfg makes `go tool compile` panic in
-/// `staticdata.WriteEmbed` (`index out of range [0] with length 0`) instead of
-/// reporting a clean error. We reject it here so the failure names the offending
-/// pattern and points at the missing embed inputs.
+/// Go requires every `//go:embed` pattern to resolve to at least one file. When
+/// the embed source files are not staged, `go list -e` reports `EmbedPatterns`
+/// with an empty `EmbedFiles`. That happens, for example, when the embed inputs
+/// of a package are not declared to the heph go provider. With such a cfg, `go
+/// tool compile` panics in `staticdata.WriteEmbed` (`index out of range [0]
+/// with length 0`). So this function returns an error that names the pattern
+/// and points at the missing embed inputs.
 pub fn compute_embed_cfg_json(
     embed_patterns: &[String],
     embed_files: &[String],
@@ -242,8 +241,8 @@ mod tests {
 
     #[test]
     fn test_embed_files_paths_are_relative() {
-        // Files map values must NOT be host-absolute — they must stay pkg-rel so
-        // the cfg is portable across sandboxes.
+        // The values of the Files map must be relative to the package, never
+        // host-absolute, so that the cfg is portable across sandboxes.
         let json = compute_embed_cfg_json(
             &["static/index.html".to_string()],
             &["static/index.html".to_string()],
@@ -295,7 +294,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let pattern_files = v["Patterns"]["assets/*"].as_array().unwrap();
         let names: Vec<&str> = pattern_files.iter().map(|x| x.as_str().unwrap()).collect();
-        // `*` must not cross `/` — sub/c.txt excluded.
+        // `*` must not cross `/`, so sub/c.txt is excluded.
         assert_eq!(names, vec!["assets/a.txt", "assets/b.txt"]);
     }
 
@@ -313,9 +312,9 @@ mod tests {
 
     #[test]
     fn test_files_map_mirrors_embed_files() {
-        // Regression: Files map must contain every entry from embed_files and
-        // nothing else — otherwise the cfg references files the consumer's
-        // sandbox does not stage.
+        // The Files map must contain every entry of embed_files and nothing
+        // else. Otherwise the cfg references files that the consumer's sandbox
+        // does not stage.
         let files = vec!["a.txt".to_string(), "sub/b.txt".to_string()];
         let json = compute_embed_cfg_json(&["a.txt".to_string()], &files).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -327,12 +326,12 @@ mod tests {
 
     #[test]
     fn test_pattern_matching_no_files_errors() {
-        // Regression for the `go tool compile` ICE: a pattern that resolves to
-        // zero files must be rejected here (Go itself rejects it), not emitted
-        // as an embedcfg with an empty file list that panics WriteEmbed.
+        // A pattern that resolves to zero files must be an error here, as it is
+        // in Go. An embedcfg with an empty file list makes `go tool compile`
+        // panic in WriteEmbed.
         let err = compute_embed_cfg_json(
             &[
-                "resources/infhostd_ifplugd_nsg101.sh".to_string(),
+                "resources/setup_network.sh".to_string(),
                 "ui_dist/*".to_string(),
             ],
             &[],
@@ -341,7 +340,7 @@ mod tests {
         let msg = format!("{err}");
         assert!(msg.contains("matched no files"), "msg: {msg}");
         assert!(
-            msg.contains("resources/infhostd_ifplugd_nsg101.sh") && msg.contains("ui_dist/*"),
+            msg.contains("resources/setup_network.sh") && msg.contains("ui_dist/*"),
             "error must name the offending patterns: {msg}"
         );
     }
@@ -363,8 +362,8 @@ mod tests {
         );
     }
 
-    /// The fixture used to reverse-engineer Go's selection, kept in sync with
-    /// the `go list` ground truth captured during development.
+    /// Files that cover each rule of Go's selection. The expected lists below
+    /// are what real `go list` returns for them.
     fn selector_fixture() -> Vec<String> {
         [
             "assets/a.txt",
@@ -453,7 +452,7 @@ mod tests {
     #[test]
     fn test_select_literal_dotfile_is_included() {
         // A literal pattern naming a dotfile embeds it (the skip rule only
-        // applies to glob matches and directory recursion).
+        // applies to directory recursion).
         assert_eq!(
             select_pattern_files("assets/.dot.txt", &selector_fixture()),
             vec!["assets/.dot.txt"]
@@ -502,9 +501,9 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// Parity guard: when a host `go` is available, diff our selector against
-    /// real `go list EmbedFiles` for each pattern. Skips silently otherwise so
-    /// CI without a host toolchain still passes.
+    /// When a host `go` is available, the selector must agree with the
+    /// `EmbedFiles` of real `go list` for each pattern. Without one the test
+    /// skips silently, so CI without a host toolchain still passes.
     #[test]
     fn test_selector_matches_real_go_list() {
         use std::process::Command;
@@ -569,9 +568,9 @@ mod tests {
 
     #[test]
     fn test_no_dotfile_unless_in_embed_files() {
-        // Regression for `.terraform.lock`-style files: the cfg must not list a
-        // dotfile that Go's EmbedFiles excluded. Pure path matching achieves
-        // this because the file is simply absent from the input list.
+        // The cfg must not list a dotfile that Go's EmbedFiles excluded, such as
+        // `.terraform.lock`. Path matching ensures this, because the file is
+        // absent from the input list.
         let files = vec!["terraform/main.tf".to_string()];
         let json = compute_embed_cfg_json(&["terraform".to_string()], &files).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();

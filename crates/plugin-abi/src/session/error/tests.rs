@@ -3,14 +3,15 @@
 use super::*;
 use anyhow::{Context, anyhow};
 
-/// Without a size: where it lies in an error is the start or the end of something else.
+/// A zero-sized error. Its address inside another error is also the start or the end of something
+/// else.
 #[derive(Debug)]
 struct Empty;
 
 #[derive(Debug)]
 struct Sized(u32);
 
-/// No `std::error::Error`.
+/// This type does not implement `std::error::Error`.
 #[derive(Debug)]
 struct Words(&'static str);
 
@@ -45,7 +46,7 @@ impl<T: StdError + 'static> StdError for Outer<T> {
     }
 }
 
-/// Where in the chain `is` is first true, as the writer asks.
+/// The first place in the chain where `is` is true. The writer asks in the same order.
 fn place(error: &anyhow::Error, is: impl Fn(&Link<'_>) -> bool) -> Option<usize> {
     error.chain().position(|item| is(&Link::new(error, item)))
 }
@@ -104,7 +105,7 @@ fn a_text_that_fails_halfway_is_kept_so_far() {
     assert_eq!(link.text(), "half…");
 }
 
-/// What a text leaves of its share goes to the longer ones.
+/// The bytes that a short text does not use go to the longer texts.
 #[test]
 fn only_long_texts_are_cut() {
     let max = ERROR_TEXT_MAX_BYTES;
@@ -127,7 +128,7 @@ fn only_long_texts_are_cut() {
     assert_eq!(all, before);
 }
 
-/// The same characters as in every other text that heph shows, written in the same way.
+/// An error escapes the same characters as every other text that heph shows, in the same way.
 #[test]
 fn a_text_is_escaped_as_everywhere_in_heph() {
     let all: String = ('\0'..=char::MAX).collect();
@@ -141,7 +142,7 @@ fn a_text_is_escaped_as_everywhere_in_heph() {
 
 #[test]
 fn a_text_is_cut_between_characters() {
-    // Every place in a character of four bytes.
+    // The shifts put the cut at every place in a character of four bytes.
     for shift in 0..4 {
         for max in 0..40 {
             let whole = format!("{}{}", "a".repeat(shift), "🦀".repeat(20));

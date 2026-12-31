@@ -33,18 +33,18 @@ fn is_introspect_outputs(addr: &Addr) -> bool {
 /// Builds one `Input` referencing the `@heph/fs` addr `fs_addr`. The fs addr
 /// already encodes a root-relative path/pattern (see [`synthesized_fs_inputs`]).
 ///
-/// The synthesized input INHERITS the replaced magic input's `origin_id`,
-/// `dep_name`, `mode` and `annotations`. This is load-bearing for the exec driver: `$SRC_<GROUP>` /
-/// `$LIST_<GROUP>` routing matches a target's declared `dep_group_inputs` (which
-/// still carry the magic input's origin id) against the materialized run inputs
-/// by `origin_id`. Reusing the template's origin id makes the synthesized fs
-/// files surface through the same `SRC`/`LIST` group the user declared the
-/// `//@heph/introspect:outputs` dep under (multiple paths share one origin id, so
-/// the managed bridge merges them into one list file).
+/// The synthesized input inherits the replaced magic input's `origin_id`,
+/// `dep_name`, `mode` and `annotations`. The exec driver needs this. To route
+/// `$SRC_<GROUP>` and `$LIST_<GROUP>`, it matches a target's declared
+/// `dep_group_inputs` against the materialized run inputs by `origin_id`, and
+/// the declared ones still carry the magic input's origin id. With the
+/// template's origin id, the synthesized fs files reach the `SRC`/`LIST` group
+/// the user declared the `//@heph/introspect:outputs` dep under. Multiple paths
+/// share one origin id, so the managed bridge merges them into one list file.
 ///
-/// It is always hashed, whatever the template is: under an option whose inputs
-/// are not, it shares an id with unhashed inputs. A driver that tells hashed
-/// inputs from the id may only use that to order them.
+/// It is always hashed, whatever the template is. Under an option whose inputs
+/// are not hashed, it shares an id with unhashed inputs. A driver that tells
+/// hashed inputs from the id may only use that to order them.
 fn introspect_input(fs_addr: Addr, template: &Input) -> Input {
     Input {
         dep_name: template.dep_name.clone(),
@@ -63,19 +63,21 @@ fn introspect_input(fs_addr: Addr, template: &Input) -> Input {
 }
 
 /// Expands the `//@heph/introspect:outputs` magic input into one `@heph/fs`
-/// input per declared output path of `outputs`, `codegen = "copy"` paths
-/// excepted: those are generated, not source, so a target never reads (or
-/// hashes) its own previous output.
+/// input per declared output path of `outputs`, except the `codegen = "copy"`
+/// paths. Those are generated, not source, so a target never reads (or hashes)
+/// its own previous output.
 ///
 /// Output path strings are already root-relative: the exec driver prepends the
 /// owning package to each declared `out` entry (`spec_path_to_target_path`), so
 /// a `//pkg:gen` target declaring `out=["*.go"]` stores `Glob("pkg/*.go")`. The
 /// `@heph/fs` driver resolves a glob/file addr's `p`/`f` arg relative to the
 /// same workspace root (`walk_glob` joins the pattern's literal prefix onto
-/// `root`). An output glob is in the collector's dialect and an fs glob in
-/// wax's, so the path goes through `output_fs_addr`, which translates a glob
-/// and escapes a directory: the synthesized input then reads the files the
-/// output declares, in a package like `app/[slug]` too.
+/// `root`).
+///
+/// An output glob has the collector's syntax and an fs glob has wax's. So the
+/// path goes through `output_fs_addr`, which translates a glob and escapes a
+/// directory. The synthesized input then reads the files the output declares,
+/// in a package like `app/[slug]` too.
 ///
 /// Ordering is deterministic (outputs then their paths, in declaration order);
 /// the same fs addr is never emitted twice within one expansion. Fails on an
@@ -191,9 +193,9 @@ impl ParentOverride {
     /// A group member as this routing places it in the parent's inputs.
     ///
     /// The member goes by the name the consumer gave the group. Its own
-    /// `dep_name` is the group's, read only by expansion: a consumer (its
+    /// `dep_name` is the group's, and only expansion reads it. A consumer (its
     /// link, records and bridge) never sees it, so renaming a dep of the
-    /// group swaps no visible fact.
+    /// group changes nothing that the consumer sees.
     fn apply(&self, member: &Input) -> Input {
         Input {
             r#ref: member.r#ref.clone(),
@@ -226,12 +228,12 @@ pub(crate) struct ExpandedInputs {
 type Vias = Vec<Option<Arc<Via>>>;
 
 /// The outermost group an expanded member was selected through, and the name
-/// it was selected under there (D8): the member's dep name in that group, or,
-/// for an unnamed group, the selection its reference passed through (`x` of
-/// `:G|x`), or nothing.
+/// it was selected under there. The name is the member's dep name in that
+/// group. For an unnamed dep it is the selection the group's reference passed
+/// through (`x` of `:G|x`), or nothing.
 ///
-/// In `G{lib: [:H]}`, `H[:a]`, `:a` is via `//p:G|lib`, not via `H`. A side
-/// table beside the expanded inputs, never on the `Input`: only
+/// In `G{lib: [:H]}`, `H[:a]`, `:a` is via `//p:G|lib`, not via `H`. It is kept
+/// in a side table beside the expanded inputs, never on the `Input`: only
 /// `heph inspect hashin --inputs` reads it, and nothing of it reaches a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Via {
@@ -286,17 +288,17 @@ impl std::ops::Deref for ExpandedInputs {
     }
 }
 
-/// The context on an expansion that failed without `--fail-fast` (D1.f,
-/// STAGE-16), over the error of every input that failed: a sole one bare,
-/// several as a [`MultiError`] in input order, so the walker finds a
-/// cancellation or a cycle among them like anywhere else. It holds no error
-/// and renders as nothing, like any data riding a chain.
+/// The context on an expansion that failed without `--fail-fast`, over the
+/// error of every input that failed. A sole error is bare. Several are a
+/// [`MultiError`] in input order, so the walker finds a cancellation or a
+/// cycle among them like anywhere else. This context holds no error and
+/// renders as nothing, like any data attached to an error chain.
 ///
 /// Nothing consumes the inputs that resolved as an input set: the expansion
 /// is an `Err`, so `link`, `hashin` and `hash_dep_count` never see them, and
 /// a partial set is never hashed, whichever input failed (hashed or not).
-/// Only `meta` reads them, to build the hashed inputs that resolved before it
-/// fails with the errors, so a fault in one subtree does not keep its healthy
+/// Only `meta` reads them. It builds the hashed inputs that resolved before it
+/// fails with the errors, so a fault in one subtree does not stop its healthy
 /// hashed siblings from running. Runtime-only siblings that resolved stay
 /// unbuilt.
 pub(crate) struct PartialExpansion {
@@ -369,7 +371,8 @@ struct GroupRef<'a> {
 
 /// A filter on a transparent group's reference (`:G[f]`, `:G|x[f]`). A group
 /// has no outputs of its own, and the filter cannot be pushed down onto its
-/// members, which may filter or select their own; dropped silently before.
+/// members, which may filter or select their own. Without this error, the
+/// filter would be ignored silently.
 #[derive(Debug)]
 pub(crate) struct FilteredGroupRef {
     pub(crate) consumer: Addr,
@@ -391,10 +394,11 @@ impl std::fmt::Display for FilteredGroupRef {
 
 impl std::error::Error for FilteredGroupRef {}
 
-/// The one-release notice (D13 migration) that `:G|x` on a group of one
-/// unnamed dep now takes only `x` of that dep, where it took every group:
-/// named with the groups the consumer no longer stages. Only when there are
-/// any: a dep that declares nothing else loses nothing.
+/// A compatibility warning, meant to stay for one release. `:G|x` on a group of
+/// one unnamed dep takes only `x` of that dep. Older versions ignored the
+/// selection and staged every output group. The warning names the groups that
+/// the consumer does not get. There is none when the dep declares no other
+/// group.
 fn warn_narrowed(selected_by: SelectedBy<'_>, group: &Addr, member: &Input, dep: &TargetDef) {
     let Some(kept) = member.r#ref.output.as_deref() else {
         return;
@@ -445,9 +449,9 @@ struct GroupWalk<'a> {
 }
 
 impl Engine {
-    /// Memoized expansion of `addr`'s inputs. Called from both `link` and `meta`
-    /// for every result — without memoization the whole transparent-group walk
-    /// runs twice per addr per request.
+    /// Memoized expansion of `addr`'s inputs. Both `link` and `meta` call it for
+    /// every result. Without memoization the whole transparent-group walk runs
+    /// twice per addr per request.
     pub(crate) async fn expanded_inputs_for(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -456,13 +460,13 @@ impl Engine {
         rs.memoized(&rs.data.mem_expanded_inputs, AddrKey(addr.clone()), || {
             enclose!((self => engine, rs, addr) move || async move {
                 // _no_track: result_addr (the upstream entry point) already set
-                // parent=addr before getting here, so tracked get_def would
-                // record addr→addr (spurious self-cycle).
-                // `def.target_def.inputs` has already had the engine-baked
-                // `//@heph/introspect:outputs` magic input expanded into
-                // `@heph/fs` inputs during `get_def` (see
-                // `expand_introspect_inputs` in result.rs::get_def_inner),
-                // so the transparent-group walk below never sees it.
+                // parent=addr before getting here, so a tracked get_def would
+                // record addr→addr, a false self-cycle.
+                //
+                // `get_def` already expanded the `//@heph/introspect:outputs`
+                // magic input of `def.target_def.inputs` into `@heph/fs` inputs
+                // (`expand_introspect_inputs` in result.rs::get_def_inner), so
+                // the transparent-group walk below never sees it.
                 let def = Arc::clone(&engine)
                     .get_def_no_track(rs.clone(), &addr)
                     .await?;
@@ -486,9 +490,9 @@ impl Engine {
     /// copied in.
     ///
     /// Under `--fail-fast` the first failing input, in declaration order, is
-    /// the error. Otherwise every input is resolved, a group walked to its
-    /// end, and any failure fails the expansion with all of them under a
-    /// [`PartialExpansion`] (D1.f).
+    /// the error. Otherwise every input is resolved and every group is walked
+    /// to its end. Any failure then fails the expansion with all of them under
+    /// a [`PartialExpansion`].
     pub(crate) async fn expand_inputs(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -546,16 +550,17 @@ impl Engine {
                             &mut walk,
                         )
                         .await;
-                    // `input_def` saw the group; its members are the runner
-                    // (H7).
+                    // `input_def` checked only the group. Its members are the
+                    // runner, so none of them may be keyed on its `hashin`.
                     let keyed = (input.origin == InputOrigin::Runner)
                         .then(|| defs.iter().skip(first))
                         .and_then(|mut members| members.find(|d| keyed_on_hashin(&d.target_def)))
                         .map(|d| d.target_def.addr.clone());
                     match (walked, keyed) {
                         (Ok(()), Some(keyed)) => {
-                            // Refused like a direct one: not left among the
-                            // resolved inputs `meta` still builds.
+                            // Refused like a direct one: `meta` still builds
+                            // the resolved inputs, so it must not be among
+                            // them.
                             defs.truncate(first);
                             origins.truncate(first);
                             let refusal =
@@ -607,12 +612,12 @@ impl Engine {
     /// `routing` carries the origin_id, mode and annotations of the group's
     /// reference in the target's own input list, so that exec driver grouping
     /// (SRC_*) and routing (e.g. `unpack_root=tools`) reflect the target's
-    /// intent, not the group's internal ids. Its annotations form the base; a
-    /// member's own annotations override them on key conflict.
+    /// intent, not the group's internal ids. [`merge_annotations`] says whose
+    /// annotation wins when the reference and a member both have it.
     ///
-    /// The members are those the reference selects ([`select`], D13): every
-    /// member for `:G`, the deps named `x` for `:G|x` on a named group, and
-    /// for `:G|x` on a group of one unnamed dep `:d`, that dep as `:d|x`. A
+    /// The members are those the reference selects ([`select`]): every member
+    /// for `:G`, and the deps named `x` for `:G|x` on a named group. For `:G|x`
+    /// on a group of one unnamed dep `:d`, it is that dep as `:d|x`. A
     /// transparent `d` selects again, through this same walk, so a cycle of
     /// pass-throughs meets `visited` like any other.
     ///
@@ -641,7 +646,7 @@ impl Engine {
         } = at;
         let addr = &group.r#ref.r#ref;
         // A group has no outputs of its own to filter, and a filter cannot be
-        // pushed down onto members that select their own (hermeticity r3).
+        // pushed down onto members that select their own.
         if !group.r#ref.filters.is_empty() {
             return Err(FilteredGroupRef {
                 consumer: declarer.clone(),
@@ -657,12 +662,13 @@ impl Engine {
                     refusal,
                 }
             })?;
-        // The selection passed through to the group's one unnamed dep: its
-        // members carry the outer reference's selection, so a refusal deeper
-        // down names the reference the consumer wrote.
+        // Whether the selection passed through to the group's one unnamed dep.
+        // Its members then carry the outer reference's selection, so a refusal
+        // deeper down names the reference the consumer wrote.
         let passed_through =
             matches!(selection, Selection::Picked(_)) && !names_deps(&group_def.target_def);
-        // ... and narrowed a dep written without one (migration warning).
+        // Whether it also narrowed a dep written without a selection, which
+        // `warn_narrowed` reports.
         let narrowed = passed_through
             && group_def
                 .target_def
@@ -745,19 +751,19 @@ impl Engine {
     /// Each of `inputs` with its def, in declaration order, refusing an
     /// entrypoint among them.
     ///
-    /// The defs resolve concurrently — a child's parse, and its spec's BUILD
-    /// evaluation, cost the slowest sibling rather than the sum of them — but
-    /// the stream yields them in input order, so a walk that stops at the
-    /// first `Err` stops at the same input, with the same error, as resolving
-    /// them one after another did. The defs after it may have started; dropping
-    /// the stream abandons them, and a memoized def nobody else awaits is
-    /// aborted.
+    /// The defs resolve concurrently, so the parses of the children and the
+    /// BUILD evaluations of their specs cost the slowest one, not the sum. The
+    /// stream still yields them in input order. A walk that stops at the first
+    /// `Err` therefore stops at the same input, with the same error, as if it
+    /// resolved them one after another. The defs after it may have started;
+    /// dropping the stream abandons them, and a memoized def nobody else awaits
+    /// is aborted.
     ///
-    /// Every input path converges here — deps, runtime_deps, tools,
+    /// Every kind of input goes through here: deps, runtime_deps, tools,
     /// hash_deps, a runner, a `${read://…}`, a dep's transitive closure,
-    /// a credential edge, and the members of a group — so this is the one
-    /// place an entrypoint is refused as one (I8). Otherwise a build step
-    /// could run something in a developer's cwd.
+    /// a credential edge, and the members of a group. So this is the one place
+    /// that refuses an entrypoint as an input. Otherwise a build step could run
+    /// something in a developer's cwd.
     ///
     /// A def that fails is marked where it fails, for the failure classifier:
     /// a not-found of the input itself is `declarer`'s
@@ -792,8 +798,8 @@ impl Engine {
     {
         let def = Arc::clone(self).get_def(Arc::clone(rs), &input.r#ref.r#ref);
         async move {
-            // A runner is read whole (D3): its config is its output, so a
-            // `|group` would key one group while the host reads them all.
+            // A runner is read whole: its config is its output, so a `|group`
+            // would key one group while the host reads them all.
             // Refused before its def is read; the runner host refuses it too,
             // whatever the driver labelled the input.
             if input.origin == InputOrigin::Runner && input.r#ref.output.is_some() {
@@ -809,8 +815,8 @@ impl Engine {
                     let decl = merged.get(input);
                     let declarer = decl.and_then(TransitiveDecl::declarer).unwrap_or(declarer);
                     // Boxed: every in-flight edge holds a pointer for this
-                    // failure-only path, not the index load's state (FQ round 2
-                    // N-1; `an_edge_future_does_not_hold_the_index_load`).
+                    // failure-only path, not the index load's state
+                    // (`an_edge_future_does_not_hold_the_index_load`).
                     return Err(Box::pin(rs.missing_dep_or(
                         e,
                         dep,
@@ -849,10 +855,10 @@ impl Engine {
             {
                 return Err(Box::pin(credential_as_input(rs, declarer, merged, input)).await);
             }
-            // A selection names a group the dep declares (K3), whatever the
-            // input's kind: a typo'd `|group` on a hash-only input would key
+            // A selection must name a group the dep declares, whatever the
+            // input's kind. A mistyped `|group` on a hash-only input would key
             // nothing and stage nothing, silently. A transparent def declares
-            // no outputs; its selection is its own to check.
+            // no outputs, and its expansion checks its selection.
             if let Some(group) = &input.r#ref.output
                 && !def.target_def.transparent
                 && !declares_group(&def.target_def, group)
@@ -866,8 +872,9 @@ impl Engine {
                 ))
                 .await);
             }
-            // A runner's `fingerprint` has to reach its consumer's key (H7).
-            // One inside a group is refused once the group is expanded.
+            // A runner's `fingerprint` has to reach its consumer's key, and it
+            // would not through the runner's `hashin`. A runner inside a group
+            // is refused once the group is expanded.
             if input.origin == InputOrigin::Runner && keyed_on_hashin(&def.target_def) {
                 let keyed = &input.r#ref.r#ref;
                 return Err(Box::pin(hashin_runner(rs, declarer, merged, input, keyed)).await);
@@ -895,7 +902,7 @@ async fn credential_as_input(
     .into()
 }
 
-/// The refusal of `input`, whose `|group` its dep `def` does not declare (K3).
+/// The refusal of `input`, whose `|group` its dep `def` does not declare.
 async fn undeclared_group(
     rs: &RequestState,
     declarer: &Addr,
@@ -916,7 +923,7 @@ async fn undeclared_group(
     .into()
 }
 
-/// The refusal of a runner `input` that selects an output group (D3).
+/// The refusal of a runner `input` that selects an output group.
 async fn runner_group_selection(
     rs: &RequestState,
     declarer: &Addr,
@@ -932,14 +939,13 @@ async fn runner_group_selection(
     .into()
 }
 
-/// A runner named with a `|group` (D3): `//p:c: runner "//t:r|g" selects
-/// output group "g": a runner is read whole, so it takes no |group; name it
-/// "//t:r"`.
+/// A runner named with a `|group`: `//p:c: runner "//t:r|g" selects output
+/// group "g": a runner is read whole, so it takes no |group; name it "//t:r"`.
 ///
-/// A runner's config is its whole output, so the host reads every group,
-/// while a `|group` would key only one: refused at expansion (naming the
-/// consumer) and again by the runner host (which knows no consumer), so the
-/// refusal does not rest on the driver labelling the input a runner.
+/// A runner's config is its whole output, so the host reads every group, while
+/// a `|group` would key only one. Expansion refuses it and names the consumer.
+/// The runner host, which knows no consumer, refuses it again, so the refusal
+/// does not depend on the driver labelling the input a runner.
 #[derive(Debug)]
 pub(crate) struct RunnerGroupSelection {
     /// The target naming the runner; `None` at the runner host.
@@ -974,7 +980,7 @@ impl std::fmt::Display for RunnerGroupSelection {
 impl std::error::Error for RunnerGroupSelection {}
 
 /// The refusal of a runner `input` that is, or is a group of, `keyed`, a
-/// target keyed on its inputs (H7).
+/// target keyed on its inputs.
 async fn hashin_runner(
     rs: &RequestState,
     declarer: &Addr,
@@ -993,15 +999,15 @@ async fn hashin_runner(
 }
 
 /// A runner that is a `cache.key_on = "inputs"` target, or a group with one
-/// among its members (H7).
+/// among its members.
 ///
 /// A consumer's key moves with its environment because it holds the runner's
 /// output, and so its `fingerprint`. Such a target's dependents are keyed
-/// on its `hashin` instead, so the fingerprint would reach no key. Refused at
-/// expansion (naming the consumer) and again by the runner host (which knows
-/// no consumer), so the refusal does not rest on the driver labelling the
-/// input a runner. A runner merely *built with* such a target is fine: its
-/// own output is what its consumers are keyed on.
+/// on its `hashin` instead, so the fingerprint would reach no key. Expansion
+/// refuses it and names the consumer. The runner host, which knows no
+/// consumer, refuses it again, so the refusal does not depend on the driver
+/// labelling the input a runner. A runner that only has such a target among
+/// its own inputs is fine: its consumers are keyed on its own output.
 #[derive(Debug)]
 pub(crate) struct HashinRunner {
     /// The target naming the runner; `None` at the runner host.
@@ -1089,7 +1095,7 @@ impl InputDeclAt {
     }
 }
 
-/// An input selecting an output group its dep does not declare (K3):
+/// An input selecting an output group its dep does not declare:
 /// `//p:app: input "//p:a|tpyo" in `hash_deps`: //p:a declares no output
 /// group "tpyo" (it declares "x", "y"); did you mean "x"?`.
 ///
@@ -1126,8 +1132,8 @@ impl std::fmt::Display for UndeclaredOutputGroup {
             write!(f, " in `{option}`")?;
         }
         write!(f, ": {} declares no output group {group:?} (", input.r#ref)?;
-        // The unnamed group (`out = "f"`) cannot be selected by name; said in
-        // words rather than as `""`.
+        // The unnamed group (`out = "f"`) cannot be selected by name, so the
+        // text says it in words, not as `""`.
         let unnamed = declared.iter().any(String::is_empty);
         let mut named = declared.iter().filter(|g| !g.is_empty()).peekable();
         match (named.peek().is_some(), unnamed) {
@@ -1217,8 +1223,8 @@ mod undeclared_group_tests {
         );
     }
 
-    /// The runner refusal's text (D3), pinned, at expansion (with the
-    /// consumer) and at the host (without).
+    /// The text that refuses a runner's `|group`, pinned, at expansion (with
+    /// the consumer) and at the host (without).
     #[test]
     fn runner_group_selection_texts() {
         let runner = TargetAddr::parse("//t:r|g", &PkgBuf::from("")).expect("ref");
@@ -1247,8 +1253,8 @@ mod edge_future_size_tests {
     use std::sync::Arc;
 
     /// An edge's future reserves a pointer for the error path's source-index
-    /// load, not the load's own state (FQ round 2 N-1): every in-flight edge of
-    /// every target holds one, and the load runs only when a dep is missing.
+    /// load, not the load's own state. Every in-flight edge of every target
+    /// holds one, and the load runs only when a dep is missing.
     #[tokio::test]
     async fn an_edge_future_does_not_hold_the_index_load() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -1276,7 +1282,7 @@ mod edge_future_size_tests {
             || None,
             |e| e,
         ));
-        // 832 bytes inlined, 64 boxed, at the time of writing.
+        // About 832 bytes with the load inlined, 64 with it boxed.
         assert!(
             edge < load && edge < wrap,
             "an edge's future ({edge} bytes) holds the error path's \
@@ -1555,8 +1561,8 @@ mod tests {
 
     /// Minimal in-memory provider that hands back hand-crafted `TargetSpec`s.
     /// The shared `pluginstatictarget` provider always wraps `deps` as a
-    /// `Map<group, [addr]>` which the `group` driver rejects (it wants a flat
-    /// `[addr]`). We need direct control over the config shape.
+    /// `Map<group, [addr]>`. These tests need direct control over the shape of
+    /// the config, such as a flat `[addr]` for the `group` driver.
     struct CannedProvider {
         specs: Vec<TargetSpec>,
     }
@@ -1842,9 +1848,9 @@ mod tests {
         }
     }
 
-    /// K4: expansion and the `${read://}` merge take the same members, both
-    /// through `select`, the merge with the matcher a read of the reference
-    /// resolves with.
+    /// Expansion and the `${read://}` merge take the same members. Both go
+    /// through `select`, the merge with the matcher that a read of the
+    /// reference resolves with.
     #[tokio::test]
     async fn select_merge_expansion_parity() -> anyhow::Result<()> {
         let (engine, _root) = engine_with(vec![
@@ -1959,7 +1965,8 @@ mod tests {
                 via("//pkg:b|x", Some("//pkg:one|x")),
             ]
         );
-        // K3 holds through a pass-through: `|tpyo` is checked against `b`.
+        // A pass-through selection must name a declared group too: `|tpyo` is
+        // checked against `b`.
         let msg = expand_app_err(&engine, &["//pkg:one|tpyo"]).await;
         assert!(msg.contains("declares no output group \"tpyo\""), "{msg}");
         // A filter on a group reference is refused, not dropped.
@@ -1987,10 +1994,9 @@ mod tests {
         Ok(())
     }
 
-    // Regression: when a tool input refers to a transparent group, the parent
-    // input's annotations (e.g. `unpack_root=tools`) were dropped because
-    // expand_inputs only carried the child's annotations through. The driver
-    // bridge then routed the tool into ws/ instead of tools/.
+    // When a tool input refers to a transparent group, each member gets the
+    // parent input's annotations (e.g. `unpack_root=tools`). Without them the
+    // driver bridge routes the tool into ws/ instead of tools/.
     #[tokio::test]
     async fn parent_annotations_propagate_through_transparent_group() -> anyhow::Result<()> {
         let (engine, _root) = engine_with(vec![
@@ -2148,7 +2154,7 @@ mod tests {
     /// A group that contains itself is refused, not expanded forever, and the
     /// message names the cycle. The group's def collects its members'
     /// transitives, so the dependency tracker refuses it while resolving that
-    /// def — before the walk's own `visited` backstop is reached.
+    /// def, before the walk checks its own `visited`.
     #[tokio::test]
     async fn a_circular_group_is_refused() -> anyhow::Result<()> {
         let (engine, _root) = engine_with(vec![
@@ -2178,9 +2184,10 @@ mod tests {
     /// Under `--fail-fast` the error is the first failing input in
     /// declaration order: a group member refused inside the walk (`g1` →
     /// `failed` → `ep_bad1`), not the not-found direct input after it, which
-    /// may fail first. Without it every failure is kept, and `g2`, which
-    /// shares the group `g1`'s walk failed in, is walked again without a
-    /// false circular-group error: the failed walk left the path clean.
+    /// may fail first. Without `--fail-fast` every failure is kept. `g2` shares
+    /// the group that `g1`'s walk failed in, and is still walked without a
+    /// false circular-group error: the failed walk took its groups off the
+    /// path.
     #[tokio::test]
     async fn fail_fast_returns_first_input_in_order() -> anyhow::Result<()> {
         let mut ep = exec_spec("//pkg:ep_bad1");
@@ -2239,23 +2246,17 @@ mod tests {
         Ok(())
     }
 
-    // Child-set annotations should win over a same-named parent annotation.
+    // Covers only a member with no annotations of its own, which gets the
+    // parent's: the group driver builds its inputs with empty annotations, so
+    // no spec here can produce a conflict. `typed_fields_through_groups` covers
+    // the conflicts.
     #[tokio::test]
     async fn child_annotation_overrides_parent_on_conflict() -> anyhow::Result<()> {
-        // grp.deps points to leaf via the static-target deps map. The static
-        // provider doesn't carry annotations on group children, but the group
-        // driver itself builds Inputs with empty annotations — so this test
-        // would need to inject child annotations through a custom driver.
-        // For now we rely on the corresponding unit test in
-        // `merge_sandbox_dedupes_*` plus the integration behaviour above.
-        // (Documenting the contract here even though the static-target path
-        // can't directly produce child annotations.)
         let (engine, _root) = engine_with(vec![
             group_spec("//pkg:grp", &["//pkg:leaf"]),
             exec_spec("//pkg:leaf"),
         ])?;
         let rs = engine.new_state();
-        // Both keys come from the parent; leaf has none → parent values win.
         let inputs = declaring(vec![input(
             "//pkg:grp",
             "tool|cc|0",
@@ -2272,8 +2273,8 @@ mod tests {
     /// A target's input defs resolve concurrently, and the walk still reports
     /// the first failing input in declaration order. Both `get`s meet at a
     /// barrier, so neither returns until the other is in flight: resolving one
-    /// after another hangs. Past the barrier input 1 fails at once while input
-    /// 0 still parses, and the error is input 0's.
+    /// after another hangs. After the barrier, input 1 fails at once while
+    /// input 0 still parses, and the error is input 0's.
     #[tokio::test]
     async fn input_defs_resolve_concurrently_and_fail_in_input_order() -> anyhow::Result<()> {
         use crate::engine::fault_provider::{FaultProvider, Faults};
@@ -2341,8 +2342,8 @@ mod tests {
             .unwrap_or_else(|| panic!("want input 0's EntrypointAsInput, got: {err:#}"));
         assert_eq!(refused.entrypoint, ep);
         assert_eq!(refused.origin_id, "dep|o1-origin|0");
-        // O1: the id correlates; the message never says it, before or after
-        // the consumer is named.
+        // The origin id is internal. The message never says it, before or
+        // after the consumer is named.
         let said = format!("{err:#}");
         assert!(!said.contains("o1-origin"), "{said}");
         let named = EntrypointAsInput::name_consumer(err, &ep);
@@ -2390,9 +2391,9 @@ mod tests {
         Ok((Arc::new(engine), root))
     }
 
-    /// D1.f: a failed hashed input fails `meta` with the expansion's error,
-    /// and `hash_dep_count` too: no `hashin` is ever computed over the
-    /// inputs that did resolve.
+    /// A failed hashed input fails `meta` with the expansion's error, and
+    /// `hash_dep_count` too. No `hashin` is ever computed over the inputs that
+    /// did resolve.
     #[tokio::test]
     async fn partial_expansion_is_never_hashed() -> anyhow::Result<()> {
         // The input fails in expansion only (an entrypoint is refused there):
@@ -2426,11 +2427,11 @@ mod tests {
     }
 
     /// A merged transitive that does not exist is blamed on the declarer the
-    /// merge recorded, under the option it recorded: never on the target it
-    /// was merged into, and never on what an id's text would name (here a hash
-    /// of `//pkg:decoy` and a `dep` segment). The driver gave the merged input
-    /// an id of its own. The same dep declared by the target itself, as one of
-    /// its `deps`, is blamed on the target.
+    /// merge recorded, under the option it recorded. It is never blamed on the
+    /// target it was merged into, nor on what an id's text would name (here a
+    /// hash of `//pkg:decoy` and a `dep` segment). The driver gave the merged
+    /// input an id of its own. The same dep declared by the target itself, as
+    /// one of its `deps`, is blamed on the target.
     #[tokio::test]
     async fn a_merged_transitive_is_blamed_on_its_recorded_declarer() -> anyhow::Result<()> {
         let merged = input("//pkg:gone", "transitive_tool|", &[]);
@@ -2489,8 +2490,8 @@ mod tests {
         Ok((missing.declarer.clone(), missing.option))
     }
 
-    /// O1: a missing dep whose input's builder named no option says none.
-    /// Its origin id is internal correlation: it reaches neither the message
+    /// The error for a missing dep names no option when the input's builder
+    /// named none. Its origin id is internal: it reaches neither the message
     /// nor the failure record a reader gets (`diagnostic.json`, `--json`,
     /// session events).
     #[tokio::test]
@@ -2525,9 +2526,9 @@ mod tests {
         Ok(())
     }
 
-    /// Through a group, the record names the member that declared the
-    /// entry, reached through the group; the group's own declarations and a
-    /// plain dep's name the dep. Entries merged through one member share its
+    /// Through a group, the record names the member that declared the entry,
+    /// reached through the group. For the group's own declarations and a plain
+    /// dep's, it names the dep. Entries merged through one member share its
     /// chain.
     #[test]
     fn a_merge_through_a_group_records_its_member() -> anyhow::Result<()> {
@@ -2619,8 +2620,8 @@ mod tests {
         Ok(())
     }
 
-    /// P25: an input that is not hashed (a `runtime_deps` one) failing still
-    /// fails the expansion; nothing hands out the rest as the input set.
+    /// A failing input that is not hashed (a `runtime_deps` one) still fails
+    /// the expansion. Nothing hands out the rest as the input set.
     #[tokio::test]
     async fn partial_expansion_unhashed_input_fails_expansion() -> anyhow::Result<()> {
         let bad = hmodel::htaddr::parse_addr("//pkg:bad")?;
@@ -2644,9 +2645,9 @@ mod tests {
         Ok(())
     }
 
-    /// P25: a cancellation among the expansion's errors is found by the one
-    /// walker, beside another input's real failure, so the classifier reads
-    /// the expansion as a stop.
+    /// The error walker finds a cancellation among the expansion's errors, even
+    /// beside another input's real failure, so the classifier reads the
+    /// expansion as a stop.
     #[tokio::test]
     async fn partial_expansion_cancel_found_by_walker() -> anyhow::Result<()> {
         use crate::engine::discovery::Stage;
@@ -2722,12 +2723,12 @@ mod tests {
     }
 
     // The engine-baked `//@heph/introspect:outputs` magic input must expand into
-    // one `@heph/fs` input per declared output path of the *owning* target —
-    // never a plain glob, and a FilePath output yields `@heph/fs:file`. Both the
-    // hashing and execution paths consume `expanded_inputs_for`, so verifying it
-    // here covers both. Output paths are package-prefixed by the exec driver and
-    // fed verbatim into the fs addr, so the fs target resolves the same on-disk
-    // files relative to the workspace root.
+    // one `@heph/fs` input per declared output path of the *owning* target. A
+    // FilePath output yields `@heph/fs:file`, never a glob. Both hashing and
+    // execution read `expanded_inputs_for`, so this test covers both. The exec
+    // driver prefixes output paths with the package and they go into the fs addr
+    // as they are, so the fs target resolves the same on-disk files relative to
+    // the workspace root.
     #[tokio::test]
     async fn introspect_outputs_expands_to_fs_inputs() -> anyhow::Result<()> {
         let (engine, _root) = engine_with(vec![introspect_exec_spec(
@@ -2768,10 +2769,10 @@ mod tests {
             "exactly one fs input per declared output path, got: {addrs:?}",
         );
 
-        // Both synthesized inputs INHERIT the magic dep's origin_id (not a
-        // per-path synthesized one), so the exec driver's $SRC_/$LIST_ routing —
-        // which matches a target's declared dep groups against materialized run
-        // inputs by origin_id — surfaces the introspect files to the run script.
+        // Both synthesized inputs inherit the magic dep's origin_id, not one
+        // per path. The exec driver's $SRC_/$LIST_ routing matches a target's
+        // declared dep groups against materialized run inputs by origin_id, so
+        // the run script gets the introspect files.
         let oids: Vec<&str> = expanded.iter().map(|i| i.origin_id.as_str()).collect();
         assert!(
             oids.iter().all(|o| *o == oids[0]),

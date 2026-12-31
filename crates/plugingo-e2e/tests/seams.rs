@@ -6,10 +6,9 @@
 //! The go plugin builds the same outputs over every plugin interface.
 //!
 //! `recorded_outputs` in `crates/e2e` proves this for the plugins that need no
-//! toolchain, against a recording. Here there is none, since one would hold for
-//! a single Go version: each interface is compared with the plugin linked in,
-//! built by the same `go` in the same test. A new interface is an entry in
-//! [`SEAMS`].
+//! toolchain, against a recording. A recording here would hold for a single Go
+//! version. So each interface is compared with the plugin linked in, built by
+//! the same `go` in the same test. A new interface is an entry in [`SEAMS`].
 //!
 //! The module builds for linux/amd64 on every machine, and nothing it builds is
 //! run. It imports the standard library only, so the test needs no network.
@@ -54,11 +53,11 @@ const DRIVERS: [&str; 8] = [
 ];
 
 /// Fills the remote cache at `dir` with the standard library, compiled and
-/// analyzed once for every seam: it is most of the work, and over a hundred
+/// analyzed once for every seam. It is most of the work: over a hundred
 /// packages that all go through the same drivers. It comes from a module that
 /// imports what the fixture and its test binary do, except `html`, so that
-/// each seam still builds one standard package itself. An upload that failed
-/// costs time and nothing else.
+/// each seam still builds one standard package itself. A failed upload only
+/// costs time.
 async fn seed_std(dir: &std::path::Path) -> anyhow::Result<()> {
     let module = hcore::fsutil::tempdir().context("tempdir")?;
     for (name, content) in [
@@ -86,19 +85,20 @@ async fn seed_std(dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Builds `addr`; what each target of the build found in the cache.
+/// Builds `addr` and returns what each target of the build found in the cache.
 async fn outcomes(ws: &Workspace, addr: &str) -> anyhow::Result<Vec<(String, CacheOutcomeKind)>> {
     match cache_outcomes(ws, addr).await {
         Ok(outcomes) => Ok(outcomes),
-        // `err` only marks the failure; a second run's names the cause.
+        // `err` only marks the failure. The error of a second run names the cause.
         Err(err) => Err(ws.run(addr).await.err().unwrap_or(err)),
     }
     .with_context(|| format!("build {addr}"))
 }
 
-/// What the workspace built itself, and not got from the shared cache. A seam
-/// that changed the cache key of a standard package's target would miss there
-/// and build it, so it would show as a target the first seam does not have.
+/// What the workspace built itself, without what came from the shared cache. A
+/// seam that changed the cache key of a standard package's target would miss
+/// there and build it. It would then show as a target the first seam does not
+/// have.
 struct Built {
     /// Each target's [`output_facts`].
     outputs: BTreeMap<String, BTreeMap<String, String>>,

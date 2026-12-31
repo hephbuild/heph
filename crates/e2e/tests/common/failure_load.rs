@@ -1,8 +1,8 @@
-//! A failure load (I8): many targets in one package, some of them failing
-//! with a large log, some failures under deep chains of dependents. What a
-//! run holds per failure must not grow with the log or the chain, nor keep a
-//! file open: `failure_fd_count_flat`, `failure_memory_slope_bounded` and the
-//! `failure_load_20k` instrument read the process around one of these.
+//! A failure load: many targets in one package, some of them failing with a
+//! large log, some failures under deep chains of dependents. What a run holds
+//! per failure must not grow with the log or the chain, and must not keep a
+//! file open. `failure_fd_count_flat`, `failure_memory_slope_bounded` and the
+//! `failure_load_20k` instrument measure the process around such a load.
 
 use heph::engine::{Engine, OutputMatcher, ResultOptions};
 use heph::htmatcher::Matcher;
@@ -28,8 +28,8 @@ pub struct FailureLoad {
     pub chains: usize,
     /// How deep each chain is.
     pub depth: usize,
-    /// Whether the leaves fail; `false` is the green baseline of the same
-    /// shape: the same runs, the same logs, every one passing.
+    /// Whether the leaves fail. `false` is the baseline of the same shape: the
+    /// same runs and the same logs, and every target passes.
     pub fail: bool,
 }
 
@@ -93,9 +93,9 @@ RUN = '''{run}'''
         ws
     }
 
-    /// Run every target of the package on one request, without
-    /// `--fail-fast` so every leaf runs and fails, and without events (what
-    /// a run holds is the subject, not an event buffer). Returns the
+    /// Run every target of the package on one request. It runs without
+    /// `--fail-fast`, so every leaf runs and fails. It runs without events,
+    /// because an event buffer would add to what the run holds. Returns the
     /// request, still holding what it recorded, and its failures.
     pub async fn run(
         &self,
@@ -132,9 +132,9 @@ RUN = '''{run}'''
     }
 }
 
-/// The open file descriptors of this process, counted from `/dev/fd` — the
-/// same on Linux (`/proc/self/fd`) and macOS (fdesc). The directory's own
-/// fd is counted in every reading alike.
+/// The open file descriptors of this process, counted from `/dev/fd`, which
+/// works on Linux (`/proc/self/fd`) and macOS (fdesc). Every reading counts
+/// the directory's own fd too.
 pub fn open_fds() -> usize {
     std::fs::read_dir("/dev/fd").expect("list /dev/fd").count()
 }
@@ -248,7 +248,7 @@ pub fn peak_rss_bytes() -> u64 {
 }
 
 /// Samples [`open_fds`] on its own thread every few milliseconds until
-/// dropped through [`FdSampler::max`].
+/// [`FdSampler::max`] stops it.
 pub struct FdSampler {
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: std::thread::JoinHandle<usize>,

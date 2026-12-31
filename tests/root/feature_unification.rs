@@ -2,12 +2,12 @@
 //! `devenv.nix`), so every `-p` selection shares one build of each crate
 //! instead of growing `target/` by a copy per selection.
 //!
-//! It rides on a nightly-only cargo setting unlocked by a channel override, so
-//! a toolchain bump can silently turn it off. Then it only *warns*, and every
-//! worktree goes back to accumulating copies with nothing else failing. This
-//! asks cargo itself, with the variables `devenv.nix` exports.
+//! It depends on a nightly-only cargo setting unlocked by a channel override,
+//! so a toolchain bump can turn it off. Cargo then only *warns*: every worktree
+//! accumulates copies and nothing else fails. These tests ask cargo itself, with
+//! the variables `devenv.nix` exports.
 //!
-//! It also holds the two places the setting must not reach: CI (which builds
+//! They also check the two places the setting must not reach: CI (which builds
 //! the release artifacts) and `scripts.e2e`'s release build (which stands in
 //! for CI's).
 

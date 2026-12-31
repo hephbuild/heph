@@ -32,21 +32,18 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Build the Starlark globals: the static `starlark_module` builtins, the static
-/// `heph.core` host/platform namespace, plus a dynamic `heph.<provider>.<fn>`
-/// namespace for every function the providers expose. Built once per
-/// buildfile-provider lifetime (the registry is fixed after the engine injects it).
-/// One `heph.core.<fn>` builtin, for LSP member completion/hover: bare name, a
-/// one-line signature for the completion detail, and the full rendered doc.
+/// One `heph.core.<fn>` builtin, for the LSP's member completion and hover: its
+/// bare name, a one-line signature for the completion detail, and the full
+/// rendered doc.
 pub(crate) struct CoreMember {
     pub name: String,
     pub detail: String,
     pub doc: String,
 }
 
-/// Enumerate the `heph.core` namespace's functions from the globals doc. These
-/// are static `#[starlark_module]` builtins (not provider-registry functions),
-/// so the proxy can't get them from the registry — it reads this list instead.
+/// Enumerate the functions of the `heph.core` namespace from the globals doc.
+/// They are static `#[starlark_module]` builtins and are not in the function
+/// registry, so the LSP reads this list instead.
 pub(crate) fn heph_core_members(globals_doc: &starlark::docs::DocModule) -> Vec<CoreMember> {
     use starlark::docs::markdown::render_doc_item_no_link;
     use starlark::docs::{DocItem, DocMember};
@@ -95,25 +92,23 @@ pub(crate) fn heph_core_members(globals_doc: &starlark::docs::DocModule) -> Vec<
 /// Hover markdown for the `target` and `provider_state` builtins, rendered on
 /// demand so each prototype can be narrowed to what the call site selects.
 ///
-/// Both builtins take a raw `args: &Arguments`, so the stock server can only
-/// render the meaningless `def name(*args, **kwargs)` prototype. We render a
-/// meaningful one instead: `target`'s recognized base arguments (from
-/// [`target_base_fields`], so the two never drift) and `provider_state`'s
-/// `provider`, keeping each builtin's real docstring.
+/// Both builtins take a raw `args: &Arguments`, so starlark's own doc renderer
+/// can only show `def name(*args, **kwargs)`. This one shows `target`'s base
+/// arguments (from [`target_base_fields`], so the two cannot differ) and
+/// `provider_state`'s `provider`, with each builtin's real docstring.
 ///
-/// The point of rendering per call rather than once at startup is the rest: when
-/// the call names a `driver` (or a `provider`) whose schema resolves, that
-/// schema's fields *replace* the `**config` / `**state` catch-all, each with its
-/// type, its required-ness and its doc. The hover then describes the keys this
-/// particular target accepts and nothing else — the generic prototype could only
-/// say "and some more keyword arguments". Only the docstrings are held here;
-/// rendering is a handful of allocations and runs once per hover.
+/// It renders per call because the call can name a `driver` or a `provider`
+/// whose schema resolves. The fields of that schema then *replace* the
+/// `**config` / `**state` catch-all, each with its type, its doc and whether it
+/// is required. The hover then lists exactly the keys that this target accepts.
+/// Only the docstrings are held here. Rendering costs a few allocations and
+/// runs once per hover.
 pub(crate) struct BuiltinHovers {
     target_doc: Option<starlark::docs::DocString>,
     provider_state_doc: Option<starlark::docs::DocString>,
 }
 
-/// One schema field as the hover renderer needs it — the shape a driver's
+/// One schema field as the hover renderer needs it: what a driver's
 /// `DriverField` and a provider's `StateField` have in common.
 struct HoverField<'a> {
     name: &'a str,
@@ -125,8 +120,8 @@ struct HoverField<'a> {
 impl BuiltinHovers {
     pub(crate) fn new(globals_doc: &starlark::docs::DocModule) -> BuiltinHovers {
         use starlark::docs::{DocItem, DocMember};
-        // The builtin's real docstring, pulled from the globals doc so it never
-        // drifts from the `#[starlark_module]` definition.
+        // Take the docstring from the globals doc, so it always matches the
+        // `#[starlark_module]` definition.
         let docstring = |name: &str| match globals_doc.members.get(name) {
             Some(DocItem::Member(DocMember::Function(f))) => f.docs.clone(),
             _ => None,
@@ -137,8 +132,8 @@ impl BuiltinHovers {
         }
     }
 
-    /// `target(name, driver, …, **config) -> str`, or — with `driver` resolved to
-    /// its schema — that driver's config fields in place of the catch-all.
+    /// `target(name, driver, …, **config) -> str`. When `driver` resolves to its
+    /// schema, that driver's config fields take the place of the catch-all.
     pub(crate) fn target(&self, driver: Option<(&str, &DriverSchema)>) -> String {
         let fields = driver.map(|(name, schema)| {
             let fields: Vec<HoverField<'_>> = schema
@@ -175,8 +170,8 @@ impl BuiltinHovers {
         )
     }
 
-    /// `provider_state(provider, **state) -> None`, narrowed the same way once
-    /// the named provider's state schema resolves.
+    /// `provider_state(provider, **state) -> None`, narrowed the same way when
+    /// the state schema of the named provider resolves.
     pub(crate) fn provider_state(
         &self,
         provider: Option<(&str, &hplugin::provider::StateSchema)>,
@@ -216,11 +211,11 @@ impl BuiltinHovers {
 /// Render one builtin's hover: its prototype, docstring, and a `#### Parameters`
 /// section for every field that documents itself.
 ///
-/// `schema` is the resolved driver/provider — `(name, its fields, what it is,
-/// what the fields are called)`. Present, its fields take the place of the
-/// `**{catch_all}` parameter and a closing line attributes them, so a reader who
-/// wonders where `cmd` came from can see it. Absent, the catch-all stands: the
-/// remaining keys exist but nothing here knows them.
+/// `schema` is the resolved driver or provider: `(name, its fields, what it is,
+/// what the fields are called)`. When it is present, its fields take the place of
+/// the `**{catch_all}` parameter, and a closing line says which schema they come
+/// from. When it is absent, the catch-all stays, because the other keys are
+/// unknown here.
 fn render_builtin_hover(
     name: &str,
     docs: &Option<starlark::docs::DocString>,
@@ -234,9 +229,8 @@ fn render_builtin_hover(
         DocFunction, DocItem, DocMember, DocParam, DocParams, DocReturn, DocString, DocStringKind,
     };
 
-    // `required` controls whether a `= None` default — the optional convention —
-    // is shown; the field's own doc becomes the parameter's, which is what puts
-    // it in the rendered `#### Parameters` list.
+    // An optional field shows a `= None` default. A field's own doc becomes the
+    // parameter's doc, which puts it in the rendered `#### Parameters` list.
     let param = |f: &HoverField<'_>| DocParam {
         name: f.name.to_string(),
         docs: DocString::from_docstring(DocStringKind::Starlark, f.doc),
@@ -248,10 +242,10 @@ fn render_builtin_hover(
         pos_only: Vec::new(),
         pos_or_named: Vec::new(),
         args: None,
-        // Keyword-only, which is what these builtins actually are — they reject
-        // positional arguments outright. It also keeps the prototype well-formed
-        // once a schema is spliced in: a driver's required `cmd` lands after the
-        // optional base args, which reads as invalid syntax without the `*`.
+        // Keyword-only, because these builtins reject positional arguments. It
+        // also keeps the prototype valid when a schema is added: a driver's
+        // required `cmd` comes after the optional base args, which is invalid
+        // syntax without the `*`.
         named_only: base
             .iter()
             .chain(schema.iter().flat_map(|(_, fields, _, _)| fields.iter()))
@@ -277,10 +271,8 @@ fn render_builtin_hover(
     }));
     let mut md = render_doc_item_no_link(name, &item);
 
-    // Say which half is which. The list above blends two sources — the
-    // builtin's own spec-level fields, then the selected schema's — and a
-    // reader who can't tell them apart can't tell what changes if they swap the
-    // driver.
+    // The list above holds the builtin's own fields, then those of the selected
+    // schema. Say so, because only the second group changes with the driver.
     if let Some((schema_name, fields, kind, field_kind)) = schema {
         md.push_str("\n\n");
         if fields.is_empty() {
@@ -296,6 +288,10 @@ fn render_builtin_hover(
     md
 }
 
+/// Build the Starlark globals: the static `starlark_module` builtins, the static
+/// `heph.core` namespace, and a `heph.<plugin>.<fn>` namespace for every function
+/// the plugins expose. Built once per buildfile provider, because the registry
+/// does not change after the engine injects it.
 pub(crate) fn build_globals(
     registry: &FunctionRegistry,
     kwargs: &crate::pluginbuildfile::types::DriverKwargs,
@@ -303,10 +299,11 @@ pub(crate) fn build_globals(
     heph_globals(kwargs, |hb| register_plugin_fns(hb, registry, true))
 }
 
-/// The globals a Starlark plugin's modules see (D29, D12): a BUILD file's,
-/// minus `heph.core.num_cpu` and `heph.core.resource`, minus every Starlark
-/// plugin's namespace (its own included), plus `heph.plugin`, bound to
-/// `plugin`.
+/// The globals that the modules of a Starlark plugin see. They are those of a
+/// BUILD file with these differences:
+/// - no `heph.core.num_cpu` and no `heph.core.resource`;
+/// - no namespace of any Starlark plugin, its own included;
+/// - `heph.plugin`, bound to `plugin`.
 pub(crate) fn plugin_globals(
     registry: &FunctionRegistry,
     kwargs: &crate::pluginbuildfile::types::DriverKwargs,
@@ -325,14 +322,14 @@ pub(crate) fn plugin_globals(
     })
 }
 
-/// `heph.plugin`: a plugin module's handle on its own plugin, defined only
-/// there.
+/// `heph.plugin`: how a plugin's module refers to its own plugin. Only the
+/// modules of a Starlark plugin have it.
 pub(crate) const PLUGIN_NAMESPACE: &str = "plugin";
 
-/// One `heph.<plugin>` namespace per plugin with functions; each function
-/// becomes a native callable bridging into its async `PluginFn`. Without
-/// `scripted`, a Starlark plugin's namespace is left out: a plugin calls no
-/// other Starlark plugin (D12).
+/// One `heph.<plugin>` namespace per plugin with functions. Each function
+/// becomes a native callable that calls its async `PluginFn`. Without
+/// `scripted`, the namespaces of Starlark plugins are left out, because a
+/// Starlark plugin may not call another one.
 fn register_plugin_fns(hb: &mut GlobalsBuilder, registry: &FunctionRegistry, scripted: bool) {
     for (provider, fns) in registry.plugins() {
         if !scripted && fns.values().any(|rf| is_scripted(rf.func.as_ref())) {
@@ -356,13 +353,11 @@ fn register_plugin_fns(hb: &mut GlobalsBuilder, registry: &FunctionRegistry, scr
                     );
                     continue;
                 }
-                // Each plugin function carries per-fn state (its async
-                // `PluginFn` + declared signature), so it's registered as a
-                // custom callable value rather than `set_function` (whose
-                // 0.14 `NativeFuncFn` is a stateless `fn` pointer). The
-                // engine-side validator in `invoke` is the canonical guard
-                // for arity/types/return; the LSP proxy renders hover and
-                // completion for these from the registry.
+                // Each plugin function has its own state (its async `PluginFn`
+                // and its declared signature), so it is registered as a custom
+                // callable value. `set_function` takes a stateless `fn` pointer.
+                // `invoke` checks the arity, the types and the return value.
+                // The LSP renders hover and completion from the registry.
                 nb.set(
                     name.as_str(),
                     ProviderNativeFn {
@@ -381,10 +376,10 @@ fn is_scripted(func: &dyn PluginFn) -> bool {
     func.as_any().is_some_and(|a| a.is::<ScriptedFn>())
 }
 
-/// `heph.<plugin>.<fn>` of a Starlark plugin: on the first call the plugin's
-/// modules evaluate ([`ScriptedPlugin::evaluated`]); then the frozen def runs
-/// in the caller's evaluator, so what it declares is the caller's, with the
-/// caller's matrix cell and traceback (I8).
+/// `heph.<plugin>.<fn>` of a Starlark plugin. The first call evaluates the
+/// plugin's modules ([`ScriptedPlugin::evaluated`]). The frozen def then runs in
+/// the caller's evaluator, so what it declares belongs to the caller, with the
+/// caller's matrix cell and traceback.
 #[derive(ProvidesStaticType, starlark::values::NoSerialize, allocative::Allocative)]
 struct ScriptedCall {
     display: String,
@@ -428,10 +423,11 @@ impl<'v> starlark::values::StarlarkValue<'v> for ScriptedCall {
             .map_err(starlark::Error::new_other)?;
         // SAFETY: `owned_frozen_value` makes the evaluator's frozen heap keep
         // the plugin's heap alive, so the def outlives every value of this
-        // evaluation (what `owned_value` does, without tying the value to the
-        // evaluator's heap borrow rather than to `'v`).
+        // evaluation. `owned_value` does the same, but it ties the value to the
+        // borrow of the evaluator's heap instead of to `'v`.
         let def = unsafe { def.owned_frozen_value(eval.frozen_heap()) }.to_value();
-        // The parse found a def of this name; the file may assign over it.
+        // The parse found a def of this name, but the file can assign another
+        // value to that name afterwards.
         if <StarlarkCallable>::unpack_value_opt(def).is_none() {
             return Err(starlark::Error::new_other(anyhow::anyhow!(
                 "{}: \"{}\" is a value of type {} once {} ran, not a function (this is the \
@@ -488,10 +484,10 @@ impl<'v> starlark::values::StarlarkValue<'v> for PluginFileFn {
 
 /// The globals every BUILD file sees: the static `starlark_module` builtins
 /// (`target`, …), `heph.core` and `heph.types` (with `kwargs`, each driver's
-/// `heph.types.<driver>.Kwargs`), plus whatever `plugins` adds to the `heph`
-/// namespace. Evaluation adds callable plugin functions ([`build_globals`]);
-/// the lint check adds opaque stand-ins by name, so both see the same static
-/// surface.
+/// `heph.types.<driver>.Kwargs`), plus what `plugins` adds to the `heph`
+/// namespace. Evaluation adds callable plugin functions ([`build_globals`]).
+/// The lint check adds opaque placeholders by name, so both see the same static
+/// builtins.
 pub(crate) fn heph_globals(
     kwargs: &crate::pluginbuildfile::types::DriverKwargs,
     plugins: impl Fn(&mut GlobalsBuilder),
@@ -499,8 +495,8 @@ pub(crate) fn heph_globals(
     globals_with(kwargs, true, plugins)
 }
 
-/// [`heph_globals`], with `heph.core`'s host numbers or without them (a
-/// plugin's globals, D29).
+/// [`heph_globals`], with or without the host numbers of `heph.core`. The
+/// globals of a Starlark plugin do not have them.
 fn globals_with(
     kwargs: &crate::pluginbuildfile::types::DriverKwargs,
     host_numbers: bool,
@@ -508,12 +504,11 @@ fn globals_with(
 ) -> Globals {
     // `Typing` is starlark's `typing` namespace (`typing.Any`, `typing.Never`,
     // `typing.Iterable`, `typing.Callable[[str], str]`) plus `isinstance` and
-    // `eval_type`: without it a `def` parameter that takes a function, or one
-    // that takes anything, has no type to annotate it with.
+    // `eval_type`. Without it, a BUILD file has no type annotation for a `def`
+    // parameter that takes a function or any value.
     GlobalsBuilder::extended_by(&[starlark::environment::LibraryExtension::Typing])
         .with(starlark_module)
         .with_namespace("heph", |hb| {
-            // Static `heph.core` host/platform builtins.
             hb.namespace("core", |cb| {
                 heph_core_module(cb);
                 if host_numbers {
@@ -530,22 +525,22 @@ fn globals_with(
         .build()
 }
 
-/// Whether a top-level name of a loaded module is exported: everything but a
-/// `_`-prefixed name. The one rule shared by evaluation's directory-load merge
-/// ([`merge_pkg_results`]) and the lint check's merge of the same files'
-/// interfaces, so the two cannot disagree on what a `load("//dir")` sees; and
-/// by a Starlark plugin's functions.
+/// Whether a top-level name of a loaded module is exported: every name without a
+/// `_` prefix. Evaluation's merge of a directory load ([`merge_pkg_results`]) and
+/// the lint check's merge of the interfaces of the same files both use this rule,
+/// so they agree on what a `load("//dir")` sees. The functions of a Starlark
+/// plugin follow it too.
 pub(crate) fn is_exported(name: &str) -> bool {
     !name.starts_with('_')
 }
 
-/// Map a [`ParamType`] to the Starlark `Ty` used for native param/return typing
-/// (and, for the LSP, to render hover signatures with Starlark type names).
+/// Map a [`ParamType`] to the Starlark `Ty` used to type native parameters and
+/// return values. The LSP uses it to show Starlark type names in hovers.
 pub(crate) fn param_type_to_ty(t: &ParamType) -> starlark::typing::Ty {
     use starlark::typing::Ty;
     match t {
-        // Starlark types have no string literals; the set is checked by
-        // `FnSignature::validate_args` at the call.
+        // Starlark types have no string literals. `FnSignature::validate_args`
+        // checks the set at the call.
         ParamType::String | ParamType::Literal(_) => Ty::string(),
         ParamType::Bool => Ty::bool(),
         // htvalue distinguishes Int/Uint but Starlark has a single int type.
@@ -566,12 +561,12 @@ pub(crate) fn param_type_to_ty(t: &ParamType) -> starlark::typing::Ty {
     }
 }
 
-/// A `heph.<provider>.<fn>` callable: a custom Starlark value holding the
-/// provider's async [`PluginFn`] and declared signature. Registered via
-/// `GlobalsBuilder::set` — 0.14's `set_function` takes a stateless `fn` pointer
-/// that can't carry this per-function state. The Starlark eval is synchronous,
-/// so the async handler is driven with `futures::executor::block_on` —
-/// runtime-agnostic, works under `#[test]`, inline eval, and `block_in_place`.
+/// A `heph.<provider>.<fn>` callable: a custom Starlark value that holds the
+/// provider's async [`PluginFn`] and its declared signature. It is registered
+/// with `GlobalsBuilder::set`, because `set_function` takes a stateless `fn`
+/// pointer. Starlark evaluation is synchronous, so
+/// `futures::executor::block_on` drives the async handler. It needs no particular
+/// runtime, so it works in a `#[test]`, inline and under `block_in_place`.
 #[derive(ProvidesStaticType, starlark::values::NoSerialize, allocative::Allocative)]
 struct ProviderNativeFn {
     /// `heph.<provider>.<fn>`, used in validation error messages.
@@ -608,19 +603,17 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
     ) -> starlark::Result<Value<'v>> {
         let extra = package_of(eval, &format!("{}()", self.display))?;
 
-        // No public accessor returns an arbitrary positional slice; read up to a
-        // fixed cap and let the signature validator enforce the real arity. Eight
-        // is far beyond any plugin function (the widest takes one positional);
-        // more than that trips Starlark's own too-many-args error first.
+        // No public accessor returns a positional slice of any length. Read up to
+        // eight, and let the signature validator enforce the real arity. Eight is
+        // more than any plugin function takes. Above it, Starlark raises its own
+        // error for too many arguments.
         //
-        // The `_kwargs` variant, deliberately: the plain `parse_positional`
-        // begins with `no_named_args()`, which rejects **every** keyword argument
-        // before the declared signature is ever consulted. That made a
-        // `FnSignature`'s `named` params unreachable — `heph.go.gocache_addr(goos
-        // = …)` and every `heph.auth.*` constructor — with a Starlark-level
-        // "extra named parameter" rather than anything naming the function's own
-        // parameter list. Named args are read from `names_map` below and checked
-        // by `validate_args`, which is where an unknown keyword genuinely belongs.
+        // Use the `_kwargs` variant: the plain `parse_positional` starts with
+        // `no_named_args()`, which rejects **every** keyword argument before the
+        // declared signature is checked. The `named` params of a `FnSignature`,
+        // such as `heph.go.gocache_addr(goos = …)`, would then always fail with
+        // Starlark's "extra named parameter". Named args are read from
+        // `names_map` below, and `validate_args` rejects an unknown keyword.
         let (_, optional, _kwargs) =
             starlark::__derive_refs::parse_args::parse_positional_kwargs_alloc::<0, 8>(
                 args,
@@ -654,8 +647,8 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
             .collect::<anyhow::Result<_>>()
             .map_err(starlark::Error::new_other)?;
 
-        // Enforce the declared signature: hard-fail on bad arity, missing
-        // required, unknown named, or wrong type; substitute optional defaults.
+        // Enforce the declared signature: fail on a wrong arity, a missing required
+        // argument, an unknown name or a wrong type. Fill in optional defaults.
         let (positional, named) = self
             .signature
             .validate_args(&self.display, positional, named)
@@ -670,27 +663,24 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
         let outcome = futures::executor::block_on(self.func.call(&ctx, fn_args))
             .map_err(starlark::Error::new_other)?;
 
-        // A plugin function may declare targets / provider-state (a "build-file
-        // plugin" wrapping a driver). Everything is checked before anything is
-        // merged, so a call either lands whole or not at all. Declarations go
-        // through the same checks and sinks as the `target()` / `provider_state()`
-        // builtins, so a declared target is indistinguishable from a hand-written
-        // one. Call-site provenance is captured once (when enabled) and stamped on
-        // every declared target, so tooling traces them back to the
-        // `heph.<plugin>.<fn>(…)` call.
-
-        // This is where declarations stop being the function's and become the
-        // package's, so the host takes them apart here.
+        // A plugin function may declare targets and provider states. Everything is
+        // checked before anything is merged, so a call adds all of its
+        // declarations or none. Declarations go through the same checks and sinks
+        // as the `target()` and `provider_state()` builtins, so a declared target
+        // is the same as a hand-written one. Call-site provenance is captured once
+        // and set on every declared target, so tools can trace each one back to
+        // the `heph.<plugin>.<fn>(…)` call.
         let (value, mut declared, mut states) = outcome.into_parts();
 
-        // Native `return_type` is documentation-only for native fns, so validate
-        // the actual return value here.
+        // Starlark does not check the `return_type` of a native function, so
+        // validate the returned value here.
         self.signature
             .validate_return(&self.display, &value)
             .map_err(starlark::Error::new_other)?;
 
-        // Declaration order is the function's (often a `HashMap` walk), but
-        // package order reaches downstream def hashes: fix it here.
+        // The function chooses the declaration order, often by walking a
+        // `HashMap`. The order in the package reaches downstream def hashes, so
+        // sort here.
         declared.sort_by(|a, b| a.name.cmp(&b.name));
         if let Some([a, _]) = declared
             .windows(2)
@@ -702,12 +692,10 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
                 a.name
             )));
         }
-        // Two states for one provider are read last-wins, so which one applies
-        // would be decided by the function's iteration order — the package would
-        // be configured differently between runs of the same tree, each
-        // configuration hashing as if intended. A BUILD file calling
-        // `provider_state()` twice is fixed by source order; a declaration has
-        // no such order, so refuse it.
+        // When one provider has two states, the last one applies. In a BUILD file,
+        // the source order decides which is last. A function's declarations have
+        // no stable order, so two runs on the same tree could configure the
+        // package differently. Refuse them.
         states.sort_by(|a, b| a.provider.cmp(&b.provider));
         if let Some([a, _]) = states
             .windows(2)
@@ -742,7 +730,7 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
                 }
                 let transitive = sandbox_from(dt.transitive, &pkg)
                     .with_context(|| format!("target {:?} transitive", dt.name))?;
-                // The same check as `target()`'s keywords (I11).
+                // The same check as for the keywords of `target()`.
                 let meta = meta::check(
                     &dt.name,
                     extra.pkg,
@@ -782,7 +770,8 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
         }
 
         if !targets.is_empty() {
-            // As `target()`: a shadowed check's call site, for `heph validate`.
+            // As in `target()`, always capture the call site of a target that
+            // takes the name of a check. `heph validate` reports it.
             let provenance = if extra.capture_provenance
                 || targets
                     .iter()
@@ -811,7 +800,7 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
     }
 }
 
-/// Convert a [`htvalue::Value`] back into a Starlark value — the inverse of
+/// Convert a [`htvalue::Value`] into a Starlark value. The inverse of
 /// [`starlark_to_rust`].
 fn rust_to_starlark<'v>(heap: starlark::values::Heap<'v>, v: &htvalue::Value) -> Value<'v> {
     match v {
@@ -836,10 +825,10 @@ fn rust_to_starlark<'v>(heap: starlark::values::Heap<'v>, v: &htvalue::Value) ->
 /// driver as config, besides the target's metadata.
 const TARGET_DECL_KEYS: &[&str] = &["name", "driver", "labels", "transitive", "approval"];
 
-/// Whether `key` is a `target()` argument, not a driver option: one of
-/// [`TARGET_DECL_KEYS`], or the target's metadata (`doc`, `params`, `attach`,
-/// `debug`: [`META_KEYS`], carried beside the spec so no driver ever receives
-/// them, I1; the engine refuses a driver that declares one).
+/// Whether `key` is a `target()` argument and not a driver option: one of
+/// [`TARGET_DECL_KEYS`], or one of [`META_KEYS`] (`doc`, `params`, `attach`,
+/// `debug`). The metadata is carried beside the spec, so no driver receives it.
+/// The engine refuses a driver that declares one of these keys.
 ///
 /// [`META_KEYS`]: hplugin::provider::META_KEYS
 fn is_target_reserved_key(key: &str) -> bool {
@@ -856,15 +845,13 @@ fn validate_state_decl(provider: &str) -> anyhow::Result<()> {
 }
 
 /// The checks a target must pass before it reaches the package, whether a
-/// BUILD file wrote `target()` or a plugin function declared it — a declared
-/// target must not be able to carry what a hand-written one cannot.
+/// BUILD file wrote `target()` or a plugin function declared it.
 fn validate_target_decl(name: &str, labels: &[String]) -> anyhow::Result<()> {
-    // Here, where the BUILD file is still in the error; the engine checks
-    // every provider's spec again (a cdylib provider does not come here).
+    // Check here so that the error names the BUILD file. The engine checks the
+    // spec of every provider again, because a cdylib provider does not come here.
     hmodel::htaddr::check_name(name)?;
-    // Reject a label outside the grammar here, where the BUILD file and
-    // target name are still in the error, rather than letting it become a
-    // tag no `label(...)` query can ever name.
+    // Reject a label outside the grammar here, so that the error names the BUILD
+    // file and the target. No `label(...)` query could match such a label.
     for l in labels {
         hmodel::htlabel::validate(l).with_context(|| format!("target {name:?} labels"))?;
     }
@@ -880,31 +867,31 @@ pub(crate) struct OnTargetPayload {
     pub approval: Approval,
     pub config: HashMap<String, htvalue::Value>,
     /// `doc`/`params`/`attach`/`debug`, checked. Returned beside the spec
-    /// (`GetResponse.meta`) and never folded into it, so none of it reaches a
-    /// hash (I1). `None` when the target declares none of them.
+    /// (`GetResponse.meta`) and never merged into it, so none of it reaches a
+    /// hash. `None` when the target declares none of them.
     pub meta: Option<Arc<TargetMeta>>,
     /// Source call sites that produced this target (innermost `target()` call
     /// first). See [`hplugin::provider::ProvenanceFrame`].
     pub provenance: Vec<ProvenanceFrame>,
-    /// Where it was declared, for the error two diverging declarations of one
-    /// name raise. Never reaches the `TargetSpec` (I1).
+    /// Where it was declared, for the error that two different declarations of
+    /// one name raise. [`diverging_fields`] ignores it.
     pub site: DeclSite,
 }
 
 /// The call that declared a target: the `target()` (or plugin function) call
-/// and the matrix cell it ran in, if any. Captured on every declaration (one
-/// span clone, unlike [`capture_provenance`]'s stack walk), rendered only when a
-/// duplicate needs naming.
+/// and the matrix cell it ran in, if any. Every declaration captures it, because
+/// it costs one span clone and no stack walk as in [`capture_provenance`]. It is
+/// rendered only when an error names a duplicate.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DeclSite {
     pub span: Option<starlark::codemap::FileSpan>,
     pub cell: Option<Arc<str>>,
     /// The same call as the spec reports it ([`TargetSpec::source`]): the
-    /// workspace-relative file and the call's span, and what evaluation knew
-    /// of them ([`Evaluated`]): the file's digest and whether the call is a
-    /// `target()` call (`args`). `None` for a call outside the workspace (a
-    /// builtin module's) or with no span. The innermost frame, so a macro's
-    /// `target()` call points into the `.bzl`.
+    /// workspace-relative file and the span of the call. It also holds what
+    /// evaluation knew of them ([`Evaluated`]): the digest of the file, and
+    /// whether the call is a `target()` call (`args`). `None` for a call outside
+    /// the workspace (one in a builtin module) or with no span. It is the
+    /// innermost frame, so a macro's `target()` call points into the `.bzl`.
     ///
     /// [`TargetSpec::source`]: hplugin::provider::TargetSpec::source
     /// [`Evaluated`]: hplugin::provider::Evaluated
@@ -912,20 +899,19 @@ pub(crate) struct DeclSite {
 }
 
 impl DeclSite {
-    /// The declaring call: the innermost frame's, whose arguments are
+    /// The declaring call: the call of the innermost frame, whose arguments are
     /// `args` (the `target()` builtin's own call, or a plugin function's).
     ///
-    /// A call inside a Starlark plugin's def is not where a fix goes: the
-    /// site is the nearest frame outside the plugin's modules, the user's
-    /// call of `heph.<plugin>.<fn>` (D13), whose arguments are not
-    /// `target()`'s.
+    /// The user cannot fix a call inside a Starlark plugin's def. There, the
+    /// site is the nearest frame outside the plugin's modules: the user's call
+    /// of `heph.<plugin>.<fn>`, whose arguments are not those of `target()`.
     fn capture(eval: &Evaluator, extra: &PackageEval, args: CallArgs) -> Self {
         use crate::pluginbuildfile::scripted::is_module_name;
         let mut span = eval.call_stack_top_location();
         let mut args = args;
         if span.as_ref().is_some_and(|s| is_module_name(s.filename())) {
-            // Past the plugin's frames, and the frame its def was called
-            // into from Rust (no location), to the user's call.
+            // Skip the plugin's frames, and the frame where Rust called its def
+            // (it has no location), to reach the user's call.
             if let Some(user) = (1..eval.call_stack_count())
                 .filter_map(|n| eval.call_stack_nth_location(n))
                 .find(|s| !is_module_name(s.filename()))
@@ -958,9 +944,9 @@ impl DeclSite {
 
 /// `span` as a [`SpecSource`]: its file relative to the workspace root (one
 /// `Arc` per file, kept in [`Extra::source_file`]) and its start and end as
-/// 1-based line:col, columns in chars as starlark counts them; and what this
-/// evaluation knows of it ([`Evaluated`]): the digest of the very text it
-/// evaluated (the span's own source, digested once per file) and `args`.
+/// 1-based line:col. Columns count chars, as starlark does. It also holds what
+/// this evaluation knows ([`Evaluated`]): `args`, and the digest of the text that
+/// was evaluated (the span's own source, digested once per file).
 /// `None` when the file is outside the workspace or not UTF-8.
 fn spec_source(
     extra: &PackageEval,
@@ -972,8 +958,8 @@ fn spec_source(
         match files.get(span.filename()) {
             Some((rel, content)) => (Arc::clone(rel), *content),
             None => {
-                // The span's file is a `str`, so the relative path is UTF-8
-                // whenever the prefix strips.
+                // The span's file is a `str`, so the relative path is always
+                // UTF-8.
                 let Some(rel) = Path::new(span.filename())
                     .strip_prefix(extra.root)
                     .ok()
@@ -1025,17 +1011,18 @@ pub(crate) fn render_span(root: &Path, span: Option<&starlark::codemap::FileSpan
 
 /// The fields two declarations of one name differ in, as the user wrote them
 /// (`driver`, `config.url`, `labels`, `transitive.deps`, `approval`, `doc`,
-/// `params`, `attach`, `debug`); empty
-/// when they are identical. Compares the normalized fields that become the
-/// `TargetSpec`, never their `Debug` or serde output (whose map order would make
-/// one file pass one run and fail the next); provenance and site are not part
-/// of a declaration. Floats compare by bits, so `-0.0` and `0.0` diverge, and an
-/// omitted driver diverges from the explicit default.
+/// `params`, `attach`, `debug`). Empty when they are identical.
 ///
-/// The payload, the sandbox and the approval are destructured without `..`,
-/// so a field added to any of them fails to compile here until it is decided
-/// whether it is part of a declaration. Tools, deps and env compare with their
-/// derived `PartialEq`, which covers a new field on its own; config values with
+/// It compares the normalized fields that become the `TargetSpec`, never their
+/// `Debug` or serde output: the map order of that output changes between runs, so
+/// the same file could pass once and then fail. Provenance and site are not part
+/// of a declaration. Floats compare by bits, so `-0.0` and `0.0` differ. An
+/// omitted driver differs from the explicit default.
+///
+/// The payload, the sandbox and the approval are destructured without `..`, so a
+/// new field on any of them fails to compile here until someone decides whether
+/// it is part of a declaration. Tools, deps and env compare with their derived
+/// `PartialEq`, which covers a new field by itself. Config values compare with
 /// [`htvalue::Value::same`].
 fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
     let OnTargetPayload {
@@ -1109,9 +1096,9 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
     if required_a != required_b || notice_a != notice_b {
         out.push("approval".to_string());
     }
-    // The metadata is part of a declaration even though it never reaches the
-    // spec: two declarations with different docs would make which one a
-    // client shows depend on which was kept.
+    // The metadata is part of a declaration, although it never reaches the spec.
+    // Otherwise, for two declarations with different docs, the doc that a client
+    // shows would depend on which declaration was kept.
     let empty = TargetMeta::default();
     let TargetMeta {
         doc: doc_a,
@@ -1143,10 +1130,10 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
 }
 
 /// Parse a BUILD-file `approval` value into an [`Approval`]. Two spellings:
-/// - `approval = True` / `False` — bare required flag, no notice.
-/// - `approval = {"required": True, "notice": ["name", ...]}` — explicit form.
-///   `required` defaults to `False`; `notice` to `[]`. Unknown keys are an error
-///   (typos must fail loudly, not silently disable the gate).
+/// - `approval = True` / `False`: only the required flag, no notice.
+/// - `approval = {"required": True, "notice": ["name", ...]}`: the explicit form.
+///   `required` defaults to `False` and `notice` to `[]`. An unknown key is an
+///   error, because a typo would otherwise turn the approval off silently.
 fn approval_from(v: htvalue::Value) -> anyhow::Result<Approval> {
     match v {
         htvalue::Value::Null() => Ok(Approval::default()),
@@ -1184,25 +1171,24 @@ fn approval_from(v: htvalue::Value) -> anyhow::Result<Approval> {
 /// A parsed `{group: [dep]}` attribute, ordered by group name.
 ///
 /// `parse_map_string_strings` returns a `HashMap`, whose iteration order is
-/// randomized per instance — so anything derived from that order differs between
-/// two parses of the same BUILD file, in the same process or across processes.
-/// Everything built below reaches a dependent's def hash (dep/tool ids become
-/// `Input::origin_id`), so it has to be derived from the content, never from the
-/// map's order.
+/// random per instance. Two parses of the same BUILD file give different orders,
+/// even in one process. Everything built below reaches a dependent's def hash
+/// (dep and tool ids become `Input::origin_id`), so it must come from the
+/// content and never from the order of the map.
 fn sorted_groups(m: &HashMap<String, Vec<String>>) -> Vec<(&String, &Vec<String>)> {
     let mut groups: Vec<(&String, &Vec<String>)> = m.iter().collect();
     groups.sort_by(|a, b| a.0.cmp(b.0));
     groups
 }
 
-/// The keys [`sandbox_from`] accepts. Anything else is refused before any is
-/// parsed, so the parser cannot take a key this list (and so [`transitive_ty`],
-/// which a test holds to it) does not name.
+/// The keys [`sandbox_from`] accepts. Any other key is refused before parsing
+/// starts, so the parser cannot accept a key that is missing here. A test checks
+/// that [`transitive_ty`] names the same keys.
 const SANDBOX_KEYS: &[&str] = &["deps", "env", "tools", "pass_env", "runtime_pass_env"];
 
-/// Parse a BUILD-file `sandbox`/`transitive` value (Starlark → `htvalue`) into a
-/// [`Sandbox`]. Free function rather than an inherent `impl` because `Sandbox`
-/// now lives in the `heph-plugin` contract crate (orphan rule).
+/// Parse a BUILD-file `sandbox`/`transitive` value, already converted to
+/// `htvalue`, into a [`Sandbox`]. It is a free function because `Sandbox` belongs
+/// to another crate, which rules out an inherent `impl`.
 fn sandbox_from(m: htvalue::Value, pkg: &PkgBuf) -> anyhow::Result<Sandbox> {
     let m = match m {
         htvalue::Value::Map(m) => m,
@@ -1321,8 +1307,8 @@ pub(crate) struct OnStatePayload {
 
 #[derive(Debug)]
 pub(crate) struct RunResult {
-    /// Private so nothing can change it after `name_index` was built from it:
-    /// read through [`Self::targets`] or [`Self::target`].
+    /// Private, so that nothing can change it after `name_index` is built from
+    /// it. Read it through [`Self::targets`] or [`Self::target`].
     targets: Vec<OnTargetPayload>,
     pub states: Vec<OnStatePayload>,
     /// Frozen Starlark module for this BUILD file. Exposes top-level symbols so that
@@ -1330,12 +1316,12 @@ pub(crate) struct RunResult {
     /// package has no BUILD file matching the configured patterns.
     pub module: FrozenModule,
     /// Whether a BUILD file was evaluated: false only for a package whose
-    /// directory is missing, escapes the workspace or holds no matching file.
-    /// What decides that the package gets the check targets.
+    /// directory is missing, is outside the workspace or holds no matching file.
+    /// Only a package with a BUILD file gets the check targets.
     pub has_build_file: bool,
     /// Indices into `targets`, sorted by name and, for equal names, by
-    /// index. Built on the first [`Self::target`] call, so a result that is
-    /// only listed (or is one file's part of a package) never pays for it.
+    /// index. Built on the first [`Self::target`] call, because a result that is
+    /// only listed, or that covers one file of a package, does not need it.
     name_index: OnceLock<Box<[usize]>>,
 }
 
@@ -1360,8 +1346,8 @@ impl RunResult {
         &self.targets
     }
 
-    /// The first target in `targets` named `name`: the one a linear scan
-    /// would find, in `O(log T)` once the index is built.
+    /// The first target in `targets` named `name`, as a linear scan would find
+    /// it. Costs `O(log T)` after the index is built.
     pub(crate) fn target(&self, name: &str) -> Option<&OnTargetPayload> {
         let index = self.name_index.get_or_init(|| {
             let mut index: Box<[usize]> = (0..self.targets.len()).collect();
@@ -1387,10 +1373,10 @@ fn empty_run_result() -> anyhow::Result<RunResult> {
     })
 }
 
-/// Merge the results of a package's BUILD files (in file order) into the
-/// package's. Two declarations of one name with diverging configs fail, naming
-/// both sites and the fields that differ (I9, D19); identical ones collapse to
-/// the first, which keeps its position, so target order stays stable.
+/// Merge the results of a package's BUILD files, in file order, into one result
+/// for the package. Two different declarations of one name fail, and the error
+/// names both sites and the fields that differ. Of identical declarations, the
+/// first is kept at its position, so the target order is stable.
 fn merge_pkg_results(
     root: &Path,
     pkg: &str,
@@ -1427,19 +1413,18 @@ fn merge_pkg_results(
         states.extend(part.states.iter().cloned());
     }
     let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
-        // Re-export every public symbol of each frozen part so `load("//pkg", sym)`
-        // sees the whole package's symbols. `import_public_symbols` can't be used —
-        // it imports them *private* (not re-exported). The safe `owned_value` ties
-        // the value to a borrow of `module`, which would block the later freeze, so
-        // we reference the part's heap into this module's heap and take the owned
-        // `FrozenValue` directly.
+        // Re-export every public symbol of each frozen part, so that
+        // `load("//pkg", sym)` sees the symbols of the whole package.
+        // `import_public_symbols` does not work, because it imports them *private*
+        // (not re-exported). The safe `owned_value` ties the value to a borrow of
+        // `module`, which would block the later freeze. So make this module's heap
+        // reference the part's heap, and take the owned `FrozenValue` directly.
         for part in parts {
             module
                 .frozen_heap()
                 .add_reference(part.module.frozen_heap());
             for name in part.module.names() {
                 let name_str = name.as_str();
-                // Skip underscore-prefixed (private) symbols — never re-exportable.
                 if !is_exported(name_str) {
                     continue;
                 }
@@ -1457,15 +1442,15 @@ fn merge_pkg_results(
     Ok(RunResult::new(targets, states, frozen))
 }
 
-/// What an evaluation is: a package's BUILD file (and the files it loads), or
-/// a Starlark plugin module's top level. Every builtin that needs a package
-/// reads it through [`package_of`], so a plugin's top level, which has no
-/// package, gets "call this inside a def" from each of them (I9).
+/// What is being evaluated: a package's BUILD file (and the files it loads), or
+/// the top level of a Starlark plugin's module. Every builtin that needs a
+/// package reads it through [`package_of`]. A plugin's top level has no package,
+/// so there each of them fails with "call this inside a def".
 #[derive(ProvidesStaticType)]
 pub(crate) enum Extra<'a> {
     Package(PackageEval<'a>),
-    /// The top level of plugin `plugin`'s modules: it defines, and calls
-    /// nothing of the host's. A def it defines runs later in a caller's
+    /// The top level of the modules of plugin `plugin`. It only defines things
+    /// and calls nothing of the host. A def it defines runs later in a caller's
     /// evaluator, whose extra is that caller's [`Extra::Package`].
     PluginTop {
         plugin: &'a str,
@@ -1476,63 +1461,63 @@ pub(crate) enum Extra<'a> {
 pub(crate) struct PackageEval<'a> {
     pub pkg: &'a str,
     pub root: &'a Path,
-    /// The plugin functions the globals were built from: a Starlark plugin's
-    /// first call builds that plugin's globals from them.
+    /// The plugin functions the globals were built from. The first call of a
+    /// Starlark plugin builds that plugin's globals from them.
     pub registry: &'a FunctionRegistry,
     /// Stops a Starlark plugin's evaluation that a call started.
     pub cancel: &'a CancelCheck,
-    /// The cell being run while a `heph.core.matrix()` cell function runs
-    /// (`go="1.23", race=True`), else `None`: stamped on what the cell declares,
-    /// for the duplicate-declaration error, and how a nested matrix is refused.
+    /// The current cell while a `heph.core.matrix()` cell function runs
+    /// (`go="1.23", race=True`), else `None`. What the cell declares records it,
+    /// for the error about duplicate declarations. It also serves to refuse a
+    /// nested matrix.
     pub cell: std::cell::RefCell<Option<Arc<str>>>,
     pub on_state: Box<dyn Fn(OnStatePayload) -> anyhow::Result<()>>,
     pub on_target: Box<dyn Fn(OnTargetPayload) -> anyhow::Result<()>>,
-    /// Every package in the workspace (dir with a matching BUILD file, plus its
-    /// ancestors), pruning `fs.skip`ped subtrees, **sorted**. Backs
-    /// `heph.core.packages()`; served from a shared [`PackageList`], so the tree
-    /// is walked once rather than once per call and the order — which reaches the
-    /// def hash — is the same for every caller. See [`PackageList`] for why that
-    /// matters.
+    /// Every package in the workspace, **sorted**: each directory with a matching
+    /// BUILD file, plus its ancestors, without the subtrees that `fs.skip`
+    /// excludes. `heph.core.packages()` returns it. It comes from a shared
+    /// [`PackageList`], so the tree is walked once for all calls. Every caller
+    /// gets the same order, which matters because the order reaches the def hash.
     pub list_packages: Box<dyn Fn() -> anyhow::Result<Arc<Vec<String>>>>,
-    /// Capture each target's source call-stack provenance. Off on the normal
-    /// build path (walking `eval.call_stack()` per `target()` call is needless
-    /// overhead there); on only for the LSP, which needs it to map a source
-    /// position back to the targets a symbol produced.
+    /// Capture the source call stack of each target. Off in a normal build, which
+    /// does not need it and would pay for a walk of `eval.call_stack()` per
+    /// `target()` call. On only for the LSP, which uses it to map a source
+    /// position to the targets that a symbol produced.
     pub capture_provenance: bool,
-    /// Each file a declaration was made in, as its span names it, its
-    /// workspace-relative path and the digest of the text evaluated: what
-    /// [`DeclSite::source`] points at, shared by that file's targets rather
-    /// than built (and the file digested) once per target, however BUILD and
-    /// macro declarations interleave. One evaluation sees few files.
-    /// An `FxHashMap`: every declaration hashes its file's absolute path.
+    /// Each file that holds a declaration, keyed by the name its span gives it.
+    /// The value is the file's workspace-relative path and the digest of the text
+    /// evaluated, which [`DeclSite::source`] refers to. All targets of a file
+    /// share it, so the file is digested once and not once per target. One
+    /// evaluation sees few files. It is an `FxHashMap` because every declaration
+    /// hashes the absolute path of its file.
     pub source_file: std::cell::RefCell<rustc_hash::FxHashMap<String, SourceFile>>,
-    /// The registered drivers' `Kwargs` and deferrable fields: `target()`
-    /// refuses a `${param:…}` in a driver option that takes no deferred
-    /// value, at the call (I4).
+    /// The `Kwargs` and the deferrable fields of the registered drivers. With
+    /// them, the `target()` call itself refuses a `${param:…}` in a driver option
+    /// that takes no deferred value.
     pub kwargs: &'a crate::pluginbuildfile::types::DriverKwargs,
 }
 
-/// A file declarations were made in ([`Extra::source_file`]): its
+/// A file that holds declarations ([`Extra::source_file`]): its
 /// workspace-relative path and the digest of the text evaluated.
 type SourceFile = (Arc<str>, [u8; 16]);
 
 /// A value that [`starlark_to_rust`] refuses.
 #[derive(Debug)]
 pub(crate) struct Refused {
-    /// Which part of the value it is about, as written behind the value's
-    /// name: `.PORT[3]`. Empty for the value itself.
+    /// Which part of the value it is about, as written after the name of the
+    /// value: `.PORT[3]`. Empty for the value itself.
     path: String,
     why: anyhow::Error,
 }
 
 impl Refused {
-    /// The same, of the value that has this one at `step`.
+    /// The same refusal, for the value that holds this one at `step`.
     fn inside(mut self, step: &str) -> Self {
         self.path.insert_str(0, step);
         self
     }
 
-    /// The error, behind the place that `place` makes of the path.
+    /// The error, with the place that `place` makes from the path as context.
     fn at(self, place: impl FnOnce(&str) -> String) -> anyhow::Error {
         self.why.context(place(&self.path))
     }
@@ -1556,17 +1541,18 @@ fn key_step(key: &str) -> String {
     }
 }
 
-/// [`starlark_to_rust`] for the value of the argument `name`: an error says
-/// where in it the fault is, as `` `name.key[3]` ``.
+/// [`starlark_to_rust`] for the value of the argument `name`. An error says
+/// which part of the value is wrong, as `` `name.key[3]` ``.
 fn starlark_field(name: &str, v: &Value) -> anyhow::Result<htvalue::Value> {
     starlark_to_rust(v).map_err(|refused| refused.at(|path| format!("`{name}{path}`")))
 }
 
-/// Unsupported starlark value types (not str/bool/int/float/list/dict) are a
-/// BUILD-file authoring error (e.g. passing a namespace or a native function
-/// value where a plain value is expected) — never a programming error, so
-/// this must return an error rather than panic: it runs inside the LSP, which
-/// must survive a malformed BUILD file rather than crash the whole server.
+/// Convert a Starlark value into a [`htvalue::Value`].
+///
+/// A value of an unsupported type (not str/bool/int/float/list/dict) is a mistake
+/// in the BUILD file, for example a namespace or a native function where a plain
+/// value is expected. This must return an error and never panic, because it also
+/// runs inside the LSP, which must survive a malformed BUILD file.
 pub(crate) fn starlark_to_rust(v: &Value) -> Result<htvalue::Value, Refused> {
     if v.is_none() {
         return Ok(htvalue::Value::Null());
@@ -1580,7 +1566,7 @@ pub(crate) fn starlark_to_rust(v: &Value) -> Result<htvalue::Value, Refused> {
         return Ok(htvalue::Value::Bool(b));
     }
 
-    // An error is an int that does not fit; `None` is no int.
+    // An error means an int that does not fit. `None` means not an int.
     match i64::unpack_value(*v) {
         Ok(Some(i)) => return Ok(htvalue::Value::Int(i)),
         Ok(None) => {}
@@ -1607,8 +1593,8 @@ pub(crate) fn starlark_to_rust(v: &Value) -> Result<htvalue::Value, Refused> {
     }
 
     if let Some(d) = DictRef::from_value(*v) {
-        // A non-string key is refused rather than dropped: dropping it turned
-        // `{1: 4}` into `{}`, which every consumer then read as "nothing said".
+        // Refuse a key that is not a string. Dropping it would turn `{1: 4}` into
+        // `{}`, which every consumer reads as an option that is not set.
         let map = d
             .iter()
             .map(|(k, val)| {
@@ -1632,8 +1618,8 @@ pub(crate) fn starlark_to_rust(v: &Value) -> Result<htvalue::Value, Refused> {
     )))
 }
 
-/// The refusal of a whole number no [`htvalue::Value`] holds. A float would
-/// hold it rounded, which is another number than the one written.
+/// The error for a whole number that no [`htvalue::Value`] can hold. A float
+/// would round it to a different number than the one written.
 fn over_64_bits(v: &Value) -> anyhow::Error {
     /// The most characters of the number the message repeats.
     const SHOWN: usize = 40;
@@ -1651,18 +1637,18 @@ fn over_64_bits(v: &Value) -> anyhow::Error {
 }
 
 /// Returns `path` prefixed with the current package and lexically normalized
-/// (e.g.`"./src/main.rs"` from pkg `"foo/bar"` becomes `"foo/bar/src/main.rs"`).
-/// If `abs` is true, returns `path` unchanged; at the workspace root the package
-/// prefix is empty but the path is still normalized. Errors when a `..` segment
-/// would escape the workspace root.
+/// (e.g. `"./src/main.rs"` from pkg `"foo/bar"` becomes `"foo/bar/src/main.rs"`).
+/// If `abs` is true, returns `path` unchanged. At the workspace root the package
+/// prefix is empty, but the path is still normalized. Fails when a `..` segment
+/// would leave the workspace root.
 fn resolve_fs_path(eval: &Evaluator, path: &str, abs: bool) -> anyhow::Result<String> {
     resolve_fs_path_with(eval, path, abs, |pkg| std::borrow::Cow::Borrowed(pkg))
 }
 
-/// [`resolve_fs_path`] for a glob `pattern`: only the user's part is pattern
-/// text, so the package goes in through [`hbuiltins::pluginfs::escape_fs_literal`].
-/// Unescaped, `glob("*.ts")` in package `app/[slug]` read `[slug]` as a
-/// character class and staged nothing. An ordinary package escapes to itself.
+/// [`resolve_fs_path`] for a glob `pattern`. Only the user's part is a pattern,
+/// so [`hbuiltins::pluginfs::escape_fs_literal`] escapes the package. Without
+/// this, `glob("*.ts")` in package `app/[slug]` reads `[slug]` as a character
+/// class and stages nothing. A package without glob characters does not change.
 fn resolve_fs_glob(eval: &Evaluator, pattern: &str, abs: bool) -> anyhow::Result<String> {
     resolve_fs_path_with(eval, pattern, abs, |pkg| {
         std::borrow::Cow::Owned(hbuiltins::pluginfs::escape_fs_literal(pkg))
@@ -1679,16 +1665,16 @@ fn resolve_fs_path_with(
         return Ok(path.to_string());
     }
     let extra = package_of(eval, "a package-relative path").map_err(StarlarkError::into_anyhow)?;
-    // `..` pops whole components and escaping never adds a `/`, so an escaped
-    // package joins exactly as the literal one would.
+    // `..` removes whole components and escaping never adds a `/`, so an escaped
+    // package joins exactly as the literal one does.
     hmodel::htpkg::join_rel_checked(&pkg_prefix(extra.pkg), path)
         .with_context(|| format!("resolving fs path {path:?} in package {}", extra.pkg))
 }
 
-/// Snapshot the Starlark call stack at the moment `target()` runs into a chain of
-/// [`ProvenanceFrame`]s — the innermost frame is the `target()` call site, outer
-/// frames are the macro/loop call sites that led there. Frames without a source
-/// location (native-only calls) are dropped. Lines/columns are converted from
+/// Copy the Starlark call stack at the moment `target()` runs into a chain of
+/// [`ProvenanceFrame`]s. The innermost frame is the `target()` call site. The
+/// outer frames are the macro call sites that led there. Frames without a source
+/// location (native calls) are dropped. Lines and columns are converted from
 /// starlark's 0-based positions to 1-based.
 fn capture_provenance(eval: &Evaluator) -> Vec<ProvenanceFrame> {
     eval.call_stack()
@@ -1709,13 +1695,13 @@ fn capture_provenance(eval: &Evaluator) -> Vec<ProvenanceFrame> {
         .collect()
 }
 
-/// `string | list[string]`: what `parse_strings` takes, which is what the
-/// spec decoding of a `Vec<String>` takes.
+/// `string | list[string]`: what `parse_strings` accepts, and what a driver
+/// spec accepts for a `Vec<String>`.
 fn strs() -> ParamType {
     <Vec<String> as hplugin::htspec::FromSpecValue>::spec_param_type()
 }
 
-/// The `transitive` value, key for key what [`sandbox_from`] accepts:
+/// The type of the `transitive` value, with the keys that [`sandbox_from`] accepts:
 /// `deps`/`tools` through `parse_map_string_strings` (a bare address, a list, or
 /// a `{group: addr | [addr]}` map), `env` through `parse_map_string_string`, and
 /// the two pass-through lists through `parse_strings`. Any other key is refused.
@@ -1731,12 +1717,11 @@ fn transitive_ty() -> ParamType {
 }
 
 /// The driver-independent keyword arguments the `target()` builtin always
-/// accepts, for BUILD-file LSP completion. Kept next to the `target()` builtin
-/// (below) so the two don't drift. Driver-specific config args come from the
-/// driver's own schema and are merged in by the LSP — `resources` among them:
-/// it is driver config (a driver whose schema derives from `Spec` lists it),
-/// not a field of `target()`, so it is not listed here, where it would also be
-/// offered on the drivers that refuse it.
+/// accepts, for BUILD-file LSP completion. Keep it in step with the `target()`
+/// builtin below. The LSP adds the config arguments of the driver from the
+/// driver's own schema. `resources` is one of those, not a field of `target()`: a
+/// driver whose schema derives from `Spec` lists it. If it were listed here, the
+/// LSP would also offer it for drivers that refuse it.
 pub(crate) fn target_base_fields() -> Vec<hplugin::driver::DriverField> {
     use hplugin::driver::DriverField;
     let f = |name: &str, ty: ParamType, doc: &str, required: bool| DriverField {
@@ -1782,7 +1767,7 @@ pub(crate) fn target_base_fields() -> Vec<hplugin::driver::DriverField> {
         ),
         // The metadata keywords. None of them reaches the driver or any hash.
         // `heph.core.param()` and `heph.core.attach(...)` values have no
-        // `ParamType`; each is described by the shape of its arguments.
+        // `ParamType`, so the shape of its arguments describes each one.
         f(
             "doc",
             ParamType::String,
@@ -1833,19 +1818,18 @@ pub(crate) fn target_base_fields() -> Vec<hplugin::driver::DriverField> {
 fn starlark_module(builder: &mut GlobalsBuilder) {
     /// Declare a build target.
     ///
-    /// `name` is required. `driver` selects which driver builds it (falls back to
-    /// the provider's `defaultDriver` when omitted). `labels` and `transitive`
-    /// (sandbox `deps`/`tools`/`env`) are recognized, and so are `doc`,
+    /// `name` is required. `driver` selects which driver builds the target. When
+    /// it is omitted, the provider's `defaultDriver` applies. `labels` and
+    /// `transitive` (sandbox `deps`/`tools`/`env`) are recognized. So are `doc`,
     /// `params`, `attach` and `debug`, the target's metadata, which no driver
-    /// receives; every other keyword argument becomes driver-specific config.
+    /// receives. Every other keyword argument becomes driver-specific config.
     /// Returns the target's `//pkg:name` address.
     ///
-    /// One config key the builtin drivers that run something read:
-    /// `resources`, what the target
-    /// reserves from the engine's pools while it runs, e.g.
+    /// The builtin drivers that run something read the config key `resources`:
+    /// what the target reserves from the engine's pools while it runs, e.g.
     /// `resources = {"cpu": 2, "memory": "4G"}` (default: 1 cpu). It is driver
-    /// config, not a keyword of `target()`: it reaches the driver untouched and
-    /// never a hash. See `docs/RESOURCES.md`.
+    /// config, not a keyword of `target()`: it reaches the driver unchanged and
+    /// never reaches a hash. See `docs/RESOURCES.md`.
     fn target<'v>(
         eval: &mut Evaluator<'v, '_, '_>,
         args: &Arguments<'v, '_>,
@@ -1867,8 +1851,8 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
         for (key, value) in m.iter() {
             match key.as_str() {
                 "name" => {
-                    // A non-string name was dropped, and reported as an empty
-                    // one (EVAL-23).
+                    // Without this check, a name that is not a string would be
+                    // reported as an empty name.
                     let Some(s) = value.unpack_str() else {
                         return Err(starlark::Error::new_other(anyhow::anyhow!(
                             "target() `name` must be a string, not {} `{value}`",
@@ -1883,8 +1867,9 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
                     }
                 }
                 "labels" => {
-                    // `None` is the field left out, as `heph.types.Labels`
-                    // promises: a wrapper passes its `labels = None` through.
+                    // `None` means that the field is omitted, as
+                    // `heph.types.Labels` promises. A wrapper can then pass its
+                    // own `labels = None` on.
                     if value.is_none() {
                         labels = vec![];
                     } else if let Some(s) = value.unpack_str() {
@@ -1896,8 +1881,8 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
                     }
                 }
                 "transitive" => {
-                    // Parsed after the loop: whether a `${param:…}` in it is
-                    // refused depends on `params`, which may come later.
+                    // Parsed after the loop, because `params` decides whether a
+                    // `${param:…}` in it is refused, and `params` may come later.
                     transitive_raw = starlark_field("transitive", value)?;
                 }
                 "approval" => {
@@ -1934,8 +1919,9 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
         // configured `defaultDriver` (and errors if neither is set).
 
         let provenance = if extra.capture_provenance || CheckKind::from_name(&name).is_some() {
-            // A target named like a check shadows it, and `heph validate`
-            // names where it was declared (I2). Rare, so worth the walk.
+            // A target with the name of a check replaces that check, and
+            // `heph validate` reports where the target is declared. This is rare,
+            // so the stack walk is acceptable.
             capture_provenance(eval)
         } else {
             Vec::new()
@@ -1974,9 +1960,9 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
     /// dependency address. Package-relative unless `abs = True`. Returns an `fs`
     /// provider address.
     ///
-    /// `exclude` resolves exactly like `pattern` — the fs driver matches both
-    /// against workspace-root-relative paths, so a package-relative pattern with
-    /// a raw exclude would silently exclude nothing.
+    /// `exclude` resolves exactly like `pattern`, because the fs driver matches
+    /// both against paths from the workspace root. An `exclude` that was not
+    /// resolved would silently exclude nothing.
     fn glob<'v>(
         eval: &mut Evaluator<'v, '_, '_>,
         pattern: &str,
@@ -2012,8 +1998,8 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
     /// (`./x`, `..`, `.`) resolve against the current package. Returns a
     /// `@heph/query` provider address that expands to the matched group.
     ///
-    /// Opts out of the engine's auto-exclusion of the requesting provider so the
-    /// query sees sibling BUILD-file targets (the common intent in a BUILD file).
+    /// By default the engine leaves the targets of the requesting provider out of
+    /// a query. This query includes them, so it sees other BUILD-file targets.
     fn query<'v>(eval: &mut Evaluator<'v, '_, '_>, expr: &str) -> starlark::Result<String> {
         use hplugin_query::pluginquery;
         let extra = package_of(eval, "query()")?;
@@ -2024,16 +2010,15 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
     }
 
     /// Write the values, joined by spaces, to heph's debug log with this
-    /// call's file and line (`p/BUILD:12`); seen with debug logging on,
-    /// silent otherwise. It runs when the file is evaluated, so a run that
-    /// reuses an evaluation prints nothing again. It has no effect on any
-    /// target.
+    /// call's file and line (`p/BUILD:12`). They show only when debug logging is
+    /// on. It runs when the file is evaluated, so a run that reuses an
+    /// evaluation does not print again. It has no effect on any target.
     fn print<'v>(
         #[starlark(args)] args: starlark::values::tuple::UnpackTuple<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<starlark::values::none::NoneType> {
-        // Joined as starlark's own `print` does: a string bare, anything
-        // else in its repr.
+        // Join the values as starlark's own `print` does: a string without
+        // quotes, any other value as its repr.
         let mut text = String::new();
         for (i, v) in args.items.iter().enumerate() {
             if i > 0 {
@@ -2047,7 +2032,8 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
             // A plugin module's span names its plugin path, never a file on disk.
             Some(Extra::PluginTop { .. }) | None => render_span(Path::new(""), span.as_ref()),
         };
-        // The user's text is the message; shown escaped, never obeyed (D2).
+        // The message is the user's text. Escape its control characters, so that
+        // the terminal shows them and does not act on them.
         tracing::debug!(site = %site, "{}", hcore::diagnostic::escape_control(&text));
         Ok(starlark::values::none::NoneType)
     }
@@ -2108,9 +2094,9 @@ enum HostAmount {
     Bytes(u64),
 }
 
-/// `heph.core.resource(name)`: the same host reads the engine's default `cpu`
-/// and `memory` capacities come from, so the value and the pool agree on an
-/// unconfigured run. Only those two pools have a host value.
+/// `heph.core.resource(name)`. It reads the host in the same way as the engine
+/// does for the default `cpu` and `memory` capacities. So the value and the pool
+/// agree in a run without configuration. Only those two pools have a host value.
 fn host_resource(name: &str) -> anyhow::Result<HostAmount> {
     use hplugin::provider::PoolName;
     match name {
@@ -2129,9 +2115,9 @@ fn host_resource(name: &str) -> anyhow::Result<HostAmount> {
     }
 }
 
-/// The package being evaluated, for a builtin that needs one: an error with
-/// no evaluator extra, and "call this inside a def" at a plugin's top level
-/// (I9).
+/// The package being evaluated, for a builtin that needs one. Fails when the
+/// evaluator has no extra. Fails with "call this inside a def" at a plugin's top
+/// level, which has no package.
 pub(crate) fn package_of<'a>(
     eval: &Evaluator<'_, 'a, '_>,
     builtin: &str,
@@ -2145,9 +2131,9 @@ pub(crate) fn package_of<'a>(
     }
 }
 
-/// Refuses `builtin` at a plugin's top level, and allows it anywhere else:
-/// for a builtin that reads no package but is still the host's (every
-/// `heph.core.*`, I9).
+/// Refuses `builtin` at a plugin's top level, and allows it anywhere else. It is
+/// for a builtin that reads no package, such as `heph.core.os()`: a plugin's top
+/// level may call nothing of the host.
 fn not_at_plugin_top(eval: &Evaluator, builtin: &str) -> starlark::Result<()> {
     match eval.extra.and_then(|e| e.downcast_ref::<Extra>()) {
         Some(Extra::PluginTop { plugin }) => Err(top_level_call(builtin, plugin)),
@@ -2197,21 +2183,21 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
     ///   minus `exclude`, then `include`), of structs with `axes` (a dict of
     ///   axis name to value, in axis order) and `value` (what `cell` returned,
     ///   unchanged; without `cell`, the `axes` dict).
-    /// - `default`: only when `default` names a cell (a dict giving a value for
-    ///   every axis): that cell's `value`. A dict naming no cell fails the
-    ///   call. Without `default` there is no such attribute
+    /// - `default`: the `value` of the cell that the `default` argument names (a
+    ///   dict with a value for every axis). A dict that names no cell fails the
+    ///   call. Without the argument there is no such attribute
     ///   (`hasattr(m, "default")` is false).
     ///
     /// `axes` maps each axis name (any string) to a list of values (any
     /// Starlark values, passed to `cell` as they are). Values within an axis
     /// must differ, and `exclude`, `include` and `default` match cells by
     /// equality. `exclude` removes cells of the cross product (each entry names
-    /// a subset of the axes and must match a cell); `include` adds cells after
-    /// it (each names every axis). At most 1,024 cells, and a cell may not call
-    /// `heph.core.matrix()`.
+    /// a subset of the axes and must match a cell). `include` adds cells after
+    /// it (each names every axis). A matrix has at most 1,024 cells, and a cell
+    /// may not call `heph.core.matrix()`.
     ///
-    /// The matrix declares nothing: a target a cell declares is exactly what
-    /// the cell called. See `docs/MATRIX.md`.
+    /// The matrix itself declares nothing: only the calls in `cell` declare
+    /// targets. See `docs/MATRIX.md`.
     fn matrix<'v>(
         eval: &mut Evaluator<'v, '_, '_>,
         #[starlark(require = named)] axes: ValueOfUnchecked<'v, matrix::AxesTy>,
@@ -2234,10 +2220,10 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
         )
     }
 
-    /// One of a target's `params`: `heph.core.param()` is required (a target
-    /// with a required param is a family, which no selection runs), and
-    /// `heph.core.param(default = "…")` optional. `${param:<name>}` in a
-    /// driver option is the address's value for it, e.g.
+    /// One of a target's `params`. `heph.core.param()` is a required param. A
+    /// target with a required param is a family, which no selection runs.
+    /// `heph.core.param(default = "…")` is an optional param. `${param:<name>}`
+    /// in a driver option is the value that the address gives it, e.g.
     /// `params = {"test": heph.core.param()}` and
     /// `run = ["pytest", "${param:test}"]`, run as `//p:t@test=…`.
     fn param<'v>(
@@ -2254,8 +2240,8 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
     /// package-relative path or glob, or a list of them.
     ///
     /// - `line = N`: a fixed 1-based line of one file.
-    /// - `pattern = r"…"`: every line of a matching file the regex matches;
-    ///   its one capture group, if any, is the symbol.
+    /// - `pattern = r"…"`: every line that the regex matches in a matching file.
+    ///   Its one capture group, if any, is the symbol.
     /// - `bind = {"<param>": "<template>"}`: each match binds the target's
     ///   params, from `{file}`, `{symbol}`, `{symbols}` (`|re` escapes them).
     fn attach<'v>(
@@ -2271,11 +2257,11 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
 
     /// One of a target's `endpoints`: what it serves for a client to connect
     /// to, e.g. `endpoints = {"debug": heph.core.endpoint(protocol = "delve",
-    /// port = 2345)}`. `protocol` is a label heph never reads, which tells a
-    /// client how to attach; `port` the default a run binds when the client
-    /// names none (`--endpoint debug=P`); `program` a dep whose single output
-    /// is the program a client debugs. `${endpoint:debug}` in a driver option
-    /// is `127.0.0.1:<port>`.
+    /// port = 2345)}`. `protocol` tells a client how to attach, and heph itself
+    /// never reads it. `port` is the port a run binds when the client names none
+    /// (`--endpoint debug=P`). `program` is a dep whose single output is the
+    /// program a client debugs. `${endpoint:debug}` in a driver option is
+    /// `127.0.0.1:<port>`.
     fn endpoint<'v>(
         eval: &mut Evaluator<'v, '_, '_>,
         #[starlark(require = named)] protocol: &str,
@@ -2290,11 +2276,11 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
         })
     }
 
-    /// `value` as a compact JSON string. `None` is `null`, a list or tuple an
-    /// array, a dict an object with its keys in insertion order (an int key is
-    /// written as its decimal string), so the same value always encodes to the
-    /// same string. A value with no JSON form (a function, a target) is an
-    /// error.
+    /// `value` as a compact JSON string. `None` becomes `null`, a list or tuple
+    /// becomes an array, and a dict becomes an object with its keys in insertion
+    /// order. An int key is written as its decimal string. The same value always
+    /// encodes to the same string. A value with no JSON form (a function, a
+    /// target) is an error.
     fn json_encode<'v>(
         eval: &mut Evaluator<'v, '_, '_>,
         #[starlark(require = pos)] value: Value<'v>,
@@ -2306,11 +2292,11 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
             .map_err(starlark::Error::new_other)
     }
 
-    /// The value a JSON string `s` holds: `null` is `None`, an array a list, an
-    /// object a dict with its keys sorted (not in the document's order; a
-    /// repeated key keeps its last value), a number an int when it has no
-    /// fraction or exponent (of any size), else a float. Malformed JSON is an
-    /// error.
+    /// The value that the JSON string `s` holds. `null` becomes `None`, and an
+    /// array becomes a list. An object becomes a dict with its keys sorted, not
+    /// in the document's order, and a repeated key keeps its last value. A number
+    /// without a fraction or exponent becomes an int of any size, and any other
+    /// number a float. Malformed JSON is an error.
     fn json_decode<'v>(
         eval: &mut Evaluator<'v, '_, '_>,
         #[starlark(require = pos)] s: &str,
@@ -2332,13 +2318,13 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
     /// paths (no leading `//`). `matcher` is a heph query string (`//foo`,
     /// `//foo/...`, combined with `&&`/`||`/`!`; relative `./x`/`..`/`.` resolve
     /// against the current package). It is evaluated per package, so only
-    /// package-level matchers work — one that needs target/label info (e.g.
-    /// `label(x)` or `//pkg:name`) errors rather than silently matching nothing.
+    /// package-level matchers work. One that needs a target or a label (e.g.
+    /// `label(x)` or `//pkg:name`) is an error.
     ///
-    /// The result is a snapshot of the workspace taken once per run, and passing
-    /// it to a `target(...)` puts it in that target's def hash: adding or
-    /// removing a matched package rebuilds the target, and a package created
-    /// while the run is already going is not seen until the next one.
+    /// The result is a snapshot of the workspace, taken once per run. A package
+    /// created during a run is not seen until the next run. Passing the result to
+    /// a `target(...)` puts it in that target's def hash, so adding or removing a
+    /// matched package rebuilds the target.
     fn packages<'v>(
         eval: &mut Evaluator<'v, '_, '_>,
         matcher: &str,
@@ -2348,17 +2334,17 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
         let base = PkgBuf::from(extra.pkg);
         let m = hmodel::htquery::parse(matcher, &base)
             .map_err(|e| anyhow::anyhow!("heph.core.packages: invalid matcher `{matcher}`: {e}"))?;
-        // `.context`, not a formatted `map_err`: flattening the chain here drops
-        // the cause, so an EACCES from the walk surfaces without its
-        // "Permission denied".
+        // Use `.context` and not a formatted `map_err`, which drops the cause: an
+        // EACCES from the walk would lose its "Permission denied".
         let pkgs = (extra.list_packages)()
             .context("heph.core.packages: enumerating packages")
             .map_err(starlark::Error::new_other)?;
 
         let mut matched: Vec<&str> = Vec::new();
         for pkg in pkgs.iter() {
-            // A synthetic package-only addr (empty target name): package matchers
-            // decide Yes/No; target-level matchers return Shrug, which we reject.
+            // An addr with only a package (empty target name). A package matcher
+            // answers Yes or No. A target-level matcher returns Shrug, which is
+            // rejected.
             let addr = htaddr::Addr::new(
                 PkgBuf::from(pkg.as_str()),
                 String::new(),
@@ -2378,36 +2364,34 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
             }
         }
 
-        // `pkgs` arrives sorted (see `PackageList`), so `matched` is too — and the
-        // order this returns lands in the calling target's def hash.
+        // `pkgs` is sorted (see `PackageList`), so `matched` is sorted too. This
+        // matters because the order reaches the def hash of the calling target.
         let heap = eval.heap();
         Ok(heap.alloc(AllocList(matched.iter().map(|p| heap.alloc(*p)))))
     }
 }
 
-/// `heph.core`'s host numbers, which a BUILD file sees and a plugin does not
-/// (D29): a shared function writing one into a command would give every
+/// The host numbers of `heph.core`. A BUILD file sees them, but a Starlark plugin
+/// does not: a shared function that writes one into a command would give every
 /// machine different keys.
 #[starlark_module]
 fn heph_core_host_numbers(builder: &mut GlobalsBuilder) {
-    /// The number of CPUs available to the process, falling back to 1 when the
-    /// host count can't be determined.
+    /// The number of CPUs available to the process, or 1 when the host does not
+    /// report it.
     fn num_cpu() -> starlark::Result<i32> {
         let n = hcore::sysres::host_cpus();
-        // `host_cpus` returns a `usize`; clamp into Starlark's `i32`
-        // so an implausibly large host count can't overflow.
         Ok(i32::try_from(n).unwrap_or(i32::MAX))
     }
 
-    /// One pool's host capacity as the engine reads it: `resource("cpu")` is
-    /// the CPUs this process may use, a float in cores (the engine's default
-    /// parallelism); `resource("memory")` the memory it may use, an int in
+    /// The host capacity of one pool, as the engine reads it. `resource("cpu")`
+    /// is the CPUs this process may use, a float in cores (the engine's default
+    /// parallelism). `resource("memory")` is the memory it may use, an int in
     /// bytes (the cgroup limit on Linux when one is set, else physical memory).
-    /// The host's numbers, not this run's: `-j` and `--resource` leave them
-    /// alone. A custom pool has no host value, so any other name is an error.
+    /// These are the numbers of the host, so `-j` and `--resource` do not change
+    /// them. A custom pool has no host value, so any other name is an error.
     ///
-    /// Meant for `resources = {"cpu": heph.core.resource("cpu")}` (one target
-    /// at the machine's full width) or a fraction of it: `resources` stays out
+    /// Use it for `resources = {"cpu": heph.core.resource("cpu")}` (one target
+    /// that takes the whole machine) or a fraction of it: `resources` stays out
     /// of every def hash. Any other use (an `env` value, an argument, a file's
     /// contents) puts a per-machine number into driver config and so into the
     /// def hash of every consumer, and `heph validate` cannot catch it.
@@ -2423,39 +2407,32 @@ fn heph_core_host_numbers(builder: &mut GlobalsBuilder) {
     }
 }
 
-/// Concurrent whole-package Starlark evaluations.
+/// Limits how many packages Starlark evaluates at the same time.
 ///
-/// [`hcore::blocking`] is `2 * cores` run slots behind one FIFO semaphore,
-/// shared by four classes of work with no reserve between them:
-/// sub-millisecond manifest reads, tar-and-copy into the cache, gzip (already
-/// self-capped at the core count by the remote cache's `CODEC_SLOTS`) — and
-/// this, the single heaviest synchronous unit in a build, at hundreds of
-/// milliseconds per package.
+/// [`hcore::blocking`] has `2 * cores` run slots behind one FIFO semaphore. Four
+/// kinds of work share them, and none has slots reserved: manifest reads (under a
+/// millisecond), tar-and-copy into the cache, gzip (which the remote cache's
+/// `CODEC_SLOTS` limits to the core count), and package evaluation. A package
+/// evaluation is the longest of them, at hundreds of milliseconds. Without a
+/// limit, evaluations could fill every slot, and the short jobs would wait behind
+/// a queue of long ones.
 ///
-/// The slots are arrival-fair and work-conserving, so an unbounded fan-out of
-/// package evaluations does not *starve* the short jobs, it puts them behind a
-/// queue of long ones. `run_pkg` is the only class that can occupy every slot
-/// for that long, and it was the only one not bounded.
-///
-/// The core count, for the same reason `CODEC_SLOTS` uses it: the work is
-/// CPU-bound, so more concurrent evaluations than cores buys nothing, and half
-/// the slots stay free for the short jobs that were queueing behind them. It is
-/// a cap on this class, not a reserve for the others — with gzip also at its own
-/// core-count cap, a build that peaks on both at once can still fill the slots.
-/// Guaranteeing a reserve is a change to `hcore::blocking` itself.
+/// The limit is the core count, as for `CODEC_SLOTS`. The work is CPU-bound, so
+/// more evaluations than cores gain nothing, and half the slots stay free for
+/// other work. This limits package evaluation only and reserves nothing for the
+/// others: when gzip is also at its limit, the two together can still fill the
+/// slots. A reserve would need a change to `hcore::blocking` itself.
 static PKG_EVAL_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| {
         let slots = pkg_eval_slots();
-        // `LoadRegistry`'s cross-chain claim parks its blocking job on a condvar
-        // while the claim's holder evaluates inside a blocking job of its own.
-        // That is deadlock-free only while every holder can actually be running —
-        // i.e. while the number of concurrent evaluations stays strictly below
-        // `hcore::blocking`'s concurrency limit, so a claim holder can always
-        // take a run slot. (Thread supply is not the binding resource anymore —
-        // tokio's blocking pool is capped at `8 * cores + 64` — the run slots
-        // are.) The two constants live in different crates and nothing ties
-        // their formulas together, so enforce the invariant where the slots are
-        // minted.
+        // In `LoadRegistry`, a blocking job that needs a file another load chain
+        // has claimed waits on a condvar. The holder of the claim evaluates in a
+        // blocking job of its own. This cannot deadlock only if every holder can
+        // run. So the number of concurrent evaluations must stay strictly below
+        // the concurrency limit of `hcore::blocking`, and a holder can always take
+        // a run slot. The run slots are the limit here, not the threads: tokio's
+        // blocking pool allows `8 * cores + 64`. The two limits are computed in
+        // different crates, so check them here, where the slots are created.
         assert!(
             slots < hcore::blocking::concurrency_limit(),
             "PKG_EVAL_SLOTS ({slots}) must stay strictly below \
@@ -2475,23 +2452,22 @@ fn pkg_eval_slots() -> usize {
 /// One package evaluation, as `Provider::pkg_cache` keeps it.
 #[derive(Clone)]
 pub(crate) enum PkgEval {
-    /// Kept for the provider's life (see `pkg_cache`).
+    /// Kept for the life of the provider (see `pkg_cache`).
     Evaluated(Arc<RunResult>),
-    /// Kept only for the request that saw it (#703): the BUILD file is broken
-    /// *now*, and the user is about to fix it. A long-lived engine (the
-    /// BUILD-file LSP, a watch loop) that kept the failure would answer every
-    /// later request with the old error. Within the request it stays, so a
-    /// broken package is evaluated once per request rather than once per
-    /// lookup.
+    /// Kept only for the request that saw it, because the user can fix the BUILD
+    /// file before the next request. If a long-lived engine (the BUILD-file LSP, a
+    /// watch loop) kept the failure, it would answer every later request with the
+    /// old error. Within the request it stays, so a broken package is evaluated
+    /// once per request and not once per lookup.
+    /// See <https://github.com/hephbuild/heph/issues/703>.
     ///
-    /// What holds is weaker than "one answer per request": a request that
-    /// joined another's in-flight evaluation, or raced one that re-evaluated,
-    /// can see the package fail and then succeed — never succeed and then
-    /// fail, because only `Failed` is ever evicted. That is safe only because
-    /// a failed package never reaches a key: the engine's `states_under`,
-    /// `states_at` and query are all-or-nothing, any probe error failing the
-    /// call. A path that tolerated a failed package could hash two views of it
-    /// in one request.
+    /// One request can still get two answers. When it joins the evaluation of
+    /// another request, or races with a request that evaluates again, it can see
+    /// the package fail and then succeed. It never sees the package succeed and
+    /// then fail, because only `Failed` is evicted. This is safe only because a
+    /// failed package never reaches a key: in the engine's `states_under`,
+    /// `states_at` and query, any probe error fails the whole call. Code that
+    /// tolerated a failed package could hash two views of it in one request.
     Failed {
         request_id: Arc<str>,
         err: Arc<anyhow::Error>,
@@ -2499,15 +2475,16 @@ pub(crate) enum PkgEval {
 }
 
 impl Provider {
-    /// Tests drive the provider without an engine, so without a request.
+    /// For tests, which drive the provider without an engine and so have no
+    /// request.
     #[cfg(test)]
     pub(crate) async fn run_pkg(&self, pkg: &str) -> anyhow::Result<Arc<RunResult>> {
         self.run_pkg_for(pkg, "test").await
     }
 
-    /// Evaluate `pkg` for the request `request_id`: the provider-lifetime
-    /// result if it evaluated, the failure if *this* request already saw one,
-    /// and otherwise a fresh evaluation (see [`PkgEval::Failed`]).
+    /// Evaluate `pkg` for the request `request_id`. Returns the kept result if the
+    /// package has evaluated, or the failure if *this* request already saw one.
+    /// Otherwise it evaluates the package again (see [`PkgEval::Failed`]).
     pub(crate) async fn run_pkg_for(
         &self,
         pkg: &str,
@@ -2522,9 +2499,9 @@ impl Provider {
                 }) if *seen == *request_id => {
                     return Err(unwrap_arc_err(err));
                 }
-                // Another request's failure: evict exactly that entry (a
-                // concurrent request may already have replaced it) and
-                // evaluate again below.
+                // The failure of another request. Evict exactly that entry,
+                // because a concurrent request may already have replaced it,
+                // and evaluate again below.
                 Ok(PkgEval::Failed { err: stale, .. }) => self.pkg_cache.evict_if(
                     pkg,
                     |v| matches!(v, Ok(PkgEval::Failed { err, .. }) if Arc::ptr_eq(err, &stale)),
@@ -2534,30 +2511,28 @@ impl Provider {
         }
         match self.eval_pkg(pkg, request_id).await? {
             PkgEval::Evaluated(res) => Ok(res),
-            // Possibly another request's, when this call joined its in-flight
-            // evaluation — which may have read the file before this request
-            // began. Shared all the same, as a success is: re-evaluating would
-            // cost a second evaluation to close a window that only an edit
-            // landing mid-evaluation opens, and the next request closes it.
+            // This can be the failure of another request, when this call joined
+            // its evaluation. That evaluation may have read the file before this
+            // request began. Return it anyway, as for a success: it is stale only
+            // when the file changes during the evaluation, and the next request
+            // evaluates again.
             PkgEval::Failed { err, .. } => Err(unwrap_arc_err(err)),
         }
     }
 
-    /// The miss path of [`Self::run_pkg_for`]: everything here exists only to
-    /// build the closure `once` runs — a `PathBuf` clone, a full clone of the
-    /// function registry, five `Arc` bumps and a `String` — so a completed
-    /// entry is answered by the caller's `peek` before any of it is paid.
+    /// The miss path of [`Self::run_pkg_for`]. The code before `once` only builds
+    /// the closure that `once` runs: a `PathBuf` clone, a full clone of the
+    /// function registry, `Arc` clones and a `String`. The caller's `peek` answers
+    /// a completed entry first, so a hit pays for none of it.
     ///
-    /// That is not a marginal saving, because the call rate is not bounded by
-    /// the number of packages. `probe` calls this for every package whose
-    /// `provider_state` ancestry is consulted, and each top-level target with a
-    /// `codegen = in_place` output re-runs its whole resolution under a *fresh*
-    /// `RequestState` whose probe memo starts empty
-    /// (`Engine::new_hash_only_state`). Measured on a fully cached `run lint
-    /// //go/large/...` over 2000 Go packages: **12.27 million** calls, 11.4M of
-    /// them from `probe` — against 13 BUILD files in the tree. The evaluation
-    /// itself was already memoized; the preamble was not, and it was ~4% of
-    /// the run's CPU.
+    /// This matters because the number of calls does not depend on the number of
+    /// packages. `probe` calls [`Self::run_pkg_for`] for every package whose
+    /// `provider_state` ancestry is consulted. Each top-level target with a
+    /// `codegen = in_place` output also resolves again under a *fresh*
+    /// `RequestState`, whose probe memo is empty (`Engine::new_hash_only_state`).
+    /// A fully cached `run lint //go/large/...` over 2000 Go packages, with 13
+    /// BUILD files in the tree, made **12.27 million** calls, 11.4M of them from
+    /// `probe`. Without the `peek`, this code took about 4% of that run's CPU.
     async fn eval_pkg(&self, pkg: &str, request_id: &str) -> anyhow::Result<PkgEval> {
         let key = pkg.to_string();
         let request_id: Arc<str> = Arc::from(request_id);
@@ -2581,52 +2556,45 @@ impl Provider {
             .once(
                 key.clone(),
                 enclose!((key) move || async move {
-                    // Bound the fan-out before queueing: see `PKG_EVAL_SLOTS`.
-                    // A closed semaphore, like a panic (which `once` turns into
-                    // an `Err`), is a bug rather than a fact about the BUILD
-                    // file, so both stay a sticky outer `Err`.
-                    // Waited for here rather than inside the closure so the wait
-                    // happens in async-land, not inside a blocking job — parking
-                    // a run slot to wait for a run slot is the deadlock.
+                    // Limit the number of evaluations: see `PKG_EVAL_SLOTS`.
+                    // Wait here, in async code, and not inside the blocking job: a
+                    // job that holds a run slot while it waits for another one can
+                    // deadlock.
+                    // A closed semaphore is a bug and not a fact about the BUILD
+                    // file. So is a panic, which `once` turns into an `Err`. Both
+                    // stay in the cache as an outer `Err`.
                     let slot = PKG_EVAL_SLOTS
                         .acquire()
                         .await
                         .context("acquiring a package-evaluation slot")?;
-                    // Starlark evaluation of a whole package: the single heaviest
-                    // synchronous unit in a build, and one per package. On a runtime
-                    // worker it stops that worker polling anything at all — see
-                    // `hcore::blocking`.
+                    // The evaluation of a package is long synchronous work. On a
+                    // runtime worker, it would stop that worker from polling any
+                    // other task. See `hcore::blocking`.
                     let eval = hcore::blocking::run(move || -> anyhow::Result<Arc<RunResult>> {
-                        // The permit rides *into* the job rather than being held
-                        // across the await. `PKG_EVAL_SLOTS` is a static, so the
-                        // guard is already `'static`, and this costs nothing.
+                        // Move the permit into the job. Do not hold it across the
+                        // await: only a poll of this future would then release it,
+                        // and a future can stop being polled without being
+                        // dropped, for example in a `buffered(K)` stream whose
+                        // consumer waits.
                         //
-                        // It matters because a permit held across an await is
-                        // released only by a poll of this future — and plain
-                        // futures can stop being polled without being dropped
-                        // (a `buffered(K)` walk whose consumer parks, the shape
-                        // `Engine::query` used to have). Moved into the job's
-                        // closure, the permit has exactly two fates, neither of
-                        // which needs the caller polled: the job runs to
-                        // completion even when its awaiter is gone (detached,
-                        // `hcore::blocking::run`) and releases at job end, or
-                        // the closure is dropped un-run with the future and
-                        // releases then. This body is also a memoized *task*
-                        // (`pkg_cache` spawns it), so it is either polled by the
-                        // runtime or aborted-and-dropped — never parked forever
-                        // mid-await holding the permit.
+                        // In the closure, the permit is always released without a
+                        // poll of the caller. Either the job runs to its end, even
+                        // when nothing awaits it (`hcore::blocking::run`), or the
+                        // closure is dropped with the future before it runs. This
+                        // body is also a memoized *task* that `pkg_cache` spawns,
+                        // so the runtime polls it or drops it.
                         let _slot = slot;
                         let loader =
                             BuildFileLoader::new(root, patterns, file_cache, dir_cache, registry, kwargs, globals, walker, packages, loads);
-                        // No `pkg:` context: the engine's frames name the
+                        // Add no `pkg:` context: the engine's frames name the
                         // package, and an evaluation failure is a diagnostic
-                        // naming its file.
+                        // that names its file.
                         loader.load_pkg(&key)
                     })
                     .await;
-                    // A failed evaluation is a value of the cell, tagged with
-                    // its request, so the next request can tell it is not its
-                    // own and evaluate again (see `PkgEval::Failed`).
+                    // A failed evaluation is a value of the cell, with the ID of
+                    // its request. The next request sees that the failure is not
+                    // its own and evaluates again (see `PkgEval::Failed`).
                     Ok(match eval {
                         Ok(res) => PkgEval::Evaluated(res),
                         Err(err) => PkgEval::Failed {
@@ -2642,14 +2610,14 @@ impl Provider {
 }
 
 /// Resolves `load(...)` paths against the workspace root and recursively evaluates
-/// referenced BUILD files. Shared caches ensure a file/dir is parsed at most once
-/// even when reached via different load paths or via top-level `run_pkg`.
+/// the files they name. With the shared caches, a file or directory is parsed at
+/// most once, even when several load paths or `run_pkg` itself reach it.
 pub(crate) struct BuildFileLoader {
     root: PathBuf,
     patterns: Vec<glob::Pattern>,
     file_cache: Arc<Mutex<HashMap<PathBuf, Arc<RunResult>>>>,
     dir_cache: Arc<Mutex<HashMap<PathBuf, Arc<RunResult>>>>,
-    /// Files/dirs currently being evaluated on this call chain — guards against `load()` cycles.
+    /// The files and dirs that this call chain is evaluating. Detects `load()` cycles.
     in_flight: Mutex<HashSet<PathBuf>>,
     /// Every file and dir this evaluation read, cached or not, so a failed
     /// package can forget them (see [`Self::load_pkg`]).
@@ -2658,31 +2626,31 @@ pub(crate) struct BuildFileLoader {
     /// and to check every `heph.<plugin>.<fn>` a BUILD file names.
     registry: Arc<FunctionRegistry>,
     /// Every driver's `heph.types.<driver>.Kwargs`. Used to build `globals`, and
-    /// to check every `heph.types.<…>` a BUILD file names. Every loader sharing
-    /// one `globals` must be given the same set: the globals are built once,
-    /// from whichever loader gets there first.
+    /// to check every `heph.types.<…>` a BUILD file names. All loaders that share
+    /// one `globals` must get the same set, because the first loader that needs
+    /// the globals builds them for all.
     kwargs: Arc<crate::pluginbuildfile::types::DriverKwargs>,
-    /// Lazily-built, provider-lifetime Starlark globals (shared across loaders so
-    /// the registry-driven namespace is built at most once).
+    /// The Starlark globals, built on first use and kept for the life of the
+    /// provider. Loaders share them, so they are built at most once.
     globals: Arc<OnceLock<Globals>>,
-    /// Shared cross-run fs-walk cache. `find_build_files` lists each package dir
-    /// through it, so an unchanged dir skips the `readdir` syscall.
+    /// Cache of directory listings, shared across runs. `find_build_files` lists
+    /// each package dir through it, so an unchanged dir needs no `readdir`.
     walker: Arc<CachedWalker>,
-    /// The sorted workspace package list backing `heph.core.packages()`, bound to
-    /// the root/patterns/skip/walker it is walked from. Scoped to whatever built
-    /// it: the engine shares one per provider (a loader is built per package
-    /// evaluation, so the tree is walked once for the whole run and both the
-    /// Starlark and `Provider::list_packages` paths see one order), while the LSP
-    /// deliberately builds a fresh one per loader.
+    /// The sorted list of workspace packages that `heph.core.packages()` returns,
+    /// bound to the root, patterns, skip and walker it is walked from. The engine
+    /// shares one list per provider, although each package evaluation builds a
+    /// loader. So the tree is walked once per run, and Starlark and
+    /// `Provider::list_packages` see the same order. The LSP builds a new list
+    /// per loader.
     packages: Arc<PackageList>,
-    /// Single-flights the evaluation of a `load()`ed file across concurrent
-    /// package evaluations.
+    /// Makes concurrent package evaluations share one evaluation of a
+    /// `load()`ed file.
     loads: Arc<LoadRegistry>,
     /// This loader's identity in [`LoadRegistry`]'s wait-for graph.
     chain: u64,
-    /// Whether the evaluation is cancelled: stops a Starlark plugin's
-    /// evaluation that a function call started. Never, unless set
-    /// ([`Self::with_cancel`]).
+    /// Whether the evaluation is cancelled. It stops the evaluation of a Starlark
+    /// plugin that a function call started. The default never cancels
+    /// ([`Self::with_cancel`] sets it).
     cancel: CancelCheck,
 }
 
@@ -2719,11 +2687,10 @@ impl BuildFileLoader {
         }
     }
 
-    /// Stops a Starlark plugin's evaluation, started by a function call of
-    /// this loader's packages, once `cancel` answers true. Only tests set it
-    /// so far: a package evaluation is shared by every request that asks for
-    /// it (`run_pkg_for`'s single flight), so one request's token
-    /// must not cancel it for the others.
+    /// Stops the evaluation of a Starlark plugin, started by a function call in
+    /// this loader's packages, when `cancel` returns true. Only tests set it. All
+    /// requests for a package share one evaluation (`run_pkg_for`), so the token
+    /// of one request must not cancel it for the others.
     #[cfg(test)]
     pub(crate) fn with_cancel(mut self, cancel: CancelCheck) -> Self {
         self.cancel = cancel;
@@ -2737,26 +2704,24 @@ impl BuildFileLoader {
             .get_or_init(|| build_globals(&self.registry, &self.kwargs))
     }
 
-    /// Top-level entry: evaluate every BUILD file in `pkg`'s directory matching the
-    /// configured patterns and merge their targets/states/symbols. Returns an empty
-    /// result if the directory is missing, escapes the workspace root, or has no
-    /// matching file — this is the path used by `Provider::list`/`get`/`probe`,
-    /// where unknown packages should surface as empty/`NotFound` rather than hard
-    /// errors. Use `load_dir` directly (via the `FileLoader` impl) for the
-    /// `load(...)` path, which is strict.
+    /// Evaluate every BUILD file in `pkg`'s directory that matches the configured
+    /// patterns, and merge their targets, states and symbols. Returns an empty
+    /// result if the directory is missing, is outside the workspace root or has no
+    /// matching file. `Provider::list`/`get`/`probe` use this, and for them an
+    /// unknown package is empty or `NotFound`, not an error. A `load(...)` is
+    /// strict: it goes through the `FileLoader` impl to `load_dir`.
     ///
-    /// `pkg` reaches here from an `Addr`/`PkgBuf` that the address parser does not
-    /// itself bound to the workspace (a package segment may contain `..`), so this
-    /// is the chokepoint that keeps `root.join(pkg)` from walking outside the
-    /// workspace for a crafted address like `//../../etc:x`.
+    /// `pkg` comes from an `Addr`/`PkgBuf`. The address parser accepts a `..`
+    /// segment in a package, so this function must keep `root.join(pkg)` inside
+    /// the workspace for an address like `//../../etc:x`.
     ///
-    /// A failed package forgets every file and dir it read from `file_cache`
-    /// and `dir_cache` (#703). Each of them may have evaluated fine and still
-    /// be the cause: a target declared twice is refused only when the files
-    /// are merged, and a macro in a `load()`ed helper fails only when the
-    /// package calls it. Kept, they would hand the next evaluation the same
-    /// stale parse after the user fixed it. Packages that already evaluated
-    /// keep what they have; this only decides what the next evaluation reads.
+    /// When a package fails, `file_cache` and `dir_cache` forget every file and
+    /// dir it read. Each of them can evaluate without an error and still be the
+    /// cause: a target declared twice is refused only when the files are merged,
+    /// and a macro in a `load()`ed helper fails only when the package calls it. If
+    /// they stayed, the next evaluation would use the old parse after the user
+    /// fixed the file. Packages that already evaluated keep their results.
+    /// See <https://github.com/hephbuild/heph/issues/703>.
     pub(crate) fn load_pkg(&self, pkg: &str) -> anyhow::Result<Arc<RunResult>> {
         let res = self.load_pkg_inner(pkg);
         if res.is_err() {
@@ -2774,10 +2739,10 @@ impl BuildFileLoader {
         Ok(())
     }
 
-    /// Drop every path this evaluation read from the shared caches. Runs only
-    /// on the way out of a failure, so a poisoned lock is skipped rather than
-    /// raised: the package's own error is the one worth reporting, and a
-    /// poisoned cache fails the next evaluation anyway.
+    /// Drop every path this evaluation read from the shared caches. It runs only
+    /// after a failure, so it skips a poisoned lock and raises no error: the
+    /// user needs the package's own error, and a poisoned cache fails the next
+    /// evaluation anyway.
     fn forget_read(&self) {
         let Ok(read) = self.read.lock() else { return };
         if let Ok(mut files) = self.file_cache.lock() {
@@ -2810,8 +2775,8 @@ impl BuildFileLoader {
     /// Evaluate the package in `dir` from its BUILD `files`, as listed by
     /// [`find_build_files`] (non-empty, sorted).
     fn load_dir(&self, dir: &Path, pkg: &str, files: &[PathBuf]) -> anyhow::Result<Arc<RunResult>> {
-        // A cached dir answers without reaching `load_file`, so its files are
-        // recorded here as well as the dir.
+        // A cached dir returns before `load_file`, so record its files here
+        // together with the dir.
         self.record_read(std::iter::once(dir).chain(files.iter().map(PathBuf::as_path)))?;
         if let Some(cached) = self
             .dir_cache
@@ -2822,8 +2787,8 @@ impl BuildFileLoader {
             return Ok(cached.clone());
         }
 
-        // Cycle guard on the dir entry itself so that load("//a") -> load("//a") is caught
-        // even before we recurse into the same files.
+        // Check the dir itself for a cycle, so that load("//a") -> load("//a") is
+        // detected before the same files are evaluated again.
         {
             let mut in_flight = self
                 .in_flight
@@ -2840,8 +2805,8 @@ impl BuildFileLoader {
 
         let mut parts = Vec::with_capacity(files.len());
         for file in files {
-            // No context: a failed evaluation is a diagnostic that already
-            // names the file, workspace-relative.
+            // Add no context: a failed evaluation is a diagnostic that already
+            // names the file, relative to the workspace.
             parts.push(self.load_file(file, pkg)?);
         }
 
@@ -2865,8 +2830,8 @@ impl BuildFileLoader {
                 return Ok(cached.clone());
             }
 
-            // Own-chain cycle, checked before the cross-chain claim: this one is
-            // local knowledge and needs no shared state.
+            // Look for a cycle in this chain before the claim, because this check
+            // needs no shared state.
             {
                 let mut in_flight = self
                     .in_flight
@@ -2884,22 +2849,22 @@ impl BuildFileLoader {
             #[cfg(test)]
             self.loads.run_before_claim_hook(file_path);
 
-            // Another package may be evaluating this very file — see
-            // `LoadRegistry`. Wait for it rather than repeating the work.
+            // Another package may be evaluating this same file (see
+            // `LoadRegistry`). Wait for it and do not repeat the work.
             let _claim = match self.loads.claim(file_path, self.chain)? {
                 Claim::Owned => ClaimGuard {
                     registry: &self.loads,
                     path: file_path.to_path_buf(),
                 },
-                // The other chain finished: re-check the cache. If it *failed*,
-                // the cache is still empty and this chain takes its turn.
+                // The other chain finished, so check the cache again. If it
+                // *failed*, the cache is still empty and this chain evaluates.
                 Claim::Retry => continue,
                 Claim::Cycle => return Err(load_cycle(&self.root, file_path)),
             };
-            // Owning the path does not mean nobody evaluated it: the chain that
-            // did may have cached it and released between this chain's cache
-            // check above and its claim, leaving no holder to wait on. Its insert
-            // happens before its release, so the cache shows it now.
+            // Check the cache again after the claim. Another chain may have cached
+            // the file and released it between the cache check above and this
+            // claim, so there was no holder to wait for. It inserts before it
+            // releases, so the cache has the file here.
             if let Some(cached) = self
                 .file_cache
                 .lock()
@@ -2912,21 +2877,21 @@ impl BuildFileLoader {
 
             let result = Arc::new(eval_file(file_path, pkg, self).map_err(|e| {
                 let e = eval_diagnostic(&self.root, file_path, e);
-                // Only the innermost file is typed: a file that failed because
-                // one it loads did is not itself the broken one (its error
-                // already carries the loaded file's, under `load() at …`).
+                // Only the innermost file gets a `FileEvalFailed`. A file that
+                // failed because a file it loads failed is not the broken one.
+                // Its error already carries that of the loaded file, under
+                // `load() at …`.
                 if hcore::hmemoizer::downcast_chain_ref::<hplugin::error::FileEvalFailed>(&e)
                     .is_some()
                 {
                     return e;
                 }
-                // A file outside the workspace (a load through an absolute or
-                // external path) keeps its absolute path, deliberately: there
-                // is no root-relative name for it, and the absolute one still
-                // tells the user which file broke.
+                // A file outside the workspace has no path relative to the root.
+                // It keeps its absolute path, which still tells the user which
+                // file is broken.
                 let rel = file_path.strip_prefix(&self.root).unwrap_or(file_path);
-                // Nested: its empty frame is then dropped from `{:#}` too
-                // (`write_chain`), so the text reads as the diagnostic's.
+                // `nest` makes `{:#}` leave out the empty text of this frame too
+                // (`write_chain`), so only the text of the diagnostic shows.
                 hcore::hmemoizer::nest(e.context(hplugin::error::FileEvalFailed {
                     file: Arc::from(rel.to_string_lossy().as_ref()),
                 }))
@@ -2940,37 +2905,31 @@ impl BuildFileLoader {
     }
 }
 
-/// Single-flights the evaluation of a `load()`ed file across concurrently-evaluating
-/// packages.
+/// Makes concurrent package evaluations share one evaluation of a `load()`ed file.
 ///
-/// `file_cache` is a plain check-then-insert, so N packages that all `load()` the
-/// same shared build-file helper each evaluate it: K-fold duplicate work on exactly
-/// the file that is shared the most. Serial discovery hides this — there is only ever
-/// one package in flight — so it is a latent bug that goes live the moment
-/// discovery runs wide.
+/// `file_cache` only checks and then inserts. Without this type, N packages that
+/// `load()` the same helper at the same time would each evaluate it. Here, one
+/// chain evaluates the file and the others *wait*. Waiting can deadlock, so this
+/// type also detects cycles.
 ///
-/// It has to block rather than merely deduplicate opportunistically: the whole
-/// point is that K-1 chains *wait* instead of repeating the evaluation. And
-/// blocking is what introduces the hazard this type exists to handle.
-///
-/// **The wait-for graph.** Each evaluating chain holds the paths it is inside and
-/// blocks on at most one path held by another chain, so an edge in the wait-for
-/// graph is always a real `load()` edge. A cycle in it is therefore exactly a
-/// genuine `load()` cycle spread across two chains — which the per-loader
-/// `in_flight` set cannot see, because neither chain is cyclic on its own. Left
-/// alone that hangs; detected, it reports the same `load() cycle` error a
-/// single-chain cycle already does.
+/// **The wait-for graph.** Each evaluating chain holds the paths it is inside, and
+/// waits for at most one path that another chain holds. So an edge in the wait-for
+/// graph is always a real `load()` edge, and a cycle in it is a real `load()`
+/// cycle spread across several chains. The `in_flight` set of a loader cannot see
+/// it, because no chain has the whole cycle. Without the check, those chains would
+/// wait forever. With it, they report the same `load() cycle` error as a cycle
+/// within one chain.
 #[derive(Default)]
 pub(crate) struct LoadRegistry {
     state: Mutex<LoadRegistryState>,
     progress: std::sync::Condvar,
     next_chain: std::sync::atomic::AtomicU64,
-    /// Evaluations actually started: claims granted whose post-claim cache
-    /// check missed. The number this type exists to keep at one per file
-    /// however many packages want it.
+    /// How many evaluations started: the granted claims whose second cache check
+    /// missed. This type keeps it at one per file, however many packages load the
+    /// file.
     started: std::sync::atomic::AtomicU64,
     /// Runs once, in the chain that reaches the claim for this path, between its
-    /// cache miss and its claim: the window another chain can finish in.
+    /// cache miss and its claim. Another chain can finish at that point.
     #[cfg(test)]
     before_claim: Mutex<Option<BeforeClaimHook>>,
 }
@@ -2988,18 +2947,18 @@ struct LoadRegistryState {
 
 /// Outcome of trying to take ownership of a path's evaluation.
 enum Claim {
-    /// This chain owns it; evaluate, then `release`.
+    /// This chain owns the path. Evaluate it, then `release` it.
     Owned,
-    /// Another chain finished (or failed) it — re-check the cache and retry.
+    /// Another chain finished it or failed. Check the cache again and retry.
     Retry,
-    /// The owner is (transitively) waiting on this chain: a `load()` cycle
-    /// spread across two chains. The caller raises [`load_cycle`].
+    /// The owner waits for this chain, directly or through other chains: a
+    /// `load()` cycle spread across chains. The caller raises [`load_cycle`].
     Cycle,
 }
 
 impl LoadRegistry {
-    /// A fresh chain identity. One per [`BuildFileLoader`], which is one per
-    /// package evaluation and stays on a single thread, so a chain is exactly a
+    /// A new chain ID. There is one per [`BuildFileLoader`], so one per package
+    /// evaluation. An evaluation stays on one thread, so a chain is exactly one
     /// `load()` call stack.
     pub(crate) fn new_chain(&self) -> u64 {
         self.next_chain
@@ -3017,9 +2976,9 @@ impl LoadRegistry {
                 state.waiting.remove(&chain);
                 return Ok(Claim::Owned);
             };
-            // Follow the wait-for edges from the owner. Reaching this chain means
-            // the two are waiting on each other, which can only happen through a
-            // real `load()` cycle.
+            // Follow the wait-for edges from the owner. If they lead to this
+            // chain, the chains wait for each other, which only a real `load()`
+            // cycle can cause.
             let mut at = owner;
             loop {
                 if at == chain {
@@ -3036,9 +2995,9 @@ impl LoadRegistry {
                 .progress
                 .wait(state)
                 .map_err(|_e| anyhow::anyhow!("load registry condvar poisoned"))?;
-            // The owner is done — cached on success, absent on failure. Either
-            // way the caller re-checks the cache, so hand it back rather than
-            // silently taking over.
+            // The owner is done. The file is in the cache if it succeeded, and
+            // absent if it failed. Do not take the claim here: in both cases the
+            // caller must check the cache again.
             if !state.holder.contains_key(path) {
                 state.waiting.remove(&chain);
                 return Ok(Claim::Retry);
@@ -3046,8 +3005,8 @@ impl LoadRegistry {
         }
     }
 
-    /// Counts an evaluation the claiming chain is about to run, after its
-    /// post-claim cache check missed.
+    /// Counts an evaluation that the claiming chain is about to run, after its
+    /// second cache check missed.
     fn evaluation_started(&self) {
         self.started
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3055,15 +3014,15 @@ impl LoadRegistry {
 
     /// Evaluations started since this registry was created.
     ///
-    /// Only the single-flight tests read this; the counter itself is always
-    /// maintained so the two paths cannot drift.
+    /// Only tests read this. The counter is kept in every build, so that tests
+    /// run the same code as production.
     #[cfg(test)]
     pub(crate) fn started(&self) -> u64 {
         self.started.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Arms the hook `load_file` runs between its cache miss for `path` and its
-    /// claim on it.
+    /// Sets the hook that `load_file` runs between its cache miss for `path` and
+    /// its claim on it.
     #[cfg(test)]
     fn set_before_claim_hook(&self, path: PathBuf, hook: impl FnOnce() + Send + 'static) {
         *self.before_claim.lock().unwrap() = Some((path, Box::new(hook)));
@@ -3071,8 +3030,8 @@ impl LoadRegistry {
 
     #[cfg(test)]
     fn run_before_claim_hook(&self, path: &Path) {
-        // Taken under the lock, run outside it: the hook evaluates packages,
-        // which reach this function again.
+        // Take the hook under the lock, but run it outside the lock: the hook
+        // evaluates packages, which reach this function again.
         let hook = {
             let mut armed = self.before_claim.lock().unwrap();
             match armed.take() {
@@ -3096,8 +3055,8 @@ impl LoadRegistry {
     }
 }
 
-/// Releases a [`LoadRegistry`] claim however the evaluation ends — including a
-/// Starlark evaluation that returns `Err` partway down a `load()` chain.
+/// Releases a [`LoadRegistry`] claim however the evaluation ends, also when it
+/// returns `Err` in the middle of a `load()` chain.
 struct ClaimGuard<'a> {
     registry: &'a LoadRegistry,
     path: PathBuf,
@@ -3122,9 +3081,9 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-/// Per-eval [`FileLoader`] view that knows which package the calling BUILD file lives in,
-/// so `load("./foo.BUILD")` and `load("../other/foo.BUILD")` resolve relative to that
-/// package rather than the workspace root.
+/// The [`FileLoader`] of one evaluation. It knows the package of the calling BUILD
+/// file, so `load("./foo.BUILD")` and `load("../other/foo.BUILD")` resolve relative
+/// to that package and not to the workspace root.
 struct ScopedLoader<'a> {
     inner: &'a BuildFileLoader,
     current_pkg: &'a str,
@@ -3149,9 +3108,9 @@ impl BuildFileLoader {
     }
 }
 
-/// What one `load()` argument reads: the single source of truth for both
-/// evaluation ([`BuildFileLoader`]) and the parse-only load walk
-/// (`checks::loads`), so the two cannot disagree on which files a load names.
+/// What one `load()` argument reads. Evaluation ([`BuildFileLoader`]) and the
+/// parse-only load walk (`checks::loads`) both use it, so they agree on which
+/// files a load names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Resolved {
     /// `load("//pkg/defs.star")`: one file, evaluated in `pkg`, the
@@ -3169,11 +3128,12 @@ pub(crate) enum Resolved {
 /// Resolve the `load()` argument `path`, written in a file of `current_pkg`,
 /// to the files it reads.
 ///
-/// Owns the path rules ([`resolve_load_target`]), the file/directory decision,
-/// the BUILD-pattern listing of a directory ([`find_build_files`]), the package
-/// each resolved file is evaluated in, and the error text of each, which names
-/// paths relative to `root`. A symlinked file is followed for the decision but
-/// keeps its link path (and so the link's package).
+/// It applies the path rules ([`resolve_load_target`]) and decides between a file
+/// and a directory. It lists the BUILD files of a directory
+/// ([`find_build_files`]) and sets the package each file is evaluated in. Its
+/// errors name paths relative to `root`. It follows a symlink to decide between
+/// file and directory, but a symlinked file keeps the path of the link, and so
+/// the package of the link.
 pub(crate) fn resolve_load(
     root: &Path,
     walker: &CachedWalker,
@@ -3221,9 +3181,9 @@ pub(crate) fn resolve_load(
     }
 }
 
-/// The error for a `load()` that re-enters a file or directory still being
-/// loaded on the same chain. Evaluation and the load walk both raise it, so a
-/// cycle reads the same from either.
+/// The error for a `load()` of a file or directory that is still being loaded.
+/// Evaluation and the load walk both raise it, so both report a cycle with the
+/// same text.
 pub(crate) fn load_cycle(root: &Path, at: &Path) -> anyhow::Error {
     anyhow::anyhow!("load() cycle detected at {}", rel_display(root, at))
 }
@@ -3239,8 +3199,7 @@ pub(crate) fn rel_display(root: &Path, path: &Path) -> String {
 }
 
 /// Parse a BUILD (or `load()`ed) file in heph's dialect
-/// ([`hxstarlark_fmt::DIALECT`]). The one parse both evaluation and the load
-/// walk go through.
+/// ([`hxstarlark_fmt::DIALECT`]). Evaluation and the load walk both use it.
 pub(crate) fn parse_build_file(path: &Path) -> anyhow::Result<AstModule> {
     AstModule::parse_file(path, &hxstarlark_fmt::DIALECT).map_err(StarlarkError::into_anyhow)
 }
@@ -3256,12 +3215,12 @@ impl StarlarkError {
     }
 }
 
-/// The starlark error `e` is, when [`eval_parsed`] raised it.
+/// The starlark error inside `e`, when [`eval_parsed`] raised `e`.
 pub(crate) fn starlark_error(e: &anyhow::Error) -> Option<&starlark::Error> {
     e.downcast_ref::<StarlarkError>().map(|e| &e.0)
 }
 
-/// What `e` says, without its place and its traceback.
+/// The message of `e`, without its place and its traceback.
 pub(crate) fn error_text(e: &starlark::Error) -> String {
     match e.kind() {
         starlark::ErrorKind::Other(inner) | starlark::ErrorKind::Native(inner) => {
@@ -3289,27 +3248,27 @@ impl std::error::Error for StarlarkError {
     }
 }
 
-/// `file`'s failed evaluation as the user's [`Diagnostic`] (`Stage::Eval`):
+/// The failed evaluation of `file` as the user's [`Diagnostic`] (`Stage::Eval`):
 /// starlark's own message, at a workspace-relative `file:line:col` taken from
-/// its span, with the spanned source lines as the snippet. Starlark's own
-/// `-->`/`|` layout is not kept: the renderer frames the snippet itself.
+/// its span, with the source lines of the span as the snippet. Starlark's own
+/// `-->`/`|` layout is not kept, because the renderer frames the snippet itself.
 ///
-/// - A `load()` whose file failed carries that file's diagnostic, which is the
-///   culprit: it is returned with a `load() at <site>` line appended to its
-///   message (each load in a chain adds one, innermost first).
+/// - When a `load()`ed file failed, the error carries the diagnostic of that
+///   file. That diagnostic is returned, with a `load() at <site>` line added to
+///   its message. Each load in a chain adds one, innermost first.
 /// - An error with no span is located at `file` alone
 ///   ([`SourceLoc::file_only`]).
 /// - An error that is not starlark's (the function-reference check, a freeze)
-///   is not rewritten: a diagnostic located at `file` alone goes over it,
-///   saying only that the file did not evaluate, and the error's own frames
-///   stay under it as its causes. Any path in them is the renderer's to show
-///   workspace-relative.
+///   is not rewritten. It gets a diagnostic located at `file` alone, which says
+///   only that the file did not evaluate. The error's own frames stay under it
+///   as its causes, and the renderer makes the paths in them relative to the
+///   workspace.
 ///
-/// A file outside the workspace has no location (a location is
-/// workspace-relative by contract): its path is the diagnostic's text.
+/// A location is always relative to the workspace, so a file outside the
+/// workspace has none: the text of the diagnostic holds its path.
 ///
-/// Starlark's own error is replaced by its diagnostic: nothing below it is
-/// kept, as starlark's wrapper already hid it from a typed lookup.
+/// The diagnostic replaces starlark's own error and keeps nothing below it. A
+/// typed lookup cannot see through starlark's wrapper in any case.
 fn eval_diagnostic(root: &Path, file: &Path, e: anyhow::Error) -> anyhow::Error {
     use hplugin::diagnostic::{Diagnostic, SourceLoc, Stage, find_diagnostic};
     use starlark::ErrorKind;
@@ -3332,9 +3291,9 @@ fn eval_diagnostic(root: &Path, file: &Path, e: anyhow::Error) -> anyhow::Error 
     };
 
     // An error inside a Starlark plugin's code is located at the user's call
-    // that led into it, where a fix goes (D13); the plugin's own site, named
-    // `@<plugin>/<path>` (I7), leads the message, and the traceback keeps
-    // every frame.
+    // that led into it, because that is the code the user can fix. The message
+    // starts with the plugin's own site, named `@<plugin>/<path>`, and the
+    // traceback keeps every frame.
     let is_plugin = |s: &starlark::codemap::FileSpan| {
         crate::pluginbuildfile::scripted::is_module_name(s.filename())
     };
@@ -3372,8 +3331,9 @@ fn eval_diagnostic(root: &Path, file: &Path, e: anyhow::Error) -> anyhow::Error 
     if let Some(site) = plugin_site {
         message = format!("{site}: {message}");
     }
-    // Starlark's traceback, as it writes it, with each file workspace-relative:
-    // the calls (a macro's, a matrix cell's) that led to the error.
+    // The calls that led to the error, such as those of a macro or a matrix
+    // cell. The layout is that of starlark's traceback, with each file relative
+    // to the workspace.
     let frames = &se.call_stack().frames;
     if !frames.is_empty() {
         message.push_str("\nTraceback (most recent call last):");
@@ -3405,10 +3365,10 @@ fn eval_diagnostic(root: &Path, file: &Path, e: anyhow::Error) -> anyhow::Error 
         ),
         _ => (None, false, false),
     };
-    // A cancelled call (a plugin's evaluation, say) stays a cancellation. A
-    // plugin that did not evaluate is the plugin's failure, reported in its
-    // own words whichever BUILD file called it first, so the one record the
-    // run keeps for it reads the same every run.
+    // A cancelled call, such as the evaluation of a plugin, stays a
+    // cancellation. When a plugin does not evaluate, return the plugin's own
+    // error, whichever BUILD file called it first. The run keeps one record of
+    // it, which then has the same text in every run.
     let se = if cancelled || plugin {
         match se.into_kind() {
             ErrorKind::Other(inner) | ErrorKind::Native(inner) => return inner,
@@ -3420,10 +3380,10 @@ fn eval_diagnostic(root: &Path, file: &Path, e: anyhow::Error) -> anyhow::Error 
     if let Some(mut d) = loaded
         && let ErrorKind::Other(inner) | ErrorKind::Native(inner) = se.into_kind()
     {
-        // The load site rides in the loaded file's message, as a traceback
-        // does: a renderer prints the diagnostic alone, so a context naming
-        // the site beside it would never be shown. It goes over the loaded
-        // file's error, whose typed frames (the file that failed) stay.
+        // Put the load site in the message of the loaded file, as a traceback
+        // is. A renderer prints only the diagnostic, so it would never show a
+        // context that names the site. The new diagnostic wraps the loaded
+        // file's error, so its typed frames (the file that failed) stay.
         d.message.push_str(&format!("\nload() at {site}"));
         return inner.context(d.bounded());
     }
@@ -3434,16 +3394,16 @@ fn eval_diagnostic(root: &Path, file: &Path, e: anyhow::Error) -> anyhow::Error 
             .with_snippet(snippet),
         // No span at all: the file alone.
         None => at_file(message),
-        // Outside the workspace: the position goes in the text, since a
-        // location is workspace-relative by contract.
+        // Outside the workspace: the position goes in the text, because a
+        // location is always relative to the workspace.
         Some((Err(_), ..)) => Diagnostic::new(Stage::Eval, format!("{site}: {message}")),
     };
     anyhow::Error::new(d.bounded())
 }
 
-/// [`parse_build_file`] over source already read, named `name` in spans and
-/// errors: the lint check reads a sandbox file and names it by its
-/// workspace-relative path. Same dialect as evaluation.
+/// [`parse_build_file`] for source that is already read, named `name` in spans
+/// and errors. The lint check reads a sandbox file and names it by its
+/// workspace-relative path. The dialect is the same as for evaluation.
 pub(crate) fn parse_build_source(name: &str, src: String) -> anyhow::Result<AstModule> {
     AstModule::parse(name, src, &hxstarlark_fmt::DIALECT).map_err(starlark::Error::into_anyhow)
 }
@@ -3456,9 +3416,9 @@ pub(crate) fn parse_build_source(name: &str, src: String) -> anyhow::Result<AstM
 ///   `./rel/...`     relative to `current_pkg`'s directory
 ///   `../rel/...`    relative to `current_pkg`'s directory (walks up via `..`)
 ///
-/// Uses [`hmodel::htpkg::join_rel_checked`] — the same boundary check `fs.file`/
-/// `fs.glob` apply — so a `..`-laden path (e.g. `load("../../../../etc/hosts")`)
-/// errors instead of escaping the workspace and being parsed as Starlark.
+/// Uses [`hmodel::htpkg::join_rel_checked`], the same boundary check as `fs.file`
+/// and `fs.glob`. So a path such as `load("../../../../etc/hosts")` fails and no
+/// file outside the workspace is parsed as Starlark.
 pub(crate) fn resolve_load_target(
     root: &Path,
     current_pkg: &str,
@@ -3475,24 +3435,23 @@ pub(crate) fn resolve_load_target(
         anyhow::bail!("load() path must start with `//`, `./`, or `../`, got `{path}`");
     }
     .with_context(|| format!("resolving load() path `{path}`"))?;
-    // `join_rel_checked` preserves a trailing slash so `fs.glob` can tell a directory
-    // path from a file path; `load()` has no such distinction, and a trailing slash on
-    // a path that names a real file makes `std::fs::metadata` reject it as not-a-directory.
+    // `join_rel_checked` keeps a trailing slash, so that `fs.glob` can tell a directory
+    // path from a file path. `load()` does not need that. With a trailing slash on the
+    // path of a file, `std::fs::metadata` fails with "not a directory".
     Ok(root.join(rel_from_root.trim_end_matches('/')))
 }
 
-/// Enumerate every file in `dir` whose name matches any of `patterns`.
-/// Result is sorted for deterministic ordering across runs. Propagates IO errors,
-/// including "directory does not exist".
+/// List every file in `dir` whose name matches any of `patterns`. The result is
+/// sorted, so the order is the same in every run. Returns IO errors, including
+/// "directory does not exist".
 pub(crate) fn find_build_files(
     walker: &CachedWalker,
     dir: &Path,
     patterns: &[glob::Pattern],
 ) -> anyhow::Result<Vec<PathBuf>> {
-    // Read through the shared walker: an unchanged package dir skips `readdir`.
-    // The listing is already sorted by name, and only regular files are matched
-    // (mirroring the prior `file_type().is_file()` — a symlinked BUILD is not a
-    // build file here).
+    // Read through the shared walker: an unchanged package dir needs no `readdir`.
+    // The listing is already sorted by name. Only regular files match, so a
+    // symlinked BUILD is not a build file here.
     let listing = walker
         .read_dir(dir)
         .with_context(|| format!("reading {}", dir.display()))?;
@@ -3507,14 +3466,14 @@ pub(crate) fn find_build_files(
 
 fn eval_file(path: &Path, pkg: &str, loader: &BuildFileLoader) -> anyhow::Result<RunResult> {
     let ast = parse_build_file(path)?;
-    // Normal build path: provenance capture off (walking the call stack per
-    // target() is needless overhead unless tooling asks for it).
+    // A normal build does not capture provenance, because that walks the call
+    // stack for each target().
     eval_ast(ast, pkg, loader, false)
 }
 
-/// Parse `content` as a BUILD file named `filename` and evaluate it. Used by the
-/// LSP to evaluate in-editor (possibly unsaved) buffers; `capture_provenance` is
-/// enabled so each target records its source call sites.
+/// Parse `content` as a BUILD file named `filename` and evaluate it. The LSP uses
+/// it to evaluate editor buffers, which may be unsaved. `capture_provenance` is
+/// on, so each target records its source call sites.
 pub(crate) fn eval_source(
     filename: &str,
     content: String,
@@ -3526,9 +3485,9 @@ pub(crate) fn eval_source(
     eval_parsed(ast, pkg, loader)
 }
 
-/// [`eval_source`] over a buffer the caller has already parsed: the LSP
-/// keeps the AST for its own analysis and hands evaluation a clone, which is
-/// cheaper than lexing and parsing the buffer again.
+/// [`eval_source`] for a buffer that the caller has already parsed. The LSP keeps
+/// the AST for its own analysis and passes a clone to evaluation, which is
+/// cheaper than parsing the buffer again.
 pub(crate) fn eval_parsed(
     ast: AstModule,
     pkg: &str,
@@ -3549,14 +3508,16 @@ pub(crate) fn closest<'a>(
         .map(|(_, c)| c)
 }
 
-/// Every `heph.<plugin>.<fn>` a BUILD file names must exist. Checked against the
-/// registry before evaluation, so an unknown plugin or function fails with the
-/// file and line and what does exist — an agent recovers from the text alone,
-/// instead of reading Starlark's "object has no attribute". heph's static
-/// namespaces ([`STATIC_NAMESPACES`](hplugin::function::STATIC_NAMESPACES)) are
-/// not a plugin's: `heph.types.<alias>` and `heph.types.<driver…>.Kwargs` are
-/// checked against the aliases and `kwargs`, and `heph.core.*` is left to
-/// evaluation. A file that binds `heph` itself is left alone.
+/// Every `heph.<plugin>.<fn>` a BUILD file names must exist. This is checked
+/// against the registry before evaluation, so the error for an unknown plugin or
+/// function gives the file, the line and the names that exist. Starlark itself
+/// would only say "object has no attribute".
+///
+/// The static namespaces
+/// ([`STATIC_NAMESPACES`](hplugin::function::STATIC_NAMESPACES)) belong to no
+/// plugin. `heph.types.<alias>` and `heph.types.<driver…>.Kwargs` are checked
+/// against the aliases and `kwargs`. Evaluation checks `heph.core.*`. A file that
+/// binds `heph` itself is not checked.
 pub(crate) fn check_function_refs(
     ast: &AstModule,
     registry: &FunctionRegistry,
@@ -3569,11 +3530,12 @@ pub(crate) fn check_function_refs(
     if bound_names(ast).contains("heph") {
         return Ok(());
     }
-    // `heph.types.a.b.c` → `["a", "b", "c"]`; `None` for anything else,
-    // `heph.types` alone included. The chain is judged before anything is
-    // allocated: every `Dot` node of the file comes through here.
+    // `heph.types.a.b.c` → `["a", "b", "c"]`. `None` for anything else, and for
+    // `heph.types` alone. It checks the chain before it allocates, because every
+    // `Dot` node of the file comes through here.
     fn types_path(e: &starlark::syntax::ast::AstExpr) -> Option<Vec<&str>> {
-        // Down to the root: how deep, and the segment right after it.
+        // Go down to the root. Record the depth and the segment right after the
+        // root.
         let mut depth = 0usize;
         let mut first = None;
         let mut cur = e;
@@ -3600,7 +3562,7 @@ pub(crate) fn check_function_refs(
         segs.reverse();
         Some(segs)
     }
-    // `heph.<plugin>` → the plugin; `heph.<plugin>.<fn>` → also the function.
+    // The plugin that `heph.<plugin>` names.
     fn plugin_ref(e: &starlark::syntax::ast::AstExpr) -> Option<&str> {
         match &e.node {
             Expr::Dot(inner, plugin) => match &inner.node {
@@ -3616,8 +3578,8 @@ pub(crate) fn check_function_refs(
             if problem.is_some() {
                 return;
             }
-            // The outermost node of a `heph.types.…` chain is visited first,
-            // so the whole path is judged before any prefix of it.
+            // The outermost node of a `heph.types.…` chain is visited first, so
+            // the whole path is checked before any prefix of it.
             if let Some(path) = types_path(e) {
                 if let Some(why) = kwargs.unknown_member(&path) {
                     let at = ast.file_span(e.span);
@@ -3642,7 +3604,8 @@ pub(crate) fn check_function_refs(
                 return;
             }
             let at = ast.file_span(span);
-            // A plugin module's own handle (D37), never a BUILD file's.
+            // Only the modules of a plugin have `heph.plugin`, never a BUILD
+            // file.
             if plugin == PLUGIN_NAMESPACE {
                 problem = Some(format!(
                     "{at}: heph.{PLUGIN_NAMESPACE} is only defined inside a plugin module"
@@ -3708,9 +3671,9 @@ fn eval_ast(
     let targets = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
     let states = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
 
-    // 0.14 modules are scoped to a temp heap: eval into the module and freeze it
-    // inside the closure, returning the frozen result. The `targets`/`states`
-    // sinks are owned outside so they survive after the closure drops `extra`.
+    // A starlark module lives in a temp heap: evaluate into the module, freeze it
+    // inside the closure and return the frozen result. The `targets` and `states`
+    // sinks are owned outside, so they stay after the closure drops `extra`.
     let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
         let extra = Extra::Package(PackageEval {
             pkg,
@@ -3738,7 +3701,6 @@ fn eval_ast(
                 })
             },
             list_packages: {
-                // Owned clone so the closure outlives this borrow of `loader`.
                 let packages = Arc::clone(&loader.packages);
                 Box::new(move || packages.get())
             },
@@ -3810,9 +3772,9 @@ pub(crate) mod tests {
             named("", "d5"),
             named("é", "d6"),
         ]);
-        // A near-miss prefix is not a match, either way round.
+        // A name that is a prefix of another does not match it, and the reverse.
         assert_eq!(result.target("ab").map(|t| t.driver.as_str()), Some("d1"));
-        // A duplicate name answers with the first declared, as a scan would.
+        // For a duplicate name, the first declared target is found, as by a scan.
         assert_eq!(result.target("a").map(|t| t.driver.as_str()), Some("d3"));
         assert_eq!(result.target("b").map(|t| t.driver.as_str()), Some("d2"));
         assert_eq!(result.target("").map(|t| t.driver.as_str()), Some("d5"));
@@ -3820,7 +3782,7 @@ pub(crate) mod tests {
         for missing in ["abc", "A", "c", "aa", " a", "e"] {
             assert!(result.target(missing).is_none(), "{missing:?} matched");
         }
-        // Listing order is untouched by the index.
+        // The index does not change the listing order.
         let order: Vec<&str> = result.targets.iter().map(|t| t.driver.as_str()).collect();
         assert_eq!(order, ["d1", "d2", "d3", "d4", "d5", "d6"]);
     }
@@ -3829,8 +3791,8 @@ pub(crate) mod tests {
     fn target_lookup_on_empty_and_merged_results() {
         assert!(result_of(vec![]).target("a").is_none());
 
-        // Across a package's files, an identical repeat collapses into the
-        // earlier file's target, which keeps its position.
+        // When two files of a package declare an identical target, the target of
+        // the earlier file is kept at its position.
         let parts = [
             Arc::new(result_of(vec![named("x", "d"), named("y", "y")])),
             Arc::new(result_of(vec![named("w", "w"), named("x", "d")])),
@@ -3843,7 +3805,7 @@ pub(crate) mod tests {
         let order: Vec<&str> = merged.targets.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(order, ["x", "y", "w"]);
 
-        // A diverging one fails the package (D19).
+        // A different declaration of the same name fails the package.
         let parts = [
             Arc::new(result_of(vec![named("x", "first")])),
             Arc::new(result_of(vec![named("x", "second")])),
@@ -3869,16 +3831,17 @@ pub(crate) mod tests {
     fn builtin_call_hovers_render_real_signatures() {
         let hovers = hovers();
 
-        // With nothing selected: real args, the `**config` catch-all, and the
-        // address return — not the stock `def target(*args, **kwargs) -> None`.
+        // Without a driver, the hover shows the real args, the `**config`
+        // catch-all and the returned address. Starlark's own rendering would be
+        // `def target(*args, **kwargs) -> None`.
         let target = hovers.target(None);
         assert!(target.contains("name"), "names base arg: {target}");
         assert!(target.contains("driver"), "names driver arg: {target}");
         assert!(target.contains("**config"), "shows config kwargs: {target}");
         assert!(!target.contains("**kwargs"), "no raw kwargs: {target}");
-        // The real docstring carries through.
+        // The hover keeps the real docstring.
         assert!(target.contains("Declare a build target"), "doc: {target}");
-        // Base fields document themselves.
+        // Each base field shows its own doc.
         assert!(
             target.contains("Target name (required)."),
             "base field doc: {target}"
@@ -3913,15 +3876,15 @@ pub(crate) mod tests {
         };
         let md = hovers().target(Some(("exec", &schema)));
 
-        // The driver's fields stand in for the catch-all, in the prototype and
-        // in the parameter docs, with required-ness carried across.
+        // The driver's fields replace the catch-all in the prototype and in the
+        // parameter docs, and show whether they are required.
         assert!(!md.contains("**config"), "catch-all replaced: {md}");
         assert!(md.contains("cmd"), "prototype names the field: {md}");
         assert!(md.contains("Command line to run."), "field doc: {md}");
         assert!(md.contains("Echo the command."), "optional field doc: {md}");
         assert!(md.contains("verbose"), "optional field: {md}");
-        // A driver narrows the config keys; it never displaces `target`'s own
-        // spec-level fields. Every one of them is still there, documented.
+        // A driver only narrows the config keys. Every field of `target` itself
+        // is still there, with its doc.
         for base in target_base_fields() {
             assert!(
                 md.contains(&base.name),
@@ -3930,8 +3893,8 @@ pub(crate) mod tests {
             );
             assert!(md.contains(&base.doc), "keeps base doc {}: {md}", base.name);
         }
-        // Which half is which: the reader must be able to tell `name` (always
-        // there) from `cmd` (there because this target picked `exec`).
+        // The reader must be able to tell `name`, which is always there, from
+        // `cmd`, which is there because this target uses `exec`.
         assert!(
             md.contains("*The fields above are `target`'s own, then the `exec` driver's config.*"),
             "attributes each half of the blend: {md}"
@@ -3940,9 +3903,9 @@ pub(crate) mod tests {
 
     #[test]
     fn builtin_call_hovers_say_so_when_a_driver_takes_no_config() {
-        // A config-less driver (`DriverSchema::default()`, what several real
-        // drivers return) must read as "no keys", not as a hover that broke —
-        // and must still show `target`'s own fields.
+        // Several real drivers take no config and return
+        // `DriverSchema::default()`. The hover must say so, and must still show
+        // the fields of `target` itself.
         let md = hovers().target(Some(("bare", &DriverSchema::default())));
         assert!(!md.contains("**config"), "catch-all replaced: {md}");
         assert!(md.contains("name"), "keeps base args: {md}");
@@ -4026,7 +3989,7 @@ pub(crate) mod tests {
     #[test]
     fn approval_unknown_key_is_rejected() {
         let v = htvalue::Value::Map(HashMap::from([(
-            "requierd".to_string(), // typo must fail, not silently disable the gate
+            "requierd".to_string(), // a typo must fail, not turn the approval off
             htvalue::Value::Bool(true),
         )]));
         let err = approval_from(v).unwrap_err();
@@ -4046,17 +4009,13 @@ pub(crate) mod tests {
         assert!(approval_from(v).is_err());
     }
 
-    /// Two packages loading the same shared file at once must evaluate it once
-    /// between them.
+    /// Two packages that load the same shared file at the same time must evaluate
+    /// it only once.
     ///
-    /// `file_cache` is check-then-insert, so before this every concurrent
-    /// package re-evaluated every shared macro file — K-fold duplicate work on
-    /// precisely the file that is shared the most. Serial discovery hid it: only
-    /// one package was ever in flight.
-    ///
-    /// Counted at the registry, because the evaluation count is the whole claim
-    /// — `file_cache` holds every file the run touched, so its size says nothing
-    /// about how many times any one of them was evaluated.
+    /// `file_cache` only checks and then inserts. Without [`LoadRegistry`], every
+    /// concurrent package would evaluate every shared macro file again. The test
+    /// counts evaluations at the registry, because the size of `file_cache` does
+    /// not show how many times a file was evaluated.
     #[test]
     fn concurrent_packages_evaluate_a_shared_load_once() {
         let dir = tempdir().unwrap();
@@ -4102,9 +4061,9 @@ pub(crate) mod tests {
                 .contains_key(&root.join("shared.BUILD")),
             "the shared file must be cached",
         );
-        // Three files exist — `a/BUILD`, `b/BUILD`, `shared.BUILD` — so three
-        // evaluations is one apiece. Four would be the shared file evaluated
-        // twice, which is the defect.
+        // There are three files: `a/BUILD`, `b/BUILD` and `shared.BUILD`. Three
+        // evaluations means one for each. Four means that the shared file was
+        // evaluated twice.
         assert_eq!(
             provider.loads.started(),
             3,
@@ -4112,16 +4071,17 @@ pub(crate) mod tests {
         );
     }
 
-    /// A shared file evaluated and released by another chain between this
-    /// chain's cache miss and its claim must not be evaluated again.
+    /// Another chain can evaluate and release a shared file between this chain's
+    /// cache miss and its claim. The file must not be evaluated again.
     ///
-    /// The claim finds no holder — the other chain is gone — so it is granted,
-    /// and before the post-claim cache check the file was evaluated a second
-    /// time: wasted work, and two packages seeing two snapshots of it if it
-    /// changed in between. `concurrent_packages_evaluate_a_shared_load_once`
-    /// cannot see it, because its slow shared file keeps the window shut; a
-    /// trivial one hit it under load on CI. The hook runs package `b` to
-    /// completion inside package `a`'s window, so this is deterministic.
+    /// The claim is granted, because the other chain is gone and nothing holds the
+    /// file. Without a second cache check after the claim, the file is evaluated
+    /// twice. If it changed in between, two packages see two versions of it.
+    ///
+    /// `concurrent_packages_evaluate_a_shared_load_once` does not cover this,
+    /// because its shared file is slow. Here a hook runs package `b` to its end
+    /// between the cache miss and the claim of package `a`, so the test does not
+    /// depend on timing.
     #[test]
     fn a_shared_load_finished_between_miss_and_claim_is_not_evaluated_again() {
         let dir = tempdir().unwrap();
@@ -4144,8 +4104,8 @@ pub(crate) mod tests {
             ..Provider::default()
         });
 
-        // `a` misses the cache for the shared file; before it claims, `b`
-        // evaluates it, caches it and releases it.
+        // `a` misses the cache for the shared file. Before `a` claims the file,
+        // `b` evaluates it, caches it and releases it.
         provider.loads.set_before_claim_hook(
             shared.clone(),
             enclose!((provider) move || {
@@ -4154,8 +4114,8 @@ pub(crate) mod tests {
         );
         run_pkg_blocking(&provider, "a").expect("evaluate package a");
 
-        // `a/BUILD`, `b/BUILD` and `shared.BUILD` once each. Four is the shared
-        // file evaluated by both packages.
+        // `a/BUILD`, `b/BUILD` and `shared.BUILD`, once each. Four means that
+        // both packages evaluated the shared file.
         assert_eq!(
             provider.loads.started(),
             3,
@@ -4165,10 +4125,10 @@ pub(crate) mod tests {
 
     /// A `load()` cycle split across two chains must still report a cycle.
     ///
-    /// Neither chain is cyclic on its own, so the per-loader `in_flight` set
-    /// cannot see it: `a.BUILD` loads `b.BUILD` and `b.BUILD` loads `a.BUILD`, with one
-    /// chain starting at each. Without the wait-for graph check the two block on
-    /// each other forever — a hang where the serial code reported an error.
+    /// `a.BUILD` loads `b.BUILD` and `b.BUILD` loads `a.BUILD`, with one chain
+    /// starting at each. Neither chain has the whole cycle, so the `in_flight` set
+    /// of a loader cannot see it. Without the check of the wait-for graph, the two
+    /// chains wait for each other forever.
     #[test]
     fn a_load_cycle_across_two_chains_reports_a_cycle_rather_than_hanging() {
         let dir = tempdir().unwrap();
@@ -4198,13 +4158,13 @@ pub(crate) mod tests {
         std::thread::scope(|s| {
             for pkg in ["pa", "pb"] {
                 s.spawn(enclose!((provider, tx) move || {
-                    // The receiver outlives the scope, so a send error is
-                    // impossible; ignore it rather than panicking in a thread.
+                    // The receiver outlives the scope, so the send cannot fail.
+                    // Ignore the result, so that the thread never panics.
                     let _sent = tx.send(run_pkg_blocking(&provider, pkg).is_err());
                 }));
             }
             drop(tx);
-            // Both must answer; a hang here is the bug.
+            // Both must answer. A timeout here means that they deadlocked.
             for _ in 0..2 {
                 let errored = rx
                     .recv_timeout(std::time::Duration::from_secs(60))
@@ -4226,8 +4186,8 @@ pub(crate) mod tests {
             provider.globals.clone(),
             provider.walker.clone(),
             provider.packages(),
-            // The provider's own registry, not a fresh one: two concurrent
-            // `run_pkg` calls share it, and that sharing is the point.
+            // Use the provider's own registry and not a new one, because two
+            // concurrent `run_pkg` calls share it.
             provider.loads.clone(),
         );
         loader.load_pkg(pkg)
@@ -4242,13 +4202,18 @@ pub(crate) mod tests {
         }
     }
 
-    /// #703, at the provider: the request that saw a package fail keeps that
-    /// failure (one evaluation per request, not per lookup), and another
-    /// request evaluates the package again. Each case breaks `p` a different
-    /// way, each one a stage where the cause could outlive the failure in a
-    /// provider-lifetime cache: an evaluation error (never cached), a merge
-    /// error after every file evaluated (each file cached), and a macro in a
-    /// `load()`ed helper that evaluated fine (the helper cached).
+    /// The request that saw a package fail keeps that failure, so it evaluates the
+    /// package once and not once per lookup. Another request evaluates the package
+    /// again. Without this, a long-lived engine reports the old error after the
+    /// user fixed the file.
+    ///
+    /// Each case breaks `p` at a different stage, because the caches of the
+    /// provider could keep the cause:
+    /// - an evaluation error: the file is never cached;
+    /// - a merge error after every file evaluated: each file is cached;
+    /// - a macro in a `load()`ed helper that evaluated: the helper is cached.
+    ///
+    /// See <https://github.com/hephbuild/heph/issues/703>.
     #[tokio::test]
     async fn a_failed_package_is_kept_for_its_request_and_evaluated_again_by_the_next() {
         let fixed = r#"target(name = "t", driver = "d")"#;
@@ -4301,8 +4266,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A package that evaluated is kept for the provider's life, whatever the
-    /// request: only a failure is scoped to one.
+    /// A package that evaluated is kept for the life of the provider and shared by
+    /// all requests. Only a failure belongs to one request.
     #[tokio::test]
     async fn an_evaluated_package_is_shared_across_requests() {
         let dir = tempdir().unwrap();
@@ -4316,8 +4281,8 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&first, &second), "one evaluation serves both");
     }
 
-    /// Registry exposing the real `fs` plugin functions, so `heph.fs.glob` works
-    /// in these unit tests (which run the buildfile provider without an engine).
+    /// A registry with the real `fs` plugin functions, so `heph.fs.glob` works in
+    /// these unit tests, which run the buildfile provider without an engine.
     fn fs_registry() -> Arc<FunctionRegistry> {
         let mut reg = FunctionRegistry::default();
         reg.insert(
@@ -4389,9 +4354,9 @@ pub(crate) mod tests {
 
     #[test]
     fn test_provenance_captures_macro_and_target_call_sites() {
-        // A user macro that emits two targets, plus one direct target(). Each
-        // produced target must record the chain of call sites that led to it:
-        // the inner target() call and (for the macro ones) the macro call site.
+        // A user macro declares two targets, and the file declares one directly.
+        // Each target must record the call sites that led to it: the inner
+        // target() call and, for the macro's targets, the macro call site.
         let tmp = tempdir().unwrap();
         let loader = source_loader(tmp.path().to_path_buf());
         let content = r#"
@@ -4412,7 +4377,7 @@ target(name = "direct", driver = "exec")
             .collect();
         assert_eq!(by_name.len(), 3);
 
-        // Each target carries at least one provenance frame, all pointing at this BUILD.
+        // Each target has at least one provenance frame, and all of them name this BUILD.
         for t in &result.targets {
             assert!(
                 !t.provenance.is_empty(),
@@ -4422,8 +4387,8 @@ target(name = "direct", driver = "exec")
             assert!(t.provenance.iter().all(|f| f.file == "BUILD"));
         }
 
-        // The macro-produced targets carry a frame inside `my_macro` (the target()
-        // call) AND a frame at module level (the `my_macro("m")` call site, line 6).
+        // The macro's targets have a frame inside `my_macro` (the target() call) and
+        // a frame at module level (the `my_macro("m")` call site, line 6).
         let m_a = by_name["m_a"];
         assert!(
             m_a.provenance.iter().any(|f| f.fn_name == "my_macro"),
@@ -4445,7 +4410,8 @@ target(name = "direct", driver = "exec")
 
     #[test]
     fn test_provenance_off_on_normal_eval() {
-        // eval_file (normal build path) must not pay for provenance capture.
+        // `eval_file`, the path of a normal build, must not pay for provenance
+        // capture.
         let tmp = tempdir().unwrap();
         let pkg_dir = tmp.path().join("p");
         fs::create_dir_all(&pkg_dir).unwrap();
@@ -4492,9 +4458,8 @@ target(name = f"{xs[0]}_{len(xs)}_{{lit}}", driver = "exec")
 
     #[test]
     fn find_build_files_through_enabled_walker_finds_build() {
-        // `find_build_files` now lists each package dir through the shared
-        // CachedWalker. With a real (enabled) walker backing it, package
-        // discovery must still find the BUILD file and evaluate its targets.
+        // `find_build_files` lists each package directory through the shared
+        // `CachedWalker`. This test gives it a walker with its cache enabled.
         let tmp = tempdir().unwrap();
         let dbdir = tempdir().unwrap();
         let pkg = "p";
@@ -4513,8 +4478,9 @@ target(name = f"{xs[0]}_{len(xs)}_{{lit}}", driver = "exec")
         assert_eq!(result.targets[0].name, "t");
     }
 
-    /// A label outside `[A-Za-z0-9_-]+` fails at declaration, naming the
-    /// target — not silently becoming a tag `label(...)` can never select.
+    /// A label outside `[A-Za-z0-9_-]+` fails at declaration, and the error names
+    /// the target. Without this, the target gets a label that `label(...)` can
+    /// never select.
     #[test]
     fn label_outside_the_grammar_fails_the_package() {
         for bad in [
@@ -4644,7 +4610,7 @@ target(
             root: tmp_dir.path().to_path_buf(),
             ..Provider::default()
         };
-        // Wire the fs provider's functions so `heph.fs.glob` resolves in tests.
+        // The functions of the fs plugin, so that `heph.fs.glob` resolves in tests.
         p.functions = FunctionSource::Fixed(fs_registry());
         p
     }
@@ -4666,12 +4632,11 @@ target(
 
     #[test]
     fn starlark_eval_error_surfaces_location_and_cause() {
-        // A Starlark evaluation error must convert (via into_anyhow) into an
-        // error whose chain names the offending symbol and the BUILD file.
+        // The error chain of a Starlark evaluation error must name the symbol
+        // that caused it.
         let tmp_dir = tempdir().unwrap();
         let pkg = tmp_dir.path().join("p");
         fs::create_dir_all(&pkg).unwrap();
-        // Reference to an undefined symbol → eval error.
         fs::write(pkg.join("BUILD"), "X = undefined_symbol\n").unwrap();
         let provider = make_provider(&tmp_dir);
         let err = run_pkg_blocking(&provider, "p").unwrap_err();
@@ -4683,10 +4648,10 @@ target(
         );
     }
 
-    /// D2 / F2: a BUILD file that does not evaluate fails with one `Eval`
-    /// diagnostic at a workspace-relative `file:line:col`, carrying starlark's
-    /// message once, the spanned line as its snippet, and none of the old
-    /// `pkg:` / `file:` / `evaluating` frames or the absolute path.
+    /// A BUILD file that does not evaluate fails with one `Eval` diagnostic at a
+    /// workspace-relative `file:line:col`. It holds starlark's message once, and
+    /// the line of the span as its snippet. The error has no `pkg:`, `file:` or
+    /// `evaluating` frame, and no absolute path.
     #[test]
     fn eval_error_is_a_diagnostic_at_a_workspace_relative_location() {
         use hplugin::diagnostic::{Stage, find_diagnostic};
@@ -4721,8 +4686,8 @@ target(
         assert!(chain.starts_with("p/BUILD:2:5: "), "{chain}");
     }
 
-    /// A `load()` of a file that does not evaluate is blamed on that file: the
-    /// loaded file's diagnostic is the one found, not the load statement's.
+    /// When a loaded file does not evaluate, the diagnostic is at the error in that
+    /// file, and not at the `load()` statement.
     #[test]
     fn failed_load_is_a_diagnostic_in_the_loaded_file() {
         use hplugin::diagnostic::find_diagnostic;
@@ -4742,8 +4707,8 @@ target(
             hplugin::diagnostic::SourceLoc::checked("defs.BUILD".into(), 2, 5).expect("relative")
         );
         assert!(d.message.contains("nope"), "{}", d.message);
-        // The load site rides in the diagnostic, which a renderer prints
-        // alone: a context beside it would be lost.
+        // The load site is in the message of the diagnostic. A renderer prints
+        // only the diagnostic, so an anyhow context around it would be lost.
         let last = d.message.lines().last().unwrap_or_default();
         assert!(last.starts_with("load() at p/BUILD:1:"), "{}", d.message);
         assert_eq!(
@@ -4787,16 +4752,15 @@ target(
         assert!(sites[1].starts_with("load() at p/BUILD:1:"), "{sites:?}");
     }
 
-    /// The four other branches of `eval_diagnostic`, each to one `Eval`
-    /// diagnostic with no absolute path.
+    /// Asserts that the error chain does not hold the absolute path `root`.
     fn assert_no_abs(err: &anyhow::Error, root: &Path) {
         let chain = format!("{err:#}");
         let abs = root.display().to_string();
         assert!(!chain.contains(abs.as_str()), "{chain}");
     }
 
-    /// A `def` called from BUILD fails: the message carries starlark's
-    /// traceback, each frame's file workspace-relative.
+    /// When a `def` called from a BUILD file fails, the message holds starlark's
+    /// traceback. The file of each frame is workspace-relative.
     #[test]
     fn eval_error_in_a_called_def_carries_a_relative_traceback() {
         use hplugin::diagnostic::{Stage, find_diagnostic};
@@ -4827,8 +4791,8 @@ target(
         assert_no_abs(&err, tmp_dir.path());
     }
 
-    /// An error with no span (a BUILD file that is not UTF-8 fails to read)
-    /// is located at the file alone, starlark's message its own.
+    /// An error with no span is located at the file alone, and its message does
+    /// not repeat the file. A BUILD file that is not UTF-8 gives such an error.
     #[test]
     fn eval_error_without_a_span_is_located_at_the_file() {
         use hplugin::diagnostic::{SourceLoc, Stage, find_diagnostic};
@@ -4850,10 +4814,11 @@ target(
         assert_no_abs(&err, tmp_dir.path());
     }
 
-    /// An error that is not starlark's (the function-reference check): a
-    /// diagnostic located at the file alone, with a message of its own, over
-    /// the error, whose frames stay under it whole. Nothing in them is cut or
-    /// rewritten: an absolute path is the renderer's to show relative.
+    /// An error that does not come from starlark, such as one of the check of
+    /// function references, gets a diagnostic located at the file alone. The
+    /// diagnostic has its own message, and all frames of the error stay under it.
+    /// Nothing in them is cut or rewritten: the renderer is what makes an
+    /// absolute path relative.
     #[test]
     fn eval_error_from_outside_starlark_keeps_its_frames_under_the_file() {
         use hplugin::diagnostic::{Diagnostic, SourceLoc, Stage, find_diagnostic};
@@ -4887,8 +4852,9 @@ target(
         );
     }
 
-    /// A plugin that is loaded without its functions is configured, so the
-    /// error is why, and not that its entry is missing.
+    /// A plugin that is loaded without its functions is still configured. So the
+    /// error gives the reason they are left out, and does not say that the plugin
+    /// is missing.
     #[test]
     fn a_function_that_is_left_out_says_why() {
         let tmp_dir = tempdir().unwrap();
@@ -4905,8 +4871,8 @@ target(
         assert!(!err.contains("no plugin named"), "{err}");
     }
 
-    /// A span in a file outside the workspace: no location (a location is
-    /// workspace-relative by contract), the position in the text.
+    /// A location is always workspace-relative. So an error in a file outside the
+    /// workspace has no location, and its message starts with the position.
     #[test]
     fn eval_error_outside_the_workspace_has_its_site_in_the_text() {
         use hplugin::diagnostic::{Stage, find_diagnostic};
@@ -4946,9 +4912,9 @@ target(
         assert!(!d.message.contains("-->"), "{}", d.message);
     }
 
-    /// `transitive_ty` lists exactly `SANDBOX_KEYS`, and every listed key reaches
-    /// a parser branch: a map holding all of them, each with a value its schema
-    /// type takes, parses. A near-miss key is refused.
+    /// `transitive_ty` lists exactly `SANDBOX_KEYS`, and the parser handles every
+    /// listed key: a map with all of them, each with a value of its schema type,
+    /// parses. A key that is almost right is refused.
     #[test]
     fn transitive_schema_lists_exactly_the_keys_sandbox_from_accepts() {
         let ParamType::Struct(fields) = transitive_ty() else {
@@ -4999,8 +4965,7 @@ target(
     #[test]
     fn test_sandbox_null_transitive() {
         let sandbox = run_transitive(r#"target(name="t", driver="d", transitive=None)"#);
-        // None is not a valid starlark value here; expect error or default
-        // starlark doesn't have None by default in our globals, so this should error
+        // `None` counts as `transitive` left out. The test accepts an error too.
         assert!(sandbox.is_err() || sandbox.unwrap().empty());
     }
 
@@ -5045,20 +5010,17 @@ target(
             .collect();
         assert!(names.contains(&"a"));
         assert!(names.contains(&"b"));
-        // Each dep in the group gets its own id. The id names the per-input list
-        // file the exec driver reads back to build `$SRC_<group>`, and that
-        // lookup takes the *first* input with a matching id — so two deps
-        // sharing one id makes both answer with the same (shared) list file and
-        // every path lands in `$SRC_G` twice.
+        // An id is unique in its sandbox, so two deps of one group do not share
+        // one.
         let ids: Vec<&str> = sandbox.deps.iter().map(|d| d.id.as_str()).collect();
         assert_eq!(ids, vec!["dep|g|0", "dep|g|1"], "ids must be per-dep");
     }
 
-    /// `deps`/`tools` parse into a `HashMap` whose iteration order is randomized
-    /// per instance, so an id derived from that order differs between two parses
-    /// of the same BUILD file — and every id reaches a dependent's def hash
-    /// through `Input::origin_id`. Two groups are enough to fire it; one is
-    /// always index 0, which is why the single-group fixtures above never did.
+    /// `deps` and `tools` parse into a `HashMap`, whose iteration order is random
+    /// for each instance. An id that came from that order would differ between two
+    /// parses of the same BUILD file. The check for duplicate targets compares the
+    /// ids, so it would then refuse two identical declarations. The test needs
+    /// several groups, because one group has only one order.
     #[test]
     fn test_sandbox_ids_stable_across_group_order() {
         let content = r#"
@@ -5073,8 +5035,8 @@ target(
     },
 )
 "#;
-        // Keyed by ref so the comparison is order-independent: what must be
-        // stable is the id each dep gets, not the order they were pushed in.
+        // Sorted by ref, because this test is about the id that each dep gets and
+        // not about the order of the deps.
         let ids = |sb: &Sandbox| -> Vec<(String, String)> {
             let mut v: Vec<(String, String)> = sb
                 .deps()
@@ -5190,18 +5152,15 @@ target(
         assert!(run_transitive(content).is_err());
     }
 
-    /// Whole-package Starlark evaluation is the heaviest synchronous unit in a
-    /// build and it shares one unbounded FIFO with sub-millisecond manifest
-    /// reads. Fanned out without a cap it fills every thread of
-    /// `hcore::blocking` with hundreds-of-milliseconds jobs, and the short work
-    /// queued behind them — the pool is arrival-fair, so this is head-of-line
-    /// latency rather than starvation.
+    /// The evaluation of a package takes hundreds of milliseconds. It shares the
+    /// FIFO queue of `hcore::blocking` with manifest reads, which take less than
+    /// one. Without a limit, evaluations fill every run slot, and the short jobs
+    /// wait behind them. They wait longer but still run, because the queue serves
+    /// jobs in the order they arrive.
     ///
-    /// Asserted by holding every slot: an evaluation must wait for one, so it
-    /// cannot be reaching the pool while the cap is exhausted.
-    ///
-    /// Note it borrows a process-wide semaphore, so it briefly delays any other
-    /// test in this binary that evaluates a package.
+    /// The test holds every evaluation slot, and an evaluation must then wait.
+    /// The semaphore belongs to the whole process, so this briefly delays any
+    /// other test in the same process that evaluates a package.
     #[tokio::test]
     async fn package_evaluation_waits_for_a_slot() {
         let tmp_dir = tempdir().unwrap();
@@ -5242,14 +5201,14 @@ target(
         assert_eq!(result.targets.len(), 1);
     }
 
-    /// `LoadRegistry::claim` parks its blocking job on a condvar until the
-    /// claim's holder — another evaluation, in another blocking job — finishes
-    /// the file. Every holder must therefore be able to run, which requires
-    /// strictly fewer concurrent evaluations than `hcore::blocking` run slots.
-    /// The formulas live in different crates (`pkg_eval_slots` here,
-    /// `concurrency_limit` in `hcore`), so pin the inequality; the
-    /// `PKG_EVAL_SLOTS` initializer asserts it at runtime for non-test
-    /// binaries.
+    /// `LoadRegistry::claim` blocks its job on a condvar until the holder of the
+    /// claim finishes the file. The holder is another evaluation, in another
+    /// blocking job. Every holder must be able to run, so there must be strictly
+    /// fewer concurrent evaluations than run slots of `hcore::blocking`.
+    ///
+    /// The two numbers come from different crates: `pkg_eval_slots` here and
+    /// `concurrency_limit` in `hcore`. Outside tests, the initializer of
+    /// `PKG_EVAL_SLOTS` asserts the same thing at runtime.
     #[test]
     fn eval_slots_stay_strictly_below_the_blocking_limit() {
         assert!(
@@ -5302,8 +5261,9 @@ target(
         result.targets.first().unwrap().config.clone()
     }
 
-    /// [`run_target_config`] for a BUILD file expected to fail: returns the full
-    /// error chain, so a test can assert on the cause rather than the top frame.
+    /// [`run_target_config`] for a BUILD file that must fail. It returns the full
+    /// error chain, so that a test can assert on the cause and not only on the top
+    /// frame.
     fn run_target_config_err(build_content: &str) -> String {
         let tmp_dir = tempdir().unwrap();
         let pkg_name = "mypkg";
@@ -5316,8 +5276,9 @@ target(
         format!("{err:#}")
     }
 
-    /// The borders of what a whole number may be, each exact: `Int` up to
-    /// `i64::MAX`, `Uint` above it. A float stays one, however whole.
+    /// The smallest and largest whole numbers arrive exactly: as `Int` up to
+    /// `i64::MAX`, and as `Uint` above it. A float stays a float, even when its
+    /// value is whole.
     #[test]
     fn whole_numbers_arrive_exactly() {
         use htvalue::Value::{Float, Int, Uint};
@@ -5346,8 +5307,8 @@ target(
         }
     }
 
-    /// A whole number over 64 bits is refused wherever a BUILD file hands one
-    /// over, with the line and the field it is in.
+    /// A whole number over 64 bits is refused wherever a BUILD file passes one.
+    /// The error gives the line and the field.
     #[test]
     fn whole_numbers_over_64_bits_are_refused() {
         const OVER: &str = "18446744073709551616";
@@ -5384,7 +5345,7 @@ target(
                 "`deps[1].a[0]`: ",
                 OVER,
             ),
-            // Quoted where it would read as another path.
+            // A key is quoted when it would otherwise read as another path.
             (
                 format!(r#"target(name = "t", driver = "d", env = {{"a.b": {{"": {OVER}}}}})"#),
                 r#"`env["a.b"][""]`: "#,
@@ -5440,14 +5401,15 @@ target(
             assert!(err.contains(&want), "{call}: {err}");
             assert!(err.contains("mypkg/BUILD:2:"), "{call}: {err}");
         }
-        // A number as long as a page is not repeated.
+        // The error does not repeat a very long number in full.
         let long = run_target_config_err(r#"target(name = "t", driver = "d", size = 1 << 4000)"#);
         assert!(long.contains("… does not fit 64 bits"), "{long}");
         assert!(long.len() < 2000, "{long}");
     }
 
-    /// `resources` as a BUILD file writes it, through `target()`'s
-    /// `starlark_to_rust` and into the SDK helper a driver's `parse` calls.
+    /// Passes `resources`, as a BUILD file writes it, through the
+    /// `starlark_to_rust` of `target()` and into the SDK helper that a driver's
+    /// `parse` calls.
     #[test]
     fn resources_parse_table() {
         use hplugin::driver::Resources;
@@ -5481,7 +5443,7 @@ target(
             (r#"{"cpu": 0.5}"#, Pool("cpu", 500_000)),
             (r#"{"cpu": 0.3}"#, Pool("cpu", 300_000)),
             (r#"{"cpu": 0.00001}"#, Pool("cpu", 10)),
-            // Rounded half up to the micro-CPU; below half a step is refused.
+            // Rounded half up to the micro-CPU. Less than half of one is refused.
             (r#"{"cpu": 0.0000005}"#, Pool("cpu", 1)),
             (r#"{"cpu": 0.0000004}"#, Fails),
             (r#"{"cpu": -0.5}"#, Fails),
@@ -5524,7 +5486,7 @@ target(
             (r#"None"#, Empty),
             (r#"True"#, Fails),
             (r#"[1]"#, Fails),
-            // Memory, through the same parser `.hephconfig` uses.
+            // Memory goes through the parser that `.hephconfig` uses.
             (r#"{"memory": "4G"}"#, Pool("memory", 4 * G)),
             (r#"{"memory": "4g"}"#, Pool("memory", 4 * G)),
             (r#"{"memory": "4GiB"}"#, Pool("memory", 4 * G)),
@@ -5561,21 +5523,21 @@ target(
             .unwrap();
             let provider = make_provider(&tmp_dir);
             let evaluated = run_pkg_blocking(&provider, "mypkg");
-            // The BUILD bridge refuses a few values before the parser sees
-            // them; the expected message is named, since an eval traceback
-            // quotes the source line and so always "mentions" `resources`.
+            // The conversion from Starlark refuses a few values before the parser
+            // sees them. The case names the message it expects, because an eval
+            // traceback quotes the source line and so always holds `resources`.
             if let BridgeRefuses(want) = want {
                 let msg = format!("{:#}", evaluated.expect_err("the bridge refuses it"));
                 assert!(msg.contains(want), "{expr}: {msg}");
                 continue;
             }
             let evaluated = evaluated.unwrap_or_else(|e| panic!("{expr}: BUILD eval: {e:#}"));
-            // Then parsed in each pool's default unit, as the engine does at
-            // link for a pool the config does not give another unit.
+            // Parsed in the default unit of each pool. The engine does the same at
+            // link for a pool whose unit the config does not change.
             let got = Resources::from_config(&evaluated.targets[0].config)
                 .and_then(|r| r.parse(|p| Some(hcore::capacity::Unit::default_for(p))));
             match (&want, got) {
-                // The parser's own error, which names the key it refused.
+                // The error of the parser names the key that it refused.
                 (Fails, Err(e)) => {
                     let msg = format!("{e:#}");
                     assert!(msg.contains("resources"), "{expr}: off-topic error {msg}");
@@ -5593,8 +5555,7 @@ target(
 
     #[test]
     fn test_starlark_file_pkg_relative_by_default() {
-        // run_target_config runs in pkg "mypkg" — file("src/main.rs") should resolve
-        // to "mypkg/src/main.rs".
+        // `run_target_config` evaluates in the package `mypkg`.
         let content = r#"
 target(
     name = "t",
@@ -5644,10 +5605,10 @@ target(
         }
     }
 
-    // The fs driver matches pattern and excludes against the same
-    // workspace-root-relative paths, so a package-relative `exclude` must be
-    // prefixed exactly like the pattern — left raw, `vendor/**` in `//mypkg`
-    // matches `vendor/x.go` at the root and excludes nothing from the glob.
+    // The fs driver matches the pattern and the excludes against the same paths,
+    // relative to the workspace root. So a package-relative `exclude` gets the
+    // same prefix as the pattern. Without it, `vendor/**` in `//mypkg` matches
+    // `vendor/x.go` at the root and excludes nothing from the glob.
     #[test]
     fn test_starlark_glob_with_exclude_pkg_relative() {
         let content = r#"
@@ -5686,9 +5647,8 @@ target(
         }
     }
 
-    // `**/…` keeps matching anywhere under the package: the prefixed
-    // `mypkg/**/*.pb.go` still matches `mypkg/x.pb.go` (`**` spans zero
-    // components), so the common idiom is unaffected.
+    // `**/…` matches anywhere under the package. The prefixed `mypkg/**/*.pb.go`
+    // also matches `mypkg/x.pb.go`, because `**` can match zero components.
     #[test]
     fn test_starlark_glob_exclude_doublestar_prefixed() {
         let content = r#"
@@ -5724,8 +5684,8 @@ target(
         }
     }
 
-    // `abs = True` governs both sides: neither pattern nor excludes are
-    // prefixed, so a workspace-rooted exclude stays writable.
+    // With `abs = True`, neither the pattern nor the excludes get the prefix. So
+    // an exclude can be relative to the workspace root.
     #[test]
     fn test_starlark_glob_abs_skips_pkg_prefix_for_exclude() {
         let content = r#"
@@ -5743,8 +5703,8 @@ target(
         }
     }
 
-    // A `..` in an exclude escapes the workspace root exactly as it does in the
-    // pattern, rather than being silently accepted and matching nothing.
+    // An exclude that leaves the workspace root through `..` is an error, as it is
+    // for the pattern. Without this, it would match nothing and nobody would know.
     #[test]
     fn test_starlark_glob_exclude_escaping_root_errors() {
         let content = r#"
@@ -5989,7 +5949,7 @@ target(name = "t", driver = FOO + BAR)
     fn test_load_dir_with_no_matching_pattern_errors() {
         let tmp_dir = tempdir().unwrap();
         let root = tmp_dir.path();
-        // lib dir exists but contains no file matching the patterns.
+        // `lib` exists but holds no file that matches the patterns.
         let lib = root.join("lib");
         fs::create_dir_all(&lib).unwrap();
         fs::write(lib.join("README"), "not a build file").unwrap();
@@ -6017,12 +5977,12 @@ target(name = "t", driver = FOO + BAR)
         assert!(r.states.is_empty());
     }
 
-    /// `pkg` comes from an `Addr`'s package segment, which the address parser does
-    /// not itself bound to the workspace root — a package like `"../secret"` reaches
-    /// `Provider::get`/`list`/`probe` (and therefore `load_pkg`) unchecked. Without a
-    /// boundary check here, `root.join(pkg)` would walk outside the workspace and
-    /// parse whatever BUILD file lives there, the same class of escape `load()`
-    /// resolution is guarded against elsewhere in this file.
+    /// `pkg` is the package segment of an `Addr`, and the address parser does not
+    /// check that it stays in the workspace. A package such as `"../secret"`
+    /// reaches `Provider::get`, `list` and `probe`, and so `load_pkg`, unchecked.
+    /// Without a check here, `root.join(pkg)` would leave the workspace and parse a
+    /// BUILD file that is there. The resolution of `load()` has its own check
+    /// against the same escape.
     #[test]
     fn test_run_pkg_escaping_package_addr_returns_empty() {
         let tmp_dir = tempdir().unwrap();
@@ -6117,8 +6077,9 @@ target(name = "t", driver = "d", deps = coerce("single"))
 
     #[test]
     fn test_heph_core_pkg_in_loaded_file_reports_loader_pkg() {
-        // load("//lib", ...) evaluates lib's BUILD under pkg "lib" — heph.core.pkg()
-        // there returns "lib", not the caller's package.
+        // `load("//lib", ...)` evaluates the BUILD file of `lib` in the package
+        // `lib`. So `heph.core.pkg()` returns "lib" there, and not the package of
+        // the caller.
         let tmp_dir = tempdir().unwrap();
         let root = tmp_dir.path();
         let lib = root.join("lib");
@@ -6243,17 +6204,17 @@ target(
         let content = r#"target(name = "t", driver = "d", n = heph.core.num_cpu())"#;
         let config = run_target_config(content);
         match config.get("n") {
-            // Host CPU count is machine-dependent, so assert only the invariant:
-            // it's a positive integer.
+            // The CPU count depends on the machine, so assert only that it is a
+            // positive integer.
             Some(htvalue::Value::Int(i)) => assert!(*i >= 1, "num_cpu should be >= 1, got {i}"),
             other => panic!("expected num_cpu int, got {other:?}"),
         }
     }
 
-    /// `json_encode` keeps a dict's insertion order and maps each Starlark
-    /// type to its JSON form; `json_decode` of that string gives the value
-    /// back, and reads a document's nesting, a repeated key (last wins) and an
-    /// int past 64 bits, with an object's keys sorted.
+    /// `json_encode` keeps the insertion order of a dict and maps each Starlark
+    /// type to its JSON form. `json_decode` of that string gives the value back.
+    /// It also reads nested values, a repeated key (the last one wins) and an int
+    /// over 64 bits. It sorts the keys of an object.
     #[test]
     fn core_json_encode_and_decode_round_trip() {
         let content = r#"
@@ -6333,9 +6294,9 @@ target(
         }
     }
 
-    /// D14: each value is the host read the engine's default capacity comes
-    /// from, and it lands in a target's `resources` as a declaration the SDK
-    /// helper accepts (memory over 2^31 included).
+    /// Each value is the number of the host from which the engine takes its default
+    /// capacity. The SDK helper accepts it in the `resources` of a target, memory
+    /// over 2^31 included.
     #[test]
     fn core_resource_matches_the_engine_host_reads() {
         let content = r#"
@@ -6365,9 +6326,8 @@ target(name = "t", driver = "d", cpu = cpu, memory = memory, resources = {"cpu":
         assert_eq!(declared.declared("memory"), Some(memory));
     }
 
-    /// A custom pool has no host value: the error names the name asked for
-    /// and the two that are valid, and a near-miss of a real one is refused
-    /// rather than matched.
+    /// A custom pool has no host value. The error gives the name that was asked for
+    /// and the two valid names. A name that is almost right is refused too.
     #[test]
     fn core_resource_unknown_name_names_the_valid_ones() {
         for name in ["docker", "cpus", "CPU", ""] {
@@ -6382,8 +6342,8 @@ target(name = "t", driver = "d", cpu = cpu, memory = memory, resources = {"cpu":
         }
     }
 
-    /// Lay down `foo`, `foo/bar`, `other` packages (each a dir with a BUILD) and
-    /// evaluate `heph.core.packages("//foo/...")` from `foo`.
+    /// Creates the packages `foo`, `foo/bar` and `other`, and evaluates
+    /// `heph.core.packages("//foo/...")` from `foo`.
     #[test]
     fn test_heph_core_packages_prefix() {
         let tmp = tempdir().unwrap();
@@ -6411,8 +6371,8 @@ target(name = "t", driver = "d", cpu = cpu, memory = memory, resources = {"cpu":
                 .collect(),
             other => panic!("expected pkgs list, got {other:?}"),
         };
-        // `//foo/...` = the prefix `foo`: matches `foo` and `foo/bar`, not `other`
-        // (nor the root package).
+        // `//foo/...` is the prefix `foo`. It matches `foo` and `foo/bar`, but not
+        // `other` or the root package.
         assert_eq!(names, vec!["foo", "foo/bar"]);
     }
 
@@ -6431,21 +6391,20 @@ target(name = "t", driver = "d", cpu = cpu, memory = memory, resources = {"cpu":
     }
 
     /// `heph.core.packages()` must return the same packages in the same order on
-    /// every run: the list goes straight into the calling target's config and so
-    /// into its **def hash**. The walk accumulates into a `HashSet` whose
-    /// iteration order is reseeded per instance, so the sort in `PackageList` is
-    /// the only thing between an unchanged tree and a definition that changes
-    /// identity run to run.
+    /// every run. The list goes into the config of the calling target, and so into
+    /// its def hash. The walk collects into a `HashSet`, whose iteration order is
+    /// random for each instance. Without the sort in `PackageList`, the def hash
+    /// would change from run to run on an unchanged tree.
     ///
-    /// Asserted against the exact expected vector, not "is sorted": the point is
-    /// that the order is *this* one — byte-lexicographic, the same one shipped
-    /// today — so nobody's cache is invalidated by this change either.
+    /// The test compares with the exact list, because the order must stay
+    /// byte-lexicographic: any other order, even a stable one, changes the def
+    /// hashes that existing caches hold.
     #[test]
     fn test_heph_core_packages_order_is_stable_across_runs() {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
-        // Enough packages that a `HashSet` happening to iterate in sorted order
-        // is not an outcome worth worrying about (40! orderings).
+        // With 40 packages (40! orders), a `HashSet` does not iterate in sorted
+        // order by chance.
         let names: Vec<String> = (0..40).map(|i| format!("w/p{i:02}")).collect();
         for p in &names {
             let d = root.join(p);
@@ -6462,20 +6421,20 @@ target(name = "t", driver = "d", cpu = cpu, memory = memory, resources = {"cpu":
         expected.extend(names.iter().cloned());
 
         for run in 0..5 {
-            // A fresh provider per run means a fresh `HashSet` seed — which is
-            // exactly what differs between two real runs over the same tree.
+            // A new provider gives a new `HashSet` seed. That is what differs
+            // between two real runs over the same tree.
             let provider = make_provider(&tmp);
             let result = run_pkg_blocking(&provider, "w").expect("eval w");
             assert_eq!(packages_config(&result), expected, "run {run}");
         }
     }
 
-    /// The package list is walked once and then frozen for the provider's
-    /// lifetime. Two packages evaluated in the same run must observe the same
-    /// set even if the tree changes in between (a codegen target writing into the
-    /// workspace, say) — otherwise a target's def hash would depend on the order
-    /// packages happened to be evaluated in, which under concurrent discovery is
-    /// not even stable within one machine.
+    /// The provider walks the tree for the package list once and keeps the list for
+    /// its lifetime. Two packages evaluated in one run must see the same list, even
+    /// if the tree changes in between, for example when a codegen target writes
+    /// into the workspace. Otherwise the def hash of a target would depend on the
+    /// order in which packages are evaluated. With concurrent discovery, that order
+    /// changes from run to run.
     #[test]
     fn test_heph_core_packages_frozen_within_a_run() {
         let tmp = tempdir().unwrap();
@@ -6486,8 +6445,8 @@ target(name = "t", driver = "d", cpu = cpu, memory = memory, resources = {"cpu":
             fs::create_dir_all(&d).unwrap();
             fs::write(d.join("BUILD"), build).unwrap();
         }
-        // A fully bypassing walker, so what this test observes is the package
-        // list's own freeze and not the walker's mtime-keyed listing cache.
+        // This walker caches nothing. So the test sees the package list being
+        // kept, and not the walker's cache of listings, which is keyed by mtime.
         let provider = Provider {
             root: root.to_path_buf(),
             ..Provider::default()
@@ -6497,8 +6456,8 @@ target(name = "t", driver = "d", cpu = cpu, memory = memory, resources = {"cpu":
         let first = packages_config(&run_pkg_blocking(&provider, "w/a").expect("eval w/a"));
         assert_eq!(first, vec!["w", "w/a", "w/b"]);
 
-        // A package appearing mid-run must not change what a later evaluation
-        // sees.
+        // A package that appears during the run must not change what a later
+        // evaluation sees.
         let late = root.join("w/c");
         fs::create_dir_all(&late).unwrap();
         fs::write(late.join("BUILD"), "").unwrap();
@@ -6507,8 +6466,9 @@ target(name = "t", driver = "d", cpu = cpu, memory = memory, resources = {"cpu":
         assert_eq!(second, first);
     }
 
-    /// A target-level matcher (`label(...)`) can't be decided from a package path,
-    /// so `heph.core.packages` errors rather than silently returning nothing.
+    /// A package path is not enough to decide a matcher on targets, such as
+    /// `label(...)`. So `heph.core.packages` fails on one. An empty list would hide
+    /// the mistake.
     #[test]
     fn test_heph_core_packages_rejects_target_level_matcher() {
         let tmp = tempdir().unwrap();
@@ -6591,10 +6551,9 @@ target(name = "t", driver = FOO)
 
     #[test]
     fn test_load_relative_parent_dir_escaping_root_is_rejected() {
-        // A workspace root at `tmp/root`, with a secret file just outside it at
-        // `tmp/secret.BUILD`. `../secret.BUILD` from the root package's directory
-        // resolves (on disk) to that outside file — load() must refuse to follow
-        // it rather than parsing whatever lives outside the workspace.
+        // The workspace root is `tmp/root`, and `tmp/secret.BUILD` is outside it.
+        // From the root package, `../secret.BUILD` is that file on disk. `load()`
+        // must refuse it, and must not parse a file outside the workspace.
         let tmp_dir = tempdir().unwrap();
         let root = tmp_dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -6666,9 +6625,10 @@ target(name = "t", driver = SECRET)
             resolve_load_target(root, "a", "//lib/shared.BUILD").unwrap(),
             root.join("lib/shared.BUILD")
         );
-        // A trailing slash is meaningless for load() (unlike fs.glob's dir-vs-file
-        // distinction) and must not survive into the filesystem path, or `stat` on a
-        // path naming a real file fails with "not a directory".
+        // A trailing slash has no meaning for `load()`, unlike for `fs.glob`, where
+        // it tells a directory from a file. It must not stay in the filesystem
+        // path: `stat` of a real file with a trailing slash fails with "not a
+        // directory".
         assert_eq!(
             resolve_load_target(root, "a", "./sub/").unwrap(),
             root.join("a/sub")
@@ -6677,8 +6637,8 @@ target(name = "t", driver = SECRET)
 
     #[test]
     fn resolve_load_target_contains_leading_slash_smuggling() {
-        // `//` + a leading `/` in the remainder (e.g. `load("///etc/passwd")`) must not
-        // let `Path::join` treat the joined path as absolute and discard the root.
+        // In `load("///etc/passwd")`, the text after `//` starts with `/`.
+        // `Path::join` must not take it for an absolute path and drop the root.
         let root = Path::new("/workspace");
         assert_eq!(
             resolve_load_target(root, "", "///etc/passwd").unwrap(),
@@ -6705,8 +6665,8 @@ target(name = "t", driver = SECRET)
 
     #[test]
     fn test_load_target_in_other_package_registers_there() {
-        // Loading another package's BUILD file evaluates it; any target() calls
-        // it makes register against THAT package, not the loader's package.
+        // Loading the BUILD file of another package evaluates it. Its `target()`
+        // calls register targets in that package, not in the package that loads it.
         let tmp_dir = tempdir().unwrap();
         let root = tmp_dir.path();
 
@@ -6738,8 +6698,8 @@ target(name = "t_in_app", driver = SHARED)
         assert_eq!(app_res.targets[0].name, "t_in_app");
         assert_eq!(app_res.targets[0].driver, "s");
 
-        // Lib was parsed via the load() and cached; re-querying lib should return
-        // the targets defined there without re-eval.
+        // The `load()` evaluated `lib` and cached it. A query of `lib` returns the
+        // targets defined there.
         let lib_res = run_pkg_blocking(&provider, "lib").unwrap();
         assert_eq!(lib_res.targets.len(), 1);
         assert_eq!(lib_res.targets[0].name, "t_in_lib");
@@ -6747,10 +6707,9 @@ target(name = "t_in_app", driver = SHARED)
 
     #[test]
     fn test_target_unsupported_kwarg_type_errors_instead_of_panicking() {
-        // Passing a namespace value (e.g. the bare `heph.fs` provider namespace,
-        // rather than calling one of its functions) as a target() kwarg used to
-        // panic in starlark_to_rust, which aborts the whole LSP process instead
-        // of reporting a BUILD-file error.
+        // A `target()` argument can be a namespace by mistake: `heph.fs` instead of
+        // a call to one of its functions. That must be an error of the BUILD file.
+        // A panic in `starlark_to_rust` would abort the whole LSP process.
         let tmp_dir = tempdir().unwrap();
         let pkg = tmp_dir.path().join("p");
         fs::create_dir_all(&pkg).unwrap();
@@ -6838,7 +6797,7 @@ target(name = "t_in_app", driver = SHARED)
         let provider = make_provider(&tmp_dir);
         let result = run_pkg_blocking(&provider, "mypkg").unwrap();
         let srcs = expect_string_list(result.targets[0].config.get("srcs"));
-        // BUILD + a.txt; nested/ is a directory and must be filtered out.
+        // `nested` is a directory, so the glob leaves it out.
         assert!(srcs.contains(&"a.txt".to_string()), "{srcs:?}");
         assert!(srcs.contains(&"BUILD".to_string()), "{srcs:?}");
         assert!(!srcs.iter().any(|s| s == "nested"), "{srcs:?}");
@@ -6915,10 +6874,10 @@ target(name = "t_in_app", driver = SHARED)
         }
     }
 
-    /// A "build-file plugin" function: called from a BUILD file, it declares a
-    /// fully-configured `exec` target plus package provider-state, and returns the
-    /// new target's address. This is the wrapper pattern a tool author ships instead
-    /// of a cdylib.
+    /// A plugin function that declares targets. When a BUILD file calls it, it
+    /// declares a configured `exec` target and provider state for the package, and
+    /// returns the address of the target. The author of a tool can ship such a
+    /// wrapper instead of a cdylib.
     struct CodegenFn;
     #[async_trait::async_trait]
     impl PluginFn for CodegenFn {
@@ -6985,8 +6944,8 @@ target(name = "t_in_app", driver = SHARED)
         let tmp_dir = tempdir().unwrap();
         let pkg = tmp_dir.path().join("mypkg");
         fs::create_dir_all(&pkg).unwrap();
-        // The call's return value — the declared target's address — is usable by
-        // the rest of the BUILD file.
+        // The call returns the address of the declared target, and the rest of the
+        // BUILD file can use it.
         fs::write(
             pkg.join("BUILD"),
             r#"a = heph.codegen.rule(name = "gen_a")
@@ -6997,7 +6956,7 @@ target(name = "use", driver = "d", dep = a)"#,
         let provider = provider_with_fn(&tmp_dir, "rule", Arc::new(CodegenFn));
         let result = run_pkg_blocking(&provider, "mypkg").unwrap();
 
-        // The declared target lands in the calling package as if hand-written.
+        // The declared target is in the calling package, like a hand-written one.
         assert_eq!(result.targets.len(), 2, "declared + hand-written");
         assert_eq!(
             result.targets[1].config.get("dep"),
@@ -7011,7 +6970,7 @@ target(name = "use", driver = "d", dep = a)"#,
             vec!["gen".to_string(), "$OUT".to_string()]
         );
 
-        // The declared provider_state lands in the package too.
+        // The declared `provider_state` is in the package too.
         assert_eq!(result.states.len(), 1, "one declared state");
         assert_eq!(result.states[0].provider, "codegen");
         assert_eq!(
@@ -7055,10 +7014,10 @@ target(name = "use", driver = "d", dep = a)"#,
         run_pkg_blocking(&provider, "mypkg")
     }
 
-    /// D3: what evaluation records of a declaring call ([`Evaluated`]): the
-    /// digest of the very text evaluated, and whether the call's arguments
-    /// are the target's options. A `target()` call's are, a plugin
-    /// function's are its own.
+    /// Evaluation records two things about a call that declares a target
+    /// ([`Evaluated`]). One is the digest of the text that was evaluated. The other
+    /// is whether the arguments of the call are the options of the target. They are
+    /// for a `target()` call, but not for a plugin function.
     #[test]
     fn a_declaration_records_what_was_evaluated() {
         let build = "target(name = \"t\", driver = \"d\")\nheph.codegen.rule(name = \"x\")\n";
@@ -7089,8 +7048,8 @@ target(name = "use", driver = "d", dep = a)"#,
         );
     }
 
-    /// T16: two declarations of one address with diverging configs fail the
-    /// package, wherever they are; identical ones collapse to the first (D19).
+    /// Two declarations of one address with different configs fail the package,
+    /// wherever they are. Of identical declarations, the first is kept.
     #[test]
     fn duplicate_target_diverging_configs() {
         let none = || declared(vec![], vec![]);
@@ -7161,8 +7120,8 @@ target(name = "use", driver = "d", dep = a)"#,
             );
         }
 
-        // Identical, with config dicts built in different orders: one target,
-        // the first occurrence keeping its position.
+        // Identical declarations, with config dicts built in different orders, give
+        // one target, at the position of the first.
         let ok = run_declaring(
             "target(name = \"t\", driver = \"d\", m = {\"a\": 1, \"b\": [2.5]}, n = 1)\ntarget(name = \"u\", driver = \"d\")\ntarget(n = 1, driver = \"d\", name = \"t\", m = {\"b\": [2.5], \"a\": 1})\n",
             none,
@@ -7170,7 +7129,7 @@ target(name = "use", driver = "d", dep = a)"#,
         .expect("identical declarations collapse");
         let names: Vec<&str> = ok.targets.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["t", "u"]);
-        // ...and with deps, tools, env, labels and approval.
+        // The same with deps, tools, env, labels and approval.
         let full = "driver = \"d\", deps = [\":a\", \":b\"], tools = [\":t\"], labels = [\"l\"], \
                     approval = True, transitive = {\"deps\": {\"g\": [\":c\"]}, \"tools\": {\"g\": [\":u\"]}, \"env\": {\"A\": \"1\"}}";
         let ok = run_declaring(
@@ -7182,7 +7141,7 @@ target(name = "use", driver = "d", dep = a)"#,
         assert!(!ok.targets[0].transitive.deps().is_empty());
         assert!(!ok.targets[0].transitive.tools().is_empty());
 
-        // -0.0 and 0.0 diverge; so do an omitted driver and an explicit one.
+        // -0.0 and 0.0 are different. So are an omitted driver and an explicit one.
         let e = err(
             "target(name = \"t\", driver = \"d\", f = 0.0)\ntarget(name = \"t\", driver = \"d\", f = -0.0)\n",
         );
@@ -7190,7 +7149,7 @@ target(name = "use", driver = "d", dep = a)"#,
         let e = err("target(name = \"t\")\ntarget(name = \"t\", driver = \"exec\")\n");
         assert!(e.contains("They differ in driver."), "{e}");
 
-        // A plugin function and a `target()` declaring one address.
+        // A plugin function and a `target()` declare one address.
         let e = format!(
             "{:#}",
             run_declaring(
@@ -7203,7 +7162,7 @@ target(name = "use", driver = "d", dep = a)"#,
             e.contains("//mypkg:x is declared twice with different configs: mypkg/BUILD:1 and mypkg/BUILD:2. They differ in driver."),
             "{e}"
         );
-        // ...and identical ones collapse.
+        // Identical ones give one target.
         let ok = run_declaring(
             "target(name = \"x\", driver = \"exec\")\nheph.codegen.rule(name = \"x\")\n",
             || declared(vec![exec_target("x")], vec![]),
@@ -7245,9 +7204,9 @@ target(name = "use", driver = "d", dep = a)"#,
         format!("{err:#}")
     }
 
-    /// A plugin function returning an empty target name must fail loudly, mirroring
-    /// the `target()` builtin's own guard — a wrapper bug must not emit a nameless
-    /// target.
+    /// A plugin function that returns an empty target name is an error, as it is for
+    /// the `target()` builtin. Otherwise a bug in a wrapper would declare a target
+    /// with no name.
     #[test]
     fn test_provider_function_empty_target_name_errors() {
         let chain = declaring_err(|| declared(vec![exec_target("")], vec![]));
@@ -7255,8 +7214,8 @@ target(name = "use", driver = "d", dep = a)"#,
         assert!(chain.contains("name cannot be empty"), "{chain}");
     }
 
-    /// A declared target is held to the same label grammar as `target()`: a
-    /// label no `label(...)` query can name must not slip in through a plugin.
+    /// A declared target follows the same label grammar as `target()`. Otherwise a
+    /// plugin could add a label that no `label(...)` query can name.
     #[test]
     fn test_provider_function_declared_target_label_is_validated() {
         let chain = declaring_err(|| {
@@ -7268,7 +7227,8 @@ target(name = "use", driver = "d", dep = a)"#,
         assert!(chain.contains("invalid label"), "{chain}");
     }
 
-    /// A key `target()` consumes itself can't be smuggled in as a driver option.
+    /// A plugin function cannot pass a key that `target()` reads itself as a driver
+    /// option.
     #[test]
     fn test_provider_function_declared_reserved_config_key_errors() {
         let chain = declaring_err(|| {
@@ -7292,8 +7252,8 @@ target(name = "use", driver = "d", dep = a)"#,
         assert!(chain.contains("missing provider"), "{chain}");
     }
 
-    /// Two declarations of one name would silently shadow each other (`get`
-    /// takes the first); fail at the call instead.
+    /// One call that declares a name twice is an error. Otherwise the second target
+    /// would be hidden without a message, because `get` takes the first.
     #[test]
     fn test_provider_function_duplicate_declared_target_errors() {
         let chain = declaring_err(|| declared(vec![exec_target("x"), exec_target("x")], vec![]));
@@ -7303,9 +7263,9 @@ target(name = "use", driver = "d", dep = a)"#,
         );
     }
 
-    /// Two states for one provider are read last-wins, so a function's
-    /// iteration order would decide how the package is configured — tests on in
-    /// one run and off in the next, each hashing as if intended.
+    /// Of two states for one provider, the last one wins. So the iteration order of
+    /// a function would decide how the package is configured. Tests could be on in
+    /// one run and off in the next, and no hash would show a mistake.
     #[test]
     fn test_provider_function_duplicate_declared_state_errors() {
         let chain = declaring_err(|| {
@@ -7321,10 +7281,10 @@ target(name = "use", driver = "d", dep = a)"#,
         );
     }
 
-    /// Package order reaches downstream def hashes, so it must not depend on how
-    /// the function happened to order its declarations (a `HashMap` walk, say).
-    /// The call's targets still land at the call site relative to hand-written
-    /// ones.
+    /// The order of the targets in a package reaches the def hashes of other
+    /// targets. So it must not depend on the order in which the function declares
+    /// them, which can come from a walk of a `HashMap`. Among the hand-written
+    /// targets, the declared ones are at the position of the call.
     #[test]
     fn test_provider_function_declarations_are_ordered_by_name() {
         let result = run_declaring(
@@ -7356,8 +7316,9 @@ target(name = "use", driver = "d", dep = a)"#,
 
     /// A declared `transitive` is parsed exactly as `target(transitive = …)` is:
     /// relative addresses resolve against the calling package, every dep is
-    /// hashed, ids are deterministic. A typed sandbox would have let a plugin
-    /// declare an unhashed transitive dep — a stale cache hit for every consumer.
+    /// hashed, and ids are deterministic. A declaration does not hold a typed
+    /// `Sandbox`, because a plugin could then declare a transitive dep that is not
+    /// hashed. Every consumer would get stale cache hits from it.
     #[test]
     fn test_provider_function_declared_transitive_matches_hand_written() {
         let result = run_declaring(
@@ -7411,15 +7372,11 @@ target(name = "hand", driver = "exec", transitive = {"deps": {"g": [":sib", "//o
         );
     }
 
-    /// A plugin function's declared **named** parameters must actually be
-    /// callable.
-    ///
-    /// They were not: the dispatch began with Starlark's `no_named_args()`, which
-    /// rejects every keyword argument before the function's own signature is
-    /// consulted — so `heph.go.gocache_addr(goos = "linux")` and every
-    /// `heph.auth.*` constructor failed with a Starlark-level "extra named
-    /// parameter" naming nothing useful, and a `FnSignature`'s `named` list was
-    /// unreachable surface.
+    /// A BUILD file can pass the **named** parameters that a plugin function
+    /// declares. The dispatch must not call Starlark's `no_named_args()`, which
+    /// rejects every keyword argument before the function's own signature is read.
+    /// With it, `heph.go.gocache_addr(goos = "linux")` and every `heph.auth.*`
+    /// constructor fail with Starlark's "extra named parameter".
     #[test]
     fn a_provider_function_accepts_its_declared_named_arguments() {
         struct SuffixFn;
@@ -7484,9 +7441,9 @@ target(name = "hand", driver = "exec", transitive = {"deps": {"g": [":sib", "//o
         }
     }
 
-    /// …and an *undeclared* keyword is still rejected — now by the function's own
-    /// signature, which can name what it does accept, rather than by Starlark
-    /// before it ever looked.
+    /// The function's own signature rejects a keyword that it does not declare. Its
+    /// error can name the keywords that the function accepts, which Starlark's
+    /// error cannot.
     #[test]
     fn an_undeclared_keyword_argument_is_rejected_by_the_functions_own_signature() {
         let tmp_dir = tempdir().unwrap();
@@ -7539,7 +7496,8 @@ target(name = "hand", driver = "exec", transitive = {"deps": {"g": [":sib", "//o
         )
         .unwrap();
 
-        // make_provider wires only the `fs` namespace, so `heph.nope` is undefined.
+        // `make_provider` registers only the `fs` functions, so `heph.nope` is
+        // undefined.
         let provider = make_provider(&tmp_dir);
         let err = run_pkg_blocking(&provider, "mypkg").unwrap_err();
         let chain = format!("{err:#}");
@@ -7549,7 +7507,8 @@ target(name = "hand", driver = "exec", transitive = {"deps": {"g": [":sib", "//o
         );
     }
 
-    /// Evaluate a BUILD whose `target` reads `expr`, returning the eval error chain.
+    /// Evaluates a BUILD file whose `target` reads `call`, and returns the error
+    /// chain.
     fn eval_expr_err(call: &str) -> String {
         let tmp_dir = tempdir().unwrap();
         let pkg = tmp_dir.path().join("mypkg");
@@ -7579,7 +7538,6 @@ target(name = "hand", driver = "exec", transitive = {"deps": {"g": [":sib", "//o
 
     #[test]
     fn provider_fn_too_many_positional_errors() {
-        // Two positionals for a one-arg function.
         let msg = eval_expr_err(r#"heph.fs.glob("a", "b")"#);
         assert!(
             msg.contains("at most 1 positional") || msg.contains("too many"),
@@ -7595,7 +7553,7 @@ target(name = "hand", driver = "exec", transitive = {"deps": {"g": [":sib", "//o
 
     #[test]
     fn provider_fn_join_rejects_non_string_variadic() {
-        // `join` is variadic over strings; a non-string element is rejected.
+        // `join` takes any number of strings, and nothing else.
         let msg = eval_expr_err(r#"heph.fs.join("a", 1)"#);
         assert!(msg.contains("expected string"), "{msg}");
     }
@@ -7626,8 +7584,9 @@ target(name = "hand", driver = "exec", transitive = {"deps": {"g": [":sib", "//o
             .ty
     }
 
-    /// `transitive`'s schema is what `sandbox_from` takes, shape for shape: the
-    /// LSP must not flag a valid sandbox, and must flag the key it refuses.
+    /// The schema of `transitive` accepts exactly the shapes that `sandbox_from`
+    /// takes. The LSP must not flag a valid sandbox, and must flag a key that
+    /// `sandbox_from` refuses.
     #[test]
     fn transitive_schema_matches_what_sandbox_from_accepts() {
         use htvalue::Value;
@@ -7670,7 +7629,8 @@ target(name = "hand", driver = "exec", transitive = {"deps": {"g": [":sib", "//o
         assert!(!doc.contains("runtime_env"), "{doc}");
     }
 
-    /// `approval`'s schema takes the bare-string `notice` `approval_from` does.
+    /// The schema of `approval` accepts `notice` as a bare string, as
+    /// `approval_from` does.
     #[test]
     fn approval_schema_matches_what_approval_from_accepts() {
         use htvalue::Value;
@@ -7691,8 +7651,8 @@ target(name = "hand", driver = "exec", transitive = {"deps": {"g": [":sib", "//o
         declared(vec![], vec![])
     }
 
-    /// The four metadata keywords become the target's checked `meta`, and
-    /// none of them reaches its driver config (I1).
+    /// The four metadata keywords become the target's checked `meta`. None of them
+    /// reaches its driver config, so none can reach a hash.
     #[test]
     fn target_metadata_keywords_parse() {
         use hplugin::provider::EntryKind;
@@ -7728,7 +7688,7 @@ target(name = "t", driver = "d", entrypoint = True,
         assert!(t.config.contains_key("entrypoint"));
         let meta = t.meta.as_deref().expect("meta");
         let doc = meta.doc.as_ref().expect("doc");
-        // Normalized with a warning, never refused (D21).
+        // A doc is normalized, with a warning, and never refused.
         assert_eq!(doc.title().as_ref(), "Run test");
         assert_eq!(doc.body().as_ref(), "One test, uncached.");
         let params: Vec<(&str, Option<&str>)> = meta
@@ -7765,14 +7725,14 @@ target(name = "t", driver = "d", entrypoint = True,
             ]
         );
 
-        // `None` is each keyword left out, as for `labels`.
+        // `None` counts as the keyword left out, as for `labels`.
         let ok = run_declaring(
             "target(name = \"t\", driver = \"d\", doc = None, params = None, attach = None, endpoints = None)\n",
             no_declarations,
         )
         .expect("evaluates");
         assert!(ok.target("t").expect("t").meta.is_none());
-        // An empty doc is none.
+        // An empty doc counts as no doc.
         let ok = run_declaring(
             "target(name = \"t\", driver = \"d\", doc = \"  \\n \")\n",
             no_declarations,
@@ -7781,8 +7741,8 @@ target(name = "t", driver = "d", entrypoint = True,
         assert!(ok.target("t").expect("t").meta.is_none());
     }
 
-    /// `endpoint_has_no_dial` (ED20): `heph.core.endpoint` takes `protocol`,
-    /// `port` and `program` only; `dial` is an unknown argument.
+    /// `heph.core.endpoint` takes only `protocol`, `port` and `program`. `dial` is
+    /// an unknown argument.
     #[test]
     fn endpoint_has_no_dial() {
         let err = run_declaring(
@@ -7796,9 +7756,9 @@ target(name = "t", driver = "d", entrypoint = True,
         assert!(chain.contains("dial"), "{chain}");
     }
 
-    /// `endpoint_builder_typed`, the evaluation half: `endpoints = {}` is
-    /// none declared, as `params = {}` is; a bool or a string port is refused
-    /// by the builder's `port: int` before any check.
+    /// `endpoints = {}` declares no endpoint, as `params = {}` declares no param.
+    /// The `port: int` of the builder refuses a bool, a string or a float, before
+    /// any other check.
     #[test]
     fn endpoint_builder_typed() {
         let ok = run_declaring(
@@ -7822,8 +7782,8 @@ target(name = "t", driver = "d", entrypoint = True,
         }
     }
 
-    /// Each keyword and builder refuses what the one check refuses, with an
-    /// error naming the target.
+    /// Each keyword and builder refuses what the shared check refuses, and the error
+    /// names the target.
     #[test]
     fn target_metadata_refused() {
         for (args, want) in [
@@ -7920,8 +7880,9 @@ target(name = "t", driver = "d", entrypoint = True,
         }
     }
 
-    /// `${param:…}` in `labels` is refused with its own message (not the label
-    /// grammar's), and in `transitive` only in a target that declares params.
+    /// `${param:…}` in `labels` is refused with its own message, not with the one of
+    /// the label grammar. In `transitive`, it is refused only when the target
+    /// declares params.
     #[test]
     fn param_ref_outside_config_at_evaluation() {
         let err = |build: &str| format!("{:#}", run_declaring(build, no_declarations).unwrap_err());
@@ -7934,7 +7895,8 @@ target(name = "t", driver = "d", entrypoint = True,
             e.contains("transitive") && e.contains("references a param"),
             "{e}"
         );
-        // No params: never walked, so bash's `${param:offset}` survives.
+        // Without params, nothing looks for references, so bash's
+        // `${param:offset}` stays as it is.
         run_declaring(
             "target(name = \"t\", driver = \"d\", transitive = {\"env\": {\"A\": \"${param:1}\"}})\n",
             no_declarations,
@@ -7942,8 +7904,8 @@ target(name = "t", driver = "d", entrypoint = True,
         .expect("a target without params keeps its text");
     }
 
-    /// A plugin function's declaration goes through the same check as a
-    /// `target()` call (I11), and may not pass the keywords as driver config.
+    /// A declaration of a plugin function goes through the same check as a
+    /// `target()` call. It may not pass the metadata keywords as driver config.
     #[test]
     fn declared_target_metadata_is_checked() {
         let ok = run_declaring("heph.codegen.rule(name = \"x\")\n", || {

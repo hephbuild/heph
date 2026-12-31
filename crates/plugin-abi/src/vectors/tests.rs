@@ -4,7 +4,7 @@ use super::agreement::{Agreement, Answer};
 use super::*;
 use std::fmt::Debug;
 
-/// Each kind of record, each end, an empty message at each place.
+/// This has each kind of record, each end, and an empty message at each place.
 const CONVERTER: &str = "\
 heph-vectors 1
 
@@ -110,7 +110,7 @@ fn a_converters_file_is_read_whole() {
 fn an_agreements_file_is_read_whole() {
     let file = Agreement::read(AGREEMENT.as_bytes()).expect("read");
     let names: Vec<&str> = file.features.iter().map(|f| f.name.as_str()).collect();
-    // As they are listed: the order says nothing, and is kept.
+    // The order has no meaning, but reading keeps it.
     let listed = ["driver", "assets", "driver.merge", "big", "layout"];
     assert_eq!(names, listed);
     let answers: Vec<Answer> = file.records.iter().map(|r| r.answer).collect();
@@ -132,8 +132,8 @@ fn writing_what_was_read_gives_the_same_bytes() {
     assert_eq!(file.write().expect("write"), AGREEMENT);
 }
 
-/// Every file one byte away from a good one is refused, or is another file
-/// that is written as it was read.
+/// A file that differs from a good one in one byte is either refused, or is
+/// another good file that is written as it was read.
 #[test]
 fn there_is_one_way_to_write_a_file() {
     fn check(good: &str, rewrite: impl Fn(&[u8]) -> Option<String>) {
@@ -171,8 +171,8 @@ fn there_is_one_way_to_write_a_file() {
     });
 }
 
-/// One record twice says the same thing twice, and `rev seal` may find the
-/// same input more than once.
+/// The examples of a converter may repeat an input, and a repeated record does
+/// no harm.
 #[test]
 fn a_record_may_be_there_twice() {
     let twice = file("up A\nin 01\nout 02\n\nup A\nin 01\nout 02\n");
@@ -181,7 +181,7 @@ fn a_record_may_be_there_twice() {
     assert_eq!(read.write().expect("write"), twice);
 }
 
-/// Why `read` refuses `text`, which it has to do at `line`.
+/// Why `read` refuses `text`. Panics unless it refuses at `line`.
 fn refused<T: Debug>(
     read: impl Fn(&[u8]) -> Result<T, Error>,
     text: impl AsRef<[u8]>,
@@ -194,7 +194,7 @@ fn refused<T: Debug>(
     error.problem
 }
 
-/// What the lines of both files have in common, on a file of each.
+/// Checks the line rules that both kinds of file share, on one file of each.
 #[test]
 fn a_file_of_other_lines_is_refused() {
     fn check<T: Debug>(read: impl Fn(&[u8]) -> Result<T, Error> + Copy, good: &str) {
@@ -239,7 +239,7 @@ fn a_file_of_other_lines_is_refused() {
         let line = first.lines().count() + 2;
         assert!(matches!(at(&text, line), Problem::Unexpected { .. }));
 
-        // In every line there is, the empty ones too.
+        // Changes in every line, the empty ones too.
         for line in 1..=lines {
             let with = |change: &dyn Fn(&str) -> Vec<u8>| {
                 let mut text = Vec::new();
@@ -295,7 +295,7 @@ fn a_record_of_other_lines_is_refused() {
         ("up A\nin 01\nin 01\nout 02\n", 3),
         ("in 01\nout 02\n", 1),
         ("up A\nup A\nin 01\nout 02\n", 2),
-        // A call and what it got go together, and belong to an op.
+        // A `call` and its `got` go together, and belong to an op.
         ("outbound 1\nin 01\ncall 3 02\n", 4),
         ("outbound 1\nin 01\ncall 3 02\nout 02\n", 4),
         ("outbound 1\nin 01\ncall 3 02\ncall 3 02\ngot 01\n", 4),
@@ -467,19 +467,19 @@ fn a_table_of_other_lines_is_refused() {
     ] {
         refused(Agreement::read, file(&format!("{bad}\n{record}")), 3);
     }
-    // A name is one feature, of one side.
+    // A name belongs to one feature of one side.
     let twice = "feature 1 heph a\nfeature 2 plugin a\n";
     let problem = refused(Agreement::read, file(&format!("{twice}{record}")), 4);
     assert_eq!(problem, Problem::DoubleName { name: "a".into() });
-    // No table, and nothing but one.
+    // A file without a table, and a file with only a table.
     refused(Agreement::read, file(record.trim_start()), 3);
     let table = file("feature 1 heph a\n");
     let only = refused(Agreement::read, table, 4);
     assert_eq!(only, Problem::NoRecords);
 }
 
-/// A value that no file can hold is an error to the writer, so that nothing
-/// is frozen that cannot be read.
+/// The writer fails on a value that no file can hold. Otherwise a file that
+/// cannot be read could be frozen.
 #[test]
 fn what_cannot_be_read_back_is_not_written() {
     let record = |function| Record {

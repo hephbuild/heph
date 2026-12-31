@@ -8,9 +8,9 @@ use std::future::Future;
 /// Race an acquire `fut` against `ctoken`. Returns the future's result, or a
 /// [`CancelledError`] (wrapped with `what` context) if the token fires first.
 ///
-/// Cancellation wins deterministically (`biased`) when both are ready, matching
-/// the engine's intent that cancellation stops work immediately. A pre-check
-/// avoids registering a waker when already cancelled.
+/// Cancellation always wins (`biased`) when both are ready, because the engine
+/// expects cancellation to stop work immediately. A first check avoids
+/// registering a waker when the token is already cancelled.
 pub(crate) async fn acquire_cancellable<F, T>(
     ctoken: &(dyn Cancellable + Send + Sync),
     what: &'static str,

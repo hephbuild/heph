@@ -1,8 +1,8 @@
 //! `RunOptions` honoured by `run_inner`, and `--shell`'s args mode.
 //!
-//! Nothing here builds an "entrypoint": the options are generic, and these
-//! tests drive `run`/`run_shell` with a `RunRequest` built through
-//! `RunRequest::new`, the way the engine does.
+//! No test here builds an entrypoint target, because the options are generic.
+//! The tests drive `run`/`run_shell` with a `RunRequest` built through
+//! `RunRequest::new`, as the engine does.
 
 use super::*;
 use hplugin::driver::{CredentialMount, Foreground, RunOptions, RunStdio, Signal};
@@ -146,9 +146,9 @@ fn inherit() -> (hplugin::driver::SignalSender, RunStdio) {
     (tx, RunStdio::Inherit(Foreground::new(rx, vec![])))
 }
 
-/// Every row of the spec's `exec_run_options_table` and R23's additions that
-/// has an in-process form. Closed fds 0–2 is `foreground_spawn_keeps_closed_fds_closed`
-/// in execrunner, which re-executes its test binary to close them safely.
+/// Every run option that a test can check in process. Closed fds 0–2 are
+/// checked by `foreground_spawn_keeps_closed_fds_closed` in execrunner, which
+/// re-executes its test binary to close them safely.
 #[tokio::test]
 async fn exec_run_options_table() -> anyhow::Result<()> {
     let exec = Driver::new_exec().with_host_path();
@@ -272,7 +272,7 @@ async fn exec_run_options_table() -> anyhow::Result<()> {
     .await;
     assert_eq!(ran.ok(), "target", "the target's env over the caller's");
 
-    // R17: the engine puts the real root in the base env as `HEPH_ROOT`; exec
+    // The engine puts the real root in the base env as `HEPH_ROOT`; exec
     // passes it through like any caller variable.
     let (ran, _sbx) = run_opts(
         &exec,
@@ -329,7 +329,7 @@ async fn exec_run_options_table() -> anyhow::Result<()> {
         "bin/ first, the caller's PATH, builtins last"
     );
 
-    // PATH with a credential's shim directory: right after the tools (D20).
+    // PATH with a credential's shim directory: right after the tools.
     let sbx = Sandbox::new()?;
     let input = make_tool_managed_input("tool||0", &tool, &sbx.dir.join("list"))?;
     let ran = run_with(
@@ -476,8 +476,8 @@ async fn exec_run_options_table() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The caller's terminal: inherited stdio, the structured exit, an empty log
-/// that is never a handle into the sandbox (R22), and the relay.
+/// A run on the caller's terminal inherits stdio, returns its exit as data,
+/// keeps no log, and gets the signals the host relays.
 #[tokio::test]
 async fn exec_run_inherited_stdio() -> anyhow::Result<()> {
     let exec = Driver::new_exec().with_host_path();
@@ -488,8 +488,8 @@ async fn exec_run_inherited_stdio() -> anyhow::Result<()> {
         kv("A", "from-caller"),
     ];
 
-    // Success: the options apply, and nothing was teed, so there is no log: no
-    // file in the sandbox and no artifact.
+    // Success: the options apply. The driver copied no output, so there is no
+    // log file in the sandbox and no log artifact.
     let (_tx, stdio) = inherit();
     let (ran, sbx) = run_opts(
         &exec,
@@ -566,7 +566,7 @@ async fn exec_run_inherited_stdio() -> anyhow::Result<()> {
 // ---- `--shell` ----
 
 /// Every bash we can find: the one on `PATH`, and macOS's `/bin/bash` 3.2,
-/// where `set -u` trips on an empty array. A Linux CI host has one version;
+/// where an empty array is an error under `set -u`. A Linux CI host has one version;
 /// the 3.2 rows run where 3.2 is installed.
 fn bashes() -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
@@ -622,8 +622,8 @@ fn args_mode_init(dir: &std::path::Path) -> Vec<String> {
         .expect("args mode")
 }
 
-/// `args: None` renders the same `init.sh` through each driver's wrapper,
-/// `runN` included, for exec and bash (E11), pinned by digest.
+/// `args: None` writes the plain `init.sh`, with its `runN` functions, through
+/// the wrapper of both exec and bash. A digest pins its text.
 #[test]
 fn shell_init_without_args_is_unchanged() {
     let digest = |text: &str| {
@@ -666,7 +666,7 @@ fn shell_init_without_args_is_unchanged() {
     }
 }
 
-/// `Some(vec![])` is args mode (E11): no `runN`/`xrunN`, a bare `run` runs the
+/// `Some(vec![])` is args mode: no `runN`/`xrunN`, a bare `run` runs the
 /// command as is, `run x` overrides for that call.
 #[test]
 fn shell_init_accepts_args_with_none_given() {
@@ -695,8 +695,8 @@ fn shell_init_accepts_args_with_none_given() {
     }
 }
 
-/// R23's rows as a round-trip property: whatever the args, `run` hands the
-/// command exactly them, and `eval` of what `show` prints reproduces them.
+/// Whatever the args, `run` hands the command exactly them, and `eval` of what
+/// `show` prints reproduces them.
 #[test]
 fn shell_init_args_exact() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -764,7 +764,7 @@ fn shell_init_args_exact() {
             assert_eq!(out, want, "{bash}: `{snippet}`; {err}");
         }
 
-        // `set -u` with no args at all: the empty array must not trip it.
+        // `set -u` with no args at all: the empty array must not be an error.
         let (out, err) = in_shell(bash, &init, &[], "set -u; run; show");
         assert_eq!(
             String::from_utf8_lossy(&out),
@@ -1003,8 +1003,9 @@ fn shell_init_runs_from_prompt_command() {
 }
 
 /// A source that fails says so once, and the session is still usable, with
-/// `PROMPT_COMMAND` no longer heph's: both when the file was never read and when
-/// it stopped partway (the command lines are the target's, and can fail to parse).
+/// heph's `PROMPT_COMMAND` cleared. This holds when the file was never read and
+/// when it stopped partway (the command lines are the target's, and can fail to
+/// parse).
 #[test]
 fn shell_init_failure_says_so_and_clears_prompt_command() {
     const SAID: &str = "heph: the shell's setup failed to load";
@@ -1052,8 +1053,8 @@ async fn shell_env_stays_out_of_a_plain_run() {
 }
 
 /// Under `log_capture` the host's writers are the log: each stream reaches its
-/// writer, and the driver keeps no `log.txt` and returns no `Log` artifact —
-/// not on success, and not riding the error on failure.
+/// writer. The driver keeps no `log.txt` and returns no `Log` artifact, neither
+/// on success nor attached to the error of a failure.
 #[tokio::test]
 async fn log_capture_writes_only_the_writers() -> anyhow::Result<()> {
     use hplugin::driver::outputartifact::Type as ArtifactType;
@@ -1102,8 +1103,8 @@ async fn log_capture_writes_only_the_writers() -> anyhow::Result<()> {
         );
     }
 
-    // Without it, the same captured run keeps its own log: the contrast that
-    // makes the row above mean something.
+    // Without `log_capture`, the same captured run keeps its own log. This
+    // shows that the checks above can fail.
     let (ran, sbx) = run_opts(&exec, &sh("printf out"), RunOptions::default()).await;
     let res = ran.result.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
     assert!(sbx.dir.join("log.txt").exists(), "own log.txt");

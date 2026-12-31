@@ -1,11 +1,11 @@
 //! A target's `doc`, `params`, `attach` and `endpoints`, as a BUILD file
-//! writes them: the `heph.core.param()` / `heph.core.attach()` /
-//! `heph.core.endpoint()` values, the parsing of
-//! the four `target()` keywords into a [`MetaDecl`], and the one check every
-//! provider's metadata goes through ([`TargetMeta::check`], I11).
+//! writes them. This module holds the `heph.core.param()`,
+//! `heph.core.attach()` and `heph.core.endpoint()` values, and parses the four
+//! `target()` keywords into a [`MetaDecl`]. It then calls
+//! [`TargetMeta::check`], the one check for every provider's metadata.
 //!
-//! What this produces travels beside the spec (`GetResponse.meta`), never in
-//! it: nothing here reaches a hash (I1).
+//! The result travels beside the spec (`GetResponse.meta`), never in it, so
+//! nothing here reaches a hash.
 
 use allocative::Allocative;
 use anyhow::Context;
@@ -18,7 +18,7 @@ use starlark::values::{NoSerialize, StarlarkValue, UnpackValue, Value, ValueLike
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// What `${param:` opens. A reference to a param, claimed by the host in
+/// The start of a reference to a param. The host substitutes references in
 /// driver config only.
 const PARAM_REF: &str = "${param:";
 
@@ -168,7 +168,7 @@ pub(crate) fn params_from(v: Value<'_>) -> anyhow::Result<Vec<(String, Option<St
 }
 
 /// `attach = ["glob", heph.core.attach(…), …]`: a plain string is always a
-/// path or a glob, never `path:line` (D19).
+/// path or a glob, never `path:line`.
 pub(crate) fn attach_entries_from(v: Value<'_>) -> anyhow::Result<Vec<AttachDecl>> {
     if v.is_none() {
         return Ok(Vec::new());
@@ -196,7 +196,8 @@ pub(crate) fn attach_entries_from(v: Value<'_>) -> anyhow::Result<Vec<AttachDecl
 }
 
 /// `heph.core.endpoint(protocol, port, program = ?)`: one endpoint, the
-/// value of an `endpoints` dict entry. No `dial` (ED20).
+/// value of an `endpoints` dict entry. There is no `dial` argument: the target
+/// always listens, and the client connects.
 #[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
 pub(crate) struct Endpoint {
     pub(crate) protocol: String,
@@ -258,8 +259,8 @@ pub(crate) fn endpoints_from(v: Value<'_>, pkg: &str) -> anyhow::Result<Vec<Endp
         .collect()
 }
 
-/// `p` made absolute against `pkg` when it parses as an address there; left
-/// as written otherwise, for the check to refuse naming it.
+/// `p` made absolute against `pkg` when it parses as an address there.
+/// Otherwise `p` as written, so that the check's refusal names it.
 pub(crate) fn resolve_program(p: &str, pkg: &str) -> String {
     hmodel::htaddr::parse_addr_with_base(p, &hmodel::htpkg::PkgBuf::from(pkg))
         .map_or_else(|_| p.to_owned(), |a| a.format())
@@ -296,8 +297,9 @@ impl RawMeta {
     }
 }
 
-/// `raw` through the one check (I11), for target `name`. A doc normalized on
-/// the way is reported, never refused (D21). `None` when nothing is declared.
+/// Passes `raw` through [`TargetMeta::check`], for target `name`. A doc that
+/// the check normalizes gives a warning, never an error. `None` when nothing is
+/// declared.
 pub(crate) fn check(
     name: &str,
     pkg: &str,
@@ -324,10 +326,10 @@ pub(crate) fn check(
     Ok(checked.meta.map(Arc::new))
 }
 
-/// `${param:…}` is the host's to substitute, in driver config only. Labels
-/// shape selection, so a reference there is refused in every target. In
-/// `transitive` it is refused only in a target that declares params: one with
-/// none is never walked, so bash's `${param:offset}` survives there.
+/// The host substitutes `${param:…}` in driver config only. Labels shape
+/// selection, so a reference there is refused in every target. In `transitive`
+/// it is refused only in a target that declares params. A target with none is
+/// never walked, so bash's `${param:offset}` stays as written there.
 pub(crate) fn check_param_refs(
     name: &str,
     labels: &[String],
@@ -349,9 +351,9 @@ pub(crate) fn check_param_refs(
     Ok(())
 }
 
-/// `${param:<name>}` in a driver option of `driver` that takes no deferred
-/// value, refused at the `target()` call so the author gets its location
-/// (I4); the engine checks the same rule
+/// Refuses `${param:<name>}` in an option of `driver` that takes no deferred
+/// value. The check runs at the `target()` call so that the error has its
+/// location. The engine checks the same rule
 /// ([`refused_outside_deferrable`](hplugin::param_ref::refused_outside_deferrable))
 /// after `get`, for every provider. Called only for a target that declares
 /// params. An empty or unregistered `driver` is left to the engine, which
@@ -459,7 +461,7 @@ mod tests {
             let err = check_param_refs("t", &[], t, true).expect_err("a param in transitive");
             assert!(format!("{err:#}").contains("transitive"), "{err:#}");
             // A target without params is never walked: bash's
-            // `${param:offset}` survives there.
+            // `${param:offset}` stays as written there.
             check_param_refs("t", &[], t, false).expect("no params, not walked");
         }
         // Text that merely looks close is not a reference.

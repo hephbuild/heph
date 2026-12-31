@@ -1,54 +1,58 @@
-//! Deleting superseded blobs: the ones a rebuild left behind in a revision that
-//! lives on.
+//! Deleting superseded blobs: the blobs that a rebuild left behind in a revision
+//! that still exists.
 //!
-//! A rebuild writes blobs of fresh names and then replaces the manifest, so the
-//! blobs of the build before it are still stored, named by no manifest. Who may
-//! still want them is a resolution that read the old manifest, let go of the
-//! revision, and has yet to stage its bytes. So they are deleted holding, all
-//! taken by try and in this order:
+//! A rebuild writes blobs with fresh names and then replaces the manifest. The
+//! blobs of the previous build are still stored, but no manifest names them. A
+//! resolution may still want them: one that read the old manifest, released the
+//! revision, and has not staged its bytes yet. So a delete needs three locks. It
+//! only tries each lock, in this order:
 //!
 //! 1. the home lock, exclusively ([`home_lock`](crate::engine::home_lock)): no
 //!    resolution is in progress in any process;
 //! 2. the target's gateway: nothing is writing the revision;
 //! 3. the revision's write lock: nothing reads it.
 //!
-//! **The age rule**, of `heph gc` only. A `heph run` of a server is a resolution
+//! **The age rule**, for `heph gc` only. A `heph run` of a server is a resolution
 //! until the server exits, and would keep every superseded blob of the home for
-//! as long. So when `heph gc` finds the home lock busy, it deletes without it
-//! the superseded blobs of a revision whose newest manifest was written more
-//! than [`SUPERSEDED_MAX_AGE`] ago. The other two locks are still required, so
-//! no blob is deleted under a read.
+//! that long. So when `heph gc` finds the home lock busy, it goes on without it,
+//! but only in a revision whose newest manifest was written more than
+//! [`SUPERSEDED_MAX_AGE`] ago. It still needs the other two locks, so no blob is
+//! deleted under a read.
 //!
-//! That manifest is the last to have replaced another, so whoever resolved a
-//! superseded blob did it before then: a resolution under a day old loses
-//! nothing, however old the blob. An older one still in progress that let go of
-//! the revision can lose it, and fails with a `RevisionChangedError`, never
-//! with other bytes. The blobs of several rebuilds wait for the last of them,
-//! so a target rebuilt daily beside a server keeps all of its superseded blobs
-//! until a `heph gc` finds the home free.
+//! The newest manifest is the last one to have replaced another, so every
+//! resolution that was given a superseded blob got it before that time. A
+//! resolution less than a day old therefore loses nothing, however old the blob
+//! is. An older one that is still in progress and has released the revision can
+//! lose the blob. It then fails with a `RevisionChangedError`, and never gets
+//! other bytes. The blobs of several rebuilds wait for the last rebuild, so a
+//! target rebuilt daily beside a server keeps all of its superseded blobs until
+//! a `heph gc` finds the home free.
 //!
-//! The job a rebuild leaves behind does not apply it. It gives up on a home
-//! that stays busy, before it looks at any revision: that would be work at the
-//! end of every run beside a server, and it holds up the exit.
+//! The job a rebuild leaves behind does not apply the age rule. If the home stays
+//! busy, the job gives up before it looks at any revision. Looking would add work
+//! to the end of every run beside a server, and delay the exit.
 //!
-//! **A delete that did not happen**, as on a full disk, is found by listing the
-//! revision once the deletes were waited for. The revision counts as failed, is
-//! not tried again in the same pass, and only what is gone counts as freed.
+//! **A delete that did not happen**, for example on a full disk, is found by
+//! listing the revision after the wait for the deletes. The revision counts as
+//! failed and is not tried again in the same pass. Only the blobs that are gone
+//! count as freed.
 //!
 //! **What is held while the deletes commit.** The cache's write queue can stall
-//! for minutes, behind another process's `VACUUM`. So nothing waits for it under
-//! the home lock, which every resolution on the home needs: the queue is drained
-//! before, the deletes are only queued under it, and the home lock is let go of
-//! before they are waited for. The gateways and the write locks of the revisions
-//! they are in are kept until they have landed:
-//! - a request that still holds the old manifest takes a read on the revision
-//!   and looks whether its blobs remain (`GuardSlot::hold`). In another process
-//!   it would find one whose delete is still queued, and lose it under its read;
-//! - a blob mirrored from a remote is named by its digest, so a later mirror of
-//!   the revision uses the name again, and the late delete would take its blob.
+//! for minutes behind another process's `VACUUM`. Every resolution on the home
+//! needs the home lock, so nothing waits for the queue under that lock. The queue
+//! is drained before the lock is taken, the deletes are only queued under it, and
+//! it is released before the wait for them. The gateways and the write locks of
+//! the revisions are kept until the deletes have landed, for two reasons:
+//! - A request that still holds the old manifest takes a read on the revision
+//!   and checks whether its blobs remain (`GuardSlot::hold`). In another process,
+//!   it would find a blob whose delete is still queued, and lose it under its
+//!   read.
+//! - A blob mirrored from a remote is named by its digest, so a later mirror of
+//!   the revision uses the name again. The late delete would remove the new blob.
 //!
-//! No deadlock: nothing here waits for a lock, and the write queue, which it
-//! waits for while it holds the last two, waits for no lock of ours.
+//! This cannot deadlock. Nothing here waits for a lock. It does wait for the
+//! write queue while it holds the gateways and the write locks, but the write
+//! queue waits for none of heph's locks.
 
 use crate::engine::Engine;
 use crate::engine::home_lock::Reclaiming;
@@ -65,23 +69,23 @@ use std::time::{Duration, Instant};
 /// superseded blobs while the home is busy. See the module doc.
 pub(crate) const SUPERSEDED_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// 2025-01-01, in unix milliseconds. No manifest is older: a time before it is
-/// a clock that was wrong.
+/// `2025-01-01` in unix milliseconds. No manifest is older, so an earlier time
+/// comes from a wrong clock.
 const EARLIEST_PLAUSIBLE_MS: i64 = 1_735_689_600_000;
 
 /// What a reclaim does while something resolves on the home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BusyHome {
-    /// Nothing: it leaves every revision for later.
+    /// Do nothing, and leave every revision for later.
     Leave,
-    /// Delete the blobs superseded over [`SUPERSEDED_MAX_AGE`] ago.
+    /// Delete the blobs superseded more than [`SUPERSEDED_MAX_AGE`] ago.
     DeleteOld,
 }
 
-/// The most blobs deleted, and about the longest spent, in one hold of the home
-/// lock: every resolution that starts meanwhile waits for it. The time is what
-/// ends a hold of many small revisions: each hold costs a [`HOLD_PAUSE`], which
-/// the exit of the run waits for.
+/// The most blobs deleted, and about the longest time spent, in one hold of the
+/// home lock. Every resolution that starts during a hold waits for it. The time
+/// limit ends a hold of many small revisions. Each hold costs a [`HOLD_PAUSE`],
+/// which the exit of the run waits for.
 const HOLD_BLOBS: usize = 512;
 const HOLD_TIME: Duration = Duration::from_millis(20);
 
@@ -106,8 +110,8 @@ pub(crate) struct ReclaimReport {
 #[derive(Debug)]
 struct Superseded {
     names: Vec<String>,
-    /// When the newest manifest was written, in unix milliseconds: since then
-    /// at the latest, no resolution was given any of `names`.
+    /// When the newest manifest was written, in unix milliseconds. No
+    /// resolution was given any of `names` after that time.
     replaced_ms: i64,
 }
 
@@ -116,28 +120,29 @@ struct Deletes {
     hashin: String,
     /// Each blob, with its stored bytes.
     blobs: Vec<(String, u64)>,
-    /// Queueing them failed, perhaps halfway.
+    /// Why queueing them failed. Some may be queued all the same.
     error: Option<anyhow::Error>,
     _revision: RevisionWriteGuard,
 }
 
-/// What one hold queued, by target, with the locks on it, kept until the
-/// deletes have settled. The revisions' go before their target's.
+/// What one hold queued, by target, with the locks on it. The locks are kept
+/// until the deletes have settled. The locks of the revisions are released
+/// before the lock of their target.
 type Deleting = HashMap<Addr, (Vec<Deletes>, TargetGuard)>;
 
-/// What one try at one revision came to.
+/// The result of one try at one revision.
 enum Tried {
     /// Nothing superseded is left.
     Done,
     /// The hold's budget ran out first.
     Unfinished,
-    /// Something holds a lock it needs.
+    /// Something else holds a lock that the try needs.
     Busy,
 }
 
 impl Engine {
-    /// Whether `(addr, hashin)` stores blobs no manifest of it names. Takes no
-    /// lock, so the answer is a hint. Reads the durable cache.
+    /// Whether `(addr, hashin)` stores blobs that none of its manifests names.
+    /// Takes no lock, so the answer is a hint. Reads the durable cache.
     pub(crate) fn has_superseded(&self, addr: &Addr, hashin: &str) -> Result<bool> {
         Ok(self.superseded(addr, hashin)?.is_some())
     }
@@ -148,16 +153,18 @@ impl Engine {
         self.has_superseded(addr, hashin)
     }
 
-    /// `None` when there is nothing to delete, or it cannot be told: an
-    /// uncacheable revision, whose manifest may be in another process's memory;
-    /// one with no manifest, which is `gc_entry`'s to judge; or one with a
-    /// manifest this version cannot read.
+    /// `None` when there is nothing to delete, or when this cannot tell:
+    /// - an uncacheable revision, whose manifest may be in another process's
+    ///   memory;
+    /// - a revision with no manifest, which `gc_entry` handles;
+    /// - a revision with a manifest this version cannot read.
     fn superseded(&self, addr: &Addr, hashin: &str) -> Result<Option<Superseded>> {
         if is_tmp_revision_key(hashin) {
             return Ok(None);
         }
-        // Listed before the manifests are read, so that a blob stored since is
-        // not deleted unseen, and one whose manifest landed since is named.
+        // List the names before reading the manifests. A blob stored after the
+        // listing is then not in `names`, and a blob whose manifest lands after
+        // the listing is named by a manifest read below.
         let mut names = self
             .local_cache
             .list_entry_names(addr, hashin)
@@ -184,11 +191,13 @@ impl Engine {
         }))
     }
 
-    /// Delete the superseded blobs of each of `revisions` nothing may still
-    /// want, in holds of the home lock that are bounded and apart. What is
-    /// busy, the whole home under [`BusyHome::Leave`], is tried once more,
-    /// `retry` later, and then left for the next rebuild of it or the next
-    /// `heph gc`. Stops early, between two holds, once `go_on` says so.
+    /// Delete the superseded blobs of `revisions` that nothing may still want.
+    /// Each hold of the home lock is bounded, with a pause between two holds.
+    ///
+    /// A busy revision is tried once more after `retry`, and then left for its
+    /// next rebuild or the next `heph gc`. Under [`BusyHome::Leave`], a busy home
+    /// makes every revision busy. Stops early, between two holds, once `go_on`
+    /// returns false.
     ///
     /// Parks the thread: call it from a blocking job.
     pub(crate) fn reclaim_superseded(
@@ -219,10 +228,10 @@ impl Engine {
         let mut queue = VecDeque::from(revisions);
         let mut busy = Vec::new();
         while !queue.is_empty() && go_on() {
-            // Before the home lock, so that what is read under it does not wait
-            // for a write this process queued.
+            // Drain before taking the home lock, so that a read under the lock
+            // does not wait for a write this process queued.
             self.sqlite_writes.drain_queued_writes_blocking();
-            // That can take minutes.
+            // The drain can take minutes.
             if !go_on() {
                 break;
             }
@@ -247,7 +256,7 @@ impl Engine {
                 && Instant::now() < until
                 && let Some((addr, hashin)) = queue.pop_front()
             {
-                // Contained, so that one revision does not lose the rest.
+                // Catch a panic, so that one revision does not stop the rest.
                 let tried = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     self.reclaim_revision(home.as_ref(), &addr, &hashin, &mut budget, &mut deleting)
                 }))
@@ -270,7 +279,8 @@ impl Engine {
             if !deleting.is_empty() {
                 self.sqlite_writes.drain_queued_writes_blocking();
                 let failed = self.settle_deletes(deleting, report);
-                // Tried again they would fail again, for ever.
+                // Drop the failed revisions. A retry would fail again, and the
+                // loop would never end.
                 let keep = |(addr, hashin): &(Addr, String)| {
                     !failed.iter().any(|(a, h)| a == addr && h == hashin)
                 };
@@ -285,8 +295,9 @@ impl Engine {
         busy
     }
 
-    /// Count what the deletes of one hold, waited for by now, came to, and let
-    /// go of their locks. Returns the revisions where one did not happen.
+    /// Count which deletes of one hold happened, and release their locks. The
+    /// caller has already waited for the deletes. Returns the revisions where a
+    /// delete did not happen.
     fn settle_deletes(
         &self,
         deleting: Deleting,
@@ -338,10 +349,10 @@ impl Engine {
         failed
     }
 
-    /// Queue the delete of up to `budget` superseded blobs of one revision, and
-    /// put them in `deleting` with its locks, for the caller to keep until the
-    /// deletes have settled. `home` is the home lock, `None` when it is busy:
-    /// then the age rule decides.
+    /// Queue the delete of up to `budget` superseded blobs of one revision. The
+    /// deletes go into `deleting` with their locks, and the caller keeps it until
+    /// the deletes have settled. `home` is the home lock. It is `None` when the
+    /// lock is busy, and then the age rule decides.
     fn reclaim_revision(
         &self,
         home: Option<&Reclaiming>,
@@ -350,7 +361,8 @@ impl Engine {
         budget: &mut usize,
         deleting: &mut Deleting,
     ) -> Result<Tried> {
-        // Held already when this hold deletes in another revision of the target.
+        // The gateway is already held when this hold deletes in another revision
+        // of the target.
         let locked = match deleting.get(addr) {
             Some(_) => None,
             None => {
@@ -377,8 +389,8 @@ impl Engine {
         else {
             return Ok(Tried::Busy);
         };
-        // A cancelled build lets go of its locks with its writes still queued,
-        // and reading the revision would wait for them.
+        // A cancelled build releases its locks while its writes are still queued,
+        // and a read of the revision would wait for those writes.
         if self.sqlite_writes.has_queued(addr, hashin) {
             return Ok(Tried::Busy);
         }
@@ -406,7 +418,7 @@ impl Engine {
             .queue_delete_all(addr, hashin, &names)
             .with_context(|| format!("delete superseded blobs of {addr} {hashin}"))
             .err();
-        // Whatever came of the queueing: part of it may have been done.
+        // Record the deletes even when queueing failed: some may be queued.
         let deletes = Deletes {
             hashin: hashin.to_string(),
             blobs,
@@ -431,9 +443,9 @@ impl Engine {
     }
 }
 
-/// Whether a manifest written at `written_ms` is over [`SUPERSEDED_MAX_AGE`] old.
-/// Not when the time cannot be right: in the future, or before
-/// [`EARLIEST_PLAUSIBLE_MS`].
+/// Whether a manifest written at `written_ms` is older than
+/// [`SUPERSEDED_MAX_AGE`]. False when the time cannot be right: in the future, or
+/// before [`EARLIEST_PLAUSIBLE_MS`].
 fn past_max_age(written_ms: i64, now_ms: i64) -> bool {
     let max_age_ms = i64::try_from(SUPERSEDED_MAX_AGE.as_millis()).unwrap_or(i64::MAX);
     written_ms >= EARLIEST_PLAUSIBLE_MS && now_ms.saturating_sub(written_ms) > max_age_ms
@@ -457,7 +469,7 @@ mod tests {
     /// Above every in-memory and spill threshold of [`engine_at`].
     const BIG: usize = 64 * 1024;
 
-    /// Every run writes other bytes, so each rebuild supersedes a blob.
+    /// Every run writes different bytes, so each rebuild supersedes a blob.
     struct ChangingDriver(AtomicU8);
 
     #[async_trait::async_trait]
@@ -527,7 +539,7 @@ mod tests {
         }
     }
 
-    /// An engine over the home under `root`, as one more process has it.
+    /// An engine over the home under `root`, as another process would have.
     fn engine_at(root: &Path) -> Arc<Engine> {
         let _rt = crate::engine::test_rt_enter();
         let mut engine = Engine::new(Config {
@@ -646,8 +658,8 @@ mod tests {
         assert_eq!(reclaim(&engine, &a, "h1").blobs, 2);
     }
 
-    /// [`reclaim`] on a thread of its own, for a test that holds the cache's
-    /// writes meanwhile.
+    /// [`reclaim`] on its own thread, for a test that holds the cache's writes
+    /// at the same time.
     fn reclaiming(engine: &Arc<Engine>, a: &Addr) -> std::thread::JoinHandle<ReclaimReport> {
         let (engine, a) = (Arc::clone(engine), a.clone());
         std::thread::spawn(move || reclaim(&engine, &a, "h1"))
@@ -661,9 +673,10 @@ mod tests {
         }
     }
 
-    /// While the deletes wait for their commit, as behind another process's
-    /// `VACUUM`, the home is free. The revision is not: a request that resolved
-    /// it before would find the blob, and lose it under its read.
+    /// While the deletes wait for their commit, for example behind another
+    /// process's `VACUUM`, the home is free but the revision is not. Otherwise a
+    /// request that resolved the revision before would find the blob, and lose it
+    /// under its read.
     #[tokio::test]
     async fn deletes_that_wait_to_commit_hold_up_their_revision_and_not_the_home() {
         let dir = hcore::fsutil::tempdir().expect("tempdir");
@@ -721,7 +734,7 @@ mod tests {
 
         let hold = engine.hold_local_cache_writes();
         put(&engine, &a, "h1", "v3.gold.o.raw", b"old");
-        // One queued since the drain is not waited for either.
+        // A write queued after the drain is not waited for either.
         let home = engine.home_lock.try_reclaim().expect("try").expect("free");
         let (mut budget, mut deleting) = (HOLD_BLOBS, Deleting::new());
         let tried = engine.reclaim_revision(Some(&home), &a, "h1", &mut budget, &mut deleting);
@@ -757,7 +770,7 @@ mod tests {
         assert_eq!((report.blobs, report.busy), (3, 0));
     }
 
-    /// What it cannot judge it leaves whole.
+    /// The cleanup deletes nothing from a revision it cannot judge.
     #[tokio::test]
     async fn a_revision_it_cannot_judge_is_left_alone() {
         let dir = hcore::fsutil::tempdir().expect("tempdir");
@@ -804,8 +817,8 @@ mod tests {
         write_revision(engine, a, "h1", 1, &["o.tar"]);
     }
 
-    /// Deletes that never commit, as on a full disk, in a revision with more
-    /// than one hold's worth: retried, they would keep the run from exiting.
+    /// The deletes never commit, as on a full disk, in a revision with more blobs
+    /// than one hold deletes. Retrying them would keep the run from exiting.
     #[tokio::test]
     async fn a_failed_delete_is_counted_once_and_does_not_stop_the_rest() {
         let dir = hcore::fsutil::tempdir().expect("tempdir");
@@ -859,8 +872,9 @@ mod tests {
         assert_eq!(names(&engine, &a, "h1").len(), before - report.blobs);
     }
 
-    /// The cleanup starts once its request is gone, and with it the token a
-    /// Ctrl-C would have reached.
+    /// The cleanup starts after its request has ended. The token that a Ctrl-C
+    /// cancels ends with the request, so a stop must reach the cleanup another
+    /// way.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stop_reaches_the_cleanup_before_and_after_its_request_ends() {
         #[derive(Debug, PartialEq)]
@@ -909,9 +923,9 @@ mod tests {
     }
 
     /// The day is counted from when a blob was replaced, not from when it was
-    /// written: a run may have resolved an old blob a minute before. And only
-    /// `heph gc` counts it: the job of a run looks at nothing beside a busy
-    /// home.
+    /// written: a run may have resolved an old blob a minute before it was
+    /// replaced. Only `heph gc` applies this rule. The job of a run looks at no
+    /// revision while the home is busy.
     #[tokio::test]
     async fn beside_a_busy_home_only_gc_deletes_and_only_what_was_replaced_a_day_ago() {
         use crate::engine::local_cache_test_double::ForwardingCache;
@@ -930,7 +944,7 @@ mod tests {
         let a = addr("t");
         let now = engine.wall_clock.now_ms() / 1000;
         let day = 24 * 60 * 60;
-        // Each revision by when its manifest replaced the one before.
+        // Each revision, with the time its manifest replaced the previous one.
         let old = ("old", now - day - 60);
         let kept = [
             ("just now", now),
@@ -939,7 +953,8 @@ mod tests {
             ("future", now + 2 * day),
             ("epoch", 0),
         ];
-        // A week old, by its name; one mirrored from a remote says no time.
+        // The name of the first blob says it is a week old. The name of a blob
+        // mirrored from a remote holds no time.
         let week = u32::try_from(now - 7 * day).expect("seconds");
         let blobs = [
             Generation::at(week).name("o.raw"),
@@ -976,7 +991,7 @@ mod tests {
         }
     }
 
-    /// One forced build in its own request, and that request's trims.
+    /// One forced build in its own request, with the trims of that request.
     async fn rebuild(engine: &Arc<Engine>, a: &Addr) {
         request(engine, a, true).await;
     }
@@ -999,14 +1014,14 @@ mod tests {
             .expect("the trims never drained");
     }
 
-    /// The one revision of `a`, with its entries.
+    /// How many entries the one revision of `a` stores.
     fn stored(engine: &Engine, a: &Addr) -> usize {
         let hashins = engine.local_cache.list_target_entries(a).expect("list");
         assert_eq!(hashins.len(), 1, "one revision, rebuilt in place");
         names(engine, a, &hashins[0]).len()
     }
 
-    /// Looking for superseded blobs is the price of a write, not of a hit.
+    /// Only a write looks for superseded blobs. A cache hit does not pay for it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_warm_hit_lists_nothing() {
         use crate::engine::local_cache_test_double::ForwardingCache;
@@ -1060,7 +1075,7 @@ mod tests {
         let resolving = other.home_lock.resolving(&ctoken).await.expect("resolving");
         rebuild(&engine, &a).await;
 
-        // What it says it did: blobs deleted, their bytes, revisions left.
+        // What the cleanup reports: blobs deleted, their bytes, revisions left.
         let told = async |engine: &Arc<Engine>| {
             let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
             let rs = engine.new_state_with_events(false, Some(tx));

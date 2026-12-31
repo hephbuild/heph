@@ -1,14 +1,14 @@
-//! Messages with everything in them, written byte by byte from the schema's model: no generated
-//! code has a say in what they are.
+//! Messages with every field set, written byte by byte from the schema's model. No generated code
+//! takes part, so a bug in the generated code cannot hide in them.
 
 use plugin_abi::codec::What;
 use protogen::Protocol;
 use protogen::model::{Field, Label, Message, Type};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Part of every string and all bytes that may not be shown, and of nothing else.
+/// Every secret string and every secret `bytes` value contains this, and nothing else does.
 pub const LEAK: &str = "hunter2";
-/// Every number that may not be shown.
+/// The value of every secret number.
 pub const LEAKED_NUMBER: u32 = 48_151_623;
 
 /// The number of a field that no message has.
@@ -16,19 +16,19 @@ pub const UNKNOWN_FIELD: u32 = 536_870_908;
 /// A value that no enum has.
 const UNKNOWN_VALUE: u16 = 9999;
 
-/// How deep messages lie in each other with everything set. Those below have their plain fields,
-/// and a message only where a oneof cannot do without.
+/// How many levels of nested messages have every field set. A message below that has its plain
+/// fields, and a message only where a oneof has no arm without one.
 const DEPTH: usize = 2;
 
 pub struct Full {
     pub bytes: Vec<u8>,
-    /// How many references it names: 0, 1, 2, ….
+    /// How many references it names. They are numbered 0, 1, 2, ….
     pub references: usize,
-    /// How often its debug output has to say `[secret`.
+    /// How often its debug output must say `[secret`.
     pub secrets: usize,
 }
 
-/// Counts through one message and all those inside it.
+/// Counts over one message and all messages inside it.
 #[derive(Default)]
 struct Counts {
     references: u32,
@@ -36,29 +36,30 @@ struct Counts {
     values: u32,
 }
 
-/// Which of the messages one could write, and where in it.
+/// Which variant of a message to write, and the position in it.
 #[derive(Clone, Copy)]
 struct Place {
-    /// Takes this arm of each oneof, and this value of each enum, counted round.
+    /// The index of the arm to take in each oneof, and of the value in each enum. It wraps around.
     variant: usize,
-    /// How many more messages may lie below with everything set.
+    /// How many more levels of nested messages have every field set.
     depth: usize,
-    /// Something around it is secret.
+    /// A field around this position is secret.
     hidden: bool,
 }
 
 pub struct Maker {
     protocol: Protocol,
-    /// How many messages have to lie inside each one.
+    /// For each message, the least depth of messages that must lie inside it.
     least: BTreeMap<String, usize>,
-    /// What was set in a message that was asked for: `Def.colour`, and `Def.colour: Colour.RED`.
+    /// What [`Self::all`] has set so far: `Def.colour`, and `Def.colour: Colour.RED`.
     set: BTreeSet<String>,
 }
 
 impl Maker {
     pub fn new(protocol: Protocol) -> Self {
         let mut least = BTreeMap::new();
-        // Until nothing changes: a oneof whose arms hold the message itself is known late.
+        // Repeat until nothing changes: a oneof whose arms hold the message itself takes more than
+        // one round.
         loop {
             let of = |m: &Message| Some((m.name.clone(), least_inside(m, protocol.top, &least)?));
             let next: BTreeMap<_, _> = protocol.messages.values().filter_map(of).collect();
@@ -75,7 +76,7 @@ impl Maker {
         }
     }
 
-    /// As many messages as it takes to see each arm and each enum value of `name` once.
+    /// Enough messages to see each arm and each enum value of `name` once.
     pub fn all(&mut self, name: &str) -> Vec<Full> {
         let message = self.message(name).clone();
         let needs = |field: &Field| {
@@ -104,8 +105,9 @@ impl Maker {
         all
     }
 
-    /// What no number has, to be put behind the bytes of a message `name`: a field, and in each of its
-    /// enum fields a value. With where its reader has to say that it is.
+    /// Bytes to append to a message `name`, each with something that no number has: an unknown field,
+    /// and an unknown value for each of its enum fields. Each case also has the place and the kind of
+    /// error that the reader must report.
     pub fn unknown(&self, name: &str) -> Vec<(String, What, Vec<u8>)> {
         let mut field = Vec::new();
         Value::Number(1).write(UNKNOWN_FIELD, &mut field);
@@ -149,7 +151,7 @@ impl Maker {
         (live && field.life.feature.is_none()).then_some(field)
     }
 
-    /// The fields and enum values that no message had that was asked for.
+    /// The fields and enum values that were in no message of [`Self::all`] so far.
     pub fn never_set(&self) -> Vec<String> {
         let mut every = BTreeSet::new();
         for message in self.protocol.messages.values() {
@@ -204,7 +206,7 @@ impl Maker {
         self.live(message).filter(is_arm).collect()
     }
 
-    /// The enum's values with their full names, 0 among them: it is as good as any other.
+    /// The enum's values with their full names. 0 is one of them, because it is a valid value.
     fn values(&self, name: &str) -> Vec<(i32, String)> {
         let values = self.protocol.enums[name].values.iter();
         let live = values.filter(|v| v.life.live_at(self.protocol.top));
@@ -225,21 +227,21 @@ impl Maker {
         }
     }
 
-    /// Which variant of its value the field has, if this one of the message sets it: every field
-    /// is set, and one arm of each oneof.
+    /// Which variant of its value the field has, or `None` if this variant of the message does not
+    /// set it. A variant sets every field, but only one arm of each oneof.
     fn chosen(&self, message: &Message, field: &Field, variant: usize) -> Option<usize> {
         let beside = self.beside(message, field);
         if beside[variant % beside.len()].number != field.number {
             return None;
         }
-        // An arm has its next enum value when all arms had their turn.
+        // An arm gets its next enum value after every arm was set once.
         Some(match field.ty.enumeration() {
             Some(_) => variant / beside.len(),
             None => variant,
         })
     }
 
-    /// Whether the field is set at the lowest depth, where a message is left out if it can be.
+    /// Whether the field is set at the lowest level, where a nested message is left out if possible.
     fn needed(&self, message: &Message, field: &Field) -> bool {
         let Label::Oneof(oneof) = &field.label else {
             return field.ty.message().is_none();
@@ -303,7 +305,7 @@ impl Maker {
         }
     }
 
-    /// One value that is no map.
+    /// One value of a type that is not a map.
     fn value(&self, ty: &Type, place: Place, counts: &mut Counts) -> Value {
         counts.values += 1;
         let number = match place.hidden {
@@ -321,7 +323,7 @@ impl Maker {
             }
             Type::Scalar("double") => Value::Double(f64::from(number)),
             Type::Enum(name) => {
-                // A negative one is ten bytes long, as in every protobuf library.
+                // A negative value takes ten bytes, as in every protobuf library.
                 let (number, _) = self.enum_value(name, place.variant);
                 Value::Number(i64::from(number).cast_unsigned())
             }
@@ -377,7 +379,8 @@ fn varint(mut number: u64, out: &mut Vec<u8>) {
     out.push(number as u8);
 }
 
-/// `None`: some message inside it is not in `least` yet.
+/// The value of `Maker::least` for one message. `None` if a oneof has no arm whose message is in
+/// `least` yet.
 fn least_inside(message: &Message, top: u32, least: &BTreeMap<String, usize>) -> Option<usize> {
     let mut most = 0;
     if message.unset {

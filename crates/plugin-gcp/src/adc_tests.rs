@@ -9,8 +9,8 @@ fn adc_declares_exactly_the_helper_settings_it_decodes() {
     testing::assert_helper_fields_decode::<AdcConfig>(&GcpAdc.declaration().helper_fields);
 }
 
-/// The listener is presented by default, so the warning a container runner
-/// draws names the opt-out that serves nothing.
+/// The listener is presented by default, and a container runner may not reach
+/// it. The warning for that names the opt-out that serves nothing.
 #[test]
 fn the_unreachable_hint_names_the_opt_out() {
     let decl = GcpAdc.declaration().listener.expect("a listener");
@@ -87,10 +87,10 @@ fn doc(body: &str) -> serde_json::Value {
     serde_json::from_str(body).expect("json")
 }
 
-/// The token endpoint the ADC document names: the refresh-token grant
-/// carrying the listener's secret gets the token and its remaining life, as
-/// every library reads them; without the secret, with another one, or with
-/// another grant it is refused and carries no token; it takes no GET.
+/// The token endpoint answers a refresh-token grant that carries the
+/// listener's secret with the token and its remaining life, as every library
+/// reads them. A GET, a missing or wrong secret, or another grant is refused,
+/// and the refusal carries no token.
 #[test]
 fn the_token_endpoint_answers_only_the_presented_secret() {
     let (status, body) = ask(&granted());
@@ -199,11 +199,11 @@ fn a_failed_refresh_is_a_503_naming_the_reason() {
 }
 
 /// The declaration passes the host's check, beside the `gcp` presenter's
-/// (both name `GOOGLE_APPLICATION_CREDENTIALS`); a render names the ADC
-/// document first in the chain and Terraform's variables empty, and the
-/// document is exactly the authorized-user one the libraries read, its
-/// refresh going to the listener with its secret. Without a listener it
-/// refuses rather than render an address nothing answers.
+/// (both name `GOOGLE_APPLICATION_CREDENTIALS`). A render sets that variable
+/// to the ADC document and Terraform's variables to empty. The document is
+/// exactly the authorized-user one the libraries read, and its refresh goes to
+/// the listener with the listener's secret. Without a listener the render is
+/// refused, because nothing would answer the address.
 #[test]
 fn the_declaration_and_a_render_pass_the_host_check() {
     let p = GcpAdc;

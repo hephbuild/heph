@@ -1,15 +1,14 @@
 //! The `template` driver: render a declared template file with declared
 //! variables, and nothing else.
 //!
-//! Recipes reach for `sed -i` and `envsubst` to fill in a config file, which
-//! puts the substitution in a shell — where it depends on the host's `sed`, on
-//! quoting, and on whatever else is in scope. A template is a better shape for
-//! that job, and it does not need a subprocess at all: the inputs are declared,
-//! the output is declared, and the rendering happens in-process.
+//! A recipe that fills in a config file with `sed -i` or `envsubst` does the
+//! substitution in a shell. The result then depends on the host's `sed`, on
+//! quoting, and on whatever else is in scope. A template needs no subprocess:
+//! the inputs and the output are declared, and the rendering happens in-process.
 //!
-//! The rendering itself, and the two safety properties that go with it, live in
-//! `crates/template` — shared with the `tmpl` applet, because configuration that
-//! exists in two places drifts.
+//! The rendering itself, and its two safety properties, are in
+//! `crates/template`. The `tmpl` applet uses the same code, because two copies
+//! of a configuration drift apart.
 
 use crate::raw_file::{hash_field, pkg_out, raw_file_response};
 use anyhow::Context as _;
@@ -33,11 +32,11 @@ use xxhash_rust::xxh3::Xxh3;
 
 pub const DRIVER_NAME: &str = "template";
 
-/// What the def hash holds, bumped when that changes. Apart from
-/// [`TEMPLATE_FORMAT_VERSION`], the renderer's, which every exec target's
-/// def hash holds too.
+/// What the def hash holds, bumped when that changes. It is separate from
+/// [`TEMPLATE_FORMAT_VERSION`], the version of the renderer. The def hash of
+/// every exec target holds that one too, while the builtin toolbox is on.
 ///
-/// 2: `src`'s address is no longer in it.
+/// Version 2 does not hold `src`'s address.
 const DEF_FORMAT: &[u8] = b"template-def-v2\0";
 
 /// Config for a `template` target. `#[derive(Spec)]` provides the parser and
@@ -53,9 +52,8 @@ struct TemplateSpec {
     /// Variables the template can reference by name. A value may be, or
     /// contain, a `${read://pkg:name}` deferred value.
     ///
-    /// `Option` so that `None` means "no vars": a macro forwarding its own
-    /// `vars=None` default is the common shape, and it parsed before `vars`
-    /// became deferrable.
+    /// `None` means "no vars", because a macro often forwards its own
+    /// `vars=None` default.
     #[spec(ty = ParamType::map(ParamType::String))]
     vars: Option<BTreeMap<String, Deferred<String>>>,
     /// Mark the rendered file executable.
@@ -72,9 +70,9 @@ struct TemplateDef {
     /// whose iteration order is randomized per process, and an unordered fold
     /// would give the same target a different def hash on every run.
     ///
-    /// Held unresolved. A `${read:…}` is substituted at run, by the host; the
-    /// def — and so `heph inspect def` and the def hash — carries the reference
-    /// as written.
+    /// Held unresolved: the host substitutes a `${read:…}` at run. The def
+    /// carries the reference as written, and `heph inspect def` shows it that
+    /// way.
     vars: BTreeMap<String, Deferred<String>>,
     executable: bool,
 }
@@ -104,9 +102,10 @@ impl hplugin::driver::Driver for Driver {
             .unwrap_or_else(|| req.target_spec.addr.name.clone());
         let vars = spec.vars.unwrap_or_default();
         // `${src:}` is the sandbox path of an artifact, and this driver renders
-        // in-process with no sandbox to stage one into — the host completes a
+        // in-process, with no sandbox to stage one into. The host completes a
         // `${src:}` only in the managed-driver layer, so one here would fail at
-        // run with a message blaming heph. Refused where the author wrote it.
+        // run with a message that blames heph. Parse refuses it instead, where
+        // the author wrote it.
         for (k, v) in &vars {
             if let Some(r) = hcore::template::first_ref_of(v.raw(), &[hcore::template::SRC_KIND]) {
                 anyhow::bail!(
@@ -227,10 +226,9 @@ impl hplugin::driver::Driver for Driver {
 
 /// The template's text: the one file the `src` dep produced.
 ///
-/// Requiring exactly one is the point. A `src` that resolves to several files
-/// has no defensible answer — picking the first would depend on walk order —
-/// so it is refused with the count, and a `src` that produced none names the
-/// address that was supposed to produce it.
+/// A `src` that gives several files is refused, with the count, because which
+/// one comes first depends on the walk order. A `src` that gives no file is
+/// refused too.
 fn read_single_file(req: &RunRequest<'_, '_>) -> anyhow::Result<String> {
     use std::io::Read as _;
 
@@ -329,8 +327,6 @@ mod tests {
             .await?
             .target_def)
     }
-
-    // ---- rendering ----
 
     // ---- parse / cache key ----
 
@@ -451,9 +447,9 @@ mod tests {
         assert!(Driver.schema().accepts_deferred);
     }
 
-    /// I3: a `${runtime_read://…}` is a label, and `vars` is where `template`
-    /// takes one. It parses, and the def hash covers the reference text: a
-    /// different reference is a different key.
+    /// `vars` is where `template` takes a `${runtime_read://…}`. What it reads is
+    /// in no key, so the def hash covers the text of the reference: a different
+    /// reference is a different key.
     #[tokio::test]
     async fn runtime_read_allowed_or_refused_per_driver() {
         let with = |v: &str| config(&[("src", s(":conf.j2")), ("vars", vars(&[("version", v)]))]);
@@ -513,8 +509,8 @@ mod tests {
 
     #[tokio::test]
     async fn vars_none_means_no_vars() {
-        // `def conf(name, vars = None): target(..., vars = vars)` — a macro
-        // forwarding its default. It parsed before `vars` became deferrable.
+        // A macro forwards its default:
+        // `def conf(name, vars = None): target(..., vars = vars)`.
         let none = parse(
             "//pkg:conf",
             config(&[("src", s(":conf.j2")), ("vars", Value::Null())]),

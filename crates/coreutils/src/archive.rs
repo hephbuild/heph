@@ -1,25 +1,25 @@
-//! `tar`, `gzip`/`gunzip` and `zstd` — reproducible by default.
+//! `tar`, `gzip`/`gunzip` and `zstd`, reproducible by default.
 //!
-//! These are the applets where the divergence is not a flag but the *bytes*.
-//! GNU tar and bsdtar disagree about which of `--transform`, `--sort`,
-//! `--owner` and `--mtime` exist at all; `gzip` writes the source filename and
-//! its mtime into the header unless told not to; and `zstd` is not installed by
-//! default on either host. Archiving the same tree twice, on two machines,
-//! should produce the same bytes — and with the host tools it does not.
+//! The same tree must give the same archive bytes on two machines. The host
+//! tools do not do that:
 //!
-//! So the reproducible settings are the *defaults* here, not flags anyone has
-//! to remember:
+//! * GNU tar and bsdtar do not both have `--transform`, `--sort`, `--owner` and
+//!   `--mtime`;
+//! * `gzip` writes the source filename and its mtime into the header by default;
+//! * `zstd` is not installed by default on Linux or macOS.
 //!
-//! * entries sorted by path, so the archive does not inherit directory order;
-//! * uid/gid 0 and empty owner names, so it does not inherit whoever built it;
+//! So the reproducible settings are the defaults here:
+//!
+//! * entries sorted by path, so the archive does not depend on directory order;
+//! * uid/gid 0 and empty owner names, so it does not depend on who built it;
 //! * mtime from `SOURCE_DATE_EPOCH` when set, otherwise 0;
 //! * no gzip header name or timestamp.
 //!
 //! `tar -c` writes through `harchive::write` (`crates/archive`), the writer the
-//! `archive.create` driver uses; only `SOURCE_DATE_EPOCH` is read here.
+//! `archive.create` driver uses. Only this module reads `SOURCE_DATE_EPOCH`.
 //!
-//! There is deliberately no flag to turn any of that off. A recipe that wants a
-//! non-reproducible archive is a recipe with a bug.
+//! No flag turns any of that off, on purpose: a recipe that needs a
+//! non-reproducible archive has a bug.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -31,21 +31,17 @@ const ERROR: i32 = 1;
 
 /// Timestamp stamped into every entry.
 ///
-/// `SOURCE_DATE_EPOCH` is the cross-ecosystem convention for exactly this, so a
-/// workspace that already sets it gets archives that agree with everything else
-/// it builds. Without it, 0 — a real timestamp is the single most common reason
-/// two builds of the same tree differ.
+/// Many build tools read `SOURCE_DATE_EPOCH`, so a workspace that sets it gets
+/// the same timestamp from all of them. Without it, the timestamp is 0: a real
+/// one would make two builds of the same tree differ.
 fn source_date_epoch() -> u64 {
     parse_epoch(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref())
 }
 
-/// The parsing half, split out so it can be tested without touching the
-/// process environment.
-///
-/// Mutating `SOURCE_DATE_EPOCH` from a test is not a local act: the test
-/// harness is one process, tests run in parallel, and anything else reading it
-/// — such as the archive writer — sees the change. That is exactly how the
-/// original version of this test passed locally and failed on CI.
+/// Separate from [`source_date_epoch`] so that a test does not have to change
+/// the process environment. Under `cargo test`, tests run in parallel in one
+/// process, so a test that sets `SOURCE_DATE_EPOCH` changes what the others
+/// read.
 fn parse_epoch(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
 }
@@ -132,8 +128,8 @@ fn parse_tar(argv: &[OsString]) -> Result<TarOptions, String> {
 /// Every file and symlink under `root`, in path order.
 ///
 /// The walk visits each directory's entries by name, so it does not depend on
-/// the filesystem's directory order — nor does which error it stops at — and
-/// a depth-first walk in name order already yields the paths sorted.
+/// the filesystem's directory order. Neither does the error it stops at. A
+/// depth-first walk in name order already yields the paths sorted.
 fn walk_sorted(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for entry in walkdir::WalkDir::new(root)
@@ -153,10 +149,9 @@ fn tar_create(o: &TarOptions) -> io::Result<()> {
     tar_create_at(o, source_date_epoch())
 }
 
-/// The archive itself is written by the shared reproducible writer
-/// (`harchive::write`), the one the `archive.create` driver uses: it sorts the
-/// members by name and flattens owners, modes and times. What stays here is
-/// turning the command line into members.
+/// Turns the command line into members. The shared reproducible writer
+/// (`harchive::write`), which the `archive.create` driver also uses, writes the
+/// archive: it sorts the members by name and normalizes owners, modes and times.
 fn tar_create_at(o: &TarOptions, mtime: u64) -> io::Result<()> {
     let Some(file) = &o.file else {
         return Err(io::Error::other("-f is required"));
@@ -174,9 +169,9 @@ fn tar_create_at(o: &TarOptions, mtime: u64) -> io::Result<()> {
                 });
             }
         } else {
-            // The shared writer refuses `.` and empty components in a name;
-            // `tar -cf out.tar ./a.txt` (or `a//b`, `a/./b`) has always
-            // archived as the normalized name, so normalize it here.
+            // The shared writer refuses `.` and empty components in a name.
+            // `tar -cf out.tar ./a.txt` (or `a//b`, `a/./b`) must archive
+            // under the normalized name, so normalize it here.
             let name = p
                 .components()
                 .filter(|c| !matches!(c, Component::CurDir))
@@ -185,8 +180,7 @@ fn tar_create_at(o: &TarOptions, mtime: u64) -> io::Result<()> {
         }
     }
 
-    // The compressor is chosen here rather than by extension: guessing from a
-    // name is how you end up with a `.tar.gz` that is not gzipped.
+    // The flags choose the compressor, never the extension of the archive.
     let format = if o.gzip {
         harchive::Format::TarGz
     } else if o.zstd {
@@ -216,8 +210,8 @@ fn open_maybe_compressed(path: &Path) -> io::Result<Box<dyn Read>> {
     let read = probe.read(&mut magic)?;
     let head = magic.get(..read).unwrap_or(&[]);
     let rest: Box<dyn Read> = Box::new(io::Cursor::new(head.to_vec()).chain(probe));
-    // Detected from the bytes, not the name: an archive named `.tar` that is
-    // gzipped should still extract rather than fail confusingly.
+    // Detected from the bytes, not the name, so that a gzipped archive named
+    // `.tar` still extracts.
     if head.starts_with(&[0x1f, 0x8b]) {
         Ok(Box::new(flate2::read::GzDecoder::new(rest)))
     } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
@@ -322,8 +316,8 @@ fn parse_compress(
 /// Wrap `w` in the compressor for `kind`.
 fn encoder(kind: Kind, w: Box<dyn Write>, level: Option<u32>) -> io::Result<Box<dyn Write>> {
     Ok(match kind {
-        // `GzBuilder` with no filename and no mtime: gzip normally records both,
-        // which is why gzipping the same bytes twice gives two different files.
+        // `GzBuilder` with no filename and no mtime. gzip records both by
+        // default, so the same bytes can give two different files.
         Kind::Gzip => Box::new(
             flate2::GzBuilder::new()
                 .mtime(0)
@@ -429,8 +423,8 @@ fn compress_main(kind: Kind, argv: Vec<OsString>, decompress_by_default: bool) -
                 io::copy(&mut src, &mut e)?;
                 e.flush()?;
             }
-            // gzip replaces its input unless told to keep it; `-c` never does,
-            // because it did not create the destination.
+            // gzip replaces its input unless `-k` is given. `-c` never removes
+            // the input, because it creates no destination file.
             if !o.keep && !o.to_stdout {
                 std::fs::remove_file(path)?;
             }
@@ -486,7 +480,6 @@ mod tests {
         assert_eq!(b.file, Some(PathBuf::from("out.tar")));
     }
 
-    /// The property the whole module exists for.
     #[test]
     fn the_same_tree_tars_to_the_same_bytes() {
         let build = |dir: &Path, out: &Path| {
@@ -565,10 +558,8 @@ mod tests {
             ])),
             OK
         );
-        // The declared epoch, whatever it is — this must not assume it is
-        // unset, because the devenv shell and CI both export
-        // `SOURCE_DATE_EPOCH`, and a test that hardcodes 0 passes only where
-        // nothing set it.
+        // Do not hardcode 0: the devenv shell and CI both export
+        // `SOURCE_DATE_EPOCH`.
         let declared = source_date_epoch();
         let on_disk = std::fs::metadata(dir.path().join("f"))
             .unwrap()
@@ -600,12 +591,11 @@ mod tests {
         assert_eq!(seen, 1);
     }
 
-    /// `tar -c`'s bytes, pinned: the hashes were captured from the writer as it
-    /// was before it moved into the shared `archive` crate, so a change to that
-    /// writer which moves a single byte of what `tar -c` produces fails here.
-    /// The tree covers what reaches a header: an executable and a
-    /// non-executable file (and modes beyond the execute bit), a nested
-    /// directory, symlinks, and a path over tar's 100-byte name field.
+    /// The bytes of `tar -c` are pinned: a change to the shared writer of the
+    /// `archive` crate that moves one byte of them fails here. The tree covers
+    /// what reaches a header: an executable and a non-executable file (and modes
+    /// beyond the execute bit), a nested directory, symlinks, and a path over
+    /// tar's 100-byte name field.
     #[test]
     fn tar_create_bytes_are_pinned() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -660,8 +650,8 @@ mod tests {
     }
 
     /// A FILE argument spelled with `.` or doubled separators archives under
-    /// its normalized name, as it did before the shared writer, which refuses
-    /// such names, took over.
+    /// its normalized name. The shared writer refuses such names, so without the
+    /// normalization `tar` would fail.
     #[test]
     fn a_file_argument_is_archived_under_its_normalized_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -790,8 +780,7 @@ mod tests {
 
     #[test]
     fn compression_is_detected_from_the_bytes_not_the_name() {
-        // A `.tar` that is actually gzipped must still extract: guessing from
-        // the name is how you get a confusing failure instead of a file.
+        // A `.tar` that is gzipped must still extract.
         let src = tempfile::tempdir().unwrap();
         write(src.path(), "f", "content");
         let out = src.path().join("misnamed.tar");

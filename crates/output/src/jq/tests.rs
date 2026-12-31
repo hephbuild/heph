@@ -159,9 +159,9 @@ fn compile_errors_name_the_column() {
     assert!(err.contains("line 2, column 3"), "{err}");
 }
 
-/// An eval thread that panics mid-filter drops its sender without `Done`:
-/// the results before it stay on stdout, and the run fails with exit 1
-/// instead of passing a short output off as whole.
+/// An eval thread that panics mid-filter drops its sender without `Done`.
+/// The results before it stay on stdout, and the run fails with exit 1.
+/// Otherwise a short output would look complete.
 #[test]
 fn jq_eval_panic_is_a_runtime_error() {
     let (tx, rx) = mpsc::sync_channel::<Msg>(CHANNEL_DEPTH);

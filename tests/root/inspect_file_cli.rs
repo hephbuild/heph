@@ -16,10 +16,10 @@ use serde_json::Value;
 
 const CONFIG: &str = "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n";
 
-/// The Go-shaped fixture of examples 1 and 6: a cached package target on
-/// every test file, three entrypoint families bound by a symbol pattern
-/// (one of them with a debug endpoint), a fixed line, a glob that matches no
-/// test file, an uncached target, and a target with no attach entries.
+/// Targets like those of the Go plugin: a cached package target on every test
+/// file, and three entrypoint families bound by a symbol pattern, one with a
+/// debug endpoint. Beside them: a fixed line, a glob that matches no test
+/// file, an uncached target, and a target with no attach entries.
 const BUILD: &str = r#"
 TEST = r"^func (Test\w*)\("
 target(name = "test", driver = "bash", run = "echo ok > $OUT", out = "o.txt",
@@ -121,8 +121,8 @@ fn json(cwd: &Path, env: &[(&str, &str)], args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}\n{what}"))
 }
 
-/// The words a POSIX shell reads from `line`, through a real `sh`: the proof
-/// a printed command pastes into a shell as the argv it stands for.
+/// The words that a real `sh` reads from `line`. They prove that a printed
+/// command, pasted into a shell, gives the argv it stands for.
 fn shell_words(line: &str) -> Vec<String> {
     let out = Command::new("sh")
         .arg("-c")
@@ -149,10 +149,10 @@ fn addrs(doc: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The text rows, one per row, then the JSON's: same rows, same order, and
-/// each printed command is, word for word in a shell, `heph` + `argv[1..]`.
-/// Header only without `:line`; `:line` keeps the rows whose range holds
-/// it; every optional field is present, null when unset.
+/// The text and the JSON have the same rows in the same order. A shell reads
+/// each printed command as `heph` + `argv[1..]`. The text has a header only
+/// without `:line`, and `:line` keeps the rows whose range holds it. In the
+/// JSON every optional field is present, null when unset.
 #[test]
 fn inspect_file_text_and_json() {
     let ws = workspace();
@@ -356,9 +356,10 @@ fn inspect_file_text_and_json() {
     assert!(stderr(&out).contains("lines are 1-based"), "{what}");
 }
 
-/// `--explain` names the owners, each candidate's reason, each pattern's
-/// count, and, with entrypoint rows, that their pass is not a CI pass and
-/// the cached targets attached to the same file — candidates, not a link.
+/// `--explain` names the owners, each candidate's reason and each pattern's
+/// count. With entrypoint rows, it also says that their pass is not a CI pass,
+/// and names the cached targets attached to the same file. Those are only
+/// candidates: nothing links them to the entrypoint.
 #[test]
 fn inspect_file_explain() {
     let ws = workspace();
@@ -627,7 +628,7 @@ t("huge", "huge.txt", r"^(\w{20000})")
     assert_eq!(out.status.code(), Some(0), "{what}");
     let err = stderr(&out);
     // The unknown driver is reported before the param reference it would
-    // refuse (82ea226b8).
+    // refuse.
     assert!(
         err.contains("skipped (get_failed): //g:nod: driver not found: nope"),
         "{what}"

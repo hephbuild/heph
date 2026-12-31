@@ -1,6 +1,6 @@
-//! The engine of a server whose own did not build: it knows the root and
-//! nothing else, so the editor keeps its server, the syntax stays checked and
-//! the errors have somewhere to be shown. The first build that succeeds
+//! The engine that a server uses while its own does not build. It knows the
+//! root and nothing else. With it, the editor keeps its server, which still
+//! checks the syntax and shows the errors. The first build that succeeds
 //! replaces it.
 
 use hplugin::config::Options;

@@ -17,9 +17,10 @@
 //!
 //! The first block is the table of features both sides are built with. A side
 //! whose build ends at a lower number has only the lines up to that number,
-//! and reaches the same answer. The features are made up; number 1's own are in
-//! the schema. A line has what decides an answer and no more: neither the
-//! fallback of a feature nor what a relay does with it is part of one.
+//! and reaches the same answer. The features are invented for this file. The
+//! real features of number 1 are in the schema. A line holds only what decides
+//! an answer. It leaves out the fallback of a feature and what a relay does
+//! with the feature.
 
 use super::{Block, Error, HEADER, Problem, blocks, checked, from_hex, line, number, to_hex};
 use crate::agree::{Side, is_feature_name};
@@ -64,7 +65,7 @@ impl Agreement {
         let mut seen = BTreeSet::new();
         let mut end = 0;
         if let Some(mut table) = blocks.next() {
-            // The table has a line at least, as every block does.
+            // The table has at least one line, as every block does.
             while features.is_empty() || !table.lines.is_empty() {
                 let line = table.next;
                 let feature = feature(&mut table)?;
@@ -85,7 +86,7 @@ impl Agreement {
         Ok(Agreement { features, records })
     }
 
-    /// The one text of this value. Fails on one that no file holds.
+    /// The only text for this value. Fails on a value that no file can hold.
     pub fn write(&self) -> Result<String, Error> {
         let mut text = format!("{HEADER}\n\n");
         for feature in &self.features {

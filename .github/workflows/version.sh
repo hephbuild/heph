@@ -3,10 +3,10 @@ set -e
 
 # Optional first argument: build number
 build_number="${1:-}"
-# Optional second argument: commit-ish to describe (default HEAD) — lets a
-# caller compute the version another commit built under, without checking it
-# out. Used to re-derive a past PR/push's version tag from its SHA + the
-# run_number of the CI run that built it (see the `perfbench` job).
+# Optional second argument: commit-ish to describe (default HEAD). It gives the
+# version that another commit was built under, without a checkout of it. The
+# `perfbench` job passes the SHA of its baseline commit, with the run_number of
+# the CI run that built it.
 ref="${2:-HEAD}"
 
 # Get the full description of current commit relative to last tag
@@ -16,7 +16,6 @@ describe=$(git describe --tags --long --always "$ref")
 
 # If we're exactly on a tag, just output the tag
 if git describe --tags --exact-match "$ref" 2>/dev/null >/dev/null; then
-    # Get the most recent tag
     git describe --tags --abbrev=0 "$ref"
 else
     # Parse the describe output

@@ -1,8 +1,10 @@
-//! What heph fails a plugin's call with. The error can be another plugin's, in that one's words, so
-//! every secret that heph knows is taken out of it, as out of a plugin's log line ([`live_needles`]).
+//! The errors with which heph fails a plugin's call. An error can hold the words of another plugin. So
+//! heph removes every secret that it knows from the text, as it does for a plugin's log line
+//! ([`live_needles`]).
 //!
-//! The values that a request has beside those are not here. That is the secret of a run's own listener,
-//! and a failed run crosses only as its record, which the engine has blanked of them.
+//! One secret is not known here: the secret of a run's own listener, which belongs to one request. A
+//! failed run crosses to the plugin only as its record, and the engine has already removed that secret
+//! from the record.
 
 use crate::logs::live_needles;
 use buffa::Message as _;
@@ -19,7 +21,8 @@ pub(crate) enum HephProtocol {}
 
 impl Protocol for HephProtocol {
     const SCHEMA: &'static Schema = &Schema {
-        // The first is for a failure that has no line yet, such as a panic in heph's own code.
+        // `write_error` is for a failure without a connection's line, such as a panic in heph's own
+        // code.
         write_error: write,
         write_heph_error: write,
         ..*PluginProtocol::SCHEMA
@@ -30,7 +33,8 @@ fn write(error: &anyhow::Error, features: &Features) -> Vec<u8> {
     blanked(|blank| error_from_heph(error, features, blank)).encode_to_vec()
 }
 
-/// Calls `writes` with what takes the secrets out of a text, or with nothing while heph knows none.
+/// Calls `writes` with a function that removes the secrets from a text, or with `None` while heph knows
+/// no secret.
 pub(crate) fn blanked<T>(writes: impl FnOnce(Option<Blank<'_>>) -> T) -> T {
     match live_needles() {
         Some(needles) => writes(Some(&|text| *text = redact_str(&needles, text))),

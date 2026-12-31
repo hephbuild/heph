@@ -33,9 +33,9 @@ inputs:
 runs:
   using: composite
   steps:
-    # download-attempts/timeouts make fixed-output fetches (e.g. rust-overlay
-    # patches) retry instead of hard-failing on a transient network blip, which
-    # was a recurring "path '/nix/store/…patch' is not valid" rerun trigger.
+    # download-attempts and the timeouts make a fixed-output fetch (e.g. a
+    # rust-overlay patch) retry after a short network error. Without them the job
+    # fails with "path '/nix/store/…patch' is not valid" and needs a rerun.
     # narinfo negative-ttl=0 stops a momentary "not found" from being cached for
     # the rest of the job.
     - uses: cachix/install-nix-action@v31
@@ -48,37 +48,37 @@ runs:
           narinfo-cache-negative-ttl = 0
 
     # Persist the Nix store (rust-overlay toolchain, devenv env, …) across runs.
-    # Cold runners otherwise re-realize the whole toolchain every job, which
-    # intermittently fails to fetch/realize a rust-overlay patch, forcing reruns.
-    # Keyed on the devenv lock so a toolchain bump busts the cache.
+    # Without it, a cold runner realizes the whole toolchain again in every job,
+    # and sometimes fails to fetch a rust-overlay patch, which forces a rerun.
+    # The key holds the devenv lock, so a toolchain bump gets a new cache.
     - name: Cache Nix store
       uses: nix-community/cache-nix-action@v7
       with:
-        # Keyed on arch as well as OS: the store holds realized derivations for
-        # the runner's own system, so an arm64 runner restoring an x86_64 store
-        # registers paths it cannot execute — which surfaces as the "path is not
-        # valid" eval failure the repair step below exists to fight.
+        # The key holds the arch as well as the OS, because the store holds
+        # realized derivations for the runner's own system. An arm64 runner that
+        # restores an x86_64 store registers paths it cannot execute. That shows
+        # up as the "path is not valid" eval failure that the repair step below
+        # is for.
         primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('devenv.lock', 'devenv.nix', 'devenv.yaml') }}
         restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
-        # PRs are restore-only. Every PR ref used to save its own ~1.5 GB copy
-        # per OS; with the repo's 10 GB Actions cache quota that LRU-evicted
-        # master's copies before the next PR could read them, so jobs kept
-        # starting cold. Only master writes the store now; PRs read it.
+        # Only master writes the store, and PRs read it. If every PR ref saved its
+        # own ~1.5 GB copy per OS, the repo's 10 GB Actions cache quota would
+        # evict master's copies before the next PR could read them, and jobs would
+        # start cold.
         save: ${{ github.ref == 'refs/heads/master' }}
         gc-max-store-size-linux: 5368709120
         gc-max-store-size-macos: 5368709120
 
-    # From the upstream nixpkgs that devenv.lock already pins (the base of the
-    # devenv-nixpkgs fork the shell uses), not `nixpkgs#devenv`. That
-    # resolves through the registry to the nixpkgs-unstable channel, so every
-    # job downloaded and unpacked the whole channel tarball just to name one
-    # package: 44s on the macOS runner. The locked GitHub tarball is the one
-    # `devenv shell` fetches anyway (3s), and Hydra builds devenv for all
-    # three systems from it.
+    # devenv comes from the upstream nixpkgs that devenv.lock already pins (the
+    # base of the devenv-nixpkgs fork the shell uses), not from `nixpkgs#devenv`.
+    # That name resolves through the registry to the nixpkgs-unstable channel, so
+    # every job would download and unpack the whole channel tarball for one
+    # package: 44s on the macOS runner. `devenv shell` fetches the locked GitHub
+    # tarball anyway (3s), and Hydra builds devenv for all three systems from it.
     #
-    # Not the root `nixpkgs` input: devenv-nixpkgs patches its source at eval
-    # time (import-from-derivation, 23s). Falls back to the channel if a
-    # devenv-nixpkgs bump renames its `nixpkgs-src` input.
+    # The root `nixpkgs` input is not used either, because devenv-nixpkgs patches
+    # its source at eval time (import-from-derivation, 23s). The step falls back to
+    # the channel if a devenv-nixpkgs bump renames its `nixpkgs-src` input.
     - name: Install devenv.sh
       shell: bash
       run: |
@@ -89,20 +89,21 @@ runs:
         }
         nix profile add "$ref#devenv"
 
-    # A restored cache can be partial or corrupt — on macOS the gtar restore
-    # itself sometimes aborts mid-extraction ("Failed to restore the cache"),
-    # and the store GC can drop a fixed-output source — leaving registered-but-
-    # invalid paths. `devenv shell` then hard-fails with "Failed to get drvPath
-    # from shell derivation" / "path '/nix/store/…' is not valid" and the job
-    # needs a manual rerun. Re-substitute any registered path that is missing,
-    # then warm the devenv shell with retries: each failed attempt repairs
-    # again, this time re-hashing every path's contents, and drops the local
-    # devenv eval cache so a poisoned restore self-heals in place.
+    # A restored cache can be partial or corrupt, with paths that are registered
+    # but not valid. On macOS the gtar restore sometimes aborts during extraction
+    # ("Failed to restore the cache"), and the store GC can drop a fixed-output
+    # source. `devenv shell` then fails with "Failed to get drvPath from shell
+    # derivation" / "path '/nix/store/…' is not valid", and the job needs a manual
+    # rerun.
     #
-    # Only the existence check runs up front (under a second). The content
-    # check re-hashes the whole ~5 GB store: 5s on linux, but 82s on the
-    # macOS runner, paid by every healthy job. It runs only once `devenv
-    # shell` has failed, which is how a damaged restore shows itself.
+    # So this step fetches every registered path that is missing, then warms the
+    # devenv shell with retries. Each failed attempt repairs again, this time
+    # hashing the contents of every path, and drops the local devenv eval cache.
+    #
+    # Only the existence check runs first (under a second). The content check
+    # hashes the whole ~5 GB store: 5s on linux, but 82s on the macOS runner, which
+    # every healthy job would pay. It runs only after `devenv shell` has failed,
+    # which is how a damaged restore shows itself.
     - name: Repair store + warm devenv shell
       shell: bash
       run: |
@@ -119,37 +120,34 @@ runs:
         # Surface the real error if the store is still broken after retries.
         devenv shell true
 
-    # kache stores objects in Cloudflare R2 rather than an actions/cache
-    # tarball. Object storage is shared across every branch, PR and runner, is
-    # not subject to the repo's Actions cache quota, and needs no cache key at
-    # all: kache's own content hash of (source, args, compiler) already
-    # separates lint's check units from the release builds. The tarball scheme
-    # could not — jobs sharing a key clobbered each other, and a job that
-    # restored a foreign tarball compiled the whole workspace at a 0% hit rate,
-    # then dropped its own results because actions/cache does not re-save an
-    # existing key.
+    # kache stores objects in Cloudflare R2, not in an actions/cache tarball.
+    # Every branch, PR and runner shares the object storage, and the repo's
+    # Actions cache quota does not apply to it. It also needs no cache key: kache's
+    # own content hash of (source, args, compiler) separates lint's check units
+    # from the release builds. With a tarball, jobs that share a key overwrite each
+    # other. A job that restores another job's tarball compiles the whole workspace
+    # at a 0% hit rate. It then loses its own results, because actions/cache does
+    # not save an existing key again.
     #
-    # Same bucket and API token as the sccache setup this replaced. kache's
-    # object layout (`<prefix>/v3/packs/…`, `<prefix>/v3/manifests/…`) shares no
-    # keys with sccache's, so the two never collide. Bump both prefixes to
-    # invalidate every cached object at once, and whenever a kache upgrade moves
-    # its cache-key version, so the old entries age out instead of sitting next
-    # to ones nothing can hit. `v1` was kache 0.13's key format, `v2` kache
-    # 1.x's (key version 33), `v3` is kache 2.2's (key version 35).
+    # The bucket can also hold objects that sccache wrote. kache's object layout
+    # (`<prefix>/v3/packs/…`, `<prefix>/v3/manifests/…`) shares no keys with
+    # sccache's, so the two never collide. Bump both prefixes to invalidate every
+    # cached object at once. Bump them too when a kache upgrade moves its cache-key
+    # version, so that the old entries, which nothing can hit, age out. The prefix
+    # `v3` holds the keys of kache 2.2 (key version 35).
     #
-    # Who writes where. On GitHub Actions kache refuses remote writes unless the
-    # job is a push to a protected branch, whatever the credential allows — so
-    # `master` pushes publish to `prefix`, and nothing else would publish at
-    # all. A `pull_request` job reads `prefix` first, then
-    # `pull_request_prefix`, and writes only to the latter, so a PR's second
-    # push (or a rerun) reuses what its first one compiled. The two prefixes
+    # Who writes where: on GitHub Actions kache refuses remote writes unless the
+    # job is a push to a protected branch, whatever the credential allows. So
+    # `master` pushes publish to `prefix`. A `pull_request` job reads `prefix`
+    # first, then `pull_request_prefix`, and writes only to the latter, so a PR's
+    # second push (or a rerun) reuses what its first one compiled. The two prefixes
     # must not contain each other. The R2 token can write both: kache's policy
     # keeps PR entries out of `master`'s prefix, the bucket does not.
     #
-    # In a config file rather than `KACHE_S3_*`: `kache daemon start` drops the
-    # remote-selecting variables from the daemon's environment, and the daemon
-    # owns every remote lookup and upload. `KACHE_CONFIG` and the credentials
-    # are kept.
+    # The settings are in a config file, not in `KACHE_S3_*`, because `kache daemon
+    # start` drops the variables that select the remote from the daemon's
+    # environment. The daemon does every remote lookup and upload. It keeps
+    # `KACHE_CONFIG` and the credentials.
     - name: Configure kache remote (R2)
       if: inputs.cargo-target != ''
       shell: bash
@@ -158,9 +156,9 @@ runs:
       run: |
         if [ -z "$R2_SECRET" ]; then
           # Fork PRs are not given secrets. kache still caches to local disk
-          # without a remote, so rustc keeps a working wrapper; it is cold and
-          # dies with the job. (The first compile starts a local-only daemon
-          # on its own — see the next step.)
+          # without a remote, so rustc keeps a working wrapper. That cache starts
+          # cold and is lost with the job. The first compile starts a local-only
+          # daemon by itself (see the next step).
           echo "::notice title=kache::no R2 credentials — local disk only (cold cache)"
           exit 0
         fi
@@ -183,44 +181,42 @@ runs:
         EOF
         {
           echo "KACHE_CONFIG=$config"
-          # Both halves are required: given only one, kache logs a warning and
-          # silently falls back to the AWS credential chain, which on a runner
-          # means "no credentials" dressed up as a wrong-credentials error.
+          # Both halves are required. With only one, kache logs a warning and
+          # falls back to the AWS credential chain. A runner has no credentials
+          # there, but the error says that they are wrong.
           echo "KACHE_S3_ACCESS_KEY=47bb1ffef0f93339c11fa28d7540fc3c"
           echo "KACHE_S3_SECRET_KEY=$R2_SECRET"
         } >> "$GITHUB_ENV"
 
-    # The remote is inert without the daemon: the wrapper delegates remote
-    # lookups and uploads to it, so a daemon-less job would fill a local store
-    # that nothing reads and nothing publishes. It must start *after* the step
-    # above, because a running daemon's environment is fixed at spawn — it would
-    # otherwise come up with no R2 config and never pick it up.
+    # The remote does nothing without the daemon, because the wrapper delegates
+    # remote lookups and uploads to it. A job without a daemon would fill a local
+    # store that nothing reads and nothing publishes. The daemon must start *after*
+    # the step above: its environment is fixed when it starts, so an earlier daemon
+    # would never see the R2 config.
     #
-    # `devenv shell`, not bare `kache`: the binary lives in the devenv profile
-    # (see devenv.nix), which is not on the job's default PATH.
+    # The command runs through `devenv shell` because the `kache` binary is in the
+    # devenv profile (see devenv.nix), which is not on the job's default PATH.
     #
-    # Skipped without credentials: there is nothing to upload, and since kache
-    # 2 the first compile starts a local-only daemon by itself anyway. The
-    # matching drain step in each job stops whichever daemon is running.
+    # The step is skipped without credentials. There is nothing to upload then, and
+    # the first compile starts a local-only daemon by itself (kache 2 and later).
+    # The drain step in each job stops whichever daemon is running.
     #
-    # The daemon is started here but drained *there*: every compiling job ends
-    # with its own `kache stats + drain uploads` step. That asymmetry is not a
-    # preference — `post:`/`post-if:` exist only for `runs.using: node20`
-    # JavaScript actions, and this is a composite one, so it has nowhere to hang
-    # a job-end hook. (Nesting a JS action here would work — `actions/cache`
-    # below does exactly that for its save — but it would be this repo's first
-    # JS action, and it would bury `kache stats` in a collapsed post group.)
+    # The daemon starts here, but every compiling job drains it with its own `kache
+    # stats + drain uploads` step. This action cannot do it: `post:`/`post-if:`
+    # exist only for JavaScript actions (`runs.using: node20`), and this is a
+    # composite one. A nested JavaScript action would work, as `actions/cache` below
+    # does for its save. But this repo would then have to maintain one, and `kache
+    # stats` would be hidden in a collapsed post group.
     #
-    # The cost of the per-job copies is that a new compiling job can forget one,
-    # and the symptom is silent: the cache still reads correctly, it just stops
-    # filling. If you add a job that compiles, add the drain step too.
+    # So if you add a job that compiles, add the drain step too. Nothing fails
+    # without it: the cache still reads correctly, but it stops filling.
     - name: Start kache daemon
       if: inputs.cargo-target != '' && inputs.r2-secret != ''
       shell: bash
       run: devenv shell bash -- -e -c 'kache daemon start && kache daemon'
 
-    # Cargo registry/git only — crate downloads + index. Compiled artifacts are
-    # handled by kache (above), so target/ is intentionally not cached here.
+    # Only the cargo registry and git: crate downloads and the index. kache (above)
+    # handles compiled artifacts, so target/ is not cached here, on purpose.
     - name: Cargo registry cache
       if: inputs.cargo-target != ''
       uses: actions/cache@v6

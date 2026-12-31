@@ -1,7 +1,7 @@
-//! The run's refresh-ahead task (R-I14, R-D7, R-D8, R-D12): its events,
-//! their collapse, the floor, one task per run, and refreshes that do not
-//! wait on each other. Paused tokio time drives the fake [`Clock`], so the
-//! sources here mint tokens from that clock, not the host's.
+//! The run's refresh-ahead task: its events, their collapse, the floor, one
+//! task per run, and refreshes that do not wait on each other. Paused tokio
+//! time drives the fake [`Clock`], so the sources here mint tokens from that
+//! clock, not the host's.
 
 use super::*;
 use crate::engine::Engine;
@@ -155,9 +155,9 @@ struct Harness {
     rx: tokio::sync::mpsc::UnboundedReceiver<BuildEvent>,
     clock: Clock,
     home: tempfile::TempDir,
-    /// The test's own [`REFRESH_CLI_MAX`] permits: under a paused clock, a
-    /// wait on the process's, held by another test's runtime, would let
-    /// this one's clock auto-advance past what it measures.
+    /// The test's own [`REFRESH_CLI_MAX`] permits. The process's permits can
+    /// be held by the runtime of another test. A wait on them would let this
+    /// test's paused clock auto-advance past what it measures.
     permits: Arc<tokio::sync::Semaphore>,
     _engine: Arc<Engine>,
     _dir: tempfile::TempDir,
@@ -279,11 +279,11 @@ fn due(clock: &Clock, value: &str, key: &str) -> Acquired {
     )
 }
 
-/// R-D12: every outcome of an attempt, and every failure and
-/// cannot-refresh reason, is its own typed event carrying the credential,
-/// the consumer, its files and the attempt. `armed`, `short_lifetime`,
-/// `snapshot_only` and `stopped` come from arming, a pinned file, an
-/// environment snapshot and teardown.
+/// Every outcome of an attempt, and every failure and cannot-refresh reason,
+/// is its own typed event. The event carries the credential, the consumer,
+/// its files and the attempt. `armed`, `short_lifetime`, `snapshot_only` and
+/// `stopped` come from arming, a pinned file, an environment snapshot and
+/// teardown.
 #[tokio::test]
 async fn each_outcome_emits_its_typed_event() {
     let mut h = harness();
@@ -319,9 +319,9 @@ async fn each_outcome_emits_its_typed_event() {
                 },
             ],
         ),
-        // R-E3: written, but the runner keeps the old files: never
-        // `refreshed`, and one event, not a second `file_pinned` for a file
-        // the target would not have seen anyway.
+        // The files are written, but the runner keeps the old ones, so the
+        // event is never `refreshed`. There is one event: a second
+        // `file_pinned` would name a file that the target cannot see anyway.
         (
             Outcome::Refreshed {
                 from: Origin::Source,
@@ -529,9 +529,9 @@ async fn each_outcome_emits_its_typed_event() {
     assert_eq!(env[0].via, RefreshVia::Env);
 }
 
-/// R-D12: an attempt's outcome equal to the last one emitted for the
-/// credential is dropped; a different one in between emits again, and
-/// `stopped` carries every attempt.
+/// An attempt's outcome equal to the last one emitted for the credential is
+/// dropped. After a different one in between, it is emitted again. `stopped`
+/// counts every attempt.
 #[tokio::test(start_paused = true)]
 async fn repeated_identical_outcomes_collapse_into_one_event() {
     let mut h = harness();
@@ -573,9 +573,9 @@ async fn repeated_identical_outcomes_collapse_into_one_event() {
     };
     assert_eq!(usize::try_from(*counted).ok(), Some(attempts));
 
-    // Consecutive and identical only: a repeat collapses when its outcome,
-    // reason and payload match; a different exit code is another event, and
-    // `refreshed` never collapses (each carries its new expiry).
+    // Only consecutive, identical outcomes collapse: the outcome, reason and
+    // payload must match. A different exit code is another event, and
+    // `refreshed` never collapses, because each one carries its new expiry.
     let live = h.live(
         "mixed",
         minting(
@@ -650,8 +650,8 @@ async fn repeated_identical_outcomes_collapse_into_one_event() {
     );
 }
 
-/// R-I11: neither the event nor the warnings of a refresh, a failed refresh
-/// or an environment snapshot carry the material.
+/// Neither the event nor the warnings of a refresh, a failed refresh or an
+/// environment snapshot carry the material.
 #[tokio::test(start_paused = true)]
 async fn the_refresh_event_and_warn_carry_no_material() {
     #[derive(Clone, Default)]
@@ -758,8 +758,8 @@ async fn the_refresh_event_and_warn_carry_no_material() {
     assert!(!text.contains("sek-"), "material in a warning: {text}");
 }
 
-/// R-I14: a run's qualifying credentials share one task, and every one of
-/// them is refreshed by it; a run whose material has no expiry spawns none.
+/// A run's qualifying credentials share one task, which refreshes every one
+/// of them. A run whose material has no expiry spawns no task.
 #[tokio::test(start_paused = true)]
 async fn one_task_serves_every_qualifying_credential_of_a_run() {
     let mut h = harness();
@@ -826,8 +826,8 @@ async fn one_task_serves_every_qualifying_credential_of_a_run() {
     assert_eq!(metrics.num_alive_tasks(), before);
 }
 
-/// A slow refresh (a nested login, up to minutes) holds no other
-/// credential of the run: its refresh runs while the slow one waits.
+/// A slow refresh (a nested login can take minutes) does not hold up another
+/// credential of the run: the other refresh runs while the slow one waits.
 #[tokio::test(start_paused = true)]
 async fn a_slow_refresh_does_not_delay_another_credential_of_the_run() {
     let mut h = harness();
@@ -910,8 +910,8 @@ async fn a_slow_refresh_does_not_delay_another_credential_of_the_run() {
     run.stop();
 }
 
-/// R-D7: runs that found the credential lock busy together retry at the
-/// floor plus each one's own jitter, not all at once.
+/// Runs that found the credential lock busy together retry at the floor plus
+/// each one's own jitter, not all at once.
 #[tokio::test(start_paused = true)]
 async fn busy_waiters_do_not_retry_in_lockstep() {
     const N: usize = 20;
@@ -973,8 +973,8 @@ fn gaps(calls: &Calls) -> Vec<Duration> {
     calls.lock().windows(2).map(|w| w[1] - w[0]).collect()
 }
 
-/// R-D8: a life under four floors refreshes at the floor, and says
-/// `short_lifetime` once, not on every refresh.
+/// A credential whose life is under four floors refreshes at the floor, and
+/// reports `short_lifetime` once, not on every refresh.
 #[tokio::test(start_paused = true)]
 async fn a_lifetime_under_the_margin_refreshes_at_the_floor_and_reports_short_lifetime() {
     let mut h = harness();
@@ -1008,8 +1008,7 @@ async fn a_lifetime_under_the_margin_refreshes_at_the_floor_and_reports_short_li
         .filter(|e| e.outcome == RefreshOutcome::ShortLifetime)
         .count();
     assert_eq!(short, 1, "{events:?}");
-    // Consecutive refreshes collapse into one event (R-D12); `stopped`
-    // counts them all.
+    // `stopped` counts every refresh.
     let n = u32::try_from(calls.lock().len()).ok();
     assert!(
         events.iter().any(|e| matches!(
@@ -1020,18 +1019,19 @@ async fn a_lifetime_under_the_margin_refreshes_at_the_floor_and_reports_short_li
     );
 }
 
-/// R-I3: however short the token, two source runs are never closer than
-/// the floor: 4 s tokens give at most five runs in a minute.
+/// However short the token's life, two source runs are never closer than the
+/// floor: 4 s tokens give at most five runs in a minute.
 #[tokio::test(start_paused = true)]
 async fn attempts_are_never_closer_than_the_floor() {
     let mut h = harness();
     // Expiries are whole seconds, and the first attempt comes under a
     // second after the held token was minted (at a quarter of its life).
     // From an anchor in the first quarter of a second, the first refresh
-    // mints the held token's expiry again: `still_current`, and past the
-    // held token's usable end the timer waits on the entry's stamp alone,
-    // so the source runs once. Half a second in, the first refresh lands
-    // in the next second whatever the jitter (< life / 20).
+    // mints the held token's expiry again, which is `still_current`. Past
+    // the held token's usable end the timer then waits on the entry's stamp
+    // alone, so the source runs once. From an anchor half a second in, the
+    // first refresh lands in the next second whatever the jitter
+    // (< life / 20).
     let anchor = SystemTime::UNIX_EPOCH
         + Duration::from_secs(unix(SystemTime::now()))
         + Duration::from_millis(500);
@@ -1062,9 +1062,9 @@ async fn attempts_are_never_closer_than_the_floor() {
     }
 }
 
-/// R-I16: the timer's abort is lazy, so an attempt can finish after the
-/// run's teardown. Once its hold is closed it is neither counted nor
-/// emitted, and once the run reported `stopped`, nothing else is emitted.
+/// The timer's abort is lazy, so an attempt can finish after the run's
+/// teardown. Once its hold is closed it is neither counted nor emitted. Once
+/// the run has reported `stopped`, nothing else is emitted.
 #[tokio::test]
 async fn nothing_is_counted_or_emitted_after_teardown() {
     let mut h = harness();
@@ -1140,8 +1140,8 @@ async fn nothing_is_counted_or_emitted_after_teardown() {
     );
 }
 
-/// A write of the run's files that failed is not the source's answer: it is
-/// not remembered against the entry, and the next attempt is planned at the
+/// A failed write of the run's files is not the source's answer. It is not
+/// remembered against the entry, and the next attempt is planned at the
 /// floor, not left to the entry's stamp.
 #[tokio::test]
 async fn a_write_failure_is_retried_after_the_floor() {
@@ -1195,10 +1195,10 @@ async fn a_write_failure_is_retried_after_the_floor() {
     }
 }
 
-/// PV1/PV2: a failed refresh's hint gives each reason its own next action,
-/// with the exit code and the old expiry in RFC 3339. The sign-in is
-/// offered, and carried as argv on the event's `remedy`, only for a source
-/// that needs a sign-in or whose command failed and declares a `login`.
+/// A failed refresh's hint gives each reason its own next action, with the
+/// exit code and the old expiry in RFC 3339. The sign-in is offered, and
+/// carried as argv on the event's `remedy`, only for a source that needs a
+/// sign-in or whose command failed and declares a `login`.
 #[tokio::test]
 async fn a_failure_hint_gives_each_reason_its_own_next_action() {
     const LOGIN: &str = "`heph auth login";
@@ -1332,9 +1332,9 @@ async fn a_failure_hint_gives_each_reason_its_own_next_action() {
     }
 }
 
-/// `DeclarationChanged` is no longer produced by a refresh, but a recording
-/// made before may still carry it, and the hint renders it (board r5 fq 9):
-/// its name and its own next action, no sign-in.
+/// No refresh produces `DeclarationChanged`, but an older recording may carry
+/// it. The hint still renders its name and its own next action, and offers no
+/// sign-in.
 #[test]
 fn a_declaration_changed_failure_still_renders_its_hint() {
     let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);

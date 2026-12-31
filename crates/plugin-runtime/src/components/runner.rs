@@ -20,12 +20,12 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
-/// How long a runner has to end a call that heph wants stopped. After it the call is dropped, which
-/// ends it whatever the runner does.
+/// How long a runner has to end a call that heph wants stopped. heph then drops the call, which ends it
+/// whatever the runner does.
 const GRACE: Duration = Duration::from_secs(2);
 
-/// How long a runner has to end what it started. After it the call is dropped too, so that the
-/// connection can close, which kills what is left.
+/// How long a runner has to end the processes that it started. heph then drops this call too, so that
+/// the connection can close, which kills the processes that are left.
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(10);
 
 pub(crate) fn remote(
@@ -47,7 +47,8 @@ pub(crate) fn remote(
 }
 
 struct RemoteRunner {
-    /// As the plugin says it, without the plugin's own: a `runner.json` names it so.
+    /// The name that the plugin declares, without the plugin's own name in front. A `runner.json` uses
+    /// this form.
     name: String,
     declared: convert::Declared,
     // Before `caller`, whose drop can close the connection.
@@ -57,7 +58,7 @@ struct RemoteRunner {
 }
 
 impl RemoteRunner {
-    /// `asked`, until the run is stopped and the runner had [`GRACE`] to say so itself.
+    /// Waits for `asked`. Once the run is stopped, the runner has [`GRACE`] left to answer.
     async fn at_most<T>(
         &self,
         ctx: &RunnerCtx<'_>,
@@ -65,7 +66,7 @@ impl RemoteRunner {
     ) -> anyhow::Result<T> {
         let stopped = async {
             ctx.ctoken.cancelled().await;
-            // A plugin's driver may be what waits here, on a thread where heph's timers are not.
+            // A plugin's driver may be the one that waits here, on a thread without heph's timers.
             let grace = {
                 let _heph = self.caller.runtime.enter();
                 tokio::time::sleep(GRACE)
@@ -86,7 +87,7 @@ impl RemoteRunner {
         mut command: SpecRewrite,
     ) -> anyhow::Result<SpecRewrite> {
         convert::drop_unnameable(&mut command.env);
-        // heph's own error, not the runner's: it was never asked.
+        // An error here is heph's own, because the runner has not been asked yet.
         let environment = convert::Environment::of(ctx)?;
         let addr = environment.addr.clone();
         let request = convert::prepare_to_pb(convert::Prepare {
@@ -122,7 +123,8 @@ impl RemoteRunner {
         convert::host_route_reply_from_pb(reply).map_err(|why| self.refused(why, ctx, &addr))
     }
 
-    /// For an answer that heph does not take, which is the runner's failure as much as one that it says.
+    /// The error for an answer that heph does not accept. It is the runner's failure, like an error that
+    /// the runner returns.
     fn refused(&self, why: anyhow::Error, ctx: &RunnerCtx<'_>, addr: &Addr) -> anyhow::Error {
         self.caller.failed(why, ctx.ctoken, Stage::Run, Some(addr))
     }
@@ -151,14 +153,15 @@ impl ExecRunner for RemoteRunner {
         prepared.with_context(|| format!("exec runner {}: preparing", ctx.addr))
     }
 
-    /// Also of a plugin's runner that has none: the protocol states why.
+    /// Returned even for a runner that lacks this ability. The call then fails with the reason that the
+    /// protocol gives for the missing ability.
     fn host_route(&self) -> Option<&dyn HostRoute> {
         Some(self)
     }
 
     /// The engine calls it on a thread of its own, so it may block.
     fn shutdown(&self) {
-        // The trait's may be called again, the op not.
+        // This method may be called again, but the plugin's op may be called only once.
         if self.ended.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -168,7 +171,7 @@ impl ExecRunner for RemoteRunner {
             Some(Err(why)) => format!("{why:#}"),
             None => format!("it did not end in {} s", SHUTDOWN_LIMIT.as_secs()),
         };
-        // What it started and is still there is killed as the connection closes.
+        // The processes that it started and that are left are killed when the connection closes.
         tracing::debug!(
             plugin = &*self.caller.plugin,
             runner = %self.name,
@@ -190,7 +193,7 @@ impl HostRoute for RemoteRunner {
     }
 }
 
-/// Waits for `future` on this thread, which may be none of a runtime's, for `limit` at most.
+/// Waits for `future` on this thread, for at most `limit`. The thread may belong to no runtime.
 fn within<F: Future>(limit: Duration, future: F) -> Option<F::Output> {
     struct Unpark(Thread);
     impl Wake for Unpark {

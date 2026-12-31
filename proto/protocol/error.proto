@@ -14,8 +14,8 @@ import "protocol/options.proto";
 // and keeps the rest. No arm of `typed`: an ordinary error, and `frames` is the whole chain.
 //
 // heph writes out the control characters of every text here, as `\x1b`, but keeps newlines and tabs. No
-// text of `frames` and `causes` has a limit of its own, so one may be all that a compiler printed: they
-// share the limit of the whole error's text with the words of the arm, and where that is not enough, the
+// text of `frames` and `causes` has a limit of its own, so one may be all that a compiler printed. They
+// share the limit of the whole error's text with the words of the arm. Where that is not enough, the
 // longest lose their middle.
 //
 // It is there to be shown. The only thing in it that decides anything is which arm is set, if that
@@ -38,15 +38,15 @@ message Error {
     // target that depends on itself. One address: a cycle known only to pass through it. Empty: not
     // known, and heph says that it passes through the target of the call, if the call is about one.
     //
-    // heph never shortens it, which would name dependencies that are not there. It keeps only the first
-    // good address of a path over 256 KiB, of one with more than 1024 addresses, and of one with an
+    // heph never shortens it: a shorter one would name dependencies that are not there. It keeps only
+    // the first good address of a path over 256 KiB, of one with more than 1024 addresses, and of one with an
     // address that breaks the rules of `Addr`: also an address over 2 KiB or with a control character.
     repeated Addr path = 1;
   }
   // The work was stopped because its caller asked for that. heph believes a plugin only if it wanted
   // this call to stop, or has itself answered `cancelled` to a question that the plugin asked for this
   // call. What a plugin asks of the object `heph` belongs to no call and does not count. In every other
-  // case heph takes it for an ordinary failure of the plugin's.
+  // case heph treats it as an ordinary failure of the plugin.
   //
   // A run that heph stopped at its timeout is a failure and not this; heph knows which it asked for,
   // whatever comes back.
@@ -63,8 +63,8 @@ message Error {
     // Absent: heph finds the words.
     string message = 3;
   }
-  // The call needed a feature that one side lacks. A plugin whose own call to heph ended this way
-  // and that fails for it passes it on as it is, so heph can say what to upgrade.
+  // The call needed a feature that one side lacks. If a plugin's own call to heph ended this way and
+  // the plugin fails because of it, it passes this on as it is, so heph can say what to upgrade.
   //
   // It never means that a plugin could do something and does not: no upgrade helps there, and the
   // error is text.
@@ -89,7 +89,7 @@ message Error {
   // others are text: cycle, cancelled, absent, diagnostic, process_failed. Of several `process_failed`,
   // one whose `exit` is known goes first. So a process's exit is lost here beside any of the other arms.
   oneof typed {
-    // Only a plugin sends it. heph's own diagnostic crosses as text, for if a plugin passed it on, heph
+    // Only a plugin sends it. heph's own diagnostic crosses as text: if a plugin passed it on, heph
     // would show it as the plugin's.
     Diagnostic diagnostic = 3;
     Cycle cycle = 4;
@@ -144,8 +144,8 @@ message SourceLocation {
   // Relative to the workspace root, with no `..`; a `\` counts as a separator too. heph drops a location
   // whose file breaks that, is empty, has a control character or is longer than 1024 bytes.
   string file = 1;
-  // Both count from 1, `col` in characters. Both absent: the file as a whole, and so it is if only one
-  // is there or one is 0.
+  // Both count from 1, `col` in characters. Both absent, only one there, or one of them 0: the file as a
+  // whole.
   uint32 line = 2;
   uint32 col = 3;
 }

@@ -1,14 +1,15 @@
 //! What a target depends on (`Input` of `def.proto`).
 //!
-//! heph's own type says in annotations, and in [`InputOrigin`], what the
-//! message says in fields. The annotations are in cache keys, so each field
-//! becomes the annotation of today to the letter, and a field that is not
-//! said becomes none.
+//! The message has fields for what heph's own type holds in annotations and in
+//! [`InputOrigin`]. The annotations are in cache keys, so each field becomes
+//! exactly the annotation that heph's own type uses. An absent field becomes no
+//! annotation.
 //!
-//! What an input is to heph ([`pb::Role`]) is read where heph itself reads
-//! it, so nothing is guessed: the annotations `scratch`, `credential` and
-//! `heph.deferred.src`, and the origins `Runner`, `RuntimeRead` and `Driver`.
-//! An input with none of them is a dependency. One with two is refused.
+//! The role of an input ([`pb::Role`]) comes from the places where heph itself
+//! reads it, so nothing is guessed. These are the annotations `scratch`,
+//! `credential` and `heph.deferred.src`, and the origins `Runner`,
+//! `RuntimeRead` and `Driver`. An input with none of them is a dependency. An
+//! input with two of them is refused.
 
 use super::addr::{target_addr_from_pb, target_addr_to_pb};
 use super::{from_msg, known, missing, not_empty, required, required_enum, unless_empty};
@@ -25,8 +26,8 @@ use hplugin::driver::targetdef::{
     Input, InputMode, InputOrigin, SOURCE_MAP_ANNOTATION, TOOL_HINT_ANNOTATION,
 };
 
-/// Fails for what heph's type holds and this protocol does not: a link, and an
-/// annotation of heph's with a value that heph never writes.
+/// Fails for what heph's type can hold and the protocol cannot: a link, and one
+/// of heph's annotations with a value that heph never writes.
 pub fn input_to_pb(i: &Input) -> anyhow::Result<pb::Input> {
     take_apart!(let Input {
         r#ref,
@@ -155,9 +156,9 @@ fn check_unpack_root(root: &str) -> anyhow::Result<()> {
 
 // ---- Staging ----
 
-/// COPIED is told apart from "not said": through a transparent target it
-/// overrides what the other side says, as `read_only` = "false" does in the
-/// annotations.
+/// `COPIED` is not the same as an absent field. Through a transparent target it
+/// overrides what the other side says, as the annotation `read_only` = "false"
+/// does.
 fn staging_out(staging: Staging) -> pb::Staging {
     match staging {
         Staging::Copied => pb::Staging::Copied,
@@ -197,8 +198,8 @@ fn role_out(role: Role) -> pb::Role {
     }
 }
 
-/// The roles that heph knows by an annotation. It knows the others by the
-/// origin, which [`origin_in`] gives them.
+/// Writes the annotation of each role that heph recognises by an annotation.
+/// [`origin_in`] gives the origin of the roles that heph recognises by origin.
 fn role_in(role: pb::Role, say: &mut impl FnMut(&str, &str)) {
     match role {
         pb::Role::Scratch => say(SCRATCH, "true"),
@@ -225,9 +226,9 @@ fn role_name(role: pb::Role) -> &'static str {
     }
 }
 
-/// The two flags as `def.proto` says them for each role. That a runner's
-/// `ref` has no `output` is the engine's to refuse: it can show where the
-/// user wrote it.
+/// Checks the two flags against what `def.proto` says for each role. The engine,
+/// not this function, refuses a runner whose `ref` has an `output`, because the
+/// engine can show where the user wrote it.
 fn check_role(role: pb::Role, hashed: bool, runtime: bool) -> anyhow::Result<()> {
     let wanted = match role {
         pb::Role::Unspecified => bail!(missing("Input.role")),
@@ -275,10 +276,10 @@ fn declared_out(origin: InputOrigin) -> Option<pb::InputDeclared> {
     })
 }
 
-/// heph decides by three of its origins, so a role that has one of them gets
-/// it whatever `declared` says, and no other role ever does. What is lost
-/// that way is only shown: heph's type has no place for an option that it
-/// has no name for.
+/// Three origins, `Runner`, `RuntimeRead` and `Driver`, change what heph does
+/// with an input. A role that has one of them gets it whatever `declared` says,
+/// and no other role ever gets one. An option that heph's type has no name for
+/// becomes `Unspecified`. That loses only text that heph displays.
 fn origin_in(role: pb::Role, declared: Option<pb::InputDeclared>) -> anyhow::Result<InputOrigin> {
     use pb::input_declared::Place;
     let shown = match declared {
@@ -352,7 +353,7 @@ pub(super) mod tests {
         }
     }
 
-    /// Every input that heph and its drivers make today, by what it is.
+    /// One of each kind of input that heph and its drivers make.
     pub fn every_input() -> Vec<Input> {
         use InputOrigin as O;
         let (dep, tool) = (
@@ -390,8 +391,8 @@ pub(super) mod tests {
             full.annotations.insert(k.to_owned(), v.to_owned());
         }
         all.push(full);
-        // Alike but for the `origin_id`, which is hashed: four that drivers and heph give, and then what
-        // the name of a group allows.
+        // These differ only in the `origin_id`, which is hashed. Drivers and heph give the first
+        // four. The others are what the name of a group allows.
         for origin_id in [
             "dep|",
             "transitive_runtime_tool|lib",
@@ -410,8 +411,8 @@ pub(super) mod tests {
         all
     }
 
-    /// Two that share a name, one with another, and one whose name is no word:
-    /// it is the text that an author wrote.
+    /// Two inputs that share a name, one with another name, and one whose name is
+    /// not a word. A name is any text that an author wrote.
     fn named_inputs() -> Vec<Input> {
         let named = |name: &str, i| Input {
             dep_name: name.to_owned(),
@@ -426,8 +427,8 @@ pub(super) mod tests {
         ]
     }
 
-    /// The bytes that an input's own `Hash`, which def hashes are made with,
-    /// feeds to its hasher.
+    /// The bytes that the `Hash` of a value feeds to its hasher. Def hashes are
+    /// made with the `Hash` of an input.
     pub fn hashed_bytes(v: &impl Hash) -> Vec<u8> {
         struct Bytes(Vec<u8>);
         impl std::hash::Hasher for Bytes {
@@ -447,8 +448,8 @@ pub(super) mod tests {
         input_from_pb(sent(&input_to_pb(i).expect("goes out"))).expect("comes back")
     }
 
-    /// Every field of an input, the origin too, which neither serde nor
-    /// `Hash` covers.
+    /// Every field of an input. The origin is added by hand, because neither
+    /// serde nor `Hash` covers it.
     fn shown(i: &Input) -> String {
         let json = serde_json::to_string(i).expect("json");
         format!("{json} {:?}", i.origin)
@@ -463,8 +464,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Without a name the message says nothing of one, so its bytes are those
-    /// of before inputs had names; with one, the name is all that it adds.
+    /// The message of an input without a name has no `dep_name`, so its bytes are
+    /// those that a side without the field writes. A name adds only that field.
     #[test]
     fn only_a_named_input_says_its_name() {
         let bytes = |i: &Input| input_to_pb(i).expect("goes out").encode_to_vec();
@@ -475,7 +476,7 @@ pub(super) mod tests {
             };
             let sent = input_to_pb(&unnamed).expect("goes out");
             assert_eq!(sent.dep_name, None);
-            // The field's tag, 13 of the wire type 2, and the length.
+            // The tag (field 13, wire type 2), then the length.
             let name = i.dep_name.as_bytes();
             let len = u8::try_from(name.len()).expect("a short name");
             let mut wanted = bytes(&unnamed);
@@ -485,9 +486,7 @@ pub(super) mod tests {
         }
     }
 
-    /// The question of whether an input's kind can be told without guessing:
-    /// each kind gets a role of its own, and nothing in the message's notes.
-    /// A cache key holds the numbers that a message does.
+    /// A cache key holds the same numbers as a message.
     #[test]
     fn keys_number_as_the_schema_does() {
         for staging in [Staging::Copied, Staging::ReadOnly, Staging::ReadOnlyPerFile] {
@@ -506,6 +505,8 @@ pub(super) mod tests {
         }
     }
 
+    /// The receiver learns the kind of an input from its role alone, so the
+    /// message's annotations hold nothing about it.
     #[test]
     fn each_kind_of_input_has_its_role() {
         use InputOrigin as O;
@@ -541,8 +542,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Where the annotation decides, what is only shown does not: an input
-    /// declared under `scratch` and not marked as one is a dependency.
+    /// The annotation decides, and the option that heph displays does not. An
+    /// input declared under `scratch` without the annotation is a dependency.
     #[test]
     fn what_is_shown_does_not_decide() {
         let i = input(&[], (true, true), InputOrigin::Scratch);
@@ -552,8 +553,8 @@ pub(super) mod tests {
         );
         assert_eq!(shown(&there_and_back(&i)), shown(&i));
 
-        // A plugin's own option may be called `runner`, and heph must not
-        // take what is in it for the runner of the target.
+        // A plugin's own option may be called `runner`. heph must not use its
+        // input as the runner of the target.
         let mut m = input_to_pb(&input(&[], (true, true), InputOrigin::Deps)).expect("goes out");
         m.declared = pb::InputDeclared {
             place: Some(pb::input_declared::Place::Option("runner".to_owned())),
@@ -563,7 +564,7 @@ pub(super) mod tests {
         let back = input_from_pb(sent(&m)).expect("comes back");
         assert_eq!(back.origin, InputOrigin::Unspecified);
 
-        // And a role that heph knows by the origin keeps it.
+        // A role that heph recognises by its origin gets that origin.
         m.role = Some(pb::Role::Driver.into());
         let back = input_from_pb(sent(&m)).expect("comes back");
         assert_eq!(back.origin, InputOrigin::Driver);

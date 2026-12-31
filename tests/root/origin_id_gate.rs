@@ -18,8 +18,8 @@
 use super::cache_tier_gate::non_test;
 use super::execrunner_gate::{repo_root, rust_files, workspace_members};
 
-/// The crates that define drivers. Each makes its own ids, so what is in them
-/// is its own business.
+/// The crates that define drivers. Each makes its own ids, so it may take them
+/// apart.
 const DRIVER_CRATES: &[&str] = &[
     "crates/builtins",
     "crates/plugin-archive",

@@ -1,13 +1,13 @@
-//! The provider's [`SourceIndex`]: a BUILD or `.bzl` file parsed again,
-//! never evaluated, on a diagnostic's error path, to find one keyword
-//! argument of the `target()` call a spec's [`SpecSource`] names (D3).
+//! The provider's [`SourceIndex`]. It parses a BUILD or `.bzl` file again,
+//! without evaluating it, to find one keyword argument of the `target()` call
+//! that a spec's [`SpecSource`] names. This runs only on the error path, for a
+//! diagnostic.
 //!
-//! Whether the file is the one evaluated is a fact recorded at evaluation,
-//! never read off the text: the spec's [`Evaluated`] carries the digest of
-//! the text evaluated, and the file is parsed again only when the text on
-//! disk has that digest. Then the parse is of the very text evaluated, the
-//! call at the spec's span is the call that declared it, and an option's
-//! span is exact. Any other text is [`Located::Changed`].
+//! The spec's [`Evaluated`] carries the digest of the text that was evaluated,
+//! and the file is parsed again only when the text on disk has that digest. The
+//! parse is then of the same text, so the call at the spec's span is the call
+//! that declared it, and an option's span is exact. Any other text is
+//! [`Located::Changed`].
 
 use crate::pluginbuildfile::ast::walk_expr;
 use hcore::diagnostic::Span;
@@ -18,17 +18,17 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-/// The digest of a file's whole text: what evaluation records of each file
-/// it declares a target in ([`Evaluated::content`]), and what the index
-/// compares it with. One function for both, so they compare like with like.
+/// The digest of a file's whole text. Evaluation records it for each file it
+/// declares a target in ([`Evaluated::content`]), and the index compares that
+/// record with the file on disk. Both must use this function.
 pub(crate) fn content_digest(text: &str) -> [u8; 16] {
     xxhash_rust::xxh3::xxh3_128(text.as_bytes()).to_le_bytes()
 }
 
-/// `file` (workspace-relative, under `root`) as it is on disk now: its
-/// digest, and its text to parse once a spec evaluated from that very text
-/// asks for an option. When it is gone or no longer reads, every call in it
-/// changed since it was evaluated ([`Gone`]).
+/// `file` (workspace-relative, under `root`) as it is on disk now: its digest
+/// and its text. The text is parsed when a spec evaluated from the same text
+/// asks for an option. When the file is gone or cannot be read, every call in it
+/// counts as changed since it was evaluated ([`Gone`]).
 pub(crate) fn index(root: &Path, file: &str) -> Arc<dyn SourceIndex> {
     let path = root.join(file);
     match std::fs::read_to_string(&path) {
@@ -45,7 +45,7 @@ pub(crate) fn index(root: &Path, file: &str) -> Arc<dyn SourceIndex> {
     }
 }
 
-/// A file that no longer reads: no call is where it evaluated.
+/// A file that is gone or cannot be read: every call in it counts as changed.
 struct Gone;
 
 impl SourceIndex for Gone {
@@ -54,15 +54,16 @@ impl SourceIndex for Gone {
     }
 }
 
-/// A file as it is on disk: its digest, and its calls once a spec whose
-/// recorded digest matches asks for an option ([`Parsed`], built once
-/// however many specs ask). A file whose text changed is never parsed.
+/// A file as it is on disk: its digest, and its calls ([`Parsed`]). The calls
+/// are built once, when a spec whose recorded digest matches first asks for an
+/// option. A file whose text changed is never parsed.
 struct OnDisk {
     content: [u8; 16],
     /// The path, as the parse names the file.
     name: String,
     text: String,
-    /// `None` when the text does not parse, which text that evaluated does.
+    /// `None` when the text does not parse. Text that was evaluated always
+    /// parses.
     parsed: OnceLock<Option<Parsed>>,
 }
 
@@ -81,14 +82,16 @@ impl OnDisk {
     }
 }
 
-/// A parsed file and its calls by their whole span: one walk of the file
-/// when it is parsed, so each [`locate`](SourceIndex::locate) is a lookup
-/// however many calls the file holds. The whole span, not the start: a call
-/// and its callee's call (`f(x)(y)`) start at one place, never end at one.
+/// A parsed file and its calls by their whole span. The file is walked once,
+/// when it is parsed, so each [`locate`](SourceIndex::locate) is a lookup,
+/// however many calls the file holds. The key is the whole span and not the
+/// start, because a call and the call of its callee (`f(x)(y)`) start at the
+/// same place. They never end at the same place.
 struct Parsed {
     ast: AstModule,
-    /// Each call's keyword arguments, each with the span of `key = value`,
-    /// by the call's [`SpanKey`] ([`Span`] has no `Hash`, I1).
+    /// Each call's keyword arguments, each with the span of `key = value`, by
+    /// the call's [`SpanKey`]. [`Span`] cannot be the key: it has no `Hash`, so
+    /// that a source position never reaches a def hash or a cache key.
     calls: HashMap<SpanKey, Vec<(String, starlark::codemap::Span)>>,
 }
 
@@ -140,18 +143,18 @@ fn to_span(ast: &AstModule, span: starlark::codemap::Span) -> Span {
 
 impl SourceIndex for OnDisk {
     fn locate(&self, source: &SpecSource, field: Option<&str>) -> Located {
-        // No record of the text evaluated (a source this provider did not
-        // make): nothing says the file is that text, so nothing in it is
-        // vouched for.
+        // This provider did not make the source, so there is no record of the
+        // text that was evaluated. The file on disk may be another text.
         let Some(Evaluated { content, args }) = source.evaluated() else {
             return Located::Changed;
         };
         if content != self.content {
             return Located::Changed;
         }
-        // The text evaluated: the call at the source's span is the call
-        // that declared the target. Only a `target()` call's keyword
-        // arguments are its options; a plugin function's are its own.
+        // The file is the text that was evaluated, so the call at the source's
+        // span is the call that declared the target. Only the keyword arguments
+        // of a `target()` call are options of the target. Those of a plugin
+        // function belong to the function.
         let (Some(field), CallArgs::Options) = (field, args) else {
             return Located::Call;
         };
@@ -178,8 +181,8 @@ mod tests {
         pub(super) static CALLS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    /// The call spanning `call` (start line:col, end line:col exclusive) in
-    /// `BUILD`, evaluated from the text `evaluated`; its arguments `args`.
+    /// The call with the span `call` (start line:col, end line:col exclusive) in
+    /// `BUILD`, evaluated from the text `evaluated`, with the arguments `args`.
     fn source(evaluated: &str, call: SpanKey, args: CallArgs) -> SpecSource {
         let (start_line, start_col, end_line, end_col) = call;
         SpecSource::checked(
@@ -271,9 +274,9 @@ target(
         );
     }
 
-    /// The file changed since it evaluated, in a way that keeps the call's
-    /// start and its literal `name=`: an option before `deps` on the same
-    /// line got shorter, so `deps` moved. Only the content says so.
+    /// The file changed after it was evaluated, but the call's start and its
+    /// literal `name=` stayed the same. An option before `deps` on the same line
+    /// got shorter, so `deps` moved. Only the content shows this change.
     #[test]
     fn an_edit_that_keeps_the_call_and_its_name_changed() {
         let evaluated = "target(name = \"a\", driver = \"bash\", deps = [])\n";
@@ -299,9 +302,8 @@ target(
         );
     }
 
-    /// A source with no record of the text it was evaluated from: nothing
-    /// vouches for the file, so the call is all there is, and it may have
-    /// changed.
+    /// A source with no record of the text it was evaluated from counts as
+    /// changed, because the file on disk may be another text.
     #[test]
     fn a_source_with_no_record_is_changed() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -323,9 +325,9 @@ target(
         );
     }
 
-    /// Only a `target()` call's arguments are a spec's options, by what
-    /// evaluation recorded of the call, never by how its callee is spelled:
-    /// a plugin function's own `deps` is not searched, and `target` reached
+    /// Only the arguments of a `target()` call are options of a spec. What
+    /// evaluation recorded of the call decides this, not the name of the callee.
+    /// So the `deps` of a plugin function is not searched, and a call of `target`
     /// under another name is.
     #[test]
     fn only_a_target_call_is_searched() {
@@ -353,8 +355,8 @@ target(
         );
     }
 
-    /// A call and its callee's call start at one place: each is found by
-    /// its whole span.
+    /// A call and the call of its callee start at the same place, so each is
+    /// found by its whole span.
     #[test]
     fn a_call_is_found_by_its_whole_span() {
         let src = "f(1)(name = \"b\", deps = [])\n";
@@ -367,9 +369,9 @@ target(
         );
     }
 
-    /// The file is walked once, on the first locate that needs it: a file of
-    /// 2,000 calls located 2,000 times visits each call once, and a file
-    /// whose text changed is never walked.
+    /// The file is walked once, on the first locate that needs it. With 2,000
+    /// calls located 2,000 times, the walk visits each call once. A file whose
+    /// text changed is never walked.
     #[test]
     fn locate_is_a_lookup() {
         let n = 2_000u32;
@@ -401,8 +403,8 @@ target(
         assert_eq!(visited() - before, 2_000, "one visit per call, once");
     }
 
-    /// A file that no longer parses, or is gone, still indexes: every call in
-    /// it changed since evaluation, so the diagnostic can say so.
+    /// A file that does not parse, or is gone, still has an index. Every call in
+    /// it counts as changed since evaluation, so the diagnostic can say so.
     #[test]
     fn a_file_that_no_longer_parses_changed() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -416,9 +418,9 @@ target(
         }
     }
 
-    /// Columns count chars, not bytes: a multibyte char or a tab is one
-    /// column, both before an option and in the call's own span (the key
-    /// the call is looked up by). CRLF line ends move nothing.
+    /// Columns count chars, not bytes: a multibyte char or a tab is one column.
+    /// This holds before an option and in the call's own span, which is the key
+    /// of the call. CRLF line ends do not change a column.
     #[test]
     fn columns_count_chars() {
         let span = |l: Located| key(field(l));
@@ -440,8 +442,8 @@ target(
             Located::Call,
             "byte columns name no call"
         );
-        // Starlark refuses a tab outside a string, so the one tab a file
-        // that evaluated can hold before an option is inside one.
+        // Starlark refuses a tab outside a string. So in a file that evaluated,
+        // a tab before an option can only be inside a string.
         let tab = "target(name = \"\t\", driver = \"bash\")\n";
         assert_eq!(span(located(tab, whole_line(tab, 1), "driver")).1, 20);
         let crlf = SRC.replace('\n', "\r\n");

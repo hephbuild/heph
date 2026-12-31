@@ -3,26 +3,27 @@
 //! Parses an expression like `//some/... && label(foo)` into a [`Matcher`].
 //! Every [`Matcher`] variant is reachable:
 //!
-//! - bare patterns — `//pkg` ([`Matcher::Package`]), `//pkg/...`
+//! - bare patterns: `//pkg` ([`Matcher::Package`]), `//pkg/...`
 //!   ([`Matcher::PackagePrefix`]), `//pkg:name` ([`Matcher::Addr`]); relative
 //!   forms (`./x`, `../x`, `.`, `..`) resolve against the base package.
-//! - functions — `label(x)`, `driver(name)`, `tree_output(pkg)`, plus the
+//! - functions: `label(x)`, `driver(name)`, `tree_output(pkg)`, plus the
 //!   explicit `addr(x)`, `package(x)`, `package_prefix(x)` forms. `label`'s
 //!   argument must be a well-formed label (`[A-Za-z0-9_-]+`, see
-//!   [`crate::htlabel`]); anything else is a parse error rather than a label
-//!   nothing carries. `driver` ([`Matcher::Driver`]) compares the spec's driver
+//!   [`crate::htlabel`]); anything else is a parse error, because no target
+//!   can carry it. `driver` ([`Matcher::Driver`]) compares the spec's driver
 //!   whole and case-sensitively, and needs a non-empty name.
-//! - function arguments — every argument is either a bare word or a `"…"`
+//! - function arguments: every argument is either a bare word or a `"…"`
 //!   string literal with escapes (`\\`, `\"`, `\n`, `\r`, `\t`, `\u{HEX}`),
 //!   with identical meaning: `label(ci)` is `label("ci")`. Validation applies
 //!   to the unquoted text, so `label("a b")` is still an error. Escapes apply
 //!   only to a function argument: a quoted bare pattern (`"//foo"`) reads as a
-//!   plain word, a `\` in it staying a `\`.
-//! - operators — `&&` ([`Matcher::And`]), `||` ([`Matcher::Or`]),
+//!   plain word, and a `\` in it stays a `\`.
+//! - operators: `&&` ([`Matcher::And`]), `||` ([`Matcher::Or`]),
 //!   `!` ([`Matcher::Not`]), and `( … )` grouping.
 //!
-//! Precedence is `!` > `&&` > `||`; same-precedence chains keep source order so
-//! the engine's short-circuit evaluation runs left-to-right and bails early.
+//! Precedence is `!` > `&&` > `||`. Chains of the same precedence keep source
+//! order, so the engine evaluates left to right and stops at the first term
+//! that decides.
 //!
 //! See [`parse`] for the entry point.
 
@@ -32,9 +33,9 @@ use crate::htmatcher::Matcher;
 use crate::htpkg::{self, PkgBuf, join_rel_checked_pkg};
 use anyhow::{Context, Result, bail};
 
-/// Render a [`Matcher`] back into query-language syntax — the inverse of
-/// [`parse`]. Round-trips (re-parsing the output yields an equivalent matcher),
-/// with parentheses inserted only where precedence (`!` > `&&` > `||`) demands.
+/// Render a [`Matcher`] back into query-language syntax, the inverse of
+/// [`parse`]: parsing the output again yields an equivalent matcher.
+/// Parentheses appear only where precedence (`!` > `&&` > `||`) needs them.
 /// Used for human-facing display (e.g. the TUI progress label).
 pub fn format(m: &Matcher) -> String {
     let mut out = String::new();
@@ -167,8 +168,8 @@ enum Tok {
     RParen,
     /// A pattern or function-name token (e.g. `//foo:bar`, `label`).
     Word(String),
-    /// A string literal with its escapes resolved — only ever a function's
-    /// argument.
+    /// A string literal with its escapes resolved. Only a function's argument
+    /// can be one.
     Str(String),
 }
 
@@ -192,8 +193,8 @@ impl Tok {
 
 /// Split a query into tokens. Words are runs of any character except
 /// whitespace and the metacharacters `( ) & | ! "`. A function argument may be
-/// a `"…"` string literal with escapes ([`Tok::Str`]); elsewhere `"…"` wraps a
-/// plain word with no escapes, as it always has.
+/// a `"…"` string literal with escapes ([`Tok::Str`]). Elsewhere `"…"` wraps a
+/// plain word with no escapes.
 fn tokenize(input: &str) -> Result<Vec<Tok>> {
     let mut tokens = Vec::new();
     let mut chars = input.chars().peekable();
@@ -230,8 +231,8 @@ fn tokenize(input: &str) -> Result<Vec<Tok>> {
             }
             // A function's argument is a string literal with escapes. A word
             // followed by `(` is always a call to the parser, so this is
-            // exactly the argument position; every other quoted word (a bare
-            // pattern) tokenizes as it always did — a `\` in one stays a `\`.
+            // exactly the argument position. Every other quoted word (a bare
+            // pattern) has no escapes: a `\` in it stays a `\`.
             '"' if matches!(tokens.as_slice(), [.., Tok::Word(_), Tok::LParen]) => {
                 chars.next();
                 tokens.push(Tok::Str(unescape_string(&mut chars)?));
@@ -271,8 +272,8 @@ fn tokenize(input: &str) -> Result<Vec<Tok>> {
 const DRIVER_FN: &str = "driver";
 
 /// The body of a `"…"` literal after its opening quote, through the closing
-/// one. Escapes: `\\`, `\"`, `\n`, `\r`, `\t` and `\u{HEX}`; anything else
-/// after a `\` is an error rather than a guess.
+/// one. Escapes: `\\`, `\"`, `\n`, `\r`, `\t` and `\u{HEX}`. Anything else
+/// after a `\` is an error.
 fn unescape_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<String> {
     let mut s = String::new();
     loop {
@@ -334,9 +335,9 @@ fn quote_string(s: &str, out: &mut String) {
 }
 
 /// Cap on `!`/`(…)` nesting depth. Each level of nesting descends through
-/// `parse_not`, so this bounds native stack usage — a deeply nested or
-/// parenthesized expression must fail cleanly instead of overflowing the
-/// stack (reachable from `heph query -e '<expr>'` on user-controlled input).
+/// `parse_not`, so this bounds native stack usage. Without it, a deeply nested
+/// expression that a user gives to `heph query -e '<expr>'` overflows the
+/// stack instead of failing with an error.
 const MAX_NESTING_DEPTH: usize = 256;
 
 struct Parser<'a> {
@@ -571,8 +572,8 @@ mod tests {
 
     #[test]
     fn err_label_outside_the_grammar() {
-        // A label is `[A-Za-z0-9_-]+`. Address-shaped and quoted-with-spaces
-        // forms used to parse into a label no target could ever carry.
+        // A label is `[A-Za-z0-9_-]+`. Without the check, an address or a
+        // quoted text with spaces parses into a label no target can carry.
         for src in [
             "label(//tag:release)",
             "label(\"my label\")",
@@ -696,7 +697,6 @@ mod tests {
 
     #[test]
     fn combined_example() {
-        // The motivating example from the feature request.
         let m = p("//some/... && label(foo)");
         assert_eq!(
             m,
@@ -808,8 +808,8 @@ mod tests {
 
     #[test]
     fn err_deeply_nested_not_returns_clean_error() {
-        // Reachable via `heph query -e '<expr>'` on user-controlled input;
-        // must fail cleanly instead of stack-overflowing the process.
+        // A user can give this to `heph query -e '<expr>'`. It must be an
+        // error, not a stack overflow that ends the process.
         let input = format!("{}//a:b", "!".repeat(10_000));
         assert!(parse(&input, &base()).is_err());
     }
@@ -822,9 +822,8 @@ mod tests {
 
     #[test]
     fn err_package_func_dotdot_escapes_root_fails() {
-        // package()/package_prefix()/tree_output() args funnel through the
-        // same PkgBuf construction as bare patterns — must reject `..` past
-        // the workspace root too.
+        // The arguments of package(), package_prefix() and tree_output() must
+        // reject `..` past the workspace root, as bare patterns do.
         assert!(parse("package(../../etc)", &base()).is_err());
         assert!(parse("package_prefix(../../etc)", &base()).is_err());
         assert!(parse("tree_output(../../etc)", &base()).is_err());
@@ -1004,8 +1003,8 @@ mod tests {
         }
     }
 
-    /// Escapes belong to a function's argument only: a quoted bare pattern
-    /// tokenizes as it always did, backslash and all.
+    /// Escapes belong to a function's argument only: a backslash in a quoted
+    /// bare pattern stays a backslash.
     #[test]
     fn escapes_scoped_to_function_arguments() {
         // `\` is not an escape outside an argument, so the word ends at the

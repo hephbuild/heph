@@ -5,15 +5,15 @@ package heph.protocol;
 
 import "protocol/options.proto";
 
-// What the C layer's `cancel` carries, in both directions. It belongs to no op: whoever started one
-// sends it about that one.
+// What the C layer's `cancel` carries, in both directions. It is not part of any op: whoever started an
+// op sends it about that op.
 //
 // A cancel cannot be refused, since nothing answers it. So, unlike anywhere else, its receiver fails
-// nothing over this message: if there is no message, if it cannot be read, or if `reason` is absent,
-// 0 or a number the receiver does not know, the cancel is a plain one, `REQUEST`.
+// nothing over this message. The cancel is a plain one, `REQUEST`, in each of these cases: there is no
+// message, it cannot be read, or `reason` is absent, 0 or a number the receiver does not know.
 //
-// It may come more than once; the newest reason holds. None comes after the op has answered. An op that
-// was done already answers with its result, and the result counts.
+// It may come more than once, and the newest reason counts. None comes after the op has answered. An op
+// that was done already answers with its result, and the result counts.
 //
 // A caller can also drop the op's future, before or after a cancel. The drop sends no message: the C
 // layer tells it apart, the op stops as soon as it can, and nobody reads its answer.

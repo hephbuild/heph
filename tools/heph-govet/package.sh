@@ -22,7 +22,7 @@ dir="$out/govet_${os}_${arch}"
 rm -rf "$dir"
 mkdir -p "$dir"
 
-# -trimpath (D15): no path of the build host in the binary. heph-govet then has
+# -trimpath: no path of the build host in the binary. heph-govet then has
 # no GOROOT of its own, and the linters that read one get heph's staged Go.
 CGO_ENABLED=0 GOFLAGS='' GOOS="$os" GOARCH="$arch" \
   go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$dir/heph-govet" .

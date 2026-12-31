@@ -1,5 +1,5 @@
-//! What a run takes from whoever started it, and what crosses while it is
-//! under way (`attached.proto`), except for its runner.
+//! What a run takes from its caller, and what crosses during the run
+//! (`attached.proto`), except for its runner.
 
 use crate::convert::{each, from_msg, missing, required, required_enum};
 use crate::limits::STDIN_MAX_BYTES;
@@ -13,8 +13,8 @@ use std::fmt::{Debug, Formatter};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
-/// The options of a run as data. heph's own [`RunOptions`] has the open
-/// terminal, the channels and the hooks beside them.
+/// The options of a run as data. heph's own [`RunOptions`] also has the open
+/// terminal, the channels and the hooks.
 pub struct Options {
     pub cwd: Option<PathBuf>,
     pub base_env: Option<Vec<(OsString, OsString)>>,
@@ -22,7 +22,8 @@ pub struct Options {
     pub stdio: Stdio,
 }
 
-/// Of the environment only the keys: a value may be a secret of the caller's.
+/// Shows only the keys of the environment, because a value may be a secret of the
+/// caller.
 impl Debug for Options {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let Self {
@@ -54,7 +55,7 @@ pub enum Stdio {
     },
 }
 
-/// What the process would have had without heph between it and the user.
+/// What the process would have if the user started it without heph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     pub dispositions: Vec<(Signal, Disposition)>,
@@ -85,9 +86,9 @@ impl Caller {
 }
 
 impl Options {
-    /// The data of `options`, and none for a build's run. `terminal` is the
-    /// device of the terminal that a [`RunStdio::Pty`] has open, and is there
-    /// for no other run.
+    /// The data of `options`, or `None` for the run of a build. `terminal` is the
+    /// device of the terminal that a [`RunStdio::Pty`] has open. Every other run
+    /// must pass `None` for it.
     pub fn of(options: &RunOptions, terminal: Option<&Path>) -> anyhow::Result<Option<Self>> {
         let stdio = match (&options.stdio, terminal) {
             (RunStdio::Pty(pty), Some(path)) => Stdio::Terminal {
@@ -225,7 +226,7 @@ pub(super) fn options_from_pb(o: pb::RunOptions) -> anyhow::Result<Options> {
     })
 }
 
-/// As `check_absolute`, for a path that need not be UTF-8.
+/// Like `check_absolute`, for a path that need not be UTF-8.
 pub(in crate::convert) fn check_absolute_bytes(
     path: &[u8],
     field: &'static str,
@@ -248,9 +249,9 @@ pub fn env_var_to_pb((key, value): (OsString, OsString)) -> anyhow::Result<pb::E
     })
 }
 
-/// The error doesn't show the key: what is behind a `=` in it may be a value.
-/// One with a `=` crosses: an environment can hold `=C:`, and what to do about
-/// it is up to whoever starts a process with it.
+/// The error doesn't show the key, because the text after a `=` in it may be a
+/// value. A key with a `=` crosses, because an environment can hold `=C:`. The
+/// code that starts a process with it decides what to do about it.
 pub(in crate::convert) fn check_key(key: &[u8]) -> anyhow::Result<()> {
     if key.is_empty() {
         bail!("EnvVar.key is empty");
@@ -346,9 +347,9 @@ fn caller_from_pb(c: pb::CallerProcess) -> anyhow::Result<Caller> {
     })
 }
 
-// ---- While it is under way ----
+// ---- During the run ----
 
-/// Something that happened to the run's process, which the plugin tells heph.
+/// Something that happened to the run's process, which the plugin reports to heph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// [`RunClock::start`](hplugin::driver::RunClock::start).
@@ -388,7 +389,7 @@ pub fn event_from_pb(e: pb::EventRequest) -> anyhow::Result<Event> {
     })
 }
 
-/// What heph has for the run's process, one with each reply.
+/// What heph has for the run's process. Each reply holds one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NextInput {
     Stdin(Vec<u8>),

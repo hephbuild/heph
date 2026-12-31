@@ -20,7 +20,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 /// The next event, or `None` for the end.
 type Told = Option<pb::BuildEvent>;
 
-/// `hold`: what the plugin has started lives until the hook is closed.
+/// `hold` keeps the processes that the plugin has started alive until the hook is closed.
 pub(crate) fn remote(
     created: Created,
     _: pb::HookDecl,
@@ -54,10 +54,10 @@ pub(crate) fn remote(
 /// heph's end of the queue. Dropping it ends the hook as [`Hook::drain`] does, without the wait.
 struct RemoteHook {
     name: String,
-    /// The hook hears nothing more: heph has ended it, or it has failed.
+    /// The hook gets no more events, because heph has ended it or it has failed.
     closed: Arc<AtomicBool>,
-    /// Without a cap, as `hook.proto` promises: neither does the build wait for a hook, nor does a
-    /// hook miss an event because it is slow.
+    /// The queue has no limit, because `hook.proto` promises two things: the build does not wait for a
+    /// hook, and a slow hook does not miss an event.
     tell: UnboundedSender<Told>,
     delivered: Shared<BoxFuture<'static, ()>>,
 }
@@ -72,20 +72,21 @@ impl Hook for RemoteHook {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        // Written on the emitter's own thread, before the queue: no emitter waits for another.
+        // Converted on the emitter's own thread, before the queue, so that no emitter waits for another.
         if let Some(mut event) = event_to_pb(event) {
-            // The engine has blanked what it knew when it wrote the text. This is the one place that
-            // every event of a hook passes, whoever wrote it.
+            // The engine blanks only the secrets that it knows when it writes a text. Every event of a
+            // hook passes here, whoever wrote it, so the texts are blanked again.
             let texts = texts_mut(&mut event);
             if !texts.is_empty() {
                 blanked(|blank| blank.map(|blank| texts.into_iter().for_each(blank)));
             }
-            // Nobody takes it once the hook is closed.
+            // The send fails once the hook is closed, and the event is then not needed.
             let _unheard = self.tell.send(Some(event));
         }
     }
 
-    /// One request has ended, and heph may have more. The hook's own close comes with the engine's end.
+    /// Does nothing: one request has ended, and heph may have more. The plugin's hook is closed when the
+    /// engine ends.
     fn on_close(&self) {}
 
     fn drain(&self) -> BoxFuture<'_, ()> {
@@ -114,8 +115,8 @@ impl Delivery {
         let Err(why) = self.deliver().await else {
             return;
         };
-        // A hook fails by a panic, or with its whole plugin. Either way it is not asked again: half
-        // of its state may be missing. What is still in the queue goes with it.
+        // A hook fails when it panics, or when its whole plugin fails. heph does not call it again,
+        // because its state may be incomplete. The events still in the queue are dropped.
         self.closed.store(true, Ordering::Release);
         let why = self.caller.failed_by_itself(why, Stage::Run);
         tracing::warn!(
@@ -126,11 +127,11 @@ impl Delivery {
         );
     }
 
-    /// Everything up to the end, then the end.
+    /// Sends the plugin every event up to the end, then the close.
     async fn deliver(&mut self) -> anyhow::Result<()> {
         let mut told = Vec::new();
         loop {
-            // None at all once heph has dropped the hook.
+            // The count is zero once heph has dropped the hook and the queue is empty.
             let count = self.told.recv_many(&mut told, EVENTS_MAX).await;
             let events: Vec<_> = told.drain(..).map_while(|event| event).collect();
             let ends = count == 0 || events.len() < count;

@@ -1,13 +1,14 @@
 //! `heph run` transfers a selected target's outputs only when a flag reads
 //! them (`--cat-out`, `--list-out`, `--copy-out`).
 //!
-//! On a fully cached CI run, every selected target is a remote hit. Asking for
-//! all of their outputs downloaded every one of those blobs into the local
-//! cache, and no one read them. Over 91 OCI images, each archive carrying its
-//! base's layers, that took minutes on a run with nothing to build.
+//! On a fully cached CI run, every selected target is a remote hit. A command
+//! that asks for all of their outputs downloads every one of those blobs into
+//! the local cache, and nothing reads them. For 91 OCI images, each with its
+//! base's layers in its archive, that takes minutes on a run with nothing to
+//! build.
 //!
-//! Drives the built `heph` binary, because the choice of what to fetch is the
-//! command's: the engine fetches exactly what it is asked for.
+//! Drives the built `heph` binary, because the command chooses what to fetch.
+//! The engine fetches exactly what the command asks for.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -52,7 +53,7 @@ impl Ws {
         out
     }
 
-    /// The stderr of a `heph` that must fail.
+    /// Runs `heph`, which must fail, and returns its stderr.
     fn refused(&self, args: &[&str]) -> String {
         let out = self.try_run(args);
         assert!(!out.status.success(), "heph {args:?}: {}", describe(&out));
@@ -137,16 +138,16 @@ fn clashing() -> Ws {
     ws
 }
 
-/// Two different files on one path: `--copy-out` would keep the one it copied
-/// last. It is refused before anything is written, with the path and the
-/// selected targets.
+/// When two different files have the same path, `--copy-out` would keep only the
+/// one it copied last. So heph refuses before it writes anything, and names the
+/// path and the selected targets.
 #[test]
 fn copy_out_refuses_two_files_on_one_path() {
     let ws = clashing();
     for (selection, named) in [
         ("//:ab", ["//:ab (made by //:a)", "//:ab (made by //:b)"]),
         ("//:a || //:b", ["//:a", "//:b"]),
-        // The same bytes, but for the exec bit; a link and a file.
+        // The same bytes with a different exec bit, then a link and a file.
         ("//:a || //:exe", ["//:a", "//:exe"]),
         ("//:a || //:link", ["//:a", "//:link"]),
         ("//:a || //:under", ["//:a", "//:under"]),
@@ -164,8 +165,8 @@ fn copy_out_refuses_two_files_on_one_path() {
     }
 }
 
-/// One file reached twice, and two files that are the same, are one file. What
-/// an earlier copy left is overwritten.
+/// `--copy-out` accepts one file that is reached twice, and two identical files
+/// on one path. It overwrites what an earlier copy left.
 #[test]
 fn copy_out_takes_one_file_reached_twice() {
     let ws = clashing();

@@ -1,7 +1,7 @@
-//! For tests: which ops this side has seen crossing, and answers that it holds back.
+//! For tests: records which ops crossed on this side, and can hold back this side's answers.
 //!
-//! It is of the whole process, but a plugin's library has its own: what a test asks here is what heph
-//! saw, and what a library holds back are the plugin's answers.
+//! The state is global to the process, but a plugin's library has its own copy. So a test that asks
+//! here learns what heph saw, and a library that holds answers back holds back the plugin's answers.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -13,7 +13,8 @@ pub type Hold = fn(op: u32) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 
 static HOLD: OnceLock<Hold> = OnceLock::new();
 
-/// From now on this side answers no op that may wait before `hold` ends. The first one stays.
+/// After this call, every answer to a started op waits until `hold` ends. Only the first call sets
+/// `hold`, and later calls do nothing.
 pub fn hold_answers(hold: Hold) {
     let _first = HOLD.get_or_init(|| hold);
 }
@@ -24,13 +25,14 @@ pub(super) async fn hold(op: u32) {
     }
 }
 
-/// More than there are ids.
+/// This is more than the number of op ids.
 const IDS: usize = 256;
 
 static CROSSED: [AtomicBool; IDS] = [const { AtomicBool::new(false) }; IDS];
 
-/// Whether this side sent the op with this id and could read what it was answered, or was sent it and
-/// served it without an error. Of a one-way op that is sent, nobody learns more than that it left.
+/// Whether the op with this id crossed. It did if this side sent the op and could read the answer, or
+/// received the op and served it without an error. A one-way op that this side sent counts once it
+/// has left, because nothing tells more about it.
 pub fn crossed(op: u32) -> bool {
     at(op).is_some_and(|crossed| crossed.load(Ordering::Relaxed))
 }

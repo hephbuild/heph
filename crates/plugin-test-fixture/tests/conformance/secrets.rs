@@ -1,6 +1,6 @@
-//! Where a secret that crosses the interface turns up beside the call it is for:
-//! in the text of an error, in heph's log, on the terminal. The secrets are made
-//! up, and all of them hold [`SECRET`].
+//! These scenarios look for a secret that crosses the interface in the places
+//! where it does not belong: the text of an error, heph's log and the terminal.
+//! The secrets are made up, and all of them contain [`SECRET`].
 
 use crate::driver::with;
 use crate::harness::{PATIENCE, Record, Scenario, alone};
@@ -19,7 +19,7 @@ use tracing_subscriber::filter::LevelFilter;
 
 pub const SECRET: &str = "made-up-secret";
 
-/// [`SECRET`]'s beginning as it reads in base64, and as bytes printed one by one.
+/// The beginning of [`SECRET`] in base64, and as a list of bytes in decimal.
 const ENCODED: [&str; 3] = [
     "bWFkZS11cC1zZWNy",
     "109,97,100,101,45",
@@ -48,14 +48,14 @@ impl Write for Log {
 }
 
 impl Log {
-    /// What was logged since the last time.
+    /// Returns what was logged since the last `take`, and empties the log.
     fn take(&self) -> String {
         let mut log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         String::from_utf8_lossy(&std::mem::take(&mut *log)).into_owned()
     }
 
-    /// Records how the call `what` ended, and where it left a secret since the
-    /// last one.
+    /// Records how the call `what` ended, and whether its error or the log since
+    /// the last call holds a secret.
     pub fn ended(&self, record: &Record, what: String, got: anyhow::Result<Json>) {
         let error = got.err();
         let texts = error.as_ref().map(|e| format!("{e:#} {e:?}"));
@@ -68,8 +68,9 @@ impl Log {
     }
 }
 
-/// Whether this is a `scenario`'s process of its own. `false` in the one that
-/// started it, once it ended well and left no secret on the terminal.
+/// Whether this process plays only `scenario`. If not, this starts such a process
+/// and waits for it. Then it returns `false`, or fails if that process failed or
+/// left a secret on the terminal.
 pub async fn is_apart(link: &dyn Link, scenario: &str) -> anyhow::Result<bool> {
     if std::env::var_os(ALONE).is_some() {
         return Ok(true);
@@ -79,12 +80,12 @@ pub async fn is_apart(link: &dyn Link, scenario: &str) -> anyhow::Result<bool> {
     let ended = ended.context("the scenario never ends")??;
     let said = String::from_utf8_lossy(&[ended.stdout, ended.stderr].concat()).into_owned();
     anyhow::ensure!(ended.status.success(), said);
-    // Not even what a plugin panics with, which is in heph's log.
+    // The text of a plugin's panic must not be there either. It goes to heph's log.
     anyhow::ensure!(!holds(&said), "a secret is on the terminal:\n{said}");
     Ok(false)
 }
 
-/// The log of a `scenario` in a process of its own; `None` in the one that
+/// The log of a process that plays only `scenario`. `None` in the process that
 /// started it.
 pub async fn apart(link: &dyn Link, scenario: &str) -> anyhow::Result<Option<Log>> {
     if !is_apart(link, scenario).await? {
@@ -104,7 +105,7 @@ fn quotes() -> String {
     format!("the script quotes a {SECRET}")
 }
 
-/// The ways a call ends without an answer, by name: what the plugin does.
+/// The ways a call ends without an answer: a name, and the steps of the plugin.
 fn ways() -> [(&'static str, Json); 5] {
     let quotes = quotes();
     [
@@ -119,7 +120,7 @@ fn ways() -> [(&'static str, Json); 5] {
     ]
 }
 
-/// A presenter for each of `ways`, which ends every call so.
+/// One presenter for each of `ways`. It ends every call in that way.
 fn presenters_ending(ways: &[(&str, Json)], declaration: &Json) -> Json {
     let ending = |(way, steps): &(&str, Json)| {
         let says = ASKED.map(|op| (op.to_owned(), steps.clone()));
@@ -137,7 +138,8 @@ async fn ask_presenters(
 ) -> anyhow::Result<()> {
     for (way, _) in ways {
         let p = presenter(loaded, way)?;
-        // What the plugin says itself is the same whatever the question.
+        // Text that the plugin itself writes is the same for each question, so one
+        // question is enough.
         let own = !["fails", "panics"].contains(way);
         for op in ASKED.into_iter().take(if own { 1 } else { ASKED.len() }) {
             let got = ask_presenter(p, op, &request(op)).await;
@@ -147,20 +149,21 @@ async fn ask_presenters(
     Ok(())
 }
 
-/// The questions that a presenter gets material with.
+/// The questions that carry material to a presenter.
 const WITH_MATERIAL: [&str; 3] = ["present", "respond", "serve"];
 
-/// What heph cannot say: a path in it is not UTF-8.
+/// Material that heph cannot send, because a path in it is not UTF-8.
 fn unsaid() -> Json {
     json!({"material": {"fields": {"token": SECRET}, "files": {"f": "hex:2fff"}}})
 }
 
-/// Every call that carries a secret, answered, failing, panicking and refused.
-/// The interface puts one in no error and no log line of its own accord. Where
-/// the plugin itself writes one, it arrives: heph scrubs its log only of the
-/// material it was told of, and here it was told of none.
+/// Every call that carries a secret: answered, failing, panicking and refused.
+/// The interface itself never puts a secret in an error or a log line. A secret
+/// that the plugin writes there does arrive. heph scrubs its log only of the
+/// material that was registered with it, and here none was.
 ///
-/// In a process of its own, whose log and terminal nothing else writes to.
+/// It runs in its own process, so that nothing else writes to the log and the
+/// terminal.
 pub async fn credential_secrets(link: &dyn Link) -> anyhow::Result<()> {
     let scenario = "credential_secrets";
     let Some(log) = apart(link, scenario).await? else {
@@ -175,7 +178,7 @@ pub async fn credential_secrets(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new(scenario)?;
     let ways = ways();
     let presenters = presenters_ending(&ways, &every_ability);
-    // Each source has heard of a secret in every way there is, then ends.
+    // Before it ends, each source gets or sends a secret in every way that exists.
     let command = |program: &str| json!({"argv": [program], "env": [["K", SECRET]]});
     let asks = [
         json!({"env": "SET"}),

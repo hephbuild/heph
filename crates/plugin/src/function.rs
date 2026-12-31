@@ -1,8 +1,8 @@
 //! BUILD-file functions: `heph.<plugin>.<fn>(…)`.
 //!
 //! A function is a component of a plugin, declared next to its provider,
-//! drivers, hooks and runners — not a method on a `Provider`. A plugin can ship
-//! functions with no provider at all (a codegen wrapper around `exec`). The
+//! drivers, hooks and runners. It is not a method on a `Provider`: a plugin can
+//! ship functions with no provider at all (a codegen wrapper around `exec`). The
 //! engine gathers every plugin's functions into one [`FunctionRegistry`] keyed
 //! by `(plugin, fn)`; see `docs/PLUGIN_FUNCTIONS.md`.
 
@@ -16,27 +16,27 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock, Weak};
 
 /// A function a plugin exposes to BUILD files, surfaced as the Starlark symbol
-/// `heph.<plugin name>.<function name>`. Args and the return value are the loose
-/// dynamic [`Value`] type so calls can cross plugin boundaries — in-process,
-/// out to a cdylib plugin, and from one plugin into another plugin's function.
+/// `heph.<plugin name>.<function name>`. The arguments and the return value have
+/// the dynamic [`Value`] type, so that a call can cross plugin boundaries:
+/// in process, out to a cdylib plugin, and from one plugin into another
+/// plugin's function.
 ///
-/// A function may also *declare* targets and provider-state as a side effect of
-/// being called — see [`FnOutcome`]. This is what turns a plugin function into a
-/// "build-file plugin": a convenience wrapper that a BUILD file calls to emit fully
-/// configured `target(...)`/`provider_state(...)` declarations, instead of the
-/// author writing a provider or driver of their own. The host (the buildfile
-/// provider) merges the declared targets into the calling package exactly as if
-/// the BUILD file had written them, wherever the function ran.
+/// A call may also *declare* targets and provider state (see [`FnOutcome`]). A
+/// plugin can so offer a wrapper that a BUILD file calls to emit fully
+/// configured `target(...)`/`provider_state(...)` declarations, and its author
+/// needs no provider or driver of their own. The host (the buildfile provider)
+/// merges the declared targets into the calling package exactly as if the BUILD
+/// file had written them, wherever the function ran.
 ///
 /// # A function is pure
 ///
-/// Its outcome — the value **and** the targets and states it declares — depends
+/// Its outcome (the value **and** the targets and states it declares) depends
 /// only on:
 /// - the arguments, [`FnCallContext::pkg`] and [`FnCallContext::root`];
 /// - the plugin's identity, its YAML `options:` and what the host handed it at
 ///   construction (`root`, `skip_dirs`, `skip_globs`);
 /// - the host OS and arch, and the host's capacity (the CPUs and memory this
-///   process may use, as `heph.core.resource(name)` reports them — never a run's
+///   process may use, as `heph.core.resource(name)` reports them, never a run's
 ///   `-j` or `--resource`);
 /// - for a function documented as tree-reading (`heph.fs.glob`,
 ///   `heph.fs.parent`), the workspace tree under `root` as the plugin's walker
@@ -46,16 +46,16 @@ use std::sync::{Arc, OnceLock, Weak};
 ///
 /// It must not read the environment, the cwd, `$HOME`, the clock, the network,
 /// or any path outside `root`. Its outputs never contain an absolute path:
-/// values and declarations are workspace- or package-relative, because they land
-/// in `TargetSpec.config` and so in the def hash of every consumer — an absolute
-/// path makes that hash per-machine.
+/// values and declarations are relative to the workspace or the package. They
+/// land in `TargetSpec.config` and so in the def hash of every consumer, and an
+/// absolute path makes that hash differ per machine.
 ///
 /// The host may replay a whole outcome instead of calling again, within one
 /// engine's lifetime (the lifetime of the buildfile provider's package cache).
 /// Nobody checks any of this at runtime: it is the author's contract. A function
 /// that reads `$USER` or the time of day produces a def hash that differs per
-/// machine or per run, and a stale value within one engine — see
-/// `docs/PLUGIN_FUNCTIONS.md` for that worked bad example.
+/// machine or per run, and a stale value within one engine.
+/// `docs/PLUGIN_FUNCTIONS.md` works through that example.
 #[async_trait]
 pub trait PluginFn: Send + Sync {
     async fn call(&self, ctx: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome>;
@@ -80,20 +80,21 @@ pub struct DeclaredTarget {
     pub driver: String,
     pub labels: Vec<String>,
     /// The same map `target(transitive = {...})` takes (`deps`, `env`, …), or
-    /// `Null` for none. Deliberately untyped: the host parses it exactly as it
-    /// parses the builtin's argument — resolving relative addresses against the
-    /// calling package, hashing every dep, assigning deterministic ids — so a
-    /// declared target cannot carry a transitive sandbox a BUILD file could not.
+    /// `Null` for none. It is untyped on purpose: the host parses it with the
+    /// code that parses the builtin's argument. That code resolves relative
+    /// addresses against the calling package, hashes every dep and assigns
+    /// deterministic ids. So a declared target cannot carry a transitive
+    /// sandbox that a BUILD file could not.
     pub transitive: Value,
     pub approval: Approval,
     /// Driver options. The keys `target()` consumes itself (`name`, `driver`,
     /// `labels`, `transitive`, `approval`, `doc`, `params`, `attach`, `endpoints`)
-    /// are rejected here — they have fields.
+    /// are rejected here, because they have fields.
     pub config: HashMap<String, Value>,
     /// `target(doc = …)`, raw. This field and the three below are the
-    /// target's metadata, checked by the host exactly as a BUILD file's
-    /// ([`TargetMeta::check`](crate::provider::TargetMeta::check)) and carried
-    /// beside the spec, never in it: none of it reaches a hash (I1).
+    /// target's metadata. The host checks it exactly as a BUILD file's
+    /// ([`TargetMeta::check`](crate::provider::TargetMeta::check)) and carries
+    /// it beside the spec, never in it: none of it reaches a hash.
     pub doc: Option<String>,
     /// `target(params = {name: heph.core.param(default = …)})`: name to
     /// default, in declaration order.
@@ -123,7 +124,8 @@ impl Default for DeclaredTarget {
 }
 
 impl DeclaredTarget {
-    /// Of the package's default driver, until [`with_driver`](Self::with_driver).
+    /// A target that the package's default driver runs, unless
+    /// [`with_driver`](Self::with_driver) names another.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -201,47 +203,41 @@ impl DeclaredState {
 }
 
 /// What a [`PluginFn`] returns: the [`Value`] substituted at the call site, plus
-/// any targets and provider-state the call declared. Value-only functions (the
-/// common case — `glob`, `join`, …) build this with `Value::into`; a wrapper function that stands up a target also pushes
-/// [`DeclaredTarget`]s / [`DeclaredState`]s.
+/// any targets and provider state the call declared. A function that returns
+/// only a value (the common case: `glob`, `join`, …) builds this with
+/// `Value::into`. A wrapper function that declares targets or states also
+/// pushes [`DeclaredTarget`]s / [`DeclaredState`]s.
 ///
-/// Declarations cross the out-of-process plugin ABI, so a cdylib plugin
-/// function can stand up a target too (`CallFunctionRequest.accepts_declarations`,
-/// ABI 0.15.0). A caller that predates the capability does not advertise it, and
-/// then a declaring function **fails the call** rather than answering with its
-/// value alone — a dropped declaration would otherwise configure the build
-/// differently from what the author wrote, and hash as if that were intended.
+/// Declarations cross the plugin protocol, so the function of a cdylib plugin
+/// can declare a target too.
 ///
-/// A function that calls **another** plugin's function is the one hop the host
-/// cannot police: the inner outcome's declarations reach the package only if
-/// the outer function passes them on. That is why the fields are private and
-/// [`absorb`](FnOutcome::absorb) is the consuming path that keeps them. It is
-/// not airtight — reading [`value`](FnOutcome::value) and dropping the rest
-/// still discards them — so relaying remains something an author does on
-/// purpose.
+/// When a function calls **another** plugin's function, the host cannot check
+/// what happens to the inner declarations: they reach the package only if the
+/// outer function passes them on. That is why the fields are private and
+/// [`absorb`](FnOutcome::absorb) is the consuming path that keeps them. An
+/// author can still discard them by reading [`value`](FnOutcome::value) and
+/// dropping the rest.
 ///
-/// Know which half of that has a safety net. Losing a relayed **target** fails
-/// loudly: the value names a target nobody created, and the build stops at
-/// "target not found". Losing a relayed **state** is silent — the package keeps
+/// A lost **target** fails the build with "target not found", because the value
+/// names a target nobody created. A lost **state** is silent: the package keeps
 /// building, every target in it parses with provider defaults, and the def hash
 /// records that as if the author had asked for it. Relay with `absorb`.
 ///
-/// What a declaring function owes, since it runs unsandboxed while BUILD files
-/// are evaluated:
+/// A declaring function runs unsandboxed while BUILD files are evaluated, so
+/// these rules hold:
 /// - **Order does not matter, and ambiguity is refused.** The host sorts
-///   declared targets by name and states by provider before merging, because
-///   package order reaches downstream def hashes — iterating a `HashMap` must
-///   not flap cache keys. One call declaring the same target name, or two states
-///   for one provider, is an error rather than a coin flip: state is read
-///   last-wins, so the winner would be whichever the function happened to yield
-///   first. Declare the state once, with the values it should have.
-/// - **No host-specific values.** [`FnCallContext::root`] is an absolute path;
-///   putting it (or anything derived from the machine) into a declaration puts
+///   declared targets by name and states by provider before merging. Package
+///   order reaches downstream def hashes, so the iteration order of a `HashMap`
+///   must not change cache keys. One call that declares the same target name
+///   twice, or two states for one provider, is an error: the last state read
+///   wins, so the order of the function's output would pick the winner. Declare
+///   the state once, with the values it should have.
+/// - **No host-specific values.** [`FnCallContext::root`] is an absolute path.
+///   Putting it (or anything derived from the machine) into a declaration puts
 ///   it into the def hash, and the cache is never shared across machines.
-/// - **Whatever it reads is captured only through what it declares.** Package
-///   evaluation is not cached beyond one engine, so that is enough today; a
-///   cache that outlived the engine would have to track what these functions
-///   read.
+/// - **Whatever it reads is captured only through what it declares.** That is
+///   enough because package evaluation is not cached beyond one engine. A cache
+///   that outlived the engine would have to track what these functions read.
 #[derive(Debug)]
 #[must_use = "a plugin function's outcome carries what it declared; dropping it drops them"]
 pub struct FnOutcome {
@@ -268,7 +264,7 @@ impl FnOutcome {
         &self.value
     }
 
-    /// Set the value substituted at the call site — for a function that decides
+    /// Set the value substituted at the call site, for a function that decides
     /// it only after relaying another call (see [`absorb`](Self::absorb)).
     pub fn set_value(&mut self, value: Value) -> &mut Self {
         self.value = value;
@@ -285,13 +281,13 @@ impl FnOutcome {
 
     /// Split into value and declarations, for the host merging them into a
     /// package and for the codec putting them on the wire. A plugin function
-    /// relaying another function's outcome wants [`absorb`](Self::absorb): this
-    /// hands over the declarations and leaves honoring them to the caller.
+    /// that relays another function's outcome uses [`absorb`](Self::absorb)
+    /// instead: here the caller must take care of the declarations itself.
     pub fn into_parts(self) -> (Value, Vec<DeclaredTarget>, Vec<DeclaredState>) {
         (self.value, self.targets, self.states)
     }
 
-    /// Rebuild from parts — the decoding half of [`into_parts`](Self::into_parts).
+    /// Rebuild from parts: the decoding half of [`into_parts`](Self::into_parts).
     pub fn from_parts(
         value: Value,
         targets: Vec<DeclaredTarget>,
@@ -304,14 +300,10 @@ impl FnOutcome {
         }
     }
 
-    /// The return value alone, for a caller that cannot carry declarations.
-    /// Errors when the call declared anything, since answering with the value
-    /// would drop them where no one could notice.
-    ///
-    /// Two kinds of caller: a wire handler whose peer did not advertise the
-    /// capability — it adds which side is old and what to do about it — and a
-    /// value-only call site asserting that the function it called declares
-    /// nothing. So the message stays about the outcome, not the ABI.
+    /// The return value alone, for a caller that cannot carry declarations, or
+    /// that asserts the function it called declares nothing. Errors when the
+    /// call declared anything, since answering with the value alone would drop
+    /// the declarations silently.
     pub fn into_value_only(self) -> anyhow::Result<Value> {
         if !self.targets.is_empty() || !self.states.is_empty() {
             anyhow::bail!(
@@ -324,15 +316,13 @@ impl FnOutcome {
         Ok(self.value)
     }
 
-    /// Take `inner`'s declarations into this outcome and return its value — how
-    /// a plugin function reads the outcome of **another** plugin's function it
-    /// called, so declarations made down the chain reach the host instead of
-    /// stopping at this hop.
+    /// Take `inner`'s declarations into this outcome and return its value. A
+    /// plugin function reads the outcome of **another** plugin's function this
+    /// way, so that the declarations of the inner call reach the host.
     ///
-    /// The only *consuming* path that keeps declarations. Private fields put
-    /// this one first, but they do not make it the only one: `value()` and then
-    /// a drop, or [`into_parts`](Self::into_parts) ignoring two bindings, still
-    /// discard them — silently, for a state (see the type's docs).
+    /// This is the only *consuming* path that keeps declarations. `value()` and
+    /// then a drop, or [`into_parts`](Self::into_parts) with two bindings
+    /// ignored, discards them, and for a state silently (see the type's docs).
     ///
     /// ```ignore
     /// let mut out = FnOutcome::from(Value::Null());
@@ -442,11 +432,11 @@ pub struct RegisteredFn {
 
 /// Context handed to a [`PluginFn`] at call time.
 ///
-/// Intentionally minimal — `pkg` + `root` is what filesystem helpers like `glob`
-/// need. A `ProviderExecutor`/cancellation token is deliberately absent: a function
-/// that resolves targets through the engine would also need the buildfile provider's
-/// cross-request `pkg_cache` reworked (it caches BUILD eval per provider lifetime,
-/// not per request), so engine-calling functions are out of scope for now.
+/// Minimal on purpose: `pkg` and `root` are what filesystem helpers like `glob`
+/// need. There is no `ProviderExecutor` and no cancellation token, so a function
+/// cannot resolve targets through the engine. The buildfile provider's
+/// `pkg_cache` does not allow it: it caches the evaluation of a BUILD file for
+/// the provider's lifetime, not per request.
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct FnCallContext<'a> {
     /// Package the calling BUILD file lives in (e.g. `"foo/bar"`, empty at root).
@@ -481,11 +471,11 @@ impl FnArgs {
     }
 }
 
-/// Calls a function of any plugin by `(plugin, fn)` — how one plugin's function
-/// reaches another's. A builtin gets one as [`FunctionSlot`] (in its
-/// `PluginInit`); a cdylib gets one as the registry handle passed to its create
-/// entry. Either way it is per engine: two engines in one process never see
-/// each other's functions.
+/// Calls a function of any plugin by `(plugin, fn)`: this is how one plugin's
+/// function reaches another's. A builtin gets one as [`FunctionSlot`] (in its
+/// `PluginInit`); a cdylib gets one as `CreateCx.functions` when it is created.
+/// Either way it is per engine: two engines in one process never see each
+/// other's functions.
 ///
 /// Calls that nest without end are refused ([`call_between`]).
 ///
@@ -503,10 +493,10 @@ pub trait FunctionCaller: Send + Sync {
 
 /// The `heph.<name>` namespaces heph itself provides in BUILD files, beside the
 /// one per plugin: `heph.core` (host and platform builtins) and `heph.types`
-/// (type aliases for `target()`'s fields). The one list every user reads: the
-/// engine refuses these as plugin names, at registration, so a plugin can never
-/// shadow one; the buildfile provider lets them through its function-reference
-/// check; the LSP completes them as namespaces.
+/// (type aliases for `target()`'s fields). All code that needs them reads this
+/// list. The engine refuses these as plugin names at registration, so a plugin
+/// can never shadow one. The buildfile provider lets them through its
+/// function-reference check. The LSP completes them as namespaces.
 pub const STATIC_NAMESPACES: &[&str] = &["core", "types"];
 
 /// The rule a plugin name and a component's local name follow: an identifier
@@ -552,8 +542,8 @@ pub struct FunctionRegistry {
 }
 
 impl FunctionRegistry {
-    /// `plugin` is loaded without its functions, for the reason `why`: what
-    /// whoever names one is told.
+    /// Record that `plugin` is loaded without its functions. `why` is the
+    /// reason that a caller naming one of them is given.
     pub fn leave_out(&mut self, plugin: &str, why: String) {
         self.left_out.insert(plugin.to_owned(), why);
     }
@@ -729,14 +719,14 @@ impl FunctionRegistry {
         })
     }
 
-    /// Iterate `(plugin name, its functions)` — one entry per plugin that has
+    /// Iterate `(plugin name, its functions)`: one entry per plugin that has
     /// functions, sorted by name.
     pub fn plugins(&self) -> impl Iterator<Item = (&str, &BTreeMap<String, RegisteredFn>)> {
         self.map.iter().map(|(p, fns)| (p.as_str(), fns))
     }
 
-    /// Resolve `(plugin, fn)` or say why not, naming what does exist — the text
-    /// an agent recovers from.
+    /// Resolve `(plugin, fn)` or say why not. The error names what does exist,
+    /// so that its reader can correct the call.
     pub fn resolve(&self, plugin: &str, name: &str) -> anyhow::Result<&RegisteredFn> {
         let Some(fns) = self.map.get(plugin) else {
             if let Some(why) = self.why_left_out(plugin) {
@@ -798,10 +788,9 @@ impl std::fmt::Debug for FunctionRegistry {
 ///
 /// Reading it before the seal is an error, never an empty namespace: a plugin
 /// that cached an empty `heph.*` would serve it for its whole life. The slot
-/// holds the registry **weakly** — the engine holds the only strong reference —
-/// so a plugin function holding the slot keeps no registry (and no plugin)
-/// alive, and an engine that is gone reads as an error rather than as a
-/// registry from another engine.
+/// holds the registry **weakly**, and the engine holds the only strong
+/// reference. So a plugin function holding the slot keeps no registry (and no
+/// plugin) alive, and once the engine is gone a read is an error.
 #[derive(Default)]
 pub struct FunctionSlot {
     sealed: OnceLock<Weak<FunctionRegistry>>,
@@ -812,9 +801,9 @@ impl FunctionSlot {
         Arc::new(Self::default())
     }
 
-    /// A slot already sealed with `registry` — for callers (the LSP, tests)
-    /// that hold a finished registry rather than an engine. `registry` must be
-    /// kept alive by the caller.
+    /// A slot already sealed with `registry`, for callers (the LSP, tests)
+    /// that hold a finished registry rather than an engine. The caller must
+    /// keep `registry` alive.
     pub fn sealed(registry: &Arc<FunctionRegistry>) -> Arc<Self> {
         let slot = Self::new();
         slot.seal(registry);
@@ -964,8 +953,8 @@ mod tests {
     }
 
     /// What a plugin function must do with another plugin function's
-    /// outcome: keep its declarations, use its value. Reading `.value` instead
-    /// is the one way declarations are still lost, and no guard can see it.
+    /// outcome: keep its declarations, use its value. Reading only `value()`
+    /// loses the declarations, and no check can see it.
     #[test]
     fn absorb_keeps_the_inner_declarations_and_yields_its_value() {
         let mut outer = FnOutcome::from(Value::Null());
@@ -1000,8 +989,8 @@ mod tests {
     }
 
     /// A caller that cannot carry declarations gets an error, never the value
-    /// with the declarations quietly missing. The message says what was about to
-    /// be lost; which peer is old, and the remedy, is the wire handler's to add.
+    /// with the declarations silently missing. The message says what would have
+    /// been lost.
     #[test]
     fn into_value_only_refuses_to_drop_declarations() {
         let err = declaring("t").into_value_only().expect_err("must refuse");
@@ -1015,8 +1004,8 @@ mod tests {
         assert_eq!(v, Value::Bool(true));
     }
 
-    /// D7: a duplicate function name within one plugin is refused, and the
-    /// refused insert leaves nothing behind. Today's silent overwrite is gone.
+    /// A duplicate function name within one plugin is refused, not silently
+    /// overwritten, and the refused insert leaves nothing behind.
     #[test]
     fn duplicate_function_name_within_plugin_is_refused() {
         let mut reg = FunctionRegistry::default();
@@ -1035,7 +1024,7 @@ mod tests {
         assert!(format!("{err:#}").contains("twice"), "{err:#}");
     }
 
-    /// G8: an identity-token provider names one of its plugin's own
+    /// An identity-token provider names one of its plugin's own
     /// functions, once, under a local name the naming rule allows. A refused
     /// insert leaves neither the functions nor the providers behind.
     #[test]

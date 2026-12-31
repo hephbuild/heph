@@ -5,9 +5,8 @@
 //!
 //! The chain is the engine's internals: a `get spec` / `get_def` /
 //! `list_packages` / `probing package` frame names a stage of resolution, not
-//! anything the user wrote. The block used to print the chain with the frames
-//! naming the row's own scope cut out of the text, which left the rest of them
-//! in and depended on how each frame was worded.
+//! anything the user wrote. Cutting frames out of the chain's text is not
+//! enough: it depends on how each frame is worded, and leaves some of them in.
 //!
 //! Drives the built `heph` binary: the block is rendered by the command, after
 //! the engine has finished, and goes to stderr whatever the output format.
@@ -325,16 +324,17 @@ fn a_failed_package_listing_shows_its_record_not_its_chain() {
     }
 }
 
-/// EVAL-11 (D8, V2): a package whose BUILD file fails to evaluate, which no
-/// target leads into. `heph validate` draws the box `heph run //p:a/b` draws
-/// for it, less the row saying which requested target led there (validate
-/// requests none); `--json` files it under the check whose walk failed on it
-/// (`gitignore`: the only walk that must see every package, so the only one
-/// that does not skip it) with the record's typed fields; and the package is
-/// one skip, counted once, though four walks of validate met it. Before, the
-/// box was the error's chain (`error: probing package //p: …`), every typed
-/// field was null, and the probe failure counted twice, once as "could not
-/// be read" and once as "could not be listed".
+/// A package whose BUILD file fails to evaluate, which no target leads into.
+///
+/// - `heph validate` draws the box that `heph run //p:a/b` draws for it, without
+///   the row saying which requested target led there (validate requests none).
+///   The box is not the error's chain (`error: probing package //p: …`).
+/// - `--json` puts it under the check whose walk failed on it, with the
+///   record's typed fields. That check is `gitignore`: its walk is the only one
+///   that must see every package, so the only one that does not skip it.
+/// - The package is one skip, counted once, though four walks of validate meet
+///   it. It counts as "could not be read", and not also as "could not be
+///   listed".
 #[test]
 fn validate_boxes_a_package_that_does_not_evaluate_and_skips_it_once() {
     const BUILD: &str = "target(name = \"a/b\", driver = \"bash\", run = \"echo\")\n";
@@ -415,13 +415,15 @@ fn validate_boxes_a_package_that_does_not_evaluate_and_skips_it_once() {
     );
 }
 
-/// Two BUILD files that do not evaluate (EVAL-21, V3): `heph validate` draws
-/// a box for each, each the box `heph run` draws for that file less the row
-/// saying which requested target led there; `--json` has one problem per
-/// file with its typed `file`, `stage` and `location`; each package is one
-/// skip; and validate exits 1. Before, only the first file was boxed: the
-/// `.gitignore` check's walk, which must see every package, stopped at the
-/// first one it could not read, and the second was only a skip.
+/// Two BUILD files that do not evaluate. `heph validate` draws a box for each,
+/// which is the box `heph run` draws for that file without the row saying which
+/// requested target led there. `--json` has one problem per file with its typed
+/// `file`, `stage` and `location`. Each package is one skip, and validate
+/// exits 1.
+///
+/// The walk of the `.gitignore` check must see every package. If it stopped at
+/// the first one it cannot read, the second file would only be a skip, with no
+/// box.
 #[test]
 fn validate_boxes_every_package_that_does_not_evaluate() {
     const P: &str = "target(name = \"a/b\", driver = \"bash\", run = \"echo\")\n";

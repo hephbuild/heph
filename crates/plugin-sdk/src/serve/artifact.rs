@@ -1,4 +1,5 @@
-//! What a target produced, as heph hands it out: an archive that heph keeps until this lets go of it.
+//! The artifacts of a target that heph gives to a plugin. Each is an archive that heph keeps until the
+//! plugin drops its [`Artifact`].
 
 use crate::callback_error::callback_error;
 use anyhow::Context as _;
@@ -17,7 +18,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
-/// heph's answer to `executor.result`, for the plugin of that name.
+/// Reads heph's answer to `executor.result`. `plugin` is the name of the plugin that asked.
 pub(super) fn result(
     reply: &pb::ResultReplyView<'_>,
     mut refs: Refs,
@@ -25,7 +26,7 @@ pub(super) fn result(
 ) -> anyhow::Result<EResult> {
     let mut metas = Vec::with_capacity(reply.artifacts.len() + reply.support_artifacts.len());
     let mut take = |info: &pb::ArtifactInfoView<'_>, meta: fn(String, String) -> ArtifactMeta| {
-        // Without one, nothing can be keyed on it.
+        // An artifact without a hashout has an empty one, and nothing can be keyed on it.
         let hashout = info.hashout.unwrap_or_default().to_owned();
         let group = info.group.unwrap_or_default().to_owned();
         metas.push(meta(hashout.clone(), group));
@@ -50,13 +51,13 @@ pub(super) fn result(
     ))
 }
 
-/// One artifact. heph's bytes stay where they are for as long as this lives.
+/// One artifact. heph does not delete or move its bytes while this exists.
 struct Artifact {
     handle: artifact::Handle,
     plugin: Arc<str>,
     hashout: String,
     byte_size: Option<u64>,
-    /// The same bytes in a file, to be opened while this lives.
+    /// A file with the same bytes, if there is one. Open it only while this exists.
     path: Option<String>,
 }
 
@@ -103,9 +104,9 @@ impl Content for Artifact {
     }
 }
 
-/// One reading, piece by piece.
+/// Reads an artifact from heph, piece by piece.
 struct Reader {
-    /// `None` once it has come to the end.
+    /// `None` after the last piece.
     handle: Option<reader::Handle>,
     plugin: Arc<str>,
     piece: Cursor<Bytes>,
@@ -123,7 +124,8 @@ impl Read for Reader {
             };
             let piece = wait(handle.read(Default::default())).map_err(|why| {
                 let why = callback_error("read", Some(&self.plugin), why);
-                // An `io::Error` does not show its own error's type, but those below it.
+                // `io::Error::source` skips the error that it wraps and returns the one below. The
+                // added context is what it skips, so the type of `why` can still be found.
                 io::Error::other(why.context("reading an artifact"))
             })?;
             if piece.is_empty() {
@@ -142,11 +144,11 @@ impl Wake for Unpark {
     }
 }
 
-/// Waits for heph on this thread: a [`Read`] can do nothing else. Not `futures`' `block_on`, which
-/// panics if the author's code is inside of another.
+/// Waits for heph on this thread, because [`Read`] is not async. It does not use `block_on` of
+/// `futures`, which panics when the author's code already runs inside another `block_on`.
 fn wait<F: Future>(answer: F) -> F::Output {
     let mut answer = pin!(answer);
-    // heph mostly has it by now, and then no thread has to take over the runtime's other work.
+    // The answer is mostly there already. Then no other thread has to take over the runtime's work.
     let first = answer
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()));
@@ -163,7 +165,7 @@ fn wait<F: Future>(answer: F) -> F::Output {
             }
         }
     };
-    // The runtime's other work goes to another thread.
+    // `block_in_place` moves the runtime's other work to another thread.
     match Handle::try_current().map(|on| on.runtime_flavor()) {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(parked),
         _ => parked(),

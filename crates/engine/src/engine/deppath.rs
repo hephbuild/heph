@@ -10,19 +10,18 @@ use crate::engine::Engine;
 use crate::engine::request_state::RequestState;
 
 impl Engine {
-    /// The shortest chain of targets linking `a` and `b`, whichever way round
-    /// the edges run — `a → … → b` if `b` is a dependency of `a`, else
-    /// `b → … → a`, else `None`. The returned chain always reads from the
-    /// dependent to the dependency, so the caller need not know which of the two
-    /// is upstream.
+    /// The shortest chain of targets linking `a` and `b`, in either direction:
+    /// `a → … → b` if `b` is a dependency of `a`, else `b → … → a`, else
+    /// `None`. The returned chain always reads from the dependent to the
+    /// dependency, so the caller need not know which of the two is upstream.
     ///
     /// Both directions are searched concurrently and share the request's def
     /// memoizer, so a target resolved by one walk is free for the other. The
-    /// first walk to find a chain wins and the other is dropped — a DAG cannot
-    /// link the pair both ways, so there is nothing to arbitrate. A direction
-    /// that fails to resolve some target does not sink the other's answer, but
-    /// it does outrank a bare "not connected": a walk that broke never proved
-    /// the pair unconnected.
+    /// first walk to find a chain wins and the other is dropped: a DAG cannot
+    /// link the pair both ways. If one walk fails to resolve a target, the
+    /// other walk's chain is still the answer. If neither finds a chain, the
+    /// error is returned and not `None`, because a failed walk does not prove
+    /// that the pair is unconnected.
     pub async fn dep_path_between(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -38,8 +37,7 @@ impl Engine {
             Either::Left((first, rest)) => (first, Either::Right(rest)),
             Either::Right((first, rest)) => (first, Either::Left(rest)),
         };
-        // The chain answers the question; the other direction is dropped
-        // wherever its walk had got to.
+        // The chain is the answer. The other walk is dropped unfinished.
         if let Ok(Some(chain)) = first {
             return Ok(Some(chain));
         }
@@ -55,22 +53,21 @@ impl Engine {
         }
     }
 
-    /// The shortest chain of targets leading from `from` to `to` — `from` first,
+    /// The shortest chain of targets leading from `from` to `to`: `from` first,
     /// `to` last, one hop per element. Returns `None` when `to` is not reachable
     /// from `from`.
     ///
-    /// Edges are a target's resolved inputs (`get_def`), so a dep pulled in by
-    /// another dep's transitive sandbox is a hop like any other — the graph the
-    /// engine actually builds, not just what the build files spell out. With
-    /// `no_transitive`, only the directly declared inputs are followed
-    /// (`get_direct_def`), which can leave targets that are linked only through
-    /// a transitive contribution looking unconnected.
+    /// Edges are a target's resolved inputs (`get_def`): the graph the engine
+    /// builds, not only what the build files declare. So a dep that comes from
+    /// another dep's transitive sandbox is a hop too. With `no_transitive`,
+    /// only the directly declared inputs are followed (`get_direct_def`). Then
+    /// targets linked only through a transitive contribution can look
+    /// unconnected.
     ///
     /// The walk is breadth-first: a whole level is resolved before the next one
     /// starts, so the first chain reaching `to` has the fewest hops. Within a
     /// level the resolutions run concurrently but are consumed in frontier
-    /// order, keeping the chosen chain deterministic when several are equally
-    /// short.
+    /// order, so the choice between equally short chains is deterministic.
     pub async fn dep_path(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -82,19 +79,19 @@ impl Engine {
             return Ok(Some(vec![from]));
         }
 
-        // Cap in-flight def resolutions; the engine's own semaphores gate the
-        // real work, this just bounds the level's orchestration set.
+        // Limits how many futures of a level are in flight. The engine's own
+        // semaphores limit the real work.
         let concurrency = crate::engine::fanout::discovery_concurrency();
 
-        // `parents[dep] = node` — the node that first reached `dep`, i.e. the
-        // predecessor on a shortest chain from `from`. Its keys, plus `from`,
-        // are every node the walk has reached.
+        // `parents[dep]` is the node that first reached `dep`: its predecessor
+        // on a shortest chain from `from`. The keys, plus `from`, are every
+        // node the walk has reached.
         let mut parents: HashMap<Addr, Addr> = HashMap::new();
         let mut frontier = vec![from.clone()];
 
         while !frontier.is_empty() {
-            // Each future carries its node through so the level stays paired
-            // with the addr it was resolved from without re-cloning the frontier.
+            // Each future returns its node with the deps, so that no second
+            // clone of the frontier is needed to pair them.
             let level: Vec<(Addr, Vec<Addr>)> = stream::iter(frontier.into_iter().map(|node| {
                 enclose!((self => engine, rs) async move {
                     let deps = deps_of(engine, rs, &node, no_transitive).await?;
@@ -179,7 +176,7 @@ mod tests {
     use hmodel::htaddr::parse_addr;
     use std::collections::HashMap;
 
-    /// A static `exec` target depending on `deps` (default group) — addr strings.
+    /// A static `exec` target that depends on the addrs `deps` (default group).
     fn target(addr: &str, deps: &[&str]) -> pluginstatictarget::Target {
         let mut dep_map = HashMap::new();
         if !deps.is_empty() {
@@ -213,8 +210,8 @@ mod tests {
         Ok((Arc::new(engine), root))
     }
 
-    /// A target contributing `dep` to its dependents' defs through transitives —
-    /// an edge that only exists once transitives are applied.
+    /// A target that contributes `dep` to its dependents' defs through
+    /// transitives. The edge exists only once transitives are applied.
     fn target_with_transitive(addr: &str, dep: &str) -> anyhow::Result<pluginstatictarget::Target> {
         let mut transitive = Sandbox::default();
         transitive.push_dep(Dep {
@@ -334,8 +331,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_broken_walk_does_not_sink_the_other_direction() -> anyhow::Result<()> {
-        // Walking up from //lib:leaf breaks on its missing dep, but the walk down
-        // from //app:bin reaches leaf without ever resolving it — the chain stands.
+        // The walk from //lib:leaf fails on its missing dep, but the walk from
+        // //app:bin reaches leaf without resolving it, so there is a chain.
         let (engine, _root) = make_engine(vec![
             target("//app:bin", &["//lib:leaf"]),
             target("//lib:leaf", &["//nope:missing"]),
@@ -350,8 +347,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_broken_walk_outranks_not_connected() -> anyhow::Result<()> {
-        // Neither direction finds a chain, but one of them broke on the way — that
-        // is not proof the pair is unconnected, so the error surfaces.
+        // Neither walk finds a chain, but one of them failed. That does not prove
+        // that the pair is unconnected, so the error is returned.
         let (engine, _root) = make_engine(vec![
             target("//lib:leaf", &["//nope:missing"]),
             target("//other:c", &[]),
@@ -366,7 +363,7 @@ mod tests {
 
     #[tokio::test]
     async fn unconnected_targets_have_no_path_either_way() -> anyhow::Result<()> {
-        // Both walks must exhaust before `None` is the answer.
+        // Both walks must finish before `None` is the answer.
         let (engine, _root) = make_engine(vec![
             target("//app:bin", &["//lib:leaf"]),
             target("//lib:leaf", &[]),
@@ -380,8 +377,8 @@ mod tests {
 
     #[tokio::test]
     async fn picks_the_shortest_chain() -> anyhow::Result<()> {
-        // bin reaches leaf directly and through a 2-hop detour; the direct edge
-        // wins because breadth-first exhausts the nearer level first.
+        // bin reaches leaf directly and through two other targets. The direct
+        // edge wins because breadth-first finishes the nearer level first.
         let (engine, _root) = make_engine(vec![
             target("//app:bin", &["//lib:long", "//lib:leaf"]),
             target("//lib:long", &["//lib:mid"]),
@@ -398,9 +395,9 @@ mod tests {
 
     #[tokio::test]
     async fn follows_transitively_contributed_edges() -> anyhow::Result<()> {
-        // Nothing declares a dep on //lib:extra: //lib:mid only *contributes* it,
-        // and applying transitives lands it directly in //app:bin's inputs — so
-        // the edge the engine actually builds is bin → extra.
+        // Nothing declares a dep on //lib:extra: //lib:mid only *contributes* it.
+        // Applying transitives puts it directly in //app:bin's inputs, so the
+        // edge the engine builds is bin → extra.
         let (engine, _root) = make_engine(vec![
             target("//app:bin", &["//lib:mid"]),
             target_with_transitive("//lib:mid", "//lib:extra")?,
@@ -433,8 +430,8 @@ mod tests {
 
     #[tokio::test]
     async fn diamond_reports_one_chain_of_each_hop() -> anyhow::Result<()> {
-        // Two equal-length chains bin→{l,r}→leaf: the first frontier entry wins,
-        // deterministically (deps are consumed in declared order).
+        // Two equal-length chains bin→{l,r}→leaf: the first frontier entry always
+        // wins, because deps are consumed in declared order.
         let (engine, _root) = make_engine(vec![
             target("//app:bin", &["//lib:l", "//lib:r"]),
             target("//lib:l", &["//lib:leaf"]),
@@ -454,9 +451,8 @@ mod tests {
     }
 
     /// Two equal chains to `leaf` from a level of three, the first of them
-    /// reached only through a dep that is listed twice: the tie still goes to
-    /// the chain through the earliest frontier entry, and the repeat changes
-    /// nothing.
+    /// reached only through a dep that is listed twice. The chain through the
+    /// earliest frontier entry still wins, and the repeat changes nothing.
     #[tokio::test]
     async fn equal_chains_tie_break_on_frontier_order() -> anyhow::Result<()> {
         let (engine, _root) = make_engine(vec![

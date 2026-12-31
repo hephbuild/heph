@@ -46,8 +46,8 @@ fn workspace(dist: &Dist, module: &str) -> Workspace {
     ws
 }
 
-/// The target `//app:t`, whose output is the greeting of `name` and a number that is another one each
-/// time it is built.
+/// The target `//app:t`. Its output is the greeting of `name` and a random number, so each build
+/// gives another output.
 fn greets(ws: &Workspace, name: &str) {
     let build = format!(
         r#"target(
@@ -80,7 +80,7 @@ fn a_wasm_guest_answers_a_build_file() {
     assert!(first.starts_with("hello, you "), "{first}");
     assert_eq!(output(&dist, &ws), first, "the second run is a cache hit");
 
-    // The host may also come first, and that is no reason to build again.
+    // The host may also come first, and the target is still a cache hit.
     let host = dist.plugin_entry(ws.root(), "wasm").expect("the host");
     let guest = guest(ws.root(), HELLO).expect("the guest");
     ws.config(&format!("{BASE_CONFIG}{host}{guest}"))
@@ -128,7 +128,7 @@ fn an_edited_wasm_guest_is_seen() {
     let first = output(&dist, &ws);
     assert!(first.starts_with("hello, you "), "{first}");
 
-    // As long as the greeting before it.
+    // The new greeting has the length of the old one, because the module states that length.
     guest(ws.root(), &HELLO.replace("hello, ", "howdy, ")).expect("the edited guest");
     let edited = output(&dist, &ws);
     assert!(edited.starts_with("howdy, you "), "{edited}");
@@ -202,7 +202,7 @@ fn a_trap_ends_the_build_not_heph() {
     let ws = workspace(&dist, &traps);
 
     let out = heph(&dist, &ws, &["run", "//app:t"]);
-    // By a signal there would be no code.
+    // A process that a signal ends has no exit code.
     assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
     let stderr = String::from_utf8_lossy(&out.stderr);
     for part in ["plugin \"greeter\"", "wasm.module", "`unreachable`"] {

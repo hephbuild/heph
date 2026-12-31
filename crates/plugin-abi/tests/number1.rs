@@ -17,7 +17,8 @@ fn side() -> heph::Side {
     side_of::<plugin::Fixture>()
 }
 
-/// The plugin counts for all of its connections, so the tests that run in one process take turns.
+/// The counters of the plugin are shared by all of its connections, so the tests that run in one
+/// process take turns.
 fn side_of<P: Plugin>() -> heph::Side {
     static TURN: Mutex<()> = Mutex::new(());
     let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -30,7 +31,7 @@ fn side_of<P: Plugin>() -> heph::Side {
     }
 }
 
-/// Over a pipe each of them is refused.
+/// Over a pipe each of these plugins is refused.
 #[test]
 fn a_plugin_may_need_what_the_link_carries() {
     fn connects<const FEATURE: usize>() {

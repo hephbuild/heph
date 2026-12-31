@@ -1,22 +1,22 @@
 //! What a vendor plugin's BUILD functions return: credential source and
-//! presentation declarations, as the plain dicts the `auth` plugin parses (D3).
+//! presentation declarations, as the plain dicts the `auth` plugin parses.
 //!
 //! A first-party vendor plugin ships presenters and pure functions, and no
 //! source of its own. A function such as `heph.<vendor>.profile` or
 //! `heph.<vendor>.access_token` expands to an `exec` source over a tool the user
-//! declares, holding the vendor's conventions: the argv, the field map, a
-//! literal username, a ttl under the token's life. The expansion is the dict
-//! `heph.auth.exec(...)` returns for the same arguments, so it parses, keys and
-//! runs exactly as the hand-written source (I2 for first-party code). Each
-//! vendor plugin pins its dicts in a unit test, and the engine's golden test
-//! pins their resolution keys against the hand-written calls.
+//! declares. The function holds the vendor's conventions: the argv, the field
+//! map, a literal username, a ttl under the token's life. The expansion is the
+//! dict `heph.auth.exec(...)` returns for the same arguments, so it parses, keys
+//! and runs exactly as the hand-written source. Each vendor plugin pins its
+//! dicts in a unit test, and the engine's golden test pins their resolution keys
+//! against the hand-written calls.
 //!
 //! The builder lives in the SDK because a plugin may not reach into another
-//! plugin's crate. The alternative, calling `heph.auth.exec` through a
-//! [`FunctionCaller`](crate::function::FunctionCaller), keeps `auth`'s code the
-//! only writer of the dict, but costs a cdylib a host round trip per call and
-//! the function needs the caller at construction. The dict is small, and the
-//! tests above hold it equal to `auth`'s.
+//! plugin's crate. The alternative is to call `heph.auth.exec` through a
+//! [`FunctionCaller`](crate::function::FunctionCaller), which keeps `auth`'s code
+//! the only writer of the dict. But that costs a cdylib a host round trip per
+//! call, and the function needs the caller at construction. The dict is small,
+//! and the tests above hold it equal to `auth`'s.
 
 use crate::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
 use crate::htspec::FromSpecValue;
@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The key `heph.auth.literal(v)` returns its value under, and the one a
-/// literal serializes under in the resolution key (D21).
+/// literal serializes under in the resolution key.
 pub const LITERAL_KEY: &str = "literal";
 
 /// The fields every source declaration accepts beside its own, copied from a
@@ -48,9 +48,9 @@ pub fn strs() -> ParamType {
 }
 
 /// The shape of a presentation, as a vendor function's `present` argument
-/// and return type. It names the four keys; `helper` is the host's type
+/// and return type. It names the four keys. `helper` is the host's type
 /// ([`helper_ty`](crate::credential::helper_ty)), which the engine defines
-/// from every registered presenter's declared settings, so it crosses to the
+/// from every registered presenter's declared settings. So it crosses to the
 /// host by name and is checked there as `auth`'s own `present` is. `netrc`
 /// stays looser than `auth`'s own type.
 pub fn presentation_ty() -> ParamType {
@@ -58,10 +58,9 @@ pub fn presentation_ty() -> ParamType {
 }
 
 /// [`presentation_ty`] with `helper` typed as `helper`: for a function
-/// presenting through its own plugin's presenter, whose return type names
-/// that presenter's dict
-/// ([`helper_dict_ty`](crate::credential::helper_dict_ty)) — so the
-/// function's unit test holds what it returns to what its presenter takes.
+/// presenting through its own plugin's presenter. Its return type names that
+/// presenter's dict ([`helper_dict_ty`](crate::credential::helper_dict_ty)), so
+/// the function's unit test holds what it returns to what its presenter takes.
 pub fn presentation_ty_with(helper: ParamType) -> ParamType {
     let setting = ParamType::union(vec![
         ParamType::String,
@@ -148,8 +147,8 @@ impl ExecSource {
         self
     }
 
-    /// Material field `field` fixed to `value` (D21): not material, part of
-    /// the resolution key.
+    /// Material field `field` fixed to `value`. The value is not secret: it is
+    /// part of the resolution key.
     pub fn literal(mut self, field: &str, value: &str) -> Self {
         self.fields.insert(field.to_string(), literal(value));
         self
@@ -178,8 +177,8 @@ impl ExecSource {
     }
 
     /// Variables for the command and its `login`, as `heph.auth.exec`'s `env`
-    /// takes them. Nothing is written when `vars` is empty, so a source
-    /// that sets none keeps the declaration (and its key) it had without.
+    /// takes them. Nothing is written when `vars` is empty, so an empty `vars`
+    /// gives the same declaration and key as no call to `env`.
     pub fn env(mut self, vars: impl IntoIterator<Item = (String, String)>) -> Self {
         let vars: HashMap<String, Value> = vars
             .into_iter()
@@ -193,8 +192,8 @@ impl ExecSource {
 
     /// Host variables handed to the command by name, as `heph.auth.exec`'s
     /// `pass_env` takes them (checked with [`opt_pass_env`]). Nothing is
-    /// written when `names` is empty, so a source passing none keeps the
-    /// declaration (and its key) it had without.
+    /// written when `names` is empty, so an empty `names` gives the same
+    /// declaration and key as no call to `pass_env`.
     pub fn pass_env(mut self, names: Vec<String>) -> Self {
         if !names.is_empty() {
             self.out.insert(
@@ -205,9 +204,8 @@ impl ExecSource {
         self
     }
 
-    /// The material kind the source yields (D4), by its registered name: the
-    /// host looks it up among the registered kinds when it checks the
-    /// credential.
+    /// The material kind the source yields, by its registered name. The host
+    /// looks it up among the registered kinds when it checks the credential.
     pub fn kind(mut self, kind: &str) -> Self {
         self.out
             .insert("yields".to_string(), Value::String(kind.to_string()));
@@ -281,8 +279,8 @@ pub fn login_ty() -> ParamType {
 }
 
 /// A `login` argument ([`login_ty`]) as argvs, read as `heph.auth.exec`'s
-/// parser reads it: a list of strings only is one argv, otherwise each item
-/// is one. `None` when absent; `Some(vec![])` for `[]`, which declares no
+/// parser reads it: a list that holds only strings is one argv, otherwise each
+/// item is one. `None` when absent; `Some(vec![])` for `[]`, which declares no
 /// login. An empty argv inside a list is refused.
 pub fn opt_argvs(
     args: &FnArgs,
@@ -358,9 +356,9 @@ pub fn opt_str_map(
 /// the one place a function's default is stated: the signature fills it in
 /// for an absent argument, and [`opt_pass_env`] reads what was filled. The
 /// type admits no `None`, so `pass_env = None` is refused at the call
-/// rather than read as "none" or "the default". A plugin's default is the
-/// variables that select which login or configuration its CLI reads, never
-/// one that holds a secret.
+/// rather than read as "none" or "the default". A plugin's default holds the
+/// variables that select which login or configuration its CLI reads. It never
+/// holds a variable that carries a secret.
 pub fn pass_env_param(default: &[&str]) -> Param {
     Param::optional(
         "pass_env",
@@ -375,15 +373,15 @@ pub fn pass_env_param(default: &[&str]) -> Param {
 }
 
 /// A `pass_env` argument ([`pass_env_param`]) as the names the source
-/// passes, sorted: the signature's default when not written; a written list
-/// replaces it, and `[]` passes none. Each name is checked as
-/// `heph.auth.exec`'s parser checks it ([`validate_pass_env`]), so a bad one
-/// is reported where it was written.
+/// passes, sorted. When it is not written, it is the signature's default. A
+/// written list replaces the default, and `[]` passes none. Each name is
+/// checked as `heph.auth.exec`'s parser checks it ([`validate_pass_env`]), so a
+/// bad one is reported where it was written.
 ///
 /// It keeps no default of its own: `args` must have been checked against a
 /// signature declaring [`pass_env_param`], which always fills the argument
-/// in. A missing (or `None`) value is a function wired without that
-/// parameter, reported as such rather than read as an empty list.
+/// in. A missing (or `None`) value means the function's signature lacks that
+/// parameter. That is an error, not an empty list.
 pub fn opt_pass_env(args: &FnArgs, func: &str) -> anyhow::Result<Vec<String>> {
     use anyhow::Context as _;
     let names = match args.named.get("pass_env") {
@@ -400,8 +398,8 @@ pub fn opt_pass_env(args: &FnArgs, func: &str) -> anyhow::Result<Vec<String>> {
 
 /// An `exec` source's `pass_env`, sorted: exact variable names, each once.
 /// `PATH` is refused as it is in `env`: the command already gets the host's,
-/// which is where the probe looked `run[0]` up. The one check, shared by
-/// the `auth` plugin's parser and every function declaring the field.
+/// which is where the probe looked `run[0]` up. The `auth` plugin's parser and
+/// every function declaring the field share this check.
 pub fn validate_pass_env(mut names: Vec<String>) -> anyhow::Result<Vec<String>> {
     for name in &names {
         let mut bytes = name.bytes();
@@ -443,9 +441,9 @@ pub fn positional_strings(args: &FnArgs, func: &str, what: &str) -> anyhow::Resu
     Ok(out)
 }
 
-/// The pure body of a vendor function: the plugin's name (as configured) and
-/// the call's arguments, already checked against the signature, in; the
-/// declaration out.
+/// The pure body of a vendor function. It takes the plugin's name (as
+/// configured) and the call's arguments, already checked against the signature,
+/// and returns the declaration.
 pub type PureCall = fn(plugin: &str, args: &FnArgs) -> anyhow::Result<Value>;
 
 struct PureFn {
@@ -565,17 +563,18 @@ pub mod testing {
 
     /// A function is pure (`docs/PLUGIN_FUNCTIONS.md`): its outcome does not
     /// depend on the environment, `$HOME` or the cwd. `render` calls the
-    /// plugin's functions on fixed arguments; this test, `test` (its full
-    /// libtest path), is run again in a child process with a cleared and
-    /// rewritten environment and another cwd, and both renders must match.
+    /// plugin's functions on fixed arguments. The calling test, `test` (its
+    /// full libtest path), is run again in a child process with a cleared and
+    /// rewritten environment and another cwd. Both renders must match.
     ///
     /// The child's environment holds `HOME`, `PATH` and `USER` pointing
     /// nowhere, plus `bait`: the variables the plugin's own tools read (its
-    /// profile, region or config file), set to values a render would show if
-    /// a function read them. The plugin names them; this crate knows no tool.
+    /// profile, region or config file). `bait` sets them to values a render
+    /// would show if a function read them. The plugin names them, because this
+    /// crate knows no tool.
     ///
-    /// A re-executed process rather than `set_var`: libtest runs a binary's
-    /// tests as threads of one process.
+    /// It runs a child process rather than `set_var`, because libtest runs a
+    /// binary's tests as threads of one process.
     #[expect(clippy::panic, reason = "test fixture")]
     pub fn assert_pure_across_environments(
         test: &str,
@@ -639,9 +638,10 @@ mod tests {
     }
 
     /// A function presenting through its own presenter returns that
-    /// presenter's dict and nothing else as its `helper`: a setting the
+    /// presenter's dict and nothing else as its `helper`. A setting the
     /// presenter does not declare, or another presenter, is outside its
-    /// return type, so its own unit test catches the two drifting apart.
+    /// return type. So its own unit test fails when the function and the
+    /// presenter disagree.
     #[test]
     fn a_presentation_through_one_presenter_holds_exactly_its_dict() {
         let fields = [HelperField::new("hosts", HelperFieldType::Strings)];
@@ -659,11 +659,11 @@ mod tests {
         assert!(presentation_ty().has_named());
     }
 
-    /// `pass_env`'s default is stated once, in the signature: a call through
-    /// it that leaves `pass_env` out gets that default, a written list
-    /// replaces it, `[]` passes none and `None` is refused at the call. A
-    /// body reading arguments that no such signature filled in fails loudly
-    /// instead of passing nothing.
+    /// `pass_env`'s default is stated once, in the signature. A call that
+    /// leaves `pass_env` out gets that default, a written list replaces it,
+    /// `[]` passes none and `None` is refused at the call. A body reading
+    /// arguments that no such signature filled in returns an error instead of
+    /// passing nothing.
     #[test]
     fn pass_env_takes_the_signature_default_and_a_written_list_replaces_it() {
         fn body(_: &str, args: &FnArgs) -> anyhow::Result<Value> {

@@ -2,11 +2,12 @@
 //!
 //! `heph session attach` draws the run's own [`TuiProgressView`], in its
 //! `Attached` role. Build events reach it exactly as they reached the run's
-//! view. The rest of what the run's terminal showed was recorded as view
-//! records (`Label`, `Approval`, `Finished`), and [`SessionFeed::route`] is
-//! the one place that turns a record into what the viewer does with it: fold
-//! an event, update the shared feed the view reads, or print a line now or
-//! after the viewer's own teardown.
+//! view. The rest of what the run's terminal showed is recorded as view records
+//! (`Label`, `Approval`, `Finished`).
+//!
+//! Only [`SessionFeed::route`] decides what the viewer does with a record. It
+//! folds an event, updates the shared feed that the view reads, or prints a line
+//! now or after the viewer's own teardown.
 //!
 //! [`TuiProgressView`]: crate::tui::TuiProgressView
 
@@ -29,8 +30,8 @@ pub struct SessionFeed(Arc<Mutex<FeedState>>);
 
 #[derive(Debug, Default)]
 struct FeedState {
-    /// The latest `Label`: `None` until the run changed it (then the view's
-    /// own label, from `meta.json`, stands).
+    /// The latest `Label`. `None` until the run changes it: the view then shows its
+    /// own label, from `meta.json`.
     label: Option<String>,
     approval: Option<ApprovalPrompt>,
     /// The standing Y/N decision, from the press until the build ends.
@@ -39,25 +40,25 @@ struct FeedState {
     finished_at_ms: Option<u64>,
     /// `Finished` said the user stopped the run.
     stopped: bool,
-    /// `End`'s time: the fallback clock when no `Finished` was recorded (a
-    /// line-backend run, or a heph from before `Finished`).
+    /// `End`'s time: the fallback clock when no `Finished` was recorded. That is a
+    /// line-backend run, or an older heph that does not write `Finished`.
     ended_at_ms: Option<u64>,
-    /// The follow saw the session end, and the viewer stays on it
-    /// ([`SessionFeed::set_ended`]). `None` while it runs, and when the
+    /// Set when the session ended and the viewer stays on it
+    /// ([`SessionFeed::set_ended`]). `None` while the session runs, and when the
     /// viewer was asked to leave as the end arrived.
     ended: Option<SessionEnd>,
-    /// Each addr's newest `RunLog`, for the viewer's log readers: the same
-    /// records `heph log` finds the run's live file through, read off the
-    /// stream the viewer follows anyway instead of rescanning the session's
-    /// `events.ndjson` per lookup. One entry per target that ran.
+    /// Each addr's newest `RunLog`, for the viewer's log readers. `heph log` uses
+    /// the same records to find the run's live file. The viewer follows the stream
+    /// anyway, so it takes them from there and does not scan the session's
+    /// `events.ndjson` again for each lookup. One entry per target that ran.
     run_logs: std::collections::HashMap<String, FeedRunLog>,
-    /// Each running addr's `ExecuteStart` time, until its `ExecuteEnd`: a
-    /// run that has written nothing yet is "started", not absent. One entry
-    /// per target running now.
+    /// Each running addr's `ExecuteStart` time, until its `ExecuteEnd`. A run that
+    /// has written nothing yet is "started", not absent. One entry per running
+    /// target.
     started: std::collections::HashMap<String, u64>,
-    /// Addrs running on a driver that does not stream its log, with their
-    /// `ExecuteStart`'s time, until the run's first byte (its `RunLog`) or
-    /// its `ResultEnd`: `run_logs.rs`'s rule, off the same stream.
+    /// Addrs running on a driver that does not stream its log, with the time of
+    /// their `ExecuteStart`. An entry stays until the run's first byte (its
+    /// `RunLog`) or its `ResultEnd`. `run_logs.rs` applies the same rule.
     not_streamed: std::collections::HashMap<String, u64>,
 }
 
@@ -65,9 +66,9 @@ struct FeedState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionEnd {
     pub kind: EndKind,
-    /// The time of the session's last record: its `End` for an exit, the
-    /// last thing it recorded for a lost one (when it died is not
-    /// recorded anywhere).
+    /// The time of the session's last record. For an exit that is its `End`. For a
+    /// lost session it is the last thing recorded, because nothing records when
+    /// the process died.
     pub at_ms: u64,
 }
 
@@ -97,11 +98,11 @@ pub enum Routed {
     /// Fold it into the view. Boxed: a `ResultEnd` is far larger than the
     /// text variants.
     Event(Box<BuildEvent>),
-    /// Print it above the viewport now, as the run did. Verbatim: the caller
-    /// escapes it.
+    /// Print it above the viewport now, as the run did. The text is not escaped:
+    /// the caller must escape it.
     Print(String),
-    /// Print it once the viewer's own TUI is torn down: the run printed it
-    /// after its teardown, below its final summary.
+    /// Print it after the viewer's own TUI is torn down. The run printed it after
+    /// its teardown, below its final summary.
     AfterTeardown(String),
     /// Nothing to print: taken into the feed, or not shown by a TUI.
     Nothing,
@@ -132,8 +133,8 @@ impl SessionFeed {
                         s.not_streamed.insert(addr.clone(), at);
                     }
                 }
-                // The run whose log was announced is over (`run_logs.rs`'s
-                // rule).
+                // The run whose log was announced is over. `run_logs.rs` applies
+                // the same rule.
                 BuildEventKind::ExecuteEnd { addr, .. } => {
                     let mut s = self.lock();
                     s.started.remove(addr);
@@ -141,10 +142,10 @@ impl SessionFeed {
                         run.ended = true;
                     }
                 }
-                // Not streamed: over for a reader once its result is
-                // (`run_logs.rs`'s rule).
+                // For a log reader, a run that does not stream is over when its
+                // result is. `run_logs.rs` applies the same rule.
                 BuildEventKind::ResultEnd { addr, .. } => {
-                    // Keyed by `ExecuteStart`'s string, the same
+                    // The key is `ExecuteStart`'s string, which has the same
                     // canonical form.
                     self.lock().not_streamed.remove(&addr.format());
                 }
@@ -179,7 +180,7 @@ impl SessionFeed {
             SessionRecordKind::Finished { stopped } => {
                 s.finished_at_ms = Some(at);
                 s.stopped = stopped;
-                // Torn down: no prompt is on screen any more, and the build
+                // The run's TUI is torn down, so it shows no prompt. The build that
                 // a standing decision covered is over.
                 s.approval = None;
                 s.standing = None;
@@ -189,7 +190,7 @@ impl SessionFeed {
                 s.ended_at_ms = Some(at);
                 return Routed::Nothing;
             }
-            // Where a run's log is, for a log reader; nothing a TUI prints.
+            // Tells a log reader where a run's log is. A TUI prints nothing for it.
             SessionRecordKind::RunLog(run) => {
                 // A path that could leave `<home>/runs/` is never kept.
                 if run.relative_file().is_some() {
@@ -238,8 +239,8 @@ impl SessionFeed {
         self.lock().run_logs.get(addr).cloned()
     }
 
-    /// When `addr`'s run going on started, as far as the stream has been
-    /// read; `None` once it ended.
+    /// When `addr`'s current run started, as far as the stream has been read.
+    /// `None` once the run ended.
     pub fn started_at(&self, addr: &str) -> Option<u64> {
         self.lock().started.get(addr).copied()
     }
@@ -250,8 +251,8 @@ impl SessionFeed {
         self.lock().not_streamed.get(addr).copied()
     }
 
-    /// The instant the run's final summary was measured against: its
-    /// `Finished`, else its `End`. `None` while the run goes on.
+    /// The time that the run's final summary is measured against: its `Finished`,
+    /// else its `End`. `None` while the run continues.
     pub fn finished_at_ms(&self) -> Option<u64> {
         let s = self.lock();
         s.finished_at_ms.or(s.ended_at_ms)
@@ -262,8 +263,8 @@ impl SessionFeed {
         self.lock().stopped
     }
 
-    /// The session is over and the viewer stays on it: the view says how it
-    /// ended, and holds until the user quits.
+    /// Call this when the session is over and the viewer stays on it. The view says
+    /// how the session ended, and stays until the user quits.
     pub fn set_ended(&self, end: SessionEnd) {
         self.lock().ended = Some(end);
     }
@@ -297,10 +298,10 @@ mod tests {
         }
     }
 
-    /// What the run printed before its teardown prints now; what it printed
-    /// after (a late log line, the failure report) waits for the viewer's own
-    /// teardown, in order. `Finished` clears the prompt and fixes the clock,
-    /// and a later `End` does not move it.
+    /// What the run printed before its teardown prints now. What it printed after
+    /// (a late log line, the failure report) waits for the viewer's own teardown,
+    /// in order. `Finished` clears the prompt and sets the clock, and a later `End`
+    /// does not change the clock.
     #[test]
     fn routes_by_teardown_order() {
         let feed = SessionFeed::default();

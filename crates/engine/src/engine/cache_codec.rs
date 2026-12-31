@@ -6,10 +6,9 @@
 //! stored: [`ZSTD_SUFFIX`] when compressed, [`RAW_SUFFIX`] when verbatim (see
 //! [`entry_name`]); a v3 manifest names the same, behind [`V3_PREFIX`] and the
 //! [`Generation`] of the write that stored it, so no two writes of a revision
-//! share a name. The
-//! remote stores the local bytes verbatim, each blob under its v2 name behind
-//! the digest of those bytes ([`remote_entry_name`]), with a v2 manifest, so a
-//! transfer in either direction neither encodes nor decodes.
+//! share a name. The remote stores the local bytes verbatim, each blob under its
+//! v2 name behind the digest of those bytes ([`remote_entry_name`]), with a v2
+//! manifest, so a transfer in either direction neither encodes nor decodes.
 //!
 //! Why new names rather than a new value in the existing `encoding` field: a
 //! heph that predates compression reads `manifest-v1.borsh`, ignores
@@ -36,7 +35,7 @@
 //! a FUSE slot serves it lazily and the tar index is built from headers alone,
 //! skipping the frames that hold nothing but file data.
 //!
-//! What a compressed blob still gives up: it has no plain file on disk, so
+//! What a compressed blob costs: it has no plain file on disk, so
 //! [`CacheArtifact`](crate::engine::local_cache::CacheArtifact) reports no file
 //! path for it and a plugin streams instead of opening the file, and it cannot
 //! be adopted into the cache by rename. A container output that is already
@@ -108,8 +107,8 @@ pub(crate) const RAW_SUFFIX: &str = ".raw";
 pub(crate) const V2_SUFFIXES: [&str; 2] = [ZSTD_SUFFIX, RAW_SUFFIX];
 
 /// Below this size a container is compressed without scanning its content.
-/// Same reasoning as the remote's former gate: the scan saves seconds on a
-/// 500 MB image and nothing measurable on a 200 KB blob.
+/// The scan saves seconds on a 500 MB image and nothing measurable on a 200 KB
+/// blob.
 const MIN_SNIFF_BYTES: u64 = 1024 * 1024;
 
 /// The entry name a blob of `base` name is stored under with `encoding`. Every
@@ -304,7 +303,7 @@ impl<W: io::Write> io::Write for DigestWriter<W> {
 /// A pair of bases among one target's artifacts that an older heph and this one
 /// would store under one key: `b` and `b<suffix>`. This version stores `b` as
 /// `b<suffix>`, which is the name an older heph gives the artifact whose base is
-/// `b<suffix>` — a raw blob locally, a gzip object on the remote. Refusing the
+/// `b<suffix>`: a raw blob locally, a gzip object on the remote. Refusing the
 /// pair keeps v1 and v2 entry names of one revision disjoint.
 pub(crate) fn suffix_collision(
     bases: &std::collections::HashSet<String>,
@@ -381,7 +380,8 @@ pub(crate) fn decode_seekable(
 }
 
 /// How to store a container file (`TarPath`/`CpioPath`) of `size` bytes at
-/// `path`: verbatim when its payload is already compressed, zstd otherwise.
+/// `path`: verbatim when its payload is already compressed, zstd otherwise. Only
+/// a tar of at least [`MIN_SNIFF_BYTES`] is scanned for that.
 ///
 /// Best-effort like the scan it wraps: a scan that fails answers "compress",
 /// which costs CPU and never correctness.
@@ -1299,8 +1299,8 @@ pub(crate) mod tests {
     }
 
     /// The names a v1 manifest (bare bases) and a v2 manifest (suffixed, in
-    /// either encoding) give one target's artifacts never meet, and no two v2
-    /// names meet each other — for every base set `suffix_collision` lets
+    /// either encoding) give one target's artifacts are never equal, and no two
+    /// v2 names are. This holds for every base set `suffix_collision` lets
     /// through, including bases that already end in a suffix.
     #[test]
     fn v1_and_v2_entry_names_are_disjoint() {
@@ -1369,7 +1369,7 @@ pub(crate) mod tests {
     }
 
     /// A tar file whose single member opens with `magic` and runs to `payload`
-    /// bytes — the shape of a cached image layer (one big blob, little framing).
+    /// bytes: the shape of a cached image layer (one big blob, little framing).
     /// Written to `dir/c.tar`. Shared with the cache-write and result tests,
     /// which need a container the scan classifies one way or the other.
     pub(crate) fn tar_of_one(

@@ -13,8 +13,8 @@ pub struct FoundPlugin {
     pub manifest: Manifest,
     /// What the manifest's relative urls resolve against.
     pub base: ManifestBase,
-    /// The entry to load it with, from a workspace anywhere: a `path:` in it is
-    /// absolute.
+    /// The entry to load it with. A `path:` in it is absolute, so it works from
+    /// any workspace.
     pub spec: PluginSpec,
 }
 
@@ -24,8 +24,9 @@ pub type FoundOrRefused = Result<FoundPlugin, Box<RefusedPlugin>>;
 impl PluginLoad {
     /// The manifest plugin called `name` among `plugins`, whose relative paths
     /// are from `root`. `None` when there is none. An entry whose manifest
-    /// cannot be read might be the one, so without another it is an error.
-    /// Fetches no asset, but each `url:` manifest that is not in the store.
+    /// cannot be read might be the plugin, so it is an error when no other
+    /// entry is. Fetches each `url:` manifest that is not in the store, but no
+    /// asset.
     pub fn configured(
         &self,
         plugins: &[PluginSpec],

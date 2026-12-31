@@ -1,23 +1,23 @@
 //! Whether a target's output reached a terminal, recorded from the bytes the
-//! CLI's wrappers wrote (D6.1 of the error-reporting spec).
+//! CLI's wrappers wrote.
 //!
-//! The engine keeps a failing target's log and tail whatever happened; what
-//! it needs from the CLI is the fact a renderer reads to leave the tail out of
-//! the box: at least one byte of the target's output was written to a fd that
-//! is a terminal. A target that printed nothing, or whose output went to a
-//! file or a pipe (`heph run //t > out`), did not stream. Output that scrolled
-//! off the screen cannot be seen from here and counts as shown (E1).
+//! The engine always keeps a failing target's log and tail. From the CLI it
+//! needs one fact, which a renderer reads to leave the tail out of the box: at
+//! least one byte of the target's output was written to a fd that is a
+//! terminal. A target that printed nothing, or whose output went to a file or a
+//! pipe (`heph run //t > out`), did not stream. The tap cannot see that output
+//! scrolled off the screen, so such output counts as shown.
 //!
-//! The same tap ends a line the target left open on the terminal, so heph's
-//! own summary does not glue onto it (D6.3).
+//! The same tap ends a line the target left open on the terminal, so that
+//! heph's own summary starts on a new line.
 //!
-//! The tap sees the order the bytes were handed to tokio's stdout and stderr,
-//! not the order they reached the terminal: each hands its bytes to its own
-//! blocking thread, so a stdout chunk and the stderr chunk after it can land
-//! either way round (as in `log.txt`, U18). The line break is then decided on
-//! the wrong last byte: a missing break or a blank line, never lost output.
-//! Likewise `--raw` over several targets at once gives each run its own tap
-//! on one shared terminal. Both are cosmetic, and accepted.
+//! The tap sees the order in which tokio's stdout and stderr got the bytes, not
+//! the order in which they reached the terminal. Each hands its bytes to its
+//! own blocking thread, so a stdout chunk and the stderr chunk after it can
+//! land in either order, as in `log.txt`. The line break is then decided on the
+//! wrong last byte. The result is a missing break or a blank line, never lost
+//! output. Likewise `--raw` over several targets at once gives each run its own
+//! tap on one shared terminal. Both limits only affect the look of the output.
 
 use std::io::{self, IsTerminal as _};
 use std::os::fd::AsFd;
@@ -106,11 +106,11 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Tapped<W> {
 }
 
 /// Once the run is over: flush both streams, end a line the target left open
-/// on the terminal (D6.3), and say whether its output streamed there.
+/// on the terminal, and say whether its output streamed there.
 ///
 /// The line break goes to stderr when it is a terminal, where heph's own
-/// lines go next; else to stdout. A failed write is no failure of the run (a
-/// reader that went away, `| head -1`).
+/// lines go next; else to stdout. A failed write does not fail the run: the
+/// reader may be gone (`| head -1`).
 pub async fn finish<O, E>(
     tap: &TerminalTap,
     stdout: &mut Tapped<O>,
@@ -141,14 +141,16 @@ where
     }
 }
 
-/// [`finish`], then, while the wrapper still holds the terminal, the one line
-/// a run that streamed gets when its process failed (D6.1c), on heph's
-/// stderr: `✗ //t · exit status 1 · heph log //t`. Every renderer leaves
-/// that failure's box out (`FailureRecord::told_streamed`), so this line is
-/// all the run says of its process, its paths worded with `text`'s home
-/// redaction and workspace as a box words them (code review, round 2); what failed after
-/// the exit gets lines of its own later (U43). What the wrapper hands back
-/// to the engine.
+/// [`finish`], then one line on heph's stderr when the run streamed and its
+/// process failed: `✗ //t · exit status 1 · heph log //t`. It is written while
+/// the wrapper still holds the terminal.
+///
+/// Every renderer leaves that failure's box out
+/// (`FailureRecord::told_streamed`), so this line is all the run says of its
+/// process. Its paths use `text`'s home redaction and workspace, as in a box.
+/// What failed after the exit gets lines of its own later.
+///
+/// Returns what the wrapper hands back to the engine.
 pub async fn finish_run<O, E>(
     tap: &TerminalTap,
     stdout: &mut Tapped<O>,
@@ -301,11 +303,11 @@ mod tests {
         }
     }
 
-    /// D6.1c, U6: a run that streamed and whose process failed gets its one
-    /// line on heph's stderr, after the target's own bytes and after the
-    /// break that ends a line it left open. A run that streamed nothing, or
-    /// whose process did not fail, gets no line; an error from the run is
-    /// handed back after the streams are finished.
+    /// A run that streamed and whose process failed gets its one line on heph's
+    /// stderr, after the target's own bytes and after the break that ends a
+    /// line it left open. A run that streamed nothing, or whose process did not
+    /// fail, gets no line. An error from the run is handed back after the
+    /// streams are finished.
     #[tokio::test]
     async fn finish_run_tells_a_streamed_exec_failure_once() -> anyhow::Result<()> {
         // Streamed and failed: the line, after the open line's break.

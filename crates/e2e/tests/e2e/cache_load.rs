@@ -1,10 +1,9 @@
 //! A load harness for the cache paths, measuring **runtime liveness** rather
 //! than throughput.
 //!
-//! `#[ignore]`d: this is an instrument, not a test. It asserts only enough to
-//! know it measured the right thing, it writes gigabytes, and its output is
-//! numbers a human reads — none of which belongs in `tst` on every push. Run it
-//! deliberately:
+//! It is `#[ignore]`d because it is an instrument, not a test. It asserts only
+//! enough to know that it measured the right thing. It writes gigabytes, and
+//! its output is numbers that a human reads. Run it by hand:
 //!
 //! ```text
 //! HEPH_LT_TARGETS=100 HEPH_LT_SIZE_KB=1024 HEPH_LT_WORKERS=10 \
@@ -21,50 +20,50 @@
 //!
 //! # Why a heartbeat and not a profiler
 //!
-//! The failure this exists to catch is a tokio worker blocking on a sync cache
-//! call — parking on the write-behind queue's condvar, waiting out a sqlite
-//! checkout, or doing byte-proportional work inline. A parked worker burns no
-//! CPU, so `samply` and friends show nothing at all; the symptom is that the
-//! *runtime* stops making progress. Enough workers park and the reactor, the
-//! timer wheel, in-flight transfers and the TUI stall together, and the build
-//! looks hung with nothing actually deadlocked.
+//! The harness looks for a tokio worker that blocks on a sync cache call. The
+//! worker may park on the condvar of the write-behind queue, wait for a sqlite
+//! checkout, or do work proportional to the bytes inline. A parked worker uses
+//! no CPU, so a profiler such as `samply` shows nothing. The symptom is that
+//! the *runtime* stops making progress. When enough workers park, the reactor,
+//! the timer wheel, the transfers in flight and the TUI stall together. The
+//! build then looks hung, but nothing is deadlocked.
 //!
 //! So the instrument is a heartbeat: a spawned task that sleeps 1ms in a loop
 //! and records the gap between consecutive wake-ups. A gap far above 1ms means
-//! no worker was free to drive the timer. That is a direct measurement of the
-//! thing that matters and it needs no profiler.
+//! that no worker was free to drive the timer.
 //!
 //! # Reading the output
 //!
 //! One `METRICS {...}` JSON line per run, with a summary per phase.
 //!
-//! **Use `over_10ms` and `max_us`, not `stall_ms`.** The empty-workload floor is
-//! a ~2.4ms median gap (tokio's timer granularity for a 1ms sleep) and *zero*
-//! gaps over 10ms, so anything above 10ms is signal. `stall_ms` sums the excess
-//! over a 2ms allowance across the whole phase, which is easy to misread: a
-//! handful of long freezes in a short phase drives it close to the phase's own
-//! wall-clock and looks like continuous starvation when the median gap is in
-//! fact perfectly healthy. It is there for magnitude, not for diagnosis.
+//! **Use `over_10ms` and `max_us`, not `stall_ms`.** With an empty workload the
+//! median gap is about 2.4ms (tokio's timer granularity for a 1ms sleep) and
+//! *no* gap is over 10ms, so any gap above 10ms is signal. `stall_ms` sums the
+//! excess over a 2ms allowance across the whole phase, which is easy to
+//! misread. A few long freezes in a short phase bring it close to the
+//! wall-clock time of the phase. That looks like continuous starvation even
+//! when the median gap is healthy. Use it for magnitude, not for diagnosis.
 //!
 //! # Comparing two commits
 //!
-//! **Interleave the trees — never run all of A then all of B.** On a normal box
-//! the page cache and disk state move enough between runs to invent a
-//! difference that is not there: measuring this harness across #201 produced a
-//! confident "the second tree is 40% slower" that vanished entirely once the
-//! runs alternated, in both directions depending on which tree went second. The
-//! same tree with identical parameters varied 3x between sessions. Alternate
-//! A/B/A/B, discard the first rep of each as page-cache warm-up, compare
-//! medians, and treat anything smaller than the observed spread as noise.
+//! **Interleave the trees: never run all of A, then all of B.** The page cache
+//! and the disk state change between runs, enough to show a difference that is
+//! not there. In one comparison the second tree measured 40% slower, whichever
+//! tree went second, and the difference disappeared when the runs alternated.
+//! The same tree with identical parameters varied 3x between sessions.
+//! Alternate A/B/A/B and discard the first run of each, which warms the page
+//! cache. Compare medians, and treat a difference smaller than the observed
+//! spread as noise. The comparison was made for
+//! https://github.com/hephbuild/heph/pull/201.
 //!
 //! # What it does not tell you
 //!
-//! A heartbeat measures worker *availability*, never the reason for it. A long
-//! gap says the runtime could not run a ready task; it does not say which call
-//! site was responsible, and it cannot separate "parked on a lock" from "busy
-//! doing CPU work". Use it to detect and to size a regression — then reach for
-//! the diag facilities (stall reports, the parked-futures dump) to name the
-//! call site. Inferring the culprit from these numbers alone is guesswork.
+//! A heartbeat measures whether workers are *available*, never why they are
+//! not. A long gap says that the runtime could not run a ready task. It does
+//! not name the call site, and it cannot separate "parked on a lock" from "busy
+//! doing CPU work". Use it to detect a regression and its size. Then use the
+//! diagnostics (stall reports, the dump of parked futures) to find the call
+//! site.
 #![expect(
     clippy::panic,
     clippy::indexing_slicing,
@@ -83,8 +82,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Gaps at or under this are a healthy runtime — it is roughly tokio's timer
-/// granularity for a 1ms sleep, and the empty-workload floor sits here.
+/// Gaps at or under this are a healthy runtime. It is roughly tokio's timer
+/// granularity for a 1ms sleep, and about the gap of an empty workload.
 const HEALTHY_GAP_US: u64 = 2_000;
 
 fn env_usize(key: &str, default: usize) -> usize {
@@ -188,8 +187,8 @@ impl Heartbeat {
 
     async fn stop(self) -> Vec<u64> {
         self.stop.store(true, Ordering::Relaxed);
-        // The heartbeat is the very thing a stalled runtime cannot poll, so this
-        // join is also the last chance for a pending wake-up to land.
+        // A stalled runtime cannot poll the heartbeat, so this join is also the
+        // last chance to record a pending wake-up.
         let _ = self.handle.await;
         let gaps = self.gaps_us.lock().expect("heartbeat gaps mutex poisoned");
         gaps.clone()
@@ -236,7 +235,7 @@ fn poll_delay(metrics: &tokio::runtime::RuntimeMetrics) -> String {
         .unwrap_or_default()
 }
 
-/// Read just the `stamp` output. Never the blob — that would pull
+/// Read just the `stamp` output. Reading the blobs too would pull
 /// `targets * size_kb` into memory to compare a dozen bytes.
 fn stamp_of(result: &heph::engine::EResult) -> String {
     use heph::hartifactcontent::WalkEntryKind;
@@ -297,12 +296,12 @@ async fn run_all(engine: &Arc<Engine>, n: usize) -> Vec<String> {
 /// Write `n` single-target packages, each producing a `bytes`-sized blob and a
 /// small random stamp.
 ///
-/// The stamp is `$RANDOM`: a re-execution produces a different one, so stamp
-/// equality across phases is what proves the warm phase was served from cache.
-/// The blob is sized by the caller to sit under the 8 MiB spill threshold (so it
-/// stays in sqlite rather than becoming a plain file) and over the 16 KiB
-/// mem-tier cap (so it is not served out of memory) — the band where the durable
-/// cache actually does the work.
+/// The stamp is `$RANDOM`: a re-execution produces a different one, so equal
+/// stamps in both phases prove that the warm phase was served from cache.
+/// The caller picks a blob size that makes the durable cache do the work. Under
+/// the 8 MiB spill threshold, the blob stays in sqlite and does not become a
+/// plain file. Over the 16 KiB cap of the memory tier, it is not served from
+/// memory.
 ///
 /// `burn` makes each target spin the CPU first, like the compilers a real
 /// build runs, at `nice` niceness.
@@ -334,11 +333,10 @@ fn write_workspace(root: &Path, n: usize, bytes: usize, burn: usize, nice: usize
 /// Cold (execute + local write + upload) then warm (pull everything back from
 /// the remote), heartbeating both.
 ///
-/// Cold is heartbeated as an in-run companion, not a clean baseline: it moves
-/// the same bytes through the same write-behind queue, but it is also running
-/// every target's subprocess, so a stall there is not attributable to the cache
-/// on its own. `HEPH_LT_NO_REMOTE=1` plus a low target count is the way to pull
-/// those apart.
+/// The cold phase is not a clean baseline. It moves the same bytes through the
+/// same write-behind queue, but it also runs every target's subprocess, so a
+/// stall there is not necessarily caused by the cache. To separate the two, use
+/// `HEPH_LT_NO_REMOTE=1` and a low target count.
 #[test]
 #[ignore = "load harness: writes GBs and reports numbers; run it deliberately, see module docs"]
 fn cache_runtime_liveness() {
@@ -419,8 +417,8 @@ fn cache_runtime_liveness() {
         let warm_gaps = hb.stop().await;
         drop(engine);
 
-        // Both checks, or the numbers describe a rebuild rather than a cache
-        // read — which would make every measurement above meaningless.
+        // Without both checks, the numbers could describe a rebuild instead of a
+        // cache read.
         assert_eq!(
             warm_stamps, cold_stamps,
             "warm phase re-executed instead of reading the cache"

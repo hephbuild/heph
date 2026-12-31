@@ -1,5 +1,4 @@
-//! What heph takes of the artifacts that a plugin's run hands over (`artifact.proto`), before anything
-//! is stored.
+//! Checks the artifacts that a plugin's run hands over (`artifact.proto`), before anything is stored.
 
 use anyhow::{Context as _, bail, ensure};
 use hcore::hartifactcontent::tar_check;
@@ -12,8 +11,8 @@ use hplugin::error::is_cancelled;
 use plugin_abi::convert::run::artifact::one_name;
 use std::fs::{self, File};
 
-/// `artifacts`, each with a hash. An archive without one is read once, for the hash and the check.
-/// `refused` goes in front of the error for one that breaks the rules.
+/// `artifacts`, each with a hash. An archive without one is read once, for both the hash and the
+/// check. `refused` is the context of the error for an artifact that breaks the rules.
 pub(super) async fn taken(
     mut artifacts: Vec<OutputArtifact>,
     target: &TargetDef,
@@ -47,9 +46,9 @@ pub(super) async fn taken(
     })
 }
 
-/// Those `artifacts` of a failed run that keep the rules. Nothing depends on them, so they need no hash,
-/// and the run's own error counts for more than one that breaks a rule. A run that was stopped leaves
-/// them too, so its token doesn't stop this.
+/// Those `artifacts` of a failed run that keep the rules. Nothing depends on them, so they need no hash.
+/// One that breaks a rule is left out without an error, because the run's own error matters more. A
+/// cancelled run hands over artifacts too, so its token does not stop this.
 pub(super) async fn taken_of_failure(
     artifacts: Vec<OutputArtifact>,
     target: &TargetDef,
@@ -87,7 +86,7 @@ fn same(a: &OutputArtifact, b: &OutputArtifact) -> bool {
     one_name((&a.r#type, &a.name), (&b.r#type, &b.name))
 }
 
-/// `ours` are those that heph makes itself for the target.
+/// `ours` are the types and names of the artifacts that heph makes itself for the target.
 fn fits(artifact: &OutputArtifact, ours: &[(Type, String)]) -> anyhow::Result<()> {
     let name = &artifact.name;
     let taken = |(of, own): &&(Type, String)| one_name((of, own), (&artifact.r#type, name));
@@ -97,7 +96,8 @@ fn fits(artifact: &OutputArtifact, ours: &[(Type, String)]) -> anyhow::Result<()
     Ok(())
 }
 
-/// An empty hash is all that a dependent's key would hold of it. A log is in no key.
+/// The key of a dependent holds the hash of an artifact, so an empty hash would hide its content from
+/// that key. A log needs no hash, because it is in no key.
 fn lacks_hash(artifact: &OutputArtifact) -> bool {
     artifact.hashout.is_empty() && !matches!(artifact.r#type, Type::Log)
 }
@@ -123,7 +123,7 @@ fn check_archive(path: &str, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
     tar_check::check_headers(archive, stop)
 }
 
-/// Opening a FIFO would wait for whoever writes it.
+/// Without this check, opening a FIFO would wait until a process writes to it.
 fn check_regular(path: &str) -> anyhow::Result<()> {
     let found = fs::metadata(path).with_context(|| format!("looking at {path}"))?;
     ensure!(found.is_file(), "{path} is no file");
@@ -159,7 +159,8 @@ mod tests {
         }
     }
 
-    /// The names that heph's store gives to what heph collects are heph's, and only those.
+    /// An artifact of the plugin may not have a name that heph's store gives to what heph collects.
+    /// Every other name is allowed.
     #[tokio::test]
     async fn an_artifact_does_not_take_the_name_of_what_heph_collects() {
         let output = |group: &str, collect| Output {

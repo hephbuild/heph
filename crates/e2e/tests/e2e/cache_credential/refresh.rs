@@ -1,17 +1,20 @@
-//! A credentialed cache whose material lapses during a run (D11, D29, D30,
-//! D33, D37): the refresh in place, the typed skips, and failure memory.
+//! A credentialed cache whose material lapses during a run: the refresh in
+//! place, the typed skips, and the memory of a failure.
 //!
-//! A child of `cache_credential`, for its [`KvServer`] and helpers. Material
-//! lapses on the wall clock (the cell reads `SystemTime::now()`; there is no
-//! engine clock to move), so each fixture gives its material a lifetime of a
-//! few seconds and a target sleeps past it. A material of lifetime `n` is
-//! usable for half of it (the store's skew margin is half the lifetime when
-//! that is shorter), and its expiry is whole Unix seconds: usable for between
-//! `(n - 1) / 2` and `n / 2` seconds after the source ran.
+//! This is a child of `cache_credential`, for its [`KvServer`] and helpers.
+//! Material lapses on the wall clock: the cell reads `SystemTime::now()`, and
+//! there is no engine clock to move. So each fixture gives its material a
+//! lifetime of a few seconds, and a target sleeps past it. The store's skew
+//! margin is half the lifetime when that is shorter, so material of lifetime
+//! `n` is usable for half of it. Its expiry is in whole Unix seconds, so it is
+//! usable for between `(n - 1) / 2` and `n / 2` seconds after the source ran.
 //!
-//! Not here: the helper halves of the lapse, busy and failed-refresh tests
-//! (a helper exits 1 naming the credential) are in `credential_refresh` and
-//! the socket's unit tests (`credential_socket_tests.rs`).
+//! `W` is the engine's `lapse_lock_wait`: how long a cache operation waits for
+//! a refresh before it skips the cache.
+//!
+//! A credential helper has the same cases (lapse, busy, failed refresh), where
+//! it exits 1 and names the credential. Those tests are in `credential_refresh`
+//! and in the socket's unit tests (`credential_socket_tests.rs`).
 
 use super::*;
 use heph::engine::LockBackend;
@@ -69,9 +72,9 @@ fn write_tool_credential(ws: &Workspace, exp: u32) -> Tool {
 }
 
 /// `//auth:cache`, a plain `sh` source yielding [`TOKEN`] that lapses `exp`
-/// seconds after it ran, unless `<root>/fail` exists (it then exits 4) and
-/// after sleeping 3s while `<root>/slow` exists. `extra` is appended to the
-/// source's arguments. Returns the run counter.
+/// seconds after it ran. The source exits 4 if `<root>/fail` exists, and sleeps
+/// 3s first if `<root>/slow` exists. `extra` is appended to the source's
+/// arguments. Returns the run counter.
 fn write_expiring_credential(ws: &Workspace, exp: u32, extra: &str) -> PathBuf {
     let root = ws.dir.path();
     let ran = root.join("cred-ran");
@@ -139,11 +142,10 @@ fn skips(engine: &Engine, reason: CacheSkipReason) -> u64 {
         .map_or(0, |skips| skips.get(reason))
 }
 
-/// Material put in the store by another `heph` process: `ws.engine`
-/// acquires it (building the tool and running the CLI once), and the
-/// returned engine, the next invocation, finds it in the store and keeps no
-/// sandbox for it. The `Instant` is when it has surely lapsed, for a
-/// material of lifetime `exp`.
+/// Material put in the store by another `heph` process. `ws.engine` acquires it:
+/// it builds the tool and runs the CLI once. The returned engine is the next
+/// invocation: it finds the material in the store and keeps no sandbox for it.
+/// At the returned `Instant`, material of lifetime `exp` has certainly lapsed.
 async fn stored_by_another_process(
     ws: &Workspace,
     exp: u32,
@@ -160,9 +162,9 @@ async fn stored_by_another_process(
     Ok((ws.reopen()?, lapsed))
 }
 
-/// D11, D29: material that lapses during an upload is refreshed by re-running
-/// its source in the sandbox the first fetch kept: the upload carries the new
-/// material, and nothing resolves through the engine (the tool builds once).
+/// Material that lapses during an upload is refreshed: its source runs again in
+/// the sandbox that the first fetch kept. The upload sends the new material,
+/// and nothing resolves through the engine, so the tool builds once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cache_material_is_refreshed_in_the_kept_sandbox() -> anyhow::Result<()> {
     let server = KvServer::open()?;
@@ -192,9 +194,10 @@ async fn cache_material_is_refreshed_in_the_kept_sandbox() -> anyhow::Result<()>
     Ok(())
 }
 
-/// D18, D33: a lookup under the write lock that finds the material lapsed,
-/// in an engine that took it from the store and kept no sandbox, skips the
-/// cache: no request, no command, no tool. The next pre-lock point fetches.
+/// An engine took the material from the store and kept no sandbox. A lookup
+/// under the write lock that finds the material lapsed skips the cache: no
+/// request, no command, no tool. The next lookup before a lock is taken
+/// fetches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cache_provider_never_fetches() -> anyhow::Result<()> {
     let server = KvServer::open()?;
@@ -230,9 +233,10 @@ async fn the_cache_provider_never_fetches() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D33 with D34: the request's one fetch does not outlive a lapse. After a
-/// lookup in the same request skipped as `lapsed_under_lock` and handed the
-/// cache back, that request's next pre-lock point fetches again.
+/// A request fetches once, but only until the material lapses. A lookup in the
+/// request skips as `lapsed_under_lock` and resets the cache to
+/// `NotBootstrapped`. Then the same request's next lookup before a lock is
+/// taken fetches again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lapse_hands_the_cache_back_to_the_same_request() -> anyhow::Result<()> {
     let server = KvServer::open()?;
@@ -257,10 +261,10 @@ async fn a_lapse_hands_the_cache_back_to_the_same_request() -> anyhow::Result<()
     Ok(())
 }
 
-/// D33: material from the store, no sandbox in this engine; a lapse
-/// mid-upload skips the upload with `lapsed_under_lock`: no command runs, no
-/// tool builds, and the stale material is not sent. (The helper half is
-/// `credential_refresh::a_helper_refresh_with_no_kept_sandbox_fails_naming_the_credential`.)
+/// The material comes from the store, and this engine has no sandbox for it. A
+/// lapse during an upload skips the upload with `lapsed_under_lock`: no command
+/// runs, no tool builds, and the lapsed material is not sent. For a helper, see
+/// `credential_refresh::a_helper_refresh_with_no_kept_sandbox_fails_naming_the_credential`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lapse_with_no_kept_sandbox_never_resolves_under_a_lock() -> anyhow::Result<()> {
     let server = KvServer::open()?;
@@ -287,10 +291,10 @@ async fn a_lapse_with_no_kept_sandbox_never_resolves_under_a_lock() -> anyhow::R
     Ok(())
 }
 
-/// D37: a refresh that fails disables the cache once: the source runs once
-/// for every operation that found the material lapsed, in this request and
-/// the next, which skip it as `disabled`. (The helper half, 100 helper calls,
-/// is the socket's unit test of the same name.)
+/// A refresh that fails disables the cache once. The source runs one time for
+/// all the operations that found the material lapsed, in this request and the
+/// next, and they skip the cache as `disabled`. The socket's unit test of the
+/// same name covers 100 helper calls.
 #[tokio::test]
 async fn a_failed_refresh_is_not_rerun_per_call() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -325,10 +329,10 @@ async fn a_failed_refresh_is_not_rerun_per_call() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D37: after a failed first fetch, the store is written as `heph auth
-/// login` writes it (another process acquires the credential); the next
-/// root request fetches, from the store, and enables the cache. The request
-/// that failed never fetches again.
+/// After a failed first fetch, another process acquires the credential and
+/// writes the store, as `heph auth login` does. The next root request fetches
+/// from the store and enables the cache. The request that failed never fetches
+/// again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_login_clears_the_remembered_failure() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -380,11 +384,11 @@ async fn a_login_clears_the_remembered_failure() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D33: a sign-in holds the credential lock; a lapse under a target's lock
-/// waits for it at most `W` (shrunk here to 2s through the engine's knob,
-/// D-W19), then detaches and skips with `credential_busy`: no command runs
-/// under the held lock, the cache stays enabled. (The helper half is
-/// `credential_refresh::a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock`.)
+/// A sign-in holds the credential lock. A lapse under a target's lock waits for
+/// it at most `W`, which this test sets to 2s, then detaches and skips with
+/// `credential_busy`. No command runs while the lock is held, and the cache
+/// stays enabled. For a helper, see
+/// `credential_refresh::a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refresh_under_a_lock_does_not_wait_on_a_login_holding_the_credential_lock()
 -> anyhow::Result<()> {
@@ -418,8 +422,8 @@ async fn a_refresh_under_a_lock_does_not_wait_on_a_login_holding_the_credential_
         .await
         .context("the refresh waited on the sign-in")??;
     let took = started.elapsed();
-    // Counted under the lock: the refresh detached (D-W12), so its flight
-    // runs the source once the sign-in lets go.
+    // Counted while the lock is held: the refresh detached, so its flight runs
+    // the source once the sign-in releases the lock.
     let ran_under_lock = lines(&ran);
     drop(held);
 
@@ -434,13 +438,14 @@ async fn a_refresh_under_a_lock_does_not_wait_on_a_login_holding_the_credential_
     Ok(())
 }
 
-/// T30, D-W12: the cache client is a refresh flight's only waiter, and its
-/// source runs longer than `W`. The client detaches at `W` and skips that
-/// operation as `credential_busy`; the flight is not killed with it, runs its
-/// source to the end and publishes, and the next operation finds the
-/// material with no new run. (A timeout around the client's wait dropped its
-/// attachment as a cancel, which killed the flight: nothing was published,
-/// and every later operation ran the source again.)
+/// The cache client is the only waiter of a refresh flight, and the source runs
+/// longer than `W`. The client detaches at `W` and skips that operation as
+/// `credential_busy`. The flight goes on: it runs its source to the end and
+/// publishes, and the next operation finds the material with no new run.
+///
+/// The client must detach, not only stop waiting. A plain timeout around its
+/// wait drops its attachment as a cancel, which kills the flight. Then nothing
+/// is published, and every later operation runs the source again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cache_refresh_that_leaves_at_its_bound_detaches_and_the_flight_publishes()
 -> anyhow::Result<()> {
@@ -499,12 +504,12 @@ async fn a_cache_refresh_that_leaves_at_its_bound_detaches_and_the_flight_publis
     Ok(())
 }
 
-/// T15, D-W5: a cache operation that finds the credential's command already
-/// running in this process (here a helper refresh's, 3s) waits for it at
-/// most `W` (1s) over its whole refresh, then skips as `credential_busy`.
-/// The cache stays enabled, and the command runs once. (The refresh with
-/// nothing to run again is `a_lapse_with_no_kept_sandbox_never_resolves_under_a_lock`:
-/// a typed `lapsed_under_lock`, no hang.)
+/// A cache operation finds the credential's command already running in this
+/// process: here a helper's refresh, which takes 3s. The operation waits at most
+/// `W` (1s) over its whole refresh, then skips as `credential_busy`. The cache
+/// stays enabled, and the command runs once.
+/// `a_lapse_with_no_kept_sandbox_never_resolves_under_a_lock` covers a refresh
+/// that has nothing to run again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cache_refresh_skips_busy_after_its_bound_behind_an_in_process_command()
 -> anyhow::Result<()> {
@@ -555,8 +560,8 @@ async fn a_cache_refresh_skips_busy_after_its_bound_behind_an_in_process_command
     Ok(())
 }
 
-/// D30: a requester cancelled during a slow first fetch leaves the cell as
-/// it found it, with nothing remembered: the next request fetches.
+/// A requester cancelled during a slow first fetch leaves the cell as it found
+/// it and remembers no failure, so the next request fetches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_fetch_leaves_the_cell_empty() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;

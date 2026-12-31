@@ -1,8 +1,8 @@
-//! A target parameter's name and value: what an address arg must be once the
-//! target it names declares `params` (see `docs/ATTACH.md`).
+//! The name and the value of a target parameter. When a target declares `params`,
+//! the args of its address must follow these rules (see `docs/ATTACH.md`).
 //!
-//! Both are checked once, at construction, so a value that exists is valid:
-//! the rules hold for address args, for defaults and for bind results alike.
+//! The constructors check both, so every value that exists is valid. The same
+//! rules hold for address args, for defaults and for bind results.
 
 use std::fmt;
 use std::sync::Arc;
@@ -82,26 +82,27 @@ impl std::borrow::Borrow<str> for ParamName {
     }
 }
 
-/// The rule a string broke to not be a [`ParamValue`].
+/// The rule of [`ParamValue`] that a string breaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamValueRule {
     /// Empty.
     Empty,
     /// Over [`MAX_PARAM_VALUE_LEN`] bytes.
     TooLong,
-    /// Holds a `"`, which no address can carry once quoted.
+    /// Holds a `"`.
     Quote,
     /// Holds a Unicode control (Cc) or format (Cf) character, which includes
     /// the bidi overrides.
     ControlOrFormat,
-    /// Holds `${`, so it would re-enter the template language (I4).
+    /// Holds `${`. A value is data, so it must never be expanded as a template.
     TemplateOpen,
     /// Starts with `-`, so a value read from source text could become a flag.
     LeadingDash,
 }
 
 impl ParamValueRule {
-    /// What the value does wrong, completing "it …".
+    /// What is wrong with the value, as the end of a sentence that starts with
+    /// "it".
     pub fn says(self) -> &'static str {
         match self {
             Self::Empty => "is empty",
@@ -123,7 +124,7 @@ pub struct InvalidParamValue {
 
 impl fmt::Display for InvalidParamValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // A value can be 64 KiB: name a prefix of it.
+        // A value can be 64 KiB or more, so show only the start.
         let shown: String = self.value.chars().take(64).collect();
         let more = if shown.len() < self.value.len() {
             "…"
@@ -204,9 +205,9 @@ impl fmt::Debug for ParamValue {
 
 /// Whether `c` is in Unicode's general category Cf (format).
 ///
-/// The standard library exposes Cc (`char::is_control`) but not Cf. The table
-/// is Unicode 15.1's Cf ranges, short enough to keep here rather than pull a
-/// category crate for one predicate.
+/// The standard library has Cc (`char::is_control`) but not Cf. The table holds
+/// the Cf ranges of Unicode 15.1. It is short, so it does not justify a
+/// dependency.
 fn is_format_char(c: char) -> bool {
     const CF: &[(u32, u32)] = &[
         (0x00AD, 0x00AD),
@@ -249,7 +250,6 @@ mod tests {
         }
     }
 
-    /// The adversarial value table (spec Tests): refused rows.
     #[test]
     fn param_values_refused() {
         let long = "a".repeat(MAX_PARAM_VALUE_LEN + 1);

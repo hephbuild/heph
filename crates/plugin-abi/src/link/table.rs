@@ -5,8 +5,8 @@
 //! entry and the object's count is its `Arc`. Ids are never reused: a late or
 //! repeated `release` finds nothing instead of somebody else's object.
 //!
-//! Nothing foreign runs under a lock. What leaves the table is handed to the
-//! caller, who drops or wakes it outside.
+//! No code of an object or a waker runs under a lock. What leaves the table is
+//! handed to the caller, who drops or wakes it outside.
 
 use super::{Object, Padded, SHARDS, home_shard};
 use std::collections::HashMap;
@@ -48,7 +48,7 @@ impl Hasher for IdHasher {
 type ById<T> = HashMap<u64, T, BuildHasherDefault<IdHasher>>;
 
 struct Shard {
-    /// Under the shard's own lock, so nothing can be added behind a close.
+    /// Under the shard's own lock, so nothing can be added after a close.
     closed: bool,
     next: u64,
     objects: ById<Arc<dyn Object>>,
@@ -104,7 +104,7 @@ impl Table {
         &self.shards[(id % SHARDS as u64) as usize].0
     }
 
-    // A poisoned lock is still consistent: nothing foreign runs under it.
+    // A poisoned lock is still consistent: only the table's own code runs under it.
     fn read(&self, id: u64) -> RwLockReadGuard<'_, Shard> {
         self.lock(id).read().unwrap_or_else(PoisonError::into_inner)
     }

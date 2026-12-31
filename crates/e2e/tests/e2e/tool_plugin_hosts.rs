@@ -27,7 +27,7 @@ fn library() -> PathBuf {
 /// The address that a manifest can give for its host's plugin, with secrets.
 const URL: &str = "https://me:hunter2@h/plugin-files.json?token=hunter2";
 
-/// A workspace beside whose `files` and `every` a test chooses what is in `plugins:`.
+/// A workspace with the plugins `files` and `every`. A test chooses which of them are in `plugins:`.
 struct Hosted(Ws);
 
 impl Hosted {
@@ -69,7 +69,8 @@ impl Hosted {
         self.0.write("every/plugin.json", &manifest.to_string());
     }
 
-    /// `plugins:` with the guest first and its host's plugin after it, each if it is there.
+    /// Writes `plugins:` with the guest first and its host's plugin after it. `guest` and `host` say which
+    /// of the two are there.
     fn configure(&self, guest: bool, host: bool) {
         let mut config =
             "telemetry:\n  enabled: false\nplugins:\n  - builtin: buildfile\n".to_owned();
@@ -84,7 +85,7 @@ impl Hosted {
         self.0.write(".hephconfig", &config);
     }
 
-    /// What `list` has of `plugin`: its row, and its lines. A plugin that fails is no error.
+    /// What `list` shows of `plugin`: its row, and its lines. A plugin that fails is no error.
     fn listed(&self, plugin: &str) -> (Value, Vec<String>) {
         let engine = self.0.engine_with(Engine::leave_out_failed_plugins);
         let engine = engine.expect("a listing");
@@ -101,7 +102,7 @@ impl Hosted {
         (row.clone(), self.shown(lines))
     }
 
-    /// What `check` has of `plugin`: the report, its lines, and why it exits 1.
+    /// What `check` shows of `plugin`: the report, its lines, and why it exits 1.
     async fn checked(&self, plugin: &str) -> (Value, Vec<String>, Option<String>) {
         let load = PluginLoad::new(&self.0.store(), Platform::host());
         let checked = check::check(plugin, &load, Some(&self.0.root)).await;
@@ -111,7 +112,7 @@ impl Hosted {
         (report, self.shown(check::render_text(&checked)), why)
     }
 
-    /// `add` of the guest that `manifest` is of, whose files are published with it.
+    /// Runs `add` for the guest that `manifest` describes. A server publishes the manifest and its files.
     async fn added(&self, manifest: &Value) -> (server::Server, anyhow::Result<add::Added>) {
         let mut manifest = manifest.clone();
         let asset = |url: &str, bytes: &[u8]| json!([{"url": url, "checksum": sum(bytes)}]);
@@ -131,7 +132,7 @@ impl Hosted {
         lines.iter().map(|line| self.short(line)).collect()
     }
 
-    /// `text` without what differs by machine and run, and by heph's newest protocol number.
+    /// `text` without the parts that depend on the machine, the run or heph's newest protocol number.
     fn short(&self, text: &str) -> String {
         let library = library();
         let file = library.file_name().expect("its name").to_string_lossy();
@@ -147,7 +148,7 @@ impl Hosted {
     }
 }
 
-/// Each command has all that it says of a guest and of its host.
+/// Pins all that each command says of a guest and of its host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guest_and_its_host_are_shown() {
     let ws = Hosted::new();
@@ -249,9 +250,10 @@ async fn a_guest_and_its_host_are_shown() {
     assert!(ws.config().contains(&added.checksum));
 }
 
-/// `check` of a host that passes on what its guests say has what it carries of what is optional, and
-/// `check` of a guest has what is off for want of that, by the host's name. The two libraries are the
-/// examples `relay_fixture` and `host_fixture` of the crate `plugin-runtime`.
+/// Some features of the plugin protocol are optional, and a host that relays its guests' messages may not
+/// carry them. `check` of such a host lists the ones it carries. `check` of a guest lists the ones that are
+/// off because its host does not carry them, and names the host. The two libraries are the examples
+/// `relay_fixture` and `host_fixture` of the crate `plugin-runtime`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_a_host_does_not_carry_is_told() {
     let ws = Ws::new(&[("passes/note", "a note"), ("guest/note", "a note")]);
@@ -305,8 +307,8 @@ async fn what_a_host_does_not_carry_is_told() {
     assert!(off.contains("host \"passes.bare\""), "{off}");
 }
 
-/// Without a host that takes the guest, every command says the same of it: `add` writes nothing, `check`
-/// fails after what it can check, and `list` does not fail.
+/// Without a host that takes the guest, every command gives the same reason. `add` writes nothing, `check`
+/// checks what it can and then fails, and `list` does not fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guest_without_a_host_is_told_apart() {
     let at = "plugin \"every\" 0.3.0 (manifest <every>)";
@@ -375,7 +377,8 @@ async fn a_guest_without_a_host_is_told_apart() {
         assert_eq!(ws.config(), before, "{what}: nothing is written");
         let url = served.url("/plugin-every.json");
         let refused = refused.replace(&url, "<every>");
-        // Nothing is written, so there is no order to speak of: the other one first.
+        // `add` wrote nothing, so its message does not say "before or after this one". It says to add the
+        // host's plugin first.
         let first = match why.split_once(" to .hephconfig, before or after this one") {
             Some((before, add)) => format!("{before} first{add}, then add \"every\" again"),
             None => why.clone(),
@@ -448,7 +451,7 @@ async fn a_guest_without_a_host_is_told_apart() {
     }
 }
 
-/// `add` of what is on this machine writes nothing, and says what to write.
+/// `add` of a plugin that is on this machine writes nothing, and says what to write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn add_of_a_path_says_what_to_write() {
     let ws = Hosted::new();
@@ -486,7 +489,8 @@ async fn add_of_a_path_says_what_to_write() {
     assert_eq!(ws.config(), before);
 }
 
-/// The plugins between it and the one that is refused have nothing wrong with them.
+/// When the lowest host in a chain is refused, `check` blames that one. The plugins between it and the
+/// checked plugin have nothing wrong with them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn check_blames_the_lowest_host() {
     let ws = Hosted::new();
@@ -512,7 +516,8 @@ async fn check_blames_the_lowest_host() {
     assert!(why.starts_with("plugin \"base\" 1.0.0 "), "{why}");
 }
 
-/// One line that a terminal can show, of any length and with anything in it.
+/// A description can have any length and any characters. The commands show it as one line that is safe for a
+/// terminal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_description_is_shown_escaped_and_cut() {
     let ws = Hosted::new();
@@ -550,7 +555,8 @@ async fn a_description_is_shown_escaped_and_cut() {
     }
 }
 
-/// They are advice from a later heph. `check` is where a typo in one is found.
+/// heph skips a key of `host` that it does not know, because it can be advice for a later heph. Only `check`
+/// names such keys, so that an author can find a typo in one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn check_names_skipped_keys() {
     let ws = Hosted::new();
@@ -577,7 +583,7 @@ async fn check_names_skipped_keys() {
     assert_eq!(skipped, want.iter().collect::<Vec<_>>());
 }
 
-/// A host each of whose guests has the same host again.
+/// A host whose guests each provide this same host again.
 struct Further;
 
 impl Further {
@@ -611,8 +617,8 @@ impl PluginHost for Further {
     }
 }
 
-/// Each plugin below the new one sees all that it gets, not only the one that it names. heph's own does
-/// too, and is not worth a line.
+/// Each plugin below the new one sees the options and credentials that it gets, not only the plugin that it
+/// names as its host. heph's own plugin sees them too, but gets no line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn add_names_every_plugin_below() {
     let ws = Hosted::new();
@@ -661,7 +667,7 @@ async fn add_names_every_plugin_below() {
     assert_eq!(seen, want.iter().collect::<Vec<_>>());
 }
 
-/// `pack` reads no workspace, so nobody has looked at `requires`.
+/// `pack` reads no workspace, so it has no host that can check `requires`.
 #[test]
 fn pack_says_that_no_host_was_asked() {
     let ws = Hosted::new();
@@ -677,8 +683,8 @@ fn pack_says_that_no_host_was_asked() {
     assert_eq!(packed.warnings, [warning]);
 }
 
-/// A run's report says whose failure it is, once. It names nobody for what the user did, or the user's own
-/// command.
+/// A run's report names the plugin that failed, once. It names no plugin when the user cancelled the run, or
+/// when the user's own command failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_run_names_the_guest_and_its_host() {
     let ws = Hosted::new();
@@ -708,7 +714,7 @@ async fn a_failed_run_names_the_guest_and_its_host() {
             ReportContext::gather(&failures, |a| state.was_cancelled(a), home.as_deref(), 0);
         let report = report.with_width(300).render(false);
         drain(state).await;
-        // What has no target of its own is only the command's error.
+        // A failure with no target of its own is only in the command's error.
         let said = if report.is_empty() {
             format!("{why:#}")
         } else {
@@ -717,7 +723,8 @@ async fn a_failed_run_names_the_guest_and_its_host() {
         assert_eq!(said.matches(guest).count(), named, "{addr}: {said}");
         assert_eq!(said.matches(says).count(), 1, "{addr}: {said}");
         if named == 1 {
-            // The guest's words end it, for a function as for a driver: heph adds no advice.
+            // The line ends with the guest's own message, for a function and for a driver: heph adds no
+            // advice.
             let line = said.lines().find(|line| line.contains(guest));
             let line = line.expect("a line").trim_end();
             assert!(line.contains(&format!("{guest}: ")), "{addr}: {said}");

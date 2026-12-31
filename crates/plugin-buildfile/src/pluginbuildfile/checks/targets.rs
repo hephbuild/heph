@@ -2,9 +2,9 @@
 //! labels and drivers (what `list` reports without building a spec), the
 //! option that configures them, and the specs `get` builds.
 //!
-//! Like the Go plugin's `listed.rs`, a spec builder never spells a label or a
-//! driver inline: both come from [`CheckKind`], and so do the listed facts, so
-//! `check_listed_facts_equal_spec_and_def` holds them to one source.
+//! As in the Go plugin's `listed.rs`, a spec builder never writes a label or a
+//! driver itself. Both come from [`CheckKind`], and so do the listed facts. The
+//! test `check_listed_facts_equal_spec_and_def` checks that they agree.
 
 use super::loads::LoadWalk;
 use anyhow::Context;
@@ -79,7 +79,7 @@ impl CheckKind {
     }
 
     /// What `list` reports for this kind without building its spec. Every
-    /// field is known, and held to the spec and def by a test.
+    /// field is known, and a test checks each against the spec and the def.
     pub(crate) fn facts(self) -> ListedFacts {
         ListedFacts::default()
             .with_labels(self.labels().iter().copied())
@@ -91,10 +91,10 @@ impl CheckKind {
     }
 }
 
-/// The check kinds a package's own targets shadow (I2): a target declared
-/// with a check's name, in the BUILD file or by a plugin function, replaces
-/// that check in `list` and `get`. `heph validate` reports each one; this is
-/// the one place that decides which names shadow.
+/// The check kinds a package's own targets shadow. A target declared with a
+/// check's name, in the BUILD file or by a plugin function, replaces that check
+/// in `list` and `get`. `heph validate` reports each one. Only this function
+/// decides which names shadow.
 pub(crate) fn shadowed<'a>(
     target_names: impl IntoIterator<Item = &'a str>,
 ) -> BTreeSet<&'static str> {
@@ -105,7 +105,7 @@ pub(crate) fn shadowed<'a>(
         .collect()
 }
 
-/// A target that shadows a check target (I2), as `heph validate` reports it.
+/// A target that shadows a check target, as `heph validate` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShadowedCheck {
     /// The user's target, which `list` and `get` answer for the check's name.
@@ -123,9 +123,9 @@ pub struct ShadowedCheck {
 }
 
 impl ShadowedCheck {
-    /// What is wrong, without the target and where it was declared, which a
-    /// box shows in its header and excerpt: the check it shadows, the call
-    /// it was declared through, and what to do.
+    /// What is wrong: the check it shadows, the call it was declared through,
+    /// and what to do. The text leaves out the target and where it was declared,
+    /// because an error box shows them in its header and excerpt.
     pub fn problem(&self) -> String {
         let mut out = format!("shadows the BUILD-file check `{}`", self.check);
         if let Some(from) = &self.called_from {
@@ -180,15 +180,16 @@ pub(crate) fn shadowed_checks<'a>(
 }
 
 /// Every [`ShadowedCheck`] the provider found, per package, recorded as it
-/// lists each one. A cheap handle: clones share the record. `heph validate`
-/// reads it after its walks have listed every package in scope; nothing else
-/// does, so `heph run` and `query` stay quiet about a deliberate shadow.
+/// lists each one. Clones share the record. Only `heph validate` reads it, after
+/// its walks have listed every package in scope. So `heph run` and `query`
+/// report nothing about a deliberate shadow.
 #[derive(Debug, Clone, Default)]
 pub struct ShadowedChecks(Arc<Mutex<BTreeMap<String, Vec<ShadowedCheck>>>>);
 
 impl ShadowedChecks {
-    /// Replace what is recorded for `pkg`: a package listed again (a later
-    /// request, a fixed BUILD file) never reports a stale conflict twice.
+    /// Replace what is recorded for `pkg`. A package can be listed again, by a
+    /// later request or after a fix to its BUILD file, and must not then report
+    /// a stale conflict or the same one twice.
     pub(crate) fn record(&self, pkg: &str, found: Vec<ShadowedCheck>) {
         let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if found.is_empty() {
@@ -250,12 +251,12 @@ pub(crate) mod lint_keys {
 
 /// One digest of the `(plugin, fn)` names the checker knows, sorted and
 /// deduplicated. The lint spec carries it instead of the names, so a spec
-/// costs the same however many functions the plugins export; the driver
-/// reads the names themselves from the plugin function registry and checks
-/// them against it.
+/// costs the same however many functions the plugins export. The driver reads
+/// the names from the plugin function registry and checks them against the
+/// digest.
 ///
 /// Plugin functions are hashed by name only: the checker sees each as an
-/// opaque callable taking and returning anything, so a function's signature
+/// opaque callable that takes and returns anything. The signature of a function
 /// cannot move the verdict, only whether `heph.<plugin>.<fn>` exists.
 pub(crate) fn plugin_fns_digest<'a>(names: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
     use std::hash::Hash;

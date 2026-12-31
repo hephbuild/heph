@@ -1,26 +1,29 @@
-//! The write protocol of one `copy` target's write-back (spec: Mechanism,
-//! Write protocol; J2, J5, J9; Decisions 9, 10, 11, 19), shaped so the engine
-//! wraps its unchanged byte-moving code:
+//! The write protocol of one `copy` target's write-back. The engine moves the
+//! bytes itself, between steps 2 and 4:
 //!
-//! 1. [`Snapshot::needs_write_back`], no lock: `None` when every landing
-//!    entry is already recorded, verified, equal and flagged, and no
-//!    `written`, `imported` or pending row of the target lies outside the
+//! 1. [`Snapshot::needs_write_back`] takes no lock. It returns `None` when
+//!    every landing entry is already recorded, verified, equal and flagged, and
+//!    no `written`, `imported` or pending row of the target lies outside the
 //!    write-back. **A warm run writes nothing**: no lock, no commit, no
 //!    generation move, even once a `dropped` row exists.
-//! 2. [`CodegenIndex::begin_write_back`], under the target's codegen lock:
-//!    re-read the target's rows from the db, lstat again, redo the selection
-//!    reusing step 1's hashes, then one commit setting `pending_hash` on every
-//!    entry to write, published before any byte moves (J2). A failed commit
+//! 2. [`CodegenIndex::begin_write_back`] runs under the target's codegen lock.
+//!    It re-reads the target's rows from the db, lstats again, and redoes the
+//!    selection with step 1's hashes. Then one commit sets `pending_hash` on
+//!    every entry to write, and is published before any byte moves. So a
+//!    reader excludes a half-written file, even after a crash. A failed commit
 //!    aborts before any byte moves.
 //! 3. The engine writes [`WriteBack::writes`].
-//! 4. [`WriteBack::settle`]: all file IO first (lstat what was written; fresh
-//!    hash, then unlink, each leftover heph wrote that a current `copy`
-//!    output still covers, then `rmdir` the directories that left empty
-//!    below the output's root; rewrite the `.clock` probe whose mtime is the
-//!    records' `written_at`), then one transaction that only writes rows.
-//!    Dropping the [`WriteBack`] releases the lock; dropping it before
-//!    `settle` is a crash, which the next write-back (or a command's
-//!    [`CodegenIndex::settle_pending`]) settles.
+//! 4. [`WriteBack::settle`] does all file IO first, then one transaction that
+//!    only writes rows. The file IO is:
+//!    - lstat what was written;
+//!    - hash afresh, then unlink, each leftover heph wrote that a current
+//!      `copy` output still covers;
+//!    - `rmdir` the directories which that left empty below the output's root;
+//!    - rewrite the `.clock` probe, whose mtime is the records' `written_at`.
+//!
+//! Dropping the [`WriteBack`] releases the lock. Dropping it before `settle` is
+//! a crash, which the next write-back (or a command's
+//! [`CodegenIndex::settle_pending`]) settles.
 
 use super::TargetLockGuard;
 use super::fs::{FileStat, IndexFs, StatKind, lstat_opt};
@@ -181,12 +184,13 @@ fn parent_dir(path: &[u8]) -> Option<&[u8]> {
 }
 
 /// Removes, deepest first, each directory between a deleted leftover and the
-/// root of its output that the deletions left empty. `rmdir(2)` refuses a
-/// non-empty directory, so one still holding anything (a file heph never
-/// wrote, a kept leftover, a tool's cache) stays, and with it every
-/// directory above. A directory nothing was deleted from is never a
-/// candidate, empty or not. Best effort: a failed `rmdir` keeps the
-/// directory and never fails the write-back.
+/// root of its output that the deletions left empty.
+///
+/// `rmdir(2)` refuses a non-empty directory, so one that still holds anything
+/// (a file heph never wrote, a kept leftover, a tool's cache) stays, and so
+/// does every directory above it. A directory nothing was deleted from is never
+/// a candidate, empty or not. A failed `rmdir` keeps the directory and never
+/// fails the write-back.
 ///
 /// `deleted` includes leftovers found already gone, so a crash between the
 /// unlinks and the commit (which leaves their rows dangling) still has its
@@ -380,12 +384,14 @@ fn now_ns() -> i64 {
 /// The probe file whose mtime is a settle's `written_at`, in the codegen dir.
 pub const CLOCK_PROBE: &str = ".clock";
 
-/// `written_at` for the records one settle makes, on the filesystem's clock
-/// (git's racy-clean rule): the mtime of `<home>/codegen/.clock`, rewritten
-/// once, lazily, after the bytes landed. A record on another device than the
-/// probe cannot be compared with its clock and gets the wall clock minus
-/// [`RECORD_RACY_SLACK_NS`] instead, which keeps it racy: always hashed. A
-/// settle that records nothing never writes the probe.
+/// `written_at` for the records one settle makes, on the filesystem's clock, as
+/// git's racy-clean rule needs. It is the mtime of `<home>/codegen/.clock`,
+/// which is rewritten once, on first use, after the bytes landed. A settle that
+/// records nothing never writes the probe.
+///
+/// A record on another device than the probe cannot be compared with the
+/// probe's clock. It gets the wall clock minus [`RECORD_RACY_SLACK_NS`]
+/// instead, which keeps it racy: always hashed.
 pub(super) struct FsClock<'a> {
     index: &'a CodegenIndex,
     probe: Option<FileStat>,
@@ -526,9 +532,10 @@ impl CodegenIndex {
 
     /// For a command holding the target's lock (`codegen keep`, `discard`,
     /// `status`): settle each of its pending rows from a fresh hash of the
-    /// file. The pending bytes become the record; the recorded bytes clear
-    /// the pending mark; anything else stays pending (an interrupted
-    /// write-back, reported with the target to rebuild).
+    /// file. If the file holds the pending bytes, they become the record. If it
+    /// holds the recorded bytes, the pending mark is cleared. Anything else is
+    /// an interrupted write-back: the row stays pending, and is reported with
+    /// the target to rebuild.
     pub fn settle_pending(&self, guard: &TargetLockGuard) -> Result<Vec<PendingSettled>> {
         let Some(store) = self.open_store()? else {
             return Ok(Vec::new());
@@ -643,7 +650,8 @@ impl WriteBack {
 
     /// Write protocol step 4. `inside_current_copy_output` says whether a
     /// root-relative path is still covered by one of the target's current
-    /// `copy` outputs: only such a leftover heph wrote is deleted (J5).
+    /// `copy` outputs. A leftover is deleted only if it is covered and heph
+    /// wrote it.
     pub fn settle(
         self,
         inside_current_copy_output: &dyn Fn(&[u8]) -> bool,
@@ -652,11 +660,12 @@ impl WriteBack {
     }
 
     /// [`settle`](Self::settle), then remove the directories the deleted
-    /// leftovers left empty, as `rsync --delete` would. Only a directory
-    /// `below_copy_output_root` holds is a candidate: one strictly below the
-    /// root of a current `copy` output (a dir output's directory, a glob's
-    /// literal prefix), so an output's own directory and everything above it
-    /// stay, even empty.
+    /// leftovers left empty, as `rsync --delete` would.
+    ///
+    /// Only a directory for which `below_copy_output_root` is true is a
+    /// candidate: one strictly below the root of a current `copy` output (a dir
+    /// output's directory, a glob's literal prefix). So an output's own
+    /// directory and everything above it stay, even empty.
     pub fn settle_with(
         self,
         inside_current_copy_output: &dyn Fn(&[u8]) -> bool,
@@ -668,7 +677,8 @@ impl WriteBack {
         let mut clock = FsClock::new(index);
         let mut report = SettleReport::default();
 
-        // File IO first, outside any transaction (Decision 19).
+        // File IO first, outside any transaction, so that it never holds the
+        // db's write lock.
         let mut recorded: Vec<(&Entry, Record, Option<Vec<u8>>)> = Vec::new();
         for e in self
             .entries
@@ -711,15 +721,16 @@ impl WriteBack {
             recorded.push((e, record_of(l.hash().into_owned(), &st, written_at), link));
         }
 
-        // Every landing's `(dev, ino)`, for the leftovers to be told apart
-        // from them. On APFS a dir output that produced `gen/A.go` and now
-        // produces `gen/a.go` writes into `A.go` (or skips equal bytes), so
-        // the leftover row `gen/A.go` names the file just recorded as
-        // `gen/a.go`: unlinking it on its matching hash would delete the
+        // Every landing's `(dev, ino)`, to find a leftover that is the same
+        // file as a landing. On APFS, a dir output that produced `gen/A.go`
+        // and now produces `gen/a.go` writes into `A.go`, or skips equal
+        // bytes. The leftover row `gen/A.go` then names the file just recorded
+        // as `gen/a.go`. Unlinking it on its matching hash would delete the
         // only copy, and dropping it would leave a row at the on-disk name.
-        // The landing's row keeps the declared name, as on Linux; a lookup
-        // of the on-disk casing finds it by fold key and inode (Decision 13),
-        // so both hosts answer `Generated` for both names.
+        //
+        // The landing's row keeps the declared name, as on Linux. A lookup of
+        // the on-disk casing finds it by fold key and inode, so both hosts
+        // answer `Generated` for both names.
         let landed: FxHashSet<(u64, u64)> = if self.leftovers.is_empty() {
             FxHashSet::default()
         } else {
@@ -748,8 +759,9 @@ impl WriteBack {
             };
             if landed.contains(&(st.dev, st.ino)) {
                 // Never unlinked, never dropped. A hard link a user made
-                // between a leftover and a landing lands here too: its file
-                // is kept, which is the safe direction of J5.
+                // between a leftover and a landing gets here too. Its file is
+                // kept, which is safe: heph must not delete a file it may not
+                // have written.
                 fates.push((row, LeftoverFate::SameFileAsLanding));
                 continue;
             }
@@ -757,17 +769,17 @@ impl WriteBack {
             let hash = fresh.as_ref().map(|(h, _)| h.as_str());
             let is_pending = hash.is_some() && hash == row.pending_hash.as_deref();
             let is_record = hash.is_some() && row.record.as_ref().map(|r| r.hash.as_str()) == hash;
-            // J5: only a `written` row's file, only on a fresh hash equal to
-            // its record (a pending mark the file proves is settled into the
-            // record first, under this lock), only inside a current output.
+            // Delete only a file that heph is known to have written: the row is
+            // `written`, a fresh hash of the file equals its record or its
+            // pending hash, and the path is inside a current output.
             //
-            // The row was read at step 2 under this target's lock only: with
-            // overlapping outputs another target may have taken the path
-            // since (marked it pending, maybe for these very bytes, so its
-            // mover skips the write). Re-read it right before the unlink and
-            // keep the file unless the row is still this target's, with the
-            // pending mark step 2 saw. The settle transaction below re-checks
-            // the addr again before it changes the row.
+            // The row was read at step 2 under this target's lock only. With
+            // overlapping outputs, another target may have taken the path
+            // since. It may have marked the path pending for these same bytes,
+            // so that its mover skips the write. So re-read the row right
+            // before the unlink, and keep the file unless the row is still this
+            // target's, with the pending mark step 2 saw. The settle
+            // transaction below checks the addr again before it changes the row.
             if row.state == RowState::Written
                 && (is_record || is_pending)
                 && inside_current_copy_output(&row.path)
@@ -1018,8 +1030,8 @@ mod tests {
             &[("gen/a", b"a1"), ("gen/b", b"b1"), ("gen/c", b"c1")],
         )
         .unwrap();
-        // gen/b: same stat as recorded, other bytes: a stat match never gates
-        // a delete (J5).
+        // `gen/b` has the recorded stat but other bytes. A matching stat is not
+        // enough to delete a file: only a fresh hash is.
         let rec = w.db_row("gen/b").unwrap().record.unwrap();
         w.write("gen/b", b"XX");
         let st = FileStat {
@@ -1239,9 +1251,9 @@ mod tests {
         assert_eq!(w.read("gen/a").as_deref(), Some(&b"a2"[..]));
     }
 
-    /// A write-back of `gen/a` whose written file and clock probe lstat as
-    /// injected, then the file's bytes changed behind that same stat: what a
-    /// lookup makes of it, and how many content hashes it took.
+    /// Writes back `gen/a`, with injected stats for the written file and the
+    /// clock probe, then changes the file's bytes without changing its stat.
+    /// Returns what a lookup answers, and how many content hashes it took.
     fn clock_case(file: FileStat, probe: FileStat) -> ((StatusKind, Option<StatusReason>), u64) {
         let w = ws();
         let rev: Rev<'_> = &[("gen/a", b"a1")];

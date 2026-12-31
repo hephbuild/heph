@@ -1,7 +1,7 @@
 /* A host and a plugin in C, against the grown header (the port table has `fd`): close against running calls on
  * both sides, references across threads, futures, wake ordering. Without arguments it runs all four scenarios;
  * argv[1] picks one, argv[2] its rounds. Exit code 0: the rules held.
- * -DCTRL=n builds a deliberately broken side, which the program itself, a sanitizer or a hang must give away:
+ * -DCTRL=n builds a deliberately broken side, which the program itself, a sanitizer or a hang must reveal:
  *  1 close ignores running uses of the plugin's port   2 gives back the reference its own call uses
  *  3 releases while `fd` on it runs                     4 reply lives in the future's state
  *  5 future goes pending and never wakes (allowed by the frozen text)

@@ -25,8 +25,7 @@ func TestLastContextReadsTheLastAssistantTurn(t *testing.T) {
 	writeTranscript(t, p,
 		assistantLine(100_000),
 		assistantLine(250_000),
-		// A tool result after it carries no usage; a user line mentioning
-		// "usage" is not an assistant turn.
+		// A user line that mentions "usage" is not an assistant turn.
 		`{"type":"user","message":{"content":"what is the \"usage\" here"}}`,
 	)
 	if got := lastContext(p); got != 250_000 {
@@ -40,7 +39,8 @@ func TestLastContextReadsTheLastAssistantTurn(t *testing.T) {
 func TestLastContextSurvivesATruncatedTail(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "t.jsonl")
-	// Larger than the tail read, so the seek lands mid-line.
+	// Larger than the tail that is read, so the read starts in the middle of a
+	// line.
 	filler := `{"type":"user","message":{"content":"` + strings.Repeat("x", 4096) + `"}}`
 	lines := []string{assistantLine(999_000)}
 	for range transcriptTail / len(filler) {
@@ -68,7 +68,7 @@ func TestContextNoticeFiresOncePerStep(t *testing.T) {
 		{310_000, true},  // crossed 300k
 		{350_000, false}, // same step
 		{405_000, true},  // crossed 400k
-		{120_000, false}, // compacted: re-arms
+		{120_000, false}, // compacted: the notice can fire again
 		{301_000, true},
 	} {
 		if got := notice(step.tokens); got != step.want {
@@ -80,7 +80,7 @@ func TestContextNoticeFiresOncePerStep(t *testing.T) {
 func TestContextNoticeReadsTheSubagentsOwnTranscript(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "sess.jsonl")
-	// The parent is far past its threshold; the subagent's notice must
+	// The parent is far past its threshold. The subagent's notice must
 	// follow the subagent's transcript, not the parent's.
 	writeTranscript(t, p, assistantLine(900_000))
 	sub := filepath.Join(dir, "sess", "subagents", "agent-a1.jsonl")

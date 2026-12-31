@@ -1,7 +1,7 @@
-//! The terminal bell for an approval request: "ding ding", two rings
-//! [`GAP`] apart. Many terminals fold two bells written back to back into
-//! one, so the second waits for a later tick. The first carries the
-//! desktop notification (`super::notify`).
+//! The terminal bell for an approval request: two rings [`GAP`] apart. Many
+//! terminals merge two bells written back to back into one, so the second
+//! waits for a later tick. The desktop notification (`super::notify`) goes
+//! out with the first.
 
 use std::time::{Duration, Instant};
 
@@ -80,7 +80,7 @@ mod tests {
             ),
             // The others arrive before the first's second ring: one pair.
             ("a burst", &[1, 2, 3], &[(1, First), (5, Second)]),
-            // One arriving on the tick the second ring is due rides it.
+            // One arriving on the tick the second ring is due adds no ring.
             ("on the second ring", &[1, 5], &[(1, First), (5, Second)]),
         ];
         for (name, requests, want) in cases {

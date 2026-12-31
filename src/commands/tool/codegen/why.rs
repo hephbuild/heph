@@ -202,7 +202,7 @@ fn verified_by(
     Ok(if stat_equal { "stat" } else { "hash" })
 }
 
-/// Explain each path. Reads only: no lock, no write (J6).
+/// Explain each path. Reads only: no lock, no write.
 pub async fn why(
     engine: &Arc<Engine>,
     rs: &Arc<RequestState>,
@@ -308,7 +308,8 @@ pub async fn why(
         Ok(items)
     })
     .await?;
-    // The hint only when a path matched a section line (spec: Upgrade).
+    // The hint walks the tree, and helps only when a path matched a section
+    // line.
     let hint = if items.iter().any(|i: &WhyItem| i.section_line.is_some()) {
         empty_index_hint(engine).await?
     } else {

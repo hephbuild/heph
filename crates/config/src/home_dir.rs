@@ -1,19 +1,18 @@
-//! The workspace's heph home directory — where the local cache, sandboxes,
-//! credentials, locks and diagnostics live.
+//! The heph home directory of a workspace. It holds the local cache, sandboxes,
+//! credentials, locks and diagnostics.
 //!
-//! It is resolved **once**, by [`HomeDir::resolve`], into an absolute path, and
-//! every other piece of code takes the resulting [`HomeDir`] rather than joining a
-//! name onto the root itself. [`HomeDir`] has no public constructor besides the
-//! resolver (and a test-only one), so a hand-built `root.join(".heph")` cannot
-//! reach the engine: the place the home is decided is the only place it is.
+//! [`HomeDir::resolve`] resolves it **once** into an absolute path. All other
+//! code takes the resulting [`HomeDir`] and never joins a name onto the root
+//! itself. The resolver is the only public constructor of [`HomeDir`] outside
+//! tests, so a hand-built `root.join(".heph")` cannot reach the engine.
 //!
-//! Directory names starting with [`HEPH_DIR_PREFIX`] (`.heph*`) are reserved:
-//! every tree walk prunes them by name, so they are never source, wherever they
-//! sit in the tree. The default home is one of them; a configured `homeDir`
-//! need not be, and is pruned by its exact path instead.
+//! Directory names starting with [`HEPH_DIR_PREFIX`] (`.heph*`) are reserved.
+//! Every tree walk prunes them by name, so they are never source, wherever they
+//! are in the tree. The default home is one of them. A configured `homeDir` can
+//! have another name, and is pruned by its exact path instead.
 //!
-//! Engine-free on purpose: it sits next to [`get_root`](crate::get_root), so
-//! everything that decides *where* a workspace lives is in one crate.
+//! This module does not depend on the engine. It is next to
+//! [`get_root`](crate::get_root), so one crate decides where a workspace is.
 
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -24,18 +23,18 @@ use anyhow::Context;
 /// set `homeDir`.
 pub const DEFAULT_HOME_DIR: &str = ".heph";
 
-/// Name prefix of a heph-owned directory: the default home (`.heph`), a
-/// leftover one from an older default (`.heph3`), and the tool caches beside it
-/// (`.heph-gocache`, …). Not the home's name — the home can be configured to
-/// anything — but "this directory belongs to heph, not to the source tree".
-/// Every tree walk prunes a directory whose name starts with it.
+/// Name prefix of a directory that belongs to heph and not to the source tree:
+/// the default home (`.heph`), a home left by an older default (`.heph3`), and
+/// the tool caches beside it (`.heph-gocache`, …). Every tree walk prunes a
+/// directory whose name starts with it. A configured home can have any name, so
+/// do not use this prefix to find the home.
 pub const HEPH_DIR_PREFIX: &str = ".heph";
 
 /// The resolved, absolute heph home directory of a workspace.
 ///
 /// Derefs to [`Path`], so `home.join("cache")` and passing `&home` where a
-/// `&Path` is expected both work; there is deliberately no way to build one from
-/// an arbitrary path outside [`HomeDir::resolve`].
+/// `&Path` is expected both work. Only [`HomeDir::resolve`] builds one from an
+/// arbitrary path, on purpose.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HomeDir(PathBuf);
 
@@ -47,16 +46,16 @@ impl HomeDir {
     /// [`DEFAULT_HOME_DIR`] under `root`. There is no `~` or `$VAR` expansion.
     ///
     /// The result is made absolute with [`std::path::absolute`] and then
-    /// normalized lexically (`.` dropped, `..` pops a component) — never
-    /// canonicalized: the directory need not exist yet (the engine creates it),
-    /// and canonicalizing would fail on a fresh workspace and resolve symlinks the
+    /// normalized lexically (`.` is dropped, `..` removes a component). It is
+    /// never canonicalized. The engine creates the directory, so canonicalizing
+    /// would fail on a fresh workspace. It would also resolve symlinks that the
     /// user configured on purpose.
     ///
     /// A home that is the root itself or one of its ancestors (`.`, `..`, `/`,
     /// `sub/..`, an empty value) is refused. The home is pruned from every tree
-    /// walk by exact path, so such a home prunes nothing: the cache and the
-    /// sandboxes would be walked as source, and `heph tool gc`'s sweeps would run
-    /// over the workspace's own directories.
+    /// walk by exact path, so such a home prunes nothing. The cache and the
+    /// sandboxes would be walked as source, and `heph tool gc` would sweep the
+    /// workspace's own directories.
     ///
     /// A home whose path is not UTF-8 is refused too ([`NonUtf8HomeDir`]).
     pub fn resolve(root: &Path, configured: Option<&Path>) -> anyhow::Result<Self> {
@@ -80,8 +79,7 @@ impl HomeDir {
 
     /// The default home of a workspace rooted at `root` (a test's tempdir).
     ///
-    /// Panics if the path cannot be resolved, which for a tempdir root it always
-    /// can.
+    /// Panics if the path cannot be resolved. A tempdir root always resolves.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn for_tests(root: &Path) -> Self {
@@ -93,13 +91,13 @@ impl HomeDir {
     }
 }
 
-/// [`std::path::absolute`], then resolve `.` and `..` components lexically —
-/// without touching the filesystem, so a path that does not exist yet works (and
-/// a symlink before a `..` is not followed).
+/// [`std::path::absolute`], then resolve `.` and `..` components lexically. It
+/// does not touch the filesystem, so a path that does not exist yet works, and a
+/// symlink before a `..` is not followed.
 ///
-/// The workspace root and the home both go through this: the home is pruned
-/// from walks by exact path against paths joined onto the root, so the two must
-/// be spelled the same way.
+/// The workspace root and the home both go through this. Walks prune the home by
+/// exact path, against paths joined onto the root, so both must be spelled the
+/// same way.
 pub fn normalize(path: &Path) -> anyhow::Result<PathBuf> {
     let abs =
         std::path::absolute(path).with_context(|| format!("making {} absolute", path.display()))?;
@@ -107,10 +105,10 @@ pub fn normalize(path: &Path) -> anyhow::Result<PathBuf> {
 }
 
 /// A heph home whose path is not UTF-8, refused when it is resolved, on every
-/// OS. Paths under the home cross to plugins as text (a cache download's
-/// destination, among others), so such a home would fail those calls one by
-/// one instead of the command at startup. In practice only a Linux path can
-/// be other than UTF-8, but the rule is the same on every OS.
+/// OS. heph sends paths under the home to plugins as text, for example the
+/// destination of a cache download. Without this check each of those calls would
+/// fail, instead of the command at startup. In practice only a Linux path can be
+/// other than UTF-8, but the rule is the same on every OS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NonUtf8HomeDir {
     /// The resolved home.
@@ -223,16 +221,17 @@ mod tests {
 
     #[test]
     fn a_sibling_sharing_the_roots_name_prefix_is_allowed() {
-        // Component-wise, not string-wise: `/repo/ws-home` is not above `/repo/ws`.
+        // Paths are compared by component, not as strings: `/repo/ws-home` is not
+        // above `/repo/ws`.
         let home = HomeDir::resolve(Path::new("/repo/ws"), Some(Path::new("../ws-home")))
             .expect("resolve");
         assert_eq!(home.as_path(), Path::new("/repo/ws-home"));
     }
 
-    /// A home that is not UTF-8 is refused when it is resolved, typed, on
-    /// every OS: by the configured name, or by a workspace root that is not
-    /// UTF-8. Resolving touches no filesystem, so the bytes need not exist
-    /// (macOS could not create them).
+    /// A home that is not UTF-8 is refused with a typed error when it is
+    /// resolved, on every OS. The bytes can come from the configured name or from
+    /// the workspace root. Resolving does not touch the filesystem, so the path
+    /// need not exist (macOS cannot create it).
     #[cfg(unix)]
     #[test]
     fn a_non_utf8_home_is_refused_on_every_os() {

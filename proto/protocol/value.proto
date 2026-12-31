@@ -97,8 +97,8 @@ message TemplatePart {
 // form of another kind that it knows, and takes a `text` in a form that it does not know.
 message Reference {
   ReferenceKind kind = 1;
-  // As written, `${` and `}` included. To quote in a message, never to parse: what it names (an address,
-  // a pool) is heph's business, and a plugin gets it in no other form.
+  // As written, `${` and `}` included. To quote in a message, never to parse: only heph uses what it names
+  // (an address, a pool), and a plugin gets it in no other form.
   string text = 2;
 }
 

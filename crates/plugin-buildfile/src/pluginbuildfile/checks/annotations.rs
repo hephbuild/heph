@@ -1,12 +1,14 @@
-//! The `requireTypeAnnotations` rule: every `def` parameter carries a type,
-//! `*args` and `**kwargs` included; the return type may be left out (heph's
-//! starlark infers it from the def's returns). A parameter whose default is a
-//! scalar literal may leave its type out too: heph's starlark types it from
-//! the literal (`n = 1` is an `int`), see [`typed_by_default`]. A container
-//! display does not exempt its parameter: heph's starlark types `srcs = []` as
-//! a `list` of `Any`, which describes nothing, so the rule asks for a type
-//! with no `Any` in it. Lambdas are exempt, as Starlark syntax cannot annotate
-//! them.
+//! The `requireTypeAnnotations` rule: every `def` parameter has a type, `*args`
+//! and `**kwargs` included. These may leave it out:
+//!
+//! - The return type: heph's starlark infers it from the def's returns.
+//! - A parameter whose default is a scalar literal: heph's starlark types it
+//!   from the literal (`n = 1` is an `int`), see [`typed_by_default`].
+//! - Lambdas: Starlark syntax cannot annotate them.
+//!
+//! A container display does not exempt its parameter. heph's starlark types
+//! `srcs = []` as a `list` of `Any`, which describes nothing, so the rule asks
+//! for a type with no `Any` in it.
 //!
 //! Pure over a parsed module, so `build-lint-check` and the BUILD-file LSP
 //! report the same findings from the same code.
@@ -75,21 +77,25 @@ fn unannotated(param: &AstParameter, bound: &HashSet<&str>) -> Option<String> {
 /// Whether `default` types an unannotated parameter well enough that the rule
 /// exempts it.
 ///
-/// This is the fork's rule (`literal_default_ty` in
-/// `starlark/src/typing/bindings.rs`), restated over the parse tree, which
-/// carries no name resolution: `1`, `-1`, `1.5`, `"s"`, `True` and `False`.
-/// `None` and every other expression leave the parameter `Any`, so it still
-/// needs an annotation.
+/// This is the rule of heph's starlark fork (`literal_default_ty` in
+/// `starlark/src/typing/bindings.rs`), written over the parse tree, which has
+/// no name resolution. The exempt defaults are `1`, `-1`, `1.5`, `"s"`, `True`
+/// and `False`. `None` and every other expression leave the parameter `Any`,
+/// so it still needs an annotation.
 ///
-/// Two places are stricter than the fork, on purpose. A list, dict or tuple
-/// display types its parameter as a container of `Any` there; here it exempts
-/// nothing, since `srcs = []` does not say what goes in it (see
-/// [`container_default`]). And the fork takes `True`/`False` only when they
-/// resolve to the globals, while here a module that binds either name anywhere
-/// ([`bound_names`], flat) loses the exemption: erring toward a finding keeps
-/// the rule from passing a parameter the typechecker sees as `Any`.
-/// `rule_agrees_with_the_typechecker` holds the two to the same answers, and
-/// to the one-way agreement on the stricter rows.
+/// Two places are stricter than the fork, on purpose:
+///
+/// - The fork types a parameter with a list, dict or tuple display as a
+///   container of `Any`. Here a display exempts nothing, because `srcs = []`
+///   does not say what goes in it (see [`container_default`]).
+/// - The fork takes `True` and `False` only when they resolve to the globals.
+///   Here a module that binds either name anywhere ([`bound_names`] is flat)
+///   loses the exemption for that name. Otherwise the rule could pass a
+///   parameter that the typechecker sees as `Any`.
+///
+/// The test `rule_agrees_with_the_typechecker` checks that the two give the
+/// same answers. On the stricter rows it checks only that the rule never
+/// exempts a parameter the typechecker sees as `Any`.
 fn typed_by_default(default: &AstExpr, bound: &HashSet<&str>) -> bool {
     let number = |e: &AstExpr| {
         matches!(
@@ -332,15 +338,16 @@ def a(x):
         assert_eq!(found("n = (1)"), Vec::<String>::new());
     }
 
-    /// One case per row of the spec's adversarial table for this checker.
+    /// Inputs that a simpler checker would get wrong: markers, nested defs,
+    /// non-ASCII text, signatures over several lines, empty and broken files.
     #[test]
     fn adversarial() {
         let none = Vec::<String>::new();
         // A bare `*` is a marker.
         assert_eq!(lines("def f(a: int, *, b: int) -> None:\n    pass\n"), none);
-        // `/` is a marker. heph's dialect refuses it at parse, so the checker
-        // is held to it over a dialect that has it: an upgrade that enables it
-        // must not turn the marker into a finding.
+        // `/` is a marker. heph's dialect refuses it at parse, so this case
+        // uses a dialect that has it. An upgrade that enables it must not turn
+        // the marker into a finding.
         let slash = "def f(a: int, /, b: int) -> None:\n    pass\n";
         assert!(parse_build_source("pkg/BUILD", slash.to_string()).is_err());
         let dialect = starlark::syntax::Dialect {

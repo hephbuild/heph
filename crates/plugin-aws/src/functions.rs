@@ -1,13 +1,13 @@
-//! `heph.aws.*`: the aws plugin's BUILD functions (D3).
+//! `heph.aws.*`: the aws plugin's BUILD functions.
 //!
-//! The sources (`sso_profile`, `ecr_login`) each expand to the
+//! The sources `sso_profile` and `ecr_login` each expand to the
 //! `heph.auth.exec(...)` source an author would write by hand over the AWS
-//! CLI, taken from a tool target the workspace declares (I3: heph runs the
-//! declared program, never a host `aws`). The presentations (`process`,
-//! `web_identity`) expand to the dict an author would write for this plugin's
-//! `aws` presenter, or the web-identity variables the AWS SDKs read. They hold
-//! AWS's conventions, and nothing else: the argv, the field names, ECR's
-//! `AWS` username, the variable names. Pure: they read only their arguments.
+//! CLI. The CLI comes from a tool target the workspace declares: heph never
+//! runs a host `aws`. The presentations (`process`, `web_identity`) expand to
+//! the dict an author would write for this plugin's `aws` presenter, or to the
+//! web-identity variables the AWS SDKs read. These functions hold only AWS's
+//! conventions: the argv, the field names, ECR's `AWS` username, the variable
+//! names. They are pure: they read only their arguments.
 
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
@@ -21,7 +21,7 @@ use hplugin::function::{FnArgs, PluginFnDef};
 
 /// `sso_profile`'s default `pass_env`: the variables that choose which files
 /// the CLI reads the profile from. `AWS_PROFILE` is left out: the command
-/// names its profile (`--profile`), which wins over the variable, so it
+/// names its profile (`--profile`), which wins over the variable. Passing it
 /// would key the stored session on a value that does not change it. No
 /// variable holding a key or token (`AWS_ACCESS_KEY_ID`, …) is passed.
 pub const SSO_PROFILE_PASS_ENV: [&str; 2] = ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"];

@@ -2,14 +2,13 @@
 //!
 //! On systems with FUSE support the sandbox bridge mounts an in-memory
 //! union filesystem at each unpack root instead of copying input artifacts
-//! to disk. Read layers are served straight from the seekable tar bytes via
-//! a pre-built `TarIndex`; writes land in an on-disk upper directory
+//! to disk. Reads of a layer come directly from the seekable tar bytes,
+//! through a pre-built `TarIndex`. Writes go to an on-disk upper directory
 //! (copy-on-write).
 //!
-//! The module is callable from all platforms; on non-Linux or with the
+//! The module is callable from all platforms. Off unix, or with the
 //! `fuse-sandbox` feature disabled, `support_check` returns `Unavailable`
-//! and `Mount::mount` returns an error, so the bridge falls back to the
-//! existing copy path.
+//! and `Mount::mount` returns an error, so the bridge falls back to copying.
 //!
 //! On macOS a binary with this crate in it loads libfuse. The linker wrapper
 //! (`ld64.heph` in `devenv.nix`) makes that a weak load, so the binary starts

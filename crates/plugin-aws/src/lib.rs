@@ -1,6 +1,6 @@
 //! The aws plugin's credential presenter: the AWS credential-process contract,
-//! or a web identity, as one section of the consumer's one generated AWS config
-//! (D5: the per-consumer merge is this presenter's).
+//! or a web identity. Each credential is one section of the one AWS config
+//! generated for its consumer, and this presenter merges the sections.
 //!
 //! A credential presents it with `helper = {"presenter": "aws", ...}` (or
 //! `heph.aws.process(...)`); the rest of that dict is this presenter's
@@ -61,10 +61,10 @@ pub const AWS_CREDENTIALS_NAME: &str = "aws-credentials";
 /// `AWS_PROFILE` on a target with several AWS credentials, none of them
 /// `[default]`.
 ///
-/// A name no section can have (a profile name cannot hold `:`), so a tool
-/// that names no profile fails with "profile (heph:no-default) could not be
-/// found" instead of falling through the SDK's chain to an identity nothing
-/// declared.
+/// No section can have this name, because a profile name cannot hold `:`. A
+/// tool that names no profile then fails with "profile (heph:no-default)
+/// could not be found". Without it, the tool would fall through the SDK's
+/// chain to an identity that nothing declared.
 pub const AWS_NO_DEFAULT_PROFILE: &str = "heph:no-default";
 
 /// The AWS config keys this presenter's sections may carry.
@@ -75,10 +75,11 @@ const AWS_KEYS: &[&str] = &[
     "role_session_name",
 ];
 
-// The material spellings accepted, first present wins: `AccessKeyId` from
-// the AWS CLI, `access_key_id` from a `fields` map an author wrote. The `aws`
-// kind declares the same spellings as aliases, so the presenter, the cache
-// backend and the host's kind check accept the same material.
+// The accepted spellings of each material field. The first one present wins:
+// `access_key_id` is what an author writes in a `fields` map, and
+// `AccessKeyId` is what the AWS CLI prints. The `aws` kind declares the same
+// spellings as aliases, so the presenter, the cache backend and the host's
+// kind check accept the same material.
 pub(crate) const AWS_ACCESS_KEY_ID: &[&str] = &["access_key_id", "AccessKeyId"];
 pub(crate) const AWS_SECRET_ACCESS_KEY: &[&str] = &["secret_access_key", "SecretAccessKey"];
 pub(crate) const AWS_SESSION_TOKEN: &[&str] = &["session_token", "SessionToken"];
@@ -121,8 +122,9 @@ impl AwsConfig {
 }
 
 /// A profile name as it may appear in a `[profile <name>]` header. The parse
-/// check ([`validate_profile_name`]) applies the same rule; this is the check
-/// where the name becomes a header, since nothing else stops it closing one.
+/// check ([`validate_profile_name`]) applies the same rule. The merge calls
+/// this again where the name becomes a header, because nothing else stops a
+/// name from closing the header.
 fn check_profile_header(name: &str) -> anyhow::Result<()> {
     if name.is_empty()
         || !name
@@ -138,9 +140,9 @@ fn check_profile_header(name: &str) -> anyhow::Result<()> {
 }
 
 /// A `profile` as declared: [`check_profile_header`]'s rule, and not
-/// `default`, because `[profile default]` and `[default]` are two spellings
-/// SDKs disagree about; the credential means `[default]`, which is what
-/// leaving `profile` out (or `default = True`) says.
+/// `default`. SDKs disagree about whether `[profile default]` and `[default]`
+/// are the same. An author who means `[default]` leaves `profile` out, or
+/// sets `default = True`.
 fn validate_profile_name(name: &str) -> anyhow::Result<()> {
     check_profile_header(name)?;
     if name == AWS_DEFAULT_PROFILE {
@@ -189,9 +191,9 @@ pub const AWS_IDENTITY_ENV: &[&str] = &[
     "AWS_SHARED_CREDENTIALS_FILE",
 ];
 
-/// Variables that pick the region an AWS tool works in: content, not
-/// material (E7), so no presenter may present one and a consumer sets them
-/// as ordinary hashed inputs.
+/// Variables that pick the region an AWS tool works in. They select content,
+/// so they are not credential material: no presenter may present one, and a
+/// consumer sets them as ordinary hashed inputs.
 const AWS_CONTENT_SELECTORS: &[&str] = &["AWS_REGION", "AWS_DEFAULT_REGION"];
 
 /// The material kind this plugin defines: an access key pair, and the
@@ -226,9 +228,9 @@ pub fn aws_profile_clash(name: &str) -> String {
 
 /// One `key = value` line of an AWS config section.
 ///
-/// A value that could end the line is refused: everything here is either
-/// heph's own (a path, the helper argv) or a role ARN, and an ARN with a line
-/// break in it is a mistake, or an attempt to add a key nobody declared.
+/// A value that could end the line is refused. Each value is either heph's
+/// own (a path, the helper argv) or a role ARN. An ARN with a line break in
+/// it is a mistake, or an attempt to add a key that nobody declared.
 fn ini_line(key: &str, value: &str) -> anyhow::Result<String> {
     if value.contains(['\n', '\r']) {
         anyhow::bail!("the AWS config value for `{key}` contains a line break");
@@ -481,8 +483,8 @@ impl CredentialPresenter for Aws {
             if *name == AWS_DEFAULT_PROFILE {
                 doc.push_str("[default]\n");
             } else {
-                // Checked on the declaration already; checked again where it
-                // becomes a header, since nothing else stops it closing one.
+                // The declaration check covers this too. It is repeated here,
+                // because nothing else stops a name from closing the header.
                 check_profile_header(name)?;
                 doc.push_str("[profile ");
                 doc.push_str(name);
@@ -518,8 +520,8 @@ impl CredentialPresenter for Aws {
 
     /// The AWS credential-process contract.
     ///
-    /// `Version` must be `1` — the SDKs reject anything else outright — and
-    /// `Expiration` is RFC 3339, which is what the SDK re-invokes against.
+    /// `Version` must be `1`, because the SDKs reject anything else.
+    /// `Expiration` is RFC 3339, and the SDK runs the helper again by it.
     async fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         let m = &req.material;
         let mut doc = serde_json::json!({

@@ -9,8 +9,9 @@ struct StartTime(u64, u64);
 
 /// A child of this process, by number and start time.
 ///
-/// Neither alone names a process whose owner may reap it at any moment: a
-/// number is given out again, to a stranger or to another child of ours.
+/// The number alone is not enough when the owner may reap the process at any
+/// moment: the kernel can then give the number to a stranger or to another
+/// child of this process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChildId {
     pid: i32,
@@ -18,11 +19,12 @@ pub struct ChildId {
 }
 
 impl ChildId {
-    /// The process `pid` names now, one that exited and was not reaped
-    /// included. `None` when there is none, or its start time cannot be read.
+    /// The process that has the number `pid` now, even if it has exited and is
+    /// not reaped yet. `None` when there is none, or its start time cannot be
+    /// read.
     ///
-    /// 0 and 1 are no child's: signalling them reaches the caller's own group,
-    /// or init's.
+    /// 0 and 1 are never a child: signalling them reaches the caller's own
+    /// group, or init's.
     pub fn of(pid: i32) -> Option<Self> {
         if pid <= 1 {
             return None;
@@ -34,17 +36,19 @@ impl ChildId {
     }
 
     /// `SIGKILL` this process and the group it leads, if it is still an
-    /// unreaped child of ours. Says whether it was signalled.
+    /// unreaped child of this process. Returns whether it was signalled.
     ///
-    /// Until it is reaped its number belongs to it, so the signal reaches it
-    /// and its group and nobody else. That it is a child at all rules out a
-    /// stranger with its number, and its start time rules out another child
-    /// with it. One that has exited counts: what it left in its group is killed.
+    /// A process keeps its number until it is reaped, so the signal reaches
+    /// only it and its group. The check that it is a child excludes a stranger
+    /// with the same number, and the start time excludes another child with
+    /// it. A child that has exited is signalled too, to kill what it left in
+    /// its group.
     ///
-    /// What remains is its owner reaping it between the checks and the signal,
-    /// a few system calls. The number is then free, and reaches somebody only
-    /// if it is given out again within that time; both kernels give out every
-    /// other number first (see `super::kill_group`).
+    /// One race remains: the owner can reap the child between the checks and
+    /// the signal, which are a few system calls apart. The signal then reaches
+    /// somebody else only if the kernel gives the number out again within that
+    /// time, and both kernels give out every other number first (see
+    /// `super::kill_group`).
     pub fn kill(self) -> bool {
         let ours = is_unreaped_child(self.pid) && start_time(self.pid) == Some(self.started);
         if ours {
@@ -72,7 +76,8 @@ fn is_unreaped_child(pid: i32) -> bool {
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             )
         };
-        // 0 whether it runs or has exited; `ECHILD` for anybody else's.
+        // 0 whether it runs or has exited; `ECHILD` when it is not a child of
+        // this process.
         if rc == 0 {
             return true;
         }
@@ -88,8 +93,7 @@ fn start_time(pid: i32) -> Option<StartTime> {
     // SAFETY: `proc_bsdinfo` is plain integers and bytes, for which zero is a
     // valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    // The 1 asks for a process that has exited too; without it one that nobody
-    // has reaped is not found.
+    // The 1 also finds a process that has exited and is not reaped yet.
     // SAFETY: the buffer is a `proc_bsdinfo` of exactly the size passed.
     let got =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size) };
@@ -98,7 +102,8 @@ fn start_time(pid: i32) -> Option<StartTime> {
 
 #[cfg(target_os = "linux")]
 fn start_time(pid: i32) -> Option<StartTime> {
-    // Bytes: the name in it is whatever the process made it.
+    // Read as bytes: the process chooses the name in it, which need not be
+    // UTF-8.
     let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
     start_ticks(&stat)
 }
@@ -162,7 +167,7 @@ mod tests {
             i32::try_from(self.shell.id()).expect("pid")
         }
 
-        /// Whether the `cat` lives: it answers, however late a signal lands.
+        /// Whether the `cat` is alive and answers.
         fn answers(&mut self) -> bool {
             let mut line = String::new();
             self.stdin.write_all(b"ping\n").is_ok()
@@ -195,8 +200,8 @@ mod tests {
         group.wait_gone();
     }
 
-    /// One that has exited and was not reaped still has its number, so what it
-    /// left running in its group is killed.
+    /// A child that has exited and was not reaped still has its number, so what
+    /// it left running in its group is killed.
     #[test]
     fn what_an_unreaped_child_left_behind_is_killed() {
         let mut group = Group::start();
@@ -222,12 +227,14 @@ mod tests {
         group.wait_gone();
     }
 
-    /// A number given out again names somebody else, whoever has it now.
+    /// A number that was given out again belongs to another process, which must
+    /// not be signalled.
     #[test]
     fn nobody_else_with_its_number_is_signalled() {
         let mut group = Group::start();
 
-        // A stranger, to whom only not being our child gives it away.
+        // A stranger: only the check that it is a child of this process
+        // excludes it.
         let stranger = ChildId::of(group.cat).expect("a live process");
         assert!(!stranger.kill());
 
@@ -275,7 +282,7 @@ mod tests {
                 "{name:?}"
             );
         }
-        // A name need not be text.
+        // A name need not be valid UTF-8.
         let mut line = b"77 (\xff\xfe) ".to_vec();
         line.extend_from_slice(rest.as_bytes());
         assert_eq!(start_ticks(&line), Some(StartTime(8915, 0)));

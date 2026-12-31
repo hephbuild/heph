@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How long the plugins' top levels may take together to be evaluated for
-/// their errors, which holds up the registry snapshot: one that takes longer
-/// shows none.
+/// How long the evaluation of all the plugins' top levels, to find their
+/// errors, may take together. The registry snapshot waits for it. A plugin
+/// that is not evaluated in that time shows no error.
 const EVALUATE_FOR: Duration = Duration::from_secs(2);
 
 /// An error at a place in a file, open in the editor or not.
@@ -96,8 +96,9 @@ pub(super) fn of_failed_build(e: &anyhow::Error, root: &Path) -> Vec<FileError> 
     out
 }
 
-/// The plugins whose top level fails. Evaluation is lazy, so an engine builds
-/// with one; what is evaluated here is what the first call would evaluate.
+/// The errors of the plugins whose top level fails. Evaluation is lazy, so an
+/// engine builds even with such a plugin. This evaluates what the first call
+/// would evaluate.
 pub(super) fn of_evaluation(
     registry: &FunctionRegistry,
     kwargs: &DriverKwargs,

@@ -1,9 +1,9 @@
 //! Package and target listing: through the engine
 //! ([`LspEngine::list_packages`], [`LspEngine::list_targets`]), so every
-//! provider answers, a package with no BUILD file included. Each answer is
-//! cached for a short TTL, and each engine call runs under LSP work-done
-//! progress, since a provider's listing can take seconds (`go list`) and the
-//! loop answers nothing while it runs.
+//! provider answers, even for a package with no BUILD file. Each answer is
+//! cached for a short TTL. Each engine call runs under LSP work-done progress,
+//! because a provider's listing can take seconds (`go list`) and the loop
+//! answers nothing while it runs.
 
 use hplugin::lsp::LspEngine;
 use hplugin::provider::TargetMeta;
@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long a listing is reused. Bursts of requests (keystrokes, the document
-/// symbols an editor asks for after each edit) within the window are served
-/// from the cache; after it, the engine lists again, so a package or target
+/// How long a listing is reused. Within this time, a burst of requests
+/// (keystrokes, the document symbols an editor asks for after each edit) is
+/// served from the cache. After it the engine lists again, so a package or target
 /// added on disk shows up without restarting the server. A save in a package
 /// drops its entries at once ([`Listing::saved`]).
 pub(crate) const LISTING_TTL: Duration = Duration::from_secs(2);
@@ -229,9 +229,9 @@ pub(crate) struct Listed {
     pub(crate) metas: Metas,
 }
 
-/// `listed`, or none when it failed. Completion and the symbols degrade to
-/// what the buffer has rather than failing the request, but the error is the
-/// only explanation the user will get for a short list: never drop it.
+/// `listed`, or none when it failed. Completion and the symbols then show
+/// what the buffer has, and the request does not fail. The logged error is the
+/// only explanation the user gets for a short list, so never drop it.
 fn logged(listed: anyhow::Result<Listed>) -> Listed {
     listed.unwrap_or_else(|e| {
         tracing::warn!(error = ?e, "lsp: listing failed");

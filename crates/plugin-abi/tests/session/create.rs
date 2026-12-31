@@ -1,4 +1,4 @@
-//! `create`: what may be sent and served before it, and what is over after it failed.
+//! `create`: what each side may send and serve before it, and what is refused after it failed.
 
 use super::handshake::{Accept, Narrow, Sides, Toy};
 use super::ops::executor::op::NoteDep;
@@ -31,7 +31,7 @@ pub fn request(agreed: [u8; 16]) -> pb::CreateRequest {
     }
 }
 
-/// With this many hooks.
+/// A reply to `create` with this many hooks.
 pub fn reply(agreed: &[u8], hooks: u32) -> pb::CreateReply {
     let hook = |object| {
         let mut component = pb::Component::default().with_object(object);
@@ -45,7 +45,7 @@ pub fn reply(agreed: &[u8], hooks: u32) -> pb::CreateReply {
     }
 }
 
-/// Serves `create` with one hook and `note_dep`, and counts what gets this far.
+/// Serves `create` with one hook, and `note_dep`. It counts the ops that reach it.
 fn route(
     objects: &Arc<Objects>,
     served: &Arc<AtomicUsize>,
@@ -67,7 +67,7 @@ fn note_dep(arrived: Arrived<'_>) -> Answer {
     arrived.call::<NoteDep>(|_, _| Ok(pb::NoteDepReply::default()))
 }
 
-/// The other end of an object of this process, with nothing of a session on this side.
+/// A connection to an object of this process that has no session on the caller's side.
 pub struct Raw(Connection);
 
 impl Raw {
@@ -100,7 +100,7 @@ impl Raw {
     }
 }
 
-/// heph's half, with a second way to its root object.
+/// heph's side of the handshake, and a second connection to heph's root object.
 pub fn shake(sides: &Sides, accept: Accept) -> (Handshake, Raw) {
     let mut root = None;
     let shaken = sides.open_with::<Toy>(accept, note_dep, |object| {
@@ -124,7 +124,7 @@ pub fn sides() -> Sides {
     Sides::newest()
 }
 
-/// The agreement of two sides that both have it all.
+/// The digest of the agreement between two sides that both have everything.
 fn agreed() -> [u8; 16] {
     let sides = sides();
     let (handshake, _) = shake(&sides, sides.serving::<Toy>(|arrived| arrived.unknown()));
@@ -134,7 +134,7 @@ fn agreed() -> [u8; 16] {
 #[test]
 fn heph_opens_in_two_steps() {
     let sides = sides();
-    // Used from within `create`, as a plugin logs and asks for assets there.
+    // The plugin calls heph inside `create`, because a plugin logs and asks for assets there.
     let during = Arc::new(Mutex::new(None));
     let asked = during.clone();
     let accept = sides.serving::<Toy>(move |arrived| {
@@ -159,7 +159,7 @@ fn heph_opens_in_two_steps() {
     let (open, _) = create(handshake).expect("a connection");
     assert_eq!(*during.lock().expect("a lock"), Some(true));
     root.note_dep().expect("it is open");
-    // `create` has a way of its own.
+    // Only the handshake may send `create`.
     let again = open.root().start::<Create>(request(agreed()));
     let refused = block_on(again).expect_err("a refusal");
     assert_eq!(
@@ -186,8 +186,8 @@ fn an_open_connection_goes_both_ways() {
     assert_eq!(objects.held(), 0);
 }
 
-/// A component of the reply cannot be used while it is judged, and whatever the check says no to
-/// closes the connection.
+/// heph cannot use a component of the reply while the check runs. If the check fails, the connection
+/// closes.
 #[test]
 fn the_check_comes_before_the_connection_is_open() {
     let (sides, objects, served) = (sides(), Arc::default(), Arc::default());
@@ -227,7 +227,7 @@ fn an_abandoned_create_closes_the_connection() {
     assert_eq!(sides.roots.held(), 0);
 }
 
-/// Answers `create` with these bytes and one hook, whatever it is asked.
+/// Answers every op with these bytes and one hook.
 struct Says(Vec<u8>, Own);
 
 impl Object for Says {
@@ -238,7 +238,7 @@ impl Object for Says {
     }
 }
 
-/// What heph finds wrong with a plugin that replies with these bytes.
+/// The error that heph finds in a reply to `create` with these bytes.
 fn heph_finds(bytes: &[u8]) -> Option<anyhow::Error> {
     let (sides, objects) = (sides(), Objects::default());
     let says = Says(bytes.to_vec(), objects.own(&line()));
@@ -262,7 +262,7 @@ fn heph_finds(bytes: &[u8]) -> Option<anyhow::Error> {
     }
 }
 
-/// What the plugin finds wrong with a heph that asks with these bytes.
+/// The error that the plugin finds in a request of `create` with these bytes.
 fn plugin_finds(bytes: &[u8]) -> Option<String> {
     let (sides, objects, served) = (sides(), Arc::default(), Arc::default());
     let root = plugin_root(&sides, sides.serving::<Toy>(route(&objects, &served)));
@@ -272,7 +272,7 @@ fn plugin_finds(bytes: &[u8]) -> Option<String> {
     );
     let error = root.create(bytes).err();
     if error.as_deref() == Some(BROKEN_HEPH) {
-        // For good, whatever comes.
+        // The connection stays shut, even for a correct `create`.
         assert_eq!(root.note_dep().expect_err("it is shut"), SHUT);
         assert_eq!(
             root.create(&request(agreed()).encode_to_vec())
@@ -286,7 +286,7 @@ fn plugin_finds(bytes: &[u8]) -> Option<String> {
 
 #[test]
 fn mismatch_fails_create() {
-    // heph finds it, by the reply.
+    // heph finds the mismatch in the reply.
     let error = heph_finds(&reply(&[7; 16], 1).encode_to_vec()).expect("a mismatch");
     let refused = error.downcast_ref::<Refused>().expect("a refusal");
     assert_eq!(
@@ -294,7 +294,7 @@ fn mismatch_fails_create() {
         (Reason::Broken, BROKEN_PLUGIN)
     );
 
-    // The plugin finds it, by the request. What came with it is ended.
+    // The plugin finds the mismatch in the request, and ends the objects that came with it.
     let error = plugin_finds(&request([7; 16]).encode_to_vec());
     assert_eq!(error.as_deref(), Some(BROKEN_HEPH));
     let (sides, objects) = (sides(), Objects::default());
@@ -304,8 +304,8 @@ fn mismatch_fails_create() {
     root.create_with(&[], refs).expect_err("a mismatch");
     assert_eq!(objects.held(), 0);
 
-    // The same with both sides as they are: something in between edits heph's hello, so that the
-    // plugin agrees on less than heph does.
+    // Both sides are correct here, but something between them edits heph's hello. So the plugin
+    // agrees on less than heph does.
     let mut edited = sides.heph.clone();
     edited.provides.retain(|name| name != "target.timeout");
     let accept = sides.serving::<Toy>(route(&Arc::default(), &Arc::default()));
@@ -340,7 +340,7 @@ fn agreed_is_read_first_and_alone() {
             "another field cut short",
             [&good[..], &[2 << 3 | 2, 9]].concat(),
         ),
-        // Not told, since the digest is wrong.
+        // The other fault is not reported, because the digest is wrong.
         (
             "wrong, and more is wrong",
             [&wrong[..], &[99 << 3 & 0x7f, 1]].concat(),
@@ -357,7 +357,7 @@ fn agreed_is_read_first_and_alone() {
         let error = heph_finds(&[&message[..], components].concat());
         assert!(error.is_none(), "{error:?}");
     }
-    // With the right digest the rest is judged, and by the rules of any other message.
+    // With the right digest, the rest is checked by the rules of any other message.
     let unknown = [&good[..], &[15 << 3, 1]].concat();
     let told = plugin_finds(&unknown).expect("an unknown field");
     assert!(told.starts_with("the request of plugin.create: "), "{told}");
@@ -377,14 +377,15 @@ fn second_create_is_refused() {
         assert_eq!(told, "this connection was created before");
     }
     assert_eq!(served.load(Ordering::Relaxed), 1);
-    // It harms nobody.
+    // The refused `create` does not harm the open connection.
     root.note_dep().expect("it is still open");
     assert_eq!(objects.held(), 1);
     drop(created);
     assert_eq!(objects.held(), 0);
 }
 
-/// heph does without what the link does not carry. The plugin does not know, and may send it.
+/// heph does not use a feature that the link cannot carry. The plugin does not know about the limit, so
+/// it may send the feature, and heph accepts it.
 #[test]
 fn heph_takes_what_it_would_not_send() {
     let sides = sides();
@@ -399,12 +400,13 @@ fn heph_takes_what_it_would_not_send() {
     assert_eq!(why(&features::DRIVER), None);
 }
 
-/// Also when both come at once: whichever is first decides, and the other one changes nothing.
+/// Two `create` ops arrive at once. The first one decides, and the other one changes nothing.
 #[test]
 fn second_create_at_the_same_time_is_refused() {
     let sides = sides();
     let right = request(agreed()).encode_to_vec();
-    // Without a digest, which takes its time to find out.
+    // A long message without a digest. The plugin needs time to find that out, which makes an
+    // overlap likely.
     let wrong = [0x10, 0].repeat(if cfg!(miri) { 20 } else { 50_000 });
     for _ in 0..if cfg!(miri) { 5 } else { 50 } {
         let accept = sides.serving::<Toy>(route(&Arc::default(), &Arc::default()));

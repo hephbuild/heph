@@ -1,9 +1,9 @@
 //! Output buffer with lazy indentation and line-length tracking.
 //!
-//! Mirrors the Go reference's `Builder` + `indentWriter`: indentation is applied
-//! lazily at the first non-newline character of each line, and `write_raw`
-//! emits multi-line string literals without re-indenting their continuation
-//! lines (so triple-quoted strings keep their original interior layout).
+//! Mirrors the Go reference's `Builder` + `indentWriter`. Indentation is applied
+//! at the first non-newline character of each line. `write_raw` emits multi-line
+//! string literals without re-indenting their continuation lines, so
+//! triple-quoted strings keep their original interior layout.
 
 pub(crate) struct Printer {
     out: String,

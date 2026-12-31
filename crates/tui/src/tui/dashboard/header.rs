@@ -1,6 +1,7 @@
-//! The full-screen header: a title row, a row the gauges move down to, the
-//! tab row and the rule under it. Four rows at every width, never wrapped;
-//! what narrows is what goes in them, in the spec's order.
+//! The full-screen header: a title row, a row that the gauges move down to,
+//! the tab row and the rule under it. It has four rows at every width, and
+//! none wraps. On a narrow screen each row shows less, in the order that
+//! [`Levels`] lists.
 
 use hcore::capacity::Unit;
 use ratatui::style::{Color, Modifier, Style};
@@ -15,28 +16,29 @@ pub struct Title<'a> {
     pub command: &'a str,
     pub session: Option<&'a str>,
     pub clock: &'a str,
-    /// Done and cached: the line's done figure.
+    /// Done and cached targets, the same count as in the one-line status.
     pub done: usize,
-    /// The matched total; `None` before it is known.
+    /// The matched total. `None` before it is known.
     pub total: Option<usize>,
-    /// The matcher still streams: the total is `~`-prefixed.
+    /// The matcher still streams, so the total has a `~` in front.
     pub provisional: bool,
-    /// `auto-approving (Y)` / `auto-rejecting (N)`; never dropped.
+    /// `auto-approving (Y)` / `auto-rejecting (N)`. A narrow title never drops
+    /// it.
     pub standing: Option<&'a str>,
-    /// How the run ended, once it has; `None` while it runs.
+    /// How the run ended. `None` while it runs.
     pub verdict: Option<&'a Verdict>,
 }
 
-/// A finished run's verdict, as the line's final line words it: `✓ done`
-/// (`ok`), `✗ 2 failed` or `✗ stopped`. Leads the clock on the title row,
-/// green bold when `ok`, red bold otherwise.
+/// A finished run's verdict, in the words of the one-line status's final line:
+/// `✓ done` (`ok`), `✗ 2 failed` or `✗ stopped`. It comes before the clock on
+/// the title row, in bold: green when `ok`, red otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
     pub text: String,
     pub ok: bool,
 }
 
-/// The steps the header took, for the narrowing test.
+/// The steps the header took to fit its width. The narrowing test reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Levels {
     /// 0 full, 1 no session id, 2 short done count, 3 command cut.
@@ -183,8 +185,8 @@ fn gauges_row(gauges: &[&Gauge], with_cells: bool, folded: &[bool]) -> Vec<Span<
     out
 }
 
-/// The order pools fold in: from the right, a pool with waiters never, cpu
-/// last.
+/// The order in which pools fold: from the right, with cpu last. A pool with
+/// waiters never folds.
 fn fold_order(gauges: &[&Gauge]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..gauges.len())
         .rev()
@@ -250,9 +252,9 @@ fn title_spans(t: &Title<'_>, level: u8, command_cols: Option<usize>) -> Vec<Spa
     out
 }
 
-/// Where a click on the tab row lands: the columns each tab label covers,
-/// in the row's own columns. At the narrowest level, where only the active
-/// tab is drawn as `‹ Name n ›`, the arrows stand for the tabs either side.
+/// Where a click on the tab row lands: the columns each tab label covers, in
+/// the row's own columns. The narrowest level draws only the active tab, as
+/// `‹ Name n ›`. The arrows there stand for the tabs on either side.
 pub type TabHits = Vec<(std::ops::Range<u16>, Tab)>;
 
 fn cols_of(r: std::ops::Range<usize>) -> std::ops::Range<u16> {
@@ -274,7 +276,8 @@ fn tabs_row(
     let approvals = counts.approvals > 0;
     let tab_text = |tab: Tab, named: bool| -> String {
         let n = counts.tab(tab);
-        // The Approvals tab's glyph flashes: the frame's, not the tab's.
+        // The glyph of the Approvals tab flashes, so it comes from the frame's
+        // counts and not from the tab.
         let glyph = match tab {
             Tab::Approvals if !counts.approval_glyph.is_empty() => Some(counts.approval_glyph),
             _ => tab.glyph(),
@@ -377,8 +380,8 @@ pub fn header_lines_hits(
     ([title_row, gauge_row, fit(tabs.0, cols), rule], lv, tabs.2)
 }
 
-/// The header's first two rows at `cols` columns: the title row and the
-/// row the gauges move down to. What the target and approval screens draw
+/// The header's first two rows at `cols` columns: the title row and the row
+/// that the gauges move down to. The target and approval screens draw these
 /// above their own tab row.
 pub fn header_top(title: &Title<'_>, gauges: &[&Gauge], cols: u16) -> ([Line<'static>; 2], Levels) {
     let cols = usize::from(cols);
@@ -386,9 +389,9 @@ pub fn header_top(title: &Title<'_>, gauges: &[&Gauge], cols: u16) -> ([Line<'st
     let inner = cols.saturating_sub(1);
     let mut lv = Levels::default();
 
-    // Title row: full with the gauges beside it while both fit. Each row
-    // is built once: the full title is level 0, and the cells row not
-    // drawn beside it is the gauge row's first try.
+    // Title row: full, with the gauges beside it while both fit. Each row is
+    // built once. The full title is also level 0. A cells row that does not
+    // fit beside the title is the first try for the gauge row.
     let full = title_spans(title, 0, None);
     let cells_row = gauges_row(gauges, true, &[]);
     let side = !gauges.is_empty()
@@ -409,7 +412,8 @@ pub fn header_top(title: &Title<'_>, gauges: &[&Gauge], cols: u16) -> ([Line<'st
         }
         if spans_width(&row) > inner {
             lv.title = 3;
-            // What the command may keep: the rest, with the clock whole.
+            // The command gets the columns that the rest of the title leaves.
+            // The clock is never cut.
             let rest = spans_width(&title_spans(title, 2, Some(0)));
             let room = inner.saturating_sub(rest + 3);
             row = title_spans(title, 2, Some(room));
@@ -469,8 +473,7 @@ mod tests {
         }
     }
 
-    /// The spec's four pools, in the gauges' fixed order; docker full with
-    /// one waiter.
+    /// Four pools in the gauges' fixed order. docker is full, with one waiter.
     fn pools() -> Vec<Gauge> {
         vec![
             gauge(hcore::capacity::CPU, Unit::Cpu, 11_000_000, 12_000_000, 0),
@@ -516,19 +519,22 @@ mod tests {
         }
     }
 
-    /// From 120 to 30 columns the header stays four rows that never wrap,
-    /// and each row gives way in the spec's order: the gauges move down
-    /// before the title sheds anything, lose their cells before they fold,
-    /// and fold a pool with waiters never; the tabs close their gaps, then
-    /// drop the inactive names, then show the active tab alone; the title
-    /// sheds the session, then the long done count, then cuts the command.
-    /// The clock is always there.
+    /// From 120 to 30 columns the header stays four rows that never wrap. Each
+    /// row gets shorter in a fixed order:
+    ///
+    /// - The gauges move down before the title loses anything. They lose
+    ///   their cells before they fold, and a pool with waiters never folds.
+    /// - The tabs close their gaps, then drop the inactive names, then show
+    ///   the active tab alone.
+    /// - The title drops the session, then the long done count, then cuts the
+    ///   command. The clock is always there.
     #[test]
     fn header_narrows_in_order() {
         let wide = format!("heph r build //{}", "x".repeat(150));
         let cjk = format!("heph r build //{}", "日本語".repeat(40));
         let all = pools();
-        // 3 pools: the waiter moves to sandbox so one is still never folded.
+        // Three pools leave docker out. sandbox gets the waiters instead, so
+        // that one pool still never folds.
         let mut three: Vec<Gauge> = all.iter().take(3).cloned().collect();
         if let Some(g) = three.get_mut(2) {
             g.waiting = 4;
@@ -567,7 +573,7 @@ mod tests {
                     assert_eq!(lv.title >= 2, title_row.contains("128/412"), "{at}");
                     assert_eq!(lv.title < 2, title_row.contains("128 / 412 done"), "{at}");
                     assert_eq!(lv.title == 3, !title_row.contains(command), "{at}");
-                    // The gauges leave the title row before it sheds anything.
+                    // The gauges leave the title row before it loses anything.
                     assert!(lv.title == 0 || lv.gauges_down || pools.is_empty(), "{at}");
 
                     // Gauges: down, then numbers only, then folded.
@@ -590,8 +596,8 @@ mod tests {
                         );
                     }
                     if lv.gauges == 2 && pools.len() > 1 {
-                        // cpu goes last: folded only once every other
-                        // foldable pool is.
+                        // cpu folds last, after every other pool that can
+                        // fold.
                         let others_shown = pools.iter().any(|g| {
                             g.pool != hcore::capacity::CPU
                                 && g.waiting == 0
@@ -625,9 +631,9 @@ mod tests {
         }
     }
 
-    /// A finished run's verdict is never what the title sheds: at every
-    /// width the header supports, and whatever the command, it is on the
-    /// title row whole, with the clock after it.
+    /// The title never drops a finished run's verdict. At every width the
+    /// header supports, and for any command, the verdict is whole on the title
+    /// row, with the clock after it.
     #[test]
     fn the_verdict_survives_every_width() {
         let wide = format!("heph r build //{}", "x".repeat(150));
@@ -657,8 +663,8 @@ mod tests {
         }
     }
 
-    /// What the sub-screens draw is the header's first two rows, narrowed
-    /// the same way at every width, whatever the tab row would have needed.
+    /// The sub-screens draw the header's first two rows. These narrow in the
+    /// same way at every width, whatever the tab row needs.
     #[test]
     fn header_top_is_the_headers_first_two_rows() {
         let wide = format!("heph r build //{}", "x".repeat(150));
@@ -685,11 +691,10 @@ mod tests {
         }
     }
 
-    /// The mockup's header: three pools sit beside the title, three
-    /// columns from it, down to 115 columns (the spec's "below 112" counts
-    /// no gap); a fourth moves them down even at 120.
+    /// Three pools sit beside the title, at least three columns from it, down
+    /// to a width of 115 columns. A fourth pool moves them down even at 120.
     #[test]
-    fn gauges_move_down_where_the_spec_says() {
+    fn gauges_move_down_when_they_do_not_fit_beside_the_title() {
         let all = pools();
         let three: Vec<&Gauge> = all.iter().take(3).collect();
         let four: Vec<&Gauge> = all.iter().collect();

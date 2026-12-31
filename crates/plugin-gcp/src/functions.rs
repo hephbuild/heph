@@ -1,11 +1,12 @@
-//! `heph.gcp.*`: the gcp plugin's BUILD functions (D3).
+//! `heph.gcp.*`: the gcp plugin's BUILD functions.
 //!
-//! Each expands to the `heph.auth.exec(...)` source an author would write by
-//! hand over the gcloud CLI, taken from a tool target the workspace declares
-//! (I3: heph runs the declared program, never a host `gcloud`). They hold
-//! gcloud's conventions, and nothing else: the argv, the field map, the
-//! ttl a missing expiry falls back to; and, for `token_env`, the file and variable gcloud and
-//! Terraform read an access token from. Pure: they read only their arguments.
+//! `access_token` expands to the `heph.auth.exec(...)` source an author would
+//! write by hand over the gcloud CLI. The CLI comes from a tool target the
+//! workspace declares: heph runs the declared program, never a host `gcloud`.
+//! The functions hold only the conventions of gcloud and Google's SDKs: the
+//! argv, the field map, the ttl used when the expiry is missing, the
+//! `external_account` document, and the file and variable gcloud and Terraform
+//! read an access token from. They are pure: they read only their arguments.
 
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
@@ -20,10 +21,11 @@ use std::collections::HashMap;
 const BIN: &str = "gcloud";
 
 /// A gcloud access token lives an hour. `config-helper` reports when the one
-/// it prints ends; this bounds it only if that report is missing, which it
-/// is when gcloud was itself handed a bare token (`auth/access_token_file`,
-/// `CLOUDSDK_AUTH_ACCESS_TOKEN`): gcloud cannot tell its age, and neither can
-/// heph, which counts this from its fetch.
+/// it prints ends, and this ttl bounds it only if that report is missing. It
+/// is missing when gcloud was itself given a bare token
+/// (`auth/access_token_file`, `CLOUDSDK_AUTH_ACCESS_TOKEN`). Neither gcloud
+/// nor heph can tell the age of such a token, so heph counts this ttl from its
+/// fetch.
 pub const ACCESS_TOKEN_TTL: &str = "45m";
 
 /// How long `config_helper = False`'s token is taken to live, counted from
@@ -31,28 +33,28 @@ pub const ACCESS_TOKEN_TTL: &str = "45m";
 /// expiry. A gcloud access token lives an hour, but `print-access-token`
 /// hands back gcloud's cached one, of any age, and refreshes it only in its
 /// last 5 minutes: a fresh token has 60 minutes left, an old one as few as
-/// 5. Overstating its life is the failure that breaks a build (heph presents
-/// a token the server already refuses, and refreshes it too late), while
-/// understating it costs another `gcloud` call. 5 minutes is the one guess
-/// gcloud's own refresh rule makes true for every token it hands back. heph
-/// then refreshes ahead about 2.5 minutes in (a 60 s skew margin and a
-/// quarter of the life), and each refresh gets a new token once the cached
-/// one enters its last 5 minutes.
+/// 5. A ttl that is too long breaks a build: heph presents a token the server
+/// already refuses, and refreshes it too late. One that is too short only
+/// costs another `gcloud` call. gcloud's refresh rule guarantees 5 minutes
+/// for every token it hands back, and no more. heph then refreshes ahead
+/// about 2.5 minutes in (a 60 s skew margin and a quarter of the life). Each
+/// refresh gets a new token once the cached one enters its last 5 minutes.
 pub const PRINT_ACCESS_TOKEN_TTL: &str = "5m";
 
-/// What `config-helper` is asked to leave on the token it prints. gcloud
-/// hands back its cached token until 5 minutes before it ends (285.0.0 on;
-/// before that, until it ends), and heph refreshes material up to 6.5
-/// minutes before its end (the 60 s skew margin, a lead of up to 5 minutes,
-/// up to 30 s of jitter). So without this a refresh ahead got the same token
-/// back, and a fresh acquisition could be a token with barely 5 minutes
-/// left, which lapses while its consumer waits for a sandbox or cpu.
-/// `--min-expiry` makes gcloud refresh a token with less than this left. At
-/// 15 minutes every token heph acquires has at least 15 minutes left: a
-/// refresh ahead always gets a new one, a consumer can wait about 14 minutes
-/// before it lapses, and gcloud still refreshes only once in each token's
-/// hour, not on every call. The AWS CLI keeps the same 15 minutes. gcloud
-/// takes at most `1h`; the flag is there since 205.0.0.
+/// Makes gcloud refresh a cached token that has less than 15 minutes left.
+///
+/// gcloud hands back its cached token until 5 minutes before it ends (until
+/// it ends, before gcloud 285.0.0). heph refreshes material up to 6.5 minutes
+/// before its end (the 60 s skew margin, a lead of up to 5 minutes, up to
+/// 30 s of jitter). Without this flag a refresh ahead can get the same token
+/// back. A fresh acquisition can also get a token with only 5 minutes left,
+/// which expires while its consumer waits for a sandbox or cpu.
+///
+/// With it, every token heph acquires has at least 15 minutes left. A refresh
+/// ahead always gets a new one, and a consumer can wait about 14 minutes
+/// before it expires. gcloud still refreshes only once in each token's hour,
+/// not on every call. The AWS CLI keeps the same 15 minutes. gcloud accepts at
+/// most `1h`, and has the flag since 205.0.0.
 const MIN_EXPIRY: &str = "--min-expiry=15m";
 
 /// Where `gcloud config config-helper --format=json` puts the token and its
@@ -188,13 +190,12 @@ fn workload_identity(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
 
 /// The `external_account` document `heph.gcp.workload_identity` writes.
 ///
-/// The file-sourced form, rather than the URL-sourced one Google's own Action
-/// writes: heph already holds the token and does not need to hand a caller a live
-/// minting endpoint plus its bearer token.
+/// This is the file-sourced form. Google's own Action writes the URL-sourced
+/// one, which gives the caller a live endpoint that mints tokens, and the bearer
+/// token for it. heph already holds the token, so it does not need that.
 ///
-/// Written out as a function with a test rather than inline, because it is the one
-/// expansion most likely to be wrong if hand-typed and the failure is a message
-/// from inside Google's SDK.
+/// It is a function with a test of its own because a mistake in the document
+/// shows only as an error from inside Google's SDK.
 fn external_account(audience: &str, impersonate: Option<&str>) -> String {
     let mut doc = serde_json::json!({
         "type": "external_account",
@@ -218,9 +219,9 @@ fn external_account(audience: &str, impersonate: Option<&str>) -> String {
 
 /// `heph.gcp.token_env()`: the access token as a file gcloud reads, and,
 /// by default, to Application Default Credentials through `<plugin>.adc`.
-/// The template part is rendered by the `auth` plugin and the kind check
-/// reads `${token}` off it: a bearer passes, an `id_token` or an `aws` key
-/// does not (I14).
+/// The `auth` plugin renders the template part. The kind check reads
+/// `${token}` from the template, so it accepts a bearer and refuses an
+/// `id_token` or an `aws` key.
 ///
 /// The file is rewritten before the token expires, for as long as the run
 /// lasts (refresh ahead, `docs/CREDENTIALS.md`): gcloud re-reads it, so a
@@ -229,17 +230,17 @@ fn external_account(audience: &str, impersonate: Option<&str>) -> String {
 /// `adc` (default true) adds a helper through `<plugin>.adc` (the configured
 /// plugin name's), and leaves `GOOGLE_OAUTH_ACCESS_TOKEN` out of the
 /// template (the helper presents it empty, with Terraform's other credential
-/// variables, `adc::TERRAFORM_ENV`): the google provider prefers that
-/// variable over Application Default Credentials, and it never renews, so
-/// with it set a long apply dies with the token although heph's token
-/// endpoint could have renewed it. The value depends only on the resolved
-/// flag, never on whether it was written, so `token_env()` and
+/// variables, `adc::TERRAFORM_ENV`). The google provider prefers that
+/// variable over Application Default Credentials, and it never renews. With
+/// it set, a long apply fails when the token expires, although heph's token
+/// endpoint could renew it. The value depends only on the resolved flag,
+/// never on whether it was written, so `token_env()` and
 /// `token_env(adc = True)` are one presentation with one resolution key.
 ///
-/// `adc = False` is the template alone, the token file and the variable (a
-/// snapshot, handed over once: Terraform keeps the token it started with),
-/// byte for byte the value `token_env()` was before ADC was its default, so
-/// its resolution key is that one's.
+/// `adc = False` is the template alone: the token file and the variable. The
+/// variable is a snapshot, so Terraform keeps the token it started with. The
+/// bytes of this value must not change, because the resolution key of existing
+/// credentials depends on them.
 fn token_env(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     // Filled with the declared default when not written.
     let adc = !matches!(args.named.get("adc"), Some(Value::Bool(false)));

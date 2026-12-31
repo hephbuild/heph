@@ -1,7 +1,8 @@
 //! An `attach` pattern: a Rust `regex` pattern matched against each line,
-//! with at most one capture group (the symbol). Validated by translating it to
-//! HIR, never by compiling it: compiling is the scan's (first use) and decode
-//! validation must stay cheap.
+//! with at most one capture group (the symbol). Validation translates it to
+//! HIR and never compiles it, because decoding a plugin's response validates
+//! every pattern and must stay cheap. The scan compiles a pattern on first
+//! use.
 
 use std::fmt;
 use std::sync::Arc;
@@ -58,9 +59,9 @@ fn source_shown(s: &str) -> String {
 }
 
 impl AttachPattern {
-    /// `source` translated to HIR with the bytes regex's configuration
-    /// (`utf8(false)`), so an unknown class (`\p{Bogus}`) is refused here
-    /// rather than at compile time, and its capture groups counted.
+    /// Translates `source` to HIR with the bytes regex's configuration
+    /// (`utf8(false)`) and counts its capture groups. The translation refuses
+    /// an unknown class (`\p{Bogus}`) here rather than at compile time.
     pub fn new(source: &str) -> Result<Self, InvalidAttachPattern> {
         let err = |rule| InvalidAttachPattern {
             pattern: source.to_owned(),
@@ -105,8 +106,8 @@ impl fmt::Debug for AttachPattern {
 mod tests {
     use super::*;
 
-    /// `pattern_invalid`, the declaration half: `\p{Bogus}` is refused by HIR
-    /// translation, which a parse alone would accept.
+    /// A declaration refuses a bad pattern. A parse alone would accept
+    /// `\p{Bogus}`; the translation to HIR refuses it.
     #[test]
     fn pattern_invalid() {
         for bad in [r"\p{Bogus}", "(", "a{2,1}", r"(?P<x>a)(b)"] {

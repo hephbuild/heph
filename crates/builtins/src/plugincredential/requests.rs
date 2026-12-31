@@ -4,16 +4,16 @@
 //!
 //! `$NAME` in a request template (an http `url`, a header value, a socket
 //! request's path and body) is a host variable, read through the context at
-//! acquire, never by the HTTP client: proxies are off, so no client reads the
-//! environment on its own. `$$` is a literal `$`; any other `$` is refused
-//! when the declaration is parsed. Material fetched with a `$NAME` carries a
-//! digest of the expanded request ([`Material::env_digest`]), so the host
-//! never persists it (D22).
+//! acquire. The HTTP client never reads the environment on its own, because
+//! proxies are off. `$$` is a literal `$`, and any other `$` is refused when the
+//! declaration is parsed. Material fetched with a `$NAME` carries a digest of
+//! the expanded request ([`Material::env_digest`]), and the host never persists
+//! such material.
 //!
 //! Redirects are not followed: a credential request goes only to the host the
-//! declaration names. The body is bounded ([`MAX_BODY`]), the request is
-//! bounded by the source's `timeout`, and no error quotes a header value, the
-//! expanded URL or the body: errors name the declared template.
+//! declaration names. [`MAX_BODY`] bounds the body, and the source's `timeout`
+//! bounds the request. Errors name the declared template. No error quotes a
+//! header value, the expanded URL or the body.
 
 use super::source::{Declared, Expires, SUN_PATH_MAX, SocketRequest, SourceDecl, SourceKind};
 use super::sources::{ExpiryAt, TextShape, expand_home, fill_in_ttl, material_from_text};
@@ -27,12 +27,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// The largest response body a source reads: a token response is a few
-/// kilobytes, and anything past this is not one.
+/// The largest response body a source reads, in bytes. A token response is a few
+/// kilobytes, so a larger body is not one.
 pub const MAX_BODY: u64 = 256 * 1024;
 
-/// How long `probe = "connect"` waits for a connection, well under the
-/// host's bound on any probe.
+/// How long `probe = "connect"` waits for a connection. It must stay well under
+/// the host's bound on any probe.
 pub const CONNECT_PROBE_BOUND: Duration = Duration::from_secs(5);
 
 /// Render `template`, calling `var` for each `$NAME`.
@@ -103,7 +103,7 @@ pub(crate) fn template_vars(decl: &SourceDecl) -> BTreeSet<String> {
         _ => Vec::new(),
     };
     for t in each {
-        // Checked at parse: a declaration that parsed renders.
+        // No error here: parse refuses a declaration with a malformed template.
         drop(vars_of(t, &mut out));
     }
     out
@@ -118,11 +118,11 @@ fn check_header_names(headers: &BTreeMap<String, String>, kind: &str) -> anyhow:
     Ok(())
 }
 
-/// Parse-time checks on an `http` source: the templates are well formed,
-/// the header names are names, and a URL that starts with a literal is
-/// http or https. One that starts with a `$NAME` (the whole endpoint comes
-/// from the host, as a CI provider's token URL can) is checked once
-/// expanded, at acquire (`Http::url`).
+/// Parse-time checks on an `http` source: the templates are well formed, the
+/// header names are valid, and a URL that starts with a literal is http or
+/// https. A URL that starts with a `$NAME` is checked at acquire, once expanded
+/// (`Http::url`): the whole endpoint can come from the host, as a CI provider's
+/// token URL does.
 pub(crate) fn check_http(url: &str, headers: &BTreeMap<String, String>) -> anyhow::Result<()> {
     let mut vars = BTreeSet::new();
     for t in templates(url, headers, None) {
@@ -167,8 +167,8 @@ pub(crate) fn check_socket(path: &str, request: &SocketRequest) -> anyhow::Resul
     check_header_names(&request.headers, "socket")
 }
 
-/// A request with every `$NAME` expanded, and the digest of it when one was
-/// read (D22).
+/// A request with every `$NAME` expanded. `env_digest` is the digest of the
+/// request, set only when it read at least one variable.
 struct Expanded {
     first: String,
     headers: Vec<(String, String)>,
@@ -176,8 +176,8 @@ struct Expanded {
     env_digest: Option<String>,
 }
 
-/// Expand a request's templates from the host environment. An unset
-/// variable is an error naming it, never its neighbours' values.
+/// Expand a request's templates from the host environment. An unset variable is
+/// an error that names it and never quotes the value of another variable.
 fn expand(
     ctx: &dyn SourceContext,
     target: &str,
@@ -219,8 +219,8 @@ fn unset_var(ctx: &dyn SourceContext, decl_vars: &BTreeSet<String>) -> Option<Pr
     (!unset.is_empty()).then(|| ProbeOutcome::skip(format!("{} unset", unset.join(", "))))
 }
 
-/// The error for a failed send: never the URL (it may carry an expanded
-/// variable), never a header.
+/// The error for a failed send. It never quotes a header or the URL, which may
+/// hold an expanded variable.
 fn send_error(e: reqwest::Error, what: &str, timeout: Duration) -> anyhow::Error {
     if e.is_timeout() {
         return anyhow::anyhow!(
@@ -231,8 +231,8 @@ fn send_error(e: reqwest::Error, what: &str, timeout: Duration) -> anyhow::Error
     anyhow::Error::new(e.without_url()).context(format!("{what} failed"))
 }
 
-/// Send one request and read its body, bounded. Blocking: run it off the
-/// async workers.
+/// Send one request and read its body, up to the bound. This blocks, so do not
+/// run it on an async worker.
 fn send(
     client: reqwest::blocking::ClientBuilder,
     method: reqwest::Method,
@@ -293,7 +293,8 @@ fn send(
     Ok(body)
 }
 
-/// Material from a response body, which no error quotes (D35, E8).
+/// Material from a response body. No error quotes the body, which holds the
+/// secret.
 fn material_from_body(
     what: &str,
     body: Vec<u8>,
@@ -319,15 +320,15 @@ fn config<T: for<'de> Deserialize<'de>>(kind: &str, v: &serde_json::Value) -> an
     serde_json::from_value(v.clone()).with_context(|| format!("read the `{kind}` source"))
 }
 
-/// A TCP connect to `url`'s host and port within `bound`: `None` when one
-/// is accepted, else why not. Names the declared template, never the
+/// A TCP connect to `url`'s host and port within `bound`: `None` when one is
+/// accepted, else the reason. The reason names the declared template, never the
 /// expanded URL.
 pub async fn connect_probe(url: &reqwest::Url, declared: &str, bound: Duration) -> Option<String> {
     use std::net::ToSocketAddrs as _;
     let Some(port) = url.port_or_known_default() else {
         return Some(format!("{declared} names no port"));
     };
-    // An IPv6 host is bracketed in a URL and bare to the resolver.
+    // An IPv6 host has brackets in a URL, and the resolver takes it without.
     let Some(host) = url
         .host_str()
         .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_string())
@@ -376,7 +377,7 @@ struct HttpConfig {
     headers: BTreeMap<String, String>,
     #[serde(default)]
     fields: FieldMap,
-    /// A path, or a JWT's `exp` (R-D11): the only source that reads one.
+    /// A path, or a JWT's `exp`. No other source kind reads a JWT.
     expires: Option<Expires>,
     #[serde(default)]
     probe: super::source::HttpProbe,
@@ -435,8 +436,9 @@ impl CredentialSource for Http {
         cfg.shape(kinds)?.yields()
     }
 
-    /// No request by default: the source applies where its `when` and its
-    /// variables say. `probe = "connect"` adds a bounded TCP connect.
+    /// The probe never sends a request. The source applies when its `when` holds
+    /// and its variables are set. `probe = "connect"` adds a bounded TCP
+    /// connect.
     async fn probe(
         &self,
         ctx: &dyn SourceContext,
@@ -559,8 +561,8 @@ impl CredentialSource for Socket {
         cfg.shape(kinds)?.yields()
     }
 
-    /// The socket exists, and each variable the request reads is set. No
-    /// connection.
+    /// Applies when the socket exists and each variable the request reads is
+    /// set. It opens no connection.
     async fn probe(
         &self,
         ctx: &dyn SourceContext,

@@ -1,10 +1,10 @@
 //! `entrypoint = True` on an `exec` or `bash` target, as `parse` sees it.
 //!
-//! An entrypoint is *invoked* in the caller's world rather than built: `heph
-//! run` builds its closure, then runs it through this driver's ordinary
-//! `run`/`run_shell` with the caller's cwd, environment, args and terminal
-//! carried in the request's generic `RunOptions`. Nothing in `run` asks whether
-//! a target is an entrypoint; only `parse` knows the word. It
+//! An entrypoint is *invoked* where the caller is, not built. `heph run` builds
+//! its closure, then runs it through this driver's ordinary `run`/`run_shell`.
+//! The request's generic `RunOptions` carry the caller's cwd, environment, args
+//! and terminal. Nothing in `run` asks whether a target is an entrypoint; only
+//! `parse` does. `parse`
 //!
 //! - validates the options only an entrypoint takes (`args`, `workdir`) and
 //!   refuses the ones that make no sense for it, naming the field, the target
@@ -35,9 +35,9 @@ pub enum Workdir {
     TreePackage,
 }
 
-/// What `entrypoint = True` adds to an exec def. Present only with the flag,
-/// so a def without it hashes and serializes as it always did; with it, all of
-/// it is hashed (R15).
+/// What `entrypoint = True` adds to an exec def, all of it hashed. Present only
+/// with the flag, so it changes neither the hash nor the serialized form of a
+/// def without it.
 #[derive(Clone, Debug, Hash, serde::Serialize)]
 pub struct EntrypointMode {
     /// Append the caller's arguments to the command.
@@ -78,8 +78,9 @@ use OnEntrypoint::{Only, Refused, SandboxOnly, Used};
 /// Decides every field of [`TargetSpec`], as `field "key" => decision`.
 ///
 /// The one place that does: a field added to the spec without a row here fails
-/// to compile, and so does a row for a field that is gone. The engine decides its own fields (`approval`, `transitive`,
-/// …) the same way, for every driver.
+/// to compile, and so does a row for a field that the spec does not have. The
+/// engine decides its own fields (`approval`, `transitive`, …) the same way, for
+/// every driver.
 ///
 /// The spec is rebuilt from the rows, not destructured: of a pattern inside a
 /// macro, the compiler does not say which field is missing.
@@ -106,7 +107,7 @@ on_entrypoint! {
     args "args" => Only,
     workdir "workdir" => Only,
     // A scratch mounts in the sandbox package dir, which is the working
-    // directory only in sandbox mode (E21).
+    // directory only in sandbox mode.
     scratch "scratch" => SandboxOnly(
         "a scratch is mounted in the sandbox package dir, which is the working directory only \
          with `workdir = \"sandbox\"`. Set that, or drop `scratch`",
@@ -197,13 +198,14 @@ pub(crate) fn refuse_fields(
 const CLOSURE_VARS: [&str; 3] = ["SRC", "TOOL", "OUT"];
 
 /// Refuse a `run` element that names a closure variable as shell syntax
-/// (`$SRC_x`, `${TOOL_x}`, `$OUT`) in an exec entrypoint's argv (R19). A
-/// sandboxed exec target has the same limitation, but its literal shows up as
-/// a failed build; an entrypoint hands it to a tool in the caller's world.
+/// (`$SRC_x`, `${TOOL_x}`, `$OUT`) in an exec entrypoint's argv. A sandboxed
+/// exec target has the same limitation, but there the literal text shows up as a
+/// failed build. An entrypoint would hand it to a tool that runs outside a
+/// sandbox, where the caller is.
 ///
 /// Matched: a `$`, an optional `{`, then `SRC`, `TOOL` or `OUT` ending the name
-/// or followed by `_` (so `$SRC` itself, the default group's variable, is
-/// refused too, while `$SRCDIR` is someone else's text).
+/// or followed by `_`. So `$SRC` itself, the default group's variable, is
+/// refused too, while `$SRCDIR` is not a closure variable.
 pub(crate) fn refuse_literal_closure_vars(
     run: &[hplugin::driver::Deferred<String>],
     addr: &str,
@@ -307,8 +309,8 @@ mod tests {
         ("entrypoint", Value::Bool(true))
     }
 
-    /// Every row of the refusal table, on exec and its bash twin: each error
-    /// names the field, the target and what to do (E16, R20).
+    /// Every refusal, on exec and on bash: each error names the field, the target
+    /// and what to do.
     #[tokio::test]
     async fn entrypoint_parse_refusals() {
         /// The extra config, and what the error must contain.
@@ -430,7 +432,7 @@ mod tests {
                     "sandbox",
                 ],
             ),
-            // The old spelling is gone, not an alias.
+            // `root` is not an alias of `tree_root`.
             (vec![flag(), ("workdir", s("root"))], &["workdir", "root"]),
             (vec![flag(), ("workdir", Value::Bool(true))], &["workdir"]),
             (vec![flag(), ("args", s("yes"))], &["args"]),
@@ -506,9 +508,8 @@ mod tests {
         assert_eq!(decided, keys);
     }
 
-    /// What an entrypoint does accept, on both drivers: credentials (E18),
-    /// `scratch` in sandbox mode (E21), every workdir, and `entrypoint = False`
-    /// as no flag at all.
+    /// What an entrypoint does accept, on both drivers: credentials, `scratch` in
+    /// sandbox mode, every workdir, and `entrypoint = False` as no flag at all.
     #[tokio::test]
     async fn entrypoint_parse_accepts() -> anyhow::Result<()> {
         let rows: Vec<Vec<(&str, Value)>> = vec![
@@ -546,9 +547,9 @@ mod tests {
         Ok(())
     }
 
-    /// R19 on an exec entrypoint: a closure variable written as shell syntax
-    /// is refused with what to do instead; bash, which expands it, and a
-    /// non-entrypoint exec target are untouched.
+    /// On an exec entrypoint, a closure variable written as shell syntax is
+    /// refused with what to do instead. It is accepted on bash, which expands it,
+    /// and on an exec target that is not an entrypoint.
     #[tokio::test]
     async fn entrypoint_exec_refuses_literal_closure_vars() -> anyhow::Result<()> {
         let run = |w: &str| ("run", Value::List(vec![s("go"), s(w)]));
@@ -568,7 +569,7 @@ mod tests {
     }
 
     /// `parse` reports the engine attribute with `accepts_args` and `workdir`,
-    /// and forces the cache off; a flag-off target leaves it `None` (E4).
+    /// and forces the cache off. A target without the flag leaves it `None`.
     #[tokio::test]
     async fn entrypoint_sets_target_def_attribute() -> anyhow::Result<()> {
         for driver_name in ["exec", "bash"] {
@@ -628,8 +629,8 @@ mod tests {
         Ok(())
     }
 
-    /// R29: an entrypoint's transitive tools are linked from the shared stage,
-    /// exactly as a build's are.
+    /// An entrypoint's transitive tools are linked from the shared stage, exactly
+    /// as a build's are.
     #[tokio::test]
     async fn entrypoint_tools_are_linked_like_a_build() -> anyhow::Result<()> {
         use hplugin::driver::ApplyTransitiveRequest;
@@ -675,7 +676,7 @@ mod tests {
         Ok(())
     }
 
-    /// R19's adversarial rows. `None` means the element is accepted.
+    /// `None` means the element is accepted.
     #[test]
     fn literal_closure_var_rows() {
         let rows: &[(&str, Option<&str>)] = &[

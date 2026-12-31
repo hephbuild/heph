@@ -4,15 +4,16 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! What plugin-go attaches to a package's tests, end to end (spec example 1):
-//! the `doc` and file list on the cached `test` / `xtest`, the four
-//! entrypoint families per test binary, what running one does, and the
-//! generated testmain's no-match exit (D16) that keeps a stale button from
-//! reading as a pass.
+//! What plugin-go attaches to a package's tests, end to end:
+//! - the `doc` and file list on the cached `test` / `xtest`;
+//! - the four entrypoint families of each test binary, and what running one
+//!   does;
+//! - the check in the generated testmain, which fails a run whose filter
+//!   matches nothing. Without it, an editor button for a deleted test passes.
 //!
-//! An entrypoint runs on the caller's own fds, so the fixture's tests record
-//! what ran to a file in the directory `$HEPH_TEST_OUT` names
-//! (`testdata/attached`).
+//! An entrypoint runs on the caller's own fds. So the tests of the fixture
+//! (`testdata/attached`) record what ran in a file, in the directory that
+//! `$HEPH_TEST_OUT` names.
 
 mod common;
 
@@ -51,11 +52,12 @@ const FAMILIES: [&str; 8] = [
     "xbench_run",
 ];
 
-/// The pattern every test family's attach entry carries, spelled again here
-/// so a change to plugin-go's is a visible change to this test.
+/// The pattern in the attach entry of every test family. It is a copy, so a
+/// change to plugin-go's pattern must also change this test.
 const GO_TEST: &str = r"^func ((?:Test|Fuzz)(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.[TF]\)";
 
-/// The pattern the bench families' attach entry carries (D23).
+/// The pattern in the attach entry of the bench families, copied like
+/// [`GO_TEST`].
 const GO_BENCH: &str = r"^func (Benchmark(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.B\)";
 
 /// Whether `family` is a bench family, `bench_run` / `xbench_run`.
@@ -79,7 +81,7 @@ fn addr(pkg: &str, name: &str, args: &[(&str, &str)]) -> Addr {
 }
 
 /// `deps` with each `bin` address moved into the variant's debug tree
-/// (`debug=1`): what a debug family runs in place of `:test`'s binary.
+/// (`debug=1`). A debug family runs that binary instead of `:test`'s.
 fn in_debug_tree(deps: &Value) -> anyhow::Result<Value> {
     let Value::Map(deps) = deps else {
         anyhow::bail!("deps is not a map: {deps:?}");
@@ -291,10 +293,10 @@ fn out_dir(tmp: &Path, name: &str) -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
-// Example 1, "What plugin-go declares": the cached runners gain a doc and
-// their binary's test files; each binary gets three families that copy its
-// runner's deps and env but the pass lists (E3); a package under a runner
-// gets none; a user target of a family's name wins.
+// The cached `test` / `xtest` have a doc and the test files of their binary.
+// Each binary gets four families, which copy the deps and env of its cached
+// target but not `pass_env` and `runtime_pass_env`. A package whose tests run
+// under a runner gets no family. A user target with a family's name wins.
 #[tokio::test]
 async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
     require_go!();
@@ -305,8 +307,8 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
         dir.path().join("pre").join("BUILD"),
         r#"provider_state(provider = "go", test = {"runner": "//:runner"})"#,
     )?;
-    // The debug families' shape with delve configured; nothing here builds
-    // it. Unset is `go_debug_without_dlv_resolves_and_fails_to_run`.
+    // Delve is configured here, but nothing builds it.
+    // `go_debug_without_dlv_resolves_and_fails_to_run` covers the unset option.
     let ws = make_workspace_with_dlv(dir)?;
 
     let addrs = listed(&ws).await?;
@@ -339,7 +341,8 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
 
     for family in FAMILIES {
         let ci = must_resolve(&ws, &host("two", runner_of(family))).await?;
-        // Not vacuous: `:test` has what the entrypoints must drop.
+        // `:test` must have what the entrypoints drop. Otherwise the checks
+        // below would prove nothing.
         assert!(ci.config.contains_key("pass_env"), "{:?}", ci.config);
         assert!(
             ci.config.contains_key("runtime_pass_env"),
@@ -458,8 +461,8 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
         assert_eq!(binds, [(param, bind)], "{family}");
     }
 
-    // Under a runner: the cached runner keeps its doc and files, and no
-    // family resolves (example 8).
+    // Under a runner, the cached `test` keeps its files, and no family
+    // resolves.
     let test = must_resolve(&ws, &host("pre", "test")).await?;
     assert_eq!(
         test.config.get("runner"),
@@ -473,13 +476,13 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
         );
     }
 
-    // A user target of a family's name wins: the buildfile provider is asked
-    // first and answers the name under any args, so the bare `test_run` is
-    // the user's. Go's listings of it under its variant args name a target
-    // that refuses them (the user's declares no params, the buildfile
-    // provider no address args): selections skip them as unresolvable, a
-    // named one fails, and `heph validate` reports each. The other families
-    // stay plugin-go's.
+    // A user target with a family's name wins. The engine asks the buildfile
+    // provider first, and it answers the name under any args, so the bare
+    // `test_run` is the user's. Go also lists `test_run` with variant args,
+    // which the user's target refuses: it declares no params, and the
+    // buildfile provider declares no address args. A selection skips such a
+    // listing, a run that names it fails, and `heph validate` reports each one.
+    // The other families stay plugin-go's.
     let dir = fixture("attached")?;
     let build = dir.path().join("two").join("BUILD");
     let mut content = std::fs::read_to_string(&build)?;
@@ -574,11 +577,11 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
     Ok(())
 }
 
-// `test_run` runs the one test its address names, anchored (TestA, not
-// TestAB); `test_file` runs the alternation. Under `pre_run` the value
-// reaches the binary from the environment, one argv element whatever it
-// holds: no shell reads it, so a quote and a command substitution are inert,
-// and the binary's no-match exit (D16) is what fails the run.
+// `test_run` runs only the test that its address names: TestA, not TestAB.
+// `test_file` runs each test of its alternation. Under `pre_run`, the value
+// reaches the binary through the environment and is always one argv element.
+// No shell evaluates it, so a quote or a command substitution has no effect.
+// Such a run fails because the binary finds no test that matches.
 #[tokio::test]
 async fn plugin_go_test_run_runs_one_test() -> anyhow::Result<()> {
     require_go!();
@@ -666,17 +669,17 @@ async fn plugin_go_test_run_runs_one_test() -> anyhow::Result<()> {
     Ok(())
 }
 
-// D16: `-test.run` is checked whenever it is given and is not `^$`, whatever
-// `-test.bench` the caller adds after `--`; `-test.bench` is checked only in
-// bench mode, with `-test.run ^$`.
+// The testmain checks that `-test.run` matches a test whenever it is given and
+// is not `^$`, even when the caller adds a `-test.bench` after `--`. It checks
+// `-test.bench` only in bench mode, which is `-test.run ^$`.
 #[tokio::test]
 async fn plugin_go_test_run_checks_its_filter_beside_a_bench_flag() -> anyhow::Result<()> {
     require_go!();
     let ws = make_workspace(fixture("attached")?)?;
     let tmp = tempfile::tempdir().context("tempdir for the outputs")?;
 
-    // A test that is gone fails, though `-test.bench .` matches a benchmark:
-    // the benchmarks run, no test does, and the run fails.
+    // The named test does not exist, and `-test.bench .` matches a benchmark.
+    // The benchmarks run, no test does, and the run fails.
     let out = out_dir(tmp.path(), "gone")?;
     let exit = invoke_args(
         &ws,
@@ -706,7 +709,8 @@ async fn plugin_go_test_run_checks_its_filter_beside_a_bench_flag() -> anyhow::R
     assert_eq!(exit, Exit::Code(0), "{stderr}");
     assert!(!stderr.contains("heph:"), "{stderr}");
 
-    // ... and a test that is gone there names `-test.run`, not `-test.bench`.
+    // When the test does not exist either, the message names `-test.run`, not
+    // `-test.bench`.
     let out = out_dir(tmp.path(), "benchless_gone")?;
     let exit = invoke_args(
         &ws,
@@ -725,8 +729,8 @@ async fn plugin_go_test_run_checks_its_filter_beside_a_bench_flag() -> anyhow::R
         "{stderr}"
     );
 
-    // Bench mode on a binary with no benchmark fails: the last `-test.run`
-    // wins, so `^$` turns the check over to `-test.bench`.
+    // Bench mode on a binary with no benchmark fails. The last `-test.run`
+    // wins, so with `^$` the check applies to `-test.bench`.
     let out = out_dir(tmp.path(), "benchless_bench")?;
     let exit = invoke_args(
         &ws,
@@ -778,13 +782,14 @@ fn two_test_line(name: &str) -> anyhow::Result<u32> {
     Ok(u32::try_from(at + 1)?)
 }
 
-// D23. `bench_run` runs the one benchmark its address names, anchored
-// (BenchmarkA, not BenchmarkAB), and no test: `-test.run ^$` selects none,
-// and in that bench mode D16's no-match guard checks `-test.bench` against
-// the benchmarks, so a benchmark that is gone fails the run. `xbench_run` does
-// the same over the external test package. In the editor, a Benchmark line
-// gets a `bench_run` row, which `heph inspect file` prints and codeLens shows
-// (the same row, I8), and no `test_run` row; a Test line gets no `bench_run`.
+// `bench_run` runs only the benchmark that its address names: BenchmarkA, not
+// BenchmarkAB. It runs no test, because `-test.run ^$` selects none. In that
+// mode the testmain checks `-test.bench` against the benchmarks, so naming a
+// benchmark that does not exist fails the run. `xbench_run` does the same for
+// the external test package.
+//
+// A Benchmark line gets a `bench_run` row and no `test_run` row. A Test line
+// gets no `bench_run` row. `heph inspect file` and codeLens show the same row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plugin_go_bench_run_runs_one_benchmark() -> anyhow::Result<()> {
     use heph::engine::{EngineLsp, FileView};
@@ -822,9 +827,9 @@ async fn plugin_go_bench_run_runs_one_benchmark() -> anyhow::Result<()> {
     assert_eq!(exit, Exit::Code(0));
     assert_eq!(ran_once(&out), ["BenchmarkX"]);
 
-    // A benchmark that is gone fails the run (D16) instead of running
-    // nothing and passing, beside benchmarks that exist (`two`) and in the
-    // package whose `pre_run` keeps the binary's stderr (`pre`).
+    // Naming a benchmark that does not exist fails the run. Without the check,
+    // the run would do nothing and pass. `two` has other benchmarks; `pre` has
+    // a `pre_run`, which keeps the binary's stderr.
     let out = out_dir(tmp.path(), "bench_gone")?;
     let exit = invoke(
         &ws,
@@ -847,7 +852,8 @@ async fn plugin_go_bench_run_runs_one_benchmark() -> anyhow::Result<()> {
             "bench_run",
             &[("bench", "BenchmarkGone"), ("v", "host")],
         ),
-        // `pre_run` runs under `set -u`: set, but empty, so nothing wraps.
+        // `pre_run` runs under `set -u`, so the variable must be set. It is
+        // empty, so nothing wraps the binary.
         &[(TEST_OUT, &out), ("HEPH_TEST_WRAP", Path::new(""))],
     )
     .await?;
@@ -902,9 +908,9 @@ async fn plugin_go_bench_run_runs_one_benchmark() -> anyhow::Result<()> {
         .iter()
         .map(|r| (r.at.line(), r.addr.format()))
         .collect();
-    // Every variant the host declares gets its own row (Linux CI lists
-    // `linux_amd64`, `linux_amd64_pie`, … beside `host`); the runs above
-    // use `host`, so the rows are read for it.
+    // Every variant that the host declares gets its own row: Linux CI lists
+    // `linux_amd64`, `linux_amd64_pie`, … beside `host`. The runs above use
+    // `host`, so the test reads only its rows.
     let host = |a: &Addr| a.args.get("v").map(String::as_str) == Some("host");
     let at = |line: u32| -> Vec<&Addr> {
         found
@@ -943,8 +949,8 @@ async fn plugin_go_bench_run_runs_one_benchmark() -> anyhow::Result<()> {
     assert!(names.contains("test_run"), "{shown:#?}");
     assert!(!names.contains("bench_run"), "{shown:#?}");
 
-    // codeLens: the editor reads the same resolver, and a lens is its row at
-    // its line, titled by the row's title, its argument the row's JSON.
+    // codeLens uses the same resolver. A lens is a row at the row's line. It
+    // has the row's title, and its argument is the row's JSON.
     let cli = serde_json::to_value(FileView::from(&found))?;
     let lsp = EngineLsp::new(Arc::clone(&ws.engine));
     let answer = tokio::task::spawn_blocking(move || {
@@ -996,7 +1002,7 @@ impl Drop for RestoreMode {
     }
 }
 
-/// What a resolved spec says, comparable: driver, config, labels and meta.
+/// The driver, config, labels and meta of a resolved spec, for comparison.
 type Resolved = (
     String,
     BTreeMap<String, Value>,
@@ -1026,14 +1032,14 @@ fn bound(family: &str) -> Addr {
     addr("two", family, &[(param, value), ("v", "host")])
 }
 
-// I5: `get` of a bound family opens no `_test.go`. The test name comes from
-// the address and the files from `go list`, which runs as the `_golist`
-// target. Once a request has resolved that, the package's test files are made
-// unreadable to this process (the provider runs in it), and in that request
-// every family still resolves and parses, to exactly what it resolved to
-// while they were readable: nothing the provider returns came from them, and
-// any open of one would have failed. `_golist` is not resolved again in that
-// request, which is the "may run as a target" half of the row.
+// `get` of a bound family opens no `_test.go`. The test name comes from the
+// address. The files come from `go list`, which runs as the `_golist` target
+// and may read them.
+//
+// One request resolves `_golist` first and does not resolve it again. The test
+// then makes the package's test files unreadable to this process, in which the
+// provider runs. In the same request, every family must still resolve and
+// parse, to the same result as when the files were readable.
 #[tokio::test]
 async fn plugin_go_get_opens_no_test_file() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1106,8 +1112,9 @@ fn extract_test_binary(result: &heph::engine::EResult, dir: &Path) -> anyhow::Re
                 let mut buf = Vec::new();
                 data.read_to_end(&mut buf)?;
                 let dest = dir.join("two.test");
-                // Written by hand, so it needs the same writable-fd barrier
-                // `unpack` gives the rest of the tree (ETXTBSY otherwise).
+                // `unpack` does not write this file, so it needs the same
+                // protection against an open writable fd that `unpack` gives.
+                // Without it, running the file can fail with ETXTBSY.
                 hcore::fsutil::write_executable(&dest, &buf)?;
                 return Ok(dest);
             }
@@ -1134,7 +1141,7 @@ fn run(bin: &Path, args: &[&str]) -> anyhow::Result<Outcome> {
     })
 }
 
-/// What the guard says when `-test.run` `pattern` matches no test in `two`.
+/// The testmain's message when `-test.run` `pattern` matches no test in `two`.
 fn no_match(pattern: &str) -> String {
     format!(
         "heph: -test.run \"{pattern}\" matched no test in example.com/attached/two; \
@@ -1142,7 +1149,7 @@ fn no_match(pattern: &str) -> String {
     )
 }
 
-/// What the guard says when `-test.bench` `pattern` matches no benchmark in
+/// The testmain's message when `-test.bench` `pattern` matches no benchmark in
 /// `two`.
 fn no_bench_match(pattern: &str) -> String {
     format!(
@@ -1261,8 +1268,8 @@ async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
         &["-test.run="],
         // `-test.run ^$` alone selects no test on purpose, and is not checked.
         &["-test.run", "^$"],
-        // The benchmark idiom selects no test on purpose: in bench mode the
-        // check is the benchmark's, not the test's.
+        // Bench mode selects no test on purpose, so only `-test.bench` is
+        // checked.
         &[
             "-test.run",
             "^$",
@@ -1297,8 +1304,8 @@ async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
             "-test.benchtime",
             "1x",
         ],
-        // Outside bench mode `-test.run` is what is checked, and it matches:
-        // a `-test.bench` that matches nothing is not checked.
+        // Outside bench mode only `-test.run` is checked. A `-test.bench` that
+        // matches nothing passes.
         &["-test.run", "^TestA$", "-test.bench", "^BenchmarkGone$"],
         &["-test.bench=BenchmarkGone"],
         // An empty `-test.bench` runs no benchmark and is not checked.
@@ -1307,10 +1314,10 @@ async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
         &["-test.list", ".", "-test.run", "^TestGone$"],
         // Flags end at `--`: what follows is not a filter.
         &["-test.run", "^TestA$", "--", "-test.run", "^TestGone$"],
-        // ... and at the first argument that is not a flag.
+        // Flags also end at the first argument that is not a flag.
         &["-test.run", "^TestA$", "positional", "-test.run=^TestGone$"],
-        // A `-test.skip` is not checked: one that skips every test the filter
-        // matched leaves nothing run, and the filter is not stale.
+        // `-test.skip` is not checked. When it skips every test that the filter
+        // matched, nothing runs, but the filter still names real tests.
         &["-test.run", "^TestA$", "-test.skip", "^TestA$"],
         &["-test.run", "^TestA$|^TestB$", "-test.skip", "TestA|TestB"],
     ] {
@@ -1319,7 +1326,7 @@ async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
         assert!(!out.stderr.contains("heph:"), "{args:?}: {}", out.stderr);
     }
 
-    // A pattern that does not compile is left to testing to report.
+    // Go's `testing` reports a pattern that does not compile.
     let out = run(&bin, &["-test.run", "["])?;
     assert_ne!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
     assert!(!out.stderr.contains("heph:"), "{}", out.stderr);
@@ -1349,10 +1356,10 @@ async fn test_binary(ws: &htestkit::Workspace, addr: &str, dir: &Path) -> anyhow
     extract_test_binary(&result, dir)
 }
 
-// D16 with a `TestMain`: the check runs once it returns, on the code `m.Run()`
-// left. One that calls `os.Exit(m.Run())` itself exits before the check, so
-// its package keeps Go's behaviour, and a filter that matches nothing passes:
-// the gap the user accepted, pinned here so a change to it is deliberate.
+// With a `TestMain`, the no-match check runs after it returns, on the exit code
+// that `m.Run()` left. A `TestMain` that calls `os.Exit(m.Run())` itself exits
+// before the check. Its package then behaves as in Go: a filter that matches
+// nothing passes. That is a known limit, and this test records it.
 #[tokio::test]
 async fn plugin_go_testmain_checks_after_a_test_main_returns() -> anyhow::Result<()> {
     require_go!();
@@ -1405,9 +1412,9 @@ async fn plugin_go_testmain_checks_after_a_test_main_returns() -> anyhow::Result
     Ok(())
 }
 
-// D16's marks are written by tests that run in parallel and read once the
-// run is over: under the race detector, neither is a race, whether the filter
-// matches (exit 0) or not (exit 1, the check's message and no race report).
+// Tests that run in parallel write the marks of the no-match check, and the
+// testmain reads them after the run. The race detector must report neither,
+// whether the filter matches (exit 0) or not (exit 1 and the check's message).
 #[tokio::test]
 async fn plugin_go_testmain_marks_are_race_free() -> anyhow::Result<()> {
     require_go!();
@@ -1456,8 +1463,8 @@ async fn plugin_go_testmain_marks_are_race_free() -> anyhow::Result<()> {
 
 // ---- test_debug and delve ----
 
-/// The fixture's delve, as the go plugin's `dlv` option names it: the host's
-/// (devenv's), through a `hostbin`-shaped shim.
+/// The fixture's delve, as the go plugin's `dlv` option names it. It is a shim
+/// like `hostbin`'s, which runs the `dlv` that devenv puts on `PATH`.
 const DLV: &str = HOST_DLV;
 
 /// The `attached` fixture with the go plugin's `dlv` option set to [`DLV`].
@@ -1465,8 +1472,8 @@ fn dlv_workspace() -> anyhow::Result<htestkit::Workspace> {
     make_workspace_with_dlv(fixture("attached")?)
 }
 
-/// Builds `target` and drops its result: the cold Go build a delve session
-/// needs, done before its clock starts so its timeout times the session.
+/// Builds `target` and drops its result. A delve session needs this cold Go
+/// build. Doing it first keeps it out of the session's timeout.
 async fn prebuild(ws: &htestkit::Workspace, target: &Addr) -> anyhow::Result<()> {
     let rs = ws.engine.new_state();
     drop(
@@ -1519,8 +1526,8 @@ fn run_text(v: Option<&Value>) -> String {
     }
 }
 
-/// The addrs whose result the events in `rx` started, and the cache outcomes
-/// they reported.
+/// From the events in `rx`: the address of every result that started, and the
+/// cache outcomes.
 fn drain_events(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<BuildEvent>,
 ) -> (Vec<String>, Vec<(String, hcore::events::CacheOutcomeKind)>) {
@@ -1590,20 +1597,21 @@ async fn dlv_call(
 /// The fixture's dependency `calc`, whose `Sum` the debug session steps into.
 const CALC_GO: &str = include_str!("../testdata/attached/calc/calc.go");
 
-/// What a frame's function says delve read about its optimization: `true`
-/// when its compile unit was not built with `-N -l`.
+/// Whether delve reports the function of `frame` as optimized. It does when the
+/// function's compile unit was not built with `-N -l`.
 fn frame_optimized(frame: &serde_json::Value) -> Option<bool> {
     frame
         .pointer("/function/optimized")
         .and_then(serde_json::Value::as_bool)
 }
 
-/// From the test function's stop on `goroutine`, break inside a dependency
-/// package and read it as someone stepping into it would: `calc.Sum`, which
-/// an optimized build inlines and whose local `total` it does not keep. The
-/// debug tree's binary stops there with `total` readable as `2`, and neither
-/// that frame nor the standard library's `testing.tRunner` below it is
-/// optimized: every package of the tree was compiled with `-N -l`.
+/// With `goroutine` stopped in the test function, breaks inside a dependency
+/// package, in `calc.Sum`. An optimized build inlines `calc.Sum` and does not
+/// keep its local `total`.
+///
+/// The debug tree's binary must stop there, with `total` readable as `2`.
+/// Neither that frame nor the standard library's `testing.tRunner` below it may
+/// be optimized, because the debug tree compiles every package with `-N -l`.
 async fn dlv_dependency_frame(
     conn: &mut tokio::io::BufStream<tokio::net::TcpStream>,
     goroutine: i64,
@@ -1702,10 +1710,12 @@ async fn dlv_dependency_frame(
     Ok(())
 }
 
-/// A connection to the headless delve on `port`, retried until it accepts:
-/// delve is built first, and delve may be probed (ED21), so connecting is
-/// the readiness check. The caller bounds the wait, and races it against the
-/// run, which ending first means delve never listened.
+/// A connection to the headless delve on `port`, retried until delve accepts
+/// it. The run builds delve first, so the port opens late. A probe does not
+/// disturb delve, so connecting is the readiness check.
+///
+/// The caller limits the wait and also watches the run. If the run ends first,
+/// delve never listened.
 async fn dlv_connect(port: u16) -> tokio::io::BufStream<tokio::net::TcpStream> {
     loop {
         match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
@@ -1718,19 +1728,21 @@ async fn dlv_connect(port: u16) -> tokio::io::BufStream<tokio::net::TcpStream> {
 /// The fixture's `two` test file, whose `TestA` the breakpoint test stops in.
 const TWO_TEST_GO: &str = include_str!("../testdata/attached/two/two_test.go");
 
-/// Attach to the headless delve on `port` as an editor opened on `ws_root`
-/// would, with the `relative` source-map entry (`""` to the workspace root,
-/// EP9) as a substitute-path rule, and break on `rel:line` by its absolute
-/// path under `ws_root`: what the editor knows the file as. Continues to the
-/// breakpoint, which must be hit at that file and line, then runs the test
-/// process to its exit and detaches. Returns the process's exit status.
+/// Attaches to the headless delve on `port` as an editor opened on `ws_root`
+/// does. The `relative` source-map entry, `""` to the workspace root, becomes a
+/// substitute-path rule. The breakpoint on `rel:line` uses the absolute path
+/// under `ws_root`, because that is the path the editor knows.
 ///
-/// delve's JSON-RPC server applies the rule itself: `CreateBreakpoint` takes
+/// Continues to the breakpoint, which must be hit at that file and line. Then
+/// runs the test process to its exit and detaches. Returns the process's exit
+/// status.
+///
+/// delve's JSON-RPC server applies the rule itself. `CreateBreakpoint` takes
 /// `SubstitutePathRules`, pairs of (prefix in the binary, prefix on the
-/// client), the same direction as the terminal's `config substitute-path`.
-/// An empty first prefix matches every relative path the binary names, which
-/// is what `-trimpath=<sandbox ws>` leaves. So the client sends the editor's
-/// path and the rule, and translates nothing itself.
+/// client), in the same direction as the terminal's `config substitute-path`.
+/// An empty first prefix matches every relative path that the binary names, and
+/// `-trimpath=<sandbox ws>` leaves only relative paths for workspace files. So
+/// the client sends the editor's path and the rule, and translates nothing.
 async fn dlv_breakpoint_session(
     port: u16,
     ws_root: &Path,
@@ -1741,10 +1753,11 @@ async fn dlv_breakpoint_session(
     let abs = ws_root.join(rel);
     let abs = abs.to_str().context("the workspace path is not UTF-8")?;
     let loc = format!("{abs}:{line}");
-    // Not vacuous: without the rule, delve cannot find the editor's absolute
-    // path, because the binary names the file relative to the workspace.
-    // delve then refuses the breakpoint or keeps it pending: no address, no
-    // file. A pending one is cleared, so it cannot be what is hit below.
+    // First prove that the rule is needed. Without it, delve cannot find the
+    // editor's absolute path, because the binary names the file relative to the
+    // workspace. delve then refuses the breakpoint, or keeps it pending with no
+    // address and no file. The test clears a pending one, so that the hit below
+    // can only come from the second breakpoint.
     match dlv_call(
         &mut conn,
         1,
@@ -1793,7 +1806,7 @@ async fn dlv_breakpoint_session(
         }),
     )
     .await
-    .context("delve refused the empty-prefix substitute-path rule (EO7)")?;
+    .context("delve refused the empty-prefix substitute-path rule")?;
     let bp_id = bp
         .pointer("/Breakpoint/id")
         .and_then(serde_json::Value::as_i64)
@@ -1858,21 +1871,21 @@ async fn dlv_breakpoint_session(
     Ok(status)
 }
 
-/// Attach to the headless delve on `port` as an editor would, once it
-/// listens: break on the test function `func` (`<import path>.<name>`),
-/// continue to it, check the stack trace has it on top with its source line,
-/// continue the test process until it exits, then detach, which ends delve.
+/// Attaches to the headless delve on `port` as an editor does, once it listens.
+/// Breaks on the test function `func` (`<import path>.<name>`), continues to it,
+/// and checks that the stack trace has it on top with its source line. Then
+/// continues the test process until it exits, and detaches, which ends delve.
 /// Returns the process's exit status.
 async fn dlv_session(port: u16, func: &str) -> anyhow::Result<i64> {
     let mut conn = dlv_connect(port).await;
-    // Not vacuous: delve answers, and holds the process at its entry.
+    // delve must answer, and hold the process at its entry.
     let state = dlv_call(&mut conn, 1, "RPCServer.State", serde_json::json!({})).await?;
     anyhow::ensure!(
         state.pointer("/State/exited") != Some(&serde_json::Value::Bool(true)),
         "the test process exited before anyone continued it: {state}"
     );
-    // A breakpoint on the test function, hit: delve can read the binary's
-    // symbols and stop the process, which is what attaching is for.
+    // A hit on the test function proves that delve can read the binary's
+    // symbols and stop the process.
     let bp = dlv_call(
         &mut conn,
         2,
@@ -1948,7 +1961,7 @@ async fn dlv_session(port: u16, func: &str) -> anyhow::Result<i64> {
         .and_then(serde_json::Value::as_i64)
         .with_context(|| format!("no exit status in {state}"))?;
     // The server stops on detach and may close the connection before it
-    // replies; what matters is that delve exits, which the invoke reports.
+    // replies, so the reply is ignored. The invoke reports that delve exits.
     let _detached = dlv_call(
         &mut conn,
         11,
@@ -1959,10 +1972,11 @@ async fn dlv_session(port: u16, func: &str) -> anyhow::Result<i64> {
     Ok(status)
 }
 
-/// Why delve cannot debug on this Mac, if it cannot: it attaches through
-/// Xcode's `debugserver`, which waits for an authorization prompt when
-/// developer mode is off, and is absent without the Command Line Tools or
-/// Xcode. A failure to ask `DevToolsSecurity` counts as authorized.
+/// The reason why delve cannot debug on this Mac, or `None` if it can. delve
+/// attaches through Xcode's `debugserver`. That waits for an authorization
+/// prompt when developer mode is off, and is absent without the Command Line
+/// Tools or Xcode. If `DevToolsSecurity` cannot be asked, the Mac counts as
+/// authorized.
 #[cfg(target_os = "macos")]
 fn debugserver_unusable() -> Option<String> {
     let disabled = std::process::Command::new("DevToolsSecurity")
@@ -1980,10 +1994,10 @@ fn debugserver_unusable() -> Option<String> {
                 .to_string(),
         );
     }
-    // Where the debug entrypoint's launcher looks: the developer directory
-    // `xcode-select` selects with `DEVELOPER_DIR` removed (a devenv shell
-    // points it at nix's SDK, which has no debugserver), then the Command
-    // Line Tools.
+    // The debug entrypoint's launcher looks in the same places: the developer
+    // directory that `xcode-select` selects, then the Command Line Tools.
+    // `DEVELOPER_DIR` is removed first, because a devenv shell points it at
+    // nix's SDK, which has no debugserver.
     let mut candidates = vec![PathBuf::from(
         "/Library/Developer/CommandLineTools/Library/PrivateFrameworks/LLDB.framework/Versions/A/Resources/debugserver",
     )];
@@ -2009,22 +2023,23 @@ fn debugserver_unusable() -> Option<String> {
     }
 }
 
-// Delve's laziness, first half: resolving the `test_debug` family, running
-// `:test` and invoking `:test_run` never build delve, nor anything of the
-// debug tree. The second half, that running
-// `:test_debug` does build delve, is `go_debug_run_listens_on_client_port`.
+// Resolving the `test_debug` family, running `:test` and invoking `:test_run`
+// never build delve, nor anything of the debug tree.
+// `go_debug_run_listens_on_client_port` tests that running `:test_debug` does
+// build delve.
 //
-// Three tests, not one: the ordinary test binary and the debug tree are each a
-// cold Go build of minutes on a CI runner, and with delve's session in one
-// test they passed nextest's 10-minute kill.
+// This test, the next one and that one are separate on purpose. The ordinary
+// test binary and the debug tree are each a cold Go build that takes minutes on
+// a CI runner. Together with a delve session, they take longer than the 10
+// minutes after which nextest kills a test.
 #[tokio::test(flavor = "multi_thread")]
 async fn go_test_run_builds_neither_delve_nor_the_debug_tree() -> anyhow::Result<()> {
     require_go!();
     let ws = dlv_workspace()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
-    // The debug run names delve. (Listing it is the host-binary target's
-    // business, not plugin-go's; this harness's stand-in is listed.)
+    // The debug run names delve. The test does not check whether delve itself is
+    // listed, because plugin-go does not decide that.
     let addrs = listed(&ws).await?;
     assert!(
         families_in(&addrs, "two").contains("test_debug"),
@@ -2036,8 +2051,8 @@ async fn go_test_run_builds_neither_delve_nor_the_debug_tree() -> anyhow::Result
 
     // `:test`, then `:test_run`: the test binary builds, delve does not.
     let rs = ws.engine.new_state_with_events(true, Some(tx.clone()));
-    // By address, not by a matcher: a selection walks what is listed, and the
-    // debug tree's targets are never listed, so a matcher would build nothing
+    // Run by address, not by a matcher. A matcher selects only listed targets,
+    // and the debug tree's targets are never listed, so it would build nothing
     // and pass.
     let started_at = std::time::Instant::now();
     drop(
@@ -2079,8 +2094,8 @@ async fn go_test_run_builds_neither_delve_nor_the_debug_tree() -> anyhow::Result
     Ok(())
 }
 
-// The debug tree: the first debug binary of the variant builds it, the
-// standard library included; a second package's reuses its archives.
+// The first debug binary of a variant builds the debug tree, the standard
+// library included. The debug binary of a second package reuses its archives.
 #[tokio::test(flavor = "multi_thread")]
 async fn go_debug_tree_is_built_once_per_variant() -> anyhow::Result<()> {
     require_go!();
@@ -2128,12 +2143,12 @@ async fn go_debug_tree_is_built_once_per_variant() -> anyhow::Result<()> {
 }
 
 // `heph run :test_debug --endpoint debug=P --invocation x`: delve listens on
-// the client's port P, not the declared 2345, an editor attaching and
-// continuing runs `TestA` alone, and detaching ends the run with exit 0.
+// the client's port P, not on the declared 2345. When an editor attaches and
+// continues, only `TestA` runs. Detaching ends the run with exit 0.
 //
-// It is also the second half of delve's laziness (this test was
-// `go_test_debug_builds_dlv_lazily`): running `:test_debug` builds delve.
-// The first half is `go_test_run_builds_neither_delve_nor_the_debug_tree`.
+// This run must also build delve.
+// `go_test_run_builds_neither_delve_nor_the_debug_tree` tests that the other
+// runs do not.
 #[tokio::test(flavor = "multi_thread")]
 async fn go_debug_run_listens_on_client_port() -> anyhow::Result<()> {
     require_go!();
@@ -2141,17 +2156,16 @@ async fn go_debug_run_listens_on_client_port() -> anyhow::Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let tmp = tempfile::tempdir().context("tempdir for the outputs")?;
 
-    // Test-only, and the user's decision (D18): on a Mac whose debugserver
-    // cannot run, the debug session hangs on a prompt rather than failing, so
-    // the attach is skipped there; linux CI runs it.
+    // On a Mac whose debugserver cannot run, the debug session waits on a prompt
+    // instead of failing. So the test skips the session there. Linux CI runs it.
     #[cfg(target_os = "macos")]
     if let Some(why) = debugserver_unusable() {
         eprintln!("skipping the delve session: {why}");
         return Ok(());
     }
 
-    // The debug tree is built first, outside the session's clock; delve is
-    // not, since the run building it is what this test pins.
+    // Build the debug tree first, so that the session's timeout does not count
+    // it. Do not build delve here: the test checks that the run builds it.
     prebuild(&ws, &two_debug_binary()).await?;
 
     // `--endpoint debug=<port>`: the client's port, not the default.
@@ -2192,10 +2206,10 @@ async fn go_debug_run_listens_on_client_port() -> anyhow::Result<()> {
 }
 
 // With the go plugin's `dlv` option unset, `test_debug` is still listed, still
-// resolves with its meta, and still gets its row in `heph inspect file`; only
-// running it fails, exit 1, with a run that prints the message naming the
-// option (its text and stderr are pinned by plugin-go's unit tests) and
-// builds nothing first, delve or the debug tree.
+// resolves with its meta, and still gets its row in `heph inspect file`. Only
+// running it fails, with exit 1. The run prints a message that names the
+// option, and builds neither delve nor the debug tree first. Unit tests of
+// plugin-go check the text of the message and that it goes to stderr.
 #[tokio::test(flavor = "multi_thread")]
 async fn go_debug_without_dlv_resolves_and_fails_to_run() -> anyhow::Result<()> {
     require_go!();
@@ -2204,8 +2218,8 @@ async fn go_debug_without_dlv_resolves_and_fails_to_run() -> anyhow::Result<()> 
         let addrs = listed(&ws).await?;
         assert!(families_in(&addrs, pkg).contains("test_debug"), "{pkg}");
         let spec = must_resolve(&ws, &host(pkg, "test_debug")).await?;
-        // Nothing serves a debugger, so no endpoint is declared (ED9): a
-        // client offers the row as a plain run, never a Debug attach.
+        // Nothing serves a debugger, so no endpoint is declared. A client then
+        // offers the row as a plain run, never as a Debug attach.
         assert!(
             meta(&spec).endpoints.is_empty(),
             "{pkg}: {:?}",
@@ -2263,10 +2277,10 @@ async fn go_debug_without_dlv_resolves_and_fails_to_run() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// A test the workspace's copy of `two` gains: it writes its own stack trace
-/// where `$HEPH_TEST_OUT` names, then fails. `debug.Stack` is the runtime's
-/// traceback of the calling goroutine, the one a panic prints, rendered from
-/// the binary's line table: its file names are the ones the compile wrote.
+/// A test added to the workspace's copy of `two`. It writes its own stack trace
+/// into the directory that `$HEPH_TEST_OUT` names, then fails. `debug.Stack`
+/// returns the same traceback that a panic prints. Its file names come from the
+/// binary's line table, so they are the ones that the compiler wrote.
 const STACK_TEST_GO: &str = r#"package two
 
 import (
@@ -2285,10 +2299,10 @@ func TestStack(t *testing.T) {
 }
 "#;
 
-// EP9: a failing test's stack trace names its file relative to the
-// workspace, `two/stack_test.go`, and names no sandbox path: plugin-go
-// compiles with `-trimpath=<sandbox ws>`, so a binary from the cache reads the
-// same on every host and an editor maps it with the `relative` entry alone.
+// The stack trace of a failing test names its file relative to the workspace,
+// `two/stack_test.go`, and names no sandbox path. plugin-go compiles with
+// `-trimpath=<sandbox ws>`. So a binary from the cache has the same paths on
+// every host, and an editor needs only the `relative` source-map entry.
 #[tokio::test(flavor = "multi_thread")]
 async fn go_debug_info_is_workspace_relative() -> anyhow::Result<()> {
     require_go!();
@@ -2339,17 +2353,17 @@ async fn go_debug_info_is_workspace_relative() -> anyhow::Result<()> {
     Ok(())
 }
 
-// What an editor's attach does with `--prepare`'s `relative` source-map
-// entry: over delve's JSON-RPC, a breakpoint on `two/two_test.go` by its
-// absolute path in the editor's workspace, with the rule `""` to the
-// workspace root, binds at the workspace-relative file the binary names and
-// is hit (EO7: delve takes the empty prefix). Without the rule the same path
-// does not bind. Then the test process runs to its exit 0.
+// An editor attaches with the `relative` source-map entry from `--prepare`. It
+// sets a breakpoint on `two/two_test.go` by the absolute path in its workspace,
+// over delve's JSON-RPC, with a rule from `""` to the workspace root. delve
+// must accept the empty prefix, bind the breakpoint at the workspace-relative
+// file that the binary names, and hit it. Without the rule, the same path does
+// not bind. Then the test process runs to its exit 0.
 #[tokio::test(flavor = "multi_thread")]
 async fn go_debug_breakpoint_binds_workspace_file() -> anyhow::Result<()> {
     require_go!();
-    // As in `go_debug_run_listens_on_client_port` (D18): a Mac whose
-    // debugserver cannot run would hang on a prompt; linux CI runs it.
+    // On a Mac whose debugserver cannot run, the session would wait on a prompt,
+    // so the test skips it. Linux CI runs it.
     #[cfg(target_os = "macos")]
     if let Some(why) = debugserver_unusable() {
         eprintln!("skipping the delve session: {why}");
@@ -2361,8 +2375,8 @@ async fn go_debug_breakpoint_binds_workspace_file() -> anyhow::Result<()> {
         .position(|l| l.contains(r#"record(t, "TestA")"#))
         .context("two_test.go has no `record(t, \"TestA\")`")?
         + 1;
-    // The debug tree is a cold build, minutes on a CI runner: built first, so
-    // the timeout below times the session alone.
+    // The debug tree is a cold build that takes minutes on a CI runner. Build it
+    // first, so that the timeout below covers only the session.
     prebuild(&ws, &two_debug_binary()).await?;
     let port = free_port()?;
     let tmp = tempfile::tempdir().context("tempdir for the outputs")?;

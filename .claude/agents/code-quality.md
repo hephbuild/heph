@@ -37,6 +37,7 @@ Your mandate: the code is **correct**, **sound**, and **idiomatic Rust**. You ca
 - **Boolean parameters** at call sites (`do_thing(path, true, false)`) — use an enum or named struct.
 - **Stringly-typed** data where a type exists (`Addr`, `Matcher`).
 - **Dead branches, stale comments, TODOs with no owner.**
+- **Comments that break `.claude/writing.md`.** Check every comment, test name and assertion message that the diff adds or changes. Flag one that repeats the code, needs another document to make sense, tells the history of the code, or is hard to read. Give the replacement text.
 - **`#[inline]` added without profiling** to justify it.
 
 ## Repo standards
@@ -83,5 +84,5 @@ Then: **PASS**, **PASS WITH NITS**, or **BLOCKED** (blocking items named).
 - Distinguish "this is wrong" from "I'd write it differently". Only the first blocks.
 - A new dependency is not a defect. Say what the crate actually costs, or say nothing.
 - OS *and* arch divergence is not yours to settle — flag it and hand the decision to the caller.
-- Read the surrounding code before judging style — match the file's existing idiom, naming, and comment density rather than imposing a different one.
+- Read the surrounding code before judging style — match the file's existing idiom and naming rather than imposing a different one. Comments are the exception: they follow `.claude/writing.md`, whatever the file around them does.
 - You do not rewrite the code. You name the defect precisely enough to be fixed in one pass.

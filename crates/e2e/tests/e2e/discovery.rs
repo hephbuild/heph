@@ -166,8 +166,8 @@ async fn root_build_broken_reports_one_group() -> anyhow::Result<()> {
     }
     assert_eq!(group.count, scopes.len(), "{report:?}");
     assert_eq!(report.skipped, group.count);
-    // S1: each example is the root BUILD file's record, blamed on it, never
-    // the error's chain (`probing package …`).
+    // Each example is the root BUILD file's record, blamed on it, never the
+    // error's chain (`probing package …`).
     for example in &group.examples {
         let rec = &example.record;
         assert!(
@@ -233,9 +233,9 @@ async fn validate_reports_skips_and_still_checks_the_rest() -> anyhow::Result<()
 #[tokio::test]
 async fn ctrl_c_with_skips_exits_as_cancelled() -> anyhow::Result<()> {
     // Waits 30s in bash alone: this harness puts no coreutils on the target's
-    // `PATH`, and `sleep 30` there exits 127 at once. A target that fails
-    // before the cancel lands makes the run a plain failure, `Ok` with
-    // `fail_fast` off, so the test raced the cancel against that exit.
+    // `PATH`, so `sleep 30` would exit 127 at once. A target that fails before
+    // the cancel lands makes the run a plain failure, which is `Ok` with
+    // `fail_fast` off, and the test would depend on which came first.
     let wait_30s = r#"coproc { read -r _; }; read -r -t 30 -u "${COPROC[0]}" _; echo t > $OUT"#;
     let ws = workspace(
         vec![bash("//slow:t", wait_30s, &[], &["x"])],
@@ -270,9 +270,9 @@ async fn ctrl_c_with_skips_exits_as_cancelled() -> anyhow::Result<()> {
     let err = tokio::time::timeout(Duration::from_secs(20), run)
         .await??
         .expect_err("a cancelled run is not a successful one");
-    // The engine half of the contract: the run comes back as a cancellation
-    // even though the walk had recorded a skip. (`finalize` turning that into
-    // a cancelled exit with no report is covered in `src/commands/errors.rs`.)
+    // The run comes back as a cancellation even though the walk recorded a
+    // skip. The tests in `src/commands/errors.rs` cover how `finalize` turns
+    // that into a cancelled exit with no report.
     assert!(heph::commands::errors::is_cancelled(&err), "{err:#}");
     assert!(!gaps.is_empty(), "the skip was recorded before the cancel");
     Ok(())
@@ -311,9 +311,9 @@ async fn run_incomplete(
     ))
 }
 
-/// STAGE-04: a run whose only package could not be listed matched nothing,
-/// so nothing ran, and its block says so, not that the targets that matched
-/// were still processed. A run that matched one keeps that sentence.
+/// A run whose only package could not be listed matched nothing, so nothing
+/// ran. Its block says so, and does not say that the targets that matched were
+/// still processed. A run that matched one keeps that sentence.
 #[tokio::test]
 async fn list_error_with_zero_matched_says_nothing_ran() -> anyhow::Result<()> {
     let ws = workspace_with(
@@ -344,9 +344,9 @@ async fn list_error_with_zero_matched_says_nothing_ran() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// STAGE-05: a provider whose package listing failed gets a sentence of its
-/// own, with its cause, and is not counted among the skips: with nothing
-/// else skipped, the header has no count.
+/// A provider whose package listing failed gets a sentence of its own, with
+/// its cause, and is not counted among the skips. With nothing else skipped,
+/// the header has no count.
 #[tokio::test]
 async fn list_packages_error_is_its_own_sentence() -> anyhow::Result<()> {
     let ws = workspace_with(
@@ -368,7 +368,8 @@ async fn list_packages_error_is_its_own_sentence() -> anyhow::Result<()> {
         ),
         "{block}"
     );
-    // S1: the record's rows, never an engine frame of the error's chain.
+    // The block shows the record's rows, never an engine frame of the error's
+    // chain.
     for gone in [
         "1 skipped",
         "package listing",

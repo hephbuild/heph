@@ -60,8 +60,8 @@ struct RemoteDriver {
 }
 
 impl RemoteDriver {
-    /// The def of `asked` that the plugin answered `op` with. An error says who sent it, since nothing
-    /// but the plugin can be at fault.
+    /// The def of `asked` that the plugin answered `op` with. An error names the plugin, because only
+    /// the plugin can be at fault.
     fn def(
         &self,
         op: &str,
@@ -70,7 +70,7 @@ impl RemoteDriver {
     ) -> anyhow::Result<TargetDef> {
         let def = answered.context("TargetDef is missing");
         let def = def.and_then(target_def_from_pb).and_then(|def| {
-            // It would be run, stored and looked up as another target.
+            // Without this check, heph would run, store and look up the def as another target.
             if def.addr != *asked {
                 bail!("TargetDef.addr is {}, and heph asked for {asked}", def.addr);
             }
@@ -98,7 +98,8 @@ impl ManagedDriver for RemoteDriver {
         self.streams_log
     }
 
-    /// Its runs send the clock's events then (`run.rs`). One that never starts it is never timed out.
+    /// If true, the driver's runs send the clock's events (`run.rs`). A run that never starts the clock
+    /// never times out.
     fn arms_run_clock(&self) -> bool {
         self.arms_run_clock
     }
@@ -107,7 +108,7 @@ impl ManagedDriver for RemoteDriver {
         self.forwards_transitive
     }
 
-    /// The plugin gets no `source`: where a target was declared may not get into its def.
+    /// The plugin gets no `source`, because a def must not depend on where its target was declared.
     async fn parse(
         &self,
         request: ParseRequest,

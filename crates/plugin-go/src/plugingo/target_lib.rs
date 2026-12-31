@@ -7,10 +7,11 @@ use hplugin::provider::TargetSpec;
 
 /// Build the first-party library compile (`go_compile`).
 ///
-/// `golist_addr` is `Some` iff the package embeds — the driver reads its
-/// `package.bin` for `EmbedPatterns`/`EmbedFiles` and resolves the embedcfg
-/// in-process (no separate `go_embed` target). `embed_file_addrs` stage Go's
-/// resolved `go_src` embeds; `embed_src_addrs` stage the `go_embed_src` lane.
+/// `golist_addr` is `Some` only if the package embeds files. The driver reads
+/// `EmbedPatterns`/`EmbedFiles` from its `package.bin` and resolves the embedcfg
+/// in-process, without a separate `go_embed` target. `embed_file_addrs` stage
+/// the `go_src` embeds that Go resolved. `embed_src_addrs` stage the
+/// `go_embed_src` files.
 #[expect(
     clippy::too_many_arguments,
     reason = "all parameters are required, no natural grouping"

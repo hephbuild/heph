@@ -103,7 +103,7 @@ fn inspect_on_a_family_prints_the_family_diagnostic() {
 
 /// `heph run` of the family itself is told to bind with `--param`; `heph run`
 /// of a dependent is told the address form, which is what its `deps` can
-/// write (board r1 product-vision 2).
+/// write.
 #[test]
 fn run_binds_the_requested_family_with_param_and_a_dependent_in_the_address() {
     let ws = workspace();
@@ -127,7 +127,7 @@ fn run_binds_the_requested_family_with_param_and_a_dependent_in_the_address() {
 /// that is not a param value) prints the refusal's diagnostic and its hint,
 /// from a read and from `heph run` alike, and exits 1 with no chain frame.
 /// A hint that binds params binds them the way the command can: `inspect`
-/// in the address, `heph run` with `--param` (board r1 product-vision 2).
+/// in the address, `heph run` with `--param`.
 #[test]
 fn a_refused_param_prints_its_diagnostic() {
     let ws = workspace();
@@ -206,8 +206,8 @@ fn a_selection_of_only_families_says_how_to_run_one() {
 }
 
 /// `inspect spec` prints the meta beside the spec, in `query --json`'s shape
-/// for the same fields, and a family's spec with its params unbound; `spec`
-/// itself, what a driver sees, carries none of it (I1).
+/// for the same fields, and a family's spec with its params unbound. `spec`
+/// itself, which is what a driver sees, carries none of the meta.
 #[test]
 fn inspect_spec_prints_meta() {
     let ws = workspace();

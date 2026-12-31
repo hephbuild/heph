@@ -3,45 +3,43 @@
 //!
 //! # Why this is a runner and not a `session` config
 //!
-//! This plugin used to emit `"runner": "session"` with a `docker run` launch,
-//! and let the builtin hold that container open. That works, and for devenv it
-//! remains the right answer — but it costs two things a container should not
-//! have to pay.
+//! The builtin `session` runner can also hold a container open, with a
+//! `docker run` launch. For a container it has two costs:
 //!
-//! - **The heph binary had to run inside the image.** `session` works by
-//!   launching `heph __runner-agent` *in* the environment, so the container
-//!   needed heph's own binary bind-mounted in and executable there. On macOS it
-//!   simply is not: the host binary is Darwin and the image is Linux, which is
-//!   why `example/execrunner` carries a note saying its container check only
-//!   works on Linux. `docker exec` needs nothing of heph inside the image.
+//! - **The heph binary has to run inside the image.** `session` launches
+//!   `heph __runner-agent` *in* the environment, so the container needs heph's
+//!   own binary bind-mounted in and executable there. On macOS it is not: the
+//!   host binary is Darwin and the image is Linux. `docker exec` needs nothing
+//!   of heph inside the image.
 //! - **A `session` launch argv is static.** It is fixed when the runner target
-//!   is built, so it cannot carry anything per-exec — and a target's cwd is
-//!   per-exec by definition. The agent papered over this by being handed the
-//!   spec through a socket. Running `docker exec -w <cwd>` says it directly.
+//!   is built, so it cannot carry anything that differs per exec, such as the
+//!   cwd of the target. The agent has to receive the spec through a socket.
+//!   `docker exec -w <cwd>` states it directly.
 //!
 //! # Terminal
 //!
-//! `docker exec` connects the target's stdio through the daemon rather than
-//! handing it heph's PTY slave: the docker *client* is what owns the slave. So
+//! `docker exec` connects the target's stdio through the daemon. It does not
+//! give the target heph's PTY slave: the docker *client* owns the slave. So
 //! a target on a terminal (`RunnerCtx::tty`: a `--shell`, or an entrypoint run
 //! on the caller's terminal) enters with `-i -t`, and the tool gets a terminal
-//! the daemon allocates — typed input reaches it, and a resize reaches the
-//! client as `SIGWINCH` (it is in the terminal's foreground process group),
-//! which forwards the size to the container's tty. What stays
-//! docker's is the line discipline: that terminal is the container's, not
-//! heph's slave, so its termios are the daemon's defaults rather than the
-//! caller's that the driver copies onto its own PTY. The `session` form could
-//! not do better — the agent could pass descriptors, but only to a process the
-//! *container's* `docker run` had already started, not to one the daemon
-//! attaches later. `docs/EXEC_RUNNERS.md` records what remains.
+//! that the daemon allocates. Typed input reaches it. A resize reaches the
+//! client as `SIGWINCH` (it is in the terminal's foreground process group), and
+//! the client forwards the size to the container's tty.
+//!
+//! The line discipline stays docker's. The terminal is the container's, so its
+//! termios are the daemon's defaults, not the caller's, which the driver copies
+//! onto its own PTY. The `session` runner has the same limit: its agent can
+//! pass descriptors only to a process that the container's `docker run`
+//! already started, not to one that the daemon attaches later. Further reading:
+//! `docs/EXEC_RUNNERS.md`.
 //!
 //! # Paths
 //!
-//! Every absolute path in the rewritten spec is a host path the driver already
-//! computed — `$OUT`, `SRC_*`, tool symlinks. The workspace root and heph's home
-//! are therefore bind-mounted **at the same paths inside**, and a remapped mount
-//! would leave targets resolving paths that do not exist. That constraint is
-//! unchanged from the `session` form and is why the mounts are not configurable.
+//! Every absolute path in the rewritten spec is a host path that the driver
+//! already computed: `$OUT`, `SRC_*`, tool symlinks. The workspace root and
+//! heph's home are therefore bind-mounted **at the same paths inside**. A mount
+//! at another path would leave targets with paths that do not exist, so the
+//! config has no way to ask for one in `mounts`.
 
 use super::docker_cli::{DeadlineExceeded, docker_output, docker_output_within, human};
 use anyhow::Context as _;
@@ -87,10 +85,10 @@ fn default_docker() -> String {
 
 /// Host environment the `docker` **client** needs to reach the daemon.
 ///
-/// Deliberately an allowlist, and deliberately separate from the target's
-/// environment: the target's goes inside via `-e`, and this is only what the
-/// client process itself reads. Passing everything would put the developer's
-/// ambient environment into a spawn whose cache key claims the container's.
+/// An allowlist, separate from the target's environment: the target's goes
+/// inside via `-e`, and this is only what the client process itself reads.
+/// Passing everything would put the developer's own environment into a spawn
+/// whose cache key claims the container's.
 ///
 /// `DOCKER_HOST`/`DOCKER_CONTEXT`/`DOCKER_CONFIG` are how a non-default daemon
 /// is found (OrbStack, Colima, a remote socket); `HOME` is where the client
@@ -117,9 +115,9 @@ fn client_env() -> Vec<(OsString, OsString)> {
 /// Resolve the `docker` binary to an absolute path.
 ///
 /// The rewritten spec is spawned with a cleared environment, so a bare name has
-/// no `PATH` to be found on — and the sandbox `PATH` a driver would supply is
-/// the *target's*, which has nothing to do with where this host keeps docker.
-/// Resolved here, in the process that actually knows.
+/// no `PATH` to be found on. The sandbox `PATH` that a driver supplies is the
+/// *target's*, which does not say where this host keeps docker. This process
+/// has the host's `PATH`, so it resolves the name.
 fn resolve_docker(bin: &str) -> anyhow::Result<std::path::PathBuf> {
     if bin.contains('/') {
         return Ok(std::path::PathBuf::from(bin));
@@ -135,10 +133,10 @@ fn resolve_docker(bin: &str) -> anyhow::Result<std::path::PathBuf> {
 /// What a container is held for: the runner's address, its fingerprint and
 /// [`RunnerCtx::visible_dirs`].
 ///
-/// The first two are what the builtin session pool is keyed on, and for the
-/// same reason: a rebuilt image moves the fingerprint, so the next exec gets a
-/// new container rather than the stale one. The directories are a container's
-/// mounts, and a target can only enter one that has its own.
+/// The builtin session pool also uses the first two as its key, for the same
+/// reason: a rebuilt image moves the fingerprint, so the next exec gets a new
+/// container, not the stale one. The directories are a container's mounts, and
+/// a target can only enter a container that has its own.
 type Key = (String, String, Vec<PathBuf>);
 
 /// A container held open for one [`Key`].
@@ -164,8 +162,8 @@ pub struct OciRunner {
     /// worker thread while the start pulls its image.
     starting: tokio::sync::Mutex<()>,
     /// What each `docker` binary's daemon said of itself, for
-    /// [`ExecRunner::route_to_client`]: asked once per binary per process,
-    /// and only once it answered (a failure is asked again next time).
+    /// [`ExecRunner::route_to_client`]. Only an answer is kept: after a
+    /// failure, the next run asks again.
     daemons: Mutex<HashMap<String, Daemon>>,
     /// How long `docker info` has to answer: [`DOCKER_INFO_DEADLINE`], and
     /// shorter in tests.
@@ -177,7 +175,8 @@ pub struct OciRunner {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Daemon {
     /// The daemon's host name (`Name`): this host's when the daemon runs
-    /// here, the VM's (`docker-desktop`, `orbstack`, `colima`) when not.
+    /// here, the VM's (`docker-desktop`, `orbstack`, `colima`) when it does
+    /// not.
     name: String,
     /// A rootless daemon's host network is its own network namespace.
     rootless: bool,
@@ -214,10 +213,10 @@ fn this_host_name() -> String {
 }
 
 /// Whether `run_args` give the container the host's network: a `--network`
-/// or `--net` whose value is `host`, `=`-joined or as the next argument. The
-/// last one given decides, as docker reads a repeated flag. Other flags'
-/// values are not modelled, so an argument that only looks like one (the
-/// value of a `-e`) is read as one.
+/// or `--net` whose value is `host`, joined with `=` or as the next argument.
+/// The last one given decides, as docker reads a repeated flag. This does not
+/// know which flags take a value, so the value of another flag (a `-e`) that
+/// looks like `--network` is read as one.
 fn run_args_share_host_network(run_args: &[String]) -> bool {
     let mut host = false;
     let mut args = run_args.iter();
@@ -235,10 +234,9 @@ fn run_args_share_host_network(run_args: &[String]) -> bool {
     host
 }
 
-/// How long `docker info` has to answer before its daemon is taken not to.
-/// It is a local query, answered at once by a live daemon; one that has not
-/// answered in this long is hung (a stuck Docker Desktop VM, a
-/// `DOCKER_HOST=ssh://` to a host that went away).
+/// How long `docker info` has to answer. A live daemon answers this query at
+/// once. One that has not answered in this time is hung (a stuck Docker
+/// Desktop VM, a `DOCKER_HOST=ssh://` to a host that went away).
 const DOCKER_INFO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Why the daemon could not say where it runs.
@@ -253,17 +251,17 @@ enum DaemonError {
 }
 
 /// How a target in a container started with `run_args` reaches `endpoint`
-/// on this host, named `this_host`; `daemon` asks the daemon about itself,
-/// and is awaited only when the answer turns on it (a loopback listener, a
-/// host-network container).
+/// on this host, named `this_host`. `daemon` asks the daemon about itself. It
+/// is awaited only when the answer depends on it: for a loopback listener and
+/// a host-network container.
 ///
 /// - The helper socket: never. Neither the socket nor heph's binary is
 ///   mounted into the container.
 /// - A loopback listener: only when the container has the host's network
-///   and the daemon runs on this host, rootful. A daemon in a VM gives a
-///   host-network container the VM's loopback; a rootless one, its own
-///   namespace's. A daemon that cannot be asked, or does not answer in
-///   time, is taken not to.
+///   and the daemon runs on this host, as root. A daemon in a VM gives a
+///   host-network container the loopback of the VM, and a rootless daemon
+///   gives it the loopback of its own namespace. When the daemon cannot be
+///   asked, or does not answer in time, there is no route.
 async fn route_for(
     endpoint: &ClientEndpoint,
     run_args: &[String],
@@ -353,9 +351,9 @@ impl OciRunner {
     /// What the daemon `docker` reaches says of itself (`docker info`),
     /// cached per binary once it answered.
     ///
-    /// Off the runtime's workers and stopped by `ctoken` (see
-    /// [`docker_output`]), and given [`Self::info_deadline`] to answer: a hung
-    /// daemon is no answer, not a hung run.
+    /// The call does not block the runtime's workers, and `ctoken` stops it (see
+    /// [`docker_output`]). It has [`Self::info_deadline`] to answer, so a hung
+    /// daemon does not hang the run.
     async fn daemon(
         &self,
         docker: &str,
@@ -397,10 +395,10 @@ impl OciRunner {
 
     /// The container for this environment, starting one if needed.
     ///
-    /// Started detached with a command that does nothing and never exits: the
-    /// container is a *place to exec into*, so its own entrypoint is irrelevant
-    /// and must not be whatever the image happens to declare — an image whose
-    /// entrypoint exits immediately would otherwise leave nothing to exec into.
+    /// It starts detached, with a command that does nothing and never exits.
+    /// The container is only a place to exec into, and an image whose own
+    /// `CMD` exits at once would leave nothing to exec into. The command
+    /// replaces the image's `CMD`, not its `ENTRYPOINT`.
     ///
     /// Every `docker` call here stops on the run's cancellation (see
     /// [`docker_output`]). A cancel that lands after `docker run` started the
@@ -448,17 +446,17 @@ impl OciRunner {
         }
         args.extend(cfg.run_args.iter().map(OsString::from));
         args.push(cfg.image.clone().into());
-        // `sh -c 'while :; do sleep 3600; done'` rather than `sleep infinity`:
-        // busybox and coreutils disagree about `infinity`, and a `FROM scratch`
-        // image has neither — but an image with no shell cannot host a build
-        // anyway, so a shell is the floor this runner already requires.
+        // Not `sleep infinity`: busybox and coreutils disagree about
+        // `infinity`. The loop needs a shell, which a `FROM scratch` image does
+        // not have, but an image with no shell cannot host a build anyway.
         args.push("sh".into());
         args.push("-c".into());
         args.push("while :; do sleep 3600; done".into());
 
-        // A cancel that kills the client mid-start can leave a container the
-        // daemon created but never printed: nothing here has its id to remove.
-        // The window is the daemon's create-and-start, not the image pull.
+        // A cancel that kills the client during the start can leave a container
+        // that the daemon created but whose id it never printed, so nothing
+        // here can remove it. This can happen only while the daemon creates and
+        // starts the container, not during the image pull.
         let out = docker_output(&cfg.docker, &args, ctx.ctoken)
             .await
             .with_context(|| format!("oci runner {}: `{} run`", ctx.addr, cfg.docker))?;
@@ -504,9 +502,8 @@ impl OciRunner {
 }
 
 /// The host directories that a container has at the same paths inside: those
-/// that heph names for this run, then the `mounts` of the `runner.json` that
-/// are none of them. With no `visible_dirs` that is the `mounts` as
-/// they are.
+/// that heph names for this run, then the other `mounts` of the `runner.json`.
+/// With no `visible_dirs`, these are the `mounts` as they are.
 ///
 /// The `mounts` hold the same directories, of the workspace that built the
 /// `runner.json`, and may spell one differently (`/ws/`, `/x/../ws`): only one
@@ -524,12 +521,13 @@ fn mounted<'a>(
         .chain(others.map(OsStr::new))
 }
 
-/// A container `docker run` started that the live table does not hold yet.
+/// A container that `docker run` started and that the live table does not hold
+/// yet.
 ///
-/// Dropped before [`recorded`](Self::recorded) — the start was cancelled or its
-/// future dropped — it removes the container, which `shutdown` could not reach.
-/// The removal runs on a thread of its own: a drop must not wait on a daemon,
-/// and it is best-effort the way `shutdown`'s is.
+/// If the start is cancelled or its future is dropped, this is dropped before
+/// [`recorded`](Self::recorded). It then removes the container, which
+/// `shutdown` could not reach. The removal runs on a thread of its own, because
+/// a drop must not wait on a daemon. It is best-effort, like `shutdown`'s.
 struct Unrecorded<'a> {
     docker: &'a str,
     id: Option<&'a str>,
@@ -568,9 +566,9 @@ fn remove(docker: &str, id: &str) {
 
 /// The `docker exec` argv for one target.
 ///
-/// Separate from [`OciRunner::prepare`] so the argv can be asserted without a
-/// daemon: everything above it needs a running container, and this is the part
-/// that decides what the target actually sees.
+/// Separate from [`OciRunner::prepare`], which needs a running container, so
+/// that a test can check the argv without a daemon. The argv decides what the
+/// target sees.
 fn exec_args(
     id: &str,
     image_path: Option<&OsStr>,
@@ -579,15 +577,15 @@ fn exec_args(
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["exec".into()];
     if tty {
-        // The target would have owned heph's PTY slave; here the docker client
-        // owns it, and only the daemon can give the tool a terminal. `-t` has
-        // it allocate one, `-i` attaches stdin to it. A resize sends SIGWINCH
-        // to the terminal's foreground process group, which the client is in
-        // (it leads the group on heph's PTY, and shares heph's on an inherited
-        // terminal), and it forwards the new size to the container's tty: that
-        // is how the tool inside follows a live resize.
-        // A captured run gets neither — a tool that sees a terminal changes its
-        // output (colour, progress bars, `\r\n`), and nothing is there to read
+        // The docker client owns heph's PTY slave, so only the daemon can give
+        // the tool a terminal. `-t` has it allocate one, `-i` attaches stdin to
+        // it. A resize sends SIGWINCH to the terminal's foreground process
+        // group. The client is in that group: it leads the group on heph's PTY,
+        // and shares heph's group on an inherited terminal. It forwards the new
+        // size to the container's tty, so the tool inside follows the resize.
+        //
+        // A captured run gets neither: a tool that sees a terminal changes its
+        // output (colour, progress bars, `\r\n`), and nobody is there to read
         // it.
         args.push("-i".into());
         args.push("-t".into());
@@ -597,15 +595,14 @@ fn exec_args(
     for (k, v) in &rewrite.env {
         args.push("-e".into());
         // `-e KEY=VALUE` as one argument, so a value containing `=` or
-        // whitespace survives — docker splits on the first `=` only.
+        // whitespace survives: docker splits on the first `=` only.
         let mut kv = k.clone();
         kv.push("=");
         if k == "PATH" {
-            // `-e PATH` replaces the image's rather than extending it, so the
-            // image's own value has to be restored *behind* what the target
-            // carries: its declared tools and heph's builtins lead, the image's
-            // directories follow. Without this, entering a container would
-            // strip `/usr/bin` from every target that declares a tool.
+            // `-e PATH` replaces the image's value. So the target's declared
+            // tools and heph's builtins come first, and the image's directories
+            // are added behind them. Without this, every target that declares a
+            // tool would lose `/usr/bin` in a container.
             kv.push(join_path_values(v, image_path));
         } else {
             kv.push(v);
@@ -620,10 +617,9 @@ fn exec_args(
 
 /// `carried`, then whatever of `image` is not already in it.
 ///
-/// Deduplicated because the two genuinely overlap — a target whose tools live
-/// under a mounted host path and an image that ships the same directory — and a
-/// `PATH` that grows a duplicate per exec is a real cost on every `execvp` the
-/// target makes.
+/// The two can overlap: a target's tools can be under a mounted host path that
+/// the image ships as well. A duplicate directory costs time on every `execvp`
+/// that the target makes.
 fn join_path_values(carried: &OsStr, image: Option<&OsStr>) -> OsString {
     let Some(image) = image else {
         return carried.to_os_string();
@@ -645,12 +641,12 @@ fn join_path_values(carried: &OsStr, image: Option<&OsStr>) -> OsString {
 
 /// The image's `PATH`, read from the running container's config.
 ///
-/// Asked of the daemon rather than of the image, because `docker run` arguments
-/// (`--env`) can override it. Best-effort: an unreadable value costs the image's
-/// own directories on the target's `PATH`, which is a degraded environment but
-/// not a wrong one, and failing the build over it would be worse.
+/// It is read from the container, not from the image, because `docker run`
+/// arguments (`--env`) can override the image's value. This is best-effort: if
+/// the value cannot be read, the target's `PATH` lacks the image's own
+/// directories, which is better than a failed build.
 ///
-/// The one `Err` is a cancellation: a stopped run is not a degraded one.
+/// The only `Err` is a cancellation.
 async fn image_path(
     docker: &str,
     id: &str,
@@ -693,14 +689,14 @@ impl ExecRunner for OciRunner {
     }
 
     /// The container's environment is not visible from this process, so the
-    /// driver's fallback `PATH` must not be reinstated over it.
+    /// driver's fallback `PATH` must not replace the container's.
     fn supplies_environment(&self) -> bool {
         true
     }
 
     /// The workspace and heph's home, which holds every sandbox, are
-    /// bind-mounted as directories at the same paths (see "Paths" above): a
-    /// rename over a presented file inside them reaches the container.
+    /// bind-mounted as directories at the same paths. So a rename over a
+    /// presented file inside them reaches the container.
     fn pins_presented_files(&self) -> bool {
         false
     }
@@ -718,9 +714,9 @@ impl ExecRunner for OciRunner {
             .map_err(|e| anyhow::anyhow!("oci runner {}: parse config: {e}", ctx.addr))?;
         let (id, image_path) = self.container(ctx, &cfg).await?;
 
-        // `docker exec` rather than a fresh `docker run`: the cwd and the
-        // environment are per-exec, and a container that is already up costs
-        // nothing to enter.
+        // `docker exec`, not a new `docker run`: it takes the cwd and the
+        // environment of each target, and to enter a container that is already
+        // up is cheap.
         let args = exec_args(&id, image_path.as_deref(), ctx.tty, rewrite);
         tracing::debug!(
             runner = ctx.addr,
@@ -732,10 +728,10 @@ impl ExecRunner for OciRunner {
         Ok(SpecRewrite {
             program: resolve_docker(&cfg.docker)?,
             args,
-            // The client's own environment, not the target's — the target's is
-            // already inside the `-e` arguments above. Leaving the target's here
-            // would set its variables on the docker client, where they do
-            // nothing, and drop the ones the client needs to find the daemon.
+            // The client's own environment. The target's is already in the `-e`
+            // arguments above. On the docker client, the target's variables do
+            // nothing, and the client would lack those it needs to find the
+            // daemon.
             env: client_env(),
             // The client runs here; only the target's cwd is inside.
             cwd: std::env::current_dir().unwrap_or_else(|_e| std::path::PathBuf::from("/")),
@@ -754,14 +750,16 @@ impl ExecRunner for OciRunner {
 
 #[async_trait::async_trait]
 impl HostRoute for OciRunner {
-    /// A loopback listener only when the container shares this host's
-    /// network: its `run_args` give it the host's (`--network=host`) and its
-    /// daemon runs on this host, not in a VM (Docker Desktop, OrbStack,
-    /// Colima), whose host network is the VM's. Never the helper socket:
-    /// neither it nor heph's binary is mounted into the container. The
-    /// daemon is asked only for a host-network config, once per `docker`
-    /// binary, under the run's cancellation and a deadline (see
-    /// [`route_for`], [`DOCKER_INFO_DEADLINE`]).
+    /// A target reaches a loopback listener only when the container shares this
+    /// host's network. Its `run_args` give it the host's (`--network=host`),
+    /// and its daemon runs on this host. In a VM (Docker Desktop, OrbStack,
+    /// Colima), the host network is the VM's. A target never reaches the helper
+    /// socket: neither the socket nor heph's binary is mounted into the
+    /// container.
+    ///
+    /// The daemon is asked only for a host-network config, and its answer is
+    /// kept per `docker` binary. The run's cancellation and a deadline limit
+    /// the call (see [`route_for`], [`DOCKER_INFO_DEADLINE`]).
     async fn route_to_client(&self, ctx: &RunnerCtx<'_>, endpoint: &ClientEndpoint) -> ClientRoute {
         let cfg = match OciConfig::deserialize(ctx.config) {
             Ok(cfg) => cfg,
@@ -791,8 +789,8 @@ mod tests {
         serde_json::from_value(json).expect("parse")
     }
 
-    /// The reading of `run_args` behind a host-network container, against
-    /// the near misses.
+    /// Arguments that only look like a request for the host's network are not
+    /// read as one.
     #[test]
     fn run_args_share_the_host_network_only_when_they_say_host() {
         let cases: &[(&[&str], bool)] = &[
@@ -812,7 +810,7 @@ mod tests {
             (&["--networks=host"], false),
             (&["--network-alias=host"], false),
             (&["-v", "host"], false),
-            // A dangling flag says nothing.
+            // A flag without its value says nothing.
             (&["--network"], false),
             // The last one decides.
             (&["--network=host", "--network=bridge"], false),
@@ -824,8 +822,8 @@ mod tests {
         }
     }
 
-    /// `docker info`'s answer, read: the daemon's name, and rootless only
-    /// from a `name=rootless` security option; anything else refused.
+    /// The answer of `docker info` must hold the daemon's name. The daemon is
+    /// rootless only with a `name=rootless` security option.
     #[test]
     fn the_daemon_info_is_read_strictly() {
         let ok = |json: &str| parse_daemon_info(json.as_bytes());
@@ -867,10 +865,9 @@ mod tests {
         }
     }
 
-    /// The decision, over `run_args` and what the daemon says: a loopback
-    /// listener is reached directly only by a host-network container on a
-    /// rootful daemon on this host; the helper socket never is; and the
-    /// daemon is asked only when the answer turns on it.
+    /// Only a host-network container whose daemon runs on this host as root
+    /// reaches a loopback listener directly. No container reaches the helper
+    /// socket. The daemon is asked only when the answer depends on it.
     #[test]
     fn a_container_reaches_this_host_only_on_its_own_hosts_network() {
         let listener = ClientEndpoint::Loopback(std::net::SocketAddr::from(([127, 0, 0, 1], 9)));
@@ -941,9 +938,9 @@ mod tests {
         );
     }
 
-    /// The end of the whole chain: what the target inside the container is
-    /// actually handed. Its declared tools and heph's builtins lead, and the
-    /// image's own directories are still there behind them.
+    /// In the `PATH` that the target gets inside the container, its declared
+    /// tools and heph's builtins come first. The image's own directories are
+    /// still there behind them.
     #[test]
     fn the_exec_argv_carries_the_targets_path_ahead_of_the_images() {
         let args = exec_args(
@@ -981,16 +978,16 @@ mod tests {
         }
     }
 
-    /// The docker flags, i.e. everything before the container id.
+    /// The docker flags: everything before the container id.
     fn docker_flags(args: &[OsString]) -> &[OsString] {
         let id_at = args.iter().position(|a| a == "deadbeef").expect("id");
         &args[..id_at]
     }
 
-    /// A `--shell` has the tool own a terminal, and the docker client owns
-    /// heph's PTY slave, so the terminal comes from the daemon: `-t` allocates
-    /// one and `-i` attaches stdin to it, both as docker flags ahead of the
-    /// container id, with the tool's own argv untouched behind it.
+    /// A `--shell` needs a terminal for the tool. The docker client owns heph's
+    /// PTY slave, so the terminal comes from the daemon: `-t` allocates one and
+    /// `-i` attaches stdin to it. Both are docker flags, before the container
+    /// id. The tool's own argv follows the id, unchanged.
     #[test]
     fn a_shell_enters_the_container_with_a_terminal() {
         let args = exec_args("deadbeef", None, true, shell_rewrite());
@@ -1003,7 +1000,7 @@ mod tests {
     }
 
     /// A captured run gets no terminal: a tool that sees one changes its output
-    /// (colour, progress bars, `\r\n`) and nothing is there to read it.
+    /// (colour, progress bars, `\r\n`), and nobody is there to read it.
     #[test]
     fn a_captured_run_enters_without_a_terminal() {
         let args = exec_args("deadbeef", None, false, shell_rewrite());
@@ -1012,9 +1009,9 @@ mod tests {
         assert!(!flags.contains(&OsString::from("-i")), "-i in {args:?}");
     }
 
-    /// `-e PATH` replaces the image's, so the image's own directories have to be
-    /// restored behind what the target carries — otherwise entering a container
-    /// strips `/usr/bin` from every target that declares a tool.
+    /// `-e PATH` replaces the image's value. If the image's own directories were
+    /// not added behind what the target carries, every target that declares a
+    /// tool would lose `/usr/bin` in a container.
     #[test]
     fn the_image_path_follows_what_the_target_carries() {
         let joined = join_path_values(
@@ -1027,9 +1024,9 @@ mod tests {
         );
     }
 
-    /// The two overlap in practice — the workspace is mounted at the same path
-    /// inside, so a tool directory can appear in both — and a duplicate costs a
-    /// wasted `stat` on every `execvp` the target makes.
+    /// The workspace is mounted at the same path inside, so a tool directory can
+    /// be in both. A duplicate costs a wasted `stat` on every `execvp` that the
+    /// target makes.
     #[test]
     fn a_directory_in_both_is_not_repeated() {
         let joined = join_path_values(
@@ -1039,8 +1036,8 @@ mod tests {
         assert_eq!(joined, OsString::from("/sandbox/bin:/usr/bin:/bin"));
     }
 
-    /// An image whose `PATH` could not be read leaves the target with exactly
-    /// what it carried, rather than failing the build.
+    /// When the image's `PATH` cannot be read, the target keeps exactly what it
+    /// carried, and the build does not fail.
     #[test]
     fn an_unreadable_image_path_leaves_the_carried_one_alone() {
         let joined = join_path_values(OsStr::new("/sandbox/bin"), None);
@@ -1055,8 +1052,7 @@ mod tests {
         assert!(cfg.mounts.is_empty());
     }
 
-    /// A typo in a runner config must fail at parse, not silently do nothing —
-    /// the same reason every other config in this tree denies unknown fields.
+    /// A typo in a runner config must fail at parse, not silently do nothing.
     #[test]
     fn an_unknown_field_is_refused() {
         let err = serde_json::from_value::<OciConfig>(
@@ -1069,8 +1065,8 @@ mod tests {
     /// How a test reaches its runner. The plugin has to be kept with it.
     type Way = fn(Arc<OciRunner>) -> (Arc<dyn ExecRunner>, Option<plugin_testkit::Loaded>);
 
-    /// Each of these tests twice: with the runner as it is, and as heph has it
-    /// over the plugin interface.
+    /// Runs each of these tests twice: with the runner itself, and with the
+    /// runner as heph gets it over the plugin interface.
     macro_rules! each_way {
         ($($test:ident)*) => {
             mod direct {
@@ -1107,11 +1103,10 @@ mod tests {
 
     /// A fake `docker` client: a script that logs each call's arguments to
     /// `calls` and answers by subcommand. `hang` is the shell pattern of the
-    /// subcommands that never answer, as a stuck Docker Desktop VM or a
-    /// `DOCKER_HOST=ssh://` to a dead host does: such a call records its pid
-    /// and then *becomes* the sleep, so the pid it records is the process a
-    /// kill must reach. Containers are `cid1`, `cid2`… in the order of their
-    /// starts.
+    /// subcommands that never answer, like a stuck Docker Desktop VM or a
+    /// `DOCKER_HOST=ssh://` to a dead host. Such a call records its pid and then
+    /// `exec`s the sleep, so the pid that it records is the process a kill must
+    /// reach. Containers are `cid1`, `cid2`… in the order of their starts.
     struct FakeDocker {
         dir: tempfile::TempDir,
     }
@@ -1257,10 +1252,9 @@ mod tests {
         (pid, err)
     }
 
-    /// The start path end to end, against a client rather than a daemon: one
-    /// `docker run` and one `inspect` for the environment however many targets
-    /// enter it, each enters with the image's `PATH` behind its own, and the
-    /// container is gone once heph is done with the runner.
+    /// However many targets enter an environment, there is one `docker run` and
+    /// one `inspect` for it. Each target enters with the image's `PATH` behind
+    /// its own, and the container is gone once heph is done with the runner.
     async fn a_container_is_started_once_and_entered_with_the_images_path(way: Way) {
         let docker = FakeDocker::new("__never__");
         let (runner, _plugin) = way(OciRunner::new().into());
@@ -1368,8 +1362,7 @@ mod tests {
     }
 
     /// Ctrl-C reaches a hung `docker run`: `prepare` returns a cancellation
-    /// promptly, and the client it started is killed and reaped rather than
-    /// left behind.
+    /// promptly, and the client that it started is killed and reaped.
     async fn a_hung_docker_call_stops_on_cancellation(way: Way) {
         let docker = FakeDocker::new("run");
         let (runner, _plugin) = way(OciRunner::new().into());
@@ -1400,7 +1393,7 @@ mod tests {
         .unwrap_or_else(|_elapsed| panic!("the container was left running: {:?}", docker.calls()));
     }
 
-    /// The same, when the cancellation arrives as the future being dropped.
+    /// When the future of a hung `docker run` is dropped, its client is killed.
     async fn a_hung_docker_call_dies_with_its_dropped_future(way: Way) {
         let docker = FakeDocker::new("run");
         let (runner, _plugin) = way(OciRunner::new().into());
@@ -1448,13 +1441,13 @@ mod tests {
         })
     }
 
-    /// A daemon that never answers `docker info` is no route once the
-    /// deadline passes, saying so, and its client is killed: the run is
-    /// refused, not hung.
+    /// When a daemon never answers `docker info`, there is no route once the
+    /// deadline passes. The refusal says so, the client is killed, and the run
+    /// does not hang.
     ///
-    /// On a busy machine the deadline can kill the client before it recorded
-    /// its pid, which leaves no process to check. The refusal is checked all
-    /// the same, and a fresh client is asked again with twice the time.
+    /// On a busy machine the deadline can kill the client before it records
+    /// its pid, which leaves no process to check. The test still checks the
+    /// refusal, and asks a new client again with twice the time.
     async fn a_silent_daemon_is_no_route_once_the_deadline_passes(way: Way) {
         for deadline_ms in [300, 600, 1_200, 2_400, 4_800, 9_600] {
             let deadline = std::time::Duration::from_millis(deadline_ms);

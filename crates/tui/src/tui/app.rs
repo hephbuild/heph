@@ -16,18 +16,17 @@ pub(crate) enum Control {
     StayPaused,
 }
 
-/// Why the TUI is stepping aside — which decides who owns Ctrl-C while it is
-/// down. The renderer leaves raw mode to pause, so the terminal starts
-/// generating SIGINT again the moment it does; this says what should happen to
-/// that press.
+/// Why the TUI pauses, which decides who owns Ctrl-C while it is down. The
+/// renderer leaves raw mode to pause, so from then on the terminal turns a
+/// Ctrl-C press into SIGINT. This says what that press does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PauseFor {
-    /// Something is *writing* to the cooked terminal — a diagnostic, a stdout
-    /// flush, or a target running with the terminal attached. Nobody is typing
-    /// at anything, so Ctrl-C still belongs to heph and must cancel the run.
+    /// Something is *writing* to the cooked terminal: a diagnostic, a stdout
+    /// flush, or a target running with the terminal attached. The user types
+    /// into nothing, so Ctrl-C still belongs to heph and must cancel the run.
     Output,
-    /// The user is *typing* at something heph is hosting (`heph run --shell`).
-    /// Every keystroke, Ctrl-C included, belongs to that session — heph must
+    /// The user is *typing* into something heph hosts (`heph run --shell`).
+    /// Every keystroke, Ctrl-C included, belongs to that session. heph must
     /// not read it as "cancel the build".
     Input,
 }
@@ -43,13 +42,13 @@ impl PauseFor {
 pub struct AppContext {
     sink: LogSink,
     control: Option<mpsc::UnboundedSender<Control>>,
-    /// Build-event sender, plumbed into the request state the app builds so the
+    /// Build-event sender, passed to the request state the app builds so the
     /// engine's progress events reach the renderer's view. The backend owns the
     /// receiving end. `None` only in contexts with no renderer.
     events: Option<EventSender>,
     /// Background-work (sandbox cleanup) counter shared with the request state
-    /// the app builds. The backend owns the other clone and polls it on exit so
-    /// the renderer stays up until fire-and-forget cleanups have drained.
+    /// the app builds. The backend owns the other clone and polls it on exit, so
+    /// the renderer stays up until the background cleanups are done.
     bg_pending: PendingCounter,
     /// Asks the line backend which failures its view printed as they failed
     /// ([`failures_printed`](Self::failures_printed)). `None` on the
@@ -93,12 +92,13 @@ impl AppContext {
     }
 
     /// The addrs whose failure the line backend's view printed the moment it
-    /// failed ([`CIAppView::failures_printed`]), answered once the view has
-    /// folded every event sent before this call: a failure recorded by then
-    /// had its `ResultEnd` sent first, so the answer covers it. What the end
-    /// of a CI run leaves out of its failure boxes — only what was printed,
-    /// never what was merely expected to be. Empty on the interactive backend
-    /// and when the backend cannot answer, so nothing is left out.
+    /// failed ([`CIAppView::failures_printed`]). The end of a CI run leaves
+    /// these out of its failure boxes.
+    ///
+    /// The answer comes once the view has folded every event sent before this
+    /// call. A failure recorded by then had its `ResultEnd` sent first, so the
+    /// answer covers it. Empty on the interactive backend and when the backend
+    /// cannot answer, so nothing is left out.
     pub async fn failures_printed(&self) -> std::collections::HashSet<hcore::events::Addr> {
         let Some(tx) = &self.printed else {
             return std::collections::HashSet::new();
@@ -115,22 +115,22 @@ impl AppContext {
     }
 
     /// The session the run records into: the slot handed to
-    /// [`run_app`](crate::tui::run_app) (the sink's, which `run_app` checks is
-    /// the same one). Where a command records what it prints outside the
-    /// event stream, like the failure report on the line backend.
+    /// [`run_app`](crate::tui::run_app), which checks that the sink has the
+    /// same one. A command records here what it prints outside the event
+    /// stream, like the failure report on the line backend.
     pub fn session(&self) -> &super::session::SessionSlot {
         self.sink.session()
     }
 
-    /// The build-event sender to plumb into the request state, e.g.
+    /// The build-event sender to pass to the request state, e.g.
     /// `engine.new_state_full(fail_fast, ctx.event_sender(), ctx.bg_pending())`.
     pub fn event_sender(&self) -> Option<EventSender> {
         self.events.clone()
     }
 
-    /// The background-work counter to plumb into the request state alongside
-    /// `event_sender`, so the engine's sandbox cleanups register against the
-    /// counter the renderer watches on exit.
+    /// The background-work counter to pass to the request state with
+    /// `event_sender`, so the engine counts its sandbox cleanups in the
+    /// counter that the renderer watches on exit.
     pub fn bg_pending(&self) -> PendingCounter {
         Arc::clone(&self.bg_pending)
     }
@@ -144,7 +144,7 @@ impl AppContext {
     /// log sink to direct passthrough. On guard drop the renderer resumes.
     /// In CI mode this is a no-op.
     ///
-    /// Pauses as [`PauseFor::Output`] — Ctrl-C stays heph's. Use
+    /// Pauses as [`PauseFor::Output`], so Ctrl-C still belongs to heph. Use
     /// [`Pauser::pause_for`] to hand the keyboard over instead.
     pub async fn pause(&self) -> PauseGuard<'_> {
         pause_inner(&self.control, PauseFor::Output).await;
@@ -177,16 +177,16 @@ pub struct Pauser {
 }
 
 impl Pauser {
-    /// Pause as [`PauseFor::Output`] — heph keeps Ctrl-C.
+    /// Pause as [`PauseFor::Output`]: heph keeps Ctrl-C.
     pub async fn pause(&self) -> OwnedPauseGuard {
         self.pause_for(PauseFor::Output).await
     }
 
     /// Pause, saying who owns the keyboard while the TUI is down. Only
-    /// [`PauseFor::Input`] suppresses the shutdown trigger, and only a caller
-    /// that is genuinely handing the user's keystrokes to something else
-    /// (`--shell`) may ask for it: a paused TUI is in cooked mode, so anything
-    /// else would silently eat the run's only Ctrl-C.
+    /// [`PauseFor::Input`] suppresses the shutdown trigger. Only a caller that
+    /// hands the user's keystrokes to something else (`--shell`) may ask for
+    /// it. In any other pause, Ctrl-C would then do nothing, and the user
+    /// could not cancel the run.
     pub async fn pause_for(&self, kind: PauseFor) -> OwnedPauseGuard {
         pause_inner(&self.control, kind).await;
         OwnedPauseGuard {
@@ -204,10 +204,10 @@ impl OwnedPauseGuard {
     /// ends, and resumes asked for later are ignored. A finished run is then
     /// not held on screen either, since holding it means reading keys.
     ///
-    /// For a run whose terminal was handed to a tool that has now exited
-    /// (`heph run <entrypoint>`): a resume puts the terminal in raw mode,
-    /// queries the cursor and reads events, which takes whatever the user typed
-    /// for their shell once the tool had gone.
+    /// Use it for a run that handed its terminal to a tool, once the tool has
+    /// exited (`heph run <entrypoint>`). A resume puts the terminal in raw
+    /// mode, queries the cursor and reads events. That would take what the user
+    /// typed for their shell after the tool exited.
     pub fn keep_until_exit(mut self) {
         if let Some(tx) = self.control.take() {
             drop(tx.send(Control::StayPaused));
@@ -295,9 +295,9 @@ pub enum MouseInput {
 
 /// A scrolling pane's whole text, handed to the backend as a drag starts in
 /// it ([`TUIAppView::selection_doc`]). While the button is down the backend
-/// draws the pane from these rows, scrolled as the drag scrolls it, and
-/// copies from them: what was selected, on screen or not, with no view
-/// call until the release.
+/// draws the pane from these rows, scrolled as the drag scrolls it. It also
+/// copies the selection from them, on screen or not. It does not call the view
+/// until the release.
 #[derive(Debug)]
 pub struct SelectDoc {
     /// The screen rows the pane takes, the full width of them: its rows are
@@ -337,16 +337,16 @@ impl DocRow {
 
 /// Aggregates the engine's build-event stream and renders progress in the
 /// interactive TUI. The renderer drives the terminal lifecycle and feeds events
-/// in; *what* gets drawn is entirely the view's call.
-/// [`crate::tui::TuiProgressView`] is the paved road; implement this directly
-/// for bespoke UI.
+/// in. The view alone decides *what* is drawn.
+/// [`crate::tui::TuiProgressView`] is the default choice. Implement this
+/// directly for a custom UI.
 pub trait TUIAppView: Send {
     /// Fold one build event into the view's state. The repaint happens later on
     /// the render tick, so this must not draw.
     fn apply(&mut self, ev: &BuildEvent);
 
     /// Number of pinned inline viewport rows to reserve, given the full terminal
-    /// height. The paved-road view targets one third of the terminal.
+    /// height.
     fn rows(&self, term_height: u16) -> u16;
 
     /// Scroll the body by `delta` rows (negative = up, positive = down). Called
@@ -451,12 +451,12 @@ pub trait TUIAppView: Send {
     /// `q` on the main view while the run is still going. No-op by default: in
     /// a run of this process `q` does nothing and Ctrl-C cancels. A session
     /// viewer (`heph session attach`) detaches here, and the run it shows goes
-    /// on — a viewer never cancels anything.
+    /// on: a viewer never cancels anything.
     fn quit_while_running(&mut self) {}
 
-    /// Whether `q` leaves from every screen, not only the main view: a
+    /// Whether `q` leaves from every screen, not only the main view. True for a
     /// session viewer, where `q` detaches from the dashboard and the target
-    /// screens too (I11). Default `false`: off the main view `q` goes back.
+    /// screens too. Default `false`: off the main view `q` goes back.
     fn quits_from_any_screen(&self) -> bool {
         false
     }
@@ -524,26 +524,26 @@ pub trait TUIAppView: Send {
     /// size borders, scroll long labels, and grow its body to fill the rows.
     fn render(&self, spinner: &str, now_ms: u64, width: u16, height: u16) -> Vec<Line<'static>>;
 
-    /// Whether the viewport should stay open after the run finishes and wait for
-    /// an explicit quit (`q` / Ctrl-C) instead of auto-exiting — e.g. the user
-    /// navigated away from the main view and would lose what they are looking at
-    /// on auto-tear-down. Default `false` (auto-exit).
+    /// Whether the viewport stays open after the run finishes and waits for an
+    /// explicit quit (`q` / Ctrl-C). For example, a user who left the main view
+    /// would otherwise lose what they are looking at. Default `false`: the
+    /// viewport closes on its own.
     fn hold_after_finish(&self) -> bool {
         false
     }
 
-    /// Mark the run as finished at `at_ms`, the instant its elapsed clock
-    /// freezes at and the final summary measures against. Called when the
-    /// viewport is held open (it then surfaces a "done — press q to quit"
+    /// Mark the run as finished at `at_ms`. The elapsed clock stops at that
+    /// instant, and the final summary measures against it. Called when the
+    /// viewport is held open (the view then shows a "done — press q to quit"
     /// notice) and again at teardown, before [`Self::last_render`]. No-op by
     /// default.
     fn set_finished(&mut self, _at_ms: u64) {}
 
-    /// The user stopped the run before it finished — a ctrl-c key that
-    /// stopped it, or SIGINT/SIGTERM/SIGHUP — so the final summary says
-    /// "stopped". Not called for fail-fast cancellation, which also cancels
-    /// targets but is the build's own doing. Called before
-    /// [`Self::last_render`]. No-op by default.
+    /// The user stopped the run before it finished, with a ctrl-c key or with
+    /// SIGINT/SIGTERM/SIGHUP, so the final summary says "stopped". Not called
+    /// for fail-fast cancellation: that also cancels targets, but the build
+    /// does it, not the user. Called before [`Self::last_render`]. No-op by
+    /// default.
     fn set_stopped(&mut self) {}
 
     /// Whether [`Self::set_stopped`] was called (or, for a viewer, the run
@@ -583,7 +583,7 @@ pub trait TUIAppView: Send {
 
 /// Aggregates the engine's build-event stream and renders progress in non-TUI
 /// (CI / piped) mode, through the log sink. [`crate::tui::CiProgressView`] is
-/// the paved road; implement this directly for bespoke output.
+/// the default choice. Implement this directly for custom output.
 pub trait CIAppView: Send {
     /// Called once before the run starts.
     fn begin(&self) {}
@@ -611,9 +611,10 @@ pub trait CIAppView: Send {
     /// Ignored by default.
     fn set_sink(&mut self, _sink: crate::tui::log_sink::LogSink) {}
 
-    /// The addrs whose failure this view has printed as it failed, with the
-    /// rows the end-of-run box would have carried: the box leaves them out
-    /// ([`AppContext::failures_printed`]). A view that prints none says so.
+    /// The addrs whose failure this view printed as it failed, with the same
+    /// rows as the box at the end of the run. That box leaves them out
+    /// ([`AppContext::failures_printed`]). Include only what was printed, never
+    /// what the view expects to print. Empty by default.
     fn failures_printed(&self) -> std::collections::HashSet<hcore::events::Addr> {
         std::collections::HashSet::new()
     }
@@ -628,12 +629,12 @@ pub trait App: Send {
     /// The non-TUI (CI / piped) view for this command's progress.
     type CiView: CIAppView;
 
-    /// Build the interactive view. Use [`crate::tui::TuiProgressView`] for the
-    /// paved road.
+    /// Build the interactive view. The default choice is
+    /// [`crate::tui::TuiProgressView`].
     fn tui_view(&self) -> Self::TuiView;
 
-    /// Build the non-TUI view. Use [`crate::tui::CiProgressView`] for the paved
-    /// road.
+    /// Build the non-TUI view. The default choice is
+    /// [`crate::tui::CiProgressView`].
     fn ci_view(&self) -> Self::CiView;
 
     /// Run the business logic. May call `ctx.pause()` to suspend the TUI.

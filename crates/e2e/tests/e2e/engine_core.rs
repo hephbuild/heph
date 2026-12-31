@@ -64,8 +64,6 @@ target(name = "b", driver = "bash", run = "printf 'BBB' > $OUT", out = "b.txt")
 "#,
     );
 
-    // Read each artifact immediately — the engine writes all tars to a shared temp path
-    // so content must be consumed before the next target overwrites it.
     let a = ws.run("//multi:a").await?;
     let a_content = common::artifact_string(&a);
 
@@ -162,9 +160,9 @@ async fn test_failure_surfaces_process_log_tail() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_output_selection_filters_to_named_output() -> anyhow::Result<()> {
-    // `heph run --output foo` resolves only the requested output group; the
-    // sibling output's artifact must not surface. Mirrors the OutputMatcher::Exact
-    // path the CLI takes.
+    // `heph run --output foo` resolves only the requested output group, and the
+    // artifact of the other output must not appear. The CLI takes the same
+    // `OutputMatcher::Exact` path.
     let ws = Workspace::new();
     ws.write_build_file(
         "sel",
@@ -212,14 +210,15 @@ async fn test_output_selection_unknown_name_errors() -> anyhow::Result<()> {
 
 /// A command that is still running must not stop another from rebuilding.
 ///
-/// A request keeps a riding read on every target whose artifacts it still
-/// uses, and a long-running `heph run` uses them as long as its process lives. The read used to cover the whole addr, so a second `heph` needing a
-/// *new* revision of one of those targets — an input changed in between —
-/// parked behind it until the first command exited, reporting
-/// `(locked, holder unknown)`. Readers now hold only the revision they read.
+/// A request keeps a read lock on every target whose artifacts it still uses,
+/// and a long-running `heph run` uses them as long as its process lives. A
+/// reader holds only the revision it reads. If the lock covered the whole addr,
+/// a second `heph` that needs a *new* revision, because an input changed in
+/// between, would wait until the first command exits and report
+/// `(locked, holder unknown)`.
 ///
-/// Two engines over one root are two `heph` processes as far as the `flock`
-/// backend is concerned: the kernel arbitrates per open file description.
+/// For the `flock` backend, two engines over one root are two `heph`
+/// processes: the kernel arbitrates per open file description.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_running_command_does_not_block_a_rebuild_of_a_new_revision() -> anyhow::Result<()> {
     use heph::engine::{OutputMatcher, ResultOptions};
@@ -269,18 +268,17 @@ async fn a_running_command_does_not_block_a_rebuild_of_a_new_revision() -> anyho
     Ok(())
 }
 
-/// A read lock lasts as long as the artifacts are in use — not as long as the
+/// A read lock lasts as long as the artifacts are in use, not as long as the
 /// request, and so not as long as the process.
 ///
 /// An LSP or a daemon keeps a request (or the engine) alive indefinitely. If
-/// the per-request memoizers kept a resolved target's read lock, every target
-/// it ever resolved would stay locked machine-wide: no `--force` rebuild, no
-/// GC, from any other `heph`. Here the first engine resolves a target, drops
-/// the result but keeps the request, and a second engine force-rebuilds that
-/// very revision — which needs every reader of it gone.
+/// the per-request memoizers kept a resolved target's read lock, every revision
+/// it ever resolved would stay locked machine-wide, and no other `heph` could
+/// delete one. Here the first engine resolves a target, drops the result but
+/// keeps the request, and a second engine force-rebuilds that same revision.
 ///
-/// And the request still works afterwards: resolving the target again in the
-/// same request re-acquires the read rather than relying on one it let go.
+/// The request still works afterwards: resolving the target again in the same
+/// request takes the read lock again, and does not rely on the one it released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_request_holds_no_lock_on_results_it_no_longer_uses() -> anyhow::Result<()> {
     use heph::engine::{OutputMatcher, ResultOptions};
@@ -335,9 +333,10 @@ async fn a_live_request_holds_no_lock_on_results_it_no_longer_uses() -> anyhow::
     Ok(())
 }
 
-/// Whether `e` is a revision that changed under a lapsed read: on its chain,
-/// or as the typed fact of the failure the request recorded (whose chain is
-/// not kept), and said once, without the address repeated.
+/// Whether `e` says that a revision changed after the request released its
+/// read lock. The error is on `e`'s chain, or is the typed fact of the failure
+/// the request recorded, whose chain is not kept. It is said once, without the
+/// address repeated.
 fn is_revision_changed(e: &anyhow::Error, addr: &heph::htaddr::Addr) -> bool {
     let typed = e.chain().any(|c| {
         c.is::<heph::engine::error::RevisionChangedError>()
@@ -362,11 +361,11 @@ async fn resolve_all(
         .await
 }
 
-/// A request that comes back to a revision after its read lapsed must not hand
-/// out what it memoized if another `heph` `clean`ed that revision in between:
-/// the blobs those artifacts point at are gone. It re-acquires the read, finds
-/// the manifest missing, and fails with the typed error — never an IO error
-/// on a dangling blob.
+/// A request can come back to a revision after it released its read lock. It
+/// must not hand out what it memoized if another `heph` `clean`ed that revision
+/// in between: the blobs those artifacts point at are gone. It takes the read
+/// lock again, finds the manifest missing, and fails with the typed error,
+/// never with an IO error on a missing blob.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revision_cleaned_while_unused_is_not_served_from_the_request() -> anyhow::Result<()> {
     use heph::engine::ResultOptions;
@@ -456,10 +455,10 @@ async fn a_revision_cleaned_and_rebuilt_alike_while_unused_is_served() -> anyhow
 }
 
 /// The same for a non-reproducible target `--force`-rebuilt by another `heph`
-/// while the request was not using it: the key holds other outputs now.
+/// while the request was not using it: the key then holds other outputs.
 /// Serving them under the hashout this request already handed out would be a
-/// silently wrong build. It gets its own bytes while they are there, and an
-/// error once they are not.
+/// silently wrong build. The request gets its own bytes while they are there,
+/// and an error once they are not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revision_rebuilt_differently_while_unused_is_not_served() -> anyhow::Result<()> {
     use heph::engine::ResultOptions;
@@ -485,10 +484,10 @@ async fn a_revision_rebuilt_differently_while_unused_is_not_served() -> anyhow::
         ..ResultOptions::default()
     };
     // The sqlite cache commits through a write-behind queue. Hold `other`'s
-    // writes there: the window a slow writer thread used to open by chance
-    // (once in CI, on linux/amd64), held open on purpose. A forced build that
-    // returned now would have released its lock on a revision no other engine
-    // can see yet, and `resident` would revalidate against the old manifest.
+    // writes there, as a slow writer thread can do by chance. A forced build
+    // that returned while they are held would have released its lock on a
+    // revision no other engine can see yet, and `resident` would revalidate
+    // against the old manifest.
     let hold = other.hold_local_cache_writes();
     let mut build = tokio::spawn({
         let (other, addr) = (std::sync::Arc::clone(&other), addr.clone());
@@ -520,7 +519,7 @@ async fn a_revision_rebuilt_differently_while_unused_is_not_served() -> anyhow::
     drop(again);
     drop(rebuilt);
 
-    // Deleted, they are gone, and what is built there next is not them.
+    // `clean` deletes those bytes, and the next build makes others.
     let stats = other
         .clone()
         .clean(
@@ -541,8 +540,9 @@ async fn a_revision_rebuilt_differently_while_unused_is_not_served() -> anyhow::
 
 /// Revalidation compares hashouts, not timestamps: a reproducible rebuild by
 /// another `heph` wrote the same bytes, so a request coming back to a revision
-/// it first resolved as a cache *hit* is still served. (The executed case is
-/// `a_live_request_holds_no_lock_on_results_it_no_longer_uses`.)
+/// it first resolved as a cache *hit* is still served.
+/// `a_live_request_holds_no_lock_on_results_it_no_longer_uses` covers a
+/// revision that the request built.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reproducible_rebuild_while_unused_still_serves_the_request() -> anyhow::Result<()> {
     use heph::engine::ResultOptions;
@@ -574,10 +574,10 @@ async fn a_reproducible_rebuild_while_unused_still_serves_the_request() -> anyho
     Ok(())
 }
 
-/// A meta edge — a dependent folding this target's hashout into its own key —
-/// reads no bytes, so it takes no lock at all: not when it first resolves the
-/// target, and not when the request comes back to it. Observed by another
-/// `heph` holding the revision's write lock: the resolution still answers.
+/// A dependent that only puts this target's hashout into its own key reads no
+/// bytes, so it takes no lock at all: not when it first resolves the target,
+/// and not when the request comes back to it. The test shows it by holding the
+/// revision's write lock in another `heph`: the resolution still answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hashout_only_resolution_takes_no_lock() -> anyhow::Result<()> {
     use heph::engine::{OutputMatcher, ResultOptions};
@@ -625,24 +625,24 @@ async fn a_hashout_only_resolution_takes_no_lock() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `cache.history` must be enforced *by the run that broke the budget*, not
-/// left for the next `heph gc`.
+/// The run that exceeds the `cache.history` budget must enforce it, not leave
+/// it for the next `heph tool gc`.
 ///
 /// Three runs of one target, each with a different script, write three cache
-/// revisions; the default history budget is 1, so by the end of the third run
-/// the two older revisions owe us their disk back. Observed through `gc_all`:
-/// a post-run sweep that still finds revisions to reclaim is proof the in-run
-/// trim never happened.
+/// revisions. The default history budget is 1, so by the end of the third run
+/// the two older revisions must be deleted. The test checks it with `gc_all`: a
+/// sweep after the run that still finds revisions to delete proves that the run
+/// did not trim.
 ///
-/// Each run gets a fresh engine over the same root — the next `heph run`'s view
-/// of the same on-disk cache. That is not incidental: an in-process re-run
-/// replays the memoized spec, so the rewritten BUILD file would produce the
-/// same `hashin` and no second revision, and the test could not fail.
+/// Each run gets a fresh engine over the same root, as the next `heph run`
+/// would. The test needs it: a second run on the same engine reuses the
+/// memoized spec, so the rewritten BUILD file would produce the same `hashin`
+/// and no second revision, and the test could not fail.
 ///
-/// The run is driven through `result_addr` rather than `Workspace::run` so the
-/// test owns the two things that decide the outcome, exactly as `heph run`
-/// does: the result is released before the request state, and the run is not
-/// over until the background queue drains.
+/// The test calls `result_addr`, not `Workspace::run`, to control the two
+/// things that decide the outcome, as `heph run` does: it releases the result
+/// before the request state, and the run is not over until the background queue
+/// drains.
 #[tokio::test]
 async fn cache_history_is_enforced_by_the_end_of_the_run() -> anyhow::Result<()> {
     use heph::engine::{Engine, OutputMatcher, ResultOptions};
@@ -655,7 +655,7 @@ async fn cache_history_is_enforced_by_the_end_of_the_run() -> anyhow::Result<()>
 
     for v in ["v1", "vv22", "vvv333"] {
         // A different script is a different def hash, hence a different
-        // `hashin` — a genuinely new revision rather than a re-hit.
+        // `hashin` and a new revision, not a cache hit.
         ws.write_build_file(
             "hist",
             &format!(
@@ -681,16 +681,15 @@ async fn cache_history_is_enforced_by_the_end_of_the_run() -> anyhow::Result<()>
                 &ResultOptions::default(),
             )
             .await?;
-        // Precondition: each run really did rebuild. If this ever reports a
-        // stale value the runs are sharing a revision and the assertions below
-        // become vacuous.
+        // Precondition: each run did rebuild. If this reports a stale value, the
+        // runs share a revision and the assertions below prove nothing.
         assert_eq!(
             common::artifact_string(&result),
             v,
             "each run must produce its own revision"
         );
-        // Release the artifacts, then the request — the order `heph run`'s
-        // locals unwind in, and the order that frees the addr's riding read.
+        // Release the artifacts, then the request. `heph run` drops its locals
+        // in this order, and it releases the read lock.
         drop(result);
         drop(rs);
 
@@ -706,17 +705,16 @@ async fn cache_history_is_enforced_by_the_end_of_the_run() -> anyhow::Result<()>
         }
         drop(engine);
 
-        // Assert per run, not once at the end. A single check after the last run
-        // cannot tell "every run enforced its budget" from "only the last one
-        // did" — run 3's trim protects its own revision and deletes both older
-        // ones, so an end-only assertion passes even when two of the three trims
-        // silently lost their lock.
+        // Assert after each run, not once at the end. A single check after the
+        // last run cannot tell "every run enforced its budget" from "only the
+        // last one did": run 3's trim protects its own revision and deletes both
+        // older ones, so that check passes even when the first two trims silently
+        // lost their lock.
         //
-        // `gc_all` is the oracle because it reports what a sweep still finds to
-        // reclaim; anything above zero is a trim that did not happen. It is also
-        // destructive, which is what makes it a *tight* check — it leaves the
-        // cache in the state the trim should already have produced, so the next
-        // iteration starts clean and any failure is attributable to one run.
+        // `gc_all` reports what a sweep still finds to delete, and anything above
+        // zero is a trim that did not happen. It also deletes what it finds, so
+        // it leaves the cache as the trim should have left it. The next iteration
+        // then starts clean, and a failure belongs to one run.
         let sweeper = ws.reopen()?;
         let stats = sweeper.clone().gc_all(sweeper.new_state()).await?;
         assert_eq!(
@@ -733,10 +731,10 @@ async fn cache_history_is_enforced_by_the_end_of_the_run() -> anyhow::Result<()>
 }
 
 /// A pipeline whose *producer* fails must fail the target. Without `-o
-/// pipefail` the status is the last stage's — `cat`'s 0 — so the run
+/// pipefail` the status is the 0 of the last stage, `cat`, so the run
 /// "succeeds" and the engine caches a revision for a build that failed. This
 /// is why the shell drivers are `bash` and not POSIX `sh`, which has no
-/// portable pipefail (dash rejects the option outright).
+/// portable pipefail: dash rejects the option.
 #[tokio::test]
 async fn pipeline_producer_failure_fails_the_target() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -752,7 +750,7 @@ async fn pipeline_producer_failure_fails_the_target() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `driver = "sh"` is gone: a target naming it must fail to resolve, not
+/// There is no `sh` driver. A target that names it must fail to resolve, not
 /// silently fall back to another shell.
 #[tokio::test]
 async fn sh_driver_no_longer_exists() -> anyhow::Result<()> {

@@ -41,14 +41,15 @@ impl<'a> Lent<&'a Waker> {
     }
 }
 
-/// Wakers are the executor's code. What it panics with must not unwind into the
-/// other side, and there is nobody to tell.
+/// Runs code of the executor, which made the waker. Its panic must not unwind
+/// into the other side, and is dropped, because no caller can receive it.
 fn quietly(conn: &Conn, f: impl FnOnce()) {
     let _scope = Scope::Short.enter(conn);
     drop(guarded(f));
 }
 
-/// `W` is that of the table that this is in, and so is it for [`wake_by_ref`].
+/// `W` is the `W` of the [`Lent`] that `data` points at. Each table fixes it, here
+/// and for [`wake_by_ref`].
 pub(super) unsafe extern "C" fn clone<W: Borrow<Waker>>(data: *const c_void) -> HephWaker {
     // SAFETY: the data of a waker that has not ended points at its `Lent`.
     let Lent { waker, conn } = unsafe { &*data.cast::<Lent<W>>() };

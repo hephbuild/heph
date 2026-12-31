@@ -24,8 +24,8 @@ enum TestmainMode {
     Internal,
     /// External xtests only (pkg.xtest_go_files). testmain.go imports `_xtest "P_test"`.
     Xtest,
-    /// Both (legacy/combined). Kept for callers that haven't split yet. The
-    /// default when `mode` is absent (back-compat with combined-bin callers).
+    /// Both, in one binary. The default when `mode` is absent, for callers that
+    /// build one combined test binary.
     #[default]
     Both,
 }
@@ -52,27 +52,27 @@ struct GoTestmainDef {
 }
 
 /// Bump to invalidate every cached `testmain.go` whenever the generation logic
-/// changes (the test-function scanner, the emitted bootstrap shape, …) — the
-/// def hash is otherwise just `golist_origin_id + mode`, so a pure logic change
-/// would be served stale from cache.
+/// changes (the test-function scanner, the emitted bootstrap shape, …). The
+/// def hash otherwise holds only `golist_origin_id + mode`, so without a bump
+/// the cache serves the output of the old logic.
 ///
-/// - 1: comment/string-aware scanner (no longer pulls a commented-out
-///   `func Test…` into testmain.go); no no-match guard.
-/// - 2: the testmain exits 1 when `-test.run` matches no test in the binary
-///   (D16's `-test.run` guard). Retired: it shipped with two outputs.
-/// - 3: the guard covers `-test.bench` too, matched against the benchmarks
-///   (D16's bench guard).
+/// - 1: the scanner knows comments and strings, so a commented-out
+///   `func Test…` stays out of testmain.go. There is no no-match guard.
+/// - 2: the testmain exits 1 when `-test.run` matches no test in the binary.
+///   Two different outputs shipped under this version.
+/// - 3: the guard covers `-test.bench` too, matched against the benchmarks.
 /// - 4: the check runs after the run: each entry marks that `testing` called
-///   it, and the flags are read as `testing` parsed them, in place of a guard
-///   that predicted the selection from `os.Args` before `MainStart`.
+///   it, and the flags are read as `testing` parsed them. The guard of 2 and 3
+///   predicted the selection from `os.Args` before `MainStart`.
 ///
 /// A version that reached any release, a PR pre-release included, is never
-/// reused for different bytes: a cache that heph filled serves them.
+/// reused for different bytes: a cache that heph filled still serves the old
+/// ones.
 ///
-/// `gen_testmain`'s `SHIPPED_TESTMAIN_FORMATS` is the append-only history of
-/// shipped (version, output digest) rows, and `go_testmain_format_golden`
-/// requires this value to be its last row with today's digest: changing the
-/// output fails that test until a bump appends a row.
+/// `gen_testmain`'s `SHIPPED_TESTMAIN_FORMATS` is the append-only list of
+/// shipped (version, output digest) rows. `go_testmain_format_golden` requires
+/// this value to be its last row, with the digest of the current output. So a
+/// change of the output fails that test until a bump appends a row.
 pub(crate) const GO_TESTMAIN_FORMAT_VERSION: u32 = 4;
 
 impl Hash for GoTestmainDef {
@@ -120,11 +120,11 @@ impl ManagedDriver for GoTestmainDriver {
 
         let golist_origin_id = dep_origin("golist");
 
-        // Beside the golist, the test source files: sandboxed inputs so the driver
-        // never reaches outside the sandbox. Each addr is a pluginfs file or a
-        // codegen TargetAddr resolved by the provider — already present in
-        // deps.test / deps.xtest at spec build time. The golist names the files the
-        // run reads, so the order of the deps reaches nothing.
+        // The test source files are inputs beside the golist, so the driver never
+        // reads outside the sandbox. Each addr is a pluginfs file or a codegen
+        // target. The provider resolved it into deps.test / deps.xtest when it
+        // built the spec. The golist names the files the run reads, so the order of
+        // the deps has no effect.
         deps.retain(|group, _| matches!(group.as_str(), "golist" | "test" | "xtest"));
         let (inputs, _) = dep_inputs(&deps, &pkg, &[], |_, _| DepShape::staged(&[]))?;
 
@@ -171,14 +171,14 @@ impl ManagedDriver for GoTestmainDriver {
         let pkg = read_golist(&req, &def.golist_origin_id).context("go_testmain")?;
 
         // Test sources are declared inputs (deps.test / deps.xtest), staged by the
-        // engine into the sandbox package dir. Pass only relative names so absolute
-        // sandbox paths never leak into the cached analysis; analyzer streams files
-        // line-by-line out of `sandbox_pkg_dir`.
+        // engine into the sandbox package dir. Pass only relative names, so that no
+        // absolute sandbox path reaches the cached analysis. The analyzer reads the
+        // files line by line from `sandbox_pkg_dir`.
         //
-        // `mode` gates which sets are analyzed so the internal testmain doesn't
-        // try to open xtest files (and vice versa). The split-bin design relies
-        // on this: internal bin's testmain only sees `_test "P"`, xtest bin's
-        // testmain only sees `_xtest "P_test"`.
+        // `mode` selects which sets are analyzed, because the target of a split
+        // test binary stages only the files of that binary. The internal binary's
+        // testmain imports only `_test "P"`, and the xtest binary's only
+        // `_xtest "P_test"`.
         let mut file_refs: Vec<(&str, &str)> =
             Vec::with_capacity(pkg.test_go_files.len() + pkg.xtest_go_files.len());
         if matches!(def.mode, TestmainMode::Internal | TestmainMode::Both) {
@@ -259,8 +259,8 @@ mod tests {
         assert_eq!(resp.name, "testmain");
     }
 
-    /// Two packages staged by the golist dep, a group's: the order
-    /// they are listed in is not in the key, so neither is picked.
+    /// A golist dep on a group can stage two packages. Their order is not in
+    /// the key, so the driver refuses them and picks neither.
     #[test]
     fn two_golist_packages_are_refused() {
         crate::plugingo::deps::tests::assert_two_golists_refused(|root, input| {

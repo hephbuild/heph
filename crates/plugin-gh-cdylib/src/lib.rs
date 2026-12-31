@@ -1,17 +1,22 @@
 //! The `gh` (GitHub) plugin as a loadable library.
 //!
-//! It has the GitHub Actions reporting [`GhaHook`] (when the options say `hook:
-//! {enable: true}`; an inert [`OffHook`] otherwise, since a plugin's kinds must
-//! not depend on its options), the `release_asset` function and the `asset_url`
-//! driver, and what `gh` has for credentials. No provider. The extract
-//! `release_asset` declares is the host's builtin `archive.extract`, named
-//! rather than called: `plugin-gh` does not request `archive`'s codec feature
-//! (cargo may unify it on in a build alongside `heph`), and the linker drops the
-//! codecs from this cdylib since nothing in it calls them.
+//! It has:
 //!
-//! A bad `options:` entry fails no load: an option that does not decode is
-//! logged by a [`ConfigErrorHook`]. `release_asset` reads no option, so it is
-//! exported either way; a bad `server_url` or `api_url` argument fails that call.
+//! - a hook: the GitHub Actions reporting [`GhaHook`] when the options say
+//!   `hook: {enable: true}`, else an [`OffHook`] that does nothing. A plugin's
+//!   kinds must not depend on its options;
+//! - the `release_asset` function and the `asset_url` driver;
+//! - what `gh` has for credentials.
+//!
+//! It has no provider. `release_asset` declares its extract by naming the
+//! host's builtin `archive.extract`, and does not call it. So `plugin-gh` does
+//! not request `archive`'s codec feature. Cargo may still turn the feature on in
+//! a build alongside `heph`, but the linker drops the codecs from this cdylib,
+//! because nothing in it calls them.
+//!
+//! A bad `options:` entry does not fail the load: a [`ConfigErrorHook`] logs an
+//! option that does not decode. `release_asset` reads no option, so it is
+//! exported either way. A bad `server_url` or `api_url` argument fails that call.
 
 use hplugin::hook::Hook;
 use hplugin_gh::{ConfigErrorHook, GhOptions, GhaHook, OffHook, credential, release};
@@ -21,9 +26,9 @@ use std::sync::Arc;
 plugin_sdk::export!(PluginDef::new(build));
 
 fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
-    // Always a hook, whatever the options: the manifest's `entries` list the
-    // kinds this library creates and the engine holds the plugin to exactly
-    // those, so the kinds must not depend on the options.
+    // Always a hook, whatever the options. The manifest's `entries` list the
+    // kinds this library creates, and the engine requires exactly those, so the
+    // kinds must not depend on the options.
     let hook: Arc<dyn Hook> = match GhOptions::decode(&cx.options) {
         Ok(opts) if opts.hook.enable => Arc::new(GhaHook::new(opts.hook)),
         Ok(_) => Arc::new(OffHook),

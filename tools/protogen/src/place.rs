@@ -22,7 +22,7 @@ pub(crate) struct Places {
 }
 
 impl Places {
-    /// Of the schema of the checkout at `root`, which was compiled to `set`.
+    /// Reads the places in the schema of the checkout at `root`, which was compiled to `set`.
     pub(crate) fn read(root: &Path, set: &[u8]) -> anyhow::Result<Self> {
         let pool = DescriptorPool::decode(set).context("decoding the schema's descriptors")?;
         let mut elements = BTreeMap::new();

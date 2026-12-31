@@ -1,13 +1,12 @@
 //! The credential source seam: what a plugin implements to obtain material,
-//! and the material kinds a source yields and a presenter accepts (D3, D4,
-//! D25).
+//! and the material kinds a source yields and a presenter accepts.
 //!
 //! The chain, the store, the resolution key, nested credentials and target
 //! sources stay in core. A source sees one declaration's slice (its
 //! `config`) and a [`SourceContext`] the host hands it: the environment, a
-//! program lookup and a `run_command` that goes through the host's exec
-//! runner, never a spawn of its own (D25). Outcomes cross typed
-//! ([`ProbeOutcome::Skip`], [`Acquired::NeedsLogin`]), never as text.
+//! program lookup and a `run_command`. That command goes through the host's
+//! exec runner: a source never spawns a process of its own. Outcomes cross
+//! typed ([`ProbeOutcome::Skip`], [`Acquired::NeedsLogin`]), never as text.
 
 pub use super::sign_in::{
     ChoiceFrom, ChoiceRequest, ChoiceSlot, ChoiceUnavailable, Chosen, CommandExit, HostRefusal,
@@ -21,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// A material kind: the contract between what a source yields and what a
-/// presenter (or a cache scheme) accepts (D4).
+/// presenter (or a cache scheme) accepts.
 ///
 /// Kinds are declared by the plugins that know them, on a presenter's
 /// [`PresenterDecl::kinds`](super::PresenterDecl::kinds), and the host holds
@@ -123,10 +122,10 @@ impl MaterialKindDecl {
     }
 
     /// The kind a set of field names is structurally, when exactly one of
-    /// `kinds` fits (D4: a legacy undeclared source is typed from its
-    /// fields). A kind fits when the set holds every field it requires,
+    /// `kinds` fits. A source that declares no kind is typed this way, from
+    /// its fields. A kind fits when the set holds every field it requires,
     /// under one of its [`spellings`](Self::spellings) as
-    /// [`check`](Self::check) reads it; a kind that requires none (files)
+    /// [`check`](Self::check) reads it. A kind that requires none (files)
     /// never fits a field set.
     pub fn infer<'k>(fields: &BTreeSet<String>, kinds: &'k [MaterialKindDecl]) -> Option<&'k str> {
         let mut fits = kinds.iter().filter(|k| {
@@ -150,7 +149,7 @@ pub enum Yield {
     Fields(BTreeSet<String>),
     /// Named files, which a presenter reads as `${file:<name>}`.
     Files(BTreeSet<String>),
-    /// Unknown until acquire: the kind is checked then (E2).
+    /// Unknown until acquire: the kind is checked then.
     Deferred,
 }
 
@@ -193,7 +192,7 @@ pub fn accepted_kinds(accepts: &[AcceptedField], kinds: &[MaterialKindDecl]) -> 
 }
 
 /// The required fields of `accepts` that `fields` holds under none of their
-/// spellings. Compared byte-exact (T-K).
+/// spellings. Names are compared byte for byte.
 pub fn missing_fields<'a>(
     fields: &BTreeSet<String>,
     accepts: &'a [AcceptedField],
@@ -346,7 +345,7 @@ impl<F: Fn(&str) -> Option<String> + Send + Sync> EnvLookup for F {
     }
 }
 
-/// What the host hands a source (D25).
+/// What the host hands a source.
 #[async_trait::async_trait]
 pub trait SourceContext: Send + Sync {
     /// The workspace root, which relative paths are from.
@@ -357,8 +356,8 @@ pub trait SourceContext: Send + Sync {
     fn env(&self, name: &str) -> Option<String> {
         self.env_lookup().get(name)
     }
-    /// Every registered material kind (G3), which a source that declares a
-    /// kind by name looks it up among.
+    /// Every registered material kind. A source that declares a kind by name
+    /// looks it up here.
     fn kinds(&self) -> &[MaterialKindDecl];
     /// Whether `program` resolves where `runner` (or this host) would run it:
     /// `None` when it does, else the reason it does not.
@@ -409,9 +408,9 @@ pub trait CredentialSource: Send + Sync {
     /// The local name; the component is `<plugin>.<local>`.
     fn name(&self) -> &str;
     /// What a source of this kind declared with `config` yields. `kinds` is
-    /// every registered material kind (G3), handed typed rather than in
-    /// `config`, so a kind a source declares by name is looked up among them
-    /// and none of it reaches the source's resolution key.
+    /// every registered material kind, among which a source looks up a kind it
+    /// declares by name. They are handed typed rather than in `config`, so
+    /// none of them reaches the source's resolution key.
     ///
     /// Asked at every parse of the declaration, with no deadline: answer from
     /// `config` and `kinds` alone. A run that is cancelled drops the call.
@@ -420,8 +419,8 @@ pub trait CredentialSource: Send + Sync {
         config: &serde_json::Value,
         kinds: &[MaterialKindDecl],
     ) -> anyhow::Result<Yield>;
-    /// Does it apply here? Cheap by the kind's own design; the host bounds it
-    /// in time (I8).
+    /// Does it apply here? The source must keep this cheap, and the host
+    /// bounds it in time.
     async fn probe(
         &self,
         ctx: &dyn SourceContext,
@@ -434,17 +433,17 @@ pub trait CredentialSource: Send + Sync {
         config: &serde_json::Value,
     ) -> anyhow::Result<Acquired>;
     /// The handle to the source's sign-in, for a source that keeps per-user
-    /// state and drives its own sign-in. Not the "does it sign in" predicate:
-    /// [`sign_in_decl`](Self::sign_in_decl) is, and the host asks it first. A
-    /// source loaded from a cdylib answers `Some` here whatever it does; the
-    /// handle is valid only once `sign_in_decl` returned `Some`.
+    /// state and drives its own sign-in. It does not say whether the source
+    /// signs in: [`sign_in_decl`](Self::sign_in_decl) does, and the host asks
+    /// it first. A source loaded from a cdylib always answers `Some` here, so
+    /// the handle is valid only once `sign_in_decl` returned `Some`.
     fn sign_in(&self) -> Option<&dyn SignIn> {
         None
     }
     /// The state this declaration keeps, or `None` for a source that does
-    /// not sign in itself. What the host decides by: a source loaded from a
-    /// cdylib answers it across the seam, where [`sign_in`](Self::sign_in)
-    /// alone cannot tell.
+    /// not sign in itself. The host decides by this answer: a source loaded
+    /// from a cdylib gives it across the seam, where
+    /// [`sign_in`](Self::sign_in) alone cannot tell.
     ///
     /// Asked as [`SignIn::decl`] is.
     async fn sign_in_decl(&self, config: &serde_json::Value) -> anyhow::Result<Option<SignInDecl>> {
@@ -455,8 +454,8 @@ pub trait CredentialSource: Send + Sync {
     }
 }
 
-/// The kinds a source yields and a presentation accepts did not meet (I14).
-/// Names the source by index and label, and never holds material.
+/// The source does not yield every field that the presenter needs. It names
+/// the source by index and label, and never holds material.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KindMismatch {
     pub credential: String,
@@ -515,7 +514,7 @@ impl std::fmt::Display for KindMismatch {
 impl std::error::Error for KindMismatch {}
 
 /// Check one source's yield against the fields one presenter call needs.
-/// `Ok` for a deferred yield: that is checked at acquire (E2).
+/// `Ok` for a deferred yield: that is checked at acquire.
 pub fn check_kind(yields: &Yield, needs: &[AcceptedField]) -> Result<(), Vec<AcceptedField>> {
     let fields = match yields {
         Yield::Fields(f) => f,
@@ -532,7 +531,7 @@ pub fn check_kind(yields: &Yield, needs: &[AcceptedField]) -> Result<(), Vec<Acc
 }
 
 /// A field in a source's field map: a path into what the source printed, or
-/// a literal (D21). A path serializes as a bare string and a literal as
+/// a literal. A path serializes as a bare string and a literal as
 /// `{"literal": …}`, so the two can never share a resolution key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -662,7 +661,7 @@ mod tests {
                 .ends_with("it accepts basic. pass `username = \"…\"`"),
             "{err}"
         );
-        // Nothing missed with a hint: the message is unchanged.
+        // No missing field has a hint, so the message ends without one.
         let plain = KindMismatch {
             missing: vec![accepts("secret", &["token"], true)],
             ..err

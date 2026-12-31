@@ -1,9 +1,9 @@
 package main
 
-// `heph-govet -explain` (spec D17/A18): what a golangci-lint config enables
-// and suppresses, as one JSON document on stdout. It is a plugin-to-binary
-// interface like -format: the Go plugin's inspect target runs it and reads
-// `explain`, the document's version, and refuses one it does not know.
+// `heph-govet -explain`: what a golangci-lint config enables and suppresses, as
+// one JSON document on stdout. It is a plugin-to-binary interface like -format:
+// the Go plugin's inspect target runs it, reads `explain`, the document's
+// version, and refuses one it does not know.
 //
 //	HEPH_GOVET_GOLANGCI_CONFIG=<cfg> heph-govet -explain [-heph-root=<dir>]
 //	    [-heph-run-go=<go1.x>] [-heph-module=<module path>]

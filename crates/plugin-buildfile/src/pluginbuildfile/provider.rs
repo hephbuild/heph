@@ -52,17 +52,17 @@ pub fn build_file_patterns_from_options(
 }
 
 /// The buildfile-provider settings the formatter needs, resolved from a
-/// workspace `.hephconfig2`. Hands callers (the `build-fmt` command, the LSP)
-/// the patterns + indent with all config loading, decoding, and defaults
-/// handled here — they only supply a root.
+/// workspace `.hephconfig2`. The callers (the `build-fmt` command, the LSP)
+/// supply only a root: the config is loaded and decoded, and the defaults are
+/// applied, here.
 pub struct FormatSettings {
     pub patterns: Vec<glob::Pattern>,
     pub indent: usize,
 }
 
 impl FormatSettings {
-    /// Resolve from an optional workspace root. `None` — or a root with no
-    /// buildfile config — yields the defaults.
+    /// Resolve from an optional workspace root. `None`, or a root with no
+    /// buildfile config, yields the defaults.
     pub fn resolve(root: Option<&Path>) -> Self {
         let opts = root.map(buildfile_options).unwrap_or_default();
         FormatSettings {
@@ -106,13 +106,13 @@ pub const DEFAULT_INDENT: usize = 4;
 /// (handles literal names like `BUILD` and globs like `*.BUILD`), sorted for
 /// deterministic order. A package may have more than one BUILD file.
 ///
-/// **Diverges from the build.** This reads `std::fs` directly and pattern-matches
-/// a *lossy* name, where the engine's `find_build_files` goes through
-/// [`CachedWalker`], which rejects a non-UTF-8 name outright. So a
-/// `caf\xe9.BUILD` matches `*.BUILD` here (as `caf\u{FFFD}.BUILD`) and the
-/// formatter and LSP would open a file the build hard-refuses to see. Its
-/// callers are editor-side only, so this is a diagnosability trap rather than a
-/// hash route — but it should be routed through the walker.
+/// **Differs from the build.** This reads `std::fs` directly and matches the
+/// patterns against a *lossy* name. The engine's `find_build_files` goes through
+/// [`CachedWalker`], which rejects a non-UTF-8 name. So `caf\xe9.BUILD` matches
+/// `*.BUILD` here (as `caf\u{FFFD}.BUILD`), and the formatter and the LSP open a
+/// file that the build refuses. Only editor-side code calls this, so the
+/// difference can confuse a user but cannot reach a hash. It should still go
+/// through the walker.
 pub fn build_files_in_dir(dir: &Path, patterns: &[glob::Pattern]) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -142,39 +142,39 @@ pub struct Provider {
     /// Set via the `defaultDriver` provider option. `None` means a target with no
     /// driver is an error.
     pub default_driver: Option<String>,
-    /// Cache: pkg name → parsed BUILD file result. Avoids re-parsing the Starlark
-    /// AST on every `list`/`get`/`probe` call for the same package (3+ calls per
-    /// pkg in a typical run), and dedupes concurrent in-flight parses on the same
-    /// pkg. A package that evaluated is kept for the lifetime of the provider. A
+    /// Cache: package name → evaluated BUILD files. A typical run makes 3 or more
+    /// `list`/`get`/`probe` calls per package, and each would parse the Starlark
+    /// AST again. Concurrent evaluations of one package are also shared. A
+    /// package that evaluated is kept for the lifetime of the provider. A
     /// failed one is kept only for the request that saw it ([`PkgEval::Failed`]):
     /// the next request evaluates the package again, so a long-lived engine
     /// sees a BUILD file once it is fixed.
     ///
-    /// Every cache here lives for one invocation, and that is load-bearing: an
-    /// evaluated package can contain targets a *plugin function* declared
-    /// (`heph.<plugin>.<fn>(…)`), so its content depends on the code of that
-    /// plugin — which may be upgraded — and not only on the BUILD
-    /// files. Persist a package result across invocations and the declaring
-    /// plugin's identity becomes part of that entry's key; keyed on BUILD
-    /// content alone, an upgraded plugin's new declarations would never be seen.
+    /// Every cache here must live for one invocation only. An evaluated package
+    /// can contain targets that a *plugin function* declared
+    /// (`heph.<plugin>.<fn>(…)`). So its content depends on the code of that
+    /// plugin, which can be upgraded, and not only on the BUILD files. A cache
+    /// that outlives the invocation would need the identity of the declaring
+    /// plugin in its key. With the BUILD content alone as the key, the new
+    /// declarations of an upgraded plugin would never be seen.
     pub(crate) pkg_cache: Memoizer<String, Result<PkgEval, Arc<anyhow::Error>>>,
-    /// The sorted workspace package list, walked once. Shared with every
-    /// [`BuildFileLoader`] so `heph.core.packages()` reads the same list from any
-    /// package's evaluation instead of re-walking the tree per call, and reused
-    /// by [`Self::list_packages`] so there is exactly one walk and one order for
-    /// the whole session.
+    /// The sorted workspace package list, walked once. Every [`BuildFileLoader`]
+    /// shares it, so `heph.core.packages()` reads the same list from any
+    /// package's evaluation and does not walk the tree per call.
+    /// [`Self::list_packages`] reads it too, so the whole session has one walk
+    /// and one order.
     ///
-    /// Built lazily by [`Self::packages`] rather than stored directly: the
-    /// `Provider` is assembled with struct-update syntax (`..Self::default()`)
-    /// and further mutated by [`Self::with_walker`], so a field initialized at
-    /// construction time would capture the *defaults* of `root`/`patterns`/
-    /// `skip`/`walker` rather than the configured values.
+    /// [`Self::packages`] builds it on first use. The `Provider` is assembled
+    /// with struct-update syntax (`..Self::default()`) and then changed by
+    /// [`Self::with_walker`]. A field set at construction would hold the
+    /// *defaults* of `root`/`patterns`/`skip`/`walker`, not the configured
+    /// values.
     ///
     /// [`BuildFileLoader`]: crate::pluginbuildfile::run_file::BuildFileLoader
     pub(crate) packages: OnceLock<Arc<PackageList>>,
-    /// Sync cache: resolved BUILD-file path → parsed result. Populated during Starlark
-    /// evaluation (both top-level `run_pkg` and transitive `load(...)` resolution share
-    /// the same cache, so a file is parsed at most once per provider lifetime).
+    /// Sync cache: resolved BUILD-file path → parsed result. Filled during Starlark
+    /// evaluation. The top-level `run_pkg` and transitive `load(...)` resolution share
+    /// it, so a file is parsed at most once per provider lifetime.
     pub(crate) file_cache: Arc<Mutex<HashMap<PathBuf, Arc<RunResult>>>>,
     /// What parsing each file gave the check targets' load walks, shared
     /// between all of them. Unlike `file_cache` it never outlives an edit.
@@ -192,14 +192,14 @@ pub struct Provider {
     /// Where `heph.types.<driver>.Kwargs` comes from: the engine's driver
     /// schema slot in production ([`Provider::with_drivers`]), or a fixed set.
     pub(crate) drivers: DriverSource,
-    /// Lazily-built Starlark globals (built from `functions` and `drivers` on
-    /// first eval),
-    /// shared with every `BuildFileLoader` so the namespace is built at most once.
+    /// Starlark globals, built from `functions` and `drivers` on the first
+    /// evaluation. Every `BuildFileLoader` shares them, so the namespace is built
+    /// at most once.
     pub(crate) globals: Arc<OnceLock<Globals>>,
     /// Shared cross-run filesystem-walk cache. The package-discovery walk reads
-    /// directories through it, so an unchanged tree skips `readdir` entirely (a
-    /// BUILD file's *contents* don't change the package set — that's handled by
-    /// `pkg_cache`). Disabled until [`with_walker`] is called.
+    /// directories through it, so an unchanged tree skips `readdir` entirely. The
+    /// *contents* of a BUILD file do not change the package set; `pkg_cache`
+    /// covers them. Disabled until [`with_walker`] is called.
     ///
     /// [`with_walker`]: Provider::with_walker
     pub(crate) walker: Arc<CachedWalker>,
@@ -210,8 +210,9 @@ pub struct Provider {
     ///
     /// [`plugin_parts`]: crate::pluginbuildfile::plugin_parts
     pub(crate) checks: Option<ChecksOptions>,
-    /// Where `list` records each check target a package's own target
-    /// shadows (I2), for `heph validate`. Written only with the checks on.
+    /// Where `list` records, for `heph validate`, each check target that a
+    /// target of the package shadows: a target the user declares wins over the
+    /// check of the same name. Written only with the checks on.
     pub(crate) shadowed: ShadowedChecks,
 }
 
@@ -240,10 +241,9 @@ impl Provider {
     }
 }
 
-/// Test-only: the memoizer needs a runtime handle, and struct-update tests
-/// (`..Provider::default()`) have no natural place to inject one — a shared
-/// static test runtime serves them. Production constructors take the handle
-/// explicitly.
+/// Test-only. The memoizer needs a runtime handle, and struct-update tests
+/// (`..Provider::default()`) have no place to pass one, so they use a shared
+/// static test runtime. Production constructors take the handle explicitly.
 #[cfg(test)]
 impl Default for Provider {
     fn default() -> Self {
@@ -287,8 +287,8 @@ impl Provider {
         self
     }
 
-    /// Read the namespace from a finished registry the caller holds — for the
-    /// LSP and for tests that run the provider without an engine.
+    /// Read the namespace from a finished registry the caller holds. This is for
+    /// the LSP and for tests that run the provider without an engine.
     pub fn with_function_registry(mut self, registry: Arc<FunctionRegistry>) -> Self {
         self.functions = FunctionSource::Fixed(registry);
         self
@@ -306,10 +306,10 @@ impl Provider {
     /// live every run (the in-process package list only dedupes within a run).
     pub fn with_walker(mut self, walker: Arc<CachedWalker>) -> Self {
         self.walker = walker;
-        // The package list binds to the walker it was built from, so a builder
-        // call after one exists must discard it rather than leave a cell whose
-        // contents no longer match the provider's configuration. Free: nothing
-        // has been walked yet at any real call site.
+        // The package list belongs to the walker it was built from. A list that
+        // exists already would not match the provider's new configuration, so
+        // discard it. This costs nothing: no production caller has walked the
+        // tree at this point.
         self.packages = OnceLock::new();
         self
     }
@@ -429,57 +429,54 @@ impl Provider {
 ///
 /// # Why sorted
 ///
-/// [`find_packages_sync`] accumulates into a `HashSet`, whose iteration order is
-/// a function of a per-instance `RandomState` seed — it differs between two sets
-/// in the same process, let alone between runs. That order was reaching the def
-/// hash by two routes: `heph.core.packages()` hands its result straight to a
-/// `target(...)` config value, and `Provider::list_packages` order carries
-/// through `Engine::packages` → `Engine::query` → `pluginquery`'s `deps` →
-/// `plugingroup`, which folds `deps` into its def hash in order. Sorting here is
-/// therefore not a nicety, it is what makes the value safe to cache and share at
-/// all — which is also why the raw `HashSet` never leaves this type. Ordering is
-/// `String`'s byte-lexicographic compare and must stay that way: a
-/// collation-aware compare would make `LC_COLLATE` an undeclared hash input.
+/// [`find_packages_sync`] collects into a `HashSet`. Its iteration order depends
+/// on a random seed per instance, so it differs even between two sets in one
+/// process. The order of this list reaches the def hash by two routes:
+/// - `heph.core.packages()` hands its result to a `target(...)` config value;
+/// - the order of `Provider::list_packages` goes through `Engine::packages` →
+///   `Engine::query` → `pluginquery`'s `deps` → `plugingroup`, which folds
+///   `deps` into its def hash in order.
+///
+/// So the value is safe to cache and share only because it is sorted here, and
+/// the raw `HashSet` never leaves this type. The order must stay the
+/// byte-lexicographic compare of `String`: a compare that follows the locale
+/// would make `LC_COLLATE` an undeclared hash input.
 ///
 /// # Why bound to its inputs
 ///
-/// The cell is constructed from the `(root, patterns, skip, walker)` it will be
-/// filled from, rather than exposing a `get_or_init(closure)`, so two callers
-/// with different skip configuration can never race to fill one cell and have
-/// the loser silently served the winner's list. The LSP in particular builds its
-/// loaders with `Ignore::default()` (it prunes nothing) — a divergence that
-/// predates this type; binding keeps it from becoming a *shared* wrong answer.
+/// The cell is built with the `(root, patterns, skip, walker)` that fill it, and
+/// does not expose a `get_or_init(closure)`. With a closure, two callers with
+/// different skip configuration could race to fill one cell, and the loser
+/// would silently get the winner's list. The LSP does differ: it builds its
+/// loaders with `Ignore::default()`, which prunes nothing.
 ///
 /// # Hash-input caveat
 ///
 /// [`CachedWalker::read_dir`] revalidates a listing by directory **mtime only**,
-/// so a tree mutated without bumping a directory's mtime yields a stale listing.
-/// That was a performance property of the walker; because this list reaches the
-/// def hash, here it is a correctness one — a stale list is a stale *definition*.
-/// `HEPH_DEBUG_CACHED_WALKER=0` bypasses the cache and can likewise compute a
+/// so a tree that changes without a new directory mtime yields a stale listing.
+/// This list reaches the def hash, so a stale list is a stale *definition*.
+/// `HEPH_DEBUG_CACHED_WALKER=0` bypasses the cache, and so can compute a
 /// different def hash from the same tree.
 ///
-/// # Unicode: names are taken byte-for-byte, deliberately
+/// # Unicode: names are taken byte for byte
 ///
 /// A package name is the directory name exactly as `readdir` returns it. heph
-/// applies **no Unicode normalization**, and none is intended.
+/// applies **no Unicode normalization**, on purpose.
 ///
-/// That is uniform on the supported targets: for one commit checked out by git
-/// onto a local ext4/btrfs/APFS volume, `readdir` returns identical bytes on all
-/// three, so the sorted list and its def hash are identical. APFS is
-/// normalization-*preserving* (an NFD directory name reads back as NFD); it is
-/// only *lookup* that is normalization- and case-insensitive, which is a
-/// property of address resolution, not of this list. Legacy HFS+ *does*
-/// normalize to NFD on store, and so do some network and container-VM mounts —
-/// those produce a **different** def hash, which is a cache miss and never a
-/// wrong artifact, because every file input is content-hashed independently.
+/// The supported targets agree: for one commit that git checks out onto a local
+/// ext4, btrfs or APFS volume, `readdir` returns the same bytes, so the sorted
+/// list and its def hash are the same. APFS *preserves* normalization (an NFD
+/// directory name reads back as NFD). Only its *lookup* ignores normalization
+/// and case, which affects address resolution and not this list. Legacy HFS+
+/// *does* normalize to NFD on store, and so do some network and container-VM
+/// mounts. Those give a **different** def hash. That is a cache miss and never a
+/// wrong artifact, because the content of every file input is hashed on its own.
 ///
-/// Normalizing here would be worse, not better: on a byte-preserving filesystem
-/// a tree can legitimately hold both the NFC and the NFD spelling as two
-/// distinct package directories, and folding them to one name would silently
-/// merge two packages — trading a cache miss on an exotic mount for a name
-/// collision on a supported one. It would also re-key every target of every
-/// workspace with a non-ASCII package name.
+/// Normalizing here would be worse. On a filesystem that preserves bytes, a tree
+/// can hold both the NFC and the NFD spelling as two separate package
+/// directories, and one name for both would silently merge two packages. It
+/// would also change the key of every target in every workspace with a non-ASCII
+/// package name.
 pub(crate) struct PackageList {
     root: PathBuf,
     patterns: Vec<glob::Pattern>,
@@ -513,22 +510,20 @@ impl PackageList {
     /// The sorted package list, walking the tree on the first call and serving
     /// the same `Arc` afterwards.
     ///
-    /// The layout is treated as fixed for this cell's lifetime — the same
-    /// assumption `pkg_cache` makes about BUILD file contents. That *removes* a
-    /// non-determinism (without it, two packages evaluated in one run can observe
-    /// different package sets — a codegen target writing into the tree between
-    /// them — so a def hash could depend on evaluation order) at the cost of a
-    /// visible semantic change: a package that appears mid-run stays invisible
-    /// for the rest of it. The bound that makes this safe is that a provider
-    /// lives for one CLI invocation; a long-lived engine (a daemon, a watch mode)
-    /// would have to revisit it.
+    /// The layout is treated as fixed for the lifetime of this cell, as
+    /// `pkg_cache` treats the contents of BUILD files. Otherwise a codegen target
+    /// that writes into the tree between two evaluations would give them
+    /// different package sets, and a def hash could depend on evaluation order.
+    /// The cost is that a package that appears during a run stays invisible for
+    /// the rest of it. This is safe because a provider lives for one CLI
+    /// invocation. A long-lived engine (a daemon, a watch mode) would need
+    /// another rule.
     ///
-    /// `get_or_try_init` is a blocking single-flight: concurrent callers park,
-    /// exactly one walk runs, and the steady state is a lock-free read. A failed
-    /// walk is **not** cached — the cell stays empty and the next caller retries.
-    /// That is deliberately unlike `pkg_cache`, which keeps a failed evaluation
-    /// for the rest of its request; a `readdir` failure is a transient
-    /// environment fault, not a fact about the workspace.
+    /// `get_or_try_init` blocks: concurrent callers wait, exactly one walk runs,
+    /// and later calls are a lock-free read. A failed walk is **not** cached: the
+    /// cell stays empty and the next caller retries. `pkg_cache` differs: it
+    /// keeps a failed evaluation for the rest of its request. A `readdir` failure
+    /// is a transient fault of the environment, not a fact about the workspace.
     pub(crate) fn get(&self) -> anyhow::Result<Arc<Vec<String>>> {
         self.cell
             .get_or_try_init(|| {
@@ -546,8 +541,8 @@ impl PackageList {
                 )
                 .with_context(|| format!("walking {} for the package list", self.root.display()))?;
                 let mut pkgs: Vec<String> = set.into_iter().collect();
-                // Non-negotiable: see the type doc. Dropping this returns
-                // `HashSet` iteration order into the def hash.
+                // Required: without it the iteration order of the `HashSet`
+                // reaches the def hash. See the type doc.
                 pkgs.sort_unstable();
                 anyhow::Ok(Arc::new(pkgs))
             })
@@ -559,8 +554,8 @@ impl PackageList {
 /// the shared [`CachedWalker`] (so an unchanged tree skips `readdir`). Filtering
 /// (build-file pattern, skip-dir pruning) is applied here.
 ///
-/// Private on purpose — go through [`PackageList`], which owns the sort the def
-/// hash depends on.
+/// Private on purpose: callers go through [`PackageList`], which owns the sort
+/// that the def hash depends on.
 fn find_packages_sync(
     walker: &CachedWalker,
     path: &std::path::Path,
@@ -573,10 +568,9 @@ fn find_packages_sync(
     let mut has_build_file = false;
     for entry in &listing.entries {
         match entry.kind {
-            // A symlinked BUILD file is not evidence of a package: `find_build_files`
-            // (run_file.rs) deliberately excludes symlinks when it later reads this
-            // package's build files, so counting one here would list a package that
-            // resolves zero targets when actually loaded.
+            // A symlinked BUILD file does not make a package. `find_build_files`
+            // (run_file.rs) excludes symlinks when it reads the package's build
+            // files, so a package counted here would load with zero targets.
             hwalk::EntryKind::File => {
                 if patterns.iter().any(|p| p.matches(&entry.name)) {
                     has_build_file = true;
@@ -599,12 +593,11 @@ fn find_packages_sync(
         let mut current = path;
         while let Ok(rel) = current.strip_prefix(root) {
             // `to_str`, never `to_string_lossy`: this string is a package name,
-            // and the sorted package list is a def-hash input. A lossy render
-            // would fold `x\xffy` and `x\xfey` into one `x\u{FFFD}y` package and
-            // hash two different trees the same. `CachedWalker::read_dir` already
-            // refuses a non-UTF-8 entry name, and every component below `root`
-            // comes from it, so this holds today — the check keeps it from
-            // becoming a silent assumption if that ever changes.
+            // and the sorted package list is a def-hash input. A lossy name would
+            // turn `x\xffy` and `x\xfey` into one `x\u{FFFD}y` package and hash
+            // two different trees the same. Every component below `root` comes
+            // from `CachedWalker::read_dir`, which refuses a non-UTF-8 entry
+            // name, so this check only guards that assumption.
             let pkg_name = rel
                 .to_str()
                 .with_context(|| {
@@ -641,8 +634,8 @@ impl EProvider for Provider {
     ) -> BoxFuture<'a, anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<ListResponse>> + Send>>>
     {
         Box::pin(async move {
-            // A package inside a skipped subtree lists nothing — matching what the
-            // package walk would have surfaced.
+            // A package inside a skipped subtree lists nothing, because the
+            // package walk does not report it either.
             if self
                 .skip
                 .try_prunes_package(&self.root, std::path::Path::new(req.package.as_str()))?
@@ -654,9 +647,9 @@ impl EProvider for Provider {
                 .run_pkg_for(req.package.as_str(), &req.request_id)
                 .await?;
 
-            // The check targets, in every package with a BUILD file, but for
-            // one a target of the package shadows (I2): that name is listed
-            // once, as the user's, and recorded for `heph validate`.
+            // The check targets, in every package with a BUILD file. When a
+            // target of the package has the name of a check, that name is listed
+            // once, as the user's target, and recorded for `heph validate`.
             let mut checks = Vec::new();
             if self.checks.is_some() && res.has_build_file {
                 let shadowed = targets::shadowed(res.targets().iter().map(|t| t.name.as_str()));
@@ -690,13 +683,12 @@ impl EProvider for Provider {
             let items: Vec<anyhow::Result<ListResponse>> = res
                 .targets()
                 .iter()
-                // The package is already evaluated, so the labels and driver
-                // `get` will return cost nothing to report here — the driver
-                // through the same `defaultDriver` fallback `get` applies.
-                // `has_codegen` stays unknown: only the driver's `parse` knows
-                // which outputs are codegen, and a wrong `false` would be a
-                // listed No that drops a codegen dep from a `tree_output`
-                // query.
+                // The package is already evaluated, so it costs nothing to report
+                // the labels and the driver that `get` returns. The driver uses
+                // the same `defaultDriver` fallback as `get`. `has_codegen`
+                // stays unknown: only the driver's `parse` knows which outputs
+                // are codegen, and a wrong `false` would drop a codegen dep from
+                // a `tree_output` query.
                 .map(|p| {
                     // The attach hint and family are the meta `get` returns,
                     // already checked: an empty hint is "no attach entries".
@@ -748,10 +740,10 @@ impl EProvider for Provider {
             let packages = match list.cached() {
                 // Already walked: a lock-free read, not worth a pool round-trip.
                 Some(packages) => packages,
-                // The walk is a synchronous recursive `readdir` of the workspace
-                // — never on a runtime worker. It reads dirs through the shared
-                // walker, so an unchanged tree comes from the cross-run fswalk
-                // cache.
+                // The walk is a synchronous recursive `readdir` of the workspace,
+                // so it must not run on a runtime worker. It reads directories
+                // through the shared walker, so an unchanged tree comes from the
+                // cross-run fswalk cache.
                 None => hcore::blocking::run(move || list.get()).await?,
             };
 
@@ -777,10 +769,10 @@ impl EProvider for Provider {
         _ctoken: &'a (dyn Cancellable + Send + Sync),
     ) -> BoxFuture<'a, Result<GetResponse, GetError>> {
         Box::pin(async move {
-            // A target inside a skipped subtree does not resolve — including one
-            // under a `.heph*` dir, a name reserved for heph's own state. A plain
-            // `NotFound` rather than an error naming the reason: `NotFound` is
-            // what lets the next provider answer the address.
+            // A target inside a skipped subtree does not resolve. This includes one
+            // under a `.heph*` dir, a name reserved for heph's own state. The
+            // answer is a plain `NotFound` and not an error with the reason,
+            // because `NotFound` lets the next provider answer the address.
             if self
                 .skip
                 .try_prunes_package(&self.root, std::path::Path::new(req.addr.package.as_str()))
@@ -814,14 +806,14 @@ impl EProvider for Provider {
                         approval: p.approval.clone(),
                         source: p.site.source.clone(),
                     },
-                    // Beside the spec, never in it (I1).
+                    // Beside the spec, never in it: the meta reaches no hash.
                     p.meta.clone(),
                 ));
             }
 
-            // No target of the package has the name, so a check's name is
-            // the check (a user target with it was answered above, I2). The
-            // package was evaluated first: a BUILD file that fails to
+            // No target of the package has the name, so a check's name means
+            // the check. A user target with that name was answered above. The
+            // package is evaluated first, so a BUILD file that fails to
             // evaluate fails `get` of a check with its error.
             if let (Some(opts), Some(kind)) = (self.checks, CheckKind::from_name(&req.addr.name))
                 && req.addr.args.is_empty()
@@ -862,10 +854,10 @@ impl EProvider for Provider {
         })
     }
 
-    /// The file parsed again, never evaluated, and only when its text is the
-    /// text the spec was evaluated from (the digest evaluation recorded): a
-    /// spec's config keys are its `target()` call's keyword arguments, so an
-    /// option is found by name.
+    /// The file parsed again, never evaluated. This happens only when its text
+    /// has the digest that evaluation recorded, so it is the text the spec came
+    /// from. The config keys of a spec are the keyword arguments of its
+    /// `target()` call, so an option is found by name.
     fn source_index(&self, file: &str) -> Option<Arc<dyn hplugin::provider::SourceIndex>> {
         Some(crate::pluginbuildfile::source_index::index(
             &self.root, file,
@@ -876,9 +868,9 @@ impl EProvider for Provider {
 /// Where a buildfile provider reads the `heph.<plugin>.<fn>` namespace from.
 #[derive(Clone)]
 pub enum FunctionSource {
-    /// The engine's slot, resolved on the first evaluation. An error before
-    /// the engine seals it — never an empty namespace cached for the
-    /// provider's life.
+    /// The engine's slot, resolved on the first evaluation. Before the engine
+    /// seals it, reading it is an error. An empty namespace is never cached for
+    /// the lifetime of the provider.
     Engine(Arc<FunctionSlot>),
     /// A finished registry the caller holds: the LSP, tests.
     Fixed(Arc<FunctionRegistry>),
@@ -886,8 +878,8 @@ pub enum FunctionSource {
 
 impl Default for FunctionSource {
     /// No functions at all: a provider built without an engine. Every
-    /// `heph.<plugin>` reference then fails as an unknown plugin, naming
-    /// `heph inspect functions` — loudly, never as a silently empty value.
+    /// `heph.<plugin>` reference then fails as an unknown plugin, with an error
+    /// that names `heph inspect functions`. It is never an empty value.
     fn default() -> Self {
         Self::Fixed(Arc::default())
     }
@@ -903,9 +895,9 @@ impl FunctionSource {
 }
 
 /// Where a buildfile provider reads the registered drivers' schemas from, and
-/// the `heph.types.<driver>.Kwargs` built from them: once per source, shared
-/// by every clone (the provider and the lint driver), since every file's
-/// evaluation and every lint run reads them.
+/// the `heph.types.<driver>.Kwargs` built from them. Every file's evaluation and
+/// every lint run reads the `Kwargs`, so they are built once per source and
+/// shared by every clone (the provider and the lint driver).
 #[derive(Clone, Debug)]
 pub struct DriverSource {
     /// The engine's slot (`PluginInit.drivers`), or one sealed with a fixed
@@ -923,8 +915,9 @@ impl Default for DriverSource {
 }
 
 impl DriverSource {
-    /// The engine's slot, read on first use: an error before the engine
-    /// seals it, never an empty set cached for the provider's life.
+    /// The engine's slot, read on first use. Before the engine seals it, reading
+    /// it is an error. An empty set is never cached for the lifetime of the
+    /// provider.
     pub fn engine(slot: Arc<DriverSchemaSlot>) -> Self {
         Self {
             slot,
@@ -1004,19 +997,18 @@ mod tests {
     /// Both orders reach a def hash: the builtin's through the calling target's
     /// config, and `list_packages`' through `Engine::packages` → `Engine::query`
     /// → `pluginquery`'s `deps` → `plugingroup`, which folds `deps` into its def
-    /// hash in order. Before they shared [`PackageList`], `list_packages` handed
-    /// back raw `HashSet` iteration order, so a cold-cache run computed a
-    /// different group def hash — and a different `LIST_*` file line order inside
-    /// the sandbox — every time, from a byte-identical tree.
+    /// hash in order. In raw `HashSet` iteration order, each cold-cache run over
+    /// the same tree would compute another group def hash, and write the lines
+    /// of the `LIST_*` files in the sandbox in another order.
     ///
-    /// Deliberately does **not** sort the result before comparing: coming out
-    /// sorted is the property under test.
+    /// The test does **not** sort the result before it compares: that the result
+    /// comes out sorted is the property under test.
     #[tokio::test]
     async fn test_list_packages_is_sorted_and_agrees_with_the_starlark_builtin() {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
-        // Names whose creation order is not their sorted order, and enough of
-        // them that a `HashSet` matching sorted order by chance is not a concern.
+        // The names are not created in sorted order, and there are enough of them
+        // that a `HashSet` is unlikely to be in sorted order by chance.
         let names = ["zeta", "alpha", "mid/x", "beta", "mid/a", "gamma", "mid"];
         for p in names {
             let d = root.join(p);
@@ -1066,16 +1058,17 @@ mod tests {
         assert_eq!(from_builtin, listed);
     }
 
-    /// Package discovery is cached across runs through the shared walker: a fresh
-    /// provider sharing the fswalk db reuses the discovered set for an unchanged
-    /// tree, and a newly-added package (which bumps a recorded dir's mtime) is
-    /// re-discovered.
+    /// Package discovery is cached across runs through the shared walker. A fresh
+    /// provider on the same fswalk db finds the same set for an unchanged tree.
+    /// It also finds a new package, which changes the mtime of a recorded
+    /// directory.
     #[tokio::test]
     async fn test_list_packages_cross_run_cache() {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
-        // fswalk db outside the walked tree (in production it's under pruned
-        // home), so its writes don't bump the discovered dirs' mtimes.
+        // The fswalk db is outside the walked tree, so that its writes do not
+        // change the mtimes of the discovered directories. In production it is
+        // under the heph home, which the walk prunes.
         let dbdir = tempdir().unwrap();
         let db = dbdir.path().join("fswalk.db");
         fs::write(root.join("BUILD"), "").unwrap();
@@ -1113,14 +1106,15 @@ mod tests {
             vec!["".to_string(), "a".to_string()]
         );
 
-        // Fresh provider sharing the walker db (new run) → same set, served from
-        // the cross-run readdir cache for the unchanged tree.
+        // A fresh provider on the same walker db stands for a new run. The tree is
+        // unchanged, so the set comes from the cross-run readdir cache.
         assert_eq!(
             list(provider()).await,
             vec!["".to_string(), "a".to_string()]
         );
 
-        // Add a new package; bump root mtime so the recorded dir invalidates.
+        // Add a new package, and change the mtime of the root so that its recorded
+        // listing is invalid.
         let b = root.join("b");
         fs::create_dir_all(&b).unwrap();
         fs::write(b.join("BUILD"), "").unwrap();
@@ -1136,10 +1130,9 @@ mod tests {
         );
     }
 
-    /// A symlinked BUILD file is not a build file to `find_build_files` (run_file.rs
-    /// deliberately mirrors the prior `file_type().is_file()`), so `list_packages`
-    /// must not count it as package evidence either — otherwise a symlinked-BUILD
-    /// package appears in `heph query` but resolves zero targets when loaded.
+    /// A symlinked BUILD file is not a build file to `find_build_files`, so
+    /// `list_packages` must not count it as a package either. Otherwise the
+    /// package appears in `heph query` but has zero targets when loaded.
     #[tokio::test]
     async fn test_list_packages_excludes_symlink_only_build_file() {
         let tmp = tempdir().expect("tempdir");
@@ -1171,8 +1164,7 @@ mod tests {
             "symlinked-BUILD package must not be listed: {listed:?}"
         );
 
-        // Consistent with the listing: actually loading the package (as
-        // `find_build_files` would for evaluation) finds no build files either.
+        // Loading the package finds no build files either, as the listing says.
         let result = provider.run_pkg("linked").await.expect("eval package");
         assert!(result.targets().is_empty(), "{:?}", result.targets());
     }
@@ -1381,10 +1373,10 @@ mod tests {
         assert_eq!(res.target_spec.driver, "exec");
     }
 
-    /// D3: a spec reports where it was declared, as a workspace-relative file
-    /// and the declaring call's span: the BUILD file's own `target()` call, or
-    /// the `target()` call inside the loaded file a macro made it in. A file's
-    /// specs share one file `Arc`.
+    /// A spec reports where it was declared, as a workspace-relative file and the
+    /// span of the declaring call. That call is the `target()` call of the BUILD
+    /// file, or the one inside the loaded file whose macro made the target. The
+    /// specs of a file share one file `Arc`.
     #[tokio::test]
     async fn get_reports_the_declaring_call() {
         let tmp_dir = tempdir().unwrap();
@@ -1476,8 +1468,8 @@ mod tests {
     }
 
     /// A leftover home from an older default (`.heph3`) is not the current home,
-    /// so the exact-path skip misses it; its staged `BUILD` files must still not
-    /// become packages — `heph.core.packages()` would carry them into a def hash.
+    /// so the exact-path skip misses it. Its staged `BUILD` files must still not
+    /// become packages: `heph.core.packages()` would carry them into a def hash.
     #[tokio::test]
     async fn list_packages_skips_a_leftover_heph_dir_by_name() {
         let tmp_dir = tempdir().unwrap();
@@ -1577,8 +1569,8 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("BUILD"), "").unwrap();
 
-        // `vendor` comes in as an engine skip dir (the resolved `fs.skip`), not
-        // the provider's own `skip` option — proving the engine threads it in.
+        // `vendor` comes in as an engine skip dir (the resolved `fs.skip`), not as
+        // the provider's own `skip` option.
         let provider = Provider::from_options(
             root.to_path_buf(),
             &[vendor.clone()],
@@ -1697,8 +1689,7 @@ mod tests {
     /// Create a directory whose name is the raw byte sequence `raw`, or `None`
     /// when the filesystem refuses it. APFS rejects names that are not valid
     /// UTF-8 with `EILSEQ`, so this fixture cannot be built on
-    /// `aarch64-apple-darwin`; callers skip loudly rather than assert on a
-    /// package directory that was never created.
+    /// `aarch64-apple-darwin`. There the callers print that they skip.
     fn try_create_non_utf8_package(root: &Path, raw: &[u8]) -> Option<PathBuf> {
         use std::os::unix::ffi::OsStrExt;
         let dir = root.join(std::ffi::OsStr::from_bytes(raw));
@@ -1708,10 +1699,9 @@ mod tests {
                 Some(dir)
             }
             Err(e) => {
-                // Expected only on macOS. On Linux — the one target that
-                // exercises the fix — a refusal means `$TMPDIR` cannot host the
-                // fixture, and skipping would make the only real coverage a
-                // silent green.
+                // Expected only on macOS. On Linux a refusal means that `$TMPDIR`
+                // cannot hold the fixture. Only Linux tests this behaviour, so a
+                // skip there would pass with nothing tested.
                 assert!(
                     cfg!(target_os = "macos"),
                     "the non-UTF-8 package fixture must be constructible on this target, \
@@ -1726,10 +1716,10 @@ mod tests {
         }
     }
 
-    /// A package directory heph cannot name must fail the walk. Dropping it
-    /// silently removed the package — and every ancestor it would have inserted
-    /// — from the sorted list that feeds the def hash, so adding or editing a
-    /// BUILD file under it changed nothing anywhere.
+    /// A package directory heph cannot name must fail the walk. If the walk
+    /// dropped it, the package and the ancestors it adds would be missing from
+    /// the sorted list that feeds the def hash. A new or changed BUILD file under
+    /// it would then change nothing, without an error.
     #[tokio::test]
     async fn list_packages_rejects_a_non_utf8_package_dir() {
         let tmp_dir = tempdir().unwrap();
@@ -1760,10 +1750,10 @@ mod tests {
         );
     }
 
-    /// Two package directories whose names `to_string_lossy` would both render
-    /// as `caf\u{FFFD}` — one package name for two distinct trees, hence one
-    /// def hash for two distinct definitions. Neither fusing them nor dropping
-    /// them is acceptable.
+    /// `to_string_lossy` would render the names of both package directories as
+    /// `caf\u{FFFD}`. Two different trees would then have one package name, and
+    /// two different definitions one def hash. The walk must not merge the two
+    /// directories, and must not drop them.
     #[tokio::test]
     async fn list_packages_rejects_package_dirs_that_would_fuse_under_lossy_rendering() {
         let tmp_dir = tempdir().unwrap();
@@ -1791,8 +1781,8 @@ mod tests {
             .await
             .err()
             .expect("two directories that render to one lossy name must not become one package");
-        // The report has to distinguish them, or it names a directory the user
-        // cannot tell from its neighbour — the very fusion being rejected.
+        // The error must show the raw byte. Otherwise the user cannot tell which
+        // of the two directories it names.
         let msg = format!("{err:#}");
         assert!(
             msg.contains(r"\xE9") || msg.contains(r"\xE8"),
@@ -1800,14 +1790,13 @@ mod tests {
         );
     }
 
-    /// Package names are the directory bytes verbatim — heph applies no Unicode
-    /// normalization, on any supported target. Pins the exemption documented on
-    /// [`PackageList`]: a normalization pass here would fold the NFC and NFD
-    /// spellings of a name into one package, and would re-key every target in a
-    /// workspace with non-ASCII package names. Both filesystems in the supported
-    /// set store the bytes they were given (APFS is normalization-preserving; it
-    /// is only *lookup* that is insensitive), so this holds identically on
-    /// Linux and macOS.
+    /// Package names are the directory bytes as they are: heph applies no Unicode
+    /// normalization, on any supported target ([`PackageList`] gives the
+    /// reasons). Normalization would merge the NFC and NFD spellings of a name
+    /// into one package, and would change the key of every target in a workspace
+    /// with non-ASCII package names. The filesystems of Linux and macOS both
+    /// store the bytes they get (only *lookup* on APFS ignores normalization), so
+    /// this holds on both.
     #[tokio::test]
     async fn package_names_are_the_directory_bytes_not_a_normalized_form() {
         // "café" decomposed: `e` + U+0301 COMBINING ACUTE ACCENT.
@@ -1822,9 +1811,9 @@ mod tests {
         fs::create_dir(&pkg).unwrap();
         fs::write(pkg.join("BUILD"), "").unwrap();
 
-        // `$TMPDIR` may sit on one of the mounts the exemption names as *not*
-        // byte-preserving (HFS+, SMB, a container-VM share). Assert what heph
-        // does with the bytes the filesystem kept, not what the filesystem did.
+        // `$TMPDIR` may be on a mount that does *not* preserve the bytes (HFS+,
+        // SMB, a container-VM share). So assert what heph does with the bytes the
+        // filesystem kept, not what the filesystem did.
         let stored = fs::read_dir(root)
             .unwrap()
             .filter_map(Result::ok)
@@ -2306,9 +2295,10 @@ provider_state(provider = "go", root = "src", strict = True)
         ));
     }
 
-    /// A directory without a BUILD file of its own gets no checks, though a
-    /// child holds one and the walk lists it as a package; nor does a
-    /// package that escapes the workspace, though the dir it names has one.
+    /// A directory without a BUILD file of its own gets no checks, even when a
+    /// child holds one and the walk lists the directory as a package. A package
+    /// that escapes the workspace gets none either, even when the directory it
+    /// names has a BUILD file.
     #[tokio::test]
     async fn no_build_file_dir_gets_no_checks() {
         let tmp = tempdir().expect("tempdir");
@@ -2399,8 +2389,8 @@ provider_state(provider = "go", root = "src", strict = True)
 
     /// The shadow record follows the BUILD file: once the conflict is fixed,
     /// listing the package again clears what was recorded for it. `run_pkg`
-    /// is memoized per provider, so the second list is a fresh provider (the
-    /// next `heph` invocation) writing to the same record.
+    /// is memoized per provider, so the second list uses a fresh provider (as
+    /// the next `heph` invocation does) that writes to the same record.
     #[tokio::test]
     async fn shadow_record_cleared_when_fixed() {
         let shadowed = ShadowedChecks::default();

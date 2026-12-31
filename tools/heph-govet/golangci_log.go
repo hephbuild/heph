@@ -1,7 +1,6 @@
 package main
 
-// golangci-lint's two global loggers, and the module gci reads at construction
-// (spec A9).
+// golangci-lint's two global loggers, and the module gci reads at construction.
 //
 // Some linters log through package-level loggers instead of their context's
 // (`golinters/internal.LinterLogger`, `goformatters/internal.FormatterLogger`):
@@ -16,11 +15,11 @@ package main
 //     exit 2: the hook exits 2 with the message before `Fatalf` reaches its own
 //     `os.Exit(3)`.
 //
-// gci finds the module through `go env GOMOD` and then `./go.mod`. heph-govet
-// runs no subprocess (T6), so the first always fails; the module comes from the
-// unitchecker cfg instead, written as the `go.mod` of a private directory that
-// is the working directory while the linters are built. The `go env` failure
-// carries nothing heph does not supply, so it is not printed. Without a module
+// gci finds the module through `go env GOMOD` and then `./go.mod`. The first
+// fails unless heph staged a Go toolchain, because PATH is empty. The module
+// comes from the unitchecker cfg, written as the `go.mod` of a private directory that
+// is the working directory while the linters are built. The `go env` failure is
+// not printed, because heph supplies what it would have found. Without a module
 // path a `localmodule` section fails as golangci-lint fails outside a module.
 
 import (

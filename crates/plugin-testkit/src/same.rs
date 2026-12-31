@@ -1,6 +1,7 @@
-//! A loaded plugin held to the plugin itself: it answers the same, and fails saying the same.
+//! Compares a loaded plugin with the plugin itself. Both must give the same answers and the same errors.
 //!
-//! `here` is always the component as the plugin has it, `there` the same as heph has it.
+//! `here` is always the plugin's own component. `there` is the same component as heph has it after the
+//! load.
 
 use crate::Loaded;
 use hcore::htvalue::Value;
@@ -20,10 +21,11 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// What a test puts into each secret: no error may hold it.
+/// A test puts this text into each secret. No error may contain it.
 const SECRET: &str = "SECRET";
 
-/// `there` is `here`, or an error that says all that `here` says.
+/// Asserts that `there` equals `here`. If both are errors, the text of `there` must contain the text of
+/// `here`.
 #[track_caller]
 pub fn result<T: PartialEq + Debug>(here: anyhow::Result<T>, there: anyhow::Result<T>) {
     match (here, there) {
@@ -39,12 +41,13 @@ pub fn result<T: PartialEq + Debug>(here: anyhow::Result<T>, there: anyhow::Resu
 /// The arguments of a call.
 pub type Args<'a> = &'a [(&'a str, Value)];
 
-/// The plugin's functions are `here`, as they are declared, and each says of each of its `calls`
-/// what it says in the plugin. Each has to take one. A call may have one unknown argument: which of
-/// two the error names is a matter of chance.
+/// Asserts that heph has the functions `here` with the same declarations, and that each function gives
+/// the same result for each of its `calls`. Each function must accept at least one of its calls.
+///
+/// A call may have at most one unknown argument. With two, it is random which one the error names.
 #[track_caller]
 pub fn functions(here: &[PluginFnDef], there: &Loaded, calls: &[(&str, Args<'_>)]) {
-    // A signature has no `==`.
+    // A signature does not implement `PartialEq`, so its debug text is compared.
     let declared = |def: &PluginFnDef| (def.name.clone(), def.doc.clone(), sig(def));
     let of_there: Vec<_> = there.functions.iter().map(declared).collect();
     assert_eq!(of_there, here.iter().map(declared).collect::<Vec<_>>());
@@ -63,8 +66,9 @@ fn sig(def: &PluginFnDef) -> String {
     format!("{:?}", def.signature)
 }
 
-/// The presenter is declared as it is in the plugin, and says the same of each of `configs`, beside
-/// these templates of `files`. The first sets every setting that is declared, and is taken.
+/// Asserts that the presenter has the same declaration, and gives the same results for each of
+/// `configs` with the templates `files`. The first config must set every declared setting, and the
+/// presenter must accept it.
 pub async fn presenter(
     here: &dyn CredentialPresenter,
     there: &dyn CredentialPresenter,
@@ -97,12 +101,12 @@ pub async fn presenter(
             let mut request = asked("//auth:c", config);
             let written = templates.keys().map(|k| (k.clone(), request.dir.join(k)));
             request.files = written.collect();
-            // As heph resolves each deferred value.
+            // heph resolves each deferred value before it calls the presenter.
             let values = config.as_object().into_iter().flat_map(|c| c.values());
             let read =
                 values.filter_map(|v| v.as_str()?.strip_prefix("${read:")?.strip_suffix('}'));
             request.deferred = read.map(|addr| (addr.into(), "arn:x".into())).collect();
-            // As heph does for a presenter that wants one.
+            // heph gives a listener to a presenter that declares one.
             request.listener = decl.listener.is_some().then(|| ListenerHandle {
                 address: "127.0.0.1:4242".to_owned(),
                 secret: "of-this-run".to_owned(),
@@ -118,8 +122,8 @@ fn asked(credential: &str, config: &serde_json::Value) -> PresentRequest {
     present_req(credential, config.clone(), &material(&[], None))
 }
 
-/// Two credentials with these configs are merged as in the plugin, and two that have the first are
-/// refused as there.
+/// Asserts that two credentials with these two configs merge to the same result. Also asserts that two
+/// credentials with the first config are refused with the same error.
 pub async fn merge(
     here: &dyn CredentialPresenter,
     there: &dyn CredentialPresenter,
@@ -148,7 +152,7 @@ pub async fn merge(
     }
 }
 
-/// The helper of the credential answers with `material` as in the plugin, and no error quotes a
+/// Asserts that the credential helper gives the same answer for `material`, and that no error quotes a
 /// field that holds a `SECRET`.
 pub async fn respond(
     here: &dyn CredentialPresenter,
@@ -163,16 +167,16 @@ pub async fn respond(
     };
     let of_there = there.respond(&request).await;
     if let Err(why) = &of_there {
-        // A field may be named after its secret, in lower case.
+        // This check is case-sensitive, because the name of a field may contain `secret` in lower case.
         let why = format!("{why:#} {why:?}");
         assert!(!why.contains(SECRET), "{why}");
     }
     result(here.respond(&request).await, of_there);
 }
 
-/// Each request to the cache that `request` opens fails, saying `says` and no `SECRET`. A read and a
-/// listing are of this `kind`, and each other request of the one that it is of in the plugin. The
-/// store has to answer with a status that nobody tries again.
+/// Asserts that each request to the cache that `request` opens fails with the same failure kind as in
+/// the plugin. Each error must contain `says` and no `SECRET`. A small read and a listing must fail with
+/// `kind`. The store must answer with a status that is not retried.
 pub async fn failures(
     here: &dyn CacheBackendFactory,
     there: &dyn CacheBackendFactory,
@@ -199,7 +203,7 @@ async fn failed(cache: &dyn CacheBackend) -> [(&'static str, anyhow::Error); 6] 
     let dir = tempfile::tempdir().expect("tempdir");
     let (src, dest) = (dir.path().join("src"), dir.path().join("dest"));
     std::fs::write(&src, b"v").expect("src");
-    // heph makes it before it asks, and takes it away when the read fails.
+    // heph creates this file before the read, and removes it if the read fails.
     std::fs::write(&dest, b"").expect("dest");
     let got = cache.get_to_file("k", &dest).await;
     let put = cache.put_from_file("k", &src).await;
@@ -220,7 +224,8 @@ async fn failed(cache: &dyn CacheBackend) -> [(&'static str, anyhow::Error); 6] 
     ]
 }
 
-/// `e` says `says` and nothing that a test has marked `SECRET`, however it is written.
+/// Asserts that `e` contains `says`, and does not contain `SECRET` in upper or lower case. This holds
+/// for both the display text and the debug text.
 #[track_caller]
 pub fn no_secret(e: &anyhow::Error, says: &str) {
     for text in [format!("{e:#}"), format!("{e:?}")] {

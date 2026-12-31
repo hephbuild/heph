@@ -6,7 +6,7 @@ use plugin_abi::link::{Answer, Link, Plugin, PortFns};
 use plugin_abi::protocol::{PluginProtocol, features};
 use plugin_abi::session;
 
-/// Those that a link may be unable to carry.
+/// The features that a link may be unable to carry.
 pub const LINKED: [&Feature; 3] = [
     &features::ARTIFACT_LOCAL_PATH,
     &features::PLUGIN_ASSETS,
@@ -17,7 +17,7 @@ fn hello(feature: usize) -> Hello {
     plugin::hello(LINKED.get(feature..=feature).expect("a feature"))
 }
 
-/// Needs the feature of that index in [`LINKED`].
+/// A plugin that needs the feature at index `FEATURE` of [`LINKED`].
 #[derive(Debug)]
 pub enum Needy<const FEATURE: usize> {}
 

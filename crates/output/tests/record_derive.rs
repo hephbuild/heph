@@ -1,4 +1,4 @@
-//! `record_derive`: what `#[derive(Record)]` accepts. What it refuses is in
+//! What `#[derive(Record)]` accepts. What it refuses is in
 //! `src/derive_refusals.rs`, as `compile_fail` doctests.
 
 use output::{Record, Tier};
@@ -51,8 +51,8 @@ fn rename_and_rename_all_are_honoured() {
 
 /// `derive(Shape)` lists what serde writes for each representation the field
 /// snapshot meets: a struct, a unit-only enum, an externally tagged enum with
-/// data, an internally tagged enum; borrowed and wrapped types read as their
-/// JSON kind.
+/// data, and an internally tagged enum. Borrowed and wrapped types read as
+/// their JSON kind.
 #[test]
 fn shape_lists_the_serialized_paths() {
     #![expect(dead_code, reason = "only the derived constants are read")]

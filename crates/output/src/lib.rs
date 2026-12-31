@@ -26,7 +26,7 @@
 //!         // The command's human output, unchanged.
 //!         return Ok(());
 //!     }
-//!     // Compute only what was selected (I4): the id is generated, not a string.
+//!     // Compute only what was selected: the id is generated, not a string.
 //!     let hashin = args.out.wants(Row::HASHIN).then(|| "abc".to_string());
 //!     let rows = [Row { addr: "//a:b", hashin }];
 //!     args.out.list_iter(rows.iter(), &output::never_cancelled)
@@ -48,16 +48,17 @@
 //! | `resolved` | [`Tier::Resolved`]: a spec or def the command would not fetch | no |
 //! | `built` | [`Tier::Built`]: inputs hashed, so dependencies build | no |
 //!
-//! A migrated command's default set is exactly the keys it printed before.
+//! A command that printed JSON before it had a `Record` keeps exactly those
+//! keys as its default set, because scripts read them.
 //! The command computes a non-default field only when [`JsonArgs::wants`] says
-//! so; unselected fields are dropped by the writer either way, so leaving one
+//! so. The writer drops unselected fields either way, so leaving one
 //! `None` when it is not wanted is enough. A shipped field is never renamed or
-//! removed, never changes type, tier or default membership (I3).
+//! removed, and never changes type, tier or default membership.
 //!
 //! # Printing
 //!
 //! Under any of the three flags ([`JsonArgs::enabled`]) stdout carries the
-//! document and nothing else (I1): keep the TUI off and print nothing else.
+//! document and nothing else: keep the TUI off and print nothing else.
 //! Then, once:
 //!
 //! * a record-shaped command calls [`JsonArgs::record`], or
@@ -66,21 +67,21 @@
 //!   `anyhow::Result<row>`, written as it is found), [`JsonArgs::list_iter`],
 //!   or drives a [`ListWriter`] from [`JsonArgs::printer`] itself.
 //!
-//! A list that does not complete — an `Err` from the stream, a
-//! [`ListWriter`] dropped without [`ListWriter::finish`] — is left without its
-//! `]`, so `jq` rejects it instead of reading a short list as whole (D10). A
-//! broken pipe stops the list and returns `Ok`: the command exits 0, and since
-//! the stream is no longer polled, the walk stops ([`Flow::Stop`] tells a
-//! [`ListWriter`] driver to cancel its request). Any other write error is an
+//! A list does not complete when the stream gives an `Err`, or when a
+//! [`ListWriter`] is dropped without [`ListWriter::finish`]. It is then left
+//! without its `]`, so `jq` rejects it instead of reading a short list as whole.
+//! A broken pipe stops the list and returns `Ok`, so the command exits 0. The
+//! stream is not polled again, which stops the walk; [`Flow::Stop`] tells a
+//! [`ListWriter`] driver to cancel its request. Any other write error is an
 //! error with context.
 //!
-//! A command that prints JSON either way and has no stable shape (D11:
-//! `inspect spec`, `inspect def`, `tool config-schema`) flattens [`DocArgs`]
-//! instead: `--json` and `--jq`, no `--fields`, no `Record`; it prints any
+//! A command that prints JSON either way and has no stable shape
+//! (`inspect spec`, `inspect def`, `tool config-schema`) flattens [`DocArgs`]
+//! instead: `--json` and `--jq`, no `--fields`, no `Record`. It prints any
 //! `Serialize` value with [`DocArgs::print`].
 //!
-//! An engine command hands its flags to the runner as [`OutputFlags`], so the
-//! runner keeps the TUI off under any of them; the command cannot forget.
+//! An engine command hands its flags to the runner as [`OutputFlags`], and the
+//! runner keeps the TUI off under any of them.
 //!
 //! `cancelled` is polled while a `--jq` filter runs (on its own thread, which
 //! is abandoned, not joined, on cancellation): pass the request's
@@ -89,13 +90,15 @@
 //!
 //! # Exit codes
 //!
-//! A command's own exit code is the same with or without the flags. A `--jq`
-//! runtime error is exit 1 and a cancelled filter 130, through
-//! [`exit_code`], which `main` consults first; a filter that does not
-//! compile is exit 1 too, through [`parse_error_exit_code`], which `main`
-//! consults on a parse error before clap's 2. `--fields help` prints the
-//! field table and exits 0, through [`fields_help`], which `main` checks
-//! right after parsing.
+//! A command's own exit code is the same with or without the flags.
+//!
+//! * A `--jq` runtime error is exit 1 and a cancelled filter 130, through
+//!   [`exit_code`], which `main` consults first.
+//! * A filter that does not compile is exit 1 too, through
+//!   [`parse_error_exit_code`], which `main` consults on a parse error before
+//!   clap's 2.
+//! * `--fields help` prints the field table and exits 0, through
+//!   [`fields_help`], which `main` checks right after parsing.
 
 // `#[derive(Record)]` emits `::output::…` paths; this lets the crate's own
 // tests use it.
@@ -121,13 +124,15 @@ pub use output_derive::{Record, Shape};
 pub use write::{Flow, ListWriter, Printer, Style};
 
 /// The version of the output contract `heph version --json` reports as
-/// `output_contract`. It moves only if I3 (a shipped field is never renamed,
-/// removed or retyped) is ever broken.
+/// `output_contract`. It moves only when a shipped field is renamed, removed
+/// or retyped, which a change must avoid.
 ///
-/// 2: error reporting retyped `inspect failure`'s `addr`, `hashin` and
-/// `failed_at` to nullable, and reshaped `run`: `blocked_by` and the
-/// `blocked` outcome removed, `skipped` added, `addr` nullable, and `file`,
-/// `root`, `more`, `path` and `selected` added.
+/// Contract 2 differs from contract 1 in two commands:
+///
+/// * `inspect failure`: `addr`, `hashin` and `failed_at` are nullable.
+/// * `run`: `blocked_by` and the `blocked` outcome are removed, `skipped` is
+///   added, `addr` is nullable, and `file`, `root`, `more`, `path` and
+///   `selected` are added.
 pub const OUTPUT_CONTRACT: u32 = 2;
 
 /// A type a command prints as JSON. Implemented by `#[derive(Record)]`.
@@ -263,7 +268,7 @@ fn bit(index: usize) -> u64 {
         .unwrap_or(0)
 }
 
-/// I8 for one value: every key `value` serializes (all fields selected) is in
+/// Checks that every key `value` serializes (all fields selected) is in
 /// `T::FIELDS`. Each `Record`'s unit test calls this on a populated value.
 pub fn check_keys<T: Record + serde::Serialize>(value: &T) -> anyhow::Result<()> {
     let mut buf = Vec::new();

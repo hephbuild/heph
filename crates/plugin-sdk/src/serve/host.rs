@@ -1,5 +1,5 @@
-//! A host that answers for its guests itself, as heph asks it. Each guest is a [`Root`] of its own in
-//! this library, over the connection of its host.
+//! Serves heph's calls to a host that answers for its guests itself. Each guest is a [`Root`] of its
+//! own in this library, over the connection of its host.
 
 use super::components::Components;
 use super::drops::Held;
@@ -34,7 +34,8 @@ pub(super) fn serve(adapter: Arc<dyn Adapter>, to: &mut Components<'_>) -> anyho
     to.add(decl, &host::ABILITIES, entry.serve(to.features()))
 }
 
-/// Fails for a host that cannot: it reads the files of its guests where heph has them.
+/// Fails if heph does not offer the files of plugins: a host reads its guests' files where heph has
+/// them.
 pub(super) fn reads_files(name: &str, to: &Components<'_>) -> anyhow::Result<()> {
     match to.features().absent(&features::PLUGIN_ASSETS) {
         None => Ok(()),
@@ -50,7 +51,7 @@ fn decl(info: &AdapterInfo) -> pb::HostDecl {
         names: kinds.collect(),
         ..Default::default()
     };
-    // A guest's messages are made and read here, as the library's own are. So whatever works for the
+    // This library writes and reads a guest's messages, as it does its own. So what works for the
     // library works for a guest.
     let carries = features::ALL.iter();
     let carries = carries.filter(|it| matches!(it.class, Class::Link | Class::RaisedLimit));
@@ -95,7 +96,8 @@ impl host::Host for Served {
     ) -> anyhow::Result<(pb::OpenReply, Refs)> {
         let heph = refs.take(request.heph).context("heph's end of the guest")?;
         let key = request.plugin.clone().unwrap_or_default();
-        // One each, so that no guest's end drops the author's host on a thread of heph's.
+        // Each guest gets its own `Held`. Otherwise the end of a guest could drop the author's host on
+        // a thread of heph.
         let host = Held::new(&self.of, "drop", self.host.clone());
         let of = self.of.clone();
         let opened = move || opened(host, of, request, heph);
@@ -103,8 +105,8 @@ impl host::Host for Served {
     }
 }
 
-/// The guest, which nothing of the author's has been asked for yet: its options come with its `create`,
-/// and that starts it.
+/// Opens the guest without a call to the author's code. The guest's options come with its `create`,
+/// which calls the author's `start`.
 fn opened(
     host: Held<Arc<AdapterHost>>,
     of: Component,
@@ -119,7 +121,7 @@ fn opened(
     }
     let name = format!("{} {}", files.name(), files.version());
     let name = name.trim_end().to_owned();
-    // What the library cannot do without its guest does not need.
+    // The needs are empty: a guest does not need the features that the library needs.
     let own = hello_of(&name, &[]);
     let id = PluginId {
         name,
@@ -146,14 +148,14 @@ fn opened(
 
 fn guest(files: GuestFiles, cx: CreateCx) -> Guest {
     let CreateCx {
-        // The one that it was opened under.
+        // `files` already has the name.
         name: _,
         options,
         workspace_root,
         state_dir,
         walk_ignore,
         functions,
-        // Neither has a part in what an adapter is given.
+        // An adapter does not get these two.
         assets: _,
         heph: _,
     } = cx;
@@ -167,7 +169,7 @@ fn guest(files: GuestFiles, cx: CreateCx) -> Guest {
     )
 }
 
-/// What the author's host has made, as a plugin has it.
+/// Turns the components that the author's host made into a [`Plugin`].
 fn components(parts: ComponentParts) -> Plugin {
     let ComponentParts {
         drivers,
@@ -210,7 +212,7 @@ pub(super) fn json(text: Option<String>, field: &'static str) -> anyhow::Result<
     serde_json::from_str(&text.context(field)?).context(field)
 }
 
-/// What the request says of the guest's own.
+/// Reads the guest's files, entries and `requires` from the request.
 pub(super) fn files(request: pb::OpenRequest) -> anyhow::Result<GuestFiles> {
     let entries = request.entries.into_iter().map(|entry| {
         let kind = entry.kind.context("OpenRequest.Entry.kind")?;
@@ -239,8 +241,8 @@ pub(super) fn files(request: pb::OpenRequest) -> anyhow::Result<GuestFiles> {
 mod tests {
     use super::*;
 
-    /// What is not in the list is off for every guest, and nobody would see why. So one that is new is in
-    /// it without anybody's doing, a raised limit too.
+    /// A feature that is not in the list is off for every guest, and nothing says why. So a new
+    /// feature or raised limit must get into the list without a change here.
     #[test]
     fn an_adapter_carries_all_it_knows() {
         let info = AdapterInfo::new(

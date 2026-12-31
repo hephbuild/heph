@@ -73,7 +73,7 @@ fn config_of(pairs: &[(&str, Value)]) -> serde_json::Value {
     decl.config().expect("config")
 }
 
-/// As [`config_of`], with a request timeout under the parser's 1s grain.
+/// Set a request timeout below one second, which the parser cannot express.
 fn with_timeout_ms(mut cfg: serde_json::Value, ms: u64) -> serde_json::Value {
     cfg["timeout_ms"] = ms.into();
     cfg
@@ -194,9 +194,9 @@ async fn acquire(
     }
 }
 
-/// Every log line written while the test binary runs, at every level.
-/// reqwest logs from its own client thread, so the capture is the
-/// process's, not this thread's.
+/// Every log line written while the test binary runs, at every level. The
+/// capture is for the whole process, because reqwest logs from its own client
+/// thread.
 fn captured_logs() -> Arc<Mutex<Vec<u8>>> {
     struct Sink(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Sink {
@@ -237,9 +237,9 @@ fn secret_http(base: &str) -> serde_json::Value {
     ])
 }
 
-/// Each way a request fails is an error naming the declared request, and
-/// none quotes the header, the expanded URL or the body: not the error, not
-/// its debug form, not a log line.
+/// Each way a request fails is an error that names the declared request. The
+/// error, its debug form and the log lines never quote the header, the expanded
+/// URL or the body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_source_failures() {
     let logs = captured_logs();
@@ -280,8 +280,8 @@ async fn http_source_failures() {
         );
         let requests = seen.all();
         assert_eq!(requests.len(), 1, "{what}: one request, never a second");
-        // The secret was sent, so keeping it out of the error is the
-        // source's doing, not an accident of the request.
+        // The secret was sent. Without this check, the ones below could pass
+        // only because the request never held it.
         assert!(
             requests[0].contains(&format!("Bearer {CANARY}")),
             "{what}: {:?}",
@@ -301,17 +301,18 @@ async fn http_source_failures() {
         );
     }
     let logs = String::from_utf8_lossy(&logs.lock().expect("logs")).into_owned();
-    // The HTTP stack's trace lines were captured, so their silence on the
-    // secret means something.
+    // The log lines of the HTTP client were captured. Without them, the next
+    // assertion would prove nothing.
     assert!(logs.contains("reqwest") || logs.contains("hyper"), "{logs}");
     assert!(!logs.contains(CANARY), "a log line quotes the secret");
 }
 
-/// `probe = "connect"` is bounded and names the declared URL, not the
-/// expanded one; without it the probe opens nothing.
+/// `probe = "connect"` is bounded and names the declared URL, not the expanded
+/// one. Without it, the probe opens no connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_probe_connect_is_bounded() {
-    // TEST-NET-1: nothing answers there, whatever the host's network.
+    // An address reserved for documentation, so nothing answers there on any
+    // network.
     let url = reqwest::Url::parse("http://192.0.2.1:9/").expect("url");
     let started = Instant::now();
     let reason = connect_probe(
@@ -328,8 +329,8 @@ async fn http_probe_connect_is_bounded() {
     );
     assert!(reason.contains("192.0.2.1"), "{reason}");
 
-    // A port nothing listens on: a skip with `probe = "connect"`, an apply
-    // without it.
+    // On a port where nothing listens, the source is skipped with
+    // `probe = "connect"` and applies without it.
     let closed = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         l.local_addr().expect("addr")
@@ -382,8 +383,8 @@ async fn http_probe_connect_is_bounded() {
         ProbeOutcome::Skip { reason, .. } => assert!(reason.contains("SECRET"), "{reason}"),
         ProbeOutcome::Applies => panic!("an unset variable applied"),
     }
-    // The connect probe sends no request (the server records a request
-    // only when it reads a head; a bare connect leaves it empty).
+    // The connect probe sends no request. For a connection without a request,
+    // the server records an empty text.
     assert!(
         seen.all().iter().all(String::is_empty),
         "a connect probe sent a request: {:?}",
@@ -418,7 +419,7 @@ async fn socket_source_failures() {
         ])
     };
 
-    // A missing path: the probe skips, naming it.
+    // For a missing path, the probe skips and names it.
     let (_dir, missing) = socket_dir();
     match Socket
         .probe(&ctx, &socket_cfg(&missing, request()))
@@ -441,7 +442,7 @@ async fn socket_source_failures() {
         ProbeOutcome::Applies => panic!("a file applied"),
     }
 
-    // A path of 104 bytes or more is refused at parse; 103 parses.
+    // A path of 104 bytes or more is refused at parse. One of 103 parses.
     for (len, parses) in [(103, true), (104, false), (200, false)] {
         let path = format!("/{}", "p".repeat(len - 1));
         let got = SourceDecl::parse(&map(&[("kind", s("socket")), ("path", s(&path))]));
@@ -450,8 +451,8 @@ async fn socket_source_failures() {
             assert!(format!("{e:#}").contains("104"), "{e:#}");
         }
     }
-    // A relative path, short as declared and long under the workspace root,
-    // is refused at acquire, before any connection.
+    // A relative path can be short as declared and too long under the workspace
+    // root. It is refused at acquire, before any connection.
     let deep = FakeCtx {
         root: PathBuf::from(format!("/{}", "r".repeat(SUN_PATH_MAX))),
         env: BTreeMap::new(),
@@ -503,9 +504,9 @@ async fn socket_source_failures() {
     }
 }
 
-/// D22: a `$NAME` anywhere in a request (URL, header, socket path, socket
-/// body) marks the material env-derived, so the host never persists it; a
-/// request that reads none, `$$` included, is not.
+/// A `$NAME` anywhere in a request (URL, header, socket path, socket body) marks
+/// the material as derived from the environment, so the host never persists it.
+/// A request that reads no variable is not marked, even if it holds `$$`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn env_in_url_header_or_body_blocks_persisting() {
     let ctx = ctx(&[("V", "value-1")]);
@@ -584,8 +585,8 @@ async fn env_in_url_header_or_body_blocks_persisting() {
     }
 }
 
-/// The digest is of the expanded request: another value is another digest,
-/// the same value the same one, wherever the variable is.
+/// The digest covers the expanded request. Wherever the variable is, another
+/// value gives another digest, and the same value gives the same one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_changed_env_value_moves_the_request_digest() {
     let body = r#"{"token":"t"}"#;
@@ -641,12 +642,12 @@ async fn a_changed_env_value_moves_the_request_digest() {
             "case {i}: another value, another digest"
         );
     }
-    // The URL and the header case read the same value into two places:
-    // two requests, two digests.
+    // The URL case and the header case put the same value in different places,
+    // so their requests and digests differ.
     assert_ne!(digests[&(0, "one")], digests[&(1, "one")]);
 }
 
-/// A JWT whose payload is `claims`; header and signature are never read.
+/// A JWT whose payload is `claims`. Its header and signature are never read.
 fn jwt(claims: &str) -> String {
     use base64::Engine as _;
     let b = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -666,11 +667,10 @@ fn jwt_http(base: &str) -> serde_json::Value {
     ])
 }
 
-/// R-D11 and the precedence CREDENTIALS.md states: an expiry the source
-/// reports, here a JWT's `exp`, wins over a declared `ttl`, through the
-/// parser, the config and the request. A token with no usable `exp`
-/// reports none, so the declared `ttl` is what it has; and the warning
-/// that says so quotes no byte of the token.
+/// An expiry the source reports, here a JWT's `exp`, wins over a declared `ttl`.
+/// The test goes through the parser, the config and the request. A token with no
+/// usable `exp` gets its expiry from the declared `ttl`, and the warning about it
+/// quotes no byte of the token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_jwt_exp_wins_over_a_declared_ttl() {
     /// In the unusable token's claims: no log line may quote it.
@@ -690,7 +690,7 @@ async fn a_jwt_exp_wins_over_a_declared_ttl() {
     assert_eq!(m.fields.get("id_token"), Some(&token));
     assert_eq!(m.expires_at, Some(exp), "the JWT's exp, not the 1m ttl");
 
-    // No usable exp: one a year and a day away.
+    // An `exp` a year and a day away is not usable.
     let far = jwt(&format!(
         r#"{{"sub":"{SUB}","exp":{}}}"#,
         now + 366 * 24 * 60 * 60

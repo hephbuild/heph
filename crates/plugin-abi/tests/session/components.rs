@@ -1,4 +1,4 @@
-//! Components: each has its own abilities, and a list that is wrong closes the connection.
+//! Components: each has its own abilities, and a wrong list of abilities closes the connection.
 
 use super::create::{SHUT, request, shake, sides};
 use super::handshake::{Accept, Narrow, Sides, Toy};
@@ -59,7 +59,7 @@ impl driver::Driver for Link {
     }
 }
 
-/// An answer, if the plugin knows which abilities its own component has.
+/// Answers if the plugin's side sees exactly the `expected` abilities on its own component.
 fn told(cx: &Cx, expected: [bool; 2]) -> anyhow::Result<pb::ParseReply> {
     let has = [LOCATE, PREFLIGHT].map(|ability| cx.terms().features.has(ability));
     anyhow::ensure!(has == expected, "{has:?}");
@@ -118,8 +118,8 @@ fn offering(
     })
 }
 
-/// heph's check, as the first real one will be: each component by its kind and its list, and then
-/// its details. `DriverDecl.shape` stands for those of `driver.preflight` where `details` says so.
+/// heph's check of each component: first its list of abilities against its kind, and then its details.
+/// If `details` is set, `DriverDecl.shape` stands for the details of `driver.preflight`.
 fn components(
     (reply, mut refs): (pb::CreateReply, Refs),
     details: bool,
@@ -179,7 +179,7 @@ fn a_component_has_its_own_abilities() {
     let done = block_on(link.preflight(pb::PreflightRequest::default()));
     assert_eq!(done.expect("the stated one").done, Some(false));
 
-    // The plugin sees it alike, and the connection has all of them.
+    // The plugin sees the same abilities for each driver, and the connection has all of them.
     for driver in &handles {
         let parsed = block_on(driver.parse(pb::ParseRequest::default(), Refs::default()));
         parsed.expect("what the plugin knows");
@@ -189,8 +189,9 @@ fn a_component_has_its_own_abilities() {
     assert_eq!(sides.roots.held(), 0);
 }
 
-/// What `create` fails with for a driver that lists these, and whose declaration has the details of
-/// `driver.preflight`, if anybody asks for them. Nothing of the connection is left.
+/// The error of `create` for a driver that lists `implements`, or `None` if it succeeds. `has_details`
+/// says whether the declaration has the details of `driver.preflight`, and `details` whether heph checks
+/// them. In both cases nothing of the connection is left.
 fn refused(
     sides: &Sides,
     implements: &[&'static str],
@@ -205,7 +206,7 @@ fn refused(
             shape: has_details.then(pb::Shape::default).into(),
             ..Default::default()
         };
-        // One that is good stands before it.
+        // A valid component comes before it.
         offered.push("link", &[], pb::DriverDecl::default(), held.own(line));
         offered.push("compile", &implements, declared, held.own(line));
         offered
@@ -244,7 +245,7 @@ fn bad_implements_fails_create() {
             vec![ROUTES.name],
             r#""runner.routes" is no ability of this kind of component"#,
         ),
-        // A feature, and nobody's ability.
+        // This is a feature, but not an ability of any component.
         (
             vec!["driver"],
             r#""driver" is no ability of this kind of component"#,
@@ -255,7 +256,7 @@ fn bad_implements_fails_create() {
         assert_eq!(told.as_deref(), Some(expected));
     }
     assert_eq!(refused(&sides, &[locate, preflight], false, false), None);
-    // The hello of this plugin does not have it.
+    // The hello of this plugin does not provide `driver.locate`.
     let mut older = Sides::newest();
     older.plugin.provides.retain(|name| name != locate);
     assert_eq!(
@@ -267,7 +268,7 @@ fn bad_implements_fails_create() {
     );
 }
 
-/// The plugin's side has the same judge.
+/// The plugin's side makes the same check as heph.
 #[test]
 fn a_component_is_not_served_with_a_wrong_list() {
     let objects = Objects::default();
@@ -289,7 +290,7 @@ fn ability_needs_its_details() {
         refused(&sides, &[preflight], false, true).as_deref(),
         Some(r#"the ability "driver.preflight" is listed without its details"#)
     );
-    // The good one before it has neither.
+    // The valid component before it has neither the ability nor the details, and passes.
     assert_eq!(
         refused(&sides, &[], true, true).as_deref(),
         Some(r#"the details of the ability "driver.preflight" are there, and it is not listed"#)
@@ -297,8 +298,8 @@ fn ability_needs_its_details() {
     assert_eq!(refused(&sides, &[preflight], true, true), None);
 }
 
-/// Over a link that does not carry it, a plugin lists its ability and does not know better. heph
-/// takes the component and does without.
+/// A plugin does not know that the link cannot carry an ability, so it lists the ability. heph takes
+/// the component and does not use the ability.
 #[test]
 fn a_plugin_may_list_what_the_link_lacks() {
     let sides = sides();
@@ -320,7 +321,7 @@ fn a_plugin_may_list_what_the_link_lacks() {
     let runner = components.pop().expect("a runner");
     let sending = &runner.terms().features;
     assert_eq!(why(sending, ROUTES), Some(Why::HostCannotCarry));
-    // What it said about itself is not wrong for that.
+    // The list of the component is still valid.
     runner.check_details(ROUTES, true).expect("it is listed");
     assert!(!runner::Handle::new(runner).has_routes());
 }

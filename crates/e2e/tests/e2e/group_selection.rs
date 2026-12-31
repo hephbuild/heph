@@ -1,9 +1,8 @@
 //! A `|group` selection names a group its dep declares, for every kind of
-//! input (K3, `group-scoped-dep-keys.md`): expansion refuses one that does not,
-//! with an error naming the declarer, the input as written, the dep and the
-//! groups it declares. Accepted, a typo'd selection would key and stage
-//! nothing of the dep, and say nothing. A runner takes no `|group` at all
-//! (D3): it is read whole.
+//! input. Expansion refuses one that does not, with an error naming the
+//! declarer, the input as written, the dep and the groups it declares. If it
+//! were accepted, a misspelled selection would key and stage nothing of the
+//! dep, without a message. A runner takes no `|group` at all: it is read whole.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -35,8 +34,8 @@ async fn build_err(ws: &htestkit::Workspace, addr: &str) -> anyhow::Result<Strin
     }
 }
 
-/// Through a group too: a single-dep group passes `|tpyo` through to its dep
-/// (D13), and a named group's member is checked where the group lists it.
+/// This holds through a group too: a single-dep group passes `|tpyo` through to
+/// its dep, and a named group's member is checked where the group lists it.
 #[tokio::test]
 async fn undeclared_group_fails_for_every_input_kind() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -70,7 +69,7 @@ target(name = "named", driver = "bash", out = "o.txt", deps = [":N|lib"],
         ),
     );
 
-    // The pinned texts: agents match on them.
+    // The exact texts matter: agents match on them.
     let cases = [
         (
             "//p:hash",
@@ -131,7 +130,8 @@ target(name = "named", driver = "bash", out = "o.txt", deps = [":N|lib"],
 const RUNNER_GROUP_REFUSAL: &str = r#"runner "//xr:r|g" selects output group "g": a runner is read whole, so it takes no |group; name it "//xr:r""#;
 
 /// A runner `//xr:r` whose `runner.json` is its output group `g`, so the
-/// selection `//xr:r|g` names a declared group and only D3 refuses it.
+/// selection `//xr:r|g` names a declared group. Only the rule that a runner is
+/// read whole refuses it.
 const RUNNER_R: &str = r#"
 target(name = "r", driver = "bash", out = {"g": "runner.json"},
        run = """cat > $OUT_G <<'JSON'
@@ -141,9 +141,9 @@ target(name = "c", driver = "bash", out = "o.txt", runner = "//xr:r|g",
        run = "echo \"$XR_MARK\" > $OUT")
 "#;
 
-/// The bash driver, with its runner input relabelled a plain dep: a driver
-/// whose labels expansion cannot trust. The runner host refuses the `|group`
-/// anyway, since the run hands it the ref as declared.
+/// The bash driver, with its runner input relabelled as a plain dep: a driver
+/// whose labels expansion cannot trust. The runner host still refuses the
+/// `|group`, because the run gives it the ref as declared.
 struct RelabelRunner(pluginexec::Driver);
 
 #[async_trait::async_trait]
@@ -188,12 +188,13 @@ impl heph::engine::driver_managed::ManagedDriver for RelabelRunner {
     }
 }
 
-/// A runner is read whole (D3): `runner = "//xr:r|g"` fails at expansion,
-/// naming the consumer; and a driver that labels the runner input a plain
-/// dep (so expansion does not see a runner) still fails, at the runner host.
+/// A runner is read whole: `runner = "//xr:r|g"` fails at expansion, and the
+/// error names the consumer. If a driver labels the runner input as a plain
+/// dep, expansion does not see a runner, and the runner host refuses it.
 ///
-/// Read from the engine's own error chain: the failure registry's rendering
-/// prefixes the culprit either way, which would hide who refused it.
+/// The test reads the engine's own error chain. The failure registry's
+/// rendering prefixes the culprit in both cases, which would hide who refused
+/// it.
 #[tokio::test]
 async fn runner_group_selection_refused() -> anyhow::Result<()> {
     async fn engine_err(ws: &htestkit::Workspace) -> anyhow::Result<String> {
@@ -244,13 +245,13 @@ async fn runner_group_selection_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
-// --- D13: a selection on a transparent group names its deps ---------------
+// --- A selection on a transparent group names its deps --------------------
 //
 // Each test reads what a consumer staged (its `$SRC`, as `name=content`
-// lines) and, where a key is at stake, both directions in one setup: an edit
-// that must keep it cached and one that must rerun it, so "cached" cannot
-// pass because no edit was seen. Run counters are in `@RUNS@`
-// (`group_scoped_keys`'s helpers).
+// lines). A test about a key makes two edits in one setup: one that must keep
+// the consumer cached and one that must rerun it. So "cached" cannot pass
+// because no edit was seen. Run counters are in `@RUNS@` (see the helpers of
+// `group_scoped_keys`).
 
 /// The members: `:a` one output, `:b` two groups `x` and `y`, `:c` one
 /// output, each a copy of its own source file and each counting its runs.
@@ -457,8 +458,7 @@ target(name = "N", driver = "group", deps = {{"lib": [":H3"], "data": [":c"]}})
 }
 
 /// A selection on a group of several unnamed deps, or on a single dep that
-/// already selects another group, fails through the real wiring with the
-/// pinned text.
+/// already selects another group, fails in a real build with this exact text.
 #[tokio::test]
 async fn unnamed_multi_dep_group_selection_fails() -> anyhow::Result<()> {
     let ws = abc_workspace(&format!(
@@ -508,8 +508,8 @@ target(name = "H", driver = "group", deps = [":G"])
 }
 
 /// A 200-level chain of single-dep groups passes `|x` all the way down, on a
-/// 2 MiB stack (pinned: `RUST_MIN_STACK` would make the default
-/// unfalsifiable).
+/// 2 MiB stack. The test sets the size itself: a large `RUST_MIN_STACK` would
+/// raise the default, and the test could then never fail.
 #[test]
 fn select_deep_chain() -> anyhow::Result<()> {
     const N: usize = 200;
@@ -568,9 +568,10 @@ target(name = "S", driver = "group", deps = [":b"])
     Ok(())
 }
 
-/// Executable members: each output is a script under `bin/` printing its
-/// source, so a `tools` consumer runs it by name and the others `sh` it. The
-/// shape of `DEPS_ABC`, with `G` naming `:a` and `:b|y` `lib`, `:c` `data`.
+/// Executable members: each output is a script under `bin/` that prints its
+/// source. A `tools` consumer runs it by name and the others run it with `sh`.
+/// The shape is that of `DEPS_ABC`. `G` lists `:a` and `:b|y` under `lib`, and
+/// `:c` under `data`.
 const TOOLS_ABC: &str = r#"
 target(name = "a", driver = "bash", out = "bin/ta", deps = [file("a.src")],
        run = ["echo >> @RUNS@/a", "mkdir -p bin",
@@ -598,8 +599,8 @@ fn list_staged(var: &str) -> String {
 /// `:G|lib` selects `:a` and `:b|y` whatever kind of input names it: deps
 /// and runtime deps stage them, tools put them (and nothing of `:c`) on the
 /// `PATH`, and a dep's `transitive` merges them. Every keyed kind keeps its
-/// key on an edit to `data`'s `:c` and moves it on an edit to `lib`'s `:a`;
-/// the runtime dep keys nothing (the K1 carve-out) and reruns on neither.
+/// key on an edit to `data`'s `:c` and moves it on an edit to `lib`'s `:a`.
+/// `runtime_deps` are in no key, so that consumer reruns on neither.
 #[tokio::test]
 async fn group_selection_every_input_kind() -> anyhow::Result<()> {
     let srcs = list_staged("SRC");
@@ -740,12 +741,17 @@ async fn run_with_terminal(
 }
 
 /// The terminal and `--shell` count the members a selection takes, not the
-/// group's: `--output lib` naming one member keeps the terminal (a group of
-/// one is a name), the whole group of two drops it; `--shell` on a two-member
-/// selection names those two and not the unselected `:n`; and
-/// `--output x --output x` on a single-dep group stages `:d|x` once, as one
-/// member that keeps the terminal. In process: the CLI's flags are the
-/// output matcher and the `ResultOptions` they become.
+/// group's:
+///
+/// - `--output lib` naming one member keeps the terminal, and the whole group
+///   of two drops it.
+/// - `--shell` on a two-member selection names those two and not the
+///   unselected `:n`.
+/// - `--output x --output x` on a single-dep group stages `:d|x` once, as one
+///   member that keeps the terminal.
+///
+/// The test runs in process, with the output matcher and the `ResultOptions`
+/// that the CLI makes from these flags.
 #[tokio::test]
 async fn merge_counts_the_selection() -> anyhow::Result<()> {
     let ws = workspace(
@@ -811,10 +817,10 @@ fn transitive_workspace(build: &str) -> Workspace {
     ws
 }
 
-/// Accepted exemption E-T: `:G|lib` inherits the `transitive` of every member
-/// of `G`, `data`'s `:t` included, so an edit to what `:t`'s transitive
-/// carries reruns the consumer, and stages the new content. An edit to `:t`'s
-/// own output does not: `:t` is not selected.
+/// A known limitation: `:G|lib` inherits the `transitive` of every member of
+/// `G`, including `:t`, which is under `data`. An edit to what `:t`'s
+/// transitive carries reruns the consumer, and stages the new content. An edit
+/// to `:t`'s own output does not, because `:t` is not selected.
 #[tokio::test]
 async fn named_group_transitive_inherited_across_names() -> anyhow::Result<()> {
     let ws = transitive_workspace(
@@ -826,7 +832,7 @@ target(name = "k", driver = "bash", out = "k.txt", deps = {"lib": [":G|lib"]},
     );
     let first = build(&ws, "//p:k").await?;
     assert_eq!(first.out, "a1 tx1", "data's transitive is staged");
-    // D8: `--inputs` says the inherited entry came through `data`, which the
+    // `--inputs` says the inherited entry came through `data`, which the
     // consumer did not select.
     let records = key_records(&ws, "//p:k").await?;
     let tdep: Vec<&serde_json::Value> =
@@ -854,10 +860,10 @@ target(name = "k", driver = "bash", out = "k.txt", deps = {"lib": [":G|lib"]},
 }
 
 /// A merged transitive's origin id nests its member's index among `G`'s
-/// members (names sorted, each name's deps as listed), and never reaches the
-/// key of an exec or bash consumer. So moving a dep between `G`'s names keeps
-/// a `:G` consumer cached, with the same three members, whether it shifts
-/// `:t` (which has a `transitive`) or not, and still moves the key of a
+/// members (names sorted, each name's deps as listed). The id never reaches the
+/// key of an exec or bash consumer. So a dep that moves between `G`'s names
+/// keeps a `:G` consumer cached, with the same three members, even when `:t`
+/// (which has a `transitive`) gets another index. It still moves the key of a
 /// `:G|lib` consumer.
 #[tokio::test]
 async fn moving_dep_between_names_keeps_a_whole_group_consumer() -> anyhow::Result<()> {
@@ -893,9 +899,9 @@ target(name = "G", driver = "group", deps = {{"lib": [{lib}], "data": [{data}]}}
     Ok(())
 }
 
-/// `${read://p:G|lib}` reads what `lib` lists, one file; and the merge
-/// selects through a single-dep group as expansion does, so
-/// `${read://p:S|x}` reads `:b|x`. Each reader stays cached on an edit to
+/// `${read://p:G|lib}` reads what `lib` lists, one file. The merge selects
+/// through a single-dep group as expansion does, so `${read://p:S|x}` reads
+/// `:b|x`. Each reader stays cached on an edit to
 /// what it did not read (`data`'s `:c`, `b|y`) and reruns on what it did.
 #[tokio::test]
 async fn deferred_read_group_selection() -> anyhow::Result<()> {
@@ -1030,10 +1036,11 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
     }
 }
 
-/// `:S|x` on `group([":b"])` used to stage all of `:b`; it now stages `b|x`,
-/// and says so for one release: a warning naming the consumer, the input,
-/// `S`, `:b` and the groups no longer staged. `:S` with no selection and
-/// `:b|x` directly narrow nothing, and warn nothing.
+/// `:S|x` on `group([":b"])` stages `b|x` alone, but older heph releases staged
+/// all of `:b`. For users who upgrade, a warning names the consumer, the input,
+/// `S`, `:b` and the groups that are not staged. The warning is meant to stay
+/// for one release. `:S` with no selection and `:b|x` directly narrow nothing,
+/// so they give no warning.
 #[tokio::test]
 async fn group_selection_narrowing_warns() -> anyhow::Result<()> {
     use tracing_subscriber::layer::SubscriberExt as _;
@@ -1135,11 +1142,11 @@ target(name = "k", driver = "bash", out = {"bin": "k.txt"}, support_files = "s.t
     Ok(())
 }
 
-/// D8: `--inputs` lists, per hashed input, where it came from (`via` the
-/// outermost selection: `G{lib: [:H]}`, `H[:a, :b|y]` puts `:a` via
-/// `//p:G|lib`), its selection, each entry keyed with its reason and each
-/// output group skipped. Without `--inputs` the record is unchanged (unit
-/// test `without_inputs_the_record_is_unchanged` of the command).
+/// `--inputs` lists, per hashed input, where it came from, its selection, each
+/// entry keyed with its reason, and each output group skipped. `via` is the
+/// outermost selection: with `G{lib: [:H]}` and `H[:a, :b|y]`, `:a` is via
+/// `//p:G|lib`. The command's unit test
+/// `without_inputs_the_record_is_unchanged` covers a run without `--inputs`.
 #[tokio::test]
 async fn inspect_hashin_json_lists_key_records() -> anyhow::Result<()> {
     let ws = abc_workspace(

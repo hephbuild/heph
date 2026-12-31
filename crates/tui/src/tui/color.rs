@@ -1,9 +1,9 @@
 //! Shared ANSI color capability detection for stderr.
 //!
 //! All human-facing output (logs, error rendering, the TUI) goes to stderr, so
-//! a single predicate governs whether we emit ANSI escapes: only when stderr is
-//! a terminal and `NO_COLOR` (https://no-color.org) is unset. Redirecting stderr
-//! to a file or pipe disables color, keeping logs free of escape sequences.
+//! one check covers all of it. heph emits ANSI escapes only when stderr is a
+//! terminal and `NO_COLOR` (https://no-color.org) is unset. Redirecting stderr
+//! to a file or pipe disables color, which keeps escape sequences out of logs.
 
 use std::io::IsTerminal;
 
@@ -15,8 +15,7 @@ pub fn stderr_color_enabled() -> bool {
     )
 }
 
-/// Pure decision: color only when the stream is a terminal and `NO_COLOR` is
-/// unset. Split out so the policy is testable without a real tty.
+/// Separate from [`stderr_color_enabled`] so that a test needs no real tty.
 fn color_enabled(is_terminal: bool, no_color_set: bool) -> bool {
     is_terminal && !no_color_set
 }

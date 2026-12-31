@@ -2,9 +2,8 @@
 //! about them, and the material and the config that both services use. The
 //! calls of a presenter are in [`present`], those of a source in [`source`].
 //!
-//! A secret is in heph's own types on both sides, whose `Debug` shows none,
-//! or in a message, whose `Debug` shows none either. No error of this module
-//! quotes one.
+//! A secret is only in heph's own types or in a message, and the `Debug` of
+//! neither shows it. No error of this module quotes one.
 
 pub mod present;
 pub mod source;
@@ -362,8 +361,8 @@ fn env_name_from_pb(n: pb::EnvName) -> anyhow::Result<EnvName> {
 }
 
 /// The allowed texts are written as they are, one alone or a union of them.
-/// [`ParamType::one_of`] would sort them out, and a config is checked against
-/// what the plugin declared.
+/// [`ParamType::one_of`] would drop a repeated one, and a config is checked
+/// against what the plugin declared.
 fn helper_field_to_pb(f: HelperField) -> anyhow::Result<pb::SettingDecl> {
     take_apart!(let HelperField { name, ty } = f);
     let ty = match ty {
@@ -541,8 +540,8 @@ pub fn credential_decl_from_pb(d: pb::CredentialDecl) -> anyhow::Result<PluginCr
     }))
 }
 
-/// heph's empty local name is "named as the plugin alone", which the schema
-/// says by leaving the name out.
+/// An empty local name in heph's types means that the component has the plugin's
+/// name alone. The message leaves the name out for that.
 fn local_name(name: Option<String>, field: &'static str) -> anyhow::Result<String> {
     match name {
         None => Ok(String::new()),

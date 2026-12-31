@@ -3,7 +3,7 @@
 //! A heph that runs a target announces its live log as a `RunLog` record
 //! (`addr`, `hashin`, `file` relative to its home). A reader in another
 //! process (the log API's follower, `heph log`, an attached dashboard) finds
-//! it here. The rules (spec I4, "Who is followed"):
+//! it here. The rules for which log is followed:
 //!
 //! - **Only this workspace.** Sessions are per user, across checkouts: a
 //!   session counts only when its `meta.json` names the reader's own home,
@@ -98,7 +98,7 @@ pub enum RunLogLookup {
         /// When its `ExecuteStart` was recorded.
         at_unix_ms: u64,
     },
-    /// The newest word on the addr: `session` started running it at
+    /// The newest record of the addr: `session` started running it at
     /// `at_unix_ms` on a driver that returns its log when the run ends
     /// instead of streaming it, and no byte of it has arrived. Chosen over a
     /// [`Self::Found`] only when it is newer.
@@ -215,7 +215,7 @@ enum SessionLookup {
     Log(SessionRunLog),
     /// Running here since the `ExecuteStart` at this time, nothing written.
     Started(u64),
-    /// The session's newest word on the addr is an `ExecuteStart` (at this
+    /// The session's newest record of the addr is an `ExecuteStart` (at this
     /// time) on a driver that does not stream its log: no byte has arrived.
     NotStreamed(u64),
     Nothing,
@@ -687,9 +687,9 @@ mod tests {
         })
     }
 
-    /// I4: the newest `RunLog` of the addr is the one; an `ExecuteEnd` after
-    /// it, or its file gone, is "ended"; other addrs' records are not read
-    /// as this one's.
+    /// The newest `RunLog` of the addr is the one that counts. An `ExecuteEnd`
+    /// after it, or its file gone, is "ended". Other addrs' records are not
+    /// read as this one's.
     #[test]
     fn run_log_reader_follows_the_newest_run() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -787,9 +787,9 @@ mod tests {
         );
     }
 
-    /// I4: a record is trusted only while the session's lock is held; a
-    /// session of another home (another checkout) never answers, and a live
-    /// session of this home with no `RunLog` of the addr says nothing.
+    /// A record is trusted only while the session's lock is held. A session of
+    /// another home (another checkout) never answers, and a live session of
+    /// this home with no `RunLog` of the addr says nothing.
     #[test]
     fn run_log_reader_trusts_only_live_sessions_of_this_home() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1004,10 +1004,10 @@ mod tests {
         );
     }
 
-    /// A start on a driver that does not stream its log is the addr's word
-    /// until the run's first byte (its `RunLog`) or its end; it outranks an
-    /// older run's log in another session but not a newer one; a streaming
-    /// start, or another addr's, says nothing.
+    /// A start on a driver that does not stream its log is the answer for the
+    /// addr until the run's first byte (its `RunLog`) or its result's end. It
+    /// outranks an older run's log in another session but not a newer one. A
+    /// streaming start, or another addr's, never reads as `NotStreamed`.
     #[test]
     fn a_start_that_does_not_stream_reads_not_streamed_until_a_byte_or_the_end() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1087,7 +1087,7 @@ mod tests {
             &[execute_start(50, ADDR, true), execute_end(51, ADDR)],
         );
         assert_eq!(not_streamed(lookup()), Some((id, 50)));
-        // Its result's end: not NotStreamed any more.
+        // Its result's end clears NotStreamed.
         append(&dir, &[result_end(52, ADDR)]);
         assert!(not_streamed(lookup()).is_none());
         // A streaming start says nothing either.

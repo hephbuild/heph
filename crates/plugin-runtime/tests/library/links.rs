@@ -1,4 +1,4 @@
-//! A key does not know how heph reached the driver that made the def.
+//! A key does not depend on how heph reached the driver that made the def.
 
 use super::loaded;
 
@@ -7,7 +7,7 @@ mod asked;
 #[path = "../../fixture/defines.rs"]
 mod defines;
 
-/// Out of the library and linked in.
+/// The driver loaded from the library gives the same defs as the driver linked into this test.
 #[tokio::test(flavor = "multi_thread")]
 async fn defs_equal_across_links() {
     let mut loaded = loaded("defines").expect("a plugin");

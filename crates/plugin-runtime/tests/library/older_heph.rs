@@ -1,19 +1,19 @@
-//! What a heph from before this interface makes of a plugin of it: it refuses the plugin in its own
-//! words, about versions, and calls nothing in it but the function that says one.
+//! A heph older than this plugin interface refuses a plugin that uses it. The refusal is that heph's own
+//! message about versions. It calls only the plugin's function that reports a version.
 
 use super::*;
 use plugin_link_native::load as load_library;
 
-/// The rule of heph 0.27.1, the last ABI before this interface: from
-/// `crates/plugin-stabby/src/load_stable.rs` of `master` at the time, with the constants of its
-/// `crates/plugin-abi/src/lib.rs`. It is what released hephs do, so it never changes.
+/// The version check of ABI 0.27.1, the last ABI older than this interface. It is a copy of that heph's
+/// `crates/plugin-stabby/src/load_stable.rs`, with the constants of its `crates/plugin-abi/src/lib.rs`.
+/// Do not change it: released hephs do exactly this.
 mod v0_27_1 {
     const ABI_SEMVER: &str = "0.27.1";
     const MIN_PLUGIN_ABI: &str = "0.27.0";
     const ABI_SEMVER_SYMBOL: &[u8] = b"heph_plugin_abi_semver";
     type AbiSemverFn = unsafe extern "C" fn() -> *const std::ffi::c_char;
 
-    /// The start of its `load`, up to where it would take the plugin for one of its own.
+    /// The start of that heph's `load`, up to the point where it accepts the plugin's version.
     pub(super) fn load(path: &std::path::Path) -> anyhow::Result<()> {
         // SAFETY: the library does nothing as it is opened.
         let lib = unsafe { libloading::Library::new(path) }?;
@@ -87,7 +87,7 @@ mod v0_27_1 {
     }
 }
 
-/// How often the library in memory from `path` was connected to.
+/// How many times something connected to the library that is in memory from `path`.
 fn connects(path: &Path) -> usize {
     // SAFETY: the library does nothing as it is opened.
     let library = unsafe { libloading::Library::new(path) }.expect("the library");
@@ -102,7 +102,7 @@ async fn an_older_heph_says_that_the_plugin_is_newer() {
     // A copy: no other test connects to it.
     let path = dir.path().join("plugin");
     std::fs::copy(library(), &path).expect("a library of its own");
-    // Keeps it in memory, and with it what it counted.
+    // Keeps the library in memory, and its counter with it.
     let held = load_library(&path).expect("the library");
 
     let refused = v0_27_1::load(&path).expect_err("it is newer");
@@ -117,7 +117,7 @@ async fn an_older_heph_says_that_the_plugin_is_newer() {
     );
     assert_eq!(connects(&path), 0, "it was refused before anything else");
 
-    // This heph takes the same library, and the counter counts.
+    // This heph loads the same library, which also shows that the counter works.
     let given = given("fixture", dir.path());
     drop(load(&path, &given, Handle::current()).expect("a plugin"));
     assert_eq!(connects(&path), 1);

@@ -24,16 +24,16 @@ pub const DRIVER_NAME: &str = "group";
 
 /// What the def hash holds, bumped when that changes.
 ///
-/// 2: the deps' addresses are no longer in it.
+/// Version 2 does not hold the deps' addresses.
 const DEF_FORMAT: &[u8] = b"group-def-v2\0";
 
-/// Options a group had when it could also move files. Known only to say where
-/// they went; not in the schema.
+/// Options of `relocate` that an older BUILD file may set on a group. The
+/// driver knows them only to point to `relocate`. They are not in the schema.
 const MOVED_OPTIONS: [&str; 5] = ["include", "exclude", "strip_prefix", "prefix", "rename"];
 
-/// `config` less each option a group no longer has that is set to nothing
-/// (`prefix = None`, `include = []`), as a macro that passes every option
-/// through leaves the ones it does not use.
+/// `config` without the options that a group refuses, where they are set to
+/// nothing (`prefix = None`, `include = []`). A macro that passes every option
+/// through sets the ones it does not use to nothing.
 fn without_unset(mut config: HashMap<String, Value>) -> HashMap<String, Value> {
     config.retain(|option, value| {
         let empty = match value {
@@ -127,8 +127,8 @@ impl GroupDeps {
     /// so `{"a":[x,y],"b":[z]}` and `{"a":[x],"b":[y,z]}` differ. A list is
     /// the one name `""`.
     ///
-    /// Not which deps: a group has no key of its own, its members being its
-    /// consumers' inputs.
+    /// It does not hold which deps they are. A group has no key of its own: its
+    /// members are its consumers' inputs.
     fn hash_shape(&self, h: &mut Xxh3) {
         let len = |n: usize| (n as u64).to_le_bytes();
         h.update(&len(self.by_name.len()));
@@ -321,8 +321,8 @@ mod tests {
     /// The def hash of `//pkg:g` with a list of two deps, pinned as a literal.
     const UNNAMED_AB_HASH: &str = "fe372af2d74bd59f";
 
-    /// The one option is `deps`, a list or a dict naming the deps (D13). The
-    /// options a group no longer has are not completed.
+    /// The one option is `deps`, a list or a dict naming the deps. The options
+    /// that belong to `relocate` are not completed.
     #[test]
     fn the_schema_is_deps() {
         use hcore::htvalue::signature::ParamType;
@@ -367,7 +367,8 @@ mod tests {
         assert!(format!("{err:#}").contains("foo"), "{err:#}");
     }
 
-    /// Each option that moved to `relocate` is refused with where it went.
+    /// Each option that belongs to `relocate` is refused, and the error names
+    /// `relocate`.
     #[tokio::test]
     async fn a_removed_option_points_to_relocate() {
         for (option, value) in [
@@ -455,8 +456,8 @@ mod tests {
         }
     }
 
-    /// D13: a dict naming deps alongside the empty name (the list form) is
-    /// refused, naming the names; a named group's inputs carry their names
+    /// A dict that names deps beside the empty name (the list form) is refused,
+    /// and the error lists the names. A named group's inputs carry their names,
     /// in name order.
     #[tokio::test]
     async fn group_mixed_named_unnamed_refused() {
@@ -486,10 +487,10 @@ mod tests {
         );
     }
 
-    /// A name with no deps is refused at parse, with the pinned text naming
-    /// the target and the name (the first, in name order): a group's names
-    /// are its inputs' names, so it would name nothing. The list form may
-    /// be empty, as `{"": []}` too.
+    /// A name with no deps is refused at parse. The error names the target and
+    /// the first such name, in name order. A group's names are its inputs'
+    /// names, so this one would name nothing. The list form may be empty, also
+    /// when it is written `{"": []}`.
     #[tokio::test]
     async fn group_empty_named_dep_list_refused() {
         let err = parse_deps(named_deps(&[("lib", &["//pkg:a"]), ("y", &[]), ("x", &[])]))

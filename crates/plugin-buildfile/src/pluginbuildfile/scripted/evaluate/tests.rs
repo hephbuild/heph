@@ -42,8 +42,8 @@ fn evaluation_error(p: &ScriptedPlugin, registry: &FunctionRegistry) -> String {
         .to_string()
 }
 
-/// A plugin function that declares a target; never reached at a plugin's
-/// top level.
+/// A plugin function that declares a target. The top level of a plugin must
+/// never reach it.
 struct Declares;
 
 #[async_trait::async_trait]
@@ -64,8 +64,8 @@ fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
     dir
 }
 
-/// Every host builtin, and a declaring plugin function, fails at a
-/// plugin's top level (I9).
+/// At the top level of a plugin, every host builtin fails, and so does a plugin
+/// function that declares a target.
 #[test]
 fn plugin_top_level_declares_nothing() {
     let mut reg = FunctionRegistry::default();
@@ -94,7 +94,7 @@ fn plugin_top_level_declares_nothing() {
         ("heph.core.os()", "X = heph.core.os()"),
         ("heph.core.json_encode()", "X = heph.core.json_encode(1)"),
         ("heph.decl.mk()", "X = heph.decl.mk()"),
-        // Inside a default, still the top level.
+        // The default of a parameter is evaluated at the top level too.
         ("heph.core.pkg()", "def f(x = heph.core.pkg()):\n    pass\n"),
     ];
     for (builtin, entry) in cases {
@@ -123,9 +123,9 @@ fn plugin_top_level_declares_nothing() {
         .expect("pure calls at top level");
 }
 
-/// The top level may call the plugin's own defs. One that declares a target
-/// fails there as the builtin itself does, wherever the call is written and
-/// whichever module the def is in; one that computes a value works (I9).
+/// The top level may call the plugin's own defs. A def that computes a value
+/// works. A def that declares a target fails there as the builtin itself does,
+/// wherever the call is written and whichever module holds the def.
 #[test]
 fn own_def_at_the_top_level() {
     let reg = FunctionRegistry::default();
@@ -173,10 +173,10 @@ fn own_def_at_the_top_level() {
     assert_eq!(x.value().unpack_str(), Some("node:22"));
 }
 
-/// An export runs what its name holds once the file ran: the last of two
-/// defs, which is the one listed, or a function assigned or loaded over the
-/// def. A name that holds no function by then fails its call, naming the
-/// plugin's file.
+/// An export runs what its name holds after the file ran. That is the last of
+/// two defs (the one that is listed), or a function assigned or loaded over the
+/// def. If the name then holds no function, the call fails with an error that
+/// names the plugin's file.
 #[test]
 fn export_bound_again() {
     let first = "def app():\n    return \"first\"\n";
@@ -210,7 +210,7 @@ fn export_bound_again() {
 }
 
 /// `heph.core.num_cpu` and `heph.core.resource` are undefined in a plugin,
-/// even inside a def (D29).
+/// even inside a def.
 #[test]
 fn plugin_globals_omit_host_numbers() {
     let reg = FunctionRegistry::default();
@@ -234,7 +234,7 @@ fn plugin_globals_omit_host_numbers() {
     loader.load_pkg("p").expect("a BUILD file reads num_cpu");
 }
 
-/// A plugin has no file-reading builtin (I16).
+/// A plugin has no builtin that reads files.
 #[test]
 fn plugin_reads_no_files() {
     for name in ["open", "read_file", "read", "load_file", "readfile"] {
@@ -255,7 +255,7 @@ const APP: &str = r#"def app(name, extra = []):
 "#;
 
 /// A plugin def declares exactly what the same `target()` call written in
-/// the BUILD file declares, into the caller's package (I8).
+/// the BUILD file declares, into the caller's package.
 #[test]
 fn plugin_def_target_parity() {
     let p = plugin(APP);
@@ -374,8 +374,8 @@ fn failed_evaluation_retried() {
 }
 
 /// An error inside a plugin's def names the plugin's frame as
-/// `@node/src/functions.star:<line>`, never a path on disk (I7); what a def
-/// declares is sited at the user's call of it (D13).
+/// `@node/src/functions.star:<line>`, never a path on disk. A target that a def
+/// declares has the user's call of the def as its place of declaration.
 #[test]
 fn plugin_traceback_and_decl_site() {
     let p = plugin(
@@ -409,10 +409,10 @@ fn plugin_traceback_and_decl_site() {
     assert!(!text.contains(root), "{text}");
 }
 
-/// Every package calling a plugin that does not evaluate fails with the
-/// same error, blamed on the plugin's module and never on the calling BUILD
-/// file: the engine's culprit registry keeps one record per culprit file, so
-/// the run reports the plugin once however many packages called it.
+/// Every package that calls a plugin that does not evaluate fails with the same
+/// error. It blames the plugin's module and never the calling BUILD file. The
+/// engine's culprit registry keeps one record per culprit file, so the run
+/// reports the plugin once, however many packages called it.
 #[test]
 fn failed_plugin_is_one_culprit() {
     use hplugin::diagnostic::find_diagnostic;
@@ -496,8 +496,9 @@ fn plugin_evaluation_cancelled() {
     assert!(hplugin::error::is_cancelled(&err), "{err:#}");
 }
 
-/// Packages evaluating concurrently, all calling one plugin whose modules
-/// load one another, finish: the evaluation waits on no package (I18).
+/// Packages that evaluate at the same time and all call one plugin, whose
+/// modules load one another, all finish. The evaluation of the plugin never
+/// waits for a package.
 #[test]
 fn plugin_evaluation_no_deadlock() {
     let p = plugin_named(
@@ -567,8 +568,8 @@ fn two_plugins_same_relpath_do_not_share_modules() {
     );
 }
 
-/// A plugin sees no Starlark plugin's namespace, its own included (D12),
-/// and its `heph.plugin.file` names its own plugin.
+/// A plugin does not see the namespace of any Starlark plugin, not even its
+/// own. Its `heph.plugin.file` names its own plugin.
 #[test]
 fn plugin_sees_no_starlark_namespace() {
     let other = plugin_named("other", &[(ENTRY, "def f():\n    pass\n")]);
@@ -591,8 +592,8 @@ fn plugin_sees_no_starlark_namespace() {
     );
 }
 
-/// `heph.plugin` is a plugin module's own handle: a user BUILD file naming
-/// it fails before evaluating, whatever member it names (D37).
+/// `heph.plugin` exists only in the modules of a plugin. A user BUILD file that
+/// names it, with any member, fails before it evaluates.
 #[test]
 fn heph_plugin_refused_in_build() {
     let ws = workspace(&[
@@ -640,10 +641,10 @@ fn heph_plugin_file_address() {
     );
 }
 
-/// `heph validate`'s forced evaluation (D7): a plugin that evaluates gives
-/// no error, each broken one gives one as its first call would raise it, a
-/// plugin already evaluated is not evaluated again, and a cancellation stops
-/// the walk at the plugin it reached.
+/// `heph validate` forces the evaluation of every plugin. A plugin that
+/// evaluates gives no error, and each broken one gives the error that its first
+/// call would raise. A plugin already evaluated is not evaluated again. A
+/// cancellation stops the walk at the plugin it reached.
 #[test]
 fn evaluate_plugins_reports_each_broken_plugin() {
     let schemas = hplugin::driver::DriverSchemas::default();

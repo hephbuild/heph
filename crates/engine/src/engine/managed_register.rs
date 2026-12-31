@@ -1,7 +1,7 @@
-//! Engine-side wiring for managed drivers. Lives in the engine (not
-//! `heph-driver-support`) because it reads engine state (the FUSE runtime) and
-//! supplies the default shell fallback built from `pluginexec` — a dependency
-//! the contract-level driver-support crate must not have.
+//! Engine-side wiring for managed drivers. It is in the engine, not in
+//! `heph-driver-support`, because it reads engine state (the FUSE runtime) and
+//! supplies the default shell fallback built from `pluginexec`. The
+//! driver-support crate must not depend on `pluginexec`.
 
 use crate::engine::Engine;
 use hdriver_bridge::{FuseSlot, ManagedDriverBridge};
@@ -15,8 +15,6 @@ impl Engine {
             fuse_lower: self.fuse.lower.clone(),
             fuse_upper: self.fuse.upper.clone(),
         });
-        // The pluginexec-built shell fallback lives in that plugin; the engine
-        // just supplies it (driver-support must not depend on pluginexec).
         ManagedDriverBridge::new(
             driver,
             hplugin_exec::pluginexec::Driver::default_exec_shell_fallback(),

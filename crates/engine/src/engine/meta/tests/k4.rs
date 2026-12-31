@@ -1,5 +1,6 @@
-//! The bytes that a key is the hash of (`docs/CACHE_KEYS.md`), not the hash
-//! alone: two layouts can't be told apart by one that merely changed.
+//! These tests check the bytes that a key is the hash of, and not only the
+//! hash: a hash that changed does not say what changed in the layout. The
+//! layout is in `docs/CACHE_KEYS.md`.
 
 use super::super::key_bytes::{RecordScratch, put_record};
 use super::super::*;
@@ -64,8 +65,8 @@ fn shown_record(input: &Input, meta: &[ArtifactMeta]) -> KeyRecord {
 }
 
 /// Whatever moves a key is in what `heph inspect hashin --inputs` shows of it.
-/// That a new field of a def or an input is shown too, the compiler sees to:
-/// see [`KeyParts`].
+/// The compiler checks that a new field of a def or an input is shown too: see
+/// [`KeyParts`].
 #[test]
 fn k4_the_report_shows_all_that_moves_the_key() {
     let with = |change: fn(&mut ExtendedTargetDef)| {
@@ -125,7 +126,7 @@ fn k4_the_report_shows_all_that_moves_the_key() {
         }
     }
 
-    // And the other way round: what moves no key is not shown.
+    // What moves no key is not shown.
     let same = with(|d| d.references = references("${resource:cpu} ${read://x:y} ${read://a:b}"));
     assert_eq!(shown(&same, &[]), shown(&base, &[]));
 }
@@ -199,8 +200,9 @@ fn written_for(options: &[(&str, &str)], contents: &[(&str, &str)]) -> Vec<u8> {
     written(&def, &deps, Vec::new())
 }
 
-/// Each place a reference stands in has a record of its own, so what it names
-/// there moves the key though the def hash doesn't say it.
+/// Each place that holds a reference has a record of its own. So the content
+/// that the reference names there moves the key, although the def hash does not
+/// hold it.
 #[test]
 fn k4_references_say_what_is_read_where() {
     let contents = [("//v:x", "one"), ("//v:y", "two")];
@@ -227,8 +229,8 @@ fn k4_references_hold_no_address() {
     assert_eq!(named("//i:a"), named("//i:z"));
 }
 
-/// Each word is in the key, once however often it is there, and what is text
-/// to this heph is not.
+/// Each word is in the key once, however often the options hold it. Text that
+/// this version does not read as a reference is not in the key.
 #[test]
 fn k4_references_words() {
     let key = |text: &str| {
@@ -315,13 +317,13 @@ fn key_golden_k4() {
         out("h9", "other"),
         sup("h1", ""),
     ];
-    // A runner, which says nothing it need not say.
+    // A runner, with only the fields it needs.
     let mut runner = input("//r:r");
     runner.origin_id = "in|1".to_owned();
     runner.runtime = false;
     runner.origin = InputOrigin::Runner;
     let runner_meta = vec![out("h2", ""), out("h1", "g"), sup("h1", "")];
-    // One that only its driver knows of, in the same place as the runner.
+    // An input that only the driver knows of, with the same id as the runner.
     let mut own = input("//d:d");
     own.origin_id = "in|1".to_owned();
     own.origin = InputOrigin::Driver;
@@ -481,8 +483,8 @@ fn key_golden_k4() {
     );
 }
 
-/// No part can take over what the next one begins with: each of these moves
-/// something over a border between two, and all of them differ.
+/// The end of one part cannot be read as the start of the next one. Each case
+/// moves something over the border between two parts, and all the keys differ.
 #[test]
 fn k4_parts_do_not_run_together() {
     let of = |outputs, support| def_of("d", b"h", outputs, support);
@@ -548,9 +550,9 @@ fn k4_parts_do_not_run_together() {
     }
 }
 
-/// `outputs` and `support_files` are lists of paths of one kind, so one test
-/// for both: what moves the key and what does not, where `with` makes a def
-/// of a list of paths.
+/// Checks what in a list of paths moves the key and what does not. `outputs`
+/// and `support_files` are lists of the same type, so both use this. `with`
+/// makes a def from a list of paths.
 fn paths_move_the_key(with: impl Fn(Vec<Path>) -> ExtendedTargetDef) {
     let (engine, _dir) = test_engine();
     // The key, and what is shown of it, which moves with it.
@@ -625,8 +627,8 @@ fn k4_support_files_move_the_key() {
     paths_move_the_key(|paths| def_of("exec", &[1], vec![], paths));
 }
 
-/// What a later heph adds stands behind the last record, sorted by name, and
-/// changes no byte in front of it.
+/// What a later heph adds comes after the last record, sorted by name, and
+/// changes no byte before it.
 #[test]
 fn k4_later_part() {
     let def = def_of("exec", &[1], vec![output("", vec![file("a")])], vec![]);
@@ -757,8 +759,8 @@ fn k4_records() {
         }
     }
 
-    // The group moves the entries with it. With none of its own it moves the
-    // record all the same.
+    // Another group selects other entries. A group without entries moves the
+    // record too.
     let groups = [None, Some(""), Some("g"), Some("other")].map(|group| {
         let mut i = base_input.clone();
         i.r#ref.output = group.map(str::to_owned);
@@ -780,7 +782,7 @@ fn k4_records() {
         assert_eq!(changed(change), base, "{what}");
     }
 
-    // Not said is COPIED: the run gets the same files.
+    // Without the annotation, the input is COPIED: the run gets the same files.
     let mut copied = base_input.clone();
     noted(&mut copied, &[(READ_ONLY_ANNOTATION, "false")]);
     let mut unsaid = base_input.clone();
@@ -801,8 +803,8 @@ fn k4_records() {
     assert_ne!(of("//a:x", Tool), of("//b:x", Tool));
 }
 
-/// The records are a sorted list: the order of the inputs in the def is in
-/// no key, and an input that is there twice is there twice.
+/// The records are a sorted list. The order of the inputs in the def is in no
+/// key, and an input that the def holds twice has two records.
 #[test]
 fn k4_records_are_sorted_and_counted() {
     let (engine, _dir) = test_engine();

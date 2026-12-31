@@ -1,22 +1,23 @@
 //! The `oci_exists` driver: checks that an image reference resolves in a
 //! registry, and fails when it does not.
 //!
-//! A *check* against outside state, so it is **not cached**: it runs every
-//! time it is requested, and the answer is the registry's at that moment — a
-//! cached "yes" would outlive a deleted tag. For the same reason it is no cache
-//! gate: a target depending on it does not skip work because the image exists.
+//! It checks outside state, so it is **not cached**: it runs every time it is
+//! requested, and the answer is the registry's at that moment. A cached "yes"
+//! would outlive a deleted tag. For the same reason it does not gate the cache:
+//! a target that depends on it does not skip work because the image exists.
 //!
 //! Its one output, `<name>.ref`, is the reference pinned to what it resolved
-//! to, `registry/repository@digest` — the form a deploy wants, and what
-//! `${read://pkg:name}` hands a later target. Unlike `oci.push`'s
+//! to, `registry/repository@digest`. That is the form a deploy needs, and what
+//! `${read://pkg:name}` gives a later target. Unlike `oci.push`'s
 //! `registry/repository:tag`, it names the digest, not the tag.
 //!
-//! "Missing" is only ever the registry saying so (a 404, or `MANIFEST_UNKNOWN` /
-//! `NAME_UNKNOWN`): a token exchange the registry refuses, a 401 or a network
-//! failure is an error of its own, so an expired token never reads as an
-//! unpublished image. What no client can tell apart: a registry that hides
-//! private repositories behind a 404 answers an identity that may not read the
-//! image exactly as it answers for an image that is not there.
+//! An image is "missing" only when the registry says so (a 404, or
+//! `MANIFEST_UNKNOWN` / `NAME_UNKNOWN`). A token exchange that the registry
+//! refuses, a 401 or a network failure is an error of its own, so an expired
+//! token never reads as an unpublished image. One case looks the same to every
+//! client: a registry can hide private repositories behind a 404. It then gives
+//! an identity that may not read the image the same answer as for an image that
+//! is not there.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -52,8 +53,8 @@ struct OciExistsSpec {
     insecure: bool,
     /// Credentials to look up with, as `credential` target addresses presented
     /// with `heph.oci.docker([...])`. When set, the registry is authenticated
-    /// with these only — never with the host's own docker login — and a
-    /// registry none of them covers is an error. When empty, the lookup is
+    /// with these only, never with the host's own docker login, and a registry
+    /// that none of them covers is an error. When empty, the lookup is
     /// anonymous unless `ambient_credentials` is set.
     ///
     /// Not an input: nothing about a credential reaches the cache key.
@@ -76,9 +77,9 @@ struct OciExistsDef {
     insecure: bool,
     /// Not hashed, although the identity can change the answer: a registry
     /// that filters by permission tells one identity an image exists and
-    /// another that it does not. It is safe off the hash because the target is
-    /// never cached and its output is a content address, the same digest
-    /// whoever looked. A `cache` option would need the identity in the key.
+    /// another that it does not. This is safe because the target is never cached
+    /// and its output is a content address, the same digest for every identity.
+    /// A `cache` option would need the identity in the key.
     ambient_credentials: bool,
 }
 
@@ -146,8 +147,9 @@ impl ManagedDriver for Driver {
                 raw_def: Arc::new(def),
                 inputs,
                 outputs: vec![ref_output(addr)],
-                // The registry's answer now, not a function of any input:
-                // never cached (the default `CacheConfig::off()`).
+                // The output is the registry's answer at this moment, not a
+                // function of any input. So it is never cached: the default is
+                // `CacheConfig::off()`.
                 hash,
                 resources: spec
                     .resources
@@ -266,8 +268,8 @@ mod tests {
         assert!(Driver::new().schema().accepts_deferred);
     }
 
-    /// Credentials are unhashed edges; `ambient_credentials` moves no hash and
-    /// is exclusive with them.
+    /// Credentials are unhashed edges. `ambient_credentials` moves no hash and
+    /// cannot be combined with them.
     #[tokio::test]
     async fn credentials_are_unhashed_and_exclusive_with_ambient() {
         let base = parse(&[("ref", s("reg.io/app:1"))]).await.expect("parse");
@@ -352,7 +354,7 @@ mod tests {
         (sbx, res)
     }
 
-    /// Found: the output is the reference pinned to the digest the registry
+    /// The output is the reference pinned to the digest that the registry
     /// served.
     #[tokio::test]
     async fn an_existing_image_writes_its_pinned_ref() {
@@ -364,7 +366,7 @@ mod tests {
         assert_eq!(out, format!("{}/acme/app@{digest}", reg.host()));
     }
 
-    /// Missing fails, and says it was the registry's answer.
+    /// The error for a missing image says that it is the registry's answer.
     #[tokio::test]
     async fn a_missing_image_fails_naming_it() {
         let reg = MockRegistry::start(None);
@@ -385,8 +387,8 @@ mod tests {
         }
     }
 
-    /// A declared credential reaches the registry, and the same registry
-    /// refusing the anonymous request is an error, not "missing".
+    /// A declared credential reaches the registry. When the same registry
+    /// refuses an anonymous request, that is an error, not "missing".
     #[tokio::test]
     async fn a_declared_credential_authenticates_and_a_refusal_is_not_missing() {
         let reg = MockRegistry::start(Some(BOT_BASIC));
@@ -412,8 +414,9 @@ mod tests {
         );
     }
 
-    /// A Basic-challenge registry checks the password on the manifest request
-    /// itself: a wrong one is a 401 there, an error, never "missing".
+    /// A registry with a Basic challenge checks the password on the manifest
+    /// request itself. A wrong password gets a 401 there, which is an error,
+    /// never "missing".
     #[tokio::test]
     async fn a_wrong_password_is_an_error_not_missing() {
         let reg = MockRegistry::start(Some(BOT_BASIC));
@@ -434,9 +437,9 @@ mod tests {
         assert!(!sbx.pkg.join("exists.ref").exists());
     }
 
-    /// A registry behind the token flow: the declared credential is sent, as
-    /// Basic, to the token endpoint only, for a pull scope; the manifest request
-    /// carries the token it granted.
+    /// With a registry that uses the token flow, the declared credential goes
+    /// only to the token endpoint, as Basic, for a pull scope. The manifest
+    /// request carries the token that the endpoint granted.
     #[tokio::test]
     async fn a_bearer_registry_exchanges_the_credential_for_a_pull_token() {
         let reg = MockRegistry::start_bearer(BOT_BASIC);
@@ -475,9 +478,9 @@ mod tests {
         assert_eq!(reg.scopes(), ["repository:acme/app:pull"]);
     }
 
-    /// A token endpoint refusing the credential is an error naming the
-    /// registry, and no manifest request is made: the lookup does not fall back
-    /// to an anonymous one, which this registry would answer with a 404 that
+    /// When the token endpoint refuses the credential, the error names the
+    /// registry and no manifest request is made. The lookup does not fall back
+    /// to an anonymous one: this registry would answer that with a 404, which
     /// reads as "missing".
     #[tokio::test]
     async fn a_refused_token_exchange_is_an_error_not_missing() {
@@ -508,9 +511,9 @@ mod tests {
         assert!(!sbx.pkg.join("exists.ref").exists());
     }
 
-    /// A failure the registry did not answer with a refusal says nothing about
-    /// who the request went as: an unreachable registry is no credential's
-    /// fault.
+    /// Only when the registry refuses a request does the error say which
+    /// identity the request used. A registry that cannot be reached is not the
+    /// fault of a credential.
     #[tokio::test]
     async fn a_failure_that_is_no_refusal_names_no_identity() {
         let host = {
@@ -538,9 +541,9 @@ mod tests {
         );
     }
 
-    /// The target is never cached, which is what keeps the identity off its
-    /// hash safe (see `OciExistsDef::ambient_credentials`): `cache` is no
-    /// option.
+    /// There is no `cache` option. The identity is not in the hash, which is
+    /// safe only because the target is never cached (see
+    /// `OciExistsDef::ambient_credentials`).
     #[tokio::test]
     async fn cache_is_refused() {
         let err = parse(&[("ref", s("reg.io/app:1")), ("cache", Value::Bool(true))])
@@ -550,8 +553,8 @@ mod tests {
         assert!(format!("{err:#}").contains("cache"), "{err:#}");
     }
 
-    /// A target that declared credentials and received none is refused rather
-    /// than looking up anonymously.
+    /// A target that declares credentials and receives none is refused. It does
+    /// not look up anonymously.
     #[tokio::test]
     async fn declared_credentials_that_did_not_arrive_are_refused() {
         let reg = MockRegistry::start(None);

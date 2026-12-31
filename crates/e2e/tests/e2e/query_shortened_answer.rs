@@ -1,9 +1,10 @@
-//! What a query answers does not go by which target of the graph is built
-//! first, nor by targets the query has no use for.
+//! The answer of a query does not depend on which target of the graph is built
+//! first, or on targets that the query does not take.
 //!
-//! A query resolves a candidate its listing does not decide, only to look at
-//! it. It decides on the candidate's spec, then on its own definition, and
-//! follows its deps only once it is known to match.
+//! When the listing does not decide whether a candidate matches, the query
+//! resolves the candidate only to look at it. This is a look. The query decides
+//! on the candidate's spec, then on its own definition. It follows the
+//! candidate's deps only once the candidate is known to match.
 //!
 //! In these graphs each target writes its name after what its deps wrote, so
 //! a build's output says which candidates its query took.
@@ -41,7 +42,7 @@ const B: &str = "//mid:b";
 const C: &str = "//inner:c";
 const D: &str = "//inner/x:d";
 
-/// Fail-fast, and keep-going (what the CLI does unless told otherwise).
+/// Fail-fast, and keep-going (the CLI's default).
 const MODES: [bool; 2] = [true, false];
 
 /// A query for what matches `expr`, whichever provider has it.
@@ -70,8 +71,8 @@ fn target(at: &str, labels: &[&str], deps: &[&str]) -> Target {
     }
 }
 
-/// A [`target`] that writes its output into the tree: `tree_output(<its
-/// package>)` matches it, which only its definition says.
+/// A [`target`] that writes its output into the tree. `tree_output(<its
+/// package>)` matches it, and only its definition says so.
 fn generator(at: &str, deps: &[&str]) -> Target {
     Target {
         codegen: Some("copy".into()),
@@ -79,8 +80,8 @@ fn generator(at: &str, deps: &[&str]) -> Target {
     }
 }
 
-/// The bash driver, recording each target it parses. Given its deps'
-/// `transitive`, a target of `retracts` declares no output after all.
+/// The bash driver, recording each target it parses. Once a target of
+/// `retracts` has the `transitive` of its deps, it declares no output.
 struct Bash {
     bash: pluginexec::Driver,
     parses: Arc<Mutex<Vec<Addr>>>,
@@ -132,7 +133,7 @@ impl ManagedDriver for Bash {
 /// A workspace, and what was asked of its provider and its driver.
 struct Graph {
     ws: Workspace,
-    /// Of every target but `//outer:a`.
+    /// The `get` calls of every target but `//outer:a`.
     gets: Arc<GetLog>,
     parses: Arc<Mutex<Vec<Addr>>>,
 }
@@ -142,7 +143,7 @@ impl Graph {
         self.ws.engine.new_state_with_fail_fast(fail_fast)
     }
 
-    /// [`state`](Self::state), and what it will emit.
+    /// [`state`](Self::state), and the events it will emit.
     fn recorded(&self, fail_fast: bool) -> (Arc<RequestState>, Events) {
         let (tx, events) = tokio::sync::mpsc::unbounded_channel();
         let engine = &self.ws.engine;
@@ -154,7 +155,7 @@ impl Graph {
         self.outputs(rs, target, OutputMatcher::All).await
     }
 
-    /// [`output`](Self::output), asked for by `outputs`.
+    /// Like [`output`](Self::output), but only for what `outputs` selects.
     async fn outputs(
         &self,
         rs: &Arc<RequestState>,
@@ -184,10 +185,10 @@ impl Graph {
 
 type Events = tokio::sync::mpsc::UnboundedReceiver<heph::engine::event::BuildEvent>;
 
-/// What a run that ended well says went wrong. The CLI prints, and exits by,
-/// the request's failures; the TUI, the line backend, `--json` and the GitHub
-/// hook count the ends that carry an error, and show what never ended: what
-/// started twice has to end twice.
+/// The failures that a successful run reports by mistake. The CLI prints the
+/// request's failures, and they decide its exit code. The TUI, the line
+/// backend, `--json` and the GitHub hook count the ends that carry an error,
+/// and show what never ended. So what started twice has to end twice.
 fn reported_failures(rs: &RequestState, events: &mut Events) -> Vec<String> {
     use heph::engine::event::BuildEventKind as Kind;
     let mut said: Vec<_> = rs
@@ -224,23 +225,23 @@ fn reported_failures(rs: &RequestState, events: &mut Events) -> Vec<String> {
     said
 }
 
-/// `targets`, and a plain `//outer:a` if it is not one of them. `builds`: the
-/// `get` of `.0` builds `.1` first. `//outer:a` and each target whose `get` builds have a provider of their
-/// own: a query under a `get` does not list the targets of that `get`'s
-/// provider.
-/// `err` with what the failed target's record says: the causes of a failure
-/// that a loaded plugin met are only there.
+/// `err` with what the failed target's record says. The causes of a failure
+/// that a loaded plugin met are only in the record.
 fn whole_text(err: &anyhow::Error) -> String {
     let failed = err.downcast_ref::<TargetFailure>();
     let record = failed.map(common::failure_text).unwrap_or_default();
     format!("{err:#}\n{record}")
 }
 
+/// A workspace of `targets`, and a plain `//outer:a` if it is not one of them.
+/// For each pair of `builds`, the `get` of `.0` builds `.1` first. `//outer:a`
+/// and each target whose `get` builds have a provider of their own, because a
+/// query under a `get` does not list the targets of that `get`'s provider.
 fn graph(targets: Vec<Target>, builds: &[(&str, &str)]) -> anyhow::Result<Graph> {
     graph_with(targets, builds, Extra::default())
 }
 
-/// What few graphs have.
+/// The options that only a few graphs need.
 #[derive(Default)]
 struct Extra {
     /// See [`Bash::retracts`].
@@ -256,10 +257,10 @@ struct Extra {
     last_list_builds: Option<(&'static str, &'static str, OnFailedBuild)>,
     /// The `get` of `.0` waits for a permit of `.1`.
     held: Vec<(Addr, Arc<Semaphore>)>,
-    /// See [`Faults::shared_build`]: of the provider of what no `get` builds
-    /// for.
+    /// See [`Faults::shared_build`]. It applies to the provider of the targets
+    /// whose `get` builds nothing.
     shared_build: Option<(Vec<Addr>, Addr)>,
-    /// `auth/BUILD`.
+    /// The text of `auth/BUILD`.
     auth: Option<String>,
     /// Where the workspace is made, if not in the system's temp directory.
     under: Option<std::path::PathBuf>,
@@ -313,7 +314,7 @@ fn graph_with(
         .into_iter()
         .partition(|t| builds.iter().any(|(a, _)| t.addr == *a));
     let outer = provider("outer", outer)?;
-    // Asked for every target, so its log has them all.
+    // This provider is asked for every target, so its log has them all.
     let rest = provider("rest", rest)?;
     let names = ["own1", "own2", "own3", "own4", "own5", "own6"];
     anyhow::ensure!(own.len() <= names.len(), "a name for each provider");
@@ -376,9 +377,9 @@ fn orders<T: Copy>(items: &[T]) -> Vec<Vec<T>> {
 
 /// Builds the targets of `want` one after the other in one request, in every
 /// order and in both [`MODES`], each time in a new workspace of `make`'s.
-/// Every target must write what `want` says, and none be reported as failed,
-/// not even one that failed for a look and was built again; a failure lists
-/// each order in which one did not.
+/// Every target must write what `want` says. None may be reported as failed,
+/// not even one that failed for a look and was built again. The error lists
+/// each order in which a target broke this.
 async fn same_in_every_order(
     make: impl Fn() -> anyhow::Result<Graph>,
     want: &[(&str, &str)],
@@ -406,9 +407,9 @@ async fn same_in_every_order(
     Ok(())
 }
 
-/// `//inner:c` leads back to the query that looks at `//outer:a`, and writes
-/// where the query of `//mid:b` does not ask: that it leads back is nothing
-/// to that query, which has all there is.
+/// `//inner:c` leads back to the query that looks at `//outer:a`. It writes
+/// where the query of `//mid:b` does not ask, so that query is complete without
+/// it, and the cycle does not affect that query.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rejected_candidate_that_leads_back_changes_no_answer() -> anyhow::Result<()> {
     let make = || {
@@ -440,8 +441,8 @@ fn rejected(c_dep: &str) -> anyhow::Result<Graph> {
     )
 }
 
-/// A candidate the query does not take is no dep, so what is wrong with its
-/// deps is not the query's failure. It still is the candidate's.
+/// A candidate that the query does not take is not a dep, so a broken dep of
+/// that candidate does not fail the query. It still fails the candidate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rejected_candidate_with_a_broken_dep_does_not_fail_the_query() -> anyhow::Result<()> {
     for fail_fast in MODES {
@@ -477,8 +478,8 @@ async fn a_match_with_a_broken_dep_fails_the_query() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A candidate whose own definition cannot be read could be a match: the
-/// query fails, whatever the candidate would have written.
+/// A candidate whose own definition cannot be read could be a match. So the
+/// query fails, whatever the candidate would write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_candidate_that_does_not_parse_fails_the_query() -> anyhow::Result<()> {
     for fail_fast in MODES {
@@ -497,7 +498,7 @@ async fn a_candidate_that_does_not_parse_fails_the_query() -> anyhow::Result<()>
     Ok(())
 }
 
-/// Nothing a rejected candidate needs is resolved to reject it.
+/// A query rejects a candidate without resolving anything the candidate needs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_deps_of_a_rejected_candidate_are_not_resolved() -> anyhow::Result<()> {
     for fail_fast in MODES {
@@ -511,8 +512,8 @@ async fn the_deps_of_a_rejected_candidate_are_not_resolved() -> anyhow::Result<(
     Ok(())
 }
 
-/// Deciding on a candidate's definition, taking it and building it is one
-/// parse, and so is building one that was rejected.
+/// Deciding on a candidate by its definition, taking it and building it needs
+/// one parse in total. So does rejecting a candidate and building it later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_candidate_is_parsed_once() -> anyhow::Result<()> {
     for fail_fast in MODES {
@@ -529,8 +530,9 @@ async fn a_candidate_is_parsed_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A driver may change a target's outputs once it has the `transitive` of its
-/// deps. A match by what it parsed is not one if that is gone then.
+/// A driver may change a target's outputs once it has the `transitive` of the
+/// target's deps. A target that matched by an output the driver then removes is
+/// not a match.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_match_its_driver_retracts_is_not_taken() -> anyhow::Result<()> {
     let mut dep = target("//far:dep", &[], &[]);
@@ -561,10 +563,10 @@ async fn a_match_its_driver_retracts_is_not_taken() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `//mid:b`'s query looks at `//inner:c`, whose `get` builds `//inner:d`,
-/// which needs `//tools:dep`, whose query looks at `//outer:a`, whose `get`
-/// comes back to `//mid:b`. That last look is no dependency, so `//mid:b`
-/// gets `//inner:c`.
+/// The query of `//mid:b` looks at `//inner:c`, whose `get` builds
+/// `//inner:d`, which needs `//tools:dep`. The query of `//tools:dep` looks at
+/// `//outer:a`, whose `get` comes back to `//mid:b`. That last look is not a
+/// dependency, so `//mid:b` gets `//inner:c`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_build_no_look_led_to_gets_the_full_answer() -> anyhow::Result<()> {
     for fail_fast in MODES {
@@ -585,7 +587,8 @@ async fn a_build_no_look_led_to_gets_the_full_answer() -> anyhow::Result<()> {
 }
 
 /// The cycle leads back to `//mid:b` itself, so `//inner:c` can never be its
-/// dep. That it was found under a look changes nothing: it is found once.
+/// dep. This holds even when the cycle is found under a look, so the cycle is
+/// kept and found only once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cycle_that_is_not_the_looks_is_kept() -> anyhow::Result<()> {
     for fail_fast in MODES {
@@ -608,14 +611,14 @@ async fn a_cycle_that_is_not_the_looks_is_kept() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What `//tools:dep`'s query looks at `//outer:a` for. `//outer:a` has no
-/// label, but what it is is only known once its `get` is done.
+/// The query of `//tools:dep`, which makes it look at `//outer:a`. `//outer:a`
+/// has no label, but that is known only once its `get` is done.
 fn wanted() -> String {
     query("//outer/... && label(wanted)")
 }
 
-/// `//tools:dep`'s query looks at `//outer:a`, whose `get` builds `//mid:b`,
-/// whose query takes `c`, which needs `//tools:dep`.
+/// The query of `//tools:dep` looks at `//outer:a`, whose `get` builds
+/// `//mid:b`. The query of `//mid:b` takes `c`, which needs `//tools:dep`.
 fn ring(b_query: &str, c: Target) -> anyhow::Result<Graph> {
     ring_with(b_query, c, &[], Extra::default())
 }
@@ -641,14 +644,15 @@ const RING: [(&str, &str); 4] = [
     (C, "dep\nc\n"),
 ];
 
-/// `//mid:b` is built for `//tools:dep`'s look at `//outer:a` when it meets
-/// the cycle. It does not go on without `//inner:c`: the look ends.
+/// `//mid:b` is built for the look of `//tools:dep` at `//outer:a` when it
+/// meets the cycle. `//mid:b` does not go on without `//inner:c`. Instead, the
+/// look ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_match_that_leads_back_by_its_def_is_in_the_answer() -> anyhow::Result<()> {
     same_in_every_order(|| ring("tree_output(inner)", generator(C, &[DEP])), &RING).await
 }
 
-/// As above, `//inner:c` matched by its spec alone.
+/// As above, but `//inner:c` matches by its spec alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_labelled_match_that_leads_back_is_in_the_answer() -> anyhow::Result<()> {
     same_in_every_order(
@@ -659,7 +663,7 @@ async fn a_labelled_match_that_leads_back_is_in_the_answer() -> anyhow::Result<(
 }
 
 /// Two queries of `//mid:b` each meet a cycle, and `//inner:c` leads back in
-/// two ways: with keep-going, both are reported at once.
+/// two ways. With keep-going, both are reported at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_cycles_in_one_target_are_as_good_as_one() -> anyhow::Result<()> {
     const TOP: &str = "//tools:top";
@@ -696,7 +700,7 @@ async fn a_failure_beside_a_cycle_stays_a_failure() -> anyhow::Result<()> {
         for target in [first, B, C] {
             let err = graph.output(&rs, target).await;
             let err = whole_text(&err.expect_err("a dep is missing"));
-            // `//tools:dep` may report the cycle in place of what is beside it.
+            // `//tools:dep` may report the cycle instead of the missing dep.
             assert!(
                 target == DEP || err.contains("//far:missing"),
                 "{first} first, {target}: {err}"
@@ -706,8 +710,8 @@ async fn a_failure_beside_a_cycle_stays_a_failure() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `//inner:c` needs `//mid:b`, by its definition, so it can never be its
-/// dep, whether it leads to `//tools:dep` as well or not.
+/// The definition of `//inner:c` says that it needs `//mid:b`. So it can never
+/// be a dep of `//mid:b`, whether or not it also leads to `//tools:dep`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_match_that_needs_who_asks_is_left_out() -> anyhow::Result<()> {
     let make =
@@ -727,9 +731,9 @@ async fn a_match_that_needs_who_asks_is_left_out() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `//mid:b` needs a group that leads back, and its query takes
-/// `//inner:c`, which needs that group: whichever meets the cycle, the other
-/// finds it in the group's cell.
+/// `//mid:b` needs a group that leads back, and its query takes `//inner:c`,
+/// which needs that group. One of the two meets the cycle, and the other finds
+/// that cycle in the group's memo cell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cycle_found_in_a_shared_def_is_the_same_cycle() -> anyhow::Result<()> {
     const G: &str = "//tools:group";
@@ -760,10 +764,10 @@ async fn a_cycle_found_in_a_shared_def_is_the_same_cycle() -> anyhow::Result<()>
     same_in_every_order(make, &want).await
 }
 
-/// `//mid:b` needs `//mid:s`, whose query meets the cycle, and `//mid:t`,
-/// whose query looks at `//side:e`, whose `get` builds `//mid:s` too. That
-/// `//mid:s` fails under the look says nothing about `//side:e`: `//mid:t`
-/// must not keep an answer without it.
+/// `//mid:b` needs `//mid:s`, whose query meets the cycle. It also needs
+/// `//mid:t`, whose query looks at `//side:e`, whose `get` builds `//mid:s`
+/// too. The failure of `//mid:s` under the look says nothing about `//side:e`,
+/// so `//mid:t` must not keep an answer without `//side:e`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_query_beside_the_one_that_met_the_cycle_keeps_no_short_answer() -> anyhow::Result<()> {
     const S: &str = "//mid:s";
@@ -791,12 +795,13 @@ async fn a_query_beside_the_one_that_met_the_cycle_keeps_no_short_answer() -> an
     same_in_every_order(make, &want).await
 }
 
-/// `//mid:b` holds a credential whose source needs `//cred:t`, a tool it runs
-/// or the target that mints it, and it is `//cred:t` whose query takes
-/// `//inner:c`, or that needs `//tools:dep` itself. The cycle passes through
-/// what the request keeps of a credential, and that it was found under a look
-/// holds there too. `//mid:b` has started by then: that it fails for the look
-/// is not how it ends.
+/// `//mid:b` holds a credential whose source needs `//cred:t`: a tool the
+/// source runs, or the target that mints the credential. Either the query of
+/// `//cred:t` takes `//inner:c`, or `//cred:t` needs `//tools:dep` itself.
+///
+/// So the cycle passes through what the request keeps of a credential. An error
+/// found under a look must not stay there for other work. `//mid:b` has started
+/// by then, and its failure for the look must not be the end it reports.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cycle_through_a_credential_is_kept_for_no_one_else() -> anyhow::Result<()> {
     const T: &str = "//cred:t";
@@ -856,9 +861,9 @@ async fn a_cycle_through_a_credential_is_kept_for_no_one_else() -> anyhow::Resul
         let same = same_in_every_order(make, &want).await;
         same.with_context(|| format!("{source}, {needs}"))?;
 
-        // Every consumer takes the first end for the outcome. There is one, for
-        // the one start. A `//mid:b` that no one asks for after the look made
-        // nothing: it neither succeeded nor failed.
+        // Every consumer of the events takes the first end for the outcome.
+        // There is one end, for the one start. When nothing asks for `//mid:b`
+        // after the look, it neither succeeded nor failed.
         for (asked, end) in [(&[DEP][..], End::Neither), (&[DEP, B], End::Ok)] {
             let graph = make()?;
             let (rs, events) = graph.recorded(true);
@@ -878,7 +883,7 @@ async fn a_cycle_through_a_credential_is_kept_for_no_one_else() -> anyhow::Resul
 enum End {
     Ok,
     Failed,
-    /// Closes the row, and is counted as nothing.
+    /// Closes the row, and counts as neither a success nor a failure.
     Neither,
 }
 
@@ -910,11 +915,13 @@ async fn scopes_of(target: &str, mut events: Events) -> anyhow::Result<(usize, V
     Ok((starts, ends))
 }
 
-/// `//inner:given_up` is asked for on its own, and waits for `//tools:dep`,
-/// whose look at `//outer:a` came to wait for `//inner:given_up`. That look is
-/// given up, and with it the build of `//mid:b` that its `get` had under way.
-/// Nothing came of that build, so it must not end as one that did: it ends as
-/// nothing, or as the build somebody asks for later ends.
+/// `//inner:given_up` is asked for on its own, and waits for `//tools:dep`. The
+/// look of `//tools:dep` at `//outer:a` waits for `//inner:given_up`. So that
+/// look is given up, and with it the build of `//mid:b` that the `get` of
+/// `//outer:a` started.
+///
+/// That build produced nothing, so it must not end as a success. It ends as
+/// [`End::Neither`], or as a later request for `//mid:b` ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_build_that_is_given_up_does_not_end_as_built() -> anyhow::Result<()> {
     const GIVEN_UP: &str = "//inner:given_up";
@@ -944,7 +951,8 @@ async fn a_build_that_is_given_up_does_not_end_as_built() -> anyhow::Result<()> 
             let given_up = start(GIVEN_UP);
             until("//far:between is resolved", || graph.gets(BETWEEN) > 0).await?;
             let dep = start(DEP);
-            // The inventory is the process's, but no other test has this target.
+            // The inventory covers the whole process, but no other test has this
+            // target.
             let both_wait = || {
                 let mut cells = hcore::hmemoizer::inventory().into_iter();
                 cells.any(|c| {
@@ -970,9 +978,9 @@ async fn a_build_that_is_given_up_does_not_end_as_built() -> anyhow::Result<()> 
 }
 
 /// The walk of a selection, as `heph run` makes it, looks at `//outer:a`,
-/// whose `get` builds `//mid:b`, which needs itself. No target's query is
-/// there to say what it leaves out, so the failure has to be told: `//outer:a`
-/// is missing from the selection for it.
+/// whose `get` builds `//mid:b`, which needs itself. That failure leaves
+/// `//outer:a` out of the selection. No target's query is there to report what
+/// it leaves out, so the failure itself must be reported.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_build_that_fails_for_a_selections_look_is_reported() -> anyhow::Result<()> {
     use futures::TryStreamExt as _;
@@ -999,10 +1007,11 @@ async fn a_build_that_fails_for_a_selections_look_is_reported() -> anyhow::Resul
     Ok(())
 }
 
-/// A `get` told of the cycle that ended the look may make something else of
-/// it: another provider then answers for `//outer:a`, or it goes on without
-/// what it built, or its error is only text. None of that is what
-/// `//outer:a` is, so the look is made again and nothing of the first is kept.
+/// A `get` that receives the cycle that ended the look may hide it. It can
+/// answer "not found", so that another provider answers for `//outer:a`. It can
+/// go on without the build, or return an error that is only text. None of these
+/// is the real answer for `//outer:a`, so the look is made again and nothing of
+/// the first look is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_get_that_goes_on_past_the_cycle_is_asked_again() -> anyhow::Result<()> {
     for (how, fallback) in [
@@ -1023,8 +1032,7 @@ async fn a_get_that_goes_on_past_the_cycle_is_asked_again() -> anyhow::Result<()
             };
             ring_with("tree_output(inner)", generator(C, &[DEP]), &[], extra)
         };
-        // Made again, the look finds what it is for, as it did before a cycle
-        // could end it.
+        // The second look finds the label that the query asks for.
         for fail_fast in MODES {
             let extra = Extra {
                 on_failed_build: how,
@@ -1037,8 +1045,8 @@ async fn a_get_that_goes_on_past_the_cycle_is_asked_again() -> anyhow::Result<()
         }
         for fail_fast in MODES {
             for order in orders(&RING) {
-                // The cycle then leads back to `//mid:b` itself and ends no
-                // look: what the `get` makes of it is kept, as ever.
+                // With `//mid:b` first, the cycle leads back to `//mid:b` itself
+                // and ends no look. What the `get` makes of it is then kept.
                 if order.first().is_some_and(|(first, _)| *first == B) {
                     continue;
                 }
@@ -1047,8 +1055,8 @@ async fn a_get_that_goes_on_past_the_cycle_is_asked_again() -> anyhow::Result<()
                 for (target, want) in &order {
                     let at = || format!("{how:?}, fail_fast={fail_fast}, {order:?}: {target}");
                     let got = graph.output(&rs, target).await.with_context(at)?;
-                    // The look made again skips `//inner:c` as ever, so
-                    // `//mid:b` can be short.
+                    // The second look skips `//inner:c`, so the output of
+                    // `//mid:b` can lack it.
                     assert!(
                         got == *want || (*target == B && got == "b\n"),
                         "{}: {got}",
@@ -1061,9 +1069,10 @@ async fn a_get_that_goes_on_past_the_cycle_is_asked_again() -> anyhow::Result<()
     Ok(())
 }
 
-/// `//inner:c`, met by the look at `//outer:a`, needs a group with two broken
-/// deps beside the cycle. To know every cycle, all of it is resolved, and a
-/// fail-fast request still says of the group what it says without the look.
+/// The look at `//outer:a` meets `//inner:c`, which needs a group with two
+/// broken deps beside the cycle. The look resolves the whole group to find every
+/// cycle. A fail-fast request must still report one broken dep of the group, as
+/// it does without the look.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_look_adds_no_failure_to_a_fail_fast_request() -> anyhow::Result<()> {
     const G: &str = "//far:group";
@@ -1124,10 +1133,10 @@ fn runs(events: &mut Events) -> Vec<String> {
         .collect()
 }
 
-/// A fail-fast request stops at the cycle and never gets to `//side:y`. To
-/// know every cycle of `//inner:c`, the look goes on, but builds nothing for
-/// it: `//side:x`, which fails, is no one's then, and `//mid:b` is without
-/// `//inner:c`, as it is where a cycle ends no look.
+/// A fail-fast request stops at the cycle and never gets to `//side:y`. The
+/// look goes on, to find every cycle of `//inner:c`, but it builds nothing for
+/// that. So `//side:x`, which fails, is not built for anyone. `//mid:b` is
+/// without `//inner:c`, as it is where a cycle ends no look.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_look_starts_no_build_past_the_cycle() -> anyhow::Result<()> {
     let fails = || Target {
@@ -1147,8 +1156,8 @@ async fn a_look_starts_no_build_past_the_cycle() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whatever the `get` of `//side:y` makes of the build it did not get for the
-/// look, it is asked again once `//side:y` is wanted.
+/// Under a look, the `get` of `//side:y` is refused its build. Whatever it
+/// answers then, it is asked again once `//side:y` is wanted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_build_refused_to_a_look_is_kept_for_no_one() -> anyhow::Result<()> {
     for on_failed_build in [
@@ -1174,8 +1183,9 @@ async fn a_build_refused_to_a_look_is_kept_for_no_one() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What is built already is no build to start, by itself or in a group; nor is
-/// anything with keep-going, where the cycle stops nothing.
+/// A look past the cycle can use a target that is already built, by itself or
+/// in a group, because no build has to start. With keep-going the cycle stops
+/// nothing, so the target need not be built before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_look_uses_what_is_built() -> anyhow::Result<()> {
     const PART: &str = "//far:part";
@@ -1203,15 +1213,15 @@ async fn a_look_uses_what_is_built() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `//side:x` is being built for someone else, and is itself running or still
-/// waits for a dep: the look waits for it, and has the full answer. If it
-/// fails, that is not the look's.
+/// `//side:x` is being built for other work, and is itself running or still
+/// waits for a dep. The look waits for that build, and has the full answer. If
+/// the build fails, the look does not report the failure as its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_look_waits_for_a_build_someone_else_started() -> anyhow::Result<()> {
     waits_for_a_build_of(&OutputMatcher::All).await
 }
 
-/// The same, of a build that was asked for other outputs than the look asks
+/// The same, for a build that was asked for other outputs than the look asks
 /// for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_look_waits_for_a_build_someone_else_started_for_other_outputs() -> anyhow::Result<()> {
@@ -1258,8 +1268,8 @@ async fn waits_for_a_build_of(outputs: &OutputMatcher) -> anyhow::Result<()> {
         .await
         .context("it never ran")?;
         let dep = start(DEP, &OutputMatcher::All);
-        // The inventory is the process's: another test's `//side` only opens
-        // the gate early.
+        // The inventory covers the whole process. A `//side` target of another
+        // test can only open the gate early.
         let waited = || {
             let mut cells = hcore::hmemoizer::inventory().into_iter();
             cells.any(|c| {
@@ -1289,11 +1299,12 @@ async fn waits_for_a_build_of(outputs: &OutputMatcher) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `//side:waits_back`, being built for someone else, itself waits for the
-/// `//tools:dep` whose look would wait for it: the look does not.
+/// `//side:waits_back` is being built for other work, and itself waits for
+/// `//tools:dep`. The look of `//tools:dep` must not wait for that build,
+/// because then neither could end.
 #[tokio::test]
 async fn a_look_gives_up_on_a_build_that_waits_for_it() -> anyhow::Result<()> {
-    // The inventory is the process's, but no other test has this target.
+    // The inventory covers the whole process, but no other test has this target.
     const WAITS_BACK: &str = "//side:waits_back";
     for fail_fast in MODES {
         let held = Arc::new(Semaphore::new(0));
@@ -1322,7 +1333,8 @@ async fn a_look_gives_up_on_a_build_that_waits_for_it() -> anyhow::Result<()> {
         })
         .await;
         let (dep, x) = built?;
-        // Not for want of a build under way: it did wait for this one.
+        // The log proves that the look gave up because the build waits for it,
+        // and not because no build was under way.
         let gave_up = log.contains("a build it takes waits for this query");
         assert!(gave_up, "fail_fast={fail_fast}: {log}");
         assert_eq!(dep, "dep\n", "fail_fast={fail_fast}");
@@ -1331,9 +1343,9 @@ async fn a_look_gives_up_on_a_build_that_waits_for_it() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `//mid:b`'s query lists `//listed`, and that `list` builds `//side:x`,
+/// The query of `//mid:b` lists `//listed`, and that `list` builds `//side:x`,
 /// whose query meets the cycle of the look at `//outer:a`. Whatever the `list`
-/// makes of the failure, nothing of it is left once the look is over.
+/// does with the failure, nothing of it is left once the look is over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_list_that_hides_the_cycle_fails_nothing() -> anyhow::Result<()> {
     for how in [
@@ -1364,12 +1376,15 @@ async fn a_list_that_hides_the_cycle_fails_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Graphs whose answers go by which target comes first still, each to be fixed
-/// on its own: whichever it is, everything builds, as it did. Known short:
-/// - `//mid:b` is without `//inner:c` in the first graph, unless it or
-///   `//outer:a` comes first, and in the second if `//inner:c` or `//mid:m`
-///   does;
-/// - `//mid:m` is without `//last:e` in the second if `//tools:dep` is first.
+/// A known limitation: in these graphs, the answers still depend on which target
+/// comes first. Everything builds, whichever target that is. The known short
+/// answers are:
+/// - in the first graph, `//mid:b` is without `//inner:c`, unless `//mid:b` or
+///   `//outer:a` comes first;
+/// - in the second graph, `//mid:b` is without `//inner:c` if `//inner:c` or
+///   `//mid:m` comes first;
+/// - in the second graph, `//mid:m` is without `//last:e` if `//tools:dep` comes
+///   first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cycles_that_are_still_skipped_fail_nothing() -> anyhow::Result<()> {
     // `//inner:c` leads back through a build of its own.
@@ -1440,10 +1455,10 @@ async fn builds_whoever_is_first(
     Ok(())
 }
 
-/// `//mid:b` is built in its own right while `//inner:late`, which its query
-/// takes, still waits for `//tools:dep`. Each chain then waits on the other,
-/// and it is `//tools:dep`'s look at `//outer:a` that is given up. It was so
-/// before a cycle could end a look: this guards that it stays so.
+/// `//mid:b` is built on its own while `//inner:late`, which its query takes,
+/// still waits for `//tools:dep`. Each chain then waits on the other. The look
+/// of `//tools:dep` at `//outer:a` must be the one that is given up, so that
+/// `//mid:b` gets the full answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_build_started_while_its_match_is_being_resolved_gets_the_full_answer()
 -> anyhow::Result<()> {
@@ -1471,7 +1486,8 @@ async fn a_build_started_while_its_match_is_being_resolved_gets_the_full_answer(
         let late = start(LATE);
         until("//tools:dep is resolved", || graph.gets(DEP) > 0).await?;
         let b = start(B);
-        // The inventory is the process's, but no other test has this target.
+        // The inventory covers the whole process, but no other test has this
+        // target.
         let both_wait = || {
             let mut cells = hcore::hmemoizer::inventory().into_iter();
             cells.any(|c| {
@@ -1488,11 +1504,13 @@ async fn a_build_started_while_its_match_is_being_resolved_gets_the_full_answer(
     Ok(())
 }
 
-/// Every target of the cycle asked for at once, in rounds: each ends with
-/// what it has when asked for alone. It guards the interleavings that come
-/// up, no more. Of two looks in one wait cycle the one at the smallest address
-/// is given up, wanted or not, so another graph can get a short answer still.
-/// Nothing runs twice, however often it is resolved.
+/// Every target of the cycle is asked for at once, in rounds. Each ends with
+/// what it has when it is asked for alone. Nothing runs twice, however often it
+/// is resolved.
+///
+/// The test covers only the interleavings that happen to occur. Of two looks in
+/// one wait cycle, the one at the smallest address is given up, even if its
+/// candidate is wanted. So another graph can still get a short answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cycle_met_from_everywhere_at_once() -> anyhow::Result<()> {
     for round in 0..25 {
@@ -1523,8 +1541,9 @@ const P: &str = "//one:p";
 const Q: &str = "//two:q";
 
 /// The `get`s of `//px:x` and `//py:y` build each other, and each waits for
-/// its semaphore first. `//one:p`'s query looks at the one, `//two:q`'s at the
-/// other. `last` are the targets of a provider asked after every other.
+/// its semaphore first. The query of `//one:p` looks at `//px:x`, and that of
+/// `//two:q` looks at `//py:y`. `last` holds the targets of a provider that is
+/// asked after every other.
 fn two_gets(last: Vec<Target>) -> anyhow::Result<(Arc<Graph>, [Arc<Semaphore>; 2])> {
     two_gets_with(Extra {
         last,
@@ -1548,9 +1567,9 @@ fn two_gets_with(extra: Extra) -> anyhow::Result<(Arc<Graph>, [Arc<Semaphore>; 2
     Ok((Arc::new(graph), held))
 }
 
-/// Builds `first`, which comes to the `get` of `//px:x`, and `second`, which
-/// comes to that of `//py:y`, so that each `get` has begun before either goes
-/// on: neither can end without the other.
+/// Builds `first`, which reaches the `get` of `//px:x`, and `second`, which
+/// reaches the `get` of `//py:y`. Each `get` has begun before either goes on, so
+/// neither can end without the other.
 async fn meet(
     graph: &Arc<Graph>,
     rs: &Arc<RequestState>,
@@ -1570,16 +1589,16 @@ async fn meet(
     Ok([first.await?, second.await?])
 }
 
-/// Lets both `get`s, which have begun, go on: the other one once the first
-/// waits for what it resolves, so that it is the other that closes the cycle.
+/// Lets both `get`s, which have begun, go on. The second one goes on once the
+/// first waits for what the second resolves, so the second closes the cycle.
 async fn release([x, y]: &[Arc<Semaphore>; 2], x_first: bool) -> anyhow::Result<()> {
     let (one, other, waited_for) = if x_first {
         (x, y, "\"y\"")
     } else {
         (y, x, "\"x\"")
     };
-    // Each is computed for one waiter until then. The inventory is the
-    // process's: a test beside this one can only end the wait early.
+    // Until then, each is computed for one waiter. The inventory covers the
+    // whole process, so another test can only end the wait early.
     let joined = || {
         let mut cells = hcore::hmemoizer::inventory().into_iter();
         cells.any(|c| {
@@ -1602,9 +1621,9 @@ fn is_cycle(got: anyhow::Result<String>) -> anyhow::Result<()> {
     }
 }
 
-/// Two queries come into one cycle at once, at two places. Neither look is in
-/// it, only what they look at, and a target found under a look leaves no edge
-/// that would show the cycle to the other.
+/// Two queries enter one cycle at once, at two places. The looks are not in the
+/// cycle, only the targets they look at. A target found under a look leaves no
+/// edge that would show the cycle to the other query.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_looks_that_come_into_one_cycle_end() -> anyhow::Result<()> {
     for fail_fast in MODES {
@@ -1623,7 +1642,7 @@ async fn two_looks_that_come_into_one_cycle_end() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// As above, with one of the two built in its own right.
+/// As above, but one of the two targets is built on its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_look_and_a_build_that_come_into_one_cycle_end() -> anyhow::Result<()> {
     for fail_fast in MODES {
@@ -1639,8 +1658,8 @@ async fn a_look_and_a_build_that_come_into_one_cycle_end() -> anyhow::Result<()>
     Ok(())
 }
 
-/// As above, where the look is that of a selection's walk, which no memoized
-/// computation makes.
+/// As above, but the walk of a selection makes the look. That walk is not a
+/// memoized computation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_selection_and_a_build_that_come_into_one_cycle_end() -> anyhow::Result<()> {
     use futures::TryStreamExt as _;
@@ -1673,17 +1692,18 @@ async fn a_selection_and_a_build_that_come_into_one_cycle_end() -> anyhow::Resul
     Ok(())
 }
 
-/// Another provider has `//px:x` as well, and needs nothing for it: whoever
-/// comes first, both build, as each does when it is asked for alone.
+/// Another provider has `//px:x` as well, and needs nothing for it. Both targets
+/// build, whichever comes first, as each does when it is asked for alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn who_comes_first_into_a_cycle_does_not_decide_who_gets_round_it() -> anyhow::Result<()> {
     let x_last = || vec![target(PX, &["part"], &[])];
     for fail_fast in MODES {
-        // Not with `//px:x` built in its own right. `//py:y`'s `get` then meets
-        // `//px:x` as its own ancestor, and a cycle met by a build, unlike one
-        // met by a look, is kept as the target's answer for the request. Who
-        // asks for `//py:y` next is told of it, or its query leaves it out,
-        // also with one build strictly after the other.
+        // `//px:x` is not built on its own here. The `get` of `//py:y` would
+        // then meet `//px:x` as its own ancestor. The request keeps a cycle met
+        // by a build as the target's answer, unlike a cycle met by a look. The
+        // next work that asks for `//py:y` would get that cycle, or its query
+        // would leave `//py:y` out. That happens even when one build starts
+        // after the other has ended.
         for ask in [[P, Q], [P, PY]] {
             let mut alone = Vec::new();
             for target in ask {
@@ -1705,7 +1725,7 @@ async fn who_comes_first_into_a_cycle_does_not_decide_who_gets_round_it() -> any
     Ok(())
 }
 
-/// `at` as somebody else than its first provider answers it: it writes `wrote`.
+/// The target `at` as it is answered without the cycle: it writes `wrote`.
 fn instead(at: &str, wrote: &str) -> Target {
     Target {
         run: Some(format!("echo {wrote} > $OUT")),
@@ -1714,8 +1734,8 @@ fn instead(at: &str, wrote: &str) -> Target {
     }
 }
 
-/// Fails unless `target` has the same one of `answers` in the request of `rs`,
-/// or none, whether its spec, its definition or its output is asked.
+/// Fails unless the spec, the definition and the output of `target` all give the
+/// same one of `answers` in the request of `rs`, or all fail.
 async fn has_one_answer(
     graph: &Graph,
     rs: &Arc<RequestState>,
@@ -1748,10 +1768,10 @@ async fn has_one_answer(
     Ok(())
 }
 
-/// `//px:x` and `//py:y` can each be answered without the other, but not as
-/// they are with it. Whichever answer an address gets, the whole request has
-/// that one, and what is built then is what one of the two builds gives if it
-/// is over before the other starts.
+/// `//px:x` and `//py:y` can each be answered without the other, but the answer
+/// then differs. Whichever answer an address gets, the whole request has that
+/// one. The result is also what the two builds give when one is over before the
+/// other starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_address_has_one_answer_in_a_request() -> anyhow::Result<()> {
     let both = || [(PX, instead("//px:x", "x2")), (PY, instead("//py:y", "y2"))];
@@ -1766,7 +1786,7 @@ async fn an_address_has_one_answer_in_a_request() -> anyhow::Result<()> {
                 last: vec![instead(PX, "x2")],
                 ..Extra::default()
             },
-            // Their own provider does without.
+            // Their own provider answers without the failed build.
             _ => Extra {
                 on_failed_build: OnFailedBuild::GoOn,
                 without_build: both()
@@ -1821,11 +1841,10 @@ async fn an_address_has_one_answer_in_a_request() -> anyhow::Result<()> {
 }
 
 /// The `get` of `//pt:t` builds `//pk:k`, whose first provider builds `//px:x`,
-/// which needs `//pt:t`; another provider has `//pk:k` as well. A query looks at
-/// `//px:x` while `//pt:t` is being built, and that build meets a cycle at
-/// `//px:x` and gets round it. What the look, the build and `//px:x` then come
-/// to is what they come to in one of the orders one after the other, and no mix
-/// of the two.
+/// which needs `//pt:t`. Another provider has `//pk:k` as well. A query looks at
+/// `//px:x` while `//pt:t` is being built. That build meets a cycle at `//px:x`
+/// and avoids it through the other provider. The look, the build and `//px:x`
+/// then have the answers of one of the two sequential orders, never a mix.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cycle_a_build_gets_round_is_the_same_for_a_look_under_way() -> anyhow::Result<()> {
     const T: &str = "//pt:t";
@@ -1886,10 +1905,10 @@ async fn a_cycle_a_build_gets_round_is_the_same_for_a_look_under_way() -> anyhow
     Ok(())
 }
 
-/// No query anywhere: the `get`s of `//px:x` and `//py:y` share a memo cell of
-/// their provider's, which builds `//ps:s`, whose `get` builds `//px:x`. Whoever
-/// joins such a cell records no dependency, so the graph of dependencies does
-/// not show the cycle.
+/// This graph has no query. The `get`s of `//px:x` and `//py:y` share a memo
+/// cell of their provider, which builds `//ps:s`, whose `get` builds `//px:x`.
+/// Work that joins such a cell records no dependency, so the dependency graph
+/// does not show the cycle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cycle_through_a_providers_own_cell_ends_with_no_query() -> anyhow::Result<()> {
     const S: &str = "//ps:s";
@@ -1908,8 +1927,9 @@ async fn a_cycle_through_a_providers_own_cell_ends_with_no_query() -> anyhow::Re
     Ok(())
 }
 
-/// As above, but another provider has `//px:x` as well: the first one leaves
-/// it to that one for a cycle it meets in a cell of its own, too.
+/// As above, but another provider has `//px:x` as well. The first provider
+/// leaves the target to that one, also for a cycle it meets in its own memo
+/// cell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cycle_through_a_providers_own_cell_is_left_to_the_next_provider() -> anyhow::Result<()> {
     const S: &str = "//ps:s";
@@ -1930,10 +1950,11 @@ async fn a_cycle_through_a_providers_own_cell_is_left_to_the_next_provider() -> 
     Ok(())
 }
 
-/// The target that mints a credential is run on a task of its own, whose waits
-/// nobody records, for all who use the credential at once. A cycle back to the
-/// credential is met before that: in what stages a dep of that target
-/// (`//cred:d`), or in what has to be built to know that dep.
+/// The target that mints a credential runs on a task of its own, once for all
+/// targets that use the credential at that time. Nothing records the waits of
+/// that task. So a cycle back to the credential must be met before the task
+/// starts: when a dep of that target (`//cred:d`) is staged, or when something
+/// is built to resolve that dep.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_credential_that_needs_itself_ends_for_all_who_use_it() -> anyhow::Result<()> {
     const D: &str = "//cred:d";
@@ -1953,9 +1974,12 @@ async fn a_credential_that_needs_itself_ends_for_all_who_use_it() -> anyhow::Res
         let of = Value::List(vec![Value::String(credential.to_owned())]);
         ("credentials".to_owned(), of)
     };
-    // `ring`: what of `//cred:d`'s uses the credential, if anything. Or the
-    // minting target does itself (`own`), or `//cred:d` uses another
-    // credential, whose minting target does (`two`).
+    // `ring` says what uses the credential `//auth:k`, and so closes the cycle:
+    // - `none`: nothing does;
+    // - `run`: `//cred:d` itself;
+    // - `get`: the target that the `get` of `//cred:d` builds;
+    // - `own`: the target that mints the credential;
+    // - `two`: the target that mints another credential, which `//cred:d` uses.
     let make = |ring: &str, held: &Arc<Semaphore>| {
         let mint = |at: &str, config: Vec<(String, Value)>| Target {
             run: Some(r#"echo '{"t":"x"}' > $OUT_CREDENTIAL"#.into()),
@@ -2005,7 +2029,8 @@ target(name = "j", driver = "auth.credential", sources = ["//cred:q"],
             held: vec![(addr(D), Arc::clone(held))],
             ..Extra::default()
         };
-        // `//look:l`'s query looks at `//gen:g`, whose `get` builds `//two:w`.
+        // The query of `//look:l` looks at `//gen:g`, whose `get` builds
+        // `//two:w`.
         graph_with(targets, &[(G, W), (D, V)], extra).map(Arc::new)
     };
     for fail_fast in MODES {
@@ -2044,9 +2069,9 @@ target(name = "j", driver = "auth.credential", sources = ["//cred:q"],
     Ok(())
 }
 
-/// Four `get`s that each build the three others, each looked at by a query
-/// and built as well, all at once: everything ends, and no target is resolved
-/// more often than twice for each of the looks and builds that come to it.
+/// Four `get`s each build the three others. Each target is looked at by a query
+/// and built as well, all at once. Everything ends. No target is resolved more
+/// than twice for each look or build that reaches it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn gets_that_all_build_each_other_end_and_resolve_little() -> anyhow::Result<()> {
     const GETS: [&str; 4] = ["//px:x", "//py:y", "//pz:z", "//pw:w"];
@@ -2077,7 +2102,8 @@ async fn gets_that_all_build_each_other_end_and_resolve_little() -> anyhow::Resu
                 let (graph, rs, t) = (Arc::clone(&graph), Arc::clone(&rs), *t);
                 (t, tokio::spawn(async move { graph.output(&rs, t).await }))
             };
-            // The queries first: the builds alone refuse each cycle at once.
+            // The queries start first, because builds alone refuse each cycle
+            // at once.
             let mut started: Vec<_> = ASKS.iter().map(start).collect();
             until("each get began", || GETS.iter().all(|t| graph.gets(t) > 0)).await?;
             started.extend(GETS.iter().map(start));
@@ -2090,16 +2116,15 @@ async fn gets_that_all_build_each_other_end_and_resolve_little() -> anyhow::Resu
         }
     }
     println!("resolved at most {most} times");
-    // Four looks, and what no look leads to.
+    // Four looks, plus one for the work that no look leads to.
     assert!(most <= 2 * (ASKS.len() + 1), "resolved {most} times");
     Ok(())
 }
 
-/// `n` `get`s in a circle, each of which builds a target whose query looks at
-/// the next: a query met by a second computation of a `get` makes a look of its
-/// own, under which the next `get` can be computed once more. Everything ends,
-/// and no `get` is asked more often than there are looks that come to it in
-/// turn, each twice.
+/// `n` `get`s form a circle, and each builds a target whose query looks at the
+/// next. A query met by a second computation of a `get` makes a look of its own.
+/// Under that look, the next `get` can be computed once more. Everything ends,
+/// and no `get` is asked more than twice for each look that reaches it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn queries_met_by_gets_in_a_circle_end_and_resolve_little() -> anyhow::Result<()> {
     for n in 3..=6 {
@@ -2136,7 +2161,8 @@ async fn queries_met_by_gets_in_a_circle_end_and_resolve_little() -> anyhow::Res
                     let (graph, rs, t) = (Arc::clone(&graph), Arc::clone(&rs), t.clone());
                     tokio::spawn(async move { (graph.output(&rs, &t).await, t) })
                 };
-                // The queries first: the builds alone refuse each cycle at once.
+                // The queries start first, because builds alone refuse each
+                // cycle at once.
                 let mut started: Vec<_> = asks.iter().map(start).collect();
                 until("each get began", || gets.iter().all(|t| graph.gets(t) > 0)).await?;
                 started.extend(gets.iter().map(start));
@@ -2153,7 +2179,7 @@ async fn queries_met_by_gets_in_a_circle_end_and_resolve_little() -> anyhow::Res
             }
         }
         println!("{n} gets: resolved at most {most} times");
-        // Once would mean that no second computation met a query.
+        // A maximum of one would mean that no second computation met a query.
         assert!(
             (2..=2 * (n + 1)).contains(&most),
             "{n} gets: resolved {most} times"
@@ -2162,10 +2188,10 @@ async fn queries_met_by_gets_in_a_circle_end_and_resolve_little() -> anyhow::Res
     Ok(())
 }
 
-/// `//px:x` hashes `//py:y`, which has `//px:x` at run only, and the `get` of a
-/// candidate builds `//px:x`: a wait for an input that no definition waits for
-/// is refused as well. What comes of asking for all at once is what comes of
-/// asking for one after the other, in some order.
+/// `//px:x` hashes `//py:y`, which has `//px:x` as a runtime input only. The
+/// `get` of a candidate builds `//px:x`. A wait for an input that no definition
+/// waits for is refused as well when it closes a cycle. Asking for all targets
+/// at once gives the same answers as asking for them in turn, in some order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_cycle_through_a_hashed_and_a_runtime_input_is_as_when_asked_in_turn()
 -> anyhow::Result<()> {
@@ -2227,8 +2253,8 @@ async fn a_cycle_through_a_hashed_and_a_runtime_input_is_as_when_asked_in_turn()
     Ok(())
 }
 
-/// What building `targets` one after the other in one request says of queries
-/// that skip a target. Each target has to build.
+/// The warnings about queries that skip a target, from building `targets` one
+/// after the other in one request. Each target has to build.
 async fn said(graph: &Graph, fail_fast: bool, targets: &[&str]) -> anyhow::Result<Vec<String>> {
     use tracing_subscriber::layer::SubscriberExt as _;
     let warnings = crate::group_selection::Warnings::default();
@@ -2255,9 +2281,10 @@ async fn said(graph: &Graph, fail_fast: bool, targets: &[&str]) -> anyhow::Resul
 const ADVICE: &str = ". If unintended, break the cycle; to silence this, exclude the target in \
                       the query";
 
-/// The same is said, once, whichever target comes first: who asks, what it
-/// does not get, and the cycle. But for `//outer:a` itself: a query under its
-/// `get` does not list what its provider has, so it never looks at it.
+/// The same warning is given once, whichever target comes first. It names the
+/// target that asks, the target it does not get, and the cycle. The exception is
+/// `//outer:a` first: a query under its `get` does not list the targets of its
+/// provider, so the query never looks at `//outer:a`.
 #[tokio::test]
 async fn a_skipped_candidate_is_reported_in_every_order() -> anyhow::Result<()> {
     let line = format!(
@@ -2277,8 +2304,8 @@ async fn a_skipped_candidate_is_reported_in_every_order() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// What the line advises is so: a query that excludes the target says nothing,
-/// and has the same answer.
+/// The advice in the warning works: a query that excludes the target gives no
+/// warning, and has the same answer.
 #[tokio::test]
 async fn excluding_a_skipped_candidate_silences_the_line() -> anyhow::Result<()> {
     let line = format!(
@@ -2305,7 +2332,8 @@ async fn excluding_a_skipped_candidate_silences_the_line() -> anyhow::Result<()>
             }
         }
     }
-    // One whose `get` leads back, skipped by its spec's look.
+    // Here the `get` of the candidate leads back, so the query skips it when it
+    // looks at the candidate's spec.
     for order in [[DEP, B], [B, DEP]] {
         let excluding = query("//outer/... && label(wanted) && !//outer:a");
         let graph = graph(
@@ -2323,8 +2351,8 @@ async fn excluding_a_skipped_candidate_silences_the_line() -> anyhow::Result<()>
     Ok(())
 }
 
-/// Two candidates of one query make one line, by name: not in the order their
-/// providers list them.
+/// Two candidates of one query make one line. They are sorted by name, not in
+/// the order their providers list them.
 #[tokio::test]
 async fn skipped_candidates_of_one_query_share_a_line() -> anyhow::Result<()> {
     for own in [["//own:x", "//own:y"], ["//own:y", "//own:x"]] {
@@ -2350,8 +2378,9 @@ async fn skipped_candidates_of_one_query_share_a_line() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Two queries of one target that ask the same of other providers skip other
-/// targets: each has its line, and one line, whichever target comes first.
+/// Two queries of one target ask the same of different providers, and skip
+/// different targets. Each query has exactly one line, whichever target comes
+/// first.
 #[tokio::test]
 async fn queries_of_different_providers_have_a_line_each() -> anyhow::Result<()> {
     const EXPR: &str = "//own/... && label(wanted)";
@@ -2378,12 +2407,12 @@ async fn queries_of_different_providers_have_a_line_each() -> anyhow::Result<()>
     Ok(())
 }
 
-/// Nothing is said of a candidate known not to match, of a target its own
-/// query selects, nor where there is no cycle.
+/// There is no warning about a candidate known not to match, about a target that
+/// its own query selects, or where there is no cycle.
 #[tokio::test]
 async fn nothing_else_is_reported() -> anyhow::Result<()> {
     for fail_fast in MODES {
-        // `//inner:c` leads back, and writes where no one asks.
+        // `//inner:c` leads back, and writes where no query asks.
         let rejected = || {
             graph(
                 vec![
@@ -2426,7 +2455,7 @@ impl Rand {
     }
 }
 
-/// A small graph: what a target declares never leads back to it, but the
+/// A small graph. The deps that a target declares never lead back to it, but the
 /// queries and the `get`s that build may lead anywhere.
 struct Random {
     targets: Vec<Target>,
@@ -2496,7 +2525,7 @@ fn random(seed: u64) -> Random {
     }
 }
 
-/// What `rs` gets for `target`, in a word: what it wrote, or how it failed.
+/// What `rs` gets for `target`, in short: what it wrote, or how it failed.
 async fn answer(graph: &Graph, rs: &Arc<RequestState>, target: &str) -> String {
     // A graph has six targets that run `echo`.
     let mut built = Box::pin(graph.output(rs, target));
@@ -2533,12 +2562,14 @@ fn twice(seed: u64, rs: &RequestState, events: &mut Events) {
     }
 }
 
-/// An instrument: the answers over random graphs, for a fixed list of seeds,
-/// written to `HEPH_ANSWERS` to be compared with those of another build.
-/// `HEPH_SEEDS` graphs (2000), each asked for its targets in 6 orders, and
-/// all at once, in both [`MODES`]. It asserts nothing: a graph with a build
-/// that hung is only named, since a graph full of cycles can hang. How to use
-/// it: "Load harnesses" in `.claude/testing.md`.
+/// An instrument, not a test. It writes the answers over random graphs, for a
+/// fixed list of seeds, to `HEPH_ANSWERS`, to compare them with those of another
+/// build. It makes `HEPH_SEEDS` graphs (2000 by default). Each is asked for its
+/// targets in 6 orders, and all at once, in both [`MODES`].
+///
+/// It asserts nothing. A graph with a build that hung is only named, because a
+/// graph full of cycles can hang. "Load harnesses" in `.claude/testing.md` says
+/// how to use it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 12)]
 #[ignore = "an instrument, see its docs"]
 async fn answers_over_random_graphs() -> anyhow::Result<()> {
@@ -2565,8 +2596,9 @@ async fn answers_over_random_graphs() -> anyhow::Result<()> {
         }
         println!("builds: {:?}", graph.builds);
     }
-    // What a hung build still holds can write to its workspace once that is
-    // removed, so all of them go once more, together, at the end.
+    // A hung build can still write to its workspace after the workspace is
+    // removed. So one parent directory holds all workspaces, and its removal at
+    // the end removes what was written late.
     let dir = hcore::fsutil::tempdir()?;
     let under = dir.path();
     let runs = seeds.map(|seed| async move {

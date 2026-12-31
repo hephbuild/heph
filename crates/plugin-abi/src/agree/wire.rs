@@ -1,9 +1,9 @@
 //! A [`Hello`] as bytes.
 //!
-//! Written by hand, though every other message is generated: protobuf
-//! libraries differ over bytes that none of them writes, and neither a new
-//! version of a library nor another one may move what a hello means. The rules
-//! are those of `hello.proto`:
+//! This code is written by hand, though every other message is generated.
+//! Protobuf libraries differ over bytes that none of them writes. Neither a new
+//! version of a library nor another library may change what a hello means. The
+//! rules are those of `hello.proto`:
 //!
 //! Any bytes mean the same to every reader. Each rule is what the protobuf
 //! libraries do (Go, C++, Java, Rust); where they differ, the hello is

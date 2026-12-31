@@ -16,22 +16,23 @@ pub use host_api::RequiresError;
 /// is `<plugin>.<local>`; the engine's own is `core.native`.
 pub trait PluginHost: Send + Sync {
     /// Accepts or refuses a manifest's `host.requires` for `plugin`, before
-    /// any asset is fetched. The message is the tail of the engine's
-    /// `plugin "x" 1.4.0 (manifest <src>) …`: start it with `requires`. A
-    /// [`RequiresError::Misshapen`] is worded as an error in the manifest,
-    /// without the plugin's version, which is not what is wrong.
+    /// any asset is fetched. The engine puts `plugin "x" 1.4.0 (manifest <src>)`
+    /// in front of the message, so start it with `requires`. For a
+    /// [`RequiresError::Misshapen`], the engine reports an error in the manifest
+    /// and leaves out the plugin's version, which is not at fault.
     fn check_requires(&self, plugin: &str, requires: &serde_json::Value) -> anyhow::Result<()>;
 
     /// The kinds this host can produce; each entry it runs is one of them.
     fn components(&self) -> &[ComponentKind];
 
-    /// What `requires` this host takes, for the list of registered hosts in
-    /// an unknown-host message: `protocol 1 to 3`, `API level 1`.
+    /// The `requires` that this host accepts, such as `protocol 1 to 3` or
+    /// `API level 1`. The error for an unknown host shows it in its list of
+    /// registered hosts.
     fn requires_summary(&self) -> String;
 
     /// The optional parts of heph's plugin protocol that work between heph and a
-    /// guest, sorted. `None` for a host that makes its guests' components itself:
-    /// they have what it has.
+    /// guest, sorted. `None` for a host that makes its guests' components itself,
+    /// because they have what the host has.
     fn carries(&self) -> Option<Vec<&str>> {
         None
     }
@@ -42,7 +43,7 @@ pub trait PluginHost: Send + Sync {
     fn instantiate(&self, init: &PluginInit, source: HostedSource) -> anyhow::Result<PluginParts>;
 }
 
-/// Why a guest is not loaded, as a whole message for the user: it names the
+/// Why a guest is not loaded, as a complete message for the user. It names the
 /// guest and its host, and says what to do. `cause` is the error itself.
 #[derive(Debug)]
 pub struct GuestFailed {
@@ -56,7 +57,7 @@ impl std::fmt::Display for GuestFailed {
     }
 }
 
-// Without a source: the message has its words.
+// It reports no source, because the message already has the words of `cause`.
 impl std::error::Error for GuestFailed {}
 
 /// A host a plugin registers: reachable as `<plugin>.<local>`.
@@ -80,9 +81,10 @@ pub struct HostedSource {
     pub options: Options,
     /// The manifest as messages name it.
     pub manifest: String,
-    /// The plugin's in-process asset reads (`ctx.asset`): its start-up assets
-    /// from `tree`, a lazy one fetched once per engine. Holds the engine's
-    /// state weakly, so a plugin keeping it past the engine keeps nothing.
+    /// Answers the plugin's in-process asset reads (`ctx.asset`). Start-up
+    /// assets come from `tree`, and a lazy one is fetched once per engine. It
+    /// holds the engine's state weakly, so a plugin that keeps it after the
+    /// engine is gone does not keep that state alive.
     pub assets: Arc<dyn HostAssets>,
 }
 
@@ -94,7 +96,7 @@ pub struct HostedEntry {
 }
 
 /// What keeps one asset of a plugin's tree usable: a hold on its store entry,
-/// so no gc removes it (I5), or, for a `local` asset, its path alone.
+/// so no gc removes it, or, for a `local` asset, its path alone.
 #[derive(Debug)]
 pub enum TreeHold {
     Stored(hplugin_store::HeldAsset),
@@ -102,9 +104,10 @@ pub enum TreeHold {
 }
 
 impl TreeHold {
-    /// Where a file of the asset is on disk: `relpath` `None` for a file
-    /// asset. A stored asset answers from its recorded file list, byte for
-    /// byte, never from the filesystem (I13); a `local` one joins the path.
+    /// Where a file of the asset is on disk. `relpath` is `None` for a file
+    /// asset. For a stored asset, `relpath` must match a name in the recorded
+    /// file list byte for byte, and the filesystem is never asked. For a
+    /// `local` asset, the path is only joined.
     pub fn path_of(&self, relpath: Option<&str>) -> Option<PathBuf> {
         match self {
             Self::Stored(held) => {
@@ -131,9 +134,9 @@ impl TreeHold {
     }
 }
 
-/// A plugin's tree: each fetched asset's name to its [`TreeHold`], with no
-/// merge step (I17). The engine keeps it beside the plugin's `PluginInfo`,
-/// so every asset stays held for the plugin's life.
+/// A plugin's tree: it maps each fetched asset's name to its [`TreeHold`]. The
+/// assets are never merged into one directory. The engine keeps the tree beside
+/// the plugin's `PluginInfo`, so every asset stays held for the plugin's life.
 #[derive(Debug, Default)]
 pub struct PluginAssets {
     assets: BTreeMap<String, TreeHold>,
@@ -159,10 +162,10 @@ impl PluginAssets {
         self.get(path.asset())?.path_of(path.relpath())
     }
 
-    /// The file on disk plugin path `path` names, under the tree rules (I13): a
-    /// stored asset answers from its recorded file list, byte for byte; a
-    /// `local` one is checked component by component as it is reached. No error
-    /// names a path on disk (I7).
+    /// The file on disk that the plugin path `path` names. For a stored asset,
+    /// the name must match the recorded file list byte for byte. For a `local`
+    /// asset, each component of the path is checked against the same tree rules.
+    /// No error names a path on disk.
     pub fn file(&self, path: &str) -> Result<PathBuf, FileError> {
         let parsed = PluginPath::parse(path).map_err(|e| FileError::Other(anyhow::anyhow!(e)))?;
         let hold = self
@@ -185,14 +188,16 @@ pub enum FileError {
     NotStartup { asset: String },
     /// The asset has no file at that path, byte for byte.
     Missing,
-    /// Anything else (a tree rule, IO), already worded.
+    /// Any other failure, such as a broken tree rule or an IO error. The
+    /// message is ready for the user.
     Other(anyhow::Error),
 }
 
-/// The file `relpath` of the `local` asset at `root` (`None`: the asset is
-/// the file), held to what a stored asset would allow: a portable name, every
-/// component spelled exactly as on disk (a case-insensitive filesystem answers
-/// `Functions.star` for `functions.star`), no symlink, a regular file.
+/// The file `relpath` of the `local` asset at `root`. `None` means that the
+/// asset is the file. The rules are those of a stored asset: a portable name, no
+/// symlink, and a regular file. Every component must also be spelled exactly as
+/// on disk, because a case-insensitive filesystem opens `Functions.star` for
+/// `functions.star`.
 fn local_file(root: &Path, relpath: Option<&str>) -> Result<PathBuf, FileError> {
     let other = |m: String| FileError::Other(anyhow::anyhow!(m));
     let Some(rel) = relpath else {

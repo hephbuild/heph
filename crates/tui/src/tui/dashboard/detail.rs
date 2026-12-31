@@ -1,8 +1,10 @@
 //! What the target screen's Overview reads beside the per-target record:
 //! when each phase first started, how long the run waited at admission and
-//! how it got its slot, its cache outcome, and the run's shape
-//! (driver, resources, declared outputs). Fixed-size per target; a shape is
-//! stored once however many runs share it, which is nearly all of them.
+//! how it got its slot, its cache outcome, and the run's shape (driver,
+//! resources, declared outputs).
+//!
+//! The size per target is fixed. Nearly all runs share a shape with others,
+//! so each shape is stored once.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -13,9 +15,9 @@ use super::model::Record;
 use crate::tui::progress::Op;
 
 /// Cache bits: the target's `CacheOutcome`, and whether its hit was rebuilt.
-/// Folded from the per-target events only, never the tier events: a target
-/// served from the remote is also a local miss, so the tier events are not a
-/// target's outcome (`tests/root/cache_tier_gate.rs`).
+/// Folded from the per-target events only, never from the events of a cache
+/// tier. A target served from the remote is also a local miss, so the tier
+/// events do not give a target's outcome (`tests/root/cache_tier_gate.rs`).
 const LOCAL_HIT: u8 = 1;
 const MISS: u8 = 1 << 1;
 const REMOTE_HIT: u8 = 1 << 2;
@@ -26,7 +28,7 @@ const NOT_CACHED: u8 = 1 << 5;
 
 /// End bits: how the run ended, and whether it waits on the result lock.
 const TIMED_OUT: u8 = 1;
-/// Timed out, and heph stopped waiting for it after the grace.
+/// Timed out, and heph stopped waiting for it after the grace period.
 const ABANDONED: u8 = 1 << 1;
 /// A result-lock wait is going on.
 const LOCK_OPEN: u8 = 1 << 2;
@@ -34,16 +36,18 @@ const LOCK_OPEN: u8 = 1 << 2;
 /// One target's Overview facts. 40 bytes.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Detail {
-    /// Each op's first start, in ms after [`Details`]' first stamp, plus
-    /// one; 0 when it never started. By [`Op::order`].
+    /// Each op's first start, indexed by [`Op::order`]. The value is the time
+    /// in ms after the first stamp of [`Details`], plus one. 0 means that the
+    /// op never started.
     op_start: [u32; 5],
-    /// The first wait on the result's lock, and the last one's end, on the
-    /// same scale as `op_start`; 0 when there was none (or none ended).
+    /// The start of the first wait on the result's lock and the end of the
+    /// last one, on the same scale as `op_start`. 0 means that there was none,
+    /// or that none ended.
     lock_start: u32,
     lock_end: u32,
     /// How long the run waited at admission (`ExecuteStart.queued_ms`).
     queued_ms: u32,
-    /// The run's [`Shape`], plus one; 0 before it ran.
+    /// The index of the run's [`Shape`], plus one. 0 before it ran.
     shape: u32,
     admitted: Option<AdmittedKind>,
     cache: u8,
@@ -51,8 +55,9 @@ pub struct Detail {
 }
 
 impl Detail {
-    /// The run hit its `timeout`: `Some(abandoned)`, true when heph
-    /// stopped waiting for it and its process may still be running.
+    /// `Some(abandoned)` when the run hit its `timeout`. `abandoned` is true
+    /// when heph stopped waiting for the run, whose process may still be
+    /// running.
     pub fn timed_out(&self) -> Option<bool> {
         (self.end & TIMED_OUT != 0).then_some(self.end & ABANDONED != 0)
     }
@@ -118,18 +123,20 @@ pub struct Phase {
 /// Every target's [`Detail`], by id, and the shapes they share.
 #[derive(Debug, Default)]
 pub struct Details {
-    /// The first op start seen: the zero of every `op_start`.
+    /// The first stamp seen. Every `op_start` counts from it.
     t0: Option<u64>,
     list: Vec<Detail>,
     shapes: Vec<Shape>,
-    /// A shape's hash to the indices (plus one) of the shapes with it.
+    /// From a shape's hash to the indices (plus one) of the shapes with that
+    /// hash.
     index: HashMap<u64, Vec<u32>>,
-    /// The waits for a cache credential: `(start, end)` in unix ms, no end
-    /// while it goes on. Beside the fixed-size [`Detail`], whose budget has
-    /// no room for them, and few: only the targets in flight before a cache's
-    /// first credential fetch wait.
+    /// The waits for a cache credential: `(start, end)` in unix ms, with no
+    /// end while the wait goes on. They are not in [`Detail`], whose size
+    /// budget has no room for them. There are few: only the targets in flight
+    /// before a cache's first credential fetch wait.
     credential_waits: HashMap<Id, (u64, Option<u64>)>,
-    /// The waits for a plugin asset's download, kept as `credential_waits`.
+    /// The waits for a plugin asset's download, in the form of
+    /// `credential_waits`.
     download_waits: HashMap<Id, (u64, Option<u64>)>,
 }
 
@@ -168,7 +175,8 @@ impl ShapeRef<'_> {
 }
 
 impl Details {
-    /// A new target's (empty) detail; ids are dense, so `push` follows them.
+    /// Add the empty detail of a new target. Ids are dense, so the caller
+    /// pushes one for each new id, in order.
     pub(super) fn push(&mut self) {
         self.list.push(Detail::default());
     }
@@ -182,9 +190,9 @@ impl Details {
         self.shapes.get(i as usize)
     }
 
-    /// The row key of an event this folds (besides op boundaries): the
-    /// address string, a `ResultEnd`'s typed address in the same canonical
-    /// form its `ResultStart` carried.
+    /// The row key of an event that this folds, besides op boundaries: the
+    /// address as a string. A `ResultEnd` carries a typed address, which is
+    /// formatted in the canonical form that its `ResultStart` carried.
     pub(super) fn addr_of(kind: &BuildEventKind) -> Option<std::borrow::Cow<'_, str>> {
         match kind {
             BuildEventKind::ExecuteStart { addr, .. }
@@ -209,7 +217,7 @@ impl Details {
             .saturating_add(1)
     }
 
-    /// `op` started on `id` at `at`: kept when it is the op's first start.
+    /// `op` started on `id` at `at`. Only the op's first start is kept.
     pub(super) fn op_started(&mut self, id: Id, op: Op, at: u64) {
         let rel = self.rel(at);
         if let Some(slot) = self
@@ -222,8 +230,8 @@ impl Details {
         }
     }
 
-    /// `id` waits for a download from `at` on, or (`waits` false) no more.
-    /// The bar spans the first wait's start to the last one's end.
+    /// `id` starts to wait for a download at `at`, or stops when `waits` is
+    /// false. The bar spans the first wait's start to the last one's end.
     pub(super) fn download_wait(&mut self, id: Id, waits: bool, at: u64) {
         let end = (!waits).then_some(at);
         self.download_waits.entry(id).or_insert((at, end)).1 = end;
@@ -317,9 +325,9 @@ impl Details {
         }
     }
 
-    /// `shape`'s index plus one, storing it the first time it is seen.
-    /// Looked up borrowed, so a start whose shape is known copies nothing,
-    /// and a shape is stored once (the index keeps only its hash).
+    /// `shape`'s index plus one. The shape is stored the first time it is
+    /// seen. The lookup borrows it, so a start whose shape is known copies
+    /// nothing. The index keeps only the hash, so a shape is stored once.
     fn intern(&mut self, shape: ShapeRef<'_>) -> u32 {
         let hash = shape.hash();
         let known = self.index.get(&hash).and_then(|candidates| {
@@ -345,9 +353,9 @@ impl Details {
         Some(self.t0?.saturating_add(u64::from(rel)))
     }
 
-    /// The bars of `r`'s timeline, by start: the admission wait before the
-    /// run, then each op from its first start for the time it took; the
-    /// open op runs to `now_ms`.
+    /// The bars of `r`'s timeline, by start: the waits, and each op from its
+    /// first start for the time it took. The wait at admission comes before
+    /// the run. A bar that is still open runs to `now_ms`.
     pub(super) fn phases(&self, id: Id, r: &Record, d: &Detail, now_ms: u64) -> Vec<Phase> {
         let mut out = Vec::new();
         for (label, waits) in [
@@ -367,8 +375,8 @@ impl Details {
                 open: end.is_none(),
             });
         }
-        // The wait on the result's lock (another heph building it): from
-        // the first wait to the last one's end.
+        // The wait on the result's lock, while another heph process builds
+        // it: from the start of the first wait to the end of the last one.
         if let (Some(t0), Some(first)) = (self.t0, d.lock_start.checked_sub(1)) {
             let start = t0.saturating_add(u64::from(first));
             let open = d.end & LOCK_OPEN != 0;
@@ -445,8 +453,8 @@ mod tests {
     use hcore::events::BuildEventKind;
     use std::collections::BTreeMap;
 
-    /// Runs of the same shape share one stored shape, found without
-    /// copying the event's; a shape differing in any part is its own.
+    /// Runs of the same shape share one stored shape. A shape that differs in
+    /// any part is stored on its own.
     #[test]
     fn shapes_are_stored_once_and_told_apart() {
         let start = |driver: &str, cpu: u64, outputs: &[&str]| BuildEventKind::ExecuteStart {
@@ -487,9 +495,9 @@ mod tests {
         assert_eq!(shape(3).outputs, ["bin", ""]);
     }
 
-    /// The cache row is the target's `CacheOutcome`: a remote hit reads as a
-    /// hit though a local miss preceded it, a full miss is one miss, and the
-    /// tier events beside them change nothing.
+    /// The cache row shows the target's `CacheOutcome`. A remote hit reads as
+    /// a hit although a local miss came first, and a full miss is one miss.
+    /// The tier events change nothing.
     #[test]
     fn the_cache_row_reads_the_outcome_not_the_tiers() {
         use hcore::events::{CacheHitKind, CacheOutcomeKind};
@@ -543,7 +551,7 @@ mod tests {
         for (events, want) in cases {
             let mut d = Details::default();
             d.push();
-            // As the model folds: only the events `addr_of` routes here.
+            // Like the model, fold only the events that `addr_of` routes here.
             for kind in events.iter().filter(|k| Details::addr_of(k).is_some()) {
                 d.fold(0, kind, 1_000);
             }
@@ -553,7 +561,7 @@ mod tests {
 
     #[test]
     fn detail_size_budget() {
-        // With the 56-byte record, under the spec's 100 bytes a target.
+        // The budget is 100 bytes per target. The record takes 56 of them.
         assert!(
             std::mem::size_of::<Detail>() <= 40,
             "Detail is {} bytes",

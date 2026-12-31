@@ -1,37 +1,45 @@
 //! Anonymous, opt-out usage telemetry.
 //!
-//! Reports coarse usage shape to PostHog (EU region) to guide development.
-//! Every event is *personless* (`$process_person_profile: false` — no person
-//! profile is ever created) and carries only os (`$os`/`$os_version`, stamped by
-//! posthog-rs), arch, version, an anonymous repo fingerprint (a one-way hash of
-//! the git root commit — see [`repo`]), plus aggregate run counters — never
-//! target addresses, labels, filesystem paths, or any user identifier. The `distinct_id` is a random per-install UUID stored in the
-//! machine's config dir (or the constant `"ci"` on CI runners, where ephemeral
-//! machines would otherwise mint a fake install per job); it identifies an
-//! installation, not a person.
+//! Reports coarse usage data to PostHog (EU region) to guide development.
+//! Every event is *personless*: with `$process_person_profile: false`, PostHog
+//! creates no person profile. An event carries only:
+//! - the os (`$os`/`$os_version`, set by posthog-rs), the arch and the version;
+//! - an anonymous repo fingerprint, a one-way hash of the git root commit (see
+//!   [`repo`]);
+//! - aggregate run counters.
 //!
-//! At exit the event is appended to a local SQLite spool (one insert) and the
-//! command returns — it never waits on the network. When a flush is due (the
-//! oldest spooled event is older than [`FLUSH_MAX_AGE`], or the spool holds
-//! [`FLUSH_AT_EVENTS`]; see `flush_due`), the command spawns a detached
-//! `heph __telemetry-flush` and does not wait for it. On CI the flush runs
-//! synchronously instead: a CI runner tears down its process tree with the job
-//! (a detached flusher would be killed mid-send) and its spool with the machine
-//! (there is no next run to pick up the backlog), so CI pays the POST to get the
-//! data out at all. See [`spool`] for the flush protocol. Every flush is
-//! bounded in time: [`FLUSH_DEADLINE`] for the detached flusher (with a
-//! watchdog behind it), [`CI_FLUSH_BUDGET`] for CI's synchronous one.
+//! It never carries target addresses, labels, filesystem paths, or any user
+//! identifier. The `distinct_id` is a random per-install UUID stored in the
+//! machine's config dir. It identifies an installation, not a person. On CI
+//! runners it is the constant `"ci"`, because each ephemeral machine would
+//! otherwise count as a new install.
+//!
+//! At exit the command appends the event to a local SQLite spool (one insert)
+//! and returns. It never waits on the network. A flush is due when the oldest
+//! spooled event is older than [`FLUSH_MAX_AGE`], or the spool holds
+//! [`FLUSH_AT_EVENTS`] (see `flush_due`). The command then spawns a detached
+//! `heph __telemetry-flush` and does not wait for it.
+//!
+//! On CI the flush runs synchronously instead. A CI runner kills its process
+//! tree with the job, so a detached flusher would die during the send. The spool
+//! goes with the machine, so no later run can send it.
+//!
+//! See [`spool`] for the flush protocol. Every flush is bounded in time:
+//! [`FLUSH_DEADLINE`] for the detached flusher (with a watchdog behind it),
+//! [`CI_FLUSH_BUDGET`] for CI's synchronous one.
 //!
 //! Disabled by `telemetry.enabled: false` in `.hephconfig2`, or by setting the
 //! `HEPH_DISABLE_TELEMETRY` environment variable (the latter also keeps the
 //! project's own test/CI binary invocations from reporting). An opted-out
-//! command records nothing; if a spool is left from before the opt-out — events
-//! recorded while the user consented — it sends it once and deletes it
+//! command records nothing. A spool left from before the opt-out holds events
+//! recorded while the user consented. The command sends it once and deletes it
 //! ([`flush_on_opt_out`]), through the same detached flusher and bounds (CI's
-//! synchronous one on CI). One attempt: sent or not, the spool is gone after
-//! it. Everything is strictly best-effort: any failure —
-//! offline, timeout, disabled — is swallowed and never affects the command's
-//! exit. `docs/TELEMETRY.md` is the user-facing account of all of this.
+//! synchronous one on CI). There is one attempt: sent or not, the spool is
+//! deleted after it.
+//!
+//! Everything is best-effort: a failure (offline, timeout) is ignored and never
+//! affects the command's exit. `docs/TELEMETRY.md` describes all of this for
+//! users.
 
 mod collector;
 mod repo;
@@ -60,20 +68,19 @@ pub const FLUSH_SUBCOMMAND: &str = "__telemetry-flush";
 /// command: send the spool once, then delete it whatever happened.
 const OPT_OUT_FLAG: &str = "--opt-out";
 
-/// How long the detached flusher may spend sending before it gives up, rows
-/// unsent staying spooled for the next one. A send in flight at the deadline
-/// is abandoned, not waited for.
+/// How long the detached flusher may spend sending before it gives up. Unsent
+/// rows stay spooled for the next one. A send in flight at the deadline is
+/// abandoned, not waited for.
 pub const FLUSH_DEADLINE: Duration = Duration::from_secs(30);
 
-/// The detached flusher's hard backstop: past this, a watchdog thread exits
+/// The hard limit on the detached flusher: past this, a watchdog thread exits
 /// the process whatever it is doing (a SQLite busy wait, a send that ignored
-/// its deadline). Comfortably past [`FLUSH_DEADLINE`], so it only fires when
-/// the deadline itself failed to.
+/// its deadline). It is longer than [`FLUSH_DEADLINE`], so it fires only when
+/// the deadline did not stop the flush.
 const FLUSH_WATCHDOG: Duration = Duration::from_secs(35);
 
-/// Everything CI's synchronous flush may take — waiting for the flusher lock
-/// and every send together. The flush it replaced was a single request with a
-/// 10 s timeout; this keeps CI's worst case there.
+/// The longest CI's synchronous flush may take in total: the wait for the
+/// flusher lock and every send. The command waits for this flush at exit.
 pub const CI_FLUSH_BUDGET: Duration = Duration::from_secs(10);
 
 /// How often a flush waiting for the flusher lock ([`LockMode::Wait`]) retries.
@@ -84,12 +91,11 @@ const MAX_FLUSH_ERROR_CHARS: usize = 500;
 
 /// Env var that points the flush at another ingestion endpoint instead of
 /// PostHog EU. **Loopback only** (`http(s)://127.0.0.1`, `[::1]` or
-/// `localhost`, any port and path): it exists so a test or a benchmark can
-/// stand up a local sink and exercise the real send path without touching
-/// production. It is not a way to ship the events anywhere else, so it cannot
-/// be used to redirect them off the machine. A value that is not a loopback
-/// URL disables sending altogether (the flush fails and records why) rather
-/// than falling back to PostHog. `heph tool telemetry status` shows when it
+/// `localhost`, any port and path), so it cannot redirect events off the
+/// machine. It exists so a test or a benchmark can run the real send path
+/// against a local server, without touching production. With a value that is
+/// not a loopback URL, nothing is sent: the flush fails and records why, and
+/// does not fall back to PostHog. `heph tool telemetry status` shows when it
 /// is set.
 pub const ENDPOINT_ENV: &str = "HEPH_TELEMETRY_ENDPOINT";
 
@@ -100,9 +106,9 @@ pub const FLUSH_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
 /// A flush is due once the spool holds this many events, whatever their age:
 /// one full [`FLUSH_BATCH`], so a flusher spawned for size sends one request.
-/// It sits at a quarter of the spool cap ([`MAX_ROWS`]), so a burst of
-/// commands — a script calling heph in a loop — has the flusher spawned with
-/// three batches of headroom before the cap drops anything.
+/// It is a quarter of the spool cap ([`MAX_ROWS`]). When a script calls heph
+/// in a loop, the flusher starts with room for three more batches before the
+/// cap drops anything.
 pub const FLUSH_AT_EVENTS: u64 = FLUSH_BATCH as u64;
 
 /// Minimum gap between two flusher spawns. A flusher that cannot reach
@@ -117,8 +123,8 @@ const FLUSH_LOCK_FILE: &str = "telemetry-flush.lock";
 
 /// Process-global counters. The engine bumps these from its hot paths without
 /// threading a handle through every request; the CLI snapshots them once at
-/// exit. Always counted (cheap relaxed atomics) — the opt-out only gates
-/// whether the snapshot is ever *sent*.
+/// exit. Always counted (cheap relaxed atomics): the opt-out decides only
+/// whether the snapshot is recorded and sent.
 static COLLECTOR: TelemetryCollector = TelemetryCollector::new();
 
 /// Fold one build event into the global counters. Wired into
@@ -133,7 +139,7 @@ pub fn record_artifacts(count: u64, sizes: impl IntoIterator<Item = u64>) {
     COLLECTOR.record_artifacts(count, sizes);
 }
 
-/// Record one target's execute wall time (ms) — cache misses only.
+/// Record one target's execute wall time (ms), for cache misses only.
 pub fn record_execute_ms(ms: u64) {
     COLLECTOR.record_execute_ms(ms);
 }
@@ -184,15 +190,15 @@ pub fn snapshot() -> TelemetrySnapshot {
 }
 
 /// The engine's enabled plugins (built-ins plus whatever the config turned on)
-/// plus how many remote caches are configured. Plugin *type* names and a count
-/// only — never user data (URIs, addresses, …).
+/// plus how many remote caches are configured. Holds only plugin *type* names
+/// and a count, never user data (URIs, addresses, …).
 #[derive(Debug, Clone, Default)]
 struct Plugins {
     providers: Vec<String>,
     drivers: Vec<String>,
     remote_cache_count: usize,
     /// Distinct remote cache backend kinds (`s3`, `gcs`, `azure`, `http`,
-    /// `file`, `memory`, `other`) — scheme only, never the URI.
+    /// `file`, `memory`, `other`): the scheme only, never the URI.
     remote_cache_backends: Vec<String>,
 }
 
@@ -222,17 +228,17 @@ pub fn record_plugins(
     }));
 }
 
-/// Public, write-only PostHog project API key. Not a secret — safe to ship in
-/// the binary; it can only ingest events, never read them.
+/// Public, write-only PostHog project API key. It is not a secret and is safe to
+/// ship in the binary: it can only ingest events, never read them.
 const POSTHOG_API_KEY: &str = "phc_zsqncVWq9QKVCNfhT4cD8oDNBF9FWbLjGjpxBzPzDHkC";
-/// EU ingestion host — the project lives in PostHog's EU region.
+/// EU ingestion host: the project is in PostHog's EU region.
 const POSTHOG_HOST: &str = "https://eu.posthog.com";
 /// Env var that force-disables telemetry regardless of config.
 const DISABLE_ENV: &str = "HEPH_DISABLE_TELEMETRY";
 
-/// Vendor-specific env vars that, when present, strongly imply a CI runner.
-/// `CI` / `CONTINUOUS_INTEGRATION` are the generic ones most systems set; the
-/// rest cover vendors that don't (or set `CI` to an unexpected value).
+/// Env vars whose presence strongly implies a CI runner. `CI` and
+/// `CONTINUOUS_INTEGRATION` are the generic ones that most systems set. The
+/// rest cover vendors that set neither, or set `CI` to an unexpected value.
 const CI_ENV_VARS: &[&str] = &[
     "CI",
     "CONTINUOUS_INTEGRATION",
@@ -251,9 +257,9 @@ const CI_ENV_VARS: &[&str] = &[
     "CODEBUILD_BUILD_ID",
 ];
 
-/// Best-effort guess at whether we're running inside CI. `CI` and
-/// `CONTINUOUS_INTEGRATION` are treated as truthy unless explicitly `false`/`0`
-/// (some shells export `CI=false`); any other vendor marker counts as present.
+/// Best-effort guess at whether heph runs inside CI: whether any variable of
+/// [`CI_ENV_VARS`] is set to something other than `false` or `0`. Some shells
+/// export `CI=false`.
 pub fn is_ci() -> bool {
     ci_from(|name| std::env::var(name).ok())
 }
@@ -264,8 +270,8 @@ fn ci_from(lookup: impl Fn(&str) -> Option<String>) -> bool {
     CI_ENV_VARS.iter().any(|name| match lookup(name) {
         Some(v) => {
             let v = v.trim();
-            // A vendor marker present at all signals CI even if empty; a generic
-            // `CI=false`/`CI=0` is the one case we treat as opt-out.
+            // A variable that is set but empty still means CI. Only `false` and
+            // `0` do not.
             v.is_empty() || (!v.eq_ignore_ascii_case("false") && v != "0")
         }
         None => false,
@@ -274,9 +280,8 @@ fn ci_from(lookup: impl Fn(&str) -> Option<String>) -> bool {
 
 /// Whether telemetry should run, combining the config flag with the env kill
 /// switch. The env var wins so CI and the project's own e2e binaries can opt out
-/// without touching a config file. The env is checked first, so the config —
-/// a `.hephconfig` parse at startup — is only read when the kill switch is
-/// unset.
+/// without touching a config file. The env is checked first, so the config is
+/// read (a `.hephconfig` parse at startup) only when the kill switch is unset.
 pub fn is_enabled(config_enabled: impl FnOnce() -> bool) -> bool {
     enabled_with(std::env::var_os(DISABLE_ENV).is_some(), config_enabled)
 }
@@ -288,9 +293,9 @@ fn enabled_with(env_disabled: bool, config_enabled: impl FnOnce() -> bool) -> bo
 }
 
 /// Machine-level config dir holding the install id and the spool:
-/// `$XDG_CONFIG_HOME/heph` or `~/.config/heph`. Created on demand. Deliberately
-/// *not* the per-repo `.heph` home — the install id must survive cache nukes
-/// and be shared across repos.
+/// `$XDG_CONFIG_HOME/heph` or `~/.config/heph`. Created on demand. It is *not*
+/// the per-repo `.heph` home, because the install id must survive the deletion
+/// of the cache and be shared across repos.
 fn config_dir() -> anyhow::Result<PathBuf> {
     let dir = config_dir_path()?;
     std::fs::create_dir_all(&dir)
@@ -298,7 +303,7 @@ fn config_dir() -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Where [`config_dir`] is, without creating it — for the paths that must not
+/// Where [`config_dir`] is, without creating it. For the callers that must not
 /// leave anything on disk (an opt-out, the status command, the flusher).
 fn config_dir_path() -> anyhow::Result<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -308,18 +313,18 @@ fn config_dir_path() -> anyhow::Result<PathBuf> {
     Ok(base.join("heph"))
 }
 
-/// Opted out: send what was spooled before the opt-out — recorded while the
-/// user consented — once, then delete the spool. Called by every command that
-/// runs with telemetry disabled (either switch); records nothing itself. With
-/// no spool on disk (the steady state once opted out) it is one `stat` and
-/// creates nothing.
+/// Opted out: send once what was spooled before the opt-out, while the user
+/// consented, then delete the spool. Called by every command that runs with
+/// telemetry disabled (either switch). It records nothing itself. With no spool
+/// on disk (the normal state once opted out) it is one `stat` and creates
+/// nothing.
 ///
-/// Off CI the send is handed to a detached `heph __telemetry-flush --opt-out`
-/// and never waited on; on CI, where a detached process dies with the job, it
-/// runs inline within [`CI_FLUSH_BUDGET`]. Either way the spool is deleted
-/// after that one attempt, sent or not ([`run_final_flush`]). The spool is
-/// machine-wide, so an opt-out in one workspace also ends another, still
-/// opted-in workspace's spool (after sending it).
+/// Off CI a detached `heph __telemetry-flush --opt-out` does the send, and the
+/// command does not wait for it. On CI, where a detached process dies with the
+/// job, the send runs inline within [`CI_FLUSH_BUDGET`]. Either way the spool is
+/// deleted after that one attempt, sent or not ([`run_final_flush`]). The spool
+/// is machine-wide: an opt-out in one workspace also sends and deletes the
+/// events of a workspace that is still opted in.
 pub fn flush_on_opt_out() {
     let outcome = config_dir_path().and_then(|dir| {
         hand_off_opt_out(
@@ -370,8 +375,8 @@ fn hand_off_opt_out(
         let deadline = Instant::now() + CI_FLUSH_BUDGET;
         return run_final_flush(dir, deadline, sender).map(OptOutHandOff::Flushed);
     }
-    // A spool that cannot be read cannot be sent either; it is deleted rather
-    // than left for every later command to trip over.
+    // A spool that cannot be read cannot be sent either. It is deleted, because
+    // otherwise every later command would fail on it again.
     let opened = Spool::open(&path).and_then(|spool| spool.state().map(|state| (spool, state)));
     let (spool, state) = match opened {
         Ok(opened) => opened,
@@ -385,10 +390,10 @@ fn hand_off_opt_out(
         spool::remove(&path)?;
         return Ok(OptOutHandOff::Removed);
     }
-    // One flusher at a time, as for a due flush: a recent spawn (a normal
-    // flusher, or an opt-out one still within its deadline) holds this off,
-    // and of two opted-out commands only the one that claims the spawn starts
-    // a flusher.
+    // One flusher at a time, as for a due flush. A recent spawn (a normal
+    // flusher, or an opt-out one still within its deadline) delays this one. Of
+    // two opted-out commands, only the one that claims the spawn starts a
+    // flusher.
     if spawned_recently(state.last_spawn_ms, now_ms)
         || !spool.claim_spawn(state.last_spawn_ms, now_ms)?
     {
@@ -400,10 +405,10 @@ fn hand_off_opt_out(
 }
 
 /// The final flush of an opted-out spool: send it once, within `deadline`,
-/// then delete it — whether the send succeeded, failed, or never started (no
-/// sender, the flusher lock held past the deadline). Nothing is recorded: the
-/// outcome would recreate the spool. No spool on disk: does nothing and
-/// creates nothing.
+/// then delete it. It is deleted whether the send succeeded, failed, or never
+/// started (no sender, the flusher lock held past the deadline). Nothing is
+/// recorded, because recording the outcome would recreate the spool. With no
+/// spool on disk, does nothing and creates nothing.
 ///
 /// The spool is deleted while the flusher lock is held (when it could be
 /// taken), so a normal flusher never drains a spool mid-delete. Returns the
@@ -433,10 +438,10 @@ fn run_final_flush(
 }
 
 /// The anonymous install id: a random UUID minted on first use and persisted at
-/// `<dir>/telemetry-id`. A pure coin-flip value — derived from nothing (no
-/// hostname, MAC, user), it identifies an *installation* only. On CI the caller
-/// uses the constant `"ci"` instead (see [`distinct_id`]): ephemeral runners
-/// would mint a fresh "install" per job and drown the real numbers.
+/// `<dir>/telemetry-id`. It is purely random, derived from nothing (no
+/// hostname, MAC, user), and identifies an *installation* only. On CI the caller
+/// uses the constant `"ci"` instead (see [`distinct_id`]). Otherwise each
+/// ephemeral runner would count as a new install, and hide the real numbers.
 fn install_id(dir: &std::path::Path) -> anyhow::Result<String> {
     let path = dir.join("telemetry-id");
     if let Ok(existing) = std::fs::read_to_string(&path) {
@@ -460,11 +465,11 @@ fn distinct_id(dir: &std::path::Path, ci: bool) -> anyhow::Result<String> {
     install_id(dir)
 }
 
-/// Kick off background computation of the repo fingerprint so the exit path
-/// never runs git. Fire-and-forget: spawns a detached thread and returns at once.
-/// Call once at startup when telemetry is enabled; the result is cached and read
-/// back (best-effort) by [`record_invocation`]. If the command exits before the
-/// warmer finishes, the attr is simply absent this run and lands on the next.
+/// Compute the repo fingerprint on a detached thread, so the exit path never
+/// runs git. Returns at once. Call once at startup when telemetry is enabled.
+/// The result is cached, and [`record_invocation`] reads it back (best-effort).
+/// If the command exits before the thread finishes, this run's event has no
+/// fingerprint and a later run's has it.
 pub fn prewarm() {
     let spawned = std::thread::Builder::new()
         .name("heph-telemetry-warm".to_string())
@@ -472,8 +477,8 @@ pub fn prewarm() {
             Ok(dir) => repo::prewarm(&dir),
             Err(e) => tracing::debug!(error = %format!("{e:#}"), "telemetry prewarm skipped"),
         });
-    // A failure to even spawn the warmer is ignored — strictly best-effort. The
-    // JoinHandle is intentionally dropped (detached); we never join it.
+    // Best-effort: a failure to spawn the thread is only logged. The JoinHandle
+    // is dropped, which detaches the thread.
     if let Err(e) = spawned {
         tracing::debug!(error = %format!("{e:#}"), "telemetry prewarm thread not spawned");
     }
@@ -481,9 +486,9 @@ pub fn prewarm() {
 
 /// Record this invocation: build the event from the clap matches + command
 /// result and spool it (one SQLite insert). Then, off CI, spawn the detached
-/// flusher if a flush is due (`flush_due`) and return without waiting; on CI,
-/// send synchronously (see the module docs). The single entry point the CLI
-/// calls at exit; everything below is best-effort and never affects the
+/// flusher if a flush is due (`flush_due`) and return without waiting. On CI,
+/// send synchronously (see the module docs). This is the only entry point the
+/// CLI calls at exit. Everything below it is best-effort and never affects the
 /// command's outcome.
 ///
 /// `root` is the command's workspace root, handed to the flusher so it can
@@ -496,9 +501,8 @@ pub fn record_invocation(
     root: Option<&Path>,
 ) {
     // Full subcommand path ("inspect deps", "tool gc") plus the args set at every
-    // nesting level, walked in lockstep with the clap command model so positional
-    // selectors (an addr / label) are partitioned out of `flags` rather than
-    // mixed in with the real options.
+    // nesting level. The walk follows the clap command model at the same time, so
+    // that positional selectors (an addr / label) stay out of `flags`.
     let mut parts = Vec::new();
     let mut flags = Vec::new();
     let mut positionals = Vec::new();
@@ -512,8 +516,8 @@ pub fn record_invocation(
                 flags.extend(f);
                 positionals.extend(p);
             }
-            // Model desync (should not happen): keep the ids as flags rather
-            // than silently dropping them.
+            // The matches and the command model disagree (should not happen):
+            // keep the ids as flags rather than silently dropping them.
             None => flags.extend(
                 level_m
                     .ids()
@@ -542,8 +546,8 @@ pub fn record_invocation(
     flags.dedup();
 
     // Selector shape from the positional args present: two positionals (`arg1` +
-    // `arg2`) is a label + package matcher; one is a single address. Structure
-    // only — the actual label/address values are never read.
+    // `arg2`) is a label + package matcher; one is a single address. The actual
+    // label/address values are never read.
     let request_shape = if positionals.iter().any(|p| p == "arg2") {
         "label_matcher"
     } else if positionals.iter().any(|p| p == "arg1") {
@@ -571,8 +575,8 @@ pub fn record_invocation(
         }
     };
 
-    // CI: send now, blocking (see the module docs). Elsewhere: hand off to a
-    // detached flusher when one is due, and never wait.
+    // CI: send now, blocking (see the module docs). Elsewhere: spawn a detached
+    // flusher when a flush is due, and never wait.
     if ci {
         drop(spool);
         flush_blocking();
@@ -598,8 +602,8 @@ pub fn record_invocation(
 /// [`FLUSH_RETRY_INTERVAL`], and either the oldest event is at least
 /// [`FLUSH_MAX_AGE`] old or [`FLUSH_AT_EVENTS`] are waiting.
 ///
-/// A last spawn recorded in the *future* (the clock stepped back) does not hold
-/// flushes off: it would otherwise suppress them until the clock caught up.
+/// A last spawn recorded in the *future* (the clock was set back) does not delay
+/// a flush. Otherwise there would be no flush until the clock passed that time.
 fn flush_due(s: SpoolState, now_ms: i64) -> bool {
     if s.count == 0 {
         return false;
@@ -625,7 +629,7 @@ fn next_flush_due(s: SpoolState, now_ms: i64) -> Option<i64> {
     } else {
         oldest.saturating_add(millis(FLUSH_MAX_AGE))
     };
-    // A spawn stamp from the future does not hold flushes off (see
+    // A last spawn recorded in the future does not delay a flush (see
     // `flush_due`), so it does not delay the answer either.
     let retry = s
         .last_spawn_ms
@@ -635,9 +639,9 @@ fn next_flush_due(s: SpoolState, now_ms: i64) -> Option<i64> {
 }
 
 /// Whether a flusher was spawned within the last [`FLUSH_RETRY_INTERVAL`] of
-/// `now_ms`, which holds the next spawn off. A spawn stamp from the *future*
-/// (the clock stepped back) does not count: it would otherwise suppress spawns
-/// until the clock caught up.
+/// `now_ms`, which delays the next spawn. A last spawn recorded in the *future*
+/// (the clock was set back) does not count. Otherwise there would be no spawn
+/// until the clock passed that time.
 fn spawned_recently(last_spawn_ms: Option<i64>, now_ms: i64) -> bool {
     last_spawn_ms.is_some_and(|last| {
         (0..millis(FLUSH_RETRY_INTERVAL)).contains(&now_ms.saturating_sub(last))
@@ -662,17 +666,19 @@ fn claim_flush(spool: &Spool, now_ms: i64) -> anyhow::Result<bool> {
 
 /// Start `heph __telemetry-flush` detached, and do not wait for it.
 ///
-/// Detached in every sense: its own session (`setsid` — no controlling
-/// terminal, so closing the terminal does not SIGHUP it, and not in heph's
-/// process group, so a Ctrl-C to heph does not reach it), stdio on `/dev/null`
-/// and no other descriptor (a shell reading one to its end, `x=$(heph run //t
-/// 3>&1)`, would wait for the flusher), cwd `/` (it must not pin the
-/// workspace), and never waited on. It is
-/// deliberately *not* spawned through `proc_exec`: that registers every child
-/// with the process supervisor, which kills them when heph exits — and this one
-/// exists to outlive heph. Nor through `hexecrunner`: that seam is for a
-/// target's command and the runner its cache key names; this is heph re-running
-/// itself, like the supervisor sidecar.
+/// The child shares nothing with heph:
+/// - It has its own session (`setsid`). It has no controlling terminal, so
+///   closing the terminal does not SIGHUP it. It is not in heph's process
+///   group, so a Ctrl-C to heph does not reach it.
+/// - Its stdio is `/dev/null`, and it has no other descriptor. A shell that
+///   reads one to its end, `x=$(heph run //t 3>&1)`, would wait for the flusher.
+/// - Its cwd is `/`, so it does not keep the workspace in use.
+///
+/// It is *not* spawned through `proc_exec`, which registers every child with the
+/// process supervisor. The supervisor kills them when heph exits, and this one
+/// must outlive heph. Nor does it go through `hexecrunner`, which is for a
+/// target's command and the runner its cache key names. Here heph runs itself
+/// again, as it does for the supervisor sidecar.
 fn spawn_flusher(args: FlusherArgs) -> anyhow::Result<()> {
     let exe = std::env::current_exe().context("locating heph")?;
     let mut cmd = std::process::Command::new(exe);
@@ -683,17 +689,17 @@ fn spawn_flusher(args: FlusherArgs) -> anyhow::Result<()> {
     if let Some(root) = args.root {
         cmd.arg(root);
     }
-    // The `Child` is dropped un-waited: the flusher outlives this process and
-    // is reparented once heph exits, and reaped by whatever it is reparented
-    // to (init, or a subreaper). A container whose PID 1 never reaps keeps it
-    // as a zombie until the container exits; see docs/TELEMETRY.md.
+    // The `Child` is dropped without a wait: the flusher outlives this process.
+    // Once heph exits, init or a subreaper becomes its parent and reaps it. A
+    // container whose PID 1 never reaps keeps it as a zombie until the
+    // container exits; see docs/TELEMETRY.md.
     drop(spawn_detached(cmd)?);
     Ok(())
 }
 
-/// Spawn `cmd` detached as [`spawn_flusher`] describes — its own session,
-/// stdio on `/dev/null`, cwd `/` — and return without waiting. The program is
-/// the caller's, so a test can stand in for heph.
+/// Spawn `cmd` detached as [`spawn_flusher`] describes (its own session, stdio
+/// on `/dev/null`, cwd `/`) and return without waiting. The caller chooses the
+/// program, so a test can use another one than heph.
 fn spawn_detached(mut cmd: std::process::Command) -> anyhow::Result<std::process::Child> {
     use std::os::unix::process::CommandExt as _;
     use std::process::Stdio;
@@ -756,16 +762,18 @@ impl FlusherArgs {
 /// happens.
 ///
 /// Normally it sends what it can and leaves the rest spooled for the next
-/// flusher. Opted out — spawned with [`OPT_OUT_FLAG`] by an opted-out command,
-/// or finding an opt-out in force when it starts (the `HEPH_DISABLE_TELEMETRY`
-/// kill switch, or the config opt-out of the workspace whose command spawned
-/// it, checked with `config_enabled`) — it is the final flush instead: one
-/// attempt, then the spool is deleted ([`run_final_flush`]). The events were
-/// recorded while the user consented, so they are sent; nothing is kept.
+/// flusher. When opted out, it is the final flush instead: one attempt, then the
+/// spool is deleted ([`run_final_flush`]). The events were recorded while the
+/// user consented, so they are sent; nothing is kept. It is opted out in any of
+/// these cases:
+/// - an opted-out command spawned it with [`OPT_OUT_FLAG`];
+/// - the `HEPH_DISABLE_TELEMETRY` kill switch is set when it starts;
+/// - the workspace whose command spawned it opts out in its config, checked with
+///   `config_enabled`.
 ///
 /// Bounded twice: sending stops at [`FLUSH_DEADLINE`], and a watchdog thread
-/// exits the process at [`FLUSH_WATCHDOG`] whatever it is doing — deleting the
-/// spool first, on a final flush.
+/// exits the process at [`FLUSH_WATCHDOG`] whatever it is doing. On a final
+/// flush the watchdog deletes the spool first.
 pub fn flush_main(config_enabled: impl FnOnce(&Path) -> bool) -> ! {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -808,8 +816,8 @@ pub fn flush_main(config_enabled: impl FnOnce(&Path) -> bool) -> ! {
     std::process::exit(0)
 }
 
-/// Run `on_expire` on a detached thread once `after` has passed. The flusher's
-/// backstop: `on_expire` exits the process.
+/// Run `on_expire` on a detached thread once `after` has passed. The flusher
+/// gives an `on_expire` that exits the process.
 fn spawn_watchdog(after: Duration, on_expire: impl FnOnce() + Send + 'static) {
     let spawned = std::thread::Builder::new()
         .name("heph-telemetry-watchdog".to_string())
@@ -822,8 +830,8 @@ fn spawn_watchdog(after: Duration, on_expire: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// [`flush_main`] minus the process. Opted out, the final flush
-/// ([`run_final_flush`]): one attempt, the spool deleted after it, nothing
+/// [`flush_main`] without the process parts. When opted out, runs the final
+/// flush ([`run_final_flush`]): one attempt, the spool deleted after it, nothing
 /// recorded. Otherwise flushes `dir` until `deadline` and records the outcome
 /// there.
 fn run_flusher(
@@ -867,11 +875,11 @@ fn record_outcome(dir: &Path, outcome: &anyhow::Result<FlushOutcome>) {
 #[derive(Debug, Clone, Copy)]
 enum LockMode {
     /// Give up if another flusher holds it: that one is sending these rows.
-    /// The detached flusher.
+    /// The detached flusher uses this.
     Try,
-    /// Wait for it, up to the flush's deadline. CI, which must not exit with
-    /// its own event unsent just because another process was mid-flush when it
-    /// looked — but must not wait on that process forever either.
+    /// Wait for it, up to the flush's deadline. CI uses this. It must not exit
+    /// with its own event unsent because another process was flushing, and it
+    /// must not wait on that process forever.
     Wait,
 }
 
@@ -885,7 +893,7 @@ enum FlushOutcome {
     Sent(usize),
 }
 
-/// Sends one batch, returning once the endpoint answered: the UUIDs of the
+/// Sends one batch and waits for the endpoint's answer. Returns the UUIDs of the
 /// events it did not confirm, which stay spooled for a later flush. `Send +
 /// 'static` because it runs on its own thread (see [`SendWorker`]).
 type Sender = Box<dyn FnMut(Vec<SpooledEvent>) -> anyhow::Result<Unconfirmed> + Send>;
@@ -919,10 +927,10 @@ fn take_lock(
 }
 
 /// Runs the sender on a thread of its own, so a send still in flight at the
-/// deadline is abandoned rather than waited for: the flush returns, and the
-/// thread finishes (or dies with the process) on its own. Its late result is
-/// discarded, so an abandoned batch is never deleted — it stays spooled and
-/// is sent again, under the same UUIDs, by a later flush.
+/// deadline is abandoned rather than waited for. The flush returns, and the
+/// thread finishes, or dies with the process. Its late result is discarded, so
+/// an abandoned batch is never deleted: it stays spooled, and a later flush
+/// sends it again under the same UUIDs.
 struct SendWorker {
     batches: std::sync::mpsc::Sender<Vec<SpooledEvent>>,
     results: std::sync::mpsc::Receiver<anyhow::Result<Unconfirmed>>,
@@ -945,8 +953,8 @@ impl SendWorker {
         Ok(Self { batches, results })
     }
 
-    /// Send one batch; what it did not get confirmed, or an error if it
-    /// failed, or if `deadline` came first.
+    /// Send one batch and return the events that were not confirmed. An error if
+    /// the send failed, or if `deadline` came first.
     fn send(&self, batch: Vec<SpooledEvent>, deadline: Instant) -> anyhow::Result<Unconfirmed> {
         use std::sync::mpsc::RecvTimeoutError;
         self.batches
@@ -967,16 +975,16 @@ impl SendWorker {
     }
 }
 
-/// Send everything spooled in `dir`, batch by batch, under the flusher lock —
-/// the protocol in [`spool`]'s docs. Stops at the first failed send (those rows
-/// stay spooled), and at `deadline`: no batch starts after it, and one in
-/// flight when it passes is abandoned (see [`SendWorker`]). Bounded in rounds
-/// too: the spool never holds more than [`MAX_ROWS`], so this drains it with a
-/// batch to spare even while commands keep appending.
+/// Send everything spooled in `dir`, batch by batch, under the flusher lock.
+/// [`spool`]'s docs describe the protocol. Stops at the first failed send (those
+/// rows stay spooled), and at `deadline`: no batch starts after it, and one in
+/// flight when it passes is abandoned (see [`SendWorker`]). The number of rounds
+/// is bounded too. The spool never holds more than [`MAX_ROWS`], and the bound
+/// allows one batch more than that, for commands that keep appending.
 ///
-/// An abandoned batch's lock is released with the flush, so the next flusher
-/// may send those rows while the abandoned send is still in flight; the
-/// duplicate carries the same UUIDs, which PostHog dedupes on.
+/// The lock is released with the flush, so the next flusher may send an
+/// abandoned batch's rows while the abandoned send is still in flight. The
+/// duplicate carries the same UUIDs, and PostHog drops duplicate UUIDs.
 fn run_flush(
     dir: &Path,
     mode: LockMode,
@@ -1040,8 +1048,9 @@ fn drain(dir: &Path, deadline: Instant, send: Sender) -> anyhow::Result<usize> {
         let rows: Vec<(i64, String)> = batch.iter().map(|(id, e)| (*id, e.uuid.clone())).collect();
         let events = batch.into_iter().map(|(_, e)| e).collect();
         let unconfirmed = worker.send(events, deadline)?;
-        // Drop exactly the confirmed rows. A crash before this commits re-sends
-        // them next time under the same UUIDs (deduped server-side).
+        // Drop exactly the confirmed rows. After a crash before this commits, the
+        // next flush sends them again under the same UUIDs, and PostHog drops the
+        // duplicates.
         let confirmed: Vec<i64> = rows
             .iter()
             .filter(|(_, uuid)| !unconfirmed.contains(uuid))
@@ -1049,8 +1058,8 @@ fn drain(dir: &Path, deadline: Instant, send: Sender) -> anyhow::Result<usize> {
             .collect();
         spool.delete(&confirmed)?;
         sent += confirmed.len();
-        // The endpoint answered but kept some events back: stop as a failed
-        // send would, and leave them for the next flush.
+        // The endpoint answered but did not confirm some events: stop as for a
+        // failed send, and leave them for the next flush.
         if !unconfirmed.is_empty() {
             anyhow::bail!(
                 "telemetry endpoint did not confirm {} of {} events; they stay spooled",
@@ -1062,9 +1071,8 @@ fn drain(dir: &Path, deadline: Instant, send: Sender) -> anyhow::Result<usize> {
     Ok(sent)
 }
 
-/// The sender for the configured endpoint ([`endpoint`]). Fails — and nothing
-/// is sent — when [`ENDPOINT_ENV`] is set to something that is not a loopback
-/// URL.
+/// The sender for the configured endpoint ([`endpoint`]). Fails, so nothing is
+/// sent, when [`ENDPOINT_ENV`] is set to something that is not a loopback URL.
 fn production_sender() -> anyhow::Result<Sender> {
     let endpoint = endpoint()?;
     Ok(Box::new(posthog_sender(endpoint.url)))
@@ -1083,9 +1091,9 @@ fn endpoint() -> anyhow::Result<Endpoint> {
     endpoint_from(std::env::var_os(ENDPOINT_ENV).as_deref())
 }
 
-/// [`endpoint`] over an injected [`ENDPOINT_ENV`] value. Set but invalid —
-/// empty, not UTF-8, not a URL, not http(s), not loopback — is an error, never
-/// a fallback to PostHog: whoever set it meant events not to go there.
+/// [`endpoint`] over an injected [`ENDPOINT_ENV`] value. A value that is set but
+/// invalid (empty, not UTF-8, not a URL, not http(s), not loopback) is an error,
+/// never a fallback to PostHog: whoever set it meant events not to go there.
 fn endpoint_from(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<Endpoint> {
     let Some(raw) = raw else {
         return Ok(Endpoint {
@@ -1143,7 +1151,7 @@ fn posthog_sender(
                 .api_key(POSTHOG_API_KEY.to_string())
                 .host(host.as_str())
                 .request_timeout_seconds(10)
-                // We never want PostHog inferring location from the request IP.
+                // PostHog must not infer a location from the request IP.
                 .disable_geoip(true)
                 .build()
                 .map_err(|e| anyhow::anyhow!("building telemetry client options: {e}"))?;
@@ -1153,12 +1161,11 @@ fn posthog_sender(
         let Some((rt, c)) = client.as_ref() else {
             anyhow::bail!("telemetry client unavailable");
         };
-        // `capture_batch_immediate`, not `capture_batch`: the latter is
-        // fire-and-forget (returns `()`, enqueues onto a background transport).
-        // We must not delete the spooled rows until the send is *confirmed*, or
-        // a failed flush silently loses the batch. And an `Ok` is not a
-        // confirmation on its own: capture v1 answers `2xx` with a verdict per
-        // event, so a row is deleted only on its own verdict.
+        // `capture_batch_immediate`, not `capture_batch`: the latter returns `()`
+        // and only enqueues onto a background transport. The spooled rows must
+        // stay until the send is *confirmed*, or a failed flush silently loses
+        // the batch. An `Ok` alone does not confirm: capture v1 answers `2xx`
+        // with a verdict per event, so a row is deleted only on its own verdict.
         let summary = rt
             .block_on(c.capture_batch_immediate(events, false))
             .map_err(|e| anyhow::anyhow!("telemetry batch capture failed: {e}"))?;
@@ -1166,12 +1173,12 @@ fn posthog_sender(
     }
 }
 
-/// The spooled UUIDs a capture did not settle: those PostHog answered `retry`
-/// for — the SDK already spent its own retries on them — and those it left out
-/// of its answer. `ok`/`warning` mean persisted. `drop` is a refusal that
-/// resending cannot change (an invalid event, a quota), so it settles the row
-/// too, rather than resend it on every flush. A verdict this SDK does not know
-/// counts as settled for the same reason.
+/// The spooled UUIDs that must be sent again: those PostHog answered `retry` for
+/// (the SDK has already used its own retries on them), and those missing from
+/// its answer. `ok`/`warning` mean persisted. `drop` is a refusal that sending
+/// again cannot change (an invalid event, a quota). Such a row counts as
+/// confirmed, or every flush would send it again. A verdict this SDK does not
+/// know counts as confirmed for the same reason.
 fn unconfirmed(
     spooled: Vec<String>,
     verdicts: &std::collections::HashMap<uuid::Uuid, posthog_rs::EventResult>,
@@ -1190,7 +1197,7 @@ fn unconfirmed(
 
 /// Partition the args explicitly set on the command line at one match level into
 /// `(flags, positionals)`, using the clap command model to tell options from
-/// positionals. Names only — never the values, which can carry addresses/labels.
+/// positionals. Names only, never the values, which can carry addresses/labels.
 fn split_set_args(m: &ArgMatches, cmd: &clap::Command) -> (Vec<String>, Vec<String>) {
     let positional_ids: std::collections::HashSet<&str> = cmd
         .get_arguments()
@@ -1234,14 +1241,14 @@ struct ReportContext<'a> {
     /// Full subcommand path, e.g. `"run"` or `"inspect deps"` (canonical names
     /// from the clap model).
     command: &'a str,
-    /// Selector shape: `"label_matcher"` (two args — a label + package matcher),
-    /// `"addr"` (one arg — a single address), or `"none"`. Structure only, never
-    /// the actual label/address value.
+    /// Selector shape: `"label_matcher"` (two args: a label + package matcher),
+    /// `"addr"` (one arg: a single address), or `"none"`. Never the actual
+    /// label/address value.
     request_shape: &'a str,
-    /// Names of the options that were explicitly set — derived from the clap
-    /// matches (positional selectors excluded; see `request_shape`), so this
-    /// stays exhaustive for every command without per-command code. Names only;
-    /// never the values (an addr/label could be PII).
+    /// Names of the options that were explicitly set, without the positional
+    /// selectors (see `request_shape`). They come from the clap matches, so this
+    /// covers every command without per-command code. Names only, never the
+    /// values (an addr/label could be PII).
     flags: &'a [String],
     /// Whether the command ultimately succeeded.
     success: bool,
@@ -1261,8 +1268,8 @@ fn try_enqueue(ctx: ReportContext<'_>) -> anyhow::Result<Spool> {
     let plugins = PLUGINS.get().cloned().unwrap_or_default();
 
     let dir = config_dir()?;
-    // Read-only: the startup warmer (see `prewarm`) does the git/API work off the
-    // hot path, so the exit path never blocks. Absent on a cold cache; lands next.
+    // Read-only: the startup thread (see `prewarm`) does the git/API work, so the
+    // exit path never blocks. Absent while the cache is still empty.
     let fingerprint = repo::cached(&dir);
     let props = build_props(&ctx, &stats, plugins, fingerprint.as_deref());
 
@@ -1278,8 +1285,8 @@ fn try_enqueue(ctx: ReportContext<'_>) -> anyhow::Result<Spool> {
     Ok(spool)
 }
 
-/// Assemble the event property bag. `$os` / `$os_version` are intentionally
-/// absent — posthog-rs stamps them (via `os_info`) on the capture path.
+/// Build the event's properties. `$os` / `$os_version` are absent, because
+/// posthog-rs adds them (via `os_info`) on the capture path.
 fn build_props(
     ctx: &ReportContext<'_>,
     stats: &TelemetrySnapshot,
@@ -1290,16 +1297,15 @@ fn build_props(
     let mut put = |k: &str, v: serde_json::Value| drop(props.insert(k.to_string(), v));
     // Personless: never create/update a person profile for this distinct_id.
     put("$process_person_profile", false.into());
-    // A fresh id per invocation, distinct from the install id — lets one event
+    // A fresh id per invocation, distinct from the install id. It lets one event
     // be correlated/deduped without identifying the machine.
     put("run_id", uuid::Uuid::new_v4().to_string().into());
-    // Environment — coarse and non-identifying. `$os` / `$os_version` are
-    // stamped by posthog-rs itself (via os_info) on the capture path, so we
-    // only add arch here.
+    // Environment, coarse and non-identifying. The os is not here: posthog-rs
+    // adds it.
     put("arch", std::env::consts::ARCH.into());
     put("version", hcore::version::current().into());
-    // Semver segments, broken out for filtering/grouping in PostHog. Absent when
-    // the version doesn't parse (rather than reporting junk).
+    // Semver segments, separate for filtering/grouping in PostHog. Absent when
+    // the version does not parse.
     if let Some(v) = hcore::version::parse(hcore::version::current()) {
         put("version_major", v.major.into());
         put("version_minor", v.minor.into());
@@ -1333,8 +1339,8 @@ fn build_props(
     if let Some(interactive) = stats.interactive {
         put("interactive", interactive.into());
     }
-    // Query selector shape — per-node counts of the parsed matcher tree from the
-    // real query parser, never the expression text. Absent when no `--expr` ran.
+    // Query selector shape: per-node counts of the matcher tree that the query
+    // parser built, never the expression text. Absent when no `--expr` ran.
     if let Some(q) = stats.query_expr {
         put("query_expr_addr", q.addr.into());
         put("query_expr_label", q.label.into());
@@ -1345,9 +1351,9 @@ fn build_props(
         put("query_expr_or", q.or.into());
         put("query_expr_not", q.not.into());
     }
-    // Number of config profiles layered via `HEPH_PROFILES` (count only — names
-    // can be project-specific). Comma-separated, empty entries dropped, matching
-    // the config loader.
+    // Number of config profiles that `HEPH_PROFILES` names. Only the count,
+    // because names can be project-specific. Comma-separated, empty entries
+    // dropped, as in the config loader.
     let profile_count = std::env::var("HEPH_PROFILES")
         .ok()
         .map(|v| v.split(',').filter(|s| !s.trim().is_empty()).count())
@@ -1355,9 +1361,10 @@ fn build_props(
     put("config_profile_count", profile_count.into());
     // Aggregate run counters.
     put("result_targets", stats.targets.into());
-    // Tier events, not targets — deprecated for hit rates: a target that misses
-    // locally and hits a remote is one local miss here. Kept under their names
-    // for existing dashboards; the `target_*` counters below are per target.
+    // These count events of the local cache, not targets. Do not compute a hit
+    // rate from them: a target that misses locally and hits a remote is one local
+    // miss here. They keep their names for existing dashboards. The `target_*`
+    // counters below are per target.
     put("local_cache_hits", stats.local_cache_hits.into());
     put("local_cache_misses", stats.local_cache_misses.into());
     // Per-target outcomes, the same fold as the TUI and the GHA report:
@@ -1366,33 +1373,32 @@ fn build_props(
     put("target_remote_hits", stats.target_remote_hits.into());
     put("target_misses", stats.target_misses.into());
     put("executes", stats.executes.into());
-    // Hit outcomes taken back and rebuilt — a cache promising bytes it could
-    // not produce. Once per addr per request, a subset of `target_misses`.
-    // That meaning is new (older binaries counted per rebuilding caller), so
-    // values are not comparable across that version boundary.
-    // Only sent when it happened, so the common 0 costs nothing on the wire.
+    // Cache hits that were rebuilt, because the cache could not produce the
+    // bytes. Counted once per addr per request, a subset of `target_misses`.
+    // Older binaries count once per rebuilding caller, so do not compare their
+    // values with these. Sent only when it happened, to keep the event small.
     if stats.cache_hits_rebuilt > 0 {
         put("cache_hits_rebuilt", stats.cache_hits_rebuilt.into());
     }
-    // Approx p99 execute wall time — only when something actually executed.
+    // Approximate p99 execute wall time, only when something executed.
     if stats.executes > 0 {
         put("p99_execute_ms", stats.p99_execute_ms.into());
     }
     put("artifact_count", stats.artifacts.into());
     put("total_artifact_size_bytes", stats.artifact_bytes.into());
-    // Size distribution — only present when at least one artifact had a known
+    // Size distribution, present only when at least one artifact had a known
     // size, so max/p99 are never a misleading 0.
     if stats.sized_artifacts > 0 {
         put("max_artifact_size_bytes", stats.max_artifact_bytes.into());
         put("p99_artifact_size_bytes", stats.p99_artifact_bytes.into());
     }
-    // Whole-graph (`//...`) query size — only present when one actually ran, so
-    // the attr is absent rather than a misleading 0 on every other invocation.
+    // Whole-graph (`//...`) query size, present only when such a query ran. A 0
+    // on every other invocation would be misleading.
     if stats.graph_size > 0 {
         put("graph_size", stats.graph_size.into());
     }
-    // Remote (shared) cache tier events this run — not targets, deprecated for
-    // hit rates (a remote miss follows a local miss for the same target).
+    // Events of the remote (shared) cache this run, not targets. Do not compute a
+    // hit rate from them: a remote miss follows a local miss for the same target.
     put("remote_cache_hits", stats.remote_cache_hits.into());
     put("remote_cache_misses", stats.remote_cache_misses.into());
     put("remote_cache_writes", stats.remote_cache_writes.into());
@@ -1411,7 +1417,7 @@ fn build_props(
     put("providers", plugins.providers.into());
     put("drivers", plugins.drivers.into());
     // Remote (shared) cache shape: how many are configured and which backend
-    // kinds they use (scheme only — never URIs).
+    // kinds they use (scheme only, never URIs).
     put("remote_cache_count", plugins.remote_cache_count.into());
     put(
         "remote_cache_backends",
@@ -1422,12 +1428,11 @@ fn build_props(
 }
 
 /// Flush the spool synchronously, blocking until sent (or failed). Used on CI,
-/// where the runner — and its spool — is ephemeral: a detached flusher would be
-/// killed with the job and a deferred one would never happen, so the exit pays
-/// the full POST to get the data out at all. Waits for the flusher lock rather
-/// than skipping, so a concurrent heph on the same runner cannot leave this
-/// run's event behind — but lock wait and sends together stop at
-/// [`CI_FLUSH_BUDGET`].
+/// where the runner and its spool are ephemeral: a detached flusher would be
+/// killed with the job, and there is no later run to flush. Waits for the
+/// flusher lock rather than skipping, so a concurrent heph on the same runner
+/// cannot leave this run's event unsent. The lock wait and the sends together
+/// stop at [`CI_FLUSH_BUDGET`].
 fn flush_blocking() {
     let deadline = Instant::now() + CI_FLUSH_BUDGET;
     let outcome = config_dir().and_then(|dir| {
@@ -1600,8 +1605,8 @@ fn status_from(
     })
 }
 
-/// Turn a spooled row back into a PostHog event, stamped with its original
-/// capture time and stable UUID.
+/// Turn a spooled row back into a PostHog event, with its original capture time
+/// and stable UUID.
 fn rebuild_event(row: SpooledEvent) -> anyhow::Result<Event> {
     let mut event = Event::new(row.event.as_str(), row.distinct_id.as_str());
     let uuid = uuid::Uuid::parse_str(&row.uuid)
@@ -1638,8 +1643,8 @@ mod tests {
 
     #[test]
     fn env_kill_switch_skips_the_config_read() {
-        // Set, the switch decides alone: the config (a `.hephconfig` parse in
-        // the binary) is never read.
+        // When the switch is set, it decides alone: the config (a `.hephconfig`
+        // parse in the binary) is never read.
         assert!(!enabled_with(true, || panic!(
             "config read under the kill switch"
         )));
@@ -1710,12 +1715,12 @@ mod tests {
         // The `ci` prop is the invocation's one CI decision, not a fresh env read.
         assert_eq!(props.get("ci").and_then(|v| v.as_bool()), Some(true));
 
-        // posthog-rs stamps `$os` / `$os_version` itself, so build_props must
-        // not carry an `os` of its own (nor the `$`-prefixed keys).
+        // posthog-rs adds `$os` / `$os_version` itself, so build_props must not
+        // carry an `os` of its own (nor the `$`-prefixed keys).
         assert!(!props.contains_key("os"), "os must be left to posthog-rs");
         assert!(!props.contains_key("$os"));
         assert!(!props.contains_key("$os_version"));
-        // arch is ours to report and stays.
+        // posthog-rs does not report the arch, so heph does.
         assert_eq!(
             props.get("arch").and_then(|v| v.as_str()),
             Some(std::env::consts::ARCH)
@@ -1741,7 +1746,7 @@ mod tests {
             .try_get_matches_from(["run", "//pkg:target", "--force"])
             .expect("parse");
         let (flags, positionals) = split_set_args(&m, &cmd);
-        // The positional selector must NOT bleed into `flags` — that was the bug.
+        // The positional selector must not appear in `flags`.
         assert_eq!(flags, vec!["force".to_string()]);
         assert_eq!(positionals, vec!["arg1".to_string()]);
     }
@@ -1869,8 +1874,8 @@ mod tests {
         uuid::Uuid::parse_str(&id).expect("uuid");
     }
 
-    /// Live end-to-end flush against PostHog EU. Network — excluded from normal
-    /// runs; exercise manually with `cargo test telemetry -- --ignored`.
+    /// Live end-to-end flush against PostHog EU. It needs the network, so normal
+    /// runs exclude it. Run it by hand with `cargo test telemetry -- --ignored`.
     #[test]
     #[ignore = "live network test — run manually"]
     fn flush_live_drains_spool() {
@@ -2008,9 +2013,9 @@ mod flush_tests {
         assert!(flush_due(state(FLUSH_AT_EVENTS, 0, None), NOW));
     }
 
-    /// A flusher spawned less than the retry interval ago holds the next one
-    /// off — an offline machine spawns one per minute, not one per command —
-    /// and a spawn stamp from the future (clock stepped back) does not.
+    /// A flusher spawned less than the retry interval ago delays the next one, so
+    /// an offline machine spawns one per minute, not one per command. A last
+    /// spawn recorded in the future (the clock was set back) does not delay it.
     #[test]
     fn a_recent_spawn_holds_off_the_next() {
         let retry = i64::try_from(FLUSH_RETRY_INTERVAL.as_millis()).expect("ms");
@@ -2030,7 +2035,7 @@ mod flush_tests {
     }
 
     /// The window both spawn gates (a due flush, an opt-out hand-off) share:
-    /// half-open `[last, last + retry)`, and a future stamp never holds off.
+    /// half-open `[last, last + retry)`, and a time in the future never delays.
     #[test]
     fn spawned_recently_window_boundaries() {
         let retry = i64::try_from(FLUSH_RETRY_INTERVAL.as_millis()).expect("ms");
@@ -2059,7 +2064,7 @@ mod flush_tests {
         assert!(claim_flush(&other, later).expect("after the interval"));
     }
 
-    /// A due check on a fresh spool claims nothing and writes no spawn stamp.
+    /// A due check on a fresh spool claims nothing and records no spawn time.
     #[test]
     fn a_flush_that_is_not_due_claims_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2180,8 +2185,8 @@ mod flush_tests {
         assert_eq!(remaining(dir.path()).len(), 1);
     }
 
-    /// `run_flush` in [`LockMode::Try`], retried while the lock is transiently
-    /// held by a forked-but-not-yet-exec'd child of a sibling test.
+    /// `run_flush` in [`LockMode::Try`], retried while a child of a sibling test
+    /// holds the lock for the short time between its fork and its exec.
     fn flush_when_free(dir: &Path) -> FlushOutcome {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -2193,9 +2198,9 @@ mod flush_tests {
         }
     }
 
-    /// The whole spool goes out in batches, each row exactly once, and rows a
-    /// command appends while a batch is in flight are not deleted with it —
-    /// they go out in a later batch.
+    /// The whole spool goes out in batches, each row exactly once. Rows that a
+    /// command appends while a batch is in flight are not deleted with it: they
+    /// go out in a later batch.
     #[test]
     fn a_flush_sends_every_row_exactly_once_including_ones_appended_mid_send() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2263,8 +2268,8 @@ mod flush_tests {
     }
 
     /// The flusher dies right after PostHog accepted a batch, before deleting
-    /// it — the one window no protocol closes. Nothing is lost, and the resend
-    /// carries the very same UUIDs, which is what PostHog dedupes on.
+    /// it. No protocol can prevent this case. Nothing is lost, and the second
+    /// send carries the same UUIDs, by which PostHog drops duplicates.
     #[test]
     fn a_crash_between_send_and_delete_resends_the_same_uuids() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2418,9 +2423,9 @@ mod flush_tests {
         (url, rx)
     }
 
-    /// Opted out, the flusher sends what was spooled — through the real
-    /// PostHog client, to a loopback sink — then deletes the spool, and
-    /// records nothing (that would recreate it).
+    /// Opted out, the flusher sends what was spooled, then deletes the spool, and
+    /// records nothing (that would recreate it). The test uses the real PostHog
+    /// client, with a loopback sink.
     #[test]
     fn an_opted_out_flusher_sends_the_spool_to_the_sink_then_deletes_it() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2452,9 +2457,9 @@ mod flush_tests {
 
     /// Capture v1 answers `200` with a verdict per event, so a `200` alone
     /// confirms nothing. Persisted (`ok`, `warning`) and refused (`drop`) rows
-    /// are settled and deleted; a `retry` the SDK could not get through, and an
-    /// event the answer left out, stay spooled for the next flush — which
-    /// stops here, as a failed send does.
+    /// are deleted. An event still answered `retry` after the SDK's own retries,
+    /// and an event missing from the answer, stay spooled for the next flush.
+    /// This flush then stops, as it does for a failed send.
     #[test]
     fn a_flush_deletes_only_the_events_capture_settled() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2499,14 +2504,14 @@ mod flush_tests {
     }
 
     /// Opted out with the sink unreachable: the one send fails, and the spool
-    /// is deleted anyway — no retry, nothing left on disk.
+    /// is deleted anyway. There is no retry, and nothing is left on disk.
     #[test]
     fn an_opted_out_flusher_deletes_the_spool_when_the_sink_is_unreachable() {
         let dir = tempfile::tempdir().expect("tempdir");
         spool_in(dir.path())
             .enqueue(&ev_sendable(0))
             .expect("enqueue");
-        // Discard: nothing listens there, so the connect fails at once.
+        // Port 9 (discard): nothing listens there, so the connect fails at once.
         let err = run_flusher(
             true,
             || Ok(dir.path().to_path_buf()),
@@ -2545,8 +2550,8 @@ mod flush_tests {
         assert_spool_gone(dir.path());
     }
 
-    /// With no spool on disk — the steady state once opted out — the final
-    /// flush builds no sender and creates nothing, not even the lock file.
+    /// With no spool on disk (the normal state once opted out), the final flush
+    /// builds no sender and creates nothing, not even the lock file.
     #[test]
     fn an_opted_out_flusher_with_no_spool_creates_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2561,10 +2566,12 @@ mod flush_tests {
         assert_eq!(std::fs::read_dir(dir.path()).expect("ls").count(), 0);
     }
 
-    /// The opted-out command's side: no spool is one stat and creates
-    /// nothing; an empty one is deleted without a flusher; one with events
-    /// spawns exactly one opt-out flusher (a second command finds it pending);
-    /// on CI it is flushed inline and deleted.
+    /// What an opted-out command does with the spool:
+    /// - no spool: one stat, and nothing is created;
+    /// - an empty spool: deleted without a flusher;
+    /// - a spool with events: exactly one opt-out flusher is spawned, and a
+    ///   second command finds it pending;
+    /// - on CI: flushed inline and deleted.
     #[test]
     fn an_opted_out_command_hands_the_spool_off_once() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2598,7 +2605,7 @@ mod flush_tests {
         let second =
             hand_off_opt_out(dir.path(), false, NOW + 1, no_spawn, no_sender).expect("second");
         assert_eq!(second, OptOutHandOff::Pending);
-        // The spawned flusher owns the spool now; nothing deleted it yet.
+        // The spawned flusher deletes the spool, not the command.
         assert_eq!(remaining(dir.path()).len(), 1);
 
         let sent = Arc::new(Mutex::new(0));
@@ -2728,8 +2735,8 @@ mod flush_tests {
         }
     }
 
-    /// `next_flush_due` names exactly the moment `flush_due` turns true, for
-    /// each reason a flush can be held off.
+    /// `next_flush_due` returns exactly the time at which `flush_due` becomes
+    /// true, for each reason that can delay a flush.
     #[test]
     fn next_flush_due_is_when_flush_due_turns_true() {
         let retry = millis(FLUSH_RETRY_INTERVAL);
@@ -2738,9 +2745,10 @@ mod flush_tests {
             state(1, MIN, None),
             // A full batch: due already.
             state(FLUSH_AT_EVENTS, 0, None),
-            // Due by age but a flusher was just spawned: the retry floor.
+            // Due by age, but a flusher was just spawned: due after the retry
+            // interval.
             state(1, 10 * MIN, Some(10_000)),
-            // Both held: the later of the two.
+            // Too young, and a flusher was just spawned: the later of the two.
             state(1, 4 * MIN, Some(30_000)),
         ];
         for s in cases {
@@ -2760,7 +2768,7 @@ mod flush_tests {
             next_flush_due(state(1, 10 * MIN, Some(10_000)), NOW),
             Some(NOW - 10_000 + retry)
         );
-        // A spawn stamp from the future is ignored, as `flush_due` ignores it.
+        // A last spawn in the future is ignored, as `flush_due` ignores it.
         assert_eq!(
             next_flush_due(state(FLUSH_AT_EVENTS, 0, Some(-10 * MIN)), NOW),
             Some(NOW)
@@ -2847,8 +2855,9 @@ mod flush_tests {
         );
     }
 
-    /// Disabled, status says by what (both switches can be), reports the
-    /// flush mode as off, and — with no spool on disk — creates none.
+    /// When telemetry is disabled, status names each switch that disables it
+    /// (both can), and reports the flush mode as off. With no spool on disk, it
+    /// creates none.
     #[test]
     fn status_reports_every_opt_out_and_creates_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2993,10 +3002,10 @@ mod flush_tests {
         println!("\nflusher={} ", flusher.id());
     }
 
-    /// The flusher hand-off: `spawn_detached` returns while the child is
-    /// still running, and the child runs in a session of its own (so the
-    /// terminal's SIGHUP and a Ctrl-C to heph's process group miss it) with
-    /// cwd `/` (so it pins no workspace).
+    /// `spawn_detached` returns while the child is still running. The child runs
+    /// in a session of its own, so the terminal's SIGHUP and a Ctrl-C to heph's
+    /// process group do not reach it. Its cwd is `/`, so it does not keep the
+    /// workspace in use.
     #[test]
     fn spawn_detached_does_not_wait_and_detaches_the_child() {
         let dir = tempfile::tempdir().expect("tempdir");

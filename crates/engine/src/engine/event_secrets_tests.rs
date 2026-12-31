@@ -1,7 +1,7 @@
-//! A text of a failure is blanked of every secret that heph knows, and not only of those of the
-//! target it is about. `crates/e2e/tests/e2e/event_secrets.rs` has the same for a whole run.
+//! heph blanks every secret that it knows in the text of a failure, not only the secrets of the
+//! target that failed. `crates/e2e/tests/e2e/event_secrets.rs` tests the same for a whole run.
 //!
-//! The process's table of secrets is every test's, so each has a secret of its own.
+//! All tests share the process's table of secrets, so each test has a secret of its own.
 
 use crate::engine::event::ErrorDetail;
 use crate::engine::request_state::RequestState;
@@ -27,7 +27,7 @@ fn all_of(record: &FailureRecord) -> String {
     serde_json::to_string(record).expect("a record")
 }
 
-/// `//p:b` was handed nothing, and quotes what `//p:a` was handed and wrote down.
+/// `//p:b` got no secret, but its failure quotes the secret that `//p:a` got and wrote to a file.
 #[test]
 fn a_failure_quotes_no_secret_of_another_target() {
     const SECRET: &str = "secret-of-another-target";
@@ -42,7 +42,7 @@ fn a_failure_quotes_no_secret_of_another_target() {
     assert!(text.contains("bad line [redacted] of a file"), "{text}");
 }
 
-/// No target of the request was handed it: a provider read it by itself, or it is a cache's.
+/// No target of the request got the secret: a provider read it by itself, or it belongs to a cache.
 #[test]
 fn a_skipped_listing_quotes_no_secret_of_the_process() {
     const SECRET: &str = "secret-of-the-process";
@@ -50,7 +50,8 @@ fn a_skipped_listing_quotes_no_secret_of_the_process() {
     let why = anyhow::anyhow!("listing https://user:{SECRET}@host/x");
     let (before, _) = gap_record(&rs, None, &why);
     assert!(all_of(&before).contains(SECRET), "heph does not know it");
-    // Known once the request has blanked a text already: it does not keep what it knew then.
+    // heph learns the secret after the request has already blanked a text. The request must not keep
+    // using the secrets it knew then.
     add_log_redaction("event-secrets-listing", [SECRET]);
     let (record, own) = gap_record(&rs, None, &why);
     assert!(own);
@@ -62,14 +63,14 @@ fn a_skipped_listing_quotes_no_secret_of_the_process() {
     );
 }
 
-/// An HTTP client quotes the request that was refused: its header has the secret in base64, behind a
-/// user, and its URL has it percent-encoded.
+/// An HTTP client quotes the request that was refused. The header has the secret in base64, after a
+/// user name, and the URL has it percent-encoded.
 #[test]
 fn a_failure_quotes_no_secret_in_a_header_or_a_url() {
     const SECRET: &str = "secret/of/a/header";
     let (_dir, rs) = request();
     add_log_redaction("event-secrets-header", [SECRET]);
-    // `me:` and the secret, whose last byte is a whole character group.
+    // `me:` and the secret in base64. The secret ends on a whole group of 4 characters.
     let header = "Basic bWU6c2VjcmV0L29mL2EvaGVhZGVy";
     let why = anyhow::anyhow!("GET /?t=secret%2fof%2fa%2fheader with {header}, refused");
     let (record, _) = gap_record(&rs, None, &why);
@@ -79,9 +80,9 @@ fn a_failure_quotes_no_secret_in_a_header_or_a_url() {
     assert_eq!(rs.data.scrub_event_text(&format!("{why:#}")), blanked);
 }
 
-/// The secret of a run's own listener is a value that only the request knows. It leaves in the same forms
-/// as one that the process knows, from an event, a record and what is scrubbed for its target alone, and
-/// so does one that replaces another.
+/// Only the request knows the secret of a run's own listener. It is blanked in the same forms as a secret
+/// that the process knows: in an event, in a record, and in a text that is scrubbed for its target alone.
+/// The same holds for a secret that replaces another.
 #[test]
 fn a_secret_that_only_the_request_knows_leaves_in_every_form() {
     const FIRST: &str = "secret/of/a/listen";
@@ -113,8 +114,8 @@ fn a_secret_that_only_the_request_knows_leaves_in_every_form() {
     );
 }
 
-/// A secret of the request can begin like a longer one of the process. Blanked one after the other, the
-/// rest of the longer one would stay.
+/// A longer secret of the process can begin with a secret of the request. If the shorter one were blanked
+/// first, the rest of the longer one would stay.
 #[test]
 fn the_longest_secret_goes_first_whoever_knows_it() {
     const SHORT: &str = "secret-that-begins";
@@ -126,7 +127,8 @@ fn the_longest_secret_goes_first_whoever_knows_it() {
     assert_eq!(text, "[redacted], [redacted]");
 }
 
-/// A driver's own words for how its process ended. The words that heph has for an exit stay.
+/// Secrets are blanked in a driver's own words for how its process ended. The words that heph itself uses
+/// for an exit stay.
 #[test]
 fn how_a_process_ended_says_no_secret() {
     const SECRET: &str = "secret-of-an-exit-text";

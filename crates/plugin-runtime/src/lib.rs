@@ -1,12 +1,13 @@
-//! heph's side of a connection to a plugin: what heph does for one that it
-//! loaded, and what a plugin and heph's engine know of each other, which is a
-//! plugin's parts ([`parts`]) and the hosts that run plugins ([`host`]). The
-//! engine is not needed to write either.
+//! heph's side of a connection to a plugin: what heph does for a plugin that it
+//! loaded. It also has the types that a plugin and heph's engine share: a
+//! plugin's parts ([`parts`]) and the hosts that run plugins ([`host`]). Code
+//! that implements either does not need the engine.
 //!
-//! Some of its state is the process's and may exist once only: the table of
-//! secrets cut from plugin log lines ([`logs`]) is filled by the engine and read
-//! by whatever forwards a plugin's lines. A second copy would stay empty and
-//! print credentials (`tests/root/plugin_log_table_gate.rs`).
+//! Some of the state here belongs to the process, which must have only one copy
+//! of this crate. The engine fills the table of secrets that are cut from plugin
+//! log lines ([`logs`]), and the code that forwards a plugin's lines reads it. A
+//! second copy of the table would stay empty, and credentials would be printed
+//! (`tests/root/plugin_log_table_gate.rs`).
 
 pub mod adapter;
 mod artifact;

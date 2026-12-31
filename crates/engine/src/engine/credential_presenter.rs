@@ -1,19 +1,20 @@
 //! Credential presenters plugins register, and the host's half of a
 //! presentation.
 //!
-//! A presenter is pure (D25): it renders values — environment, file bytes,
-//! shim names, sections of a per-consumer document — and writes nothing. The
-//! host checks every name it rendered against the declaration it gave at
-//! registration (D20), and only then writes: files at `0600` into the
-//! credential's presentation directory (or the declaration's `subdir`), helper
-//! shims into the host-owned `bin` directory beside them. Every call into a
-//! presenter runs behind [`guarded_async`] ([`guarded`] for its declaration),
-//! so a panicking presenter fails one presentation, naming itself, rather
-//! than the process.
+//! A presenter is pure: it renders values and writes nothing. The values are
+//! environment, file bytes, shim names and sections of a per-consumer
+//! document. The host checks every name it rendered against the declaration it
+//! gave at registration, and only then writes. Files go at `0600` into the
+//! credential's presentation directory (or the declaration's `subdir`), and
+//! helper shims into the host-owned `bin` directory beside them.
 //!
-//! Nothing here names a presenter, a wire format or a vendor: the registry is
-//! keyed by component (`<plugin>.<local>`, like drivers), and which presenters
-//! a presentation calls is the declaration's business.
+//! Every call into a presenter runs behind [`guarded_async`] ([`guarded`] for
+//! its declaration). So a presenter that panics fails one presentation, with
+//! an error that names the presenter, and not the process.
+//!
+//! Nothing here names a presenter, a wire format or a vendor. The registry is
+//! keyed by component (`<plugin>.<local>`, like drivers), and the declaration
+//! says which presenters a presentation calls.
 
 use crate::engine::credential_store::write_private_file;
 use crate::engine::plugin_claims::{Claimant, Origin, ReservedClaim};
@@ -77,9 +78,9 @@ impl std::fmt::Display for UnknownPresenter {
 impl std::error::Error for UnknownPresenter {}
 
 /// A presentation calls a presenter whose plugin the workspace does not
-/// configure (D7): refused before anything is acquired, naming the plugin
+/// configure. It is refused before anything is acquired, naming the plugin
 /// entry to add. The plugin is the component's prefix, so the engine names it
-/// without knowing any.
+/// without knowing any plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresenterPluginMissing {
     /// The credential whose presentation calls it.
@@ -125,8 +126,9 @@ pub struct PresentedCall {
     pub sections: Vec<hplugin::credential::ConfigSection>,
 }
 
-/// What of one presenter call is rewritten when its material is refreshed
-/// (R-I2): what [`RegisteredPresenter::qualify`] found.
+/// The outputs of one presenter call that depend on its material, as
+/// [`RegisteredPresenter::qualify`] found them. A refresh rewrites the files
+/// and the sections.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Qualified {
     /// The files, by name, whose bytes depend on the material.
@@ -134,13 +136,13 @@ pub struct Qualified {
     /// Whether its sections of the consumer's merged documents do.
     pub sections: bool,
     /// The environment variables, by name, whose values do: a snapshot
-    /// nothing rewrites (R-I9). Only filled when the caller asks.
+    /// nothing rewrites. Only filled when the caller asks.
     pub env: std::collections::BTreeSet<String>,
 }
 
 impl Qualified {
-    /// Nothing the run's files hold moves with its material: nothing to
-    /// keep for a rewrite. The environment is not counted, since nothing
+    /// Nothing in the run's files depends on its material, so there is nothing
+    /// to keep for a rewrite. The environment is not counted, since nothing
     /// rewrites it.
     pub fn is_empty(&self) -> bool {
         self.files.is_empty() && !self.sections
@@ -153,10 +155,11 @@ thread_local! {
     pub(crate) static DUMMY_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The two dummy materials qualification renders with (R-I2): the same
-/// field names, files and kind as `material`, each field value replaced by a
-/// marker distinct per field and per dummy, and two distinct expiries. Only
-/// for material that has an expiry: the caller checks that first.
+/// The two dummy materials that [`RegisteredPresenter::qualify`] renders with.
+/// They have the same field names, files and kind as `material`, and two
+/// distinct expiries. A marker, distinct per field and per dummy, replaces each
+/// field value. Only for material that has an expiry: the caller checks that
+/// first.
 pub fn dummy_materials(material: &Material) -> [Material; 2] {
     let dummy = |which: char, expires_at: Option<u64>| Material {
         fields: material
@@ -188,8 +191,8 @@ impl RegisteredPresenter {
         &self.decl
     }
 
-    /// The material fields one presentation with `config` reads (I14):
-    /// guarded `requires`.
+    /// The material fields one presentation with `config` reads: guarded
+    /// `requires`.
     pub async fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
         guarded_async(&self.component, || self.presenter.requires(config)).await
     }
@@ -201,8 +204,8 @@ impl RegisteredPresenter {
     }
 
     /// Render one credential's presentation without writing anything:
-    /// guarded `present`, then [`check_presented`] against `res` (D25, R-D3).
-    /// The host does no IO in it, so qualification can call it with dummy
+    /// guarded `present`, then [`check_presented`] against `res`. The host does
+    /// no IO in it, so [`qualify`](Self::qualify) can call it with dummy
     /// material.
     pub async fn render(
         &self,
@@ -317,16 +320,16 @@ impl RegisteredPresenter {
         Ok(merged)
     }
 
-    /// Which of one call's outputs move with its material (R-I2): `req`
-    /// rendered again with each of `dummies` in place of its material. A
-    /// file qualifies when its bytes differ between the two, the sections
-    /// when they differ; with `env`, an environment variable when its values
-    /// differ. A dummy render that fails qualifies everything the real
-    /// render (`rendered`) produced. The host does no IO in it.
+    /// Which of one call's outputs depend on its material. It renders `req`
+    /// again with each of `dummies` in place of the material. An output
+    /// qualifies when it differs between the two renders: a file by its bytes,
+    /// the sections as a whole and, with `env`, an environment variable by its
+    /// value. A dummy render that fails qualifies everything the real render
+    /// (`rendered`) produced. The host does no IO in it.
     ///
-    /// Renders nothing when there is nothing to compare: a call that
-    /// rendered no file and no section, and whose environment is not asked
-    /// for (an env-only presentation, the common case).
+    /// Renders nothing when there is nothing to compare: the call rendered no
+    /// file and no section, and the caller does not ask for the environment.
+    /// That is the common case, a presentation of environment variables only.
     pub async fn qualify(
         &self,
         res: &Reservations,
@@ -469,18 +472,21 @@ impl PreparedPresenters {
 }
 
 impl PresenterRegistry {
-    /// Name and check one plugin's presenters without registering any: each
-    /// becomes `<plugin>.<local>` via `resolve`, its declaration is read once,
-    /// a name taken twice (in this plugin or already registered) is refused,
-    /// its reservations are added to the registry's, and every declaration —
-    /// the registered ones included — is checked against the result, so the
-    /// outcome does not depend on the order plugins register in. `decl` is
-    /// what the plugin declares as a whole, presenters or not
+    /// Name and check one plugin's presenters without registering any. Each
+    /// becomes `<plugin>.<local>` via `resolve`, and its declaration is read
+    /// once. A name taken twice (in this plugin or already registered) is
+    /// refused.
+    ///
+    /// The plugin's reservations are added to the registry's. Every
+    /// declaration, the registered ones included, is checked against the
+    /// result, so the outcome does not depend on the order plugins register in.
+    /// `decl` is what the plugin declares as a whole, presenters or not
     /// ([`PluginCredentialDecl`]): its CI detectors join the reservations.
     ///
-    /// A loaded plugin is refused for a variable, a file name or a material kind
-    /// that is heph's ([`ReservedClaim`]), and builtins and loaded plugins are each checked
-    /// among themselves: where the two clash, the loaded plugin's claim holds.
+    /// A loaded plugin is refused for a variable, a file name or a material
+    /// kind that is heph's ([`ReservedClaim`]). Builtins and loaded plugins are
+    /// each checked among themselves: where the two clash, the loaded plugin's
+    /// claim holds.
     pub(crate) fn prepare<'a>(
         &self,
         by: impl Into<Claimant<'a>>,
@@ -642,8 +648,8 @@ impl crate::engine::Engine {
     }
 }
 
-/// `0700`: a helper shim is run by name, so it must be executable, and it
-/// is no one else's.
+/// `0700`: a helper shim is run by name, so it must be executable, and only
+/// its owner may use it.
 fn make_executable(path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
@@ -741,8 +747,8 @@ mod tests {
         }
     }
 
-    /// The names that heph's builtins had from the start are refused as well, in
-    /// every place that takes a name, and a builtin has them.
+    /// A loaded plugin is also refused the reserved names of heph's builtins,
+    /// in every place that takes a name. A builtin may claim them.
     #[test]
     fn a_loaded_plugin_may_not_claim_a_name_its_builtins_have() {
         let none = PresenterDecl::default;
@@ -817,8 +823,8 @@ mod tests {
         register(&mut reg, "y", &sets("NETRC")).expect("shared");
     }
 
-    /// A kind that a later heph defines is a loaded plugin's that defines it
-    /// too, in either order.
+    /// When a later heph defines a kind that a loaded plugin also defines, the
+    /// kind stays the plugin's, in either order.
     #[test]
     fn a_loaded_plugins_kind_holds_against_a_builtins() {
         let pair = |field: &str| PresenterDecl {
@@ -833,7 +839,7 @@ mod tests {
                 register(&mut reg, *by, decl).expect("both register");
             }
             assert_eq!(reg.kinds(), loaded.1.kinds);
-            // It has an owner now, against the next plugin too.
+            // The kind has an owner, so the next plugin is refused.
             register(&mut reg, "y", &pair("another")).expect_err("x's");
         }
     }
@@ -921,11 +927,10 @@ mod tests {
         reg.insert(prepared)
     }
 
-    /// G8: a plugin with no presenter declares CI detectors and
-    /// identity-token providers. Each detector is `<plugin>.<local>`, so two
-    /// plugins' same local name register side by side in either order; a
-    /// plugin declaring one name twice is refused and leaves the registry as
-    /// it was.
+    /// A plugin with no presenter declares CI detectors and identity-token
+    /// providers. Each detector is `<plugin>.<local>`, so two plugins may use
+    /// the same local name, in either order. A plugin that declares one name
+    /// twice is refused and leaves the registry as it was.
     #[test]
     fn a_plugin_declares_ci_detectors_without_a_presenter() {
         let a = PluginCredentialDecl {
@@ -969,8 +974,9 @@ mod tests {
         );
         assert_eq!(reg.reservations(), &before, "unchanged");
 
-        // The providers ride along for the function registry, presenters or
-        // not; detectors join the reservations beside a presenter's.
+        // `prepare` returns the providers for the function registry, with or
+        // without presenters. Detectors join the reservations beside a
+        // presenter's.
         let reg = PresenterRegistry::default();
         let prepared = reg
             .prepare("a", Vec::new(), a.clone(), |_| anyhow::bail!("nothing"))
@@ -990,9 +996,9 @@ mod tests {
         assert_eq!(reg.reservations().ci_detectors().len(), 1);
     }
 
-    /// G4/G5: a clash is refused whichever plugin registers first, naming
-    /// both components and what they contest, and a refused prepare leaves
-    /// the registry as it was.
+    /// A clash is refused whichever plugin registers first, naming both
+    /// components and what they both claim. A refused prepare leaves the
+    /// registry as it was.
     #[test]
     fn a_clash_is_refused_in_either_registration_order() {
         let clashes: [(&str, PresenterDecl, PresenterDecl, &str); 2] = [

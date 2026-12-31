@@ -1,10 +1,11 @@
-//! A run with no credentials pays nothing for refresh ahead (R-I14):
+//! A run with no credentials pays nothing for refresh ahead:
 //! `CredentialTeardown::none` and an arm with no qualifying file allocate
-//! nothing. Nor does the walk for references over a spec that has none, nor
-//! the search of an event's error for secrets while heph knows none.
+//! nothing. The walk for references allocates nothing over a spec that has
+//! none. The search of an event's error for secrets allocates nothing while
+//! heph knows no secret.
 //!
-//! Its own test binary because it counts allocations through a global
-//! allocator, which would otherwise wrap every test of the engine's lib.
+//! This is a separate test binary because it counts allocations through a
+//! global allocator, which would otherwise wrap every test of the engine's lib.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -67,10 +68,10 @@ fn credential_teardown_none_does_not_allocate() {
     assert_eq!(
         allocs_during(|| drop(std::hint::black_box(CredentialTeardown::none_for_tests()))),
         0,
-        "a run with no credentials must not pay for refresh ahead (R-I14)"
+        "a run with no credentials must not pay for refresh ahead"
     );
     // Arming a run that kept no rewritable file spawns and allocates
-    // nothing either: the arm runs on every run with credentials.
+    // nothing either. Every run with credentials calls the arm.
     let dir = hcore::fsutil::tempdir().expect("engine dir");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -90,15 +91,15 @@ fn credential_teardown_none_does_not_allocate() {
     assert_eq!(
         allocs_during(|| teardown.arm_for_tests(&rs, &consumer, Timing::default())),
         0,
-        "arming a run with no qualifying file must not pay for refresh ahead (R-I14)"
+        "arming a run with no qualifying file must not pay for refresh ahead"
     );
     assert!(!teardown.is_armed());
 }
 
 /// The check for two names of one file runs on every build for each `fs` glob,
 /// which is not cached and has an artifact per file. It stays on this thread
-/// and allocates nothing for a file, only the table of the names that folding
-/// changes, as it grows.
+/// and allocates nothing for a file. It allocates only the table of the names
+/// that case folding changes, as that table grows.
 #[test]
 fn the_case_check_of_a_glob_allocates_nothing_per_file() {
     use engine::engine::fail_on_clash_for_tests as fail_on_clash;
@@ -140,9 +141,9 @@ fn the_case_check_of_a_glob_allocates_nothing_per_file() {
     assert!(few < 20 && every < 40, "{few} and {every}");
 }
 
-/// The error of an event is neither copied nor searched for secrets where heph
-/// knows none: it costs what its escape and its cap alone do. The one test
-/// here that gives heph a secret.
+/// The error of an event is neither copied nor searched for secrets while heph
+/// knows none. It costs only what its escape and its cap cost. This is the only
+/// test here that gives heph a secret.
 #[test]
 fn an_event_without_a_secret_to_blank_costs_no_copy() {
     let dir = hcore::fsutil::tempdir().expect("engine dir");

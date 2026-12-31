@@ -4,14 +4,13 @@
 )]
 
 //! The host toolchain and the launcher probe, end to end: how often each runs,
-//! what keys them, and what they leave in the cache
-//! (`docs/GO_TOOLCHAIN.md`; spec "The Go toolchain is a tool", D23 to D36).
+//! what keys them, and what they leave in the cache. Further reading:
+//! `docs/GO_TOOLCHAIN.md`.
 //!
-//! Every test counts runs instead of trusting that something was cached. The
-//! counting is done by [`Fake`]: `go` scripts that append their argv to a log
-//! and `exec` the real host `go`, and an exec runner prefix that logs every
-//! command it runs. A run that the cache was supposed to skip shows up as a
-//! line in that log.
+//! Every test counts runs instead of trusting that something was cached.
+//! [`Fake`] does the counting: `go` scripts that append their argv to a log and
+//! `exec` the real host `go`, and an exec runner prefix that logs every command
+//! it runs. A run that the cache should have skipped is a line in that log.
 
 mod common;
 
@@ -32,8 +31,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// The argv the toolchain probe and the host toolchain run (D30's script
-/// execs `go env GOROOT GOVERSION`).
+/// The arguments that the toolchain probe and the host toolchain pass to `go`.
 const PROBE_ARGS: &str = "env GOROOT GOVERSION";
 
 /// A counting stand-in for the host's Go, in a tempdir of its own that outlives
@@ -45,9 +43,10 @@ const PROBE_ARGS: &str = "env GOROOT GOVERSION";
 ///   `goroot <argv>`.
 /// - With [`set_goversion`](Self::set_goversion), both answer the probe's
 ///   `env GOROOT GOVERSION` themselves: GOROOT `goroot/` and that version. The
-///   host launcher then execs `goroot/bin/go`, which reports the same, so the
-///   launcher probe's GOVERSION check (D36) holds. Nothing but the probe works
-///   in that GOROOT: use it only for input hashes, never to build.
+///   launcher probe fails if the host launcher records another GOVERSION than
+///   the probe finds. Here they agree, because the host launcher execs
+///   `goroot/bin/go`, which reports the same version. Nothing but the probe
+///   works in that GOROOT: use it only for input hashes, never to build.
 /// - [`set_probe_goroot`](Self::set_probe_goroot) moves the GOROOT that answer
 ///   names.
 /// - [`hold`](Self::hold) makes the probe's `env GOROOT GOVERSION` wait, once
@@ -248,7 +247,7 @@ exec {real} "$@""#,
     }
 
     /// [`runner_json`](Self::runner_json), also exporting `GOROOT=goroot`, as
-    /// devenv's `languages.go` does (D30).
+    /// devenv's `languages.go` does.
     fn runner_json_exporting_goroot(&self, fingerprint: &str, goroot: &str) -> String {
         self.runner_json_env(
             fingerprint,
@@ -335,7 +334,7 @@ impl Opts {
 /// The target-mode toolchain every launcher test names.
 const LAUNCHER: &str = "//tc:go";
 
-/// The host toolchain target (D5).
+/// The host toolchain target.
 const HOST_TOOLCHAIN: &str = "//@heph/go/toolchain/host:go";
 
 /// A workspace standing up the go plugin as the cdylib does, except that its
@@ -500,7 +499,7 @@ JSON""",
     std::fs::write(root.join("rt/BUILD"), body).context("write rt/BUILD")
 }
 
-/// `//@heph/go/probe:goroot@tool=<tool>,runner=<runner>` (D29).
+/// `//@heph/go/probe:goroot@tool=<tool>,runner=<runner>`.
 fn probe_addr(tool: &str, runner: &str) -> String {
     Addr::new(
         PkgBuf::from("@heph/go/probe"),
@@ -633,8 +632,8 @@ fn host_toolchain_stage_entries(ws: &Workspace) -> Vec<PathBuf> {
         .collect()
 }
 
-/// I5 / D26: with no runner the host toolchain runs again on the next request,
-/// but its launcher's bytes are the same, so every consumer is a cache hit.
+/// With no runner the host toolchain runs again on the next request, but its
+/// launcher's bytes are the same, so every consumer is a cache hit.
 #[tokio::test]
 async fn host_toolchain_second_build_is_a_cache_hit() -> anyhow::Result<()> {
     require_go!();
@@ -675,9 +674,9 @@ async fn host_toolchain_second_build_is_a_cache_hit() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I5: N consumers in one request share one host toolchain run; a request
-/// that reaches no Go package runs it zero times; two requests leave at most
-/// one stage entry.
+/// All consumers in one request share one host toolchain run. A request that
+/// reaches no Go package does not run it. Two requests leave at most one stage
+/// entry.
 #[tokio::test]
 async fn host_toolchain_runs_once_per_request() -> anyhow::Result<()> {
     require_go!();
@@ -719,8 +718,8 @@ async fn host_toolchain_runs_once_per_request() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I5 end to end: a host Go reporting another GOVERSION moves every consumer's
-/// input hash, not only the launcher's bytes.
+/// A host Go that reports another GOVERSION moves every consumer's input hash,
+/// not only the launcher's bytes.
 #[tokio::test]
 async fn host_toolchain_change_rekeys_consumers() -> anyhow::Result<()> {
     require_go!();
@@ -746,7 +745,7 @@ async fn host_toolchain_change_rekeys_consumers() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D23 / D28: a second heph process on a warm launcher build runs no probe.
+/// A second heph process on a warm launcher build runs no probe.
 #[tokio::test]
 async fn launcher_probe_is_cached_across_processes() -> anyhow::Result<()> {
     require_go!();
@@ -777,7 +776,8 @@ async fn launcher_probe_is_cached_across_processes() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I4's key: another launcher, or another runner fingerprint, probes again.
+/// The launcher and the runner's fingerprint are in the probe's key: changing
+/// either probes again.
 #[tokio::test]
 async fn launcher_probe_rekeys_on_runner_and_launcher() -> anyhow::Result<()> {
     require_go!();
@@ -812,8 +812,8 @@ async fn launcher_probe_rekeys_on_runner_and_launcher() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D26: under a runner the host toolchain is cached by the runner's
-/// fingerprint, not its address; `runner: "local"` is no runner (D31).
+/// Under a runner the host toolchain is cached by the runner's fingerprint, not
+/// its address. `runner: "local"` means no runner.
 #[tokio::test]
 async fn host_toolchain_under_runner_is_cached_by_fingerprint() -> anyhow::Result<()> {
     require_go!();
@@ -875,7 +875,7 @@ async fn host_toolchain_under_runner_is_cached_by_fingerprint() -> anyhow::Resul
     Ok(())
 }
 
-/// Build the probe at `addr` and return its record (D32).
+/// Build the probe at `addr` and return its record.
 async fn probe_record(ws: &Workspace, addr: &str) -> anyhow::Result<serde_json::Value> {
     let res = ws
         .run(addr)
@@ -885,8 +885,8 @@ async fn probe_record(ws: &Workspace, addr: &str) -> anyhow::Result<serde_json::
     serde_json::from_str(&raw).with_context(|| format!("{addr}'s record: {raw:?}"))
 }
 
-/// D27: consumers that miss together in one request share one probe run, even
-/// while that probe is still running.
+/// Consumers that miss together in one request share one probe run, even while
+/// that probe is still running.
 #[tokio::test]
 async fn probe_runs_once_for_parallel_misses() -> anyhow::Result<()> {
     require_go!();
@@ -921,9 +921,9 @@ async fn probe_runs_once_for_parallel_misses() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D27 / I4: a probe cancelled while a consumer waits on it leaves nothing in
-/// the cache, neither the probe's entry nor the consumer's read of it, so the
-/// next request on the same engine runs it again.
+/// A probe cancelled while a consumer waits on it leaves nothing in the cache,
+/// neither the probe's entry nor the consumer's read of it. The next request on
+/// the same engine runs it again.
 #[tokio::test]
 async fn cancelled_probe_caches_nothing() -> anyhow::Result<()> {
     require_go!();
@@ -967,8 +967,8 @@ async fn cancelled_probe_caches_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D30 / I7 under a runner: a runner exporting a bogus `GOROOT` changes
-/// neither the probed GOROOT nor the one `std:install`'s prelude finds.
+/// A runner that exports a bogus `GOROOT` changes neither the probed GOROOT nor
+/// the one `std:install`'s prelude finds.
 #[tokio::test]
 async fn probe_unsets_goroot_inside_the_runner() -> anyhow::Result<()> {
     require_go!();
@@ -1030,8 +1030,8 @@ async fn probe_unsets_goroot_inside_the_runner() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D28 / D34: the probe never comes from a remote, and with no runner a
-/// recorded GOROOT that vanished turns its hit into a miss.
+/// The probe never comes from a remote cache. With no runner, its hit becomes a
+/// miss when the recorded GOROOT no longer exists.
 #[tokio::test]
 async fn probe_is_local_only_and_rechecks_its_goroot() -> anyhow::Result<()> {
     require_go!();
@@ -1097,8 +1097,8 @@ async fn probe_is_local_only_and_rechecks_its_goroot() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D25 / D33: a broken probe costs nothing while consumers hit; a consumer
-/// that misses fails naming the probe and the toolchain, and caches nothing.
+/// A broken probe has no effect while consumers hit the cache. A consumer that
+/// misses fails, names the probe and the toolchain, and caches nothing.
 #[tokio::test]
 async fn broken_probe_is_harmless_until_a_consumer_runs() -> anyhow::Result<()> {
     require_go!();
@@ -1130,7 +1130,7 @@ async fn broken_probe_is_harmless_until_a_consumer_runs() -> anyhow::Result<()> 
         panic!("a consumer miss over a broken probe fails: {errors:#?}");
     };
     // The consumer names the probe as the root; the probe's own failure names
-    // itself, the toolchain and what `go env` said (D33).
+    // itself, the toolchain and what `go env` said.
     let msg = format!("{err:#}");
     assert!(msg.contains(probe.as_str()), "{msg}");
     let probe_errors = result_errors(&events, &probe)?;

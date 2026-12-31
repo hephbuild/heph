@@ -82,8 +82,8 @@ pub async fn asked(driver: &dyn ManagedDriver) -> anyhow::Result<[pb::TargetDef;
     Ok([first, target_def_to_pb(&applied)?])
 }
 
-/// Each def over one link is the one that the driver gives without any: its hash, each of its fields, and
-/// its bytes.
+/// Each def that crossed a link equals the def of the driver without a link: the hash, every field and
+/// the bytes.
 #[track_caller]
 pub fn assert_same(over: &[pb::TargetDef; 2], linked_in: &[pb::TargetDef; 2]) {
     for (op, (over, linked_in)) in ["parse", "apply_transitive"]

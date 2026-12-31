@@ -1,31 +1,34 @@
 //! Registry credentials for the in-process drivers (`oci_pull`, `oci_push`,
 //! `oci_exists`, `oci_tag`).
 //!
-//! Three modes, and which one applies is decided by the BUILD file, never by
-//! what happens to be configured on the host:
+//! There are three modes. The BUILD file decides which one applies, never the
+//! configuration of the host:
 //!
 //! - **Neither attribute** (the default): anonymous. A public pull needs
-//!   nothing, and an identity nobody declared is not one heph picks up on its
-//!   own — the same build on a laptop and on a runner then makes the same
-//!   request.
-//! - **`credentials = [...]`**: those, and only those. A registry none of them
-//!   covers is an error rather than an anonymous request. Falling back would
-//!   turn a typo in a declaration into a build that quietly runs as someone
-//!   else — the exact accident a credential exists to prevent (see
+//!   nothing, and heph does not use an identity that nobody declared. The same
+//!   build then makes the same request on a laptop and on a runner.
+//! - **`credentials = [...]`**: those, and only those. A registry that none of
+//!   them covers is an error, not an anonymous request. With a fallback, a typo
+//!   in a declaration would silently run the build as someone else (see
 //!   `docs/CREDENTIALS.md`).
 //! - **`ambient_credentials = True`**: the developer's own Docker config, found
-//!   where the docker CLI finds it, anonymous for a registry it has nothing for.
-//!   An explicit opt-in to whatever identity the host happens to have, visible
-//!   in the BUILD file where a reviewer can see it.
+//!   where the docker CLI finds it. A registry that it does not cover gets an
+//!   anonymous request. The target opts in to the identity of the host, and a
+//!   reviewer can see that in the BUILD file.
 //!
-//! A declared credential reaches this driver the way it reaches any other: as a
-//! [`CredentialMount`] the host already acquired. The presentation read here is
-//! the Docker helper one (`present = heph.oci.docker([...])`) — a generated
-//! `DOCKER_CONFIG`, one per target, whose `credHelpers` name each
-//! credential's own `heph-<id>`, and that credential's
-//! `docker-credential-heph-<id>` shim on its mount's `path_prefix`. The shim is
-//! called exactly as the docker CLI would call it, so the pinned-source and
-//! refresh rules the host enforces for every other consumer hold here too.
+//! A declared credential reaches this driver as it reaches any other: as a
+//! [`CredentialMount`] that the host already acquired. This module reads the
+//! Docker helper presentation (`present = heph.oci.docker([...])`), which has
+//! two parts:
+//!
+//! - a generated `DOCKER_CONFIG`, one per target, whose `credHelpers` name each
+//!   credential's own `heph-<id>`;
+//! - that credential's `docker-credential-heph-<id>` shim, on its mount's
+//!   `path_prefix`.
+//!
+//! The shim is called exactly as the docker CLI would call it. The rules on
+//! pinned sources and refresh that the host enforces for every other consumer
+//! therefore hold here too.
 
 use anyhow::Context as _;
 use hcore::hasync::Cancellable;
@@ -35,8 +38,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Refuse `credentials` and `ambient_credentials` together, at parse, where the
-/// BUILD author sees it. Two sources for one request is two identities with
-/// nothing to choose between them.
+/// BUILD author sees it. They would give one request two identities, and
+/// nothing says which one to use.
 pub(crate) fn check_exclusive(credentials: &[String], ambient: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         !ambient || credentials.is_empty(),
@@ -55,13 +58,14 @@ pub(crate) enum RegistryCredentials<'a> {
     /// The target declared `credentials`: these mounts, exclusively.
     Declared {
         mounts: &'a [CredentialMount],
-        /// Working directory for the helper — the run's sandbox, never the
-        /// plugin process's cwd, which a plugin must not assume anything about.
+        /// Working directory for the helper: the run's sandbox. It is never the
+        /// cwd of the plugin process, because a plugin must not assume anything
+        /// about that.
         cwd: &'a Path,
         ctoken: &'a (dyn Cancellable + Send + Sync),
         /// The address of the credential [`resolve`](Self::resolve) picked,
-        /// so a refusal names the one the registry saw. Set once: an
-        /// operation talks to one registry.
+        /// so a refusal names the one the registry saw. It is set once, because
+        /// an operation talks to one registry.
         sent: std::sync::OnceLock<String>,
     },
 }
@@ -70,12 +74,11 @@ impl<'a> RegistryCredentials<'a> {
     /// The source for a run of `target` that received `mounts`, where
     /// `ambient` is the target's `ambient_credentials`.
     ///
-    /// Decided by what the target *declared* — its credential edges and its
-    /// opt-in — and checked against what arrived. A target that declared
-    /// credentials and received none is refused rather than run anonymously: a
-    /// mount lost anywhere between host and driver would otherwise turn a
-    /// declared identity into none, and the 401 that follows would point at
-    /// the registry rather than at the lost mount.
+    /// What the target *declared* (its credential edges and its opt-in) decides
+    /// the source, and is checked against what arrived. A target that declared
+    /// credentials and received none is refused. Otherwise a mount lost between
+    /// host and driver would make the request anonymous, and the 401 that
+    /// follows would point at the registry instead of the lost mount.
     pub(crate) fn for_run(
         target: RunDef<'_>,
         ambient: bool,
@@ -86,7 +89,7 @@ impl<'a> RegistryCredentials<'a> {
         if !hdriver_support::credential::check_presented(target, mounts)? {
             return Ok(if ambient { Self::Ambient } else { Self::None });
         }
-        // Parse refuses both at once; a def that has both was not made by it.
+        // Parse refuses both at once, so a def that has both did not come from it.
         anyhow::ensure!(
             !ambient,
             "{} sets both `credentials` and `ambient_credentials`",
@@ -100,8 +103,9 @@ impl<'a> RegistryCredentials<'a> {
         })
     }
 
-    /// Who the request went as: the credential sent, by address, the host's
-    /// docker config, or nobody, with what an anonymous request needs.
+    /// Which identity the request used: the address of the credential sent, the
+    /// host's docker config, or none. For none, the text also says what to
+    /// declare.
     pub(crate) fn identity(&self) -> String {
         match self {
             Self::None => "the request was anonymous: this target names no `credentials` and \
@@ -119,9 +123,9 @@ impl<'a> RegistryCredentials<'a> {
 
     /// The context for registry operation `what` failing with `err`: `what`,
     /// plus [`identity`](Self::identity) when the registry refused it (see
-    /// [`is_refused`](super::registry::is_refused)). Any other failure (an
-    /// unreachable registry, a bad manifest) is no credential's doing, and
-    /// says nothing about one.
+    /// [`is_refused`](super::registry::is_refused)). No credential causes any
+    /// other failure (an unreachable registry, a bad manifest), so the context
+    /// then names none.
     pub(crate) fn failure_context(&self, what: String, err: &anyhow::Error) -> String {
         if super::registry::is_refused(err) {
             format!("{what} ({})", self.identity())
@@ -148,8 +152,8 @@ impl<'a> RegistryCredentials<'a> {
                 sent,
             } => {
                 let (mount, helper) = select(mounts, registry)?;
-                // Already set only by an earlier resolve of this operation,
-                // for the same registry and so the same mount.
+                // Only an earlier resolve of this operation can have set it, for
+                // the same registry and so the same mount.
                 sent.get_or_init(|| mount.addr.format());
                 call_helper(mount, &helper, cwd, *ctoken).await
             }
@@ -170,7 +174,7 @@ fn ambient(server: &str) -> RegistryAuth {
         }
         Err(e) => {
             // Not an error: an unconfigured registry is the normal case for a
-            // public pull. Logged so an unexpected 401 has something to point at.
+            // public pull. The log line helps to explain an unexpected 401.
             tracing::debug!(server, error = %e, "no docker credentials; continuing anonymously");
             RegistryAuth::Anonymous
         }
@@ -194,9 +198,10 @@ struct Helper {
 
 /// The one mount covering `registry`, and the helper it names for it.
 ///
-/// Exactly one: none is a declaration that does not cover this registry, and
-/// two is two identities for one request with nothing to choose between them —
-/// the same reason two credentials may not present one variable.
+/// Any other count is an error. With no mount, the declaration does not cover
+/// this registry. With two, one request has two identities and nothing says
+/// which one to use. Two credentials may not present one variable for the same
+/// reason.
 fn select<'m>(
     mounts: &'m [CredentialMount],
     registry: &str,
@@ -231,8 +236,9 @@ fn select<'m>(
         }
     }
     // The consumer's `oci.docker` credentials share one merged config, so
-    // every one of them finds the registry there: the one it belongs to is
-    // the one holding the helper the entry names, a shim per credential.
+    // every one of them finds the registry there. Each credential has its own
+    // shim, so the registry belongs to the one that holds the helper named by
+    // the entry.
     if found.len() > 1 {
         let owners: Vec<usize> = found
             .iter()
@@ -306,9 +312,9 @@ async fn call_helper(
 ) -> anyhow::Result<RegistryAuth> {
     let addr = mount.addr.format();
     let exe = format!("docker-credential-{}", helper.name);
-    // Resolved against the mount's own `path_prefix`, not a `PATH` lookup: the
-    // helper a credential presents is the one it put there, and the plugin
-    // process's `PATH` is not something it may assume anything about.
+    // Resolved against the mount's own `path_prefix`, where the credential put
+    // its helper. A `PATH` lookup would be wrong, because a plugin must not
+    // assume anything about the `PATH` of its process.
     let program = find_executable(&mount.path_prefix, &exe).with_context(|| {
         format!(
             "credential {addr} names docker helper {:?} for {}, but presents no `{exe}`",
@@ -356,13 +362,13 @@ async fn call_helper(
 
 /// The helper's stdin: `server`, as an unlinked regular file opened for reading.
 ///
-/// Docker writes the server on stdin and closes it. A file rather than a pipe,
-/// because a pipe's EOF depends on every write end being closed: on macOS
-/// `pipe()` sets close-on-exec in a second step, so a sibling fork landing in
-/// between keeps the write end open in some unrelated long-lived process and
-/// the helper waits for EOF forever. A file's EOF is its size, whoever else
-/// holds it; std opens it close-on-exec atomically on every supported target.
-/// Unlinked once open, so nothing is left behind whatever happens next.
+/// Docker writes the server on stdin and closes it. This is a file and not a
+/// pipe, because a pipe reaches EOF only when every write end is closed. On
+/// macOS, `pipe()` sets close-on-exec in a second step. A sibling fork between
+/// the two steps keeps the write end open in an unrelated long-lived process,
+/// and the helper waits for EOF forever. A file's EOF is its size, whoever else
+/// holds it, and std opens it close-on-exec atomically on every supported
+/// target. The file is unlinked once open, so nothing is left behind.
 fn stdin_file(dir: &Path, server: &str) -> anyhow::Result<std::fs::File> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -378,7 +384,7 @@ fn stdin_file(dir: &Path, server: &str) -> anyhow::Result<std::fs::File> {
         .with_context(|| format!("write the helper's stdin to {path:?}"))?;
     let file =
         std::fs::File::open(&path).with_context(|| format!("open the helper's stdin {path:?}"));
-    // Removed whether or not the open worked: an open fd reads it regardless.
+    // Removed whether or not the open worked: an open fd can still read it.
     let removed = std::fs::remove_file(&path);
     let file = file?;
     removed.with_context(|| format!("remove the helper's stdin {path:?}"))?;
@@ -393,13 +399,13 @@ fn find_executable(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     })
 }
 
-/// Scrub `needles` out of `text` before it reaches an error — and from there a
-/// log, an event and a CI report. A helper's stderr is written by a tool heph
-/// does not control, so it may echo the material it was about to answer with.
+/// Remove `needles` from `text` before it reaches an error, and from there a
+/// log, an event and a CI report. heph does not control the tool that writes a
+/// helper's stderr, so that text may hold the secret material.
 ///
-/// Same floor as the output tee: a needle shorter than
-/// [`REDACT_MIN_LEN`](hplugin::driver::REDACT_MIN_LEN) cannot be scrubbed
-/// without corrupting ordinary text. Longest first, so a secret that contains
+/// The minimum length is the one of the output tee: removing a needle shorter
+/// than [`REDACT_MIN_LEN`](hplugin::driver::REDACT_MIN_LEN) would corrupt
+/// ordinary text. The longest needle goes first, so a secret that contains
 /// another is replaced whole.
 fn redact(text: &str, needles: &[String]) -> String {
     let mut needles: Vec<&str> = needles
@@ -416,10 +422,10 @@ fn redact(text: &str, needles: &[String]) -> String {
 /// The Docker credential-helper answer: `{"ServerURL", "Username", "Secret"}`.
 ///
 /// A `Username` of `<token>` is refused. To the docker CLI it marks an OAuth
-/// refresh token to exchange at the registry's token endpoint; sent as-is it
-/// would be a raw `Authorization: Bearer`, which skips that exchange and which
-/// registries reject for a personal access token. The fix is one field on the
-/// credential, and the error says so — better than a 401 from the registry.
+/// refresh token to exchange at the registry's token endpoint. Sent as it is, it
+/// would be a raw `Authorization: Bearer`, which skips that exchange, and
+/// registries reject that for a personal access token. The fix is one field on
+/// the credential. The error says so, which a 401 from the registry would not.
 fn parse_helper_answer(stdout: &[u8]) -> anyhow::Result<RegistryAuth> {
     #[derive(serde::Deserialize)]
     struct Answer {
@@ -531,8 +537,8 @@ pub(crate) mod tests {
         .await
     }
 
-    /// The whole round trip: the shim is called with `get`, is told the
-    /// registry on stdin, and its username/secret become basic auth.
+    /// The whole round trip: the shim is called with `get` and reads the
+    /// registry on stdin, and its username and secret become basic auth.
     #[tokio::test]
     async fn a_declared_credential_answers_through_its_helper() {
         let p = Presented::new(
@@ -552,7 +558,7 @@ pub(crate) mod tests {
 
     /// `<token>` is what the host's helper answers for material with no
     /// username. Sent as a raw bearer it would skip the registry's token
-    /// exchange, so it is refused with the fix spelled out.
+    /// exchange, so it is refused, and the error says how to fix it.
     #[tokio::test]
     async fn a_token_without_a_username_is_refused() {
         let p = Presented::new(
@@ -569,7 +575,7 @@ pub(crate) mod tests {
         assert!(!msg.contains("tok-material"), "material leaked: {msg}");
     }
 
-    /// Malformed answers fail naming the credential, never as auth.
+    /// A malformed answer is an error, never auth.
     #[test]
     fn malformed_helper_answers_are_errors() {
         for (answer, needle) in [
@@ -608,8 +614,8 @@ pub(crate) mod tests {
     }
 
     /// A target that declared credentials and received none must not run on
-    /// the host's own login — the mount was lost somewhere, and that is a bug
-    /// to surface, not an identity to substitute.
+    /// the host's own login. The mount was lost, and the user must see that
+    /// bug.
     #[test]
     fn declared_credentials_without_mounts_are_refused() {
         let cwd = tempfile::tempdir().expect("tempdir");
@@ -623,8 +629,8 @@ pub(crate) mod tests {
         assert!(err.contains("host presented 0"), "{err}");
     }
 
-    /// Material a helper echoes to stderr is scrubbed before it becomes an
-    /// error — which is a log line, an event and a CI report.
+    /// Secret material that a helper writes to stderr is removed before it
+    /// becomes an error, because an error reaches logs, events and CI reports.
     #[tokio::test]
     async fn a_helper_error_is_redacted() {
         let mut p = Presented::new("//auth:t", &["ghcr.io"], "{}");
@@ -669,9 +675,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// Docker Hub has three hostnames and config keys may carry a scheme and a
-    /// path; a declaration naming `docker.io` must cover what `oci_client`
-    /// resolves `alpine` to.
+    /// Docker Hub has three hostnames, and config keys may carry a scheme and a
+    /// path. A declaration naming `docker.io` must cover the host that
+    /// `oci_client` resolves `alpine` to.
     #[tokio::test]
     async fn docker_hub_spellings_match() {
         for key in [
@@ -693,8 +699,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Declared credentials that do not cover the registry are an error, not
-    /// an anonymous request — and not a fall back to the host's own login.
+    /// Declared credentials that do not cover the registry are an error. There
+    /// is no anonymous request and no fallback to the host's own login.
     #[tokio::test]
     async fn an_uncovered_registry_fails_rather_than_going_anonymous() {
         let p = Presented::new("//auth:ghcr", &["ghcr.io"], "{}");
@@ -707,9 +713,9 @@ pub(crate) mod tests {
         assert_eq!(p.asked(), "", "the helper must not be called");
     }
 
-    /// A credential presented as plain env has no docker config to read. Named
-    /// in the error, because "not covered" alone would send the reader looking
-    /// at the wrong declaration.
+    /// A credential presented as plain env has no docker config to read. The
+    /// error names it, because "not covered" alone would point the reader at
+    /// the wrong declaration.
     #[tokio::test]
     async fn a_non_docker_presentation_is_named_in_the_error() {
         let mount = CredentialMount {
@@ -756,8 +762,8 @@ pub(crate) mod tests {
         assert_eq!(a.asked(), "");
     }
 
-    /// The host merges one config for a consumer's `oci.docker` credentials,
-    /// each registry naming its own credential's shim: every mount finds
+    /// The host merges one config for a consumer's `oci.docker` credentials, in
+    /// which each registry names its own credential's shim. Every mount finds
     /// every registry there, and the one holding the named shim answers.
     #[tokio::test]
     async fn a_merged_config_is_answered_by_the_credential_holding_the_helper() {
@@ -832,9 +838,9 @@ pub(crate) mod tests {
     }
 
     /// A registry that demands basic auth, serving one image whose manifest
-    /// names a single `{}` config blob. Every `Authorization` header it sees is
-    /// recorded, so a test asserts on what actually went over the wire rather
-    /// than on the `RegistryAuth` value handed to `oci_client`.
+    /// names a single `{}` config blob. It records every `Authorization` header
+    /// it sees, so a test asserts on what was really sent and not on the
+    /// `RegistryAuth` value given to `oci_client`.
     struct StubRegistry {
         port: u16,
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -944,7 +950,7 @@ pub(crate) mod tests {
         .map(|_| ())
     }
 
-    /// End to end over the wire: the helper's username and secret reach the
+    /// End to end over HTTP: the helper's username and secret reach the
     /// registry as basic auth, and the image is pulled with it.
     #[tokio::test]
     async fn a_declared_credential_authenticates_a_pull_over_the_wire() {
@@ -965,8 +971,8 @@ pub(crate) mod tests {
         assert_eq!(p.asked(), format!("get|{}", stub.host()));
     }
 
-    /// Credentials the registry rejects fail the pull, naming the registry —
-    /// and do not retry anonymously.
+    /// Credentials that the registry rejects fail the pull with an error naming
+    /// the registry. There is no anonymous retry.
     #[tokio::test]
     async fn rejected_credentials_fail_the_pull() {
         let stub = StubRegistry::start("Basic Ym90OnMzY3JldC1tYXRlcmlhbA==");

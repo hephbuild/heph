@@ -1,9 +1,9 @@
-//! A run's live credential end to end (refresh-ahead R-I5, R-I13, R-D10):
-//! the refresh re-runs the source the host chose from the def kept at the
-//! first fetch, a source with credentials of its own through the bounded
-//! nested path under its first fetch's chain keys, a target source
-//! never; and a helper call shares the one CLI run of the refresh in flight,
-//! rewriting the run's files as any refresh does.
+//! A run's live credential, end to end. A refresh re-runs the source that the
+//! host chose, from the def kept at the first fetch. A source with
+//! credentials of its own refreshes through the bounded nested path, under
+//! the chain keys of its first fetch. A target source never refreshes. A
+//! helper call shares the one CLI run of the refresh in flight, and rewrites
+//! the run's files as any refresh does.
 //!
 //! The helper cases run a real consumer: a bash target whose git helper
 //! points at the run's socket. In-process, the helper subcommand cannot be
@@ -34,14 +34,14 @@ const CRED: &str = "//auth:c";
 /// The host the git helper is configured for.
 const HOST: &str = "git.example";
 
-/// How long any wait here may take before it is a failure with a name.
+/// How long any wait here may take before it fails.
 const BOUND: Duration = Duration::from_secs(60);
 
 /// The life of a [`HelperRun`]'s tokens until `fresh` exists, in seconds.
 /// The refresh point is `L - min(60 s, L/2) - min(5 min, L/4)` = 3 s in,
-/// less up to `L/20` of jitter: over 2.4 s for the consumer to start and
-/// record the first token before the timer rewrites its file. The timer's
-/// token then expires after the first one (it is fresher, and adopted).
+/// less up to `L/20` of jitter. So the consumer has 2.4 s to start and record
+/// the first token before the timer rewrites its file. The timer's token
+/// expires after the first one, so it is fresher and the run adopts it.
 const HELPER_TTL: u32 = 12;
 
 /// The number a counter file holds, 0 when it was never written.
@@ -53,9 +53,10 @@ fn runs(counter: &Path) -> usize {
 }
 
 /// A source script that counts its runs in `counter` and yields
-/// `{"token": "t<n>", "exp": …}`: a `ttl`-second expiry until `fresh`
-/// exists, then an hour after a 1-second pause, so concurrent askers overlap
-/// the run they share.
+/// `{"token": "t<n>", "exp": …}`. The token expires after `ttl` seconds until
+/// `fresh` exists. From then on, the script pauses for 1 second and its token
+/// lasts an hour. The pause makes concurrent callers overlap the run they
+/// share.
 fn counting_source(ws: &Workspace, name: &str, counter: &Path, fresh: &Path, ttl: u32) -> PathBuf {
     let rel = format!("scripts/{name}.sh");
     ws.write_file(
@@ -180,8 +181,8 @@ fn entries_of(ws: &Workspace, addr: &str) -> anyhow::Result<Vec<(String, String,
     Ok(out)
 }
 
-/// Until the wall clock is past `expires_at` (Unix seconds): material
-/// expiring then is no longer usable by anyone's margin.
+/// Waits until the wall clock is past `expires_at` (Unix seconds). Material
+/// that expires then is unusable, whatever the margin.
 async fn until_lapsed(expires_at: u64) -> anyhow::Result<()> {
     let at = UNIX_EPOCH + Duration::from_secs(expires_at) + Duration::from_millis(100);
     let wait = at.duration_since(SystemTime::now()).unwrap_or_default();
@@ -205,8 +206,8 @@ async fn kept_def(
 /// What a run's first fetch of `addr` on `engine` holds before it has run
 /// anything: the source it chose and the resolution it keeps, resolved from
 /// the declaration `engine` reads now. A refresh re-runs that resolution
-/// and reads no declaration (refresh mode, D-W18), so a hold that kept none
-/// cannot refresh at all (`NotHeld`).
+/// and reads no declaration, so a hold that kept none cannot refresh at all
+/// (`NotHeld`).
 async fn kept_hold(engine: &Arc<Engine>, addr: &Addr) -> anyhow::Result<Acquired> {
     Ok(engine
         .live_credential(&engine.new_state(), addr, never_acquired())
@@ -216,8 +217,8 @@ async fn kept_hold(engine: &Arc<Engine>, addr: &Addr) -> anyhow::Result<Acquired
 
 /// A live hold of `held` on `engine`, over a def kept earlier, perhaps by
 /// another engine. A provider keeps a package it evaluated for its whole
-/// life, so a declaration edited mid-run reaches only an engine that had
-/// not read it yet: the reopened one, standing in for a provider that
+/// life, so a declaration edited mid-run reaches only an engine that has
+/// not read it yet. The reopened engine takes the place of a provider that
 /// resolves the edit.
 fn live_on(
     engine: &Arc<Engine>,
@@ -257,8 +258,9 @@ struct HelperRun {
 
 impl HelperRun {
     async fn start() -> anyhow::Result<Self> {
-        // The timer's second attempt is a floor after its first: past any
-        // wait here, so the timer runs the source exactly once.
+        // The timer's second attempt comes one `floor` after its first. That
+        // is longer than any wait here, so the timer runs the source exactly
+        // once.
         let ws = Workspace::with_refresh_timing(Timing {
             floor: Duration::from_secs(600),
             slice: Duration::from_secs(30),
@@ -336,11 +338,11 @@ echo done > o.txt""")
     }
 
     /// The store entry once the run's own refresh-ahead timer has refreshed
-    /// the first fetch's token: its first attempt comes at the token's
-    /// refresh point (2.4 to 3 s in), and its next one a floor later, past
-    /// the test (R-D8), so for the rest of the test the timer runs no source.
-    /// `fresh` does not exist yet, so its token, `t2`, lives [`HELPER_TTL`]
-    /// seconds too.
+    /// the first fetch's token. Its first attempt comes at the token's
+    /// refresh point (2.4 to 3 s in). Its next one comes a `floor` later, after
+    /// the test ends, so for the rest of the test the timer runs no source.
+    /// `fresh` does not exist yet, so the timer's token, `t2`, also lives
+    /// [`HELPER_TTL`] seconds.
     ///
     /// The store can be empty for a moment: on a loaded machine the timer can
     /// fire after `t1` left its usable window, and its store read then deletes
@@ -374,13 +376,13 @@ echo done > o.txt""")
     }
 }
 
-/// R-D10: a helper call's refresh is adopted like any other, so the run's
-/// files are rewritten with what the helper served; the consumer reading
-/// its file again sees the refreshed token, not the lapsed one.
+/// The run adopts a helper call's refresh like any other, so it rewrites its
+/// files with what the helper served. A consumer that reads its file again
+/// sees the refreshed token, not the lapsed one.
 ///
-/// The token the helper meets lapsed is the run timer's `t2`: the timer
-/// refreshes the first fetch's token at its point, then waits a
-/// floor, so the lapse is the helper's to refresh.
+/// The lapsed token that the helper finds is `t2`, from the run's timer. The
+/// timer refreshes the first fetch's token at its refresh point, then waits a
+/// `floor`, so the helper has to refresh `t2`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_refresh_rewrites_the_files() -> anyhow::Result<()> {
     let run = HelperRun::start().await?;
@@ -406,11 +408,11 @@ async fn a_helper_refresh_rewrites_the_files() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// R-I13, R-D2: a refresh-ahead and helper calls of the same credential,
-/// lapsing together, share the cell's one CLI run and all get its token.
-/// The refresh-ahead here is a live credential of the same cell, as the
-/// timer's is. The run's own timer has already refreshed once (`t2`) and
-/// waits a floor before it would again, so the lapse is `t2`'s.
+/// When a refresh-ahead and helper calls meet the same lapsed credential, they
+/// share the cell's one CLI run and all get its token. The refresh-ahead here
+/// is a live credential of the same cell, as the timer's is. The run's own
+/// timer has already refreshed once (`t2`) and waits a `floor` before it
+/// refreshes again, so the lapsed token is `t2`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_call_during_refresh_ahead_shares_one_cli_run() -> anyhow::Result<()> {
     let run = HelperRun::start().await?;
@@ -459,11 +461,11 @@ async fn a_helper_call_during_refresh_ahead_shares_one_cli_run() -> anyhow::Resu
     Ok(())
 }
 
-/// R-I5: a simple source's refresh resolves no spec and probes nothing. The
-/// BUILD file is broken once the live credential exists, and the only
-/// source's `when` is unmet on this host (a probe would skip it): the
-/// refresh still re-runs the source the first fetch chose, from the kept
-/// def.
+/// The refresh of a source without credentials of its own resolves no spec and
+/// probes nothing. The test breaks the BUILD file once the live credential
+/// exists, and the only source's `when` is unmet on this host, so a probe
+/// would skip it. The refresh still re-runs the source that the first fetch
+/// chose, from the kept def.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refresh_ahead_neither_resolves_a_spec_nor_probes() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -516,13 +518,13 @@ async fn refresh_ahead_neither_resolves_a_spec_nor_probes() -> anyhow::Result<()
     Ok(())
 }
 
-/// R-I13, R-D5: a refresh ahead of the held entry's own refresh point — a
-/// jittered timer's always is — runs the source. The store's entry is the
-/// held material itself, and still before its point, so `get_fresher`
-/// accepts it; under the credential lock it was taken as the refresh's
-/// result, which then did not move (`StillCurrent`). A timer told that
-/// waits a floor, and a short-lived token lapses waiting: the stall seen as
-/// "the run's timer never refreshed".
+/// A refresh before the held entry's own refresh point runs the source. A
+/// jittered timer always refreshes before that point.
+///
+/// The store's entry is the held material itself, still before its point, so
+/// `get_fresher` accepts it. If the refresh took that entry as its result
+/// under the credential lock, nothing would change (`StillCurrent`). The timer
+/// would then wait a `floor`, and a short-lived token would lapse meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refresh_before_the_held_entrys_point_runs_the_source() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -589,9 +591,9 @@ target(name = "c", driver = "auth.credential",
     );
 }
 
-/// R-I5: a source with credentials of its own refreshes through the nested
-/// path (its declaration resolved again, its credentials acquired), and
-/// brings the source's material.
+/// A source with credentials of its own refreshes through the nested path,
+/// which resolves its declaration again and acquires its credentials. The
+/// refresh returns the source's material.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_source_with_its_own_credentials_refreshes_through_the_bounded_nested_path()
 -> anyhow::Result<()> {
@@ -609,11 +611,11 @@ async fn a_source_with_its_own_credentials_refreshes_through_the_bounded_nested_
     Ok(())
 }
 
-/// R-I5, R-I6: a nested refresh waits on its own credentials' locks as
-/// boundedly as on its source's: a sign-in holding the nested credential's
-/// lock makes the refresh `busy` after that credential's source `timeout`
-/// (2s, under the 20s bound), not `timed_out` at `R_MAX`, and the busy is
-/// not remembered: once the lock is free, the next refresh runs.
+/// A nested refresh has a bound on its wait for the locks of its own
+/// credentials, as it has for its source's lock. When a sign-in holds the
+/// nested credential's lock, the refresh is `busy` after the `timeout` of that
+/// credential's source (2s, under the 20s bound), not `timed_out` at `R_MAX`.
+/// The `busy` is not remembered: once the lock is free, the next refresh runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nested_refresh_is_bounded_by_its_sources_timeout() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -647,10 +649,11 @@ target(name = "c", driver = "auth.credential",
         )
         .await?;
     assert_eq!(runs_lines(&ran_p), 1);
-    // Before the sign-in takes the lock: `c` kept no resolution, so this
-    // resolves its source, a first fetch of `p`, which waits on another
-    // process's sign-in with no bound (T31). Under the lock held below it
-    // would wait on this test's own hold. `p` is in the cell: nothing runs.
+    // This must come before the sign-in below takes the lock. `c` kept no
+    // resolution, so this resolves its source, which is a first fetch of `p`.
+    // A first fetch waits on another process's sign-in with no bound, so it
+    // would wait forever on the lock that this test holds. `p` is in the
+    // cell, so nothing runs.
     let engine = Arc::clone(&ws.engine);
     let live = tokio::time::timeout(
         BOUND,
@@ -693,8 +696,9 @@ target(name = "c", driver = "auth.credential",
     Ok(())
 }
 
-/// R-I5: a simple source's declaration edited mid-run does not reach the
-/// refresh, which re-runs the def kept from the first fetch.
+/// The source here has no credentials of its own. An edit of its declaration
+/// mid-run does not reach the refresh, which re-runs the def kept from the
+/// first fetch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_declaration_edited_mid_run_refreshes_from_the_kept_def() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -735,11 +739,12 @@ fn runs_lines(path: &Path) -> usize {
     std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
 }
 
-/// R-I5, O-R8: a target source is never re-run by a refresh (that would
-/// resolve a target under the run's result lock). Each refresh reports
+/// A refresh never re-runs a target source, because that would resolve a
+/// target under the run's result lock. Each refresh reports
 /// `cannot_refresh{target_source}`, nothing is remembered as a failure, and
-/// the target ran only for the first fetch. The timer reporting it once and
-/// stopping is [`the_timer_reports_a_target_sources_cannot_refresh_once`].
+/// the target ran only for the first fetch.
+/// [`the_timer_reports_a_target_sources_cannot_refresh_once`] covers the timer,
+/// which reports it once and stops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_target_source_reports_cannot_refresh_once() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -779,9 +784,8 @@ target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], ttl =
     Ok(())
 }
 
-/// R-I5, O-R8, the timer's half: a run's timer reports
-/// `cannot_refresh{target_source}` once and stops trying: one event, and
-/// the producer ran once.
+/// The timer of a run reports `cannot_refresh{target_source}` once and stops
+/// trying. There is one event, and the producer ran once.
 #[tokio::test]
 async fn the_timer_reports_a_target_sources_cannot_refresh_once() -> anyhow::Result<()> {
     use crate::credential_refresh_ahead::{
@@ -826,12 +830,12 @@ target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], ttl =
     Ok(())
 }
 
-/// R-I5 with the chain keys (`a_nested_helper_presentation_refreshes_under_its_chain_keys`,
-/// end to end): a credential presented through a helper to another
-/// credential's command is the one its first fetch acquired, under the keys
-/// of the command's credentials before it (`b0`'s), and its refresh re-runs
-/// under those same keys, so it replaces the one entry it was served from
-/// rather than writing one under the root chain's key.
+/// A helper presents a credential to the command of another credential. The
+/// first fetch acquired it under the keys of the command's credentials before
+/// it (`b0`'s). Its refresh re-runs under those same keys, so it replaces the
+/// entry it was served from and writes none under the root chain's key.
+/// `a_nested_helper_presentation_refreshes_under_its_chain_keys` in the engine
+/// is the unit test of this rule.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nested_helper_presentation_refreshes_under_its_first_fetch_key() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -881,8 +885,8 @@ target(name = "o", driver = "auth.credential",
             .await
     });
     let (socket, token_arg) = helper_args(&wait_for(&helper).await?)?;
-    // `c` was acquired once, under `b0`'s key, for `o`'s key (`t1`); the
-    // presentation to `o`'s command is that same fetch, and the helper
+    // `c` was acquired once (`t1`), under `b0`'s key, to compute `o`'s key.
+    // The presentation to `o`'s command is that same fetch, and the helper
     // serves it.
     let before = entries_of(&ws, CRED)?;
     let key_of = |entries: &[(String, String, u64)], t: &str| {

@@ -28,7 +28,7 @@ fn kubernetes_speaks_the_exec_credential_object() {
     );
 }
 
-/// The host holds the presenter to its declaration (D20): the declaration
+/// The host holds the presenter to its declaration. It checks the declaration
 /// itself, what a render writes, and what a merge writes.
 #[test]
 fn the_declaration_and_a_render_pass_the_host_check() {
@@ -63,9 +63,9 @@ fn the_declaration_and_a_render_pass_the_host_check() {
     }
 }
 
-/// A helper with no `user` writes no document, so a presentation that places
-/// the callback nowhere is inert and refused at parse; `${helper:command}` in
-/// a presented file or variable is enough.
+/// A helper with no `user` writes no document. A presentation that places the
+/// callback nowhere then does nothing, so it is refused at parse.
+/// `${helper:command}` in a presented file or variable is enough.
 #[test]
 fn the_check_needs_the_callback_placed() {
     let cfg = serde_json::json!({});
@@ -96,8 +96,9 @@ fn the_check_needs_the_callback_placed() {
     assert_eq!(r, Rendered::default());
 }
 
-/// It reads only `user`, so any other key in the helper is refused, naming
-/// it; so is a `user` that is empty, not a string, or a deferred value.
+/// The presenter reads only `user`, so any other key in the helper is refused,
+/// and the error names it. A `user` that is empty, not a string, or a deferred
+/// value is refused too.
 #[test]
 fn the_check_refuses_a_bad_config() {
     let placed = "command: ${helper:command}\nargs: ${helper:args}";
@@ -124,8 +125,8 @@ fn the_check_refuses_a_bad_config() {
     }
 }
 
-/// A `user` is claimed, byte for byte: the host refuses two credentials of
-/// one consumer claiming one, naming both, with this sentence.
+/// A `user` is claimed, byte for byte. When two credentials of one consumer
+/// claim the same one, the host refuses them with this sentence and names both.
 #[test]
 fn the_check_claims_the_user() {
     let claims = testing::check(
@@ -255,8 +256,8 @@ fn two_credentials_merge_into_one_kubeconfig() {
     }
 }
 
-/// One user from two credentials is refused at the merge too, naming both
-/// and the user: the check's claims refuse it first, at parse.
+/// The merge also refuses one user from two credentials, and names both and the
+/// user. The check's claims refuse it earlier, at parse.
 #[test]
 fn one_user_from_two_credentials_is_refused() {
     let err = merge(vec![

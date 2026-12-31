@@ -14,11 +14,11 @@ use plugin_sdk::host::RequiresError;
 use serde_json::json;
 use tempfile::TempDir;
 
-/// The names of the plugins whose root of heph's has gone, in this order.
+/// The names of the plugins whose heph root has been dropped, in that order.
 pub(super) type Gone = Arc<Mutex<Vec<String>>>;
 
-/// The files of one plugin: `code`, which says how it starts. They go with heph's root for the plugin,
-/// which goes as the plugin's connection is closed or its host ends the reference.
+/// The files of one plugin: `code`, which says how it starts. They are dropped with heph's root for the
+/// plugin. That happens when the plugin's connection is closed, or when its host drops the reference.
 struct Of {
     name: String,
     dir: TempDir,
@@ -47,7 +47,7 @@ impl Drop for Of {
     }
 }
 
-/// heph's function `x.whose`, for one plugin: its name.
+/// heph's function `x.whose` for one plugin. It returns the plugin's name.
 struct Whose(String);
 
 #[async_trait::async_trait]
@@ -57,7 +57,8 @@ impl PluginFn for Whose {
     }
 }
 
-/// The plugin `name`, whose `x.whose` says so. The registry has to be kept for that.
+/// What to load the plugin `name` with. Its `x.whose` returns `name` for as long as the caller keeps the
+/// registry.
 pub(super) fn known_as(name: &str, code: &str, gone: &Gone) -> (Load, Arc<FunctionRegistry>) {
     let dir = tempfile::tempdir().expect("a directory");
     std::fs::write(dir.path().join("code"), code).expect("an asset");
@@ -91,10 +92,10 @@ pub(super) fn known_as(name: &str, code: &str, gone: &Gone) -> (Load, Arc<Functi
     (Load { assets, ..load }, all)
 }
 
-/// A plugin, and what its calls of heph find.
+/// A plugin, and the functions that its calls to heph find.
 pub(super) type Known = (Loaded, Arc<FunctionRegistry>);
 
-/// The fixture as a host, and the rest of what it has.
+/// The fixture's host, and the plugin that it comes from.
 pub(super) fn hosts(gone: &Gone) -> (RemoteHost, Known) {
     let (given, all) = known_as("hosts", "", gone);
     let mut loaded = load(&library(), &given, Handle::current()).expect("the host");
@@ -136,7 +137,7 @@ pub(super) async fn called((loaded, _): &Known, name: &str, args: Vec<Value>) ->
     outcome.expect("an answer").value().clone()
 }
 
-/// Whose functions of heph's the plugin calls.
+/// The name of the plugin whose heph answers when `plugin` calls a function.
 pub(super) async fn whose(plugin: &Known) -> Value {
     let whose = ["x", "whose"].map(|it| Value::String(it.to_owned()));
     called(plugin, "relays", whose.into()).await
@@ -180,8 +181,8 @@ async fn a_guest_is_created_and_its_function_answers() {
     assert_eq!(says(&found), Some("heph-plugin-worker"));
 }
 
-/// What the author's host says of a guest that it cannot run is in the error, and nothing of the guest
-/// is left. The host goes on.
+/// The error has what the author's host says of a guest that it cannot run. Nothing of the guest is left,
+/// and the host goes on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guest_that_its_host_or_its_create_refuses_is_not_loaded() {
     init_with_sink(Box::new(Supervisor));
@@ -192,7 +193,7 @@ async fn a_guest_that_its_host_or_its_create_refuses_is_not_loaded() {
     assert_eq!(why, "starting the plugin \"guest\": no such code");
     until_gone(&gone, &["guest"]).await;
 
-    // Nor is a process that it had started by then.
+    // A process that the guest had started by then ends too.
     let dir = tempfile::tempdir().expect("a directory");
     let left = dir.path().join("left");
     std::fs::write(&left, "").expect("a file");
@@ -203,9 +204,8 @@ async fn a_guest_that_its_host_or_its_create_refuses_is_not_loaded() {
     assert_eq!(whose(&own).await, text("hosts"));
 }
 
-/// The error says what of the host panicked, and for which guest. The plugin that has the host is what
-/// is broken, and not the one that it was asked about. A guest that runs notices nothing, and others
-/// can come after it.
+/// The error says which method of the host panicked, and for which guest. It blames the plugin that provides
+/// the host, and not the guest. A guest that already runs notices nothing, and new guests can still open.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panic_in_an_adapter_fails_the_guest() {
     let gone = Gone::default();
@@ -256,7 +256,7 @@ async fn a_host_says_what_it_can_run() {
     );
 }
 
-/// What each asks heph for, and the processes that it starts, go to its own root of heph's.
+/// The calls of each, and the processes that each starts, go to its own heph root.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guest_and_its_host_have_each_their_own_heph() {
     init_with_sink(Box::new(Supervisor));
@@ -276,8 +276,8 @@ async fn a_guest_and_its_host_have_each_their_own_heph() {
     by_host.ends().await;
 }
 
-/// Everything that heph has of the host goes first. The host's connection is closed with the last thing
-/// of the guest, and after the guest has ended.
+/// heph drops everything that it has of the host first. The host's connection still stays open until heph
+/// drops the last component of the guest, and closes only after the guest has ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_is_there_for_as_long_as_its_guest() {
     let gone = Gone::default();
@@ -294,11 +294,11 @@ async fn a_host_is_there_for_as_long_as_its_guest() {
     staying.expect("a target");
 
     drop((host, own));
-    // The guest still answers after it, and the host can't have gone before that.
+    // The guest still answers after the drop, so the host cannot have gone before that.
     assert_eq!(whose(&guest).await, text("guest"));
     until_gone(&gone, &[]).await;
 
-    // One component of the guest is enough.
+    // One component of the guest is enough to keep the host.
     let (loaded, _all) = guest;
     let provider = only(loaded);
     get(&provider, "//a:thread").await.expect("a target");
@@ -309,8 +309,8 @@ async fn a_host_is_there_for_as_long_as_its_guest() {
     runs::until(&stays, "gone").await;
 }
 
-/// A hook hears the end of the build after heph has let go of everything else. What the host's plugin
-/// has started may run the guest, so it is there until the hook has ended.
+/// A hook hears the end of the build after heph has dropped everything else. A process that the host's
+/// plugin has started may run the guest, so heph keeps that process until the hook has ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guests_hook_holds_the_hosts_processes() {
     init_with_sink(Box::new(Supervisor));
@@ -342,8 +342,8 @@ async fn a_guests_hook_holds_the_hosts_processes() {
     until_gone(&gone, &["guest", "hosts"]).await;
 }
 
-/// Two are opened at the same time, and work at the same time. One of them goes, with what it has started,
-/// while the other is at work.
+/// Two guests open at the same time, and work at the same time. One of them goes, with the processes that
+/// it has started, while the other still works.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_guests_at_once_are_kept_apart() {
     init_with_sink(Box::new(Supervisor));
@@ -378,7 +378,7 @@ async fn two_guests_at_once_are_kept_apart() {
     by_one.ends().await;
     by_two.lives().await;
 
-    // Another of the same name, on the host that has run one before.
+    // The host can run another guest with the name of one that is gone.
     let again = guest(&host, "one", &gone);
     assert_eq!(whose(&again).await, text("one"));
     drop((again, host, own));

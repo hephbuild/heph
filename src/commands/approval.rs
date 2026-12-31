@@ -15,12 +15,11 @@ use hcore::hasync::{Cancellable, StdCancellationToken};
 
 /// TUI-mode handler: register the gated target with the shared
 /// [`ApprovalCenter`] (rendered on the live view) and await the user's decision.
-/// `--auto-approve` short-circuits to yes without surfacing a prompt.
+/// With `--auto-approve` the answer is yes, without a prompt.
 ///
-/// One handler serves one build's request (`Engine::new_state_full`),
-/// so it holds that build's scope on the center: a standing Y/N covers this
-/// build's requests only, and ends when the request (and so this handler) is
-/// dropped.
+/// One handler serves one build's request (`Engine::new_state_full`), so it
+/// holds that build's scope on the center. A standing Y/N covers the requests of
+/// this build only, and ends when the request, and so this handler, is dropped.
 pub struct TuiApprovalHandler {
     center: ApprovalCenter,
     build: ApprovalBuild,
@@ -70,8 +69,8 @@ impl ApprovalHandler for TuiApprovalHandler {
 
 /// Non-TUI (CI / piped / `--no-tui`) handler: always print the notice to stderr,
 /// then let the target through only when `--auto-approve` was passed. It never
-/// prompts — there is no interactive view to host a decision — so without the
-/// flag the gated target is rejected.
+/// prompts, because there is no interactive view to answer in. Without the flag
+/// the gated target is rejected.
 pub struct CliApprovalHandler {
     auto_approve: bool,
 }
@@ -105,7 +104,7 @@ impl ApprovalHandler for CliApprovalHandler {
 
 /// Log every notice's contents, read from the store. Always runs in non-TUI
 /// mode, regardless of `--auto-approve`, so a gated target's notice is never
-/// silently skipped. Whether it goes through is the line after it.
+/// silently skipped. The line after it says whether the target goes through.
 async fn log_notice(req: &ApprovalRequest) {
     if req.notices.is_empty() {
         return;
@@ -238,9 +237,9 @@ mod tests {
         let center = ApprovalCenter::new();
         let handler = TuiApprovalHandler::new(center.clone(), false);
         let ctoken = StdCancellationToken::new();
-        // Drive the handler and the responder concurrently: the handler enqueues
-        // and parks on the receiver; the responder waits for the prompt to appear,
-        // then approves it.
+        // The handler and the responder run at the same time: the handler enqueues
+        // and waits on the receiver, and the responder waits for the prompt to
+        // appear, then approves it.
         let (decided, ()) = tokio::join!(handler.request_approval(req(), &ctoken), async {
             loop {
                 if let Some(view) = center.current() {
@@ -264,8 +263,8 @@ mod tests {
         assert!(!handler.request_approval(req(), &ctoken).await.unwrap());
     }
 
-    /// A notice stands out of the log around it as a target's log does, and
-    /// what it holds can't draw over the frame or the terminal.
+    /// A notice has the same frame in the log as a target's log, and its content
+    /// can't draw over the frame or the terminal.
     #[test]
     fn a_notice_is_framed_as_a_log_is() {
         assert_eq!(

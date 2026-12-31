@@ -1,35 +1,31 @@
-//! On-demand stack growth for the transparent-group re-inline — the one
-//! recursion in `result_addr` that still nests poll frames.
+//! On-demand stack growth for nested transparent groups, the one recursion in
+//! `result_addr` that nests poll frames without another guard.
 //!
-//! The memoized result/meta descent is O(1) stack per level, but no longer
-//! because a task-backed memoizer puts every body on its own stack: since
-//! `hmemoizer::task_cell` began polling cold bodies inline, that descent
-//! recurses on the caller's stack and is kept flat by its *own*
+//! The memoized result/meta descent needs no wrapper. `hmemoizer::task_cell`
+//! polls cold bodies inline, on the caller's stack, under its *own*
 //! `stacker::maybe_grow` (see `INLINE_RED_ZONE` there). So
-//! `deep_warm_chain_completes_on_a_2mib_stack` still passes without this
-//! wrapper — just for a different reason than it used to.
+//! `deep_warm_chain_completes_on_a_2mib_stack` passes without this wrapper.
 //!
-//! Transparent groups are different by design:
-//! they are inlined *before* the memoizer — nothing to deduplicate — so a
-//! group whose member is another group recurses through `result_addr` in the
-//! caller's own poll, one boxed `#[async_recursion]` frame per nesting level.
-//! Deep enough group chains overflow a 2 MiB worker stack (the
-//! `deep_transparent_group_chain_completes_on_a_2mib_stack` test goes red
-//! without this wrapper at 300 levels on a debug build).
+//! Transparent groups are inlined *before* the memoizer, because there is
+//! nothing to deduplicate. A group whose member is another group recurses
+//! through `result_addr` in the caller's own poll, one boxed
+//! `#[async_recursion]` frame per nesting level. A deep enough chain of groups
+//! overflows a 2 MiB worker stack: without this wrapper,
+//! `deep_transparent_group_chain_completes_on_a_2mib_stack` fails at 300 levels
+//! on a debug build.
 //!
 //! So the group branch wraps its recursive calls in [`GrowStack`]: every
-//! `poll` runs under [`stacker::maybe_grow`] — a couple-instruction check on
-//! the hot path, allocating a fresh stack segment only when headroom runs
-//! low. The same approach rustc uses for deeply recursive ASTs.
+//! `poll` runs under [`stacker::maybe_grow`]. That is a check of a few
+//! instructions, and it allocates a fresh stack segment only when little stack
+//! remains. rustc uses the same approach for deeply recursive ASTs.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 /// If less than this much stack remains when a wrapped future is polled, grow.
-/// Inherited from the wrapper's memoized-descent era (sized for ~100 KiB
-/// levels); generous for the group re-inline's ~KB frames, and the check is
-/// cheap enough that right-sizing it buys nothing.
+/// This is far more than the frames of nested groups need (about 1 KB each).
+/// The check is cheap, so a smaller value would gain nothing.
 const RED_ZONE: usize = 512 * 1024;
 
 /// Size of each freshly allocated stack segment. Large enough to host many
@@ -66,10 +62,9 @@ mod tests {
     use super::*;
 
     /// Deeply self-recursive future that resolves entirely synchronously (it
-    /// never awaits anything that returns `Pending`), so driving it builds the
-    /// full recursion depth on the poll stack in one shot — exactly the cascade
-    /// that overflows the engine's worker stack. Each level is wrapped in
-    /// `grow_stack`.
+    /// never awaits anything that returns `Pending`). One poll therefore builds
+    /// the full recursion depth on the stack, which is what overflows the
+    /// engine's worker stack. Each level is wrapped in `grow_stack`.
     fn deep(n: usize) -> Pin<Box<dyn Future<Output = usize> + Send>> {
         Box::pin(async move {
             if n == 0 {
@@ -81,8 +76,8 @@ mod tests {
 
     #[test]
     fn grow_stack_survives_deep_synchronous_recursion() {
-        // A small stack that the un-grown recursion would blow well before this
-        // depth. With `grow_stack` it allocates fresh segments and completes.
+        // Without `grow_stack`, the recursion overflows this small stack well
+        // before this depth.
         let handle = std::thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(|| futures::executor::block_on(deep(20_000)))
@@ -92,14 +87,13 @@ mod tests {
 
     /// `maybe_grow` has to work on a *tokio worker*, not just on a thread we sized
     /// ourselves: `remaining_stack()` must resolve the bounds of a runtime-owned
-    /// thread, and the segment switch must survive being driven through a task.
-    /// That is the shape every caller uses — `Engine::result` spawns each target,
-    /// and both TUI backends spawn the app future — so the wrapper is load-bearing
-    /// exactly here.
+    /// thread, and the segment switch must work inside a task. Every caller runs
+    /// that way: `Engine::result` spawns each target, and both TUI backends spawn
+    /// the app future.
     ///
     /// The stack size is set explicitly rather than left to tokio's 2 MiB default:
-    /// the default honours `RUST_MIN_STACK`, and under a large value this would
-    /// pass with the wrapper removed — a test that cannot fail.
+    /// the default honours `RUST_MIN_STACK`, and under a large value this test
+    /// would pass even with the wrapper removed.
     #[test]
     fn grow_stack_survives_deep_recursion_on_a_tokio_worker() {
         const DEPTH: usize = 20_000;

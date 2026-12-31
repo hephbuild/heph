@@ -190,7 +190,8 @@ pub struct Field {
     /// The field is the path of a records file; this is the message of its records.
     pub records: Option<String>,
     /// It may hold a secret: debug output says that it is there and how long it is, never what is in
-    /// it. Of a map the keys are shown, of a message nothing. Not in the digest.
+    /// it. For a map, debug output shows the keys. For a message, it shows only that the message is
+    /// there. Not in the digest.
     pub secret: bool,
 }
 

@@ -31,15 +31,15 @@ pub fn build_spec_firstparty(
             ("modfiles", &[go_mod_addr.format()][..]),
             ("srcfiles", &srcfiles),
         ],
-        // `-test` is what resolves TestEmbedFiles/XTestEmbedFiles and the test
-        // import sets. A package with no `_test.go` on disk has none of those,
-        // so the flag would only buy `go list` a second (test-variant) package
-        // load for fields that come back empty either way.
+        // `-test` resolves TestEmbedFiles/XTestEmbedFiles and the test import
+        // sets. A package with no `_test.go` on disk has none of those. The
+        // flag would then make `go list` load the package a second time (its
+        // test variant) for fields that are empty in any case.
         has_test_files,
     )?;
     // Only a first-party package has its `.go` sources staged into the sandbox
-    // (as `srcfiles` deps, codegen included). That is what lets the driver
-    // decide "this directory has no Go package" from the staged inputs alone.
+    // (as `srcfiles` deps, codegen included). So only there can the driver
+    // decide from the staged inputs alone that a directory has no Go package.
     spec.config
         .insert("firstparty".to_string(), Value::Bool(true));
     Ok(spec)
@@ -52,11 +52,11 @@ pub fn build_spec_stdlib(
     go_version: &str,
 ) -> anyhow::Result<TargetSpec> {
     // std ships `_test.go` files, but heph never builds std's tests: `list`
-    // emits only `_golist`/`build_lib` for a Stdlib package. Loading the test
-    // variants is pure cost.
-    // No `go_module`: the standard library belongs to no module, so it lands in
-    // the module-less cache rather than being attributed to whichever module
-    // happened to ask for it first.
+    // emits only `_golist`/`build_lib` for a Stdlib package. So nothing would
+    // use the test variants if they were loaded.
+    //
+    // No `go_module`: the standard library belongs to no module. It uses the
+    // module-less cache, not the cache of the module that asks for it first.
     build_spec_inner(addr, import_path, factors, go_version, "", &[], false)
 }
 
@@ -80,9 +80,9 @@ pub fn build_spec_thirdparty(
         // package, so nothing downstream can read a test field.
         false,
     )?;
-    // Threaded through to the driver so `resolve_package_addrs` can emit
-    // `download`-filter refs for thirdparty per-file addresses. NOT a runtime
-    // dep — `go list` still queries metadata via the host GOMODCACHE.
+    // The driver passes this to `resolve_package_addrs`, which emits filtered
+    // refs to the `download` target as the addresses of thirdparty files. It is
+    // not a runtime dep: `go list` reads metadata from the host GOMODCACHE.
     spec.config.insert(
         "thirdparty_download_addr".to_string(),
         Value::String(download_addr.format()),
@@ -122,22 +122,21 @@ fn build_spec_inner(
         "go_version".to_string(),
         Value::String(go_version.to_string()),
     );
-    // Which module's `GOCACHE` this listing uses. Carried in the config because
-    // the driver cannot work it out: finding a package's `go.mod` means walking
-    // the filesystem, and a driver sees only its sandbox.
+    // Which module's `GOCACHE` this listing uses. It is in the config because
+    // the driver cannot find it: the search for a package's `go.mod` walks the
+    // filesystem, and a driver sees only its sandbox.
     config.insert(
         "go_module".to_string(),
         Value::String(go_module.to_string()),
     );
-    // Computed from the factors this builder already holds, exactly as
-    // `build_compile_spec` does — the two must agree or one variant gets two
-    // caches and neither warms the other.
+    // Computed from the factors exactly as `build_compile_spec` does. If the two
+    // differ, one variant gets two caches and neither fills the other.
     config.insert(
         "go_variant".to_string(),
         Value::String(factors.variant_id()),
     );
-    // Whether `go list` gets `-test`. Carried in the config (not inferred in the
-    // driver) so it reaches the def hash — flipping it changes the artifact.
+    // Whether `go list` gets `-test`. It changes the artifact, so it is in the
+    // config, where it reaches the def hash. The driver does not infer it.
     config.insert("with_test".to_string(), Value::Bool(with_test));
     if !factors.build_tags.is_empty() {
         config.insert(
@@ -163,8 +162,8 @@ fn build_spec_inner(
             ),
         );
     }
-    // Set only for a race build, so an ordinary `_golist` spec (and the def hash
-    // derived from it) is exactly what it was before race mode existed.
+    // Set only for a race build. A `race` key in an ordinary `_golist` spec
+    // would change its def hash, and so miss every entry cached without it.
     if factors.race {
         config.insert("race".to_string(), Value::Bool(true));
     }
@@ -230,8 +229,8 @@ mod tests {
         )
     }
 
-    /// The module has to reach the driver through the config: the driver sees
-    /// only its sandbox, so it cannot find a `go.mod` to work it out itself.
+    /// The module must reach the driver through the config: the driver sees only
+    /// its sandbox, so it cannot search for the `go.mod` itself.
     #[test]
     fn the_spec_carries_the_module_for_the_gocache() {
         let spec = build_spec_firstparty(
@@ -252,8 +251,8 @@ mod tests {
         );
     }
 
-    /// Stdlib belongs to no module, so it must not be attributed to whichever
-    /// module happened to ask for it first.
+    /// Stdlib belongs to no module, so it must not use the cache of the module
+    /// that asks for it first.
     #[test]
     fn stdlib_lands_in_the_module_less_cache() {
         let spec = build_spec_stdlib(test_addr(), "fmt", &test_factors(), V).expect("spec");
@@ -347,8 +346,8 @@ mod tests {
             spec.config.get("goarch"),
             Some(Value::String(s)) if s == "amd64"
         ));
-        // GOROOT is no longer threaded from the host; the driver derives it from
-        // the staged hermetic SDK.
+        // GOROOT does not come from the host: the driver derives it from the
+        // staged SDK.
         assert!(
             !spec.config.contains_key("goroot"),
             "golist spec must not carry a host goroot"
@@ -376,9 +375,9 @@ mod tests {
 
     /// `-test` makes `go list` load the package a second time in its test
     /// configuration (~31% of the call's CPU on a shared `GOCACHE`; see
-    /// `driver_golist::golist_args`). std and thirdparty never build tests under
-    /// heph — `Provider::list` emits no test target for either — so nothing can
-    /// read a test field back and the flag must stay off.
+    /// `driver_golist::golist_args`). `Provider::list` emits no test target for
+    /// std or thirdparty, so nothing can read a test field and the flag must
+    /// stay off.
     #[test]
     fn test_stdlib_and_thirdparty_never_ask_for_test_metadata() {
         let std = build_spec_stdlib(test_addr(), "fmt", &test_factors(), V).unwrap();
@@ -405,9 +404,9 @@ mod tests {
         );
     }
 
-    /// First-party carries the caller's on-disk verdict through verbatim: a
-    /// package with `_test.go` files still needs `-test` to resolve
-    /// TestEmbedFiles/XTestEmbedFiles, one without has nothing to resolve.
+    /// A first-party spec carries what the caller found on disk. A package with
+    /// `_test.go` files needs `-test` to resolve TestEmbedFiles/XTestEmbedFiles.
+    /// A package without them has nothing to resolve.
     #[test]
     fn test_firstparty_with_test_follows_has_test_files() {
         for has_tests in [true, false] {

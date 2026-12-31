@@ -32,10 +32,10 @@ pub(crate) fn addr_from_view(addr: &pb::AddrView<'_>) -> anyhow::Result<Addr> {
     addr_from_pb(addr.to_owned_message()?)
 }
 
-/// Waits for `future` on this thread, for what can do nothing else.
+/// Waits for `future` on this thread, for a caller that cannot await.
 ///
-/// The plugin may need heph's threads for its answer, so if this is a worker of a runtime with several,
-/// its other work goes to another thread.
+/// The plugin may need heph's threads for its answer. So if this thread is a worker of a runtime with
+/// several threads, its other work goes to another thread.
 pub(crate) fn wait_for<F: Future>(future: F) -> F::Output {
     let wait = || futures::executor::block_on(future);
     match Handle::try_current().map(|on| on.runtime_flavor()) {
@@ -47,15 +47,15 @@ pub(crate) fn wait_for<F: Future>(future: F) -> F::Output {
 /// How long a plugin takes to start before heph says that it waits.
 pub(crate) const STILL_STARTING: Duration = Duration::from_secs(10);
 
-/// The start of a plugin. heph waits for it without a limit, and before there is a request that a user
-/// could stop.
+/// The start of a plugin. heph waits for it without a limit. No request exists yet that a user could
+/// stop.
 pub(crate) struct Starting {
     pub(crate) plugin: String,
     /// The host of a guest, as its manifest names it.
     pub(crate) host: Option<String>,
-    /// Says in heph's log that it is slow after this.
+    /// After this time, heph's log says that the plugin is still starting.
     pub(crate) after: Duration,
-    /// Has the timer.
+    /// The runtime whose timer measures `after`.
     pub(crate) on: Handle,
 }
 
@@ -81,8 +81,8 @@ impl Starting {
     }
 }
 
-/// A plugin that runs. Each of its components has one of these, after its handle: the last to go
-/// closes the connection.
+/// A plugin that runs. Each of its components has one of these, in a field after its handle, so that
+/// the handle is dropped first. Dropping the last one closes the connection.
 #[derive(Clone)]
 pub(crate) struct Caller {
     /// The plugin's name in heph's configuration.
@@ -95,8 +95,8 @@ pub(crate) struct Caller {
 }
 
 impl Caller {
-    /// Waits for the plugin's answer, also once `token` wants it to stop: the plugin hears of that,
-    /// and answers soon. A failure comes back as [`Self::failed`] has it.
+    /// Waits for the plugin's answer, even after `token` is cancelled: the plugin is told of that, and
+    /// answers soon. A failure comes back in the form that [`Self::failed`] gives it.
     pub(crate) async fn answered<O: Op<Session>>(
         &self,
         pending: Pending<O>,
@@ -152,8 +152,9 @@ impl Caller {
         })
     }
 
-    /// The plugin's failure of a call that heph made at `stage` under `token`, about `about` if about
-    /// one target. The plugin says neither where nor who it is, nor that heph wanted it to stop.
+    /// The plugin's failure of a call that heph made at `stage` under `token`. `about` is the target, if
+    /// the call was about one. heph adds the stage, the plugin's name and whether heph wanted the call
+    /// to stop, because the plugin says none of these.
     pub(crate) fn failed(
         &self,
         why: anyhow::Error,
@@ -164,16 +165,16 @@ impl Caller {
         self.failed_as(why, token.is_cancelled(), stage, about)
     }
 
-    /// [`Self::failed`] for a kind whose calls heph has no token for, and that asks heph nothing: heph
-    /// can only drop them.
+    /// [`Self::failed`] for a kind of component that asks heph nothing and whose calls have no token.
+    /// heph can only drop such a call.
     pub(crate) fn failed_by_itself(&self, why: anyhow::Error, stage: Stage) -> anyhow::Error {
         self.failed_as(why, false, stage, None)
     }
 
-    /// The one rule for whose cancel it is, whatever the kind: a plugin that says `cancelled` is
-    /// believed only if heph `stopped` the call. That is, heph wanted it to end, or answered a question
-    /// that the plugin asked for it with a cancel ([`Asked`]). Anything else is a failure of the
-    /// plugin's, in its words.
+    /// The one rule for whose cancel it is, for every kind of component. A plugin that says `cancelled`
+    /// is believed only if heph `stopped` the call: heph wanted the call to end, or answered a question
+    /// that the plugin asked for the call with a cancel ([`Asked`]). Anything else is the plugin's own
+    /// failure, in its words.
     pub(crate) fn failed_as(
         &self,
         why: anyhow::Error,
@@ -188,15 +189,16 @@ impl Caller {
         let why = failed_call(why, stage, &self.plugin, about);
         let Some((addr, lacking)) = about.zip(lacking(&why)) else {
             return match stopped {
-                // Whatever the plugin says to that, it has not failed.
+                // heph stopped the call, so the plugin has not failed, whatever it says.
                 true => why,
                 false => self.named(why),
             };
         };
         let lacking = self.said_of_switch(lacking);
         let refused = self.id.target_lacks(&addr.to_string(), lacking);
-        // The refusal has the text of what lacks. Around an `Absent` is only heph's own name for the
-        // field, which says nothing to a user. What the plugin says around its own stays.
+        // The refusal already says what is missing. The context around an `Absent` is only heph's own
+        // name for the field, which means nothing to a user. The context that a plugin puts around
+        // its own error stays.
         let rest = match why.is::<Absent>() {
             true => None,
             false => without_missing(why),
@@ -213,12 +215,13 @@ impl Caller {
         guest.unwrap_or_else(|| format!("plugin `{}`", self.plugin))
     }
 
-    /// `why` after the name of the guest that it is a failure of, and its host. Nothing is said of any
-    /// other plugin, nor of what is no fault of the guest's: another target's failure, a cycle, and the
-    /// end of a process, which is mostly the user's own command. Nor of a stop, which is never here.
+    /// `why`, with the name of the guest that failed and of its host in front. A plugin that is no guest
+    /// gets no name. Neither does a failure that is not the guest's fault: another target's failure, a
+    /// cycle, or the exit of a process, which is mostly the user's own command. A cancelled call never
+    /// comes here.
     ///
-    /// heph adds no advice, whichever kind of component was called. The guest works, and has answered
-    /// with an error: that is a build's ordinary failure, about what the user has written, and only the
+    /// heph adds no advice, whichever kind of component was called. The guest works and has answered
+    /// with an error. That is an ordinary build failure about what the user has written, and only the
     /// guest's words can say what to do about it. The failures that heph words itself, of a start or a
     /// broken guest, end with advice ([`PluginId::failed`]).
     fn named(&self, why: anyhow::Error) -> anyhow::Error {
@@ -234,8 +237,9 @@ impl Caller {
         }
     }
 
-    /// `lacking`, in heph's words if one of heph's own variables turns the feature off. The plugin
-    /// doesn't know of those, and can only say that heph, or the connection, lacks it.
+    /// `lacking`, in heph's words if one of heph's own environment variables turns the feature off. The
+    /// plugin doesn't know those variables, and can only say that heph, or the connection, lacks the
+    /// feature.
     fn said_of_switch(&self, lacking: Lacking) -> Lacking {
         let off = self.open.agreement().off();
         let known = features::ALL.iter().find(|f| f.name == lacking.feature);
@@ -252,27 +256,27 @@ impl Caller {
     }
 }
 
-/// What heph has answered badly for a reason of its own, of the questions that a plugin asks through one
-/// object.
+/// The cancels and the failures of other targets that heph has answered with, to the questions that a
+/// plugin asks through one object.
 ///
-/// Functions and assets belong to the whole plugin, so a cancel of theirs can't be laid to one call, and
-/// is not counted.
+/// Functions and assets belong to the whole plugin. A cancel of one of those can't be assigned to one
+/// call, so it is not counted.
 ///
-/// Every call makes one of these, and hardly any has something to tell: the box is for those that do.
+/// Every call makes one of these, and few have anything to record. The box is allocated only for those.
 #[derive(Clone, Default)]
 pub(crate) struct Stops(Arc<OnceLock<Box<Told>>>);
 
 #[derive(Default)]
 struct Told {
-    /// How many answers were a cancel of heph's own: a sign-in that the user ended, say.
+    /// How many answers were a cancel of heph's own, such as a sign-in that the user ended.
     stops: AtomicUsize,
-    /// The first failure of another target's that heph answered with.
+    /// The first failure of another target that heph answered with.
     upstream: OnceLock<UpstreamFailed>,
 }
 
 impl Stops {
-    /// `answer`, for heph to give to the question of `cx`. A plugin that ends its own question has not
-    /// heard a cancel of heph's.
+    /// Records and returns `answer`, heph's answer to the question of `cx`. If the plugin cancelled its
+    /// own question, nothing is recorded, because the cancel is not heph's.
     pub(crate) fn told<T>(&self, answer: anyhow::Result<T>, cx: &Cx) -> anyhow::Result<T> {
         match cx.cancel_reason() {
             None => self.told_by_heph(answer),
@@ -280,8 +284,8 @@ impl Stops {
         }
     }
 
-    /// [`Self::told`] for an answer that is heph's own for certain, and not the end that the plugin put to
-    /// its question.
+    /// [`Self::told`] for an answer that is certainly heph's own, and not the result of the plugin
+    /// cancelling its question.
     pub(crate) fn told_by_heph<T>(&self, answer: anyhow::Result<T>) -> anyhow::Result<T> {
         if let Err(why) = &answer {
             if is_cancelled(why) {
@@ -300,8 +304,9 @@ impl Stops {
         told.map_or(0, |told| told.stops.load(Ordering::Acquire))
     }
 
-    /// For a call that begins now. Of an object that several calls ask through, heph can't tell whose
-    /// question it is: each that waits while heph answers with a cancel counts as stopped.
+    /// For a call that begins now. When several calls ask through one object, heph can't tell which call
+    /// a question belongs to. So every call that waits while heph answers with a cancel counts as
+    /// stopped.
     pub(crate) fn begin(&self) -> Asked {
         Asked {
             before: self.count(),
@@ -323,12 +328,14 @@ impl Asked {
         self.stops.count() != self.before
     }
 
-    /// `why`, which the plugin failed the call with, or the failure of another target that heph had
-    /// answered it with. That one is recorded already, and what the plugin hands on of it is only
-    /// text: taken for its own, each target that needed the answer would be a failure beside it.
+    /// `why`, the plugin's failure of the call, or the failure of another target if heph had answered the
+    /// plugin with one. That failure is recorded already, and the plugin passes on only its text. If
+    /// heph took the text for the plugin's own failure, it would report one more failure for each target
+    /// that needed the answer.
     ///
-    /// heph can't tell whether the plugin failed for something else after it had gone on without that
-    /// answer. The user then sees it in the log, and as a failure once the other target is right.
+    /// heph can't tell whether the plugin went on without that answer and then failed for another
+    /// reason. The user then sees that reason in the debug log, and as a failure once the other target
+    /// is fixed.
     fn laid_to_its_cause(&self, why: anyhow::Error) -> anyhow::Error {
         match self.stops.0.get().and_then(|told| told.upstream.get()) {
             Some(upstream) if !is_cancelled(&why) => {
@@ -340,8 +347,8 @@ impl Asked {
     }
 }
 
-/// `why` as the failure of a call that heph never asked to stop. If it says that it was cancelled, that
-/// is only the plugin's words: taken for heph's own cancel, the target's failure would go unreported.
+/// `why` as the failure of a call that heph never asked to stop. If it says that it was cancelled, only
+/// its text is kept. If heph took it for its own cancel, the target's failure would go unreported.
 pub(crate) fn never_stopped(why: anyhow::Error) -> anyhow::Error {
     match is_cancelled(&why) {
         true => chain_frames(&why, None).rebuild(),
@@ -349,8 +356,8 @@ pub(crate) fn never_stopped(why: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// The plugin's wish to stop what it asked heph for, for heph's code that takes a token. A plugin that
-/// drops the call instead ends the [`work`] with it.
+/// The plugin's cancel of what it asked heph for, as a token for heph's code. If the plugin drops the
+/// call instead, the [`work`] ends with it.
 pub(crate) struct Stop(pub(crate) Cx);
 
 impl Cancellable for Stop {
@@ -371,7 +378,8 @@ impl Cancellable for Stop {
     }
 }
 
-/// heph's work for a plugin, on heph's own threads: the plugin's know nothing of heph's runtime.
+/// heph's work for a plugin, on heph's own threads, because the plugin's threads have no access to
+/// heph's runtime.
 /// It ends when the plugin drops the call.
 struct Task<T>(JoinHandle<anyhow::Result<T>>);
 
@@ -381,7 +389,7 @@ impl<T> Drop for Task<T> {
     }
 }
 
-/// Starts `body` at once, as what an op of the plugin's asks of heph.
+/// Starts `body` at once. It is the work that an op of the plugin asks heph for.
 pub(crate) fn work<T: Send + 'static, F>(
     on: &Handle,
     body: F,
@@ -395,7 +403,7 @@ where
             Ok(done) => return done,
             Err(failed) => failed,
         };
-        // Without the task's number, which is another one each time.
+        // The message leaves out the task's number, which differs from run to run.
         match failed.try_into_panic() {
             Ok(panic) => Err(panicked(&*panic)),
             Err(ended) => Err(ended).context("heph's work for a plugin"),
@@ -403,8 +411,8 @@ where
     }
 }
 
-/// Does `body` right here, on the plugin's thread, for an op that is answered at once. A panic is
-/// an error that says what one in [`work`] does.
+/// Runs `body` on the plugin's own thread, for an op that is answered at once. A panic becomes the same
+/// error as a panic in [`work`].
 pub(crate) fn at_once<T>(body: impl FnOnce() -> T) -> anyhow::Result<T> {
     catch_unwind(AssertUnwindSafe(body)).map_err(|panic| panicked(&*panic))
 }
@@ -447,7 +455,8 @@ mod tests {
         }
     }
 
-    /// The first step ends only with the line that says that it is slow. One that has ended says nothing.
+    /// The first step ends only once the log says that the plugin is still starting. A step that has
+    /// already ended logs nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_slow_start_is_named() {
         for (host, line) in [

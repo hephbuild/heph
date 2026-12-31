@@ -1,5 +1,5 @@
 //! What happens to a message on its way out and in. The generator implements these traits for every
-//! message of the protocol; the walks over the fields are its text, and what they share is here.
+//! message of the protocol. It writes the walks over the fields, and what they share is here.
 //!
 //! - A sender calls [`Message::outgoing`]: what belongs to a feature that is off is left out, or
 //!   the message is refused. Then the message passes the receiver's own check.
@@ -78,8 +78,8 @@ pub trait Message {
 
 /// An owned message of the newest number, and what it is in the `wire` tree.
 ///
-/// Nothing is lost on the way there or back: what one of them does not know goes along as unknown,
-/// for the check to find. The way back fails where a retired element is still set.
+/// Nothing is lost on the way there or back: what one of them does not know stays as an unknown
+/// field, and the check finds it. The way back fails where a retired element is still set.
 pub trait Newest: Message + buffa::Message {
     type Wire: Past + buffa::Message + From<Self> + TryInto<Self, Error = Bad>;
 }
@@ -287,7 +287,8 @@ impl Unknown for UnknownFieldsView<'_> {
         if self.is_empty() {
             return None;
         }
-        // Field 0 is none: the fields are there, and cannot be read again.
+        // 0 is the number of no field. It says that there are unknown fields which cannot be
+        // read again.
         Some(self.to_owned().ok().and_then(|f| f.first()).unwrap_or(0))
     }
 }
@@ -317,7 +318,7 @@ pub fn fit_value<E: Value>(
     v: &EnumValue<E>,
     f: &Features,
 ) -> Result<bool, Refused> {
-    // An unknown one is the check's to refuse.
+    // An unknown value is kept here, and the check refuses it.
     let feature = v.as_known().and_then(|known| known.feature());
     feature.map_or(Ok(true), |feature| f.keeps(at, feature))
 }

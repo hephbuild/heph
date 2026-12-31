@@ -1,11 +1,11 @@
 //! The engine half of the exec-runner seam: turn a runner *address* into a
 //! rewritten spec.
 //!
-//! `hexecrunner` cannot do this itself. Reading a runner target's output is
-//! `Engine::result_addr`, and the engine already depends on that crate through
-//! every driver — naming it there would close a dependency cycle. So the
-//! resolver is installed into the crate's process-global slot at engine
-//! construction, the same way `hproc`'s supervisor sink is.
+//! `hexecrunner` cannot do this itself. Reading a runner target's output needs
+//! `Engine::result_for`, and the engine already depends on that crate through
+//! every driver, so naming the engine there would close a dependency cycle.
+//! Instead, the engine installs the resolver into the crate's process-global
+//! list of hosts, as it does with `hproc`'s supervisor sink.
 
 use crate::engine::Engine;
 use crate::engine::driver::TargetAddr;
@@ -27,35 +27,36 @@ use std::sync::{Arc, Mutex, Weak};
 /// Resolves runner addresses against the live engine and dispatches through the
 /// registry.
 pub struct EngineRunnerHost {
-    /// Weak so the host, which lives in a process-global, cannot keep the
-    /// engine alive past its own teardown.
+    /// Weak, so that the host, which a process-global holds, cannot keep the
+    /// engine alive after its teardown.
     engine: Weak<Engine>,
     registry: Arc<RunnerRegistry>,
     /// Parsed configs, keyed on the runner target's **hashout**.
     ///
     /// The hashout is content-addressed, so a given hashout always parses to
-    /// the same config — the cache is sound process-wide and bounded by the
-    /// number of distinct runner configurations, which is tiny.
+    /// the same config. The cache is therefore sound for the whole process, and
+    /// it holds at most one entry per distinct runner configuration, of which
+    /// there are few.
     ///
-    /// Note what is *not* cached: the `result_addr` call itself. Memoizing that
-    /// on the address would let a waiter skip the `DepDag` edge insert, which
-    /// is the engine's only synchronous cycle check — a real dependency cycle
-    /// would then hang in the memoizer instead of surfacing as a typed
-    /// `CycleError`. `ProviderExecutor::result` documents this; the rule is
-    /// "cache the derived value, never the resolution".
+    /// The `result_for` call itself is *not* cached: cache the derived value,
+    /// never the resolution. Memoizing the call on the address would let a
+    /// waiter skip the `DepDag` edge insert, which is the engine's only
+    /// synchronous cycle check. A real dependency cycle would then hang in the
+    /// memoizer instead of failing with a typed `CycleError`. See
+    /// `ProviderExecutor::result`.
     parsed: Mutex<HashMap<String, RunnerConfig>>,
 }
 
-/// The runs going on in an engine, by [`RunRequest::run_id`]: what a run may
-/// ask the engine for is read from its own def.
+/// The runs in progress in an engine, by [`RunRequest::run_id`]. The engine
+/// reads from a run's own def what that run may ask for.
 ///
 /// [`RunRequest::run_id`]: crate::engine::driver::RunRequest::run_id
 pub(crate) type LiveRuns = parking_lot::Mutex<HashMap<String, Arc<LiveRun>>>;
 
 /// One call of a driver's `run`.
 pub(crate) struct LiveRun {
-    /// The run's own state: its parent is `target`, so a runner resolved on it
-    /// is an edge from the target that waits for it.
+    /// The run's own state. Its parent is `target`, so resolving a runner on it
+    /// adds an edge from the target that waits for the runner.
     rs: Arc<RequestState>,
     /// The def the run was given: after `apply_transitive`, with its groups
     /// not expanded.
@@ -78,7 +79,8 @@ impl RunRegistration {
 
 impl Drop for RunRegistration {
     fn drop(&mut self) {
-        // Dropped after the lock: it can be the last holder of the whole request.
+        // Dropped after the lock is released: `run` can be the last holder of
+        // the whole request.
         let run = self.engine.live_runs.lock().remove(&self.id);
         drop(run);
     }
@@ -88,8 +90,8 @@ impl LiveRun {
     /// Refuse a runner that is not a hashed runner input of the run's target.
     ///
     /// The runner's output reaches the target's key through that input alone.
-    /// Under any other runner the run would make an output that no key
-    /// describes; and if that runner were built from the target, each would
+    /// Under any other runner, the run would make an output that no key
+    /// describes. If that runner were built from the target, each would also
     /// wait for the other, with no edge to show the cycle.
     fn refuse_undeclared(&self, asked: &TargetAddr) -> anyhow::Result<()> {
         let inputs = self.target.inputs.iter();
@@ -143,10 +145,9 @@ impl EngineRunnerHost {
 
     /// Read `runner.json` out of a resolved runner target's artifacts.
     ///
-    /// The contract is exactly one file, named [`RUNNER_JSON`]. Enforced rather
-    /// than "take the first": a driver that emits two files, or none, is a bug
-    /// the runner's author needs told about by address, not something to guess
-    /// past.
+    /// The output must be exactly one file, named [`RUNNER_JSON`]. A driver that
+    /// emits two files, or none, has a bug. The error names the runner's address
+    /// so that its author can fix it; taking the first file would hide the bug.
     pub(crate) fn read_config(res: &EResult, addr: &str) -> anyhow::Result<Vec<u8>> {
         use std::io::Read as _;
 
@@ -197,16 +198,16 @@ impl EngineRunnerHost {
     /// Resolve the runner target for a run that declares it, and return its
     /// parsed config: the `runner.json` that the run's key covers.
     ///
-    /// The resolution is a read of an input that was built before the run
-    /// started, on the run's own state.
+    /// The resolution, on the run's own state, only reads an input that was
+    /// built before the run started.
     ///
-    /// The `Arc<EResult>` is dropped before this returns, and that is
-    /// load-bearing rather than tidy: a resolved result carries a riding
-    /// `flock` read guard on its address's result lock. Holding one for the
-    /// lifetime of a spawned child would pin the runner target for every
-    /// in-flight target at once, and any attempt to re-execute it would block
-    /// on the write lock — a hang whose only symptom is an ENOENT on a lock
-    /// file, with nothing pointing at locks.
+    /// The `Arc<EResult>` must be dropped before this returns, because a
+    /// resolved result holds a `flock` read guard on the result lock of its
+    /// address. If a run held it for as long as its child process lives, every
+    /// running target would keep the runner target locked. An attempt to execute
+    /// the runner again would then block on the write lock. The only symptom of
+    /// that hang is an ENOENT on a lock file, and nothing says that a lock is
+    /// the cause.
     async fn resolve(
         &self,
         run_id: &str,
@@ -214,8 +215,8 @@ impl EngineRunnerHost {
     ) -> anyhow::Result<(RunnerConfig, Arc<LiveRun>)> {
         let (engine, run) = self.live_run(run_id)?;
         run.refuse_undeclared(addr)?;
-        // A spawn's runner failure is reported as text, as it always was:
-        // only `prepare_runner`'s callers read its causes.
+        // A spawn reports a runner failure as text, because only the callers of
+        // `prepare_runner` read its causes.
         let cfg = resolve_config(
             &engine,
             Arc::clone(&run.rs),
@@ -239,12 +240,14 @@ pub(crate) fn names_a_runner(target: &TargetDef) -> bool {
 }
 
 /// Refuse the runner at `addr` when its dependents are keyed on its `hashin`,
-/// or it is a group of such a target (H7, [`HashinRunner`]), whatever the
-/// driver labelled the input that names it.
+/// or when it is a group with such a target among its members. The runner's
+/// output, and so its `fingerprint`, would then reach no key ([`HashinRunner`]).
+/// The refusal does not depend on how the driver labelled the input that names
+/// the runner.
 ///
-/// Call it once the runner's result is in: the defs read here are then the
-/// ones that result memoized on `rs`, so nothing is evaluated and no cycle can
-/// be met outside the graph that reports it.
+/// Call it only after the runner's result is resolved. That result memoized on
+/// `rs` the defs that this reads, so this evaluates nothing, and it cannot meet
+/// a cycle outside the graph that reports cycles.
 async fn refuse_hashin_runner(
     engine: &Arc<Engine>,
     rs: &Arc<RequestState>,
@@ -278,9 +281,12 @@ async fn refuse_hashin_runner(
 }
 
 /// Refuse to run `consumer` in what `res` holds of its runner input `runner`,
-/// unless the consumer's key was made from it (D7, for the one input that no
-/// run stages). The two come from one result, unless the runner's cache entry
-/// went between the key and the run, and the runner built something else.
+/// unless the consumer's key was made from it. The check of staged inputs
+/// against the key does not cover a runner, because no run stages it.
+///
+/// The key and `res` normally come from one result. They differ when the
+/// runner's cache entry was removed between the key and the run, and the runner
+/// then built something else.
 async fn check_within_key(
     engine: &Arc<Engine>,
     rs: &Arc<RequestState>,
@@ -294,7 +300,8 @@ async fn check_within_key(
         .with_context(|| format!("{consumer}: read its inputs"))?;
     let mut keyed = std::collections::HashSet::new();
     for (idx, (input, def)) in expanded.with_defs().enumerate() {
-        // A runner that is a group is an input of its members, each via it.
+        // A runner that is a group is expanded into its members, and `via`
+        // names the group that each member came from.
         let declared = expanded.via(idx).map_or(&input.r#ref.r#ref, |v| &v.group);
         if input.origin != InputOrigin::Runner || *declared != runner.r#ref {
             continue;
@@ -320,7 +327,7 @@ async fn check_within_key(
     Ok(())
 }
 
-/// The run that [`resolve_config`] resolves one of the runner inputs for.
+/// The run for which [`resolve_config`] resolves a runner input.
 struct DeclaredBy<'a> {
     consumer: &'a Addr,
     /// See [`EngineRunnerHost::parsed`].
@@ -331,9 +338,9 @@ struct DeclaredBy<'a> {
 /// validated config.
 ///
 /// The resolution is `result_for` on `rs`, so it is an edge from `rs`'s
-/// parent in that request's graph. For a run (`run`), the config is held to
-/// the run's key, and its parse is cached by hashout; the resolution itself is
-/// never cached.
+/// parent in that request's graph. For a run (`run`), the config must be the one
+/// that the run's key was made from, and the parsed config is cached by hashout.
+/// The resolution itself is never cached.
 async fn resolve_config(
     engine: &Arc<Engine>,
     rs: Arc<RequestState>,
@@ -343,14 +350,15 @@ async fn resolve_config(
 ) -> anyhow::Result<RunnerConfig> {
     let formatted = addr.r#ref.format();
 
-    // Always resolved, never memoized here — see `parsed`. `addr` selects
-    // no group (refused in `prepare`, and a prepared runner is built from a
-    // bare address), so this reads every group: the config *is* the output.
+    // Always resolved, never memoized here: see `EngineRunnerHost::parsed`.
+    // `addr` selects no group, because `prepare` refuses one and a prepared
+    // runner is built from a bare address. So this reads every group: the
+    // config is the whole output.
     let res = Arc::clone(engine)
         .result_for(Arc::clone(&rs), addr, &ResultOptions::default())
         .await
-        // Typed causes kept: a credential walk tells a cycle from a skip by
-        // its `CycleError`.
+        // This keeps the typed causes: a credential walk tells a cycle from a
+        // skip by its `CycleError`.
         .with_context(|| format!("runner {formatted}: resolve"))?;
     refuse_hashin_runner(engine, &rs, &addr.r#ref).await?;
     if let Some(run) = &run {
@@ -390,10 +398,10 @@ async fn resolve_config(
 
 impl Engine {
     /// Register a run of `target` by `driver`, under an id of its own, for as
-    /// long as what comes back is held.
+    /// long as the returned registration is held.
     ///
-    /// The id is process-unique, as request ids are: a process can hold
-    /// several engines, and [`RunnerHost::owns`] picks one by it.
+    /// The id is unique in the process, as request ids are, because a process
+    /// can hold several engines and [`RunnerHost::owns`] picks one by this id.
     pub(crate) fn begin_run(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -418,12 +426,14 @@ impl Engine {
     /// Resolve the runner target at `addr` on `rs` and hold its parsed config,
     /// to spawn under with [`hexecrunner::RunnerRef::prepared`].
     ///
-    /// For a caller whose resolution must be an edge from `rs`'s parent (a
-    /// credential's walk resolves its runners on the credential's state, so a
-    /// runner that depends on the credential's consumer is a `CycleError`),
-    /// and whose spawns must not look the request up again. The runner's
-    /// result is dropped before this returns (see `resolve`): what is held is
-    /// the config and this engine's registry, which pin nothing.
+    /// It is for a caller whose resolution must be an edge from `rs`'s parent,
+    /// and whose spawns must not look the request up again. A credential's walk
+    /// is one: it resolves its runners on the credential's state, so a runner
+    /// that depends on the credential's consumer is a `CycleError`.
+    ///
+    /// The runner's result is dropped before this returns (see
+    /// `EngineRunnerHost::resolve`). The caller holds only the config and this
+    /// engine's registry, which keep no lock.
     pub async fn prepare_runner(
         self: &Arc<Self>,
         rs: Arc<RequestState>,
@@ -447,19 +457,21 @@ impl Engine {
 
 impl Engine {
     /// Whether a target with `inputs` runs through an exec runner that keeps
-    /// the presented credential files it started with (R-E3,
-    /// [`ExecRunner::pins_presented_files`]), so a rewrite never reaches it.
+    /// the presented credential files it started with
+    /// ([`ExecRunner::pins_presented_files`]), so a rewrite never reaches it.
     ///
-    /// No runner input: the target runs here and sees every rename. A runner
-    /// whose `runner.json` cannot be read, or that names no registered
-    /// runner, is taken to pin: an event never claims a refresh the target
-    /// may not see. (Its spawn fails on the same resolution anyway.)
+    /// A target with no runner input runs on this host and sees every rename.
+    /// This also answers `true` for a runner whose `runner.json` cannot be read
+    /// or names no registered runner, so that an event never claims a refresh
+    /// that the target may not see. The spawn fails on the same resolution
+    /// anyway.
     ///
-    /// The resolution is the one the exec driver makes at spawn
-    /// ([`EngineRunnerHost::resolve`]), from the same run, under the same
-    /// pools: the runner is a hashed input, built before `hashin`, so this
-    /// reads a result and waits on nothing the spawn would not. Each result,
-    /// and its riding read lock, is dropped before anything else is asked.
+    /// The exec driver makes the same resolution at spawn
+    /// ([`EngineRunnerHost::resolve`]), from the same run and under the same
+    /// pools. The runner is a hashed input, built before `hashin`, so this only
+    /// reads a result, and waits on nothing that the spawn would not wait on.
+    /// Each result, and the read lock it holds, is dropped before the next
+    /// question.
     ///
     /// [`ExecRunner::pins_presented_files`]: hexecrunner::registry::ExecRunner::pins_presented_files
     pub(crate) async fn runner_pins_files(
@@ -493,16 +505,17 @@ impl Engine {
         false
     }
 
-    /// Refuse `target`, whose dependents are keyed on its `hashin`, under a
-    /// runner that reads host variables at each spawn (H7): its run sees them,
-    /// and no hash holds them.
+    /// Refuse `target`, when its dependents are keyed on its `hashin`, under a
+    /// runner that reads host variables at each spawn: the target's run sees
+    /// them, and no hash holds them.
     ///
-    /// The other refusals of `hashin_mode::check` are made on the def. This
-    /// one is in the runner's output, so it waits until the target is about
-    /// to run, or to be realized for a dependent: a hit may have been built
-    /// before the target said `"inputs"`, which is not in its key. The runner
-    /// is a hashed input, so it is built by now. Answered once per request,
-    /// and free for a target with no runner or another mode.
+    /// `hashin_mode::check` makes the other refusals from the def. This one
+    /// needs the runner's output, so it waits until the target is about to run,
+    /// or to be realized for a dependent. A cache hit needs the check too: it
+    /// may have been built before the target said `"inputs"`, which is not in
+    /// its key. The runner is a hashed input, so it is already built. The check
+    /// runs once per request, and costs nothing for a target with no runner or
+    /// with another mode.
     ///
     /// `rs`'s parent is `target`.
     pub(crate) async fn refuse_unhashed_runner_env(
@@ -558,13 +571,13 @@ impl Engine {
     ) -> anyhow::Result<RunnerConfig> {
         let formatted = addr.format();
         // A bare address selects no group, so `result_for` reads them all:
-        // the config *is* the output.
+        // the config is the whole output.
         let runner = TargetAddr::from(addr.clone());
         let res = Arc::clone(self)
             .result_for(Arc::clone(rs), &runner, &ResultOptions::default())
             .await
-            // Typed causes kept: a stop, or a runner that failed on its own,
-            // is not the failure of the target that names it.
+            // This keeps the typed causes: a stop, or a runner that failed on
+            // its own, is not the failure of the target that names it.
             .with_context(|| format!("runner {formatted}: resolve"))?;
         refuse_hashin_runner(self, rs, addr).await?;
         let bytes = EngineRunnerHost::read_config(&res, &formatted)?;
@@ -576,14 +589,14 @@ impl Engine {
     /// `addr` reaches `endpoint` on this host
     /// ([`HostRoute::route_to_client`]).
     ///
-    /// Nothing here is cached and nothing reaches a hash: the runner target
-    /// is one of the consumer's hashed inputs, built before it ran, so this
-    /// is a read of a resolved result through the consumer's own request,
-    /// the same read the run's runner host makes, and the result's read
-    /// guard is dropped before the runner is asked (see
-    /// [`EngineRunnerHost::resolve`]). A runner target that cannot be read
-    /// here is unreachable: the answer fails closed, and the spawn would fail
-    /// on the same resolution.
+    /// Nothing here is cached and nothing reaches a hash. The runner target is
+    /// one of the consumer's hashed inputs, built before the consumer ran. So
+    /// this only reads a resolved result through the consumer's own request, as
+    /// the run's runner host does. The result's read guard is dropped before
+    /// the runner is asked (see [`EngineRunnerHost::resolve`]).
+    ///
+    /// When the runner target cannot be read, the answer is that the endpoint
+    /// is unreachable. The spawn would fail on the same resolution.
     ///
     /// [`HostRoute::route_to_client`]: hexecrunner::registry::HostRoute::route_to_client
     pub(crate) async fn runner_route_to_client(
@@ -626,9 +639,9 @@ impl RunnerHost for EngineRunnerHost {
         tty: bool,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<PrepareOutcome> {
-        // The config is the whole output, read with `All`: a `|group` would
-        // key one group of what is read here (D3). Refused whatever the
-        // driver labelled the input, before anything is resolved.
+        // The config is the whole output, so every group is read. A `|group`
+        // would put only one of them in the consumer's key. It is refused
+        // before anything is resolved, however the driver labelled the input.
         if addr.output.is_some() {
             return Err(RunnerGroupSelection {
                 consumer: None,
@@ -652,9 +665,9 @@ mod tests {
     use hmodel::htpkg::PkgBuf;
     use std::path::PathBuf;
 
-    /// The host refuses a runner ref that selects a group, whatever the
-    /// driver labelled the input (D3): before it resolves anything, so the
-    /// refusal holds with no engine behind it.
+    /// The host refuses a runner ref that selects a group, however the driver
+    /// labelled the input. It refuses before it resolves anything, so this test
+    /// needs no engine.
     #[tokio::test]
     async fn runner_host_refuses_group_ref() {
         let host = EngineRunnerHost::new(Weak::new(), Arc::new(RunnerRegistry::with_builtins()));
@@ -676,9 +689,9 @@ mod tests {
         );
     }
 
-    /// What stopped the read of a runner's config stays typed: a runner that
-    /// failed is the one to blame, not the target naming it, and a stop is
-    /// not a failure.
+    /// The cause that stopped the read of a runner's config stays typed. A
+    /// runner that failed is to blame, not the target that names it, and a stop
+    /// is not a failure.
     #[tokio::test]
     async fn a_runner_that_cannot_be_read_keeps_its_cause() -> anyhow::Result<()> {
         use hbuiltins::pluginstatictarget::{Provider, Target};
@@ -718,9 +731,9 @@ mod tests {
         Ok(())
     }
 
-    /// A run is held to the `runner.json` its key was made from: another
-    /// output, as a runner rebuilt between the key and the run can have, is
-    /// refused, for a runner named directly and through a group.
+    /// A run accepts only the `runner.json` that its key was made from. A runner
+    /// rebuilt between the key and the run can have another output, which is
+    /// refused, for a runner named directly and for one named through a group.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_runner_that_is_not_the_keys_is_refused() -> anyhow::Result<()> {
         use hbuiltins::pluginstatictarget::{Provider, Target};
@@ -785,9 +798,9 @@ mod tests {
         Ok(())
     }
 
-    /// Both of the host's reads refuse a runner keyed on its inputs, direct or a
-    /// member of a group, whatever the driver labelled the input (H7). A
-    /// runner merely built with such a target is read.
+    /// Both of the host's reads refuse a runner that is keyed on its inputs,
+    /// named directly or a member of a group, however the driver labelled the
+    /// input. A runner that is only built with such a target is accepted.
     #[tokio::test]
     async fn runner_host_refuses_a_hashin_runner() -> anyhow::Result<()> {
         use hbuiltins::pluginstatictarget::{Provider, Target};

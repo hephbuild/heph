@@ -51,14 +51,14 @@ struct RemoteFn {
 
 #[async_trait::async_trait]
 impl PluginFn for RemoteFn {
-    /// The plugin knows the workspace's root from its start.
+    /// The request leaves out the workspace's root, which the plugin got when it started.
     async fn call(&self, ctx: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome> {
         let request = call_to_pb(Call {
             request_id: None,
             package: package_from_pb(ctx.pkg.to_owned(), "the package of a call")?,
             args,
         })?;
-        // Nothing can ask it to stop but dropping the call.
+        // Only dropping the call can stop it.
         let reply = self.handle.call(request).await;
         let reply = reply.map_err(|why| self.caller.failed_by_itself(why, Stage::Eval))?;
         outcome_from_pb(reply)
@@ -73,7 +73,8 @@ pub(crate) struct Functions {
 }
 
 impl Functions {
-    /// Fails until every plugin is loaded. What the function declares goes back with its value.
+    /// Fails until every plugin is loaded. The reply holds the function's value and what the function
+    /// declares.
     pub(crate) fn call(
         &self,
         request: pb::CallFunctionRequest,
@@ -90,7 +91,7 @@ impl Functions {
                 root: &root,
             };
             let func = || anyhow::Ok(all.get()?.resolve(&plugin, &function)?.func.clone());
-            // Without the registry from here on: it would outlive its engine.
+            // The call must not hold the registry, which would then outlive its engine.
             let func = func()
                 .with_context(|| format!("calling `heph.{plugin}.{function}` from a plugin"))?;
             let outcome = call_between(&plugin, &function, &*func, &ctx, call.args).await;

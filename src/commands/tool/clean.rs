@@ -82,20 +82,19 @@ impl CleanView {
     }
 }
 
-/// Resolve the selection — `run`'s and `query`'s, with **no default**.
+/// Resolve the selection as `run` and `query` do, with **no default**.
 ///
-/// A bare `heph tool clean` deliberately does not mean `//...`: this command
-/// deletes, and a whole-cache wipe must not be the cheapest thing to type, where
-/// one slipped Enter costs every warm entry on the machine. Clearing everything
-/// is still one command, but it has to be asked for — `heph tool clean all
-/// //...`. `arg_required_else_help` catches the bare invocation before it
-/// reaches here; this covers the rest (e.g. flags but no selection), where clap
-/// sees arguments and does not fire.
+/// A bare `heph tool clean` deliberately does not mean `//...`. This command
+/// deletes, so a stray Enter must not cost every warm entry on the machine.
+/// Clearing everything is one explicit command: `heph tool clean all //...`.
+/// `arg_required_else_help` catches the bare invocation before it reaches here.
+/// This function covers the rest (e.g. flags but no selection), where clap sees
+/// arguments and does not print the help.
 ///
-/// `dangerously_allow_all` is on, as it is for `query` and not for `run`. `all //some/dir` is
-/// how you name a package without naming a label, and it is the form that keeps
-/// `clean` off the graph entirely (`run` has no such stake — it must resolve
-/// whatever it selects, so the shorthand buys it nothing).
+/// `dangerously_allow_all` is on, as it is for `query` and not for `run`.
+/// `all //some/dir` names a package without naming a label, and with that form
+/// `clean` never resolves the graph. `run` must resolve whatever it selects, so
+/// it gains nothing from the shorthand.
 fn selection(args: &CleanArgs, cwp: &PkgBuf) -> anyhow::Result<Matcher> {
     resolve_matcher(&args.expr, &args.arg1, &args.arg2, cwp, true)
 }
@@ -136,9 +135,9 @@ impl App for CleanApp {
             .engine
             .new_state_with_events(self.fail_fast, ctx.event_sender());
         let selection = htquery::format(&self.matcher);
-        // A partial clean is a clean of what matched, and says so: the walk's
-        // skips ride in this sink rather than in the private request `clean`
-        // resolves on, which is gone by the time the command ends.
+        // A partial clean is a clean of what matched, and says so. This sink
+        // holds what the walk skipped, because the private request that `clean`
+        // resolves on is gone by the time the command ends.
         let gaps = crate::engine::Gaps::new(selection.clone());
         let res = self
             .engine
@@ -167,11 +166,10 @@ impl App for CleanApp {
 
 /// The one line the command exists to print.
 ///
-/// A selection that matched no cached target is **not** an error — `clean` is
-/// idempotent and its postcondition ("nothing cached for this selection") already
-/// holds — but it is the outcome most likely to be a typo, so it says so
-/// explicitly instead of reporting a `0`-shaped success that reads identically to
-/// having freed nothing.
+/// A selection that matched no cached target is **not** an error: `clean` is
+/// idempotent, and "nothing cached for this selection" already holds. But it is
+/// the outcome most likely to be a typo, so the line says it explicitly. A
+/// success with zero counts would read the same as having freed nothing.
 fn print_summary(out: &mut impl Write, stats: &CleanStats, selection: &str) -> std::io::Result<()> {
     if stats.targets_cleaned == 0 && stats.errored == 0 {
         return writeln!(out, "Nothing to clean: no cached entries match {selection}");
@@ -224,8 +222,8 @@ async fn execute_async(
     let cwp = get_cwp()?;
 
     // `--scratch` alone means "clear the scratch store", with no target
-    // selection to make — so it must not be forced through `selection`, which
-    // deliberately refuses an empty one rather than wiping the target cache.
+    // selection to make. So it must not go through `selection`, which refuses
+    // an empty one instead of wiping the target cache.
     if args.scratch && args.arg1.is_none() && args.expr.is_none() {
         let (engine, _shutdown) = bootstrap::new_engine(&global, session)?;
         let removed = engine.scratch_remove(None)?;
@@ -249,7 +247,7 @@ async fn execute_async(
         }
         scratch = Some(removed);
     }
-    // Under the output flags stdout carries the record alone (I1).
+    // Under the output flags stdout carries the record alone.
     let interactive = tui::should_use_tui(global.no_tui) && !args.out.enabled();
     let app = CleanApp {
         engine,
@@ -266,18 +264,16 @@ mod tests {
     use super::*;
     use clap::Subcommand as _;
 
-    /// Global options and a subcommand's own args live in one clap command, so
-    /// two flags sharing an *id* is a runtime panic on access — not a build
-    /// error, and not something `--help` surfaces.
+    /// Global options and a subcommand's own args live in one clap command. Two
+    /// flags that share an *id* there cause a runtime panic on access. It is not
+    /// a build error, and `--help` does not show it.
     ///
-    /// This bit: `clean` has `--scratch` (a bool) and the globals once had
-    /// `--scratch` (a mode), both under the id `scratch`. Every `heph tool clean`
-    /// died with "Mismatch between definition and access of `scratch`". Nothing
-    /// caught it, because the only CLI test harness flattened the globals with no
-    /// subcommand attached — the one arrangement where the two never meet.
+    /// `clean` has `--scratch` (a bool). A global flag with the id `scratch`
+    /// and another type makes every `heph tool clean` panic with "Mismatch
+    /// between definition and access of `scratch`".
     ///
-    /// So this harness is the point of the test: globals *and* a subcommand,
-    /// parsed together, with both values read.
+    /// So this test parses the globals *and* a subcommand together, and reads
+    /// both values. A harness with the globals alone cannot catch the clash.
     #[test]
     fn clean_and_the_globals_do_not_share_an_argument_id() {
         use clap::Parser as _;
@@ -297,7 +293,7 @@ mod tests {
 
         let cli = TestCli::try_parse_from(["heph", "clean", "--scratch", "--no-scratch"])
             .expect("both flags must parse together");
-        // Reading both is what trips a shared id; parsing alone would not.
+        // Only reading both values panics on a shared id; parsing does not.
         assert!(cli.global.no_scratch, "the global flag must be readable");
         let TestCmd::Clean(clean) = cli.cmd;
         assert!(clean.scratch, "clean's own flag must be readable");
@@ -343,9 +339,9 @@ mod tests {
 
     #[test]
     fn a_bare_clean_is_refused_rather_than_wiping_the_cache() {
-        // There is no whole-cache default. This command deletes, and the wipe
-        // must not be the cheapest thing to type — clap sends the bare
-        // invocation to the help text instead.
+        // There is no whole-cache default. This command deletes, so the wipe
+        // must be asked for. Clap answers the bare invocation with the help
+        // text.
         let err = parse(&["heph", "tool", "clean"]).expect_err("a bare clean must not run");
         assert_eq!(
             err.kind(),
@@ -355,9 +351,9 @@ mod tests {
 
     #[test]
     fn flags_without_a_selection_are_refused_too() {
-        // `arg_required_else_help` only fires on a *completely* empty invocation,
-        // so the flags-only case is the one that reaches `selection` — and it has
-        // to fail there rather than fall back to a default.
+        // `arg_required_else_help` only acts on a *completely* empty invocation,
+        // so the flags-only case reaches `selection`. It has to fail there and
+        // not fall back to a default.
         let err = selection(&args(None, None), &PkgBuf::from("some/pkg")).unwrap_err();
         let chain = format!("{err:#}");
         assert!(chain.contains("missing TARGET_ADDRESS/LABEL"), "{chain}");
@@ -365,9 +361,9 @@ mod tests {
 
     #[test]
     fn the_whole_cache_is_still_reachable_explicitly() {
-        // Refusing the bare form must remove the accident, not the capability.
-        // Asserted through `-e` because the equivalent `all //...` resolves its
-        // package against the *process* cwd (see `args`); e2e covers that one.
+        // The bare form is refused, but a full clean must stay possible. The
+        // test uses `-e` because the equivalent `all //...` resolves its package
+        // against the *process* cwd (see `args`). The e2e suite covers that one.
         let m = selection(&args(None, Some("//...")), &PkgBuf::from("")).unwrap();
         assert_eq!(m, Matcher::PackagePrefix(PkgBuf::from("")));
     }
@@ -431,8 +427,8 @@ mod tests {
 
     #[test]
     fn a_label_expression_is_accepted_and_left_for_the_engine_to_resolve() {
-        // Not rejected at the CLI: `Engine::clean` answers this one from the
-        // graph. All the CLI owes is the parse.
+        // The CLI only parses this one. `Engine::clean` answers it from the
+        // graph.
         let m = selection(&args(None, Some("label(test)")), &PkgBuf::from("")).unwrap();
         assert!(matches!(m, Matcher::Label(_)), "got {m:?}");
     }

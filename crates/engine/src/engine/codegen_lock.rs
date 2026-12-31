@@ -1,7 +1,6 @@
-//! The codegen index's cross-process locks (spec: codegen file index, J9,
-//! Decision 10): one per target (`<home>/lock/codegen/<hash of addr>`), the
-//! section lock and the import lock, all from
-//! [`hwalk::codegen_index::CodegenLockPaths`].
+//! The codegen index's cross-process locks: one per target
+//! (`<home>/lock/codegen/<hash of addr>`), the section lock and the import
+//! lock, all from [`hwalk::codegen_index::CodegenLockPaths`].
 //!
 //! Each is an exclusive `flock` taken with `hlock`'s async acquire, which
 //! polls with backoff on the async side under the request's cancel token: a
@@ -82,8 +81,9 @@ impl CodegenLocks {
         })
     }
 
-    /// One target's lock: held for one write-back (steps 2–4) or one
-    /// command's handling of its rows.
+    /// One target's lock: held for one write-back, or while one command handles
+    /// the target's rows. The comparison that decides whether a write-back is
+    /// needed runs before it, without the lock.
     pub async fn target(
         &self,
         addr: &str,

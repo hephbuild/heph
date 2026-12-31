@@ -1,6 +1,6 @@
-//! A plugin that is loaded and can do less with this heph than it could, as
-//! its user meets it: through the built `heph` binary, which holds a feature
-//! back (`HEPH_PROTOCOL_WITHOUT`) as a heph from before that feature lacks it.
+//! A plugin that loads, but for which this heph lacks a feature, as its user
+//! sees it: through the built `heph` binary. `HEPH_PROTOCOL_WITHOUT` makes heph
+//! hold the feature back, like a heph from before that feature.
 //!
 //! The library is `tests/fixture/attached_plugin.rs`, an example of this
 //! package. Cargo builds it when all of the package's tests are run, but not
@@ -119,8 +119,8 @@ fn stdout(out: &Output) -> String {
     text(&out.stdout)
 }
 
-/// `list` and `check` load it either way and say the same of it: that nothing
-/// is off, or what is, why, and what comes of it.
+/// `list` and `check` load the plugin with and without the feature, and say the
+/// same of it: that nothing is off, or what is off, why, and with what effect.
 #[test]
 fn list_and_check_say_what_is_off() {
     let ws = Ws::new();
@@ -156,8 +156,9 @@ fn list_and_check_say_what_is_off() {
     }
 }
 
-/// By its name the plugin is checked as the workspace has it, with its options. Without them this one
-/// does not load, and that is how its manifest alone is checked.
+/// `check` with the plugin's name uses the options that the workspace gives it.
+/// `check` with its manifest has no options, and this plugin does not load
+/// without them.
 #[test]
 fn check_by_name_has_the_plugins_options() {
     let ws = Ws::new();
@@ -169,13 +170,14 @@ fn check_by_name_has_the_plugins_options() {
     assert!(said.contains("the option `door` is not set"), "{said}");
 }
 
-/// The target that needs it fails, and its record says what for, typed. That is
-/// when its def is made, before heph knows that it is an entrypoint: so `--json`
-/// has the record too, which it refuses to have of an entrypoint's run.
+/// The target that needs the feature fails, and its record has the reason in a
+/// typed field. It fails when its def is made, before heph knows that it is an
+/// entrypoint. So `--json`, which is refused for an entrypoint's run, has the
+/// record too.
 ///
-/// The plugin says why, and knows of no `HEPH_PROTOCOL_WITHOUT`. To it, this is
-/// a heph of its own number that something keeps the feature from: that is the
-/// `reason`. heph knows of the variable, and its text names it.
+/// The plugin gives the `reason`, and does not know `HEPH_PROTOCOL_WITHOUT`. It
+/// sees a heph of its own protocol number without the feature. heph knows the
+/// variable, and its text names it.
 #[test]
 fn a_run_that_needs_what_is_off_is_told_apart() {
     let ws = Ws::new();

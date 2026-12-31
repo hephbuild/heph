@@ -1,18 +1,18 @@
 //! The `oci_push` driver: pushes an image archive (produced by a `docker_build`
 //! target) to a registry.
 //!
-//! An *action*, not an artifact: it has an external side effect (the upload) and
-//! is therefore **not cached** — it runs every time it is requested.
+//! It is an *action*, not an artifact: it has an external side effect (the
+//! upload), so it is **not cached** and runs every time it is requested.
 //!
 //! Its one output, `<name>.ref`, is the reference it pushed to, resolved and in
-//! full — `registry/repository:tag`, with `latest` written out when `ref` gave
-//! no tag: with `${image_hashout}` or `${read://…}` in `ref`, the BUILD file
+//! full: `registry/repository:tag`, with `latest` written out when `ref` gave
+//! no tag. With `${image_hashout}` or `${read://…}` in `ref`, the BUILD file
 //! does not say which tag that was, and a later target may want to deploy it.
 //!
-//! Speaks the OCI distribution protocol in-process (see [`super::registry`]):
-//! no daemon, no skopeo, and blobs the registry already has are skipped. A
-//! multi-platform archive pushes every instance plus the manifest list that ties
-//! them together.
+//! It speaks the OCI distribution protocol in-process (see [`super::registry`]),
+//! so it needs no daemon, and it skips blobs the registry already has. For a
+//! multi-platform archive it pushes every instance and the manifest list that
+//! names them.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -41,8 +41,8 @@ const IMAGE_ORIGIN: &str = "image";
 /// Config for an `oci_push` target.
 #[derive(Spec)]
 struct OciPushSpec {
-    /// Target address of the image to push — a `docker_build` target. Only its
-    /// archive output (group `""`) is consumed.
+    /// Target address of the image to push, e.g. a `docker_build` target. Only
+    /// its archive output (group `""`) is consumed.
     #[spec(required)]
     image: String,
     /// Destination registry reference, e.g. `registry.io/me/app:1.2`.
@@ -50,8 +50,8 @@ struct OciPushSpec {
     /// Deferrable: `${read://pkg:name}` is the contents of that target's single
     /// output. `${image_hashout}` is the hashout of the `image` input, so
     /// `registry.io/me/app:${image_hashout}` gives every distinct image its own
-    /// tag. That one costs the cache key nothing: `image` is already a hashed
-    /// input, so the value cannot change without the key changing too.
+    /// tag. It adds nothing to the cache key: `image` is already a hashed input,
+    /// so the value cannot change without the key changing too.
     ///
     /// The hashout is heph's content hash of the archive, not the registry
     /// digest. Naming the image through a `group` gives the hashout of the
@@ -67,10 +67,10 @@ struct OciPushSpec {
     /// certificate validation off.
     insecure: bool,
     /// Credentials to push with, as `credential` target addresses presented
-    /// with `heph.oci.docker([...])`. When set, the registry is authenticated
-    /// with these only — never with the host's own docker login — and a
-    /// registry none of them covers is an error. When empty, the push is
-    /// anonymous unless `ambient_credentials` is set.
+    /// with `heph.oci.docker([...])`. When set, the push authenticates with
+    /// these only, never with the host's own docker login, and a registry that
+    /// none of them covers is an error. When empty, the push is anonymous
+    /// unless `ambient_credentials` is set.
     ///
     /// Not an input: nothing about a credential reaches the cache key.
     credentials: Vec<String>,
@@ -87,16 +87,15 @@ struct OciPushSpec {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct OciPushDef {
     /// Unresolved: `Deferred` hashes and serializes as the text the BUILD file
-    /// wrote, so the def hash of a literal `ref` is what it was as a `String`.
+    /// wrote.
     dest: Deferred<String>,
     insecure: bool,
     /// Who the push runs as, not what it pushes: deliberately not hashed.
     ambient_credentials: bool,
 }
 
-/// v2: pushed in-process over the distribution protocol; `tool` and `format` are
-/// gone, so neither is in the key any more.
-/// v3: the pushed reference is an output, `<name>.ref`.
+/// The first value in the def hash of an `oci_push`. A new number changes the
+/// key of every push.
 const OCI_PUSH_FORMAT_VERSION: u32 = 3;
 
 impl Hash for OciPushDef {
@@ -114,8 +113,8 @@ const IMAGE_HASHOUT: &str = "image_hashout";
 /// Refuse, at parse, any `${…}` in `ref` that nothing would substitute.
 ///
 /// A typo such as `${hashout}` would otherwise reach the registry as part of the
-/// tag, or fail at run with a reference-parse error naming neither the field nor
-/// the variables it accepts.
+/// tag, or fail at run with a parse error that names neither the field nor the
+/// variables it accepts.
 fn check_ref_template(raw: &str) -> anyhow::Result<()> {
     for piece in hcore::template::parse(raw).context("parse `ref`")? {
         let hcore::template::Piece::Ref(r) = piece else {
@@ -140,8 +139,8 @@ fn check_ref_template(raw: &str) -> anyhow::Result<()> {
 }
 
 /// How many pieces of `s` are this driver's own: `${image_hashout}` and `$$`.
-/// `None` when `s` holds any other reference — other than a `${read://…}` when
-/// `reads` is set — or does not parse.
+/// `None` when `s` does not parse or holds any other reference. With `reads`
+/// set, a `${read://…}` is allowed and not counted.
 fn own_pieces(s: &str, reads: bool) -> Option<usize> {
     use hcore::template::Piece;
     let mut n = 0;
@@ -164,12 +163,11 @@ fn own_pieces(s: &str, reads: bool) -> Option<usize> {
 /// `raw` is the text the BUILD file wrote and `resolved` is it after the host
 /// substituted every `${read://…}`. The host reproduces `${image_hashout}` and
 /// `$$` byte for byte, so `resolved` holds exactly as many of them as `raw`. Any
-/// more, or any other `${`, came out of a producer's output, and is refused
-/// rather than interpreted: substitution is single-pass, as everywhere else in
-/// heph (`hcore::template`).
+/// more, or any other `${`, came out of a producer's output. That is refused,
+/// because substitution is single-pass everywhere in heph (`hcore::template`).
 ///
-/// `hashout` is only asked for when `ref` uses it, so a literal `ref` never
-/// depends on it.
+/// `hashout` is called only when `ref` uses it, so a literal `ref` never depends
+/// on it.
 fn render_ref(
     raw: &str,
     resolved: &str,
@@ -188,15 +186,8 @@ fn render_ref(
     hcore::template::render(resolved, |_| Ok(hashout.clone()))
 }
 
-/// Push a docker-format archive with the docker CLI: load it into the daemon,
-/// tag the loaded image as `dest`, push, then drop the tag again.
-///
-/// The load is an unavoidable side effect of the docker path (the CLI can only
-/// push from the daemon's store), but the *tag* is not: leaving it behind would
-/// silently do `oci_load`'s job on an `oci_push` target, so it is removed once
-/// the push has succeeded.
-/// Stateless: the registry client is built per push from the target's own
-/// config, and there is no host binary left to point anywhere.
+/// Holds only the retry policy: each push builds its registry client from the
+/// target's own config.
 pub struct Driver {
     retry: Retry,
 }
@@ -337,9 +328,9 @@ impl ManagedDriver for Driver {
     }
 }
 
-/// The hashout of the image to push. An `image` that is a group can hand over
-/// several artifacts; [`dep_single_file`] accepts them when they hold one file
-/// between them, and the hashout is that of the artifact holding it.
+/// The hashout of the image to push. An `image` that is a group can give several
+/// artifacts. [`dep_single_file`] accepts them when they hold one file in total,
+/// and the hashout is that of the artifact that holds it.
 fn image_hashout(req: &ManagedRunRequest<'_, '_>) -> anyhow::Result<String> {
     let artifacts: Vec<&RunInput> = req
         .inputs
@@ -449,8 +440,8 @@ mod tests {
         assert!(!resp.target_def.cache.remote_enabled);
     }
 
-    /// A credential is an edge the cache key cannot see: annotated, neither
-    /// hashed nor materialized, and the def hash does not move.
+    /// A credential is an edge that the cache key does not hold: annotated,
+    /// neither hashed nor materialized. The def hash does not move.
     #[tokio::test]
     async fn credentials_are_unhashed_edges() {
         let base = [
@@ -476,8 +467,8 @@ mod tests {
         assert_eq!(with.target_def.hash, without.target_def.hash);
     }
 
-    /// Opting in to the host's login is who pushes, not what: the key holds
-    /// still. Combined with `credentials` it is refused at parse.
+    /// The host's login says who pushes, not what, so the key does not move.
+    /// Combined with `credentials` it is refused at parse.
     #[tokio::test]
     async fn ambient_credentials_is_unhashed_and_exclusive() {
         let base = [
@@ -505,8 +496,8 @@ mod tests {
         assert!(format!("{err:#}").contains("exclusive"), "{err:#}");
     }
 
-    /// `ref` is a `Deferred`, which is what makes the host accept a
-    /// `${read://…}` in it rather than refusing it for the whole driver.
+    /// `ref` is a `Deferred`. Without one, the host refuses a `${read://…}` for
+    /// the whole driver.
     #[test]
     fn the_driver_accepts_deferred_values() {
         assert!(Driver::new().schema().accepts_deferred);
@@ -599,8 +590,8 @@ mod tests {
         );
     }
 
-    /// A literal `ref` never asks for the hashout, so a push that worked before
-    /// `${image_hashout}` existed cannot fail on it.
+    /// A literal `ref` never asks for the hashout, so a push cannot fail on a
+    /// hashout it does not use.
     #[test]
     fn render_ref_asks_for_the_hashout_only_when_used() {
         let never = || -> anyhow::Result<String> { panic!("hashout must not be read") };
@@ -610,8 +601,8 @@ mod tests {
         );
     }
 
-    /// Pushes with `ref` an image that is no image, whose content has the hash
-    /// `hashout` and of which the driver is told `hash`: how that ends.
+    /// Pushes to `ref` a file that is not an image, and returns the error. The
+    /// content of the file has the hash `hashout`, and the driver is told `hash`.
     async fn push_told(r#ref: &str, hashout: &str, hash: InputHash) -> String {
         use super::super::testfake::{Sandbox, run_request};
         let sandbox = Sandbox::new("app");
@@ -645,8 +636,8 @@ mod tests {
     }
 
     /// The key of the push holds no hash of such an image's content, so a tag
-    /// made of it would be another one under the same key: refused before the
-    /// image is even read, in-process and as a plugin is told of it.
+    /// made from that hash could change under the same key. The push is refused
+    /// before the image is read, both in-process and in a loaded plugin.
     #[tokio::test]
     async fn an_image_keyed_on_its_inputs_has_no_hashout_to_push_with() {
         let message = "substitute oci_push `ref`: `ref` of //app:push uses `${image_hashout}`, \
@@ -669,8 +660,8 @@ mod tests {
         assert!(known.starts_with("read the image to push"), "{known}");
     }
 
-    /// `app:v1-${image_hashout}` with an empty hashout is `app:v1-`, a valid tag:
-    /// a push to the wrong place rather than an error.
+    /// `app:v1-${image_hashout}` with an empty hashout is `app:v1-`, a valid tag.
+    /// Without the refusal, the push goes to the wrong place.
     #[tokio::test]
     async fn a_push_refuses_an_empty_hashout() {
         let unknown = push_told("reg.io/app:v1-${image_hashout}", "", InputHash::OfContent);
@@ -680,8 +671,8 @@ mod tests {
         );
     }
 
-    /// An `image` that hands over several artifacts, one of them holding the
-    /// image, is tagged with that one's hashout wherever it is among them.
+    /// When `image` gives several artifacts and one of them holds the image, the
+    /// hashout is that one's, at any position among them.
     #[test]
     fn image_hashout_is_of_the_artifact_that_holds_the_file() {
         use super::super::testfake::{Sandbox, run_request};
@@ -713,7 +704,7 @@ mod tests {
         }
     }
 
-    /// Substitution is single-pass:whatever a `${read://…}` producer emits is a
+    /// Substitution is single-pass: whatever a `${read://…}` producer emits is a
     /// value, never a template. Each of these came out of a producer.
     #[test]
     fn render_ref_never_interprets_a_producers_output() {
@@ -732,8 +723,7 @@ mod tests {
         }
     }
 
-    /// The check is wired into `parse`, not only defined: a typo is refused
-    /// before anything runs.
+    /// `parse` calls the check, so a typo is refused before anything runs.
     #[tokio::test]
     async fn parse_refuses_an_unknown_ref_variable() {
         let with_ref = |r: &str| {
@@ -759,10 +749,9 @@ mod tests {
         .await;
     }
 
-    /// I3 / D16: `ref` selects where the image is pushed, so a
-    /// `${runtime_read://…}`, kept out of the cache key, is refused at parse
-    /// with a message naming it, not the generic "not something it
-    /// substitutes".
+    /// `ref` selects where the image is pushed, and a `${runtime_read://…}` is
+    /// kept out of the cache key. So it is refused at parse, with a message that
+    /// names it instead of the generic "not something it substitutes".
     #[tokio::test]
     async fn runtime_read_allowed_or_refused_per_driver() {
         let with_ref = |r: &str| {
@@ -808,8 +797,8 @@ mod tests {
         assert!(format!("{err:#}").contains("image"), "got: {err:#}");
     }
 
-    /// Handing skopeo the `digest` group would give it a text file where it
-    /// expects an archive, failing deep inside its layout parser.
+    /// The `digest` group is a text file. Without the refusal, the push fails on
+    /// it with an error from deep inside the archive reader.
     #[tokio::test]
     async fn parse_rejects_an_explicit_output_group() {
         let err = Driver::new()

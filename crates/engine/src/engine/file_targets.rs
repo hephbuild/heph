@@ -1,21 +1,21 @@
-//! [`Engine::file_targets`]: the targets attached to one file, and where (spec
-//! "The resolver: one function, every client").
+//! [`Engine::file_targets`]: the targets attached to one file, and where.
 //!
 //! One function serves `heph inspect file`, `heph/fileTargets` and codeLens,
-//! so the CLI and the editor cannot disagree on the same bytes (I8):
+//! so the CLI and the editor cannot disagree on the same bytes:
 //!
 //! 1. **Owners**: the file's directory and each ancestor up to the root,
-//!    never a sibling (I7), each listed through every provider.
+//!    never a sibling, each listed through every provider.
 //! 2. **Candidates**: a listed `attach_hint` that does not match the file is
-//!    trusted (D22) and costs no `get`; an unknown hint falls back to `get`,
-//!    at most [`MAX_UNKNOWN_GETS`] per call.
+//!    trusted and costs no `get`. An unknown hint falls back to `get`, at most
+//!    [`MAX_UNKNOWN_GETS`] per call.
 //! 3. **Metas**: each candidate's `get`.
 //! 4. **Scan**: the file's bytes through every applicable pattern, once, by
-//!    the engine's one [`hattach::Scanner`] — the only scan there is (I5).
+//!    the engine's one [`hattach::Scanner`]. Nothing else scans files.
 //! 5. **Rows**: each entry's rows, binds merged into the listed address,
-//!    sorted and deduplicated, then filtered by line (display only, I9).
+//!    sorted and deduplicated, then filtered by line. The line filter only
+//!    changes what is shown.
 //! 6. **Failures**: a failing `list` or `get` gives partial rows and a typed
-//!    [`Skipped`]; cancellation is an error.
+//!    [`Skipped`]. A cancellation is an error.
 
 use crate::engine::Engine;
 use crate::engine::discovery::{is_cancellation, provider_of};
@@ -39,24 +39,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// rest are skipped as `facts_unknown_cap`.
 pub const MAX_UNKNOWN_GETS: usize = 256;
 
-/// The most rows one call builds, over every target: one scan's worth
-/// ([`hattach::MAX_MATCHES`]). The scan caps each pattern's matches, not
-/// their sum over targets sharing them; the rest are skipped as
+/// The most rows one call builds, over every target: as many as one scan may
+/// match ([`hattach::MAX_MATCHES`]). The scan caps each pattern's matches, not
+/// their sum over the targets that share them. The rest are skipped as
 /// `rows_truncated`.
 pub const MAX_ROWS: usize = hattach::MAX_MATCHES;
 
 /// How many owner packages [`FileTargetsCache`] keeps.
 pub const CACHE_PACKAGES: usize = 256;
 
-/// The value a family's entrypoint probe binds each param its first row
-/// leaves unbound (a debug lens's port): a value cannot change whether a
-/// target is an entrypoint, and this one is a valid value for any param.
+/// The entrypoint probe of a family gives this value to each param that the
+/// family's first row leaves unbound, such as the port of a debug lens. A
+/// value cannot change whether a target is an entrypoint, and this one is
+/// valid for any param.
 const PROBE_PLACEHOLDER: &str = "0";
 
 /// What [`Engine::file_targets`] found for one file.
 #[derive(Debug, Clone)]
 pub struct FileTargets {
-    /// The file's on-disk path relative to the root (D17): a client path that
+    /// The file's on-disk path relative to the root: a client path that
     /// differs in case resolves to the directory entry's spelling.
     pub file: String,
     /// The line the rows were filtered by, as asked.
@@ -67,8 +68,8 @@ pub struct FileTargets {
     /// How many targets in the owner packages have attach entries, attached
     /// to this file or not: what an empty result's one-line summary counts.
     /// A target whose listing gave its attach hint counts by that hint,
-    /// unless its `get` answered that it does not exist; one whose `get`
-    /// failed still counts. A target listed without a hint counts once its
+    /// unless its `get` answered that it does not exist. One whose `get`
+    /// failed still counts. A target listed without a hint counts when its
     /// `get` shows entries.
     pub with_entries: usize,
     /// With `explain`: why each target did or did not attach.
@@ -123,9 +124,10 @@ pub struct Explain {
     pub targets: Vec<ExplainTarget>,
     /// Every pattern scanned, with its matches in this file.
     pub patterns: Vec<PatternCount>,
-    /// The entries of the directory the file's name was looked up in whose
-    /// names are not UTF-8, root-relative, each invalid byte as `\xNN`,
-    /// sorted. No client can name such a file, so nothing attaches to it.
+    /// The entries whose names are not UTF-8, in the directory where the
+    /// file's name was looked up. They are root-relative and sorted, with each
+    /// invalid byte as `\xNN`. No client can name such a file, so nothing
+    /// attaches to it.
     pub non_utf8_names: Vec<String>,
 }
 
@@ -187,8 +189,8 @@ pub enum FileTargetsRefused {
 }
 
 impl Engine {
-    /// The attach scanner's counters: how many scans were asked for (I5's
-    /// witness, [`hattach::ScanCounters::requests`]).
+    /// The attach scanner's counters. [`hattach::ScanCounters::requests`], how
+    /// many scans were asked for, shows whether anything else scans files.
     pub fn scan_counters(&self) -> &Arc<hattach::ScanCounters> {
         self.scanner.counters()
     }
@@ -211,12 +213,13 @@ impl Engine {
         self.file_targets_cache.invalidate_all();
     }
 
-    /// What a change to the root-relative file `rel` invalidates: every
-    /// package for the config file (it can change any package's targets),
-    /// else the package of its directory. A file only a provider knows can
-    /// change every package (a buildfile's loaded module) is that
-    /// provider's to name: its caller calls
-    /// [`Engine::invalidate_all_packages`] too.
+    /// Invalidate what a change to the root-relative file `rel` affects: every
+    /// package for the config file, which can change any package's targets,
+    /// else the package of its directory.
+    ///
+    /// Only a provider knows which of its other files can change every
+    /// package (e.g. a module that a buildfile loads). For such a file, the
+    /// caller also calls [`Engine::invalidate_all_packages`].
     pub fn invalidate_changed(&self, rel: &str) {
         let name = rel.rsplit_once('/').map_or(rel, |(_, n)| n);
         if name == hconfig::CONFIG_FILE_NAME || name == hconfig::CONFIG_FILE_NAME_LEGACY {
@@ -325,8 +328,8 @@ impl Engine {
         }
 
         // 3. Metas.
-        // Collected first: a stream over a borrowing closure held across the
-        // await makes this future not `Send` for every lifetime, which a
+        // Collected first. A stream over a borrowing closure, held across the
+        // await, would make this future not `Send` for every lifetime, and a
         // command's future must be.
         let metas: Vec<_> = cands
             .iter()
@@ -344,8 +347,8 @@ impl Engine {
         for (cand, res) in cands.iter().zip(resolved) {
             let resolved = match res {
                 Ok(Some(r)) => r,
-                // Listed, and not there (a candidate set): not a skip, and
-                // not a target with entries after all.
+                // Listed, but it does not exist: a listing is a set of
+                // candidates. It is not a skip, and it has no entries.
                 Ok(None) => {
                     if cand.hint_known {
                         out.with_entries = out.with_entries.saturating_sub(1);
@@ -425,8 +428,8 @@ impl Engine {
                 skip,
             });
         }
-        // Each target's rows are capped by the scan, not their sum: past
-        // MAX_ROWS in all, a row is counted (explain) but not built.
+        // The scan caps each target's rows, not their sum. Past MAX_ROWS in
+        // all, a row is counted for `explain` but not built.
         let mut placed: Vec<Vec<(At, Addr)>> = vec![Vec::new(); targets.len()];
         let mut counted: Vec<usize> = vec![0; targets.len()];
         let mut kept = 0usize;
@@ -693,8 +696,8 @@ fn live(rs: &RequestState) -> anyhow::Result<()> {
 
 /// The file's bytes for the scan, or (`Err`) its size when it is over
 /// [`hattach::MAX_SCAN_BYTES`]. The size comes from its metadata, so an
-/// oversized file is never opened; and at most one byte past the limit is
-/// read, so a file that grows after the stat costs no more.
+/// oversized file is never opened. At most one byte past the limit is read,
+/// so a file that grows after the stat costs no more.
 fn read_capped(path: &Path) -> anyhow::Result<Result<Arc<[u8]>, u64>> {
     use std::io::Read as _;
     let limit = u64::try_from(hattach::MAX_SCAN_BYTES).unwrap_or(u64::MAX);
@@ -716,9 +719,9 @@ fn read_capped(path: &Path) -> anyhow::Result<Result<Arc<[u8]>, u64>> {
     Ok(Ok(bytes.into()))
 }
 
-/// The address a target's entrypoint flag is read from: the listed one for a
-/// target that is not a family; for a family, its first row's, with every
-/// param still unbound given [`PROBE_PLACEHOLDER`].
+/// The address a target's entrypoint flag is read from. For a target that is
+/// not a family, it is the listed one. For a family, it is its first row's,
+/// with [`PROBE_PLACEHOLDER`] for every param still unbound.
 fn probe_addr(meta: Option<&TargetMeta>, listed: &Addr, first: &Addr) -> Addr {
     let Some(meta) = meta.filter(|m| m.is_family()) else {
         return listed.clone();
@@ -854,10 +857,10 @@ struct OnDisk {
     non_utf8: Vec<String>,
 }
 
-/// Each component resolved to its directory entry (D17): the exact name when
-/// there is one, else the one entry equal to it ignoring case. Read from the
-/// directory listing on every OS, so a case-insensitive filesystem gives the
-/// entry's own spelling too. From the first component that resolves to
+/// Each component resolved to its directory entry: the exact name when there
+/// is one, else the one entry equal to it ignoring case. The names come from
+/// the directory listing on every OS, so a case-insensitive filesystem gives
+/// the entry's own spelling too. From the first component that resolves to
 /// nothing, the client's spelling is kept and the file is missing.
 ///
 /// With `explain`, the directory the last component was looked up in is read
@@ -915,18 +918,18 @@ fn resolve_on_disk(root: &Path, comps: &[String], explain: bool) -> OnDisk {
 }
 
 /// `dir`'s entry for `name`: the exact one, else the one entry equal to it
-/// ignoring case; `None` when two or more are (ambiguous) or none is. A name
-/// that is not UTF-8 is never one: no client can spell it. With `non_utf8`,
-/// the whole directory is read and each such name is pushed, escaped
-/// ([`escape_name`]).
+/// ignoring case. `None` when none is equal, or when two or more are, which is
+/// ambiguous. A name that is not UTF-8 is never chosen: no client can spell
+/// it. With `non_utf8`, the whole directory is read and each such name is
+/// pushed, escaped ([`escape_name`]).
 fn entry_name(dir: &Path, name: &str, non_utf8: Option<&mut Vec<String>>) -> Option<String> {
     let entries = std::fs::read_dir(dir).ok()?;
     pick_entry(entries.flatten().map(|e| e.file_name()), name, non_utf8)
 }
 
-/// [`entry_name`] over a directory's entry names, apart from the
-/// filesystem: what can exist differs between filesystems (APFS refuses a
-/// non-UTF-8 name and folds case by default), the choice does not.
+/// [`entry_name`] over a list of entry names, without the filesystem. Which
+/// names can exist differs between filesystems (APFS refuses a non-UTF-8 name
+/// and folds case by default), but the choice between them does not.
 fn pick_entry(
     entries: impl Iterator<Item = std::ffi::OsString>,
     name: &str,
@@ -961,10 +964,10 @@ fn pick_entry(
 }
 
 /// Whether `n` and `name` are equal ignoring case: `to_lowercase` of each,
-/// equal. Two ASCII names compare in place, allocating nothing (an ASCII
-/// name's lowercase is its ASCII lowercase); any other pair goes through
-/// `to_lowercase`, since a non-ASCII name can lowercase to ASCII (the Kelvin
-/// sign to `k`) or by context (a final sigma). `lower` caches `name`'s.
+/// equal. Two ASCII names compare in place and allocate nothing, because an
+/// ASCII name's lowercase is its ASCII lowercase. Any other pair goes through
+/// `to_lowercase`: a non-ASCII name can lowercase to ASCII (the Kelvin sign to
+/// `k`) or by context (a final sigma). `lower` caches the lowercase of `name`.
 fn fold_eq(n: &str, name: &str, lower: &mut Option<String>) -> bool {
     if n.is_ascii() && name.is_ascii() {
         return n.eq_ignore_ascii_case(name);
@@ -1005,8 +1008,8 @@ struct Out {
     rows: Vec<Row>,
     skipped: Vec<Skipped>,
     with_entries: usize,
-    /// Whether the call explains: without it, [`Out::explain`] collects
-    /// nothing (a codeLens request per keystroke pays for no reasons).
+    /// Whether the call explains. Without it, [`Out::explain`] collects
+    /// nothing, because the editor sends a codeLens request per keystroke.
     explaining: bool,
     explained: Vec<ExplainTarget>,
 }
@@ -1093,9 +1096,9 @@ const STRIPES: usize = 64;
 
 /// Owner packages' listings, metas and entrypoint flags across calls, bounded
 /// at [`CACHE_PACKAGES`]. Invalidating a package bumps its generation and
-/// drops its entry; a fill records the generation it started at and is not
-/// inserted if it moved, so a fill racing a save cannot re-insert what the
-/// save made stale.
+/// drops its entry. A fill records the generation it started at, and is not
+/// inserted if the generation changed since. So a fill that races a save
+/// cannot insert again what the save made stale.
 pub(crate) struct FileTargetsCache {
     entries: quick_cache::sync::Cache<PkgBuf, Arc<PackageEntry>>,
     stripes: Box<[AtomicU64]>,
@@ -1244,9 +1247,10 @@ mod tests {
         assert!(!cache.insert(pkg("c"), ticket, entry()));
     }
 
-    /// `Engine::invalidate_changed`: the config file drops every package; any
-    /// other file, a `.star` included (the engine names no plugin's files;
-    /// the buildfile LSP adds that itself), drops only its own directory's.
+    /// `Engine::invalidate_changed`: the config file drops every package. Any
+    /// other file drops only its own directory's. That includes a `.star`
+    /// file: the engine knows no plugin's files, and the buildfile LSP drops
+    /// the other packages itself.
     #[test]
     fn invalidate_changed_scopes() {
         let (engine, _dir) = crate::engine::cache_test_support::test_engine();
@@ -1300,11 +1304,11 @@ mod tests {
         assert_eq!(cache.len(), before - 1);
     }
 
-    /// The directory-entry choice on names no default macOS filesystem can
-    /// hold (a non-UTF-8 name, two names differing only in case), so it is
-    /// exercised on every OS; `crates/e2e`'s `attach_non_utf8_names` and
-    /// `attach_on_disk_names_case_fold_ambiguous` run it on disk where the
-    /// filesystem allows.
+    /// The choice of a directory entry, on names that no default macOS
+    /// filesystem can hold: a non-UTF-8 name, and two names that differ only in
+    /// case. Without a filesystem, it is tested on every OS. In `crates/e2e`,
+    /// `attach_non_utf8_names` and `attach_on_disk_names_case_fold_ambiguous`
+    /// run it on disk where the filesystem allows it.
     #[test]
     fn pick_entry_names() {
         use std::ffi::OsString;
@@ -1358,8 +1362,8 @@ mod tests {
         assert_eq!(pick(fold, "caf\u{FFFD}_test.go", false), (None, Vec::new()));
     }
 
-    /// The case fold agrees with comparing `to_lowercase()` on every pair,
-    /// including the ones where an ASCII-only shortcut would not: a non-ASCII
+    /// The case fold agrees with comparing `to_lowercase()` on every pair. That
+    /// includes the pairs where an ASCII-only shortcut would not: a non-ASCII
     /// name that lowercases to ASCII (the Kelvin sign), context-dependent
     /// lowercasing (a final sigma), and one that lengthens (`İ`).
     #[test]
@@ -1398,8 +1402,8 @@ mod tests {
         }
     }
 
-    /// A call that does not explain collects no reasons: no address is
-    /// cloned for a target that did not attach (codeLens asks per edit).
+    /// A call that does not explain collects no reasons, so it clones no
+    /// address for a target that did not attach. codeLens calls on each edit.
     #[test]
     fn explain_collects_only_when_asked() -> anyhow::Result<()> {
         let addr = hmodel::htaddr::parse_addr("//p:t")?;

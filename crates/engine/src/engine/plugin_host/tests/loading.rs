@@ -1,6 +1,5 @@
-//! The order that plugins load in when some run on the hosts of others. What
-//! runs at the same time is proven with gates, and a gate or a load that hangs
-//! fails its test.
+//! The order that plugins load in when some run on the hosts of others. Gates
+//! prove what runs at the same time. A gate or a load that hangs fails its test.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -10,8 +9,8 @@ use std::time::Duration;
 use super::*;
 use crate::engine::plugin_load::NotLoaded;
 
-/// How long a gate may stay shut, and a load may take. The gate gives up first,
-/// so its failure is what the load then says.
+/// How long a gate may stay shut, and how long a load may take. The gate gives
+/// up first, so that the load reports the gate's failure.
 const GATE: Duration = Duration::from_secs(20);
 const LOAD: Duration = Duration::from_secs(60);
 
@@ -21,7 +20,7 @@ fn fails(why: &'static str) -> Option<Step> {
     Some(Box::new(move || anyhow::bail!(why)))
 }
 
-/// Opens once `needed` have come.
+/// Opens once `needed` steps have come to it.
 struct Gate {
     needed: Mutex<usize>,
     opened: Condvar,
@@ -48,7 +47,7 @@ impl Gate {
         Ok(())
     }
 
-    /// A step that comes to it.
+    /// A step that comes to the gate and does not wait.
     fn comes(self: &Arc<Self>) -> Option<Step> {
         let gate = Arc::clone(self);
         Some(Box::new(move || {
@@ -57,7 +56,7 @@ impl Gate {
         }))
     }
 
-    /// A step that waits for it.
+    /// A step that waits until the gate opens.
     fn waits(self: &Arc<Self>) -> Option<Step> {
         let gate = Arc::clone(self);
         Some(Box::new(move || gate.wait()))
@@ -80,7 +79,8 @@ fn brings(hosts: &[&'static str]) -> Does {
     }
 }
 
-/// The plugins of a test that do more than load, and what happened to all.
+/// The plugins of a test that do more than load, and a log of what happened to
+/// every plugin.
 #[derive(Default)]
 struct World {
     does: HashMap<&'static str, Does>,
@@ -99,14 +99,14 @@ impl World {
         self.log.lock().expect("log").push(what);
     }
 
-    /// When `what` happened; panics if it did not.
+    /// The place of `what` in the log. Panics if it did not happen.
     fn when(&self, what: &str) -> usize {
         let log = self.log.lock().expect("log");
         let at = log.iter().position(|w| w == what);
         at.unwrap_or_else(|| panic!("no {what:?} in {log:?}"))
     }
 
-    /// The plugins that this happened to, in that order.
+    /// The plugins that `what` happened to, in the order of the log.
     fn all(&self, what: &str) -> Vec<String> {
         let log = self.log.lock().expect("log");
         let all = log.iter().filter_map(|w| w.strip_prefix(what));
@@ -124,7 +124,8 @@ impl hplugin::hook::Hook for NamedHook {
     fn on_close(&self) {}
 }
 
-/// The one host there is, under many names: it runs any plugin of its world.
+/// The only host type of these tests, registered under many names. It runs any
+/// plugin of its world.
 struct WorldHost(Arc<World>);
 
 impl PluginHost for WorldHost {
@@ -148,7 +149,8 @@ impl PluginHost for WorldHost {
         let first = kinds.contains(&ComponentKind::Hooks);
         kinds.retain(|kind| *kind != ComponentKind::Hooks);
         let mut parts = parts(&kinds, None);
-        // The rest is said and done once, also for a plugin on two hosts.
+        // A plugin on two hosts is instantiated twice. Only the host with its hook
+        // logs it and runs its step.
         if !first {
             return Ok(parts);
         }
@@ -190,7 +192,8 @@ fn on(name: &str, hosts: &[&str]) -> Manifest {
     manifest(name, Some(hosts[0]), entries)
 }
 
-/// [`on`] one host, and with a cache backend, all of which claim one scheme.
+/// [`on`] one host, and with a cache backend. All these backends claim the same
+/// scheme.
 fn claiming(name: &str, h: &str) -> Manifest {
     let entries = json!({"functions": "lib", "hooks": "lib", "cache_backends": "lib"});
     manifest(name, Some(h), entries)
@@ -237,7 +240,8 @@ fn in_time<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
 }
 
 /// The errors of loading `manifests` into `f` on the current pool, in order.
-/// A plugin that brings hosts lists them, on the host that its hook is on.
+/// The manifest of a plugin that brings hosts gets an entry for them, on the
+/// host that its hook is on.
 fn load(
     f: &mut Fixture,
     world: &World,
@@ -297,7 +301,7 @@ fn none() -> Vec<String> {
     Vec::new()
 }
 
-/// What is said of `guest` when the plugin of `host` is not loaded.
+/// The message for `guest` when the plugin of `host` is not loaded.
 fn refused(guest: &str, host: &str) -> String {
     let provider = provider_of(host);
     format!(
@@ -307,9 +311,9 @@ fn refused(guest: &str, host: &str) -> String {
     )
 }
 
-/// Guests listed before their hosts load after them, and are asked before them.
-/// Which of two plugins has a claim is up to the config too, whichever was
-/// loaded first.
+/// A guest listed before its host loads after it, but is asked before it. When
+/// two plugins claim the same thing, the config order decides too which one has
+/// it, whichever loads first.
 #[test]
 fn the_config_order_decides_who_is_asked_not_who_loads() {
     let order = ["guest", "mid", "low", "other"];
@@ -330,14 +334,16 @@ fn the_config_order_decides_who_is_asked_not_who_loads() {
     let created = |name: &str| world.when(&format!("create {name}"));
     assert!(created("low") < created("mid") && created("mid") < created("guest"));
 
-    // The other way around, the same is loaded and asked the other way around.
+    // With the config order reversed, the same plugins load, and are asked in the
+    // reversed order.
     let mut manifests = manifests();
     manifests.reverse();
     let (errors, mut hooks_last) = load_then(&world, 4, manifests, |f, e| (e, hooks(f)));
     hooks_last.reverse();
     assert_eq!((errors, hooks_last), (none(), hooks_first));
 
-    // `late` is instantiated only once `early` is, which is listed after it.
+    // `late` is instantiated only after `early`, although `early` is listed after
+    // it.
     let gate = Gate::new(1);
     let early = Does {
         create: gate.comes(),
@@ -367,7 +373,7 @@ fn the_config_order_decides_who_is_asked_not_who_loads() {
 /// A guest waits for its own hosts, for all of them, and for nothing else.
 #[test]
 fn a_guest_starts_when_its_own_hosts_are_in() {
-    // `slow` comes in only once `guest` is there.
+    // `slow` is fetched only once `guest` is instantiated.
     let gate = Gate::new(1);
     let slow = Does {
         fetch: gate.waits(),
@@ -387,7 +393,8 @@ fn a_guest_starts_when_its_own_hosts_are_in() {
     assert_eq!(load_then(&world, 2, manifests, |_, e| e), none());
     assert!(world.when("create guest") < world.when("create slow"));
 
-    // `both` runs on both, and so not with `fast_guest`, which `slow` waits for.
+    // `both` runs on `fast` and on `slow`. `slow` waits for `fast_guest`, so
+    // `both` starts after `fast_guest`, although `fast` is there for each.
     let gate = Gate::new(1);
     let slow = Does {
         fetch: gate.waits(),
@@ -437,8 +444,8 @@ fn without_a_host_plugin_all_fetches_overlap() {
     assert_eq!(errors(&world, manifests.into()), none());
 }
 
-/// A panic is the failure of its plugin, which it names, and of those that run
-/// on it. The others load.
+/// A panic is the failure of its plugin, which the error names, and of the
+/// plugins that run on it. The others load.
 #[test]
 fn a_panic_while_loading_does_not_hang() {
     let text: Step = Box::new(|| panic!("no luck"));
@@ -481,7 +488,7 @@ fn a_panic_while_loading_does_not_hang() {
     let panicked = |name: &str, text: &str| {
         format!("loading plugin \"{name}\" 1.0.0 (manifest {SRC}) panicked: {text}")
     };
-    // On one thread too, which must go on after a panic.
+    // With a pool of one thread, that thread has to go on after a panic.
     for threads in [1, 4] {
         let (errors, hooks) = load_then(&world, threads, manifests(), |f, e| (e, hooks(f)));
         assert_eq!(
@@ -497,7 +504,8 @@ fn a_panic_while_loading_does_not_hang() {
     }
 }
 
-/// No thread waits for a host: neither the pool's only one, nor one outside.
+/// No thread waits for a host: neither the only thread of the pool, nor a thread
+/// outside of any pool.
 #[test]
 fn a_pool_of_one_thread_loads_guests() {
     let manifests = || {
@@ -514,8 +522,8 @@ fn a_pool_of_one_thread_loads_guests() {
     let all = ["guest", "mid", "low"].map(str::to_owned).to_vec();
     assert_eq!(from_the_pool, (Some(0), all.clone(), none()));
 
-    // The pool that a thread outside of any uses is the process's, so only where
-    // each test has a process of its own.
+    // A thread outside of any pool uses the global pool of the process. So this
+    // part runs only where each test has a process of its own.
     if std::env::var_os("NEXTEST").is_none() {
         eprintln!("skipped: a load from outside of any pool. Only `cargo nextest run` has it");
         return;
@@ -531,8 +539,8 @@ fn a_pool_of_one_thread_loads_guests() {
     assert_eq!(from_outside, ((None, 1), all, none()));
 }
 
-/// Neither a plugin's download nor its code is started for one that its host
-/// refuses: not its `requires`, nor the kind of an entry.
+/// A plugin that its host refuses is not downloaded and none of its code runs.
+/// The host may refuse its `requires` or the kind of an entry.
 #[test]
 fn a_guest_is_not_fetched_before_its_host_agrees() {
     let world = World::new([("low", brings(&["h"]))]);
@@ -564,7 +572,7 @@ fn a_guest_is_not_fetched_before_its_host_agrees() {
     assert!(world.when("create low") < world.when("fetch fine"));
 }
 
-/// Every way for a host not to be there, in the words that a user reads.
+/// Every reason for a missing host, in the words that a user reads.
 #[test]
 fn a_guest_without_its_host_says_why() {
     let needs = |host: &str| {
@@ -579,7 +587,8 @@ fn a_guest_without_its_host_says_why() {
     let add = |name: &str| {
         format!(". Add the plugin \"{name}\" to .hephconfig, before or after this one")
     };
-    // What only the manifests decide. The same is said before one is added.
+    // The cases that the manifests alone decide. The check that runs before a
+    // plugin is added gives the same message.
     let world = World::new([
         ("wasm", brings(&["module", "pipe"])),
         ("was", brings(&["h"])),
@@ -588,7 +597,7 @@ fn a_guest_without_its_host_says_why() {
     let was = || on("was", &["top.s"]);
     let bare = || on("bare", &["top.s"]);
     let cases = [
-        // Its plugin is not configured.
+        // The host's plugin is not configured.
         (
             on("x", &["wasm.module"]),
             vec![],
@@ -601,7 +610,7 @@ fn a_guest_without_its_host_says_why() {
                 + &add("wasm")
                 + ": heph tool plugin add https://h.example/v1/plugin-wasm.json",
         ),
-        // One that a shell would take apart, and one with a secret.
+        // A url that a shell would split, and one with a secret.
         (
             with_url("x", "wasm.module", "https://h.example/it's;here"),
             vec![],
@@ -626,7 +635,7 @@ fn a_guest_without_its_host_says_why() {
             vec![],
             unknown("wasm.module") + &add("wasm"),
         ),
-        // Its plugin has no host, or others.
+        // The host's plugin has no host, or only others.
         (
             on("x", &["bare.h"]),
             vec![bare()],
@@ -643,7 +652,7 @@ fn a_guest_without_its_host_says_why() {
             needs("wasm.modul")
                 + ", which plugin \"wasm\" does not provide; it provides wasm.module, wasm.pipe",
         ),
-        // A plugin whose name begins the same is another one.
+        // `was` is not `wasm`, although the names begin the same.
         (
             on("x", &["was.module"]),
             vec![wasm()],
@@ -676,8 +685,8 @@ fn a_guest_without_its_host_says_why() {
         assert_eq!(added, want);
     }
 
-    // The plugin of its host is there and fails, at any stage. A plugin on a
-    // guest goes with the guest.
+    // The host's plugin is configured but fails, at any stage. When a guest is
+    // refused, so is a plugin that runs on that guest.
     let world = World::new([
         (
             "fetching",
@@ -731,8 +740,8 @@ fn a_guest_without_its_host_says_why() {
     }
 }
 
-/// A manifest that could not be read may be that of the host's plugin, so
-/// nobody is told to add it.
+/// A manifest that could not be read may be that of the host's plugin, so the
+/// message does not say to add that plugin.
 #[test]
 fn a_host_may_be_of_a_plugin_that_was_not_read() {
     let world = World::new([]);
@@ -758,12 +767,12 @@ fn a_host_may_be_of_a_plugin_that_was_not_read() {
     assert_eq!(unread, "no such file");
 }
 
-/// Each plugin of a cycle is told the shortest one that it is on.
+/// The error of each plugin on a cycle names the shortest cycle that it is on.
 #[test]
 fn cycles_are_named() {
     let world = World::new([]);
     let m = |name: &str| format!("plugin \"{name}\" 1.0.0 (manifest {SRC})");
-    // Two, and one that only leads there.
+    // Two plugins on a cycle, and one that is not on it but runs on one of them.
     let two = vec![
         on("c", &["a.x"]),
         on("a", &["b.x"]),
@@ -810,7 +819,8 @@ fn cycles_are_named() {
         ]
     );
 
-    // On two cycles, the shorter one is told, though it is the second host's.
+    // `a` is on two cycles. Its error names the shorter one, although that one goes
+    // through its second host.
     let both = vec![
         on("a", &["b.x", "c.x"]),
         on("b", &["d.x"]),
@@ -828,13 +838,15 @@ fn cycles_are_named() {
         "{said:#?}"
     );
 
-    // What is wrong with a plugin itself comes first, and ends the cycle.
+    // A plugin's own error comes before the cycle. The other plugin is then told
+    // that its host's plugin is not loaded, not that there is a cycle.
     let known = vec![on("a", &["b.x", "nobody.x"]), on("b", &["a.y"])];
     let said = errors(&world, known);
     assert!(said[0].contains("needs host \"nobody.x\""), "{said:#?}");
     assert_eq!(said[1..], [refused("b", "a.y")]);
 
-    // A second entry for one of them is not taken for the reason.
+    // A second config entry for `a` fails too, but the cycle stays the reason for
+    // the first two.
     let twice = vec![on("a", &["b.x"]), on("b", &["a.y"]), on("a", &["b.x"])];
     let said = errors(&world, twice);
     assert!(
@@ -843,7 +855,7 @@ fn cycles_are_named() {
     );
     assert!(said[2].contains("\"a\" is taken twice"), "{said:#?}");
 
-    // Its own host, one of two too.
+    // A plugin that runs on its own host, alone or beside another host.
     let own = format!(
         "{} runs on its own host \"a.x\"; let its library provide the functions itself",
         m("a")
@@ -861,8 +873,8 @@ fn cycles_are_named() {
     }
 }
 
-/// One load says all that is wrong, in the config's order, and an engine that
-/// leaves such plugins out has the rest.
+/// One load reports every failure, in the config's order. An engine that leaves
+/// out failed plugins has all the others.
 #[test]
 fn all_failures_are_named_at_once() {
     let world = World::new([
@@ -910,7 +922,8 @@ fn all_failures_are_named_at_once() {
             load(&mut f, &world, manifests(), NotLoaded::default()),
             none()
         );
-        // One on a plugin that was left out is told so when it is added.
+        // Adding a plugin that runs on a left-out plugin says that this one is not
+        // loaded.
         let refusal = f.engine.check_manifest_hosts(&on("new", &["one.h"]));
         assert_eq!(
             format!("{:#}", refusal.expect_err("no host")),

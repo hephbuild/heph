@@ -23,8 +23,8 @@ use crate::raw_file::raw_file_response;
 
 const PKG: &str = "@heph/bin";
 /// The builtin plugin the hostbin provider and driver ship in. Both report it
-/// as their local name too, so each is reachable as plain `hostbin` — which
-/// is also the driver name the provider's targets select.
+/// as their local name too, so each is reachable as plain `hostbin`. The
+/// provider's targets select the driver by that name.
 pub const PLUGIN_NAME: &str = "hostbin";
 
 fn find_binary(name: &str) -> anyhow::Result<String> {

@@ -1,6 +1,6 @@
-//! A cache credential's fetch as an engine execution (D10, D13, D30, D32):
-//! warm starts, `-j 1`, a failing tool, a failing or cancelled command, and a
-//! sign-in with the cache it unlocks unreachable.
+//! A cache credential's fetch as an engine execution: warm starts, `-j 1`, a
+//! failing tool, a failing or cancelled command, and a sign-in while the cache
+//! it unlocks is unreachable.
 //!
 //! The credential's one source runs [`CLI`], built by `//tools:cli` from a
 //! script the test writes, so a test counts tool builds and command runs.
@@ -126,9 +126,10 @@ fn assert_stopped_by(
     Ok(())
 }
 
-/// The one failure of a run a target behind the cache's credential broke:
-/// `culprit`, with `says` in its log, in the report and in its failure slot.
-/// The cache is as it was, and nothing about it is announced.
+/// Asserts the one failure of a run that failed because of a target behind the
+/// cache's credential. The failure is `culprit`, in the report and in its
+/// failure slot, with `says` in its log. The state of the cache is unchanged,
+/// and nothing about the cache is announced.
 fn assert_reported_once(
     engine: &Arc<Engine>,
     events: &[heph::engine::event::BuildEvent],
@@ -180,9 +181,9 @@ async fn run_in(engine: &Arc<Engine>, rs: &Arc<RequestState>, addr: &str) -> any
     Ok(())
 }
 
-/// D10 (stage 3 Tests): the second invocation finds the material in the
-/// store. Before its first authenticated request it spawns nothing: no tool
-/// build, no command, and the target itself is a remote hit.
+/// The second invocation finds the material in the store. Before its first
+/// authenticated request it spawns nothing: no tool build and no command. The
+/// target itself is a remote hit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_warm_bootstrap_spawns_nothing() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -213,8 +214,8 @@ async fn a_warm_bootstrap_spawns_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D10, D37: a command that fails runs once, for every target that missed
-/// at once and for the next request; the tool builds once.
+/// A command that fails runs once, for all the targets that miss at the same
+/// time and for the next request. The tool builds once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_acquire_runs_the_cli_once() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -237,8 +238,8 @@ async fn a_failed_acquire_runs_the_cli_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D32: under `-j 1` the fetch's tool build gets the one slot; the requester
-/// waits for it outside any lock and slot, so the run completes.
+/// Under `-j 1` the fetch's tool build gets the one slot. The requester waits
+/// for it and holds no lock and no slot, so the run completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fetch_completes_under_j1() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -258,7 +259,7 @@ async fn a_fetch_completes_under_j1() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I12: the fetch's tool fails to build. That is a failed target, not a
+/// The fetch's tool fails to build. That is a failed target, not a
 /// failed sign-in: both targets that needed the cache fail as its dependents,
 /// and the report has the tool, once, with its log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -280,7 +281,7 @@ async fn a_failed_fetch_tool_build_fails_the_run() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I12: the target that fails is two levels below the tool. The report names
+/// The target that fails is two levels below the tool. The report names
 /// it, not the tool or the credential.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failure_below_the_fetch_tool_fails_the_run() -> anyhow::Result<()> {
@@ -304,8 +305,8 @@ target(name = "cli", driver = "bash", out = "{CLI}", deps = ":lib", run = "cp $S
     assert_eq!(lines(&tool.ran), 0, "the command never ran");
     assert_stopped_by(&ws.engine, &events, &failures, "//tools:base", "no network")?;
 
-    // What the user reads: what failed, why it was built, a way around it (the
-    // YAML is whole), and the log.
+    // What the user reads: what failed, why it was built, a way around it (with
+    // the complete YAML), and the log.
     let shown = heph::commands::errors::render_failures_to_string(&failures, false);
     let (head, _paths) = shown.split_once("  full log: ").context("a log row")?;
     assert_eq!(
@@ -324,8 +325,8 @@ target(name = "cli", driver = "bash", out = "{CLI}", deps = ":lib", run = "cp $S
     Ok(())
 }
 
-/// D10: every target is a local hit, so none needs the cache, and a tool that
-/// no longer builds fails nothing.
+/// Every target is a local hit, so none needs the cache, and a tool that does
+/// not build fails nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_hits_do_not_fail_for_a_broken_fetch_tool() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -347,8 +348,9 @@ async fn local_hits_do_not_fail_for_a_broken_fetch_tool() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// I12: a source is chosen before its tools build, so a tool that fails does
-/// not fall back to the next source: a sign-in that works would hide it.
+/// A source is chosen before its tools build, so a tool that fails does not
+/// fall back to the next source. Otherwise a sign-in that works would hide the
+/// failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_fetch_tool_does_not_fall_back_to_the_next_source() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -375,9 +377,9 @@ async fn a_failed_fetch_tool_does_not_fall_back_to_the_next_source() -> anyhow::
     assert_stopped_by(&ws.engine, &events, &failures, "//tools:cli", "no compiler")
 }
 
-/// A cache turned off for reads and writes both needs no credential, so its
-/// broken tool stops nothing while another cache is in use: the way out the
-/// report names.
+/// A cache turned off for both reads and writes needs no credential, so its
+/// broken tool stops nothing while another cache is in use. The failure report
+/// suggests this to the user.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cache_turned_off_fetches_no_credential() -> anyhow::Result<()> {
     let (off, on) = (KvServer::requiring_bearer(401)?, KvServer::open()?);
@@ -407,9 +409,9 @@ async fn a_cache_turned_off_fetches_no_credential() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I12: the target that produces the credential (`sources = [<target>]`)
-/// fails: a failed target too, reported under its own address, with no log
-/// (its output is material).
+/// The target that produces the credential (`sources = [<target>]`) fails. It
+/// is a failed target too, reported under its own address. It has no log,
+/// because its output is material.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_producer_of_the_credential_fails_the_run() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -436,8 +438,8 @@ target(name = "cache", driver = "auth.credential", sources = [":mint"],
     Ok(())
 }
 
-/// A tool the user asked for as well, whose build a fetch started: it fails
-/// once, for the fetch and for the request, and is reported once.
+/// A fetch starts the build of a tool that the user also asked for. The tool
+/// fails once, for the fetch and for the request, and is reported once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_requested_tool_that_failed_under_a_fetch_is_reported_once() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -483,8 +485,8 @@ fn alive(pid: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// D30, D32: the fetch shares its requester's cancel token. Cancelling the
-/// requester kills the fetch's running command; nothing is remembered.
+/// The fetch shares its requester's cancel token. Cancelling the requester
+/// kills the fetch's running command, and no failure is remembered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_requester_kills_its_fetch_child() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -532,8 +534,8 @@ async fn a_cancelled_requester_kills_its_fetch_child() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D13: `heph auth login` builds the source's tools and runs its sign-in
-/// with the cache the credential unlocks unreachable: signing in never needs
+/// `heph auth login` builds the source's tools and runs its sign-in while the
+/// cache that the credential unlocks is unreachable. Signing in never needs
 /// that cache.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auth_login_works_with_the_authenticated_cache_unreachable() -> anyhow::Result<()> {

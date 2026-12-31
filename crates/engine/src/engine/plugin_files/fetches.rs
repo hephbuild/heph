@@ -8,21 +8,21 @@
 //! - **Off the async workers, and off the pool the build shares:** an asset
 //!   the store has is held at once, in a short [`hcore::blocking::run`] job.
 //!   Any other fetch waits for one of [`TURNS`] without a thread, then has a
-//!   thread of its own until it ends: for the entry's lock (another heph may
-//!   be fetching it), the download, the waits between its retries (7 s in
-//!   all) and the unpacking. So a slow download
-//!   delays only who needs it, and the fetches queued behind it. The store's
-//!   download gate (8 at once, start-up and lazy together) still holds.
+//!   thread of its own until it ends. That thread waits for the entry's lock
+//!   (another heph may be fetching it), downloads, waits between retries (7 s
+//!   in all) and unpacks. So a slow download delays only the callers that need
+//!   it and the fetches queued behind it. The store's download gate (8 at
+//!   once, start-up and lazy together) still applies.
 //! - **Cancellable:** a caller stops waiting by dropping its future. The fetch
-//!   goes on while another caller waits on it, and is aborted once none does;
-//!   a caller arriving after that starts it again. The last waiter's drop
-//!   takes the fetch out of the registry under the registry's lock, the same
-//!   lock a caller joins under, so no caller can join a fetch that is being
-//!   aborted: when the next caller arrives decides nothing.
+//!   goes on while another caller waits on it, and is aborted once none does.
+//!   A caller that arrives after that starts it again. The last waiter's drop
+//!   takes the fetch out of the registry under the registry's lock. A caller
+//!   joins under the same lock, so no caller can join a fetch that is being
+//!   aborted.
 //! - **A failure is not kept:** every caller waiting on it gets it, and the
 //!   next caller fetches again.
-//! - **Held until the engine ends** (I5): a fetched asset's hold lives in the
-//!   registry, which the engine owns, so no `gc` removes it under a run.
+//! - **Held until the engine ends:** a fetched asset's hold lives in the
+//!   registry, which the engine owns, so no `gc` removes it during a run.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -140,11 +140,10 @@ enum Slot {
 /// One caller's wait on a fetch: counted while it lives, so the fetch is
 /// aborted once every caller has dropped theirs.
 ///
-/// The count only moves under the registry's lock (a join adds under it, a
-/// drop takes it), and the drop that takes it to zero removes the fetch's
-/// slot in the same critical section: once the count is zero, no caller can
-/// reach the fetch to raise it again, so the fetch's `abandoned` check never
-/// sees a zero that a later caller undoes.
+/// The count changes only under the registry's lock. The drop that takes it to
+/// zero removes the fetch's slot in the same critical section. So once the
+/// count is zero, no caller can reach the fetch to raise it again, and the
+/// fetch's `abandoned` check never sees a zero that a later caller undoes.
 struct Waiter {
     fetches: Arc<AssetFetches>,
     key: StoreKey,
@@ -177,10 +176,9 @@ impl AssetFetches {
     /// future to stop waiting. A download's events go to `who`, for as long as
     /// this caller waits.
     ///
-    /// The returned hold is the entry `variant` keys (I21 a): nothing is
-    /// looked up again by name. Only the store's verified build writes an
-    /// entry (I21 d); a checksum mismatch fails here, with no fallback to
-    /// another source (I21 b).
+    /// The returned hold is the entry `variant` keys: nothing is looked up
+    /// again by name. Only the store's verified build writes an entry. A
+    /// checksum mismatch fails here, with no fallback to another source.
     pub(crate) fn ensure(
         self: &Arc<Self>,
         store: &Store,
@@ -196,8 +194,9 @@ impl AssetFetches {
                 Joined::Held(held) => return Ok(held),
                 Joined::Wait(fetch, waiter, report) => (fetch, waiter, report),
             };
-            // Before this caller first polls the fetch, so one it starts tells
-            // it of the start. Dropped when this caller stops waiting.
+            // Taken before this caller first polls the fetch, so that a fetch
+            // it starts reports the start to it. Dropped when this caller
+            // stops waiting.
             let _seat = report.seat(who);
             // This caller's waiter lives across the await, so the fetch is
             // not abandoned under it: its result is never an abort.
@@ -315,7 +314,8 @@ async fn on_own_thread<T: Send + 'static>(
     job: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
     let turn = TURNS.acquire().await.context("wait to start a fetch")?;
-    // A caller's scoped log rides along, as in `hcore::blocking::run`.
+    // The job logs to the caller's scoped subscriber, as in
+    // `hcore::blocking::run`.
     let dispatch = hcore::blocking::has_scoped_default()
         .then(|| tracing::dispatcher::get_default(Clone::clone));
     let (done, result) = tokio::sync::oneshot::channel();
@@ -327,7 +327,7 @@ async fn on_own_thread<T: Send + 'static>(
                 Some(dispatch) => hcore::blocking::with_default(dispatch, job),
                 None => job(),
             };
-            // Unheard once every caller has given up.
+            // The send fails when every caller has stopped waiting.
             _ = done.send(got);
         })
         .context("start a thread for a fetch")?;

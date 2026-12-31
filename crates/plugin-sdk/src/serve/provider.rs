@@ -1,4 +1,4 @@
-//! A provider, as heph asks it.
+//! Serves heph's calls to a provider.
 
 use super::artifact;
 use super::call::{self, Stop, addr_view};
@@ -46,7 +46,8 @@ pub(super) fn serve(provider: Arc<dyn Provider>, to: &mut Components<'_>) -> any
     to.add(decl, &provider::ABILITIES, entry.serve(to.features()))
 }
 
-/// What it says of itself in `create`'s reply. Whatever of it fails, the provider has none of.
+/// What the provider declares in the reply to `create`. A part for which the author's code fails is
+/// left out.
 fn decl(provider: &dyn Provider, of: &Component) -> pb::ProviderDecl {
     let schema = of.says("state_schema", || provider.state_schema());
     let schema = schema.flatten().map(|schema| state_schema_to_pb(&schema));
@@ -59,14 +60,13 @@ fn decl(provider: &dyn Provider, of: &Component) -> pb::ProviderDecl {
     }
 }
 
-/// A provider, served.
 struct Served {
     provider: Held<Arc<dyn Provider>>,
     of: Component,
 }
 
-// Each method hands its work over before it first waits: until then it is on heph's thread, inside
-// heph's `start`, where nothing may be asked of heph.
+// Each method hands its work to the plugin's runtime before its first `await`. Until then it runs on
+// heph's thread, inside heph's `start`, where the plugin must not call heph.
 impl provider::Provider for Served {
     type Abilities = ();
 
@@ -83,7 +83,8 @@ impl provider::Provider for Served {
         let key = addr.clone();
         let plugin = self.of.plugin.clone();
         let body = |stop: Stop| async move {
-            // In a block, or the call would hold room for each part while it waits.
+            // The block keeps these locals out of the future. Otherwise the future would have room for
+            // each of them while it waits.
             let request = {
                 let id = request.request_id.unwrap_or_default();
                 let mut get = GetRequest::new(id, addr, Arc::new(Executor(executor, plugin)));
@@ -143,10 +144,10 @@ impl provider::Provider for Served {
         let plugin = self.of.plugin.clone();
         let line = cx.line().clone();
         let body = |stop: Stop| async move {
-            // In a block, as in `get`.
+            // In a block for the same reason as in `get`.
             let request = {
                 let id = request.request_id.unwrap_or_default();
-                // The executor lives for as long as the author's iterator wants it.
+                // The author's iterator may keep the executor for as long as it needs it.
                 let mut list = ListRequest::new(id, package, Arc::new(Executor(executor, plugin)));
                 list.states = states_from_pb(request.states)?;
                 list
@@ -200,10 +201,11 @@ impl provider::Provider for Served {
     }
 }
 
-/// What the author's provider lists and has not been sent, as it is sent.
+/// The items of a list that are not sent yet, in the form in which they are sent.
 type Items<P> = Held<Peekable<Box<dyn Iterator<Item = anyhow::Result<P>> + Send>>>;
 
-/// An item that cannot be sent is an error of the list at its place, like one of the author's.
+/// Converts the listed items. An item that cannot be sent becomes an error at its place in the list,
+/// like an error of the author's iterator.
 fn items<T: 'static, P: Send + 'static>(
     of: &Component,
     op: &'static str,
@@ -214,11 +216,11 @@ fn items<T: 'static, P: Send + 'static>(
     Held::new(of, op, items.peekable())
 }
 
-/// The next page, and what comes after it if anything does. An error ends the list: it is the page
-/// after the items before it.
+/// The next page, and the rest of the list if there is any. An error ends the list. The items before
+/// the error are sent first, and the error takes the place of the page after them.
 ///
-/// `stop` is the call's that wants the page. The author's iterator has none, and cannot be aborted: it
-/// never awaits.
+/// `stop` belongs to the call that wants the page, and is checked between items. The author's iterator
+/// does not get it, and cannot be aborted because it never awaits.
 fn page<P: Send + 'static>(
     mut items: Items<P>,
     stop: &Stop,
@@ -251,7 +253,7 @@ struct Pages<P: Send + 'static> {
     of: Component,
     /// The package that is listed.
     key: String,
-    /// `None` while a page is made of it, and after the last one or a failure.
+    /// `None` while the next page is made, after the last page, and after a failure.
     rest: Mutex<Option<Items<P>>>,
 }
 
@@ -295,7 +297,7 @@ impl target_pages::TargetPages for Pages<pb::ListedTarget> {
     }
 }
 
-/// Of packages' names.
+/// The items are the names of packages.
 impl package_pages::PackagePages for Pages<String> {
     async fn next(
         &self,
@@ -336,11 +338,11 @@ fn states_from_pb(states: Vec<pb::State>) -> anyhow::Result<Vec<State>> {
     states.into_iter().map(state_from_pb).collect()
 }
 
-/// heph, for as long as one call lasts, and the plugin that it is given to.
+/// heph's executor for one call, and the name of the plugin that uses it.
 struct Executor(executor::Handle, Arc<str>);
 
 impl Executor {
-    /// Every error of heph's is handed to the plugin's code through this.
+    /// Every error from heph goes through this before the plugin's code gets it.
     fn failed(&self, callback: &str, why: anyhow::Error) -> anyhow::Error {
         callback_error(callback, Some(&self.1), why)
     }
@@ -376,7 +378,7 @@ impl ProviderExecutor for Executor {
         extra_skip: &'a [String],
     ) -> BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
         Box::pin(async move {
-            // One that cannot be sent fails as one that heph refuses.
+            // A matcher that cannot be sent fails in the same way as one that heph refuses.
             let matcher = matcher_to_pb(matcher).map_err(|why| self.failed("query", why))?;
             let found = self.0.query(pb::QueryRequest {
                 matcher: matcher.into(),
@@ -421,8 +423,8 @@ impl ProviderExecutor for Executor {
     }
 }
 
-/// `None` for what can be no package's path, such as `/a` or `a/../b`. It can be a user's text, and
-/// nothing is declared there: that is an answer, and not an error.
+/// `None` for a text that cannot be the path of a package, such as `/a` or `a/../b`. This is not an
+/// error: the text may come from a user, and the right answer is that nothing is declared there.
 fn package(path: &PkgBuf) -> Option<String> {
     if path.as_str().contains('\0') {
         return None;

@@ -11,8 +11,8 @@ workspace = true
 unstable-relay = ["host-api/unstable-relay"]
 
 [dependencies]
-# Author-facing contract — transport-agnostic. A plugin author writes against
-# these `hplugin` traits regardless of which transport carries the plugin.
+# The traits that a plugin author implements. They do not depend on the transport
+# that carries the plugin.
 hplugin = { package = "plugin", path = "../plugin" }
 hmodel = { package = "model", path = "../model" }
 hcore = { package = "core", path = "../core" }
@@ -25,39 +25,40 @@ host-api = { path = "../host-api" }
 # Serving a plugin (`serve`).
 plugin-abi = { path = "../plugin-abi" }
 hdriver-support = { package = "driver-support", path = "../driver-support" }
-# The cdylib's own copy of `proc` — its supervisor tracker is wired to the host's
-# over the interface so children the plugin spawns are reaped by the host's sidecar.
+# The cdylib has its own copy of `proc`. The supervisor tracker of that copy is
+# connected to the host's over the interface, so the host's sidecar reaps the
+# children that the plugin spawns.
 hproc = { package = "proc", path = "../proc" }
 async-trait = "0.1.92"
 futures = "0.3.34"
 buffa = { workspace = true }
 # A presenter's settings are JSON to its author.
 serde_json = "1"
-# A loaded cdylib owns its own tokio runtime — its statically-linked tokio is
-# distinct from the host's, so async work that touches the reactor (e.g. plugin-go
-# shelling out to `go list` in a driver `run`) must execute on the cdylib's runtime.
+# A loaded cdylib has its own tokio runtime, because its statically linked tokio is
+# not the host's. Async work that needs the reactor must run on the cdylib's
+# runtime, for example when plugin-go runs `go list` in a driver's `run`.
 tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "io-util"] }
-# A loaded cdylib statically links its own `tracing` whose global subscriber is
-# unset, so plugin logs would vanish. The SDK installs a subscriber that forwards
-# every event to the host.
+# A loaded cdylib statically links its own `tracing`, which has no global
+# subscriber, so a plugin's logs would be lost. The SDK installs a subscriber that
+# forwards the events to the host.
 tracing = "0.1"
 # Its default `tracing-log` feature makes `try_init` install the `log` → `tracing`
-# bridge, so deps logging through `log` (reqwest) are forwarded too.
+# bridge, so the logs of deps that use `log` (reqwest) are forwarded too.
 tracing-subscriber = "0.3"
-# `NormalizeEvent`: recover a bridged `log` record's real target.
+# `NormalizeEvent`: gives the real target of a bridged `log` record.
 tracing-log = "0.2"
-# `rebuild_interest_cache`: apply a host log filter that arrives after callsites
-# were first hit.
+# `rebuild_interest_cache`: applies a host log filter to the callsites that were
+# hit before the filter arrived.
 tracing-core = "0.1"
-# `atexit`: heph's end waits for the author's `Drop`s.
+# `atexit`: when heph exits, it waits for the author's `Drop`s.
 libc = "0.2"
-# `seam_panic::Guarded` projects its pinned future without a box per call.
+# `seam_panic::Guarded` pins its inner future without a box for each call.
 pin-project-lite = "0.2.18"
 
 [dev-dependencies]
 # So that `cargo test -p plugin-sdk` has `Plugin::relay`.
 plugin-sdk = { path = ".", features = ["unstable-relay"] }
-# `credential::kit::testing`: a presenter's calls run where they are made.
+# `credential::kit::testing`: runs a presenter's calls on the thread that makes them.
 hplugin = { package = "plugin", path = "../plugin", features = ["in-tree", "test-support"] }
 futures = "0.3.34"
 tempfile = "3"

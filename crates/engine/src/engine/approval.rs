@@ -1,19 +1,19 @@
 //! Approval gate: a target may declare `approval = True` / `approval = {required,
 //! notice}` (see [`hplugin::provider::Approval`]). When `required`, the engine
 //! pauses the target's execution and asks a host-supplied [`ApprovalHandler`] for
-//! an explicit decision before running the driver. The handler is the seam
-//! between the engine and the front-end (the interactive TUI, a stdin prompt, or
-//! `--auto-approve`); the engine itself stays UI-agnostic.
+//! an explicit decision before running the driver. The front-end implements the
+//! handler (the interactive TUI, a stdin prompt, or `--auto-approve`), so the
+//! engine knows nothing of the UI.
 //!
-//! The notice — the contents of the input groups named in `approval.notice` —
-//! is never rendered here, written anywhere, or held in memory. At gate time
-//! the engine resolves those inputs (it is the only place that can) and hands
-//! the handler where each artifact's bytes are kept: a [`NoticeSource`] per
-//! artifact. An artifact that lived only in this process's memory — the tmp
-//! tier's copy of a `cache = False` input — is first spilled into the durable
-//! local cache under its own `{hashin}_{nanos}` key. Every reader, the live
-//! view and another process alike, then renders the text from the store with
-//! [`read_notice_from_store`], capped (see [`hcore::approval_notice`]).
+//! The notice is the contents of the input groups named in `approval.notice`.
+//! The gate never renders its text, writes it anywhere or holds it in memory. It
+//! resolves those inputs, which only the engine can do, and tells the handler
+//! where each artifact's bytes are kept: a [`NoticeSource`] per artifact. The
+//! tmp tier's copy of a `cache = False` input can live only in this process's
+//! memory. It is first spilled into the durable local cache under its own
+//! `{hashin}_{nanos}` key. Every reader, the live view and another process
+//! alike, then renders the text from the store with [`read_notice_from_store`],
+//! capped (see [`hcore::approval_notice`]).
 //! Diagnostics only: none of it reaches a hash, a sandbox, an env or an argv.
 
 use crate::engine::Engine;
@@ -112,9 +112,9 @@ fn no_such_notice<'a>(
 impl Engine {
     /// Validate that every `approval.notice` name shows at least one input of
     /// the target. Called from `get_def_inner` once the def's input set is
-    /// finalized — so a bad declaration fails at definition time, before any
-    /// result resolution or execution, and the error is the same on every path
-    /// (cache hit or miss). `names` are the inputs' ([`notice_name`]).
+    /// final. A bad declaration then fails before any result is resolved or any
+    /// target runs, with the same error on a cache hit and on a miss. `names`
+    /// are the inputs' ([`notice_name`]).
     pub(crate) fn validate_approval<'a>(
         spec: &TargetSpec,
         addr: &Addr,
@@ -135,8 +135,8 @@ impl Engine {
     /// `spec.approval.required`. Collects the notice inputs' sources, asks the
     /// request's [`ApprovalHandler`], and returns an [`ApprovalDeniedError`] if
     /// the user (or auto-approve policy) says no. Errors if a target requires
-    /// approval but no handler is configured for the request — better to fail
-    /// loudly than to silently run a gated target.
+    /// approval but the request has no handler: the target must not run without
+    /// a decision.
     ///
     /// [`ApprovalDeniedError`]: crate::engine::error::ApprovalDeniedError
     pub(crate) async fn gate_approval(
@@ -350,8 +350,8 @@ impl Engine {
 }
 
 /// Render a notice from its [`NoticeSource`]s, read-only: no engine, no
-/// build, no fetch, no write — what every reader does, the live view and an
-/// attached viewer in another process alike. Capped at [`NOTICE_READ_CAP`]
+/// build, no fetch, no write. Every reader calls it: the live view, and an
+/// attached viewer in another process. Capped at [`NOTICE_READ_CAP`]
 /// bytes (see [`read_notice_capped`]). Matches
 /// [`hcore::approval_notice::ReadNotice`].
 pub fn read_notice_from_store(roots: &NoticeRoots, sources: &[NoticeSource]) -> Option<String> {
@@ -364,10 +364,11 @@ pub fn read_notice_from_store(roots: &NoticeRoots, sources: &[NoticeSource]) -> 
 /// ends with a line naming the total size and the input to
 /// `heph inspect outputs` for the rest.
 ///
-/// `None` — show [`hcore::approval_notice::NOTICE_UNAVAILABLE`] — when there
-/// are no sources, or any of them is not where it was recorded: a revision
-/// gc'd since, a hashout the revision no longer holds, a source file that is
-/// gone or (read through to its end) no longer hashes to what was recorded.
+/// `None` when there are no sources, or any of them is not where it was
+/// recorded: a revision gc'd since, a hashout the revision no longer holds, a
+/// source file that is gone or (read through to its end) no longer hashes to
+/// what was recorded. The caller then shows
+/// [`hcore::approval_notice::NOTICE_UNAVAILABLE`].
 /// Blocking: call it off the render task.
 pub fn read_notice_capped(
     roots: &NoticeRoots,
@@ -585,9 +586,8 @@ mod tests {
     }
 
     /// The notice is the text a human reads before approving a target, so it
-    /// concatenates every file in order, and never fails on bytes that are not
-    /// UTF-8 — a notice that errored out would block the approval rather than
-    /// merely look odd.
+    /// concatenates every file in order. It never fails on bytes that are not
+    /// UTF-8: an error would block the approval.
     #[test]
     fn notice_text_concatenates_every_file_and_survives_binary_bytes() {
         let out = render(

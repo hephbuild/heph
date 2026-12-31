@@ -1,10 +1,10 @@
 //! The plugin assets being downloaded now, and the targets that wait for them:
 //! the fold of `PluginAssetDownloadStart` and the five events beside it.
 //!
-//! A download is kept from its `Start` to its `End`, and a wait to the first
-//! of its own `WaitEnd` and its download's `End`, so what is held is bounded
-//! by what goes on. An event of a download with no `Start` is ignored: there
-//! is no name to show for it.
+//! A download is kept from its `Start` to its `End`. A wait is kept until its
+//! own `WaitEnd` or its download's `End`, whichever comes first. So the memory
+//! is bounded by the downloads and waits that go on. An event of a download
+//! with no `Start` is ignored, because there is no name to show for it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -17,8 +17,8 @@ use crate::tui::text::{clean_inline, cut_right};
 /// How long a download or a wait for one lasts before the spotlight shows it.
 const SPOT_AFTER_MS: u64 = 1_000;
 
-/// The widest a download's name is drawn beside its target, in columns: a
-/// longer one is cut, so that what follows it still has room.
+/// The greatest width of a download's name beside its target, in columns. A
+/// longer name is cut, so that the text after it still has room.
 const NAME_MAX: usize = 40;
 
 #[derive(Debug, Default)]
@@ -38,7 +38,8 @@ pub struct Download {
     pub bytes: u64,
     /// The size the server announced, if it did.
     pub total_bytes: Option<u64>,
-    /// While the wait before a retry lasts: the try that failed, and why.
+    /// The attempt that failed, and why. Set only during the wait before a
+    /// retry.
     pub retry: Option<(u32, String)>,
     /// `(since, addr)` of every waiting target.
     waiters: BTreeSet<(u64, String)>,
@@ -52,14 +53,15 @@ impl Download {
         download_name(&self.plugin, &self.asset)
     }
 
-    /// Whether a target of this run waits for it, or did: that target's own
-    /// failure then says why the download failed.
+    /// Whether a target of this run waits for it, or did. If the download
+    /// fails, that target's own failure says why.
     pub fn had_waiter(&self) -> bool {
         self.waited
     }
 
-    /// After `downloading`, where the name is said before: ` 12.0/40.0 MiB`,
-    /// or while a retry waits `: attempt 1 failed (HTTP 503), retrying`.
+    /// The text after `downloading` when the name comes before it:
+    /// ` 12.0/40.0 MiB`, or `: attempt 1 failed (HTTP 503), retrying` during
+    /// the wait before a retry.
     pub fn progress(&self) -> String {
         match &self.retry {
             Some((attempt, reason)) => format!(": attempt {attempt} failed ({reason}), retrying"),
@@ -67,10 +69,10 @@ impl Download {
         }
     }
 
-    /// After `downloading`, name included: `12.0/40.0 MiB of go sdk`, or while
-    /// a retry waits `go sdk: attempt 1 failed (HTTP 503), retrying`. A narrow
-    /// row cuts it from the right, so the bytes come first. `more` follows the
-    /// name.
+    /// The text after `downloading`, with the name: `12.0/40.0 MiB of go sdk`,
+    /// or `go sdk: attempt 1 failed (HTTP 503), retrying` during the wait
+    /// before a retry. The bytes come first because a narrow row cuts the text
+    /// from the right. `more` follows the name.
     fn words(&self, more: &str) -> String {
         let name = self.name();
         let name = cut_right(&name, NAME_MAX);
@@ -84,7 +86,7 @@ impl Download {
     }
 }
 
-/// A plugin's asset, by name: `go sdk`. Control bytes removed.
+/// The name of a plugin's asset: `go sdk`. Control bytes are removed.
 pub fn download_name(plugin: &str, asset: &str) -> String {
     clean_inline(&format!("{plugin} {asset}")).into_owned()
 }
@@ -165,7 +167,7 @@ impl Downloads {
         Vec::new()
     }
 
-    /// Drops `addr`'s wait for `id` and says since when it waited.
+    /// Drops `addr`'s wait for `id`. Returns when the wait started.
     fn forget(&mut self, addr: &str, id: u64) -> Option<u64> {
         let waits = self.waits.get_mut(addr)?;
         let since = waits.remove(&id);
@@ -220,8 +222,9 @@ impl Downloads {
         })
     }
 
-    /// The wait that started first, `(since, addr)`, once it is worth the
-    /// spotlight. Reads one entry per download, however many targets wait.
+    /// The wait that started first, `(since, addr)`, once it has lasted
+    /// [`SPOT_AFTER_MS`]. This reads one entry per download, however many
+    /// targets wait.
     pub(in crate::tui) fn spot_wait(&self, now_ms: u64) -> Option<(u64, &str)> {
         self.by_id
             .values()
@@ -231,8 +234,8 @@ impl Downloads {
             .map(|(since, addr)| (*since, addr.as_str()))
     }
 
-    /// The first download that no target waits for, once it is worth the
-    /// spotlight.
+    /// The first download that no target waits for, once it has lasted
+    /// [`SPOT_AFTER_MS`].
     pub(in crate::tui) fn spot_alone(&self, now_ms: u64) -> Option<u64> {
         self.by_id
             .iter()

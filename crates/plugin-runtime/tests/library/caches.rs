@@ -1,4 +1,4 @@
-//! A plugin's cache backend, through heph's own traits. It is `fixture/cache.rs`.
+//! A plugin's cache backend, through heph's own traits. The backend is `fixture/cache.rs`.
 
 use super::*;
 use hplugin::cache_backend::{
@@ -8,7 +8,7 @@ use hplugin::credential::Material;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// In every place of an address or a setting that may have a password in it.
+/// The tests put this in every part of an address or a setting that may hold a password.
 const SECRET: &str = "hunter2";
 
 /// The size of a file that takes hours to read: 1 TiB.
@@ -55,7 +55,7 @@ async fn open(keeper: &Arc<Keeper>, options: &[(&str, &str)]) -> Arc<dyn CacheBa
     opened.expect("a cache").backend
 }
 
-/// Each op, and an empty object beside one that is not there.
+/// Each op works, and an empty object is not the same as a missing one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cache_out_of_a_library_keeps_objects() {
     let decl = backend().declaration();
@@ -86,8 +86,8 @@ async fn a_cache_out_of_a_library_keeps_objects() {
     assert_eq!(names, ["big", "none"]);
 }
 
-/// A remote cache waits for a network. A runtime for each open one, or one with a thread for each core,
-/// would be threads that do nothing.
+/// A remote cache mostly waits for the network. With a runtime for each open cache, or with a thread for
+/// each core, most threads would do nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn caches_share_a_few_threads() {
     let keeper = Arc::default();
@@ -104,7 +104,7 @@ async fn caches_share_a_few_threads() {
     );
 }
 
-/// Asked for by each op anew, and what heph says of it comes back as heph said it.
+/// Each op asks for the material again. An error that heph answers with comes back with its kind and text.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cache_asks_for_its_material_each_time() {
     let keeper = Arc::<Keeper>::default();
@@ -121,8 +121,9 @@ async fn a_cache_asks_for_its_material_each_time() {
     assert_eq!(kept, 1, "nobody holds heph's side of a closed cache");
 }
 
-/// heph's error is that of a credential source, which is another plugin's. This reply has an error of
-/// its own, beside those that a call fails with. The backend still learns what to do about it.
+/// The error comes from a credential source, which belongs to another plugin, so it can hold a secret. It
+/// has its own field in this reply, apart from the errors that a call fails with, so it needs its own
+/// redaction. The backend still learns the kind of the failure.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backend_does_not_hear_a_secret_in_the_error_of_its_material() {
     const HELD: &str = "material-secret-0123456789";
@@ -144,8 +145,8 @@ async fn a_backend_does_not_hear_a_secret_in_the_error_of_its_material() {
     assert!(why.contains("[redacted] has expired"), "{why}");
 }
 
-/// Closing a cache ends the plugin's way to its credential, whatever the plugin has kept of it, and also
-/// where somebody in heph still holds heph's side: the test does, all the while.
+/// Once a cache is closed, the plugin cannot reach its credential, even if the plugin has kept the
+/// context. This also holds while something in heph still holds heph's side, as this test does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_context_asked_after_the_close_gives_nothing() {
     let (backend, keeper) = (backend(), Arc::<Keeper>::default());
@@ -170,17 +171,17 @@ async fn a_context_asked_after_the_close_gives_nothing() {
     };
     refused(1).await;
 
-    // A cache that never opened is as closed.
+    // A cache that failed to open counts as closed.
     let fails = backend.open(keeper.clone(), asks(&[("opens", "keeps_and_fails")]));
     fails.await.map(drop).expect_err("it does not open");
     refused(1).await;
 }
 
-/// A backend that says `cancelled` has failed, unless heph itself answered it so: the user has ended the
-/// sign-in that the backend's material needs. Each op, and the opening.
+/// A backend that says `cancelled` has failed, unless heph itself gave it that answer. heph does so when
+/// the user ends the sign-in that the backend's material needs. This holds for each op and for the opening.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_is_hephs_only_if_heph_said_it() {
-    /// heph's side of a cache whose user signs in or doesn't.
+    /// heph's side of a cache whose user ends each sign-in.
     #[derive(Default)]
     struct SignIn(AtomicUsize);
     #[async_trait::async_trait]
@@ -196,7 +197,8 @@ async fn a_cancel_is_hephs_only_if_heph_said_it() {
     let user = Arc::new(SignIn::default());
     let opened = backend().open(user.clone(), asks(&[])).await;
     let cache = opened.expect("a cache").backend;
-    // The later ones by itself again: what heph said to an earlier call is over.
+    // After `material`, the backend gives up by itself again. heph's answer to an earlier call must not
+    // count for a later one.
     for (key, kind, stopped) in [
         ("gives_up", FailureKind::Other, false),
         ("material", FailureKind::Other, true),
@@ -230,8 +232,8 @@ async fn a_cancel_is_hephs_only_if_heph_said_it() {
     }
 }
 
-/// No part of an object stays, whatever ends the call: a failure, a panic, a size that is not the
-/// file's, and heph itself.
+/// No part of an object stays, whatever ends the call: a failure, a panic, a reported size that is not
+/// the size of the file, or heph, which drops the call.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_read_leaves_no_file() {
     let cache = open(&Arc::default(), &[]).await;
@@ -261,11 +263,11 @@ async fn a_failed_read_leaves_no_file() {
     assert!(!cache.exists("a").await.expect("it goes on"));
 }
 
-/// The plugin hears that heph has let go of a write: only the backend can see to the part of an
-/// object that it has stored by then.
+/// The plugin hears that heph has dropped a write. Only the backend can clean up the part of the object
+/// that it has stored by then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_write_is_an_error_and_a_dropped_one_ends() {
-    // Objects of its own, for the count of what is dropped.
+    // An address that no other test uses, so that the count of dropped writes is this test's.
     let mut request = asks(&[]);
     request.uri = "toy://dropped/".to_owned();
     let opened = backend().open(Arc::<Keeper>::default(), request).await;
@@ -299,8 +301,8 @@ async fn a_failed_write_is_an_error_and_a_dropped_one_ends() {
     assert!(src.exists(), "the file is heph's");
 }
 
-/// A cache whose address, options, variables and material all have [`SECRET`] in them, let go of in
-/// the middle of each call, and with a size that is not the file's.
+/// The address, options, variables and material of this cache all have [`SECRET`] in them. heph drops each
+/// call in the middle, and the backend also reports a size that is not the size of the file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_that_is_cut_off_shows_no_secret() {
     struct Secret;
@@ -355,12 +357,12 @@ async fn a_call_that_is_cut_off_shows_no_secret() {
     }
 }
 
-/// An object crosses as its file's path. Neither side of heph opens the file, which here would never
-/// end, and for the size its metadata is enough: here it has more bytes than anybody could read.
+/// An object crosses as the path of its file, and heph never opens the file. To open the pipe here would
+/// block forever. The size comes from the metadata: the second file is too big to read.
 #[test]
 fn heph_does_not_open_an_objects_file() {
     let (done, waits) = channel();
-    // One that hangs ends with this process.
+    // On a thread, so that a call that hangs fails the test. The thread ends with this process.
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().expect("a runtime");
         runtime.block_on(async {
@@ -388,8 +390,8 @@ fn heph_does_not_open_an_objects_file() {
     waits.recv_timeout(LONG).expect("nobody opens the file");
 }
 
-/// The runtime is the library's, not a plugin's, so the other tests here start it. The test below has
-/// a process of its own.
+/// All plugins of a library share the wide runtime, so other tests of this process may start it. The test
+/// below therefore runs in its own process.
 #[test]
 fn a_plugin_of_backends_does_not_start_the_wide_runtime() {
     let test = "caches::over_a_whole_life_the_wide_runtime_never_starts";
@@ -433,13 +435,14 @@ async fn over_a_whole_life_the_wide_runtime_never_starts() {
     loaded("fails").expect_err("no plugin");
     assert_eq!(started(), 0);
 
-    // It would be there: it says so once, and only now, so the close above has not started it either.
+    // The runtime logs a line when it starts, and the count sees it. The line comes only here, so the
+    // close above did not start the runtime either.
     get(&provider(), "//a:thread").await.expect("a target");
     assert_eq!(started(), 1);
 }
 
-/// The error names the backend and shows of the address its scheme only. A panic as it closes is a
-/// line in heph's log, and the plugin goes on.
+/// The error names the backend, and shows only the scheme of the address. A panic while a cache closes
+/// becomes a line in heph's log, and the plugin goes on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cache_that_does_not_open_or_close_says_why() {
     listen();
@@ -473,8 +476,8 @@ async fn a_cache_that_does_not_open_or_close_says_why() {
     open(&Arc::default(), &[]).await;
 }
 
-/// A store's client may flush as it is dropped. The thread that closes the cache is the only one that
-/// heph has here: were it to wait, nobody would let the flush go on, or answer what it asks.
+/// The client of a store may flush as it is dropped. heph has only one thread here, and it closes the
+/// cache. If that thread waited, nothing would let the flush go on or answer what the flush asks.
 #[tokio::test]
 async fn heph_does_not_wait_for_a_cache_that_flushes_as_it_closes() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -503,7 +506,7 @@ async fn heph_does_not_wait_for_a_cache_that_flushes_as_it_closes() {
     }
 }
 
-/// The last data of a plugin may be written in a `Drop`, which has begun as heph ends.
+/// A plugin may write its last data in a `Drop` that still runs as heph ends. heph waits for it.
 #[test]
 fn what_a_cache_flushes_as_heph_ends_is_there() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -515,7 +518,7 @@ fn what_a_cache_flushes_as_heph_ends_is_there() {
     assert!(ran.status.success() && out.contains("1 passed"), "{out}");
     let flushed = std::fs::read_to_string(&file).expect("the file");
     assert_eq!(flushed, "begun, done");
-    // It takes half a second, which is not worth a word.
+    // The flush takes half a second, which is too short for heph to report.
     let said = String::from_utf8_lossy(&ran.stderr);
     assert!(!said.contains(WAITS), "{said}");
 }
@@ -544,10 +547,11 @@ fn heph_says_that_it_waits_for_a_drop_that_hangs() {
 
 const WAITS: &str = "waiting for plugins to finish, up to 10s each; press Ctrl-C to exit now";
 
-/// How [`a_heph_that_ends_with_a_flush`] closes its cache. It does nothing without it.
+/// The variable that tells [`a_heph_that_ends_with_a_flush`] how to close its cache. Without it that test
+/// does nothing.
 const CLOSES: &str = "PLUGIN_RUNTIME_TEST_CLOSES";
 
-/// Runs [`a_heph_that_ends_with_a_flush`] alone.
+/// Runs [`a_heph_that_ends_with_a_flush`] alone, in its own process.
 fn ends_with_a_flush(how: &str, file: &std::path::Path) -> Command {
     let mut heph = Command::new(std::env::current_exe().expect("this test's path"));
     heph.args(["--exact", "caches::a_heph_that_ends_with_a_flush"])
@@ -555,14 +559,14 @@ fn ends_with_a_flush(how: &str, file: &std::path::Path) -> Command {
     heph
 }
 
-/// Its process ends right after it.
+/// The tests above run this in a process that ends right after it.
 #[tokio::test]
 async fn a_heph_that_ends_with_a_flush() {
     if let Ok(closes) = std::env::var(CLOSES) {
         let log = tracing_subscriber::fmt().with_writer(std::io::stderr);
         log.init();
         open(&Arc::default(), &[("closes", &closes)]).await;
-        // As `main` ends.
+        // `main` ends with the same call.
         hcore::shutdown::say_if_exit_waits();
     }
 }

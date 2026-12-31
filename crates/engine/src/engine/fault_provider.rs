@@ -1,11 +1,10 @@
 //! A provider for tests that fails on demand at each stage of discovery.
 //!
 //! Tests about discovery, force and failure handling need a provider that
-//! misbehaves in one specific way — a `get` that builds another target first,
-//! a package that probes to an error, a listing that never ends. Before this,
-//! each test file hand-rolled its own `Provider` impl for that; this is the one
-//! to reach for, so a new failure mode is one field here rather than another
-//! eighty-line impl.
+//! misbehaves in one specific way: a `get` that builds another target first,
+//! a package whose probe fails, a listing that is slow. Use this provider for
+//! them, and do not write a `Provider` impl in the test. A new failure mode is
+//! one field here.
 //!
 //! Built for the engine's own tests, and for the in-process e2e suite through
 //! the `test-support` feature. Never compiled into a release binary.
@@ -62,8 +61,8 @@ pub struct Faults {
     /// no task-local: a provider with tasks of its own.
     pub builds_on_own_task: bool,
     /// `get` of each of `.0` builds `.1` first, all through one memo cell of
-    /// the provider's own, which calls the executor of whichever `get` came
-    /// first: the go provider's closure of a package's imports.
+    /// the provider's own. The cell calls the executor of the `get` that came
+    /// first, like the go provider's closure of a package's imports.
     pub shared_build: Option<(Vec<Addr>, Addr)>,
     /// `get` of `.0` notes a dependency on `.1` through the executor, building
     /// nothing: a provider that already has what it derives from `.1`.
@@ -79,25 +78,25 @@ pub struct Faults {
     /// `list` of this package sleeps this long first.
     pub slow_list: Option<(String, Duration)>,
     /// Signalled when the slow `list` starts. Every failing `get` and
-    /// `fail_list` `list` waits for it (or for the request to be cancelled),
-    /// so the slow package is provably in flight when the walk meets its first
-    /// error, however loaded the machine is. Set it only with `slow_list`
-    /// naming a package the walk lists, or the failing calls wait until
+    /// `fail_list` `list` waits for it, or for the request to be cancelled.
+    /// So the slow package is always in flight when the walk meets its first
+    /// error, on a loaded machine too. Set it only with `slow_list` naming a
+    /// package the walk lists. Otherwise the failing calls wait until they are
     /// cancelled.
     pub gate: Option<Arc<tokio::sync::Notify>>,
     /// At this stage, for this package or addr (ignored for
     /// [`Stage::Packages`]): signal the `Notify`, wait for the request to be
-    /// cancelled, then fail the way a call with two dependencies in flight
-    /// does — a `MultiError` of two cancellations.
+    /// cancelled, then fail with a `MultiError` of two cancellations. A call
+    /// with two dependencies in flight fails that way.
     pub cancel_at: Option<(Stage, String, Arc<tokio::sync::Notify>)>,
-    /// `list` reports no facts, like a plugin built before ABI 0.13, so a
-    /// selector that reads one resolves every candidate's spec to decide.
+    /// `list` reports no facts, as a loaded plugin may, so a selector that
+    /// reads one resolves every candidate's spec to decide.
     pub facts_unknown: bool,
     /// Labels its `list` reports for these static targets instead of their
-    /// real ones: a listing that lies about what `get` will return.
+    /// real ones: a listing that does not agree with what `get` returns.
     pub listed_labels: Vec<(Addr, Vec<String>)>,
     /// The facts `list` reports for an entry, as a function of its addr and
-    /// the states the `list` call received; `None` keeps what it would report
+    /// the states the `list` call received. `None` keeps what it would report
     /// otherwise. Applied last, to every entry.
     pub listed_facts: Option<FactsFn>,
     /// Provider states its probe of each package declares, inherited down the
@@ -112,33 +111,33 @@ pub struct Faults {
     /// Every `get` sleeps this long first, so overlapping calls are visible
     /// in [`FaultProvider::max_concurrent_gets`].
     pub slow_get: Option<Duration>,
-    /// A `get` of `.0` waits for a permit of `.1` (handed back at once) or
-    /// for the request to be cancelled, before anything else: a resolution
-    /// the test holds for as long as it likes, and releases with
-    /// `add_permits(1)`. One entry per held addr.
+    /// A `get` of `.0` first waits for a permit of `.1` (given back at once),
+    /// or for the request to be cancelled. The test holds the resolution as
+    /// long as it needs, and releases it with `add_permits(1)`. One entry per
+    /// held addr.
     pub held_get: Vec<(Addr, Arc<tokio::sync::Semaphore>)>,
     /// A `get` of any of these addrs waits at the barrier before doing
-    /// anything else, so it returns only once every one of them is in flight
-    /// at the same time: a test of concurrent resolution that cannot pass by
-    /// timing. Size the barrier to the addr count; resolving them one at a
-    /// time hangs, so wrap the call in a timeout.
+    /// anything else, so it returns only when all of them are in flight at the
+    /// same time. A test of concurrent resolution then cannot pass by timing.
+    /// Size the barrier to the addr count. Resolving them one at a time hangs,
+    /// so wrap the call in a timeout.
     pub rendezvous: Option<(Vec<Addr>, Arc<tokio::sync::Barrier>)>,
-    /// The [`SpecSource`] `get` reports for each of these addrs; every other
+    /// The [`SpecSource`] `get` reports for each of these addrs. Every other
     /// spec has none, as the static provider reports.
     pub sources: Vec<(Addr, SpecSource)>,
-    /// The `meta` `get` answers beside the spec for each of these addrs;
-    /// every other target has none, as the static provider answers.
+    /// The `meta` `get` answers beside the spec for each of these addrs.
+    /// Every other target has none, as the static provider answers.
     pub meta: Vec<(Addr, Arc<hplugin::provider::TargetMeta>)>,
-    /// What [`Provider::source_index`] answers for a file; `None` keeps the
+    /// What [`Provider::source_index`] answers for a file. `None` keeps the
     /// trait's default (no index), as a cdylib provider does.
     pub source_index: Option<SourceIndexFn>,
     /// `list` reads `states_under` its package through the executor first,
     /// failing if that does: go gathering a module's variants.
     pub list_reads_states_under: bool,
-    /// The provider's address args; `None` keeps the static provider's,
-    /// every arg its targets' addresses carry. `Some(vec![])` makes `get`
-    /// refuse an arg its target declares no param for: a target listed
-    /// under args nobody accepts.
+    /// The provider's address args. `None` keeps the static provider's: every
+    /// arg its targets' addresses carry. `Some(vec![])` makes `get` refuse an
+    /// arg its target declares no param for: a target listed under args that
+    /// nothing accepts.
     pub address_args: Option<Vec<String>>,
 }
 
@@ -640,8 +639,8 @@ impl Provider for FaultProvider {
     }
 }
 
-/// Each fault does what it says — and only for what it names. A fault that
-/// silently did nothing would leave every "the walk survives X" test green.
+/// Each fault does what it says, and only for what it names. If a fault did
+/// nothing, every "the walk survives X" test would still pass.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,8 +782,8 @@ mod tests {
         Ok(())
     }
 
-    /// `builds` really builds the other target: one that fails takes the
-    /// `get` down with it.
+    /// `builds` really builds the other target: when that build fails, the
+    /// `get` fails too.
     #[tokio::test]
     async fn builds_runs_the_other_target_first() -> anyhow::Result<()> {
         let (engine, _root, _) = faulty_engine(Faults {
@@ -796,8 +795,8 @@ mod tests {
         Ok(())
     }
 
-    /// Two failing `get`s behind one gate both get through: the gate passes
-    /// its permit on instead of leaving the second waiter parked forever.
+    /// Two failing `get`s behind one gate both get through. The first passes
+    /// its permit on, or the second would wait forever.
     #[tokio::test]
     async fn a_gate_releases_every_failing_get() -> anyhow::Result<()> {
         let (engine, _root, _) = faulty_engine(Faults {
@@ -949,9 +948,9 @@ mod tests {
         (got, rs.source_index_loads())
     }
 
-    /// A provider that reports where a target was declared but cannot index
-    /// the file (a cdylib provider keeps the default): the diagnostic points
-    /// at the declaring call, and says nothing of the file having changed.
+    /// A provider can report where a target was declared and have no index of
+    /// the file (a cdylib provider keeps the default). The diagnostic then
+    /// points at the declaring call, and does not say that the file changed.
     #[tokio::test]
     async fn a_source_without_an_index_points_at_the_call() -> anyhow::Result<()> {
         let (engine, _root) = located_engine(None)?;
@@ -960,9 +959,9 @@ mod tests {
         Ok(())
     }
 
-    /// A message `compact` already cut to the cap, in a file that changed
-    /// since evaluation: the message makes room for the marker, so the record
-    /// stays within the cap and still says the file changed (CQ round 2).
+    /// `compact` already cut this message to the cap, and the file changed
+    /// since evaluation. The message makes room for the marker, so the record
+    /// stays within the cap and still says that the file changed.
     #[tokio::test]
     async fn a_changed_marker_keeps_the_message_within_its_cap() -> anyhow::Result<()> {
         use hcore::diagnostic::MESSAGE_CAP;
@@ -983,16 +982,16 @@ mod tests {
         assert!(d.message.ends_with(&marker), "{}", d.message);
         assert!(d.message.contains("driver not found: nnn"), "{}", d.message);
         assert!(d.truncated, "the message was cut");
-        // Contract 2's `location.stale`: the typed fact the marker spells.
+        // `location.stale` is the typed form of what the marker says.
         let loc = d.location.as_ref().expect("located at the call");
         assert!(loc.stale, "{loc:?}");
         Ok(())
     }
 
-    /// A not-found of the dep a target declares, in a request that loaded no
-    /// index yet: the `MissingDep` is located at the option its origin names,
-    /// because locating it loads the index first (FQ round 2N-3). Any other
-    /// failure is `otherwise`'s, and loads nothing.
+    /// A target declares a dep that is not found, in a request that has loaded
+    /// no index yet. The `MissingDep` is located at the option its origin
+    /// names, because locating it loads the index first. Any other failure
+    /// goes to `otherwise`, and loads nothing.
     #[tokio::test]
     async fn a_missing_dep_loads_the_index_it_is_located_in() -> anyhow::Result<()> {
         use crate::engine::driver::targetdef::InputOrigin;
@@ -1099,9 +1098,9 @@ mod tests {
         }
     }
 
-    /// A parse refused by the driver loads the file's index, for the
-    /// diagnostic about it; a cancelled parse does not, since no diagnostic
-    /// is shown for it (FQ round 2N-2).
+    /// A parse that the driver refuses loads the file's index, for the
+    /// diagnostic about it. A cancelled parse does not, because no diagnostic
+    /// is shown for it.
     #[tokio::test]
     async fn a_cancelled_parse_loads_no_index() -> anyhow::Result<()> {
         use crate::engine::result::{OutputMatcher, ResultOptions};
@@ -1137,9 +1136,9 @@ mod tests {
     }
 
     /// The engine asks for a file's index on the blocking pool, never on a
-    /// reactor worker (the provider may read and parse the file), and two
-    /// files' indexes load at the same time: each ask waits until the other
-    /// is in flight, which a lock held across the ask would make impossible.
+    /// reactor worker, because the provider may read and parse the file. The
+    /// indexes of two files load at the same time: each ask waits until the
+    /// other is in flight, which a lock held across the ask would prevent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn source_indexes_load_on_the_blocking_pool_in_parallel() -> anyhow::Result<()> {
         let met = Arc::new((parking_lot::Mutex::new(0usize), parking_lot::Condvar::new()));

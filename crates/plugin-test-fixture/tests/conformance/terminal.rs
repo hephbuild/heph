@@ -1,10 +1,10 @@
-//! Runs in the caller's terminal, and on one heph made: what passes between
-//! heph and the program while it runs, and what is closed after it.
+//! Runs in the caller's terminal, and runs on a terminal that heph made: what
+//! passes between heph and the program during the run, and what is closed after it.
 //!
-//! The test is heph and the person at the terminal, the fixture the program.
-//! Each waits for the other, so what is recorded is in one order. How a
-//! terminal says that its other end is gone differs per system and is not
-//! recorded, only that it says so.
+//! The test plays heph and the person at the terminal. The fixture plays the
+//! program. Each waits for the other, so the recording always has the same
+//! order. The way a terminal reports that its other end is gone differs per
+//! system. The recording has only that it reports it, not how.
 
 use crate::driver::{def, of};
 use crate::harness::{PATIENCE, Scenario};
@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-/// Signals with one number on every system heph runs on.
+/// Signals that have the same number on every system that heph runs on.
 const INT: Signal = Signal::from_raw(2);
 const TERM: Signal = Signal::from_raw(15);
 const WINCH: Signal = Signal::from_raw(28);
@@ -46,7 +46,7 @@ pub struct Caller {
     tty: Option<Tty>,
 }
 
-/// heph's side of a terminal it made.
+/// heph's side of a terminal that heph made.
 struct Tty {
     master: AsyncPty,
     stops: StopReceiver,
@@ -79,7 +79,7 @@ impl Caller {
         Self::foreground(s)
     }
 
-    /// For a run on a terminal of heph's, its settings changed by `set`.
+    /// For a run on a terminal that heph made. `set` changes the terminal's settings.
     pub fn pty(
         s: &mut Scenario,
         set: impl FnOnce(&mut Termios),
@@ -108,7 +108,7 @@ impl Caller {
         signals.send(signal).context("the run takes no signals")
     }
 
-    /// What the program wrote, `n` bytes of it.
+    /// Reads `n` bytes of what the program wrote.
     async fn read(&mut self, n: usize) -> anyhow::Result<Json> {
         let mut got = vec![0; n];
         let master = &mut self.tty()?.master;
@@ -121,7 +121,7 @@ impl Caller {
         master.write_all(text).await.context("typing")
     }
 
-    /// The program stopped itself, and heph lets it go on.
+    /// Waits until the program stops itself, then lets it continue.
     async fn stop_and_go(&mut self) -> anyhow::Result<()> {
         let tty = self.tty()?;
         tty.stops.recv().await.context("no stop will come")?;
@@ -129,8 +129,8 @@ impl Caller {
         continues.send(()).context("the run takes no continue")
     }
 
-    /// Reads to the terminal's end, which comes once nothing holds the
-    /// program's side of it.
+    /// Reads until the terminal ends. That happens when nothing holds the
+    /// program's side of it open.
     async fn ends(&mut self) -> anyhow::Result<()> {
         let mut rest = Vec::new();
         let master = &mut self.tty()?.master;
@@ -138,7 +138,7 @@ impl Caller {
         Ok(())
     }
 
-    /// Nothing of the run's side is left.
+    /// Waits until everything on the run's side is closed.
     pub async fn closed(mut self) -> anyhow::Result<()> {
         if self.tty.is_some() {
             self.ends().await?;
@@ -156,8 +156,9 @@ pub fn raw(termios: &mut Termios) {
     termios.make_raw();
 }
 
-/// The refusal of a run whose def has no entrypoint prints the run's options as
-/// Rust debugs them, memory addresses and descriptor numbers among them.
+/// Removes the run's options from the error of a run whose def has no
+/// entrypoint. The error prints them in Rust's `Debug` format, with memory
+/// addresses and descriptor numbers that change with each run.
 fn without_options(e: anyhow::Error) -> anyhow::Error {
     let text = e.to_string();
     match (text.split_once("(RunOptions {"), text.rsplit_once("}); ")) {
@@ -166,11 +167,12 @@ fn without_options(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Runs the target of `def` in a terminal while heph does `meanwhile`, and
-/// records the result and whether heph knew by then that the program had
-/// exited. Fails if part of the run's side is still open after. The run is
-/// given streams and told to log to them, which such a run never uses:
-/// returns what was written there.
+/// Runs the target of `def` in a terminal while heph does `meanwhile`. Records
+/// the result, and whether heph knew at that moment that the program had exited.
+/// Fails if part of the run's side is still open afterwards.
+///
+/// The run also gets streams and is told to log to them, although a run in a
+/// terminal never uses them. Returns what was written to them.
 pub async fn run_in(
     s: &Scenario,
     d: &dyn ManagedDriver,
@@ -213,8 +215,9 @@ pub fn in_terminal() -> Json {
     json!({"entrypoint": {"workdir": "Caller", "offers_pty": true}})
 }
 
-/// A run on a terminal heph made: all it is given, what each side reads of the
-/// other, signals, stopping and going on, and the end of the input.
+/// A run on a terminal that heph made: everything the run is given, what each
+/// side reads from the other, signals, stop and continue, and the end of the
+/// input.
 pub async fn run_terminal(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("run_terminal")?;
     let raw_file = json!({"name": "o", "type": "Output",
@@ -295,7 +298,7 @@ pub async fn run_terminal(link: &dyn Link) -> anyhow::Result<()> {
     )
     .await?;
 
-    // The program closed its terminal and is still there.
+    // The program closes its terminal but still runs.
     let (caller, stdio) = Caller::pty(&mut s, raw)?;
     run_in(
         &s,
@@ -330,7 +333,7 @@ pub async fn run_terminal(link: &dyn Link) -> anyhow::Result<()> {
     )
     .await?;
 
-    // heph will send nothing more, which is no cancellation.
+    // heph closes the channels for signals and continues. That must not cancel the run.
     let (mut caller, stdio) = Caller::pty(&mut s, raw)?;
     caller.signals = None;
     caller.tty()?.continues = None;
@@ -360,8 +363,8 @@ pub async fn run_terminal(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// A run that inherits heph's own input and output, and each run in a terminal
-/// that heph refuses to send.
+/// A run that inherits heph's own input and output, and each kind of run in a
+/// terminal that heph refuses to send to the plugin.
 pub async fn run_inherit(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("run_inherit")?;
     let script = json!({"drivers": {"d": {"run": {"//p:inherits": [
@@ -377,7 +380,7 @@ pub async fn run_inherit(link: &dyn Link) -> anyhow::Result<()> {
     let (caller, foreground) = Caller::inherit(&mut s);
     let mut foreground = foreground.with_nofile(Some(0));
     foreground.dispositions = vec![(INT, Disposition::Default)];
-    // Before the program is there: they wait for it.
+    // heph sends these before the program starts. They wait for it.
     caller.signal(INT)?;
     caller.signal(TERM)?;
     let stdio = RunStdio::Inherit(foreground);

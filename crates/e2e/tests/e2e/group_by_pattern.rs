@@ -21,9 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Each run adds a line to `@STORE@/<name>`. Label `x_direct` is on a member,
-/// `x_group` on a group of it: `a_g` is ordered before it, `z_g` after. What
-/// `m` and `xy` write is not in this text as they write it, so where it is
-/// found, it is their files that are there.
+/// `x_group` on a group of it: `a_g` is ordered before it, `z_g` after. The
+/// text that a target writes is split by quotes here, so a search that finds
+/// it on disk has found the target's files, not this BUILD file.
 const BUILD: &str = r#"
 target(name = "m", driver = "bash", run = "echo ran >> @STORE@/m; echo of'_'m > $OUT",
        out = "m.txt", labels = ["m_direct"])
@@ -124,8 +124,8 @@ struct Selected {
     events: Vec<K>,
 }
 
-/// Whether a file under `dir` holds `text`. One that goes away meanwhile (a
-/// database's journal) does not.
+/// Whether a file under `dir` holds `text`. A file that disappears during the
+/// search (a database's journal) counts as not holding it.
 fn holds(dir: &Path, text: &str) -> bool {
     let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     entries.map(|e| e.path()).any(|path| match path.is_dir() {
@@ -298,8 +298,9 @@ async fn files_are_fetched_only_when_asked_for() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Nor are the support files beside a member's outputs. A member that has
-/// nothing else hands them out whatever is asked for, matched itself or not.
+/// The support files beside a member's outputs are not fetched either. A member
+/// that has only support files returns them whatever is asked for, whether the
+/// pattern matches it directly or through its group.
 #[tokio::test(flavor = "multi_thread")]
 async fn support_files_are_fetched_only_when_asked_for() -> anyhow::Result<()> {
     for (name, early, text, support) in [
@@ -492,8 +493,9 @@ async fn codegen_members_write_the_tree() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A member matched by the pattern too counts once, whichever comes first, and
-/// as it does without the group. `heph run --json` says the same of it.
+/// A member that the pattern matches both directly and through its group counts
+/// once, whichever comes first, and as it does without the group.
+/// `heph run --json` reports the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_matched_twice_counts_once() -> anyhow::Result<()> {
     let member = label("m_direct");

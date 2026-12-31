@@ -4,8 +4,8 @@
 //! bits, and a debug test binary's `__eh_frame` is past 16 MiB. libunwind then
 //! parses whatever lies at the wrapped offset, and a panic or an anyhow
 //! backtrace crashes the process with `malformed DW_CFA_def_cfa_register
-//! DWARF unwind, reg too big` — in whichever binary the layout happens to put
-//! bad bytes there. `.cargo/config.toml` has the whole story.
+//! DWARF unwind, reg too big`. Which binary crashes depends on the bytes that
+//! its layout puts there. `.cargo/config.toml` explains it in full.
 //!
 //! This binary is linked with the same flags as every other one, so it asks
 //! its own `LC_BUILD_VERSION` which linker built it. ld64 and ld-prime both

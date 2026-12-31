@@ -1,8 +1,8 @@
 //! Failures (`error.proto`): heph's [`Diagnostic`], and its typed errors in [`errors`].
 //!
-//! Nothing here can fail. These messages are there to be shown, so what is too long is cut at a
-//! character boundary, what is not known reads as the nearest thing that is, and the rest is kept.
-//! Both directions hold to the limits: neither side sends more than the other one takes.
+//! Nothing here can fail, because these messages exist to be shown. A text that is too long is cut
+//! at a character boundary. An unknown value is read as the nearest known one. The rest is kept.
+//! Both directions apply the limits, so neither side sends more than the other one takes.
 
 pub mod errors;
 
@@ -39,10 +39,9 @@ pub fn diagnostic_to_pb(d: &Diagnostic) -> pb::Diagnostic {
     }
 }
 
-/// `None` for one without a message: shown alone, it would hide the texts around it.
+/// `None` for a diagnostic without a message. Shown alone, it would hide the texts around it.
 ///
-/// Its stage and plugin are what the sender said, and [`errors::failed_call`] is how heph replaces
-/// them.
+/// Its stage and plugin are what the sender said. heph replaces them with [`errors::failed_call`].
 pub(super) fn diagnostic_from_pb(d: pb::Diagnostic) -> Option<Diagnostic> {
     let pb::Diagnostic {
         message,
@@ -69,7 +68,8 @@ pub(super) fn diagnostic_from_pb(d: pb::Diagnostic) -> Option<Diagnostic> {
     Some(d.bounded())
 }
 
-/// A diagnostic's own limits are lower than an error's, and [`diagnostic_from_pb`] holds it to them.
+/// The texts of `d` that count toward an error's limits. A diagnostic's own limits are lower, and
+/// [`diagnostic_from_pb`] applies them.
 fn diagnostic_words(d: &mut pb::Diagnostic) -> Words<'_> {
     let pb::Diagnostic {
         message,
@@ -82,7 +82,8 @@ fn diagnostic_words(d: &mut pb::Diagnostic) -> Words<'_> {
         restates_source: _,
         __buffa_unknown_fields: _,
     } = d;
-    // A shorter path is another file, so one that is too long goes.
+    // A path is never cut, because a shorter path names another file. One that is too long is
+    // dropped, so it takes no room.
     let file = location.as_option().and_then(|l| l.file.as_ref());
     let file = file.map(String::len).filter(|&len| len <= FILE_CAP);
     let hints = hints.iter_mut().filter_map(|hint| hint.text.as_mut());
@@ -93,7 +94,7 @@ fn diagnostic_words(d: &mut pb::Diagnostic) -> Words<'_> {
     }
 }
 
-/// `stale` stays behind: it is heph's own finding, for its own renderer.
+/// `stale` is not sent: heph finds it out itself, for its own renderer.
 fn location_to_pb(location: SourceLoc) -> Option<pb::SourceLocation> {
     let SourceLoc { file, at, stale: _ } = location;
     if let Err(why) = SourceLoc::check_file(&file) {
@@ -120,7 +121,7 @@ fn location_from_pb(location: pb::SourceLocation) -> Option<SourceLoc> {
         .ok()?;
     let at = match (line, col) {
         (Some(line @ 1..), Some(col @ 1..)) => Some(LineCol { line, col }),
-        // Half a position is none, and the file is still right.
+        // A line without a column, or the reverse, is no position. The file is still right.
         _ => None,
     };
     Some(SourceLoc { at, ..file })
@@ -188,8 +189,8 @@ fn stage_to_pb(stage: Stage) -> pb::Stage {
     }
 }
 
-/// heph's type always has a stage. One that isn't said, or isn't known, is `Run`, as it is in a
-/// record that a newer heph wrote.
+/// heph's type always has a stage. A missing or unknown stage is read as `Run`, which is also how
+/// heph reads an unknown stage in a record that a newer heph wrote.
 fn stage_from_pb(stage: Option<EnumValue<pb::Stage>>) -> Stage {
     let Some(EnumValue::Known(stage)) = stage else {
         return Stage::Run;
@@ -279,7 +280,7 @@ mod tests {
         }
     }
 
-    /// The schema has no field for either. If one of them gets one, this test changes.
+    /// The schema has no field for either of them. If it gets one, change this test.
     #[test]
     fn the_target_and_a_stale_location_stay_behind() {
         let mut d = full().with_addr("//p:t");
@@ -301,7 +302,7 @@ mod tests {
                     text: Some("of no kind".into()),
                     ..Default::default()
                 },
-                // Says nothing.
+                // Without a text, so it is left out.
                 pb::Hint::default(),
             ];
         });
@@ -345,7 +346,7 @@ mod tests {
         cut(&once);
         assert_eq!(cross(&once), once, "nothing more is cut");
 
-        // From a sender that cuts nothing.
+        // A sender that cuts nothing: the receiver has to.
         let mut raw = diagnostic_to_pb(&full());
         raw.message = Some(long.message);
         raw.snippet = long.snippet;

@@ -1,14 +1,14 @@
 package main
 
-// The lint stamp: which tree `lint` last passed on, so a push of any other
-// tree can be refused. It lives entirely here, not in `lint` itself — `lint`
-// is what CI runs, and CI has no use for it.
+// The lint stamp records which tree `lint` last passed on, so that a push of any
+// other tree can be refused. `lint` itself knows nothing of it, because CI runs
+// `lint` too and does not need a stamp.
 //
 // The hook rewrites every `lint` an agent's command runs into a call back to
-// this program (stampLint), which records the tree, runs the real `lint`, and
-// writes the stamp only when that exits 0 (runLint). Wrapping the call itself
-// is the only way to see lint's own status: `lint > log; echo rc=$?` succeeds
-// as a whole command either way.
+// this program (stampLint). That call records the tree, runs the real `lint`,
+// and writes the stamp only when `lint` exits 0 (runLint). The gate must wrap
+// the call itself to see lint's own status: `lint > log; echo rc=$?` succeeds
+// as a whole command even when `lint` fails.
 
 import (
 	"errors"
@@ -23,7 +23,7 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
-// In the git dir, so it is per worktree and never committed.
+// The file is in the git dir, so it is per worktree and never committed.
 const lintStampFile = "heph-lint-ok"
 
 const unlintedReason = "Blocked: %s.\n" +
@@ -35,10 +35,10 @@ const unreadableReason = "Blocked: git cannot read the checkout at %s, which thi
 	"Check the path: `git -C <abs> push ...` with <abs> the checkout's absolute path.\n" +
 	"If this push should go out unlinted, re-run as `HEPH_PUSH_UNLINTED=1 git push ...`."
 
-// lintWrapper is the command that replaces a `lint` word: this program, in
-// lint mode, told the directory the shell is in when it gets there. "$PWD" is
-// expanded by the shell at that point, so `cd <worktree> && lint` stamps the
-// worktree, not the session's checkout.
+// lintWrapper is the command that replaces a `lint` word. It runs this program
+// in lint mode, with the shell's current directory as argument. The shell
+// expands "$PWD" when it reaches the command, so `cd <worktree> && lint` stamps
+// the worktree, not the session's checkout.
 func lintWrapper(gateDir string) string {
 	return "env GOTOOLCHAIN=local GOWORK=off go run -C " + shQuote(gateDir) + ` . lint "$PWD"`
 }
@@ -48,9 +48,9 @@ func shQuote(s string) string {
 }
 
 // stampLint returns cmd with each `lint` the shell would run replaced by
-// wrapper, or "" when it runs none. Only that word is spliced — the rest of
-// the command is left byte for byte as written. A `lint` inside `bash -c '…'`
-// is not reached: that run is simply not stamped.
+// wrapper, or "" when it runs none. The rest of the command stays byte for byte
+// as written. A `lint` inside `bash -c '…'` is not replaced, so that run leaves
+// no stamp.
 func stampLint(cmd, wrapper string) string {
 	file, err := parse(cmd)
 	if err != nil {
@@ -83,8 +83,8 @@ func stampLint(cmd, wrapper string) string {
 }
 
 // runLint runs `lint args...` in dir and stamps the tree it checked when it
-// passes. The tree is taken before lint starts, so an edit made mid-run is not
-// stamped as checked. It returns lint's exit code.
+// passes. The tree is taken before lint starts, so an edit made while lint runs
+// is not stamped as checked. runLint returns lint's exit code.
 func runLint(dir string, args []string) int {
 	gitDir, tree, err := workTree(dir)
 	if err != nil {
@@ -113,8 +113,8 @@ func runLint(dir string, args []string) int {
 }
 
 // workTree is the tree of dir's working copy as `git add -A` would stage it,
-// uncommitted and untracked files included, built in a scratch index so the
-// real one is never touched.
+// uncommitted and untracked files included. It is built in a scratch index, so
+// the real index is never touched.
 func workTree(dir string) (gitDir, tree string, err error) {
 	if gitDir, err = git(dir, nil, "rev-parse", "--absolute-git-dir"); err != nil {
 		return "", "", err
@@ -125,8 +125,8 @@ func workTree(dir string) (gitDir, tree string, err error) {
 	}
 	defer os.RemoveAll(scratch)
 	index := filepath.Join(scratch, "index")
-	// Seeded from the real index so `add -A` reuses its stat cache rather
-	// than hashing the whole checkout. Without one git starts empty.
+	// Copy the real index, so that `add -A` reuses its stat cache and does not
+	// hash the whole checkout. When there is none, git starts from an empty one.
 	if b, err := os.ReadFile(filepath.Join(gitDir, "index")); err == nil {
 		if err := os.WriteFile(index, b, 0o600); err != nil {
 			return "", "", err
@@ -149,11 +149,11 @@ func writeStamp(gitDir, tree string) error {
 }
 
 // lintStamp says why HEAD in dir should not be pushed yet, or "" when the last
-// passing `lint` there checked exactly HEAD's tree. Anything it cannot answer
-// — not a repository, no commits, an unreadable stamp — allows in the session's
-// own cwd, and refuses in a directory the command moved to (elsewhere): that
-// one the agent chose, and `cd /typo; git push` must not pass because /typo is
-// not a repository.
+// passing `lint` there checked exactly HEAD's tree. Sometimes it cannot tell:
+// dir is not a repository, has no commits, or holds an unreadable stamp. It then
+// allows the push in the session's own cwd, and refuses it in a directory the
+// command moved to (elsewhere). The agent chose that directory, and
+// `cd /typo; git push` must not pass because /typo is not a repository.
 func lintStamp(dir string, elsewhere bool) string {
 	if dir == "" {
 		dir = "."

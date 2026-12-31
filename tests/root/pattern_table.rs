@@ -3,11 +3,11 @@
 //! `archive` crate and `pluginfs`. Output globs are another language, with its
 //! own table in `driver-support`.
 //!
-//! This is a promise, to plugins since number 1 of their interface and to every
-//! BUILD file: **what heph accepts as a glob, every later heph accepts, with
-//! the same meaning.** A row is never changed or removed. Red after an upgrade
-//! of `wax` or `regex`: the upgrade does not go in as it is. A new row for what
-//! these crates learn is welcome.
+//! This is a promise to every BUILD file, and to every plugin from number 1 of
+//! the plugin protocol on: **what heph accepts as a glob, every later heph
+//! accepts, with the same meaning.** So a row is never changed or removed. If
+//! an upgrade of `wax` or `regex` turns a row red, the upgrade cannot go in as
+//! it is. A new row for a pattern that an upgrade adds is welcome.
 
 /// A pattern, paths that it matches, and paths that it does not.
 pub type Row = (
@@ -124,8 +124,9 @@ pub const GLOBS: &[Row] = &[
     (r"{a\,b,c}", &["a,b", "c"], &["a", "b"]),
 ];
 
-/// What is no glob today. A later heph may accept one: its row then goes into
-/// [`GLOBS`]. As a filter, which any text is, it stays the path it is written as.
+/// What heph does not accept as a glob. A later heph may accept one: its row then
+/// goes into [`GLOBS`]. A dependency filter accepts any text, and reads one of
+/// these as a literal path.
 #[rustfmt::skip]
 pub const NO_GLOBS: &[&str] = &[
     // `**` is a whole name, and not two in a row.

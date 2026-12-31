@@ -1,9 +1,11 @@
-//! A producer-sourced credential's store key folds in the producer's
-//! definition hash, what its hashed inputs hold and where each is read:
-//! editing the producer's definition re-fetches, and so does a file it reads
-//! changing (unlike an `exec` source's files, `docs/CREDENTIALS.md`), or two
-//! deps trading names. So does which target of its closure uses which
-//! credential.
+//! A credential whose source is a producer target has a store key that holds:
+//! - the producer's definition hash;
+//! - what its hashed inputs hold, and where each is read;
+//! - which target of its closure uses which credential.
+//!
+//! So each of these fetches again: an edit of the producer's definition, a
+//! change to a file it reads, and two deps that trade names. The files of an
+//! `exec` source are not in its key (`docs/CREDENTIALS.md`).
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -20,7 +22,7 @@ const CRED: &str = "//auth:c";
 const USE: &str = "//app:use";
 
 /// `//auth:fetch` mints `<role>:<contents of role.txt>`; `//auth:c` keeps it
-/// for an hour, so a second process is served it from the store.
+/// for an hour, so a second process gets it from the store.
 fn auth_build(role: &str) -> String {
     format!(
         r#"
@@ -73,9 +75,10 @@ async fn editing_the_producer_definition_refetches_and_a_file_it_reads_does_not(
     assert_eq!(second.material.fields["token"], "admin:one");
     assert_eq!(used, "admin:one");
 
-    // A file the producer reads changes, its definition does not: what its
-    // hashed inputs hold is in the key too (`producer-inputs:<digest>`), so
-    // the producer runs again rather than serving the old file's material.
+    // A file that the producer reads changes, but its definition does not.
+    // What its hashed inputs hold is in the key too
+    // (`producer-inputs:<digest>`), so the producer runs again. The old file's
+    // material is not served.
     ws.write_file("auth/role.txt", "two");
     let (third, used) = acquire_and_use(&ws.reopen()?).await?;
     assert!(!third.from_disk, "a file the producer reads is keyed");
@@ -103,9 +106,9 @@ target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], ttl =
     )
 }
 
-/// [`CRED`] acquired by a fresh process for `before`, for `before` again,
-/// then for `after`. The unchanged definition must be served from the store,
-/// and `after` minted: it is another arrangement of the same inputs.
+/// Acquires [`CRED`] in a fresh process for `before`, for `before` again, then
+/// for `after`. The unchanged definition must be served from the store. `after`
+/// must be minted, since it is another arrangement of the same inputs.
 async fn assert_mints_again(before: &str, after: &str, want: [&str; 2]) -> anyhow::Result<()> {
     let ws = Workspace::new();
     let acquire = async |build: &str| {
@@ -137,8 +140,8 @@ async fn assert_mints_again(before: &str, after: &str, want: [&str; 2]) -> anyho
     Ok(())
 }
 
-/// The def hash holds the names of the dep groups and the inputs hold the
-/// same bytes at the same addresses: only which one is read where differs.
+/// The def hash holds the names of the dep groups, and the inputs hold the
+/// same bytes at the same addresses. Only which one is read where differs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deps_trading_names_mint_again() -> anyhow::Result<()> {
     assert_mints_again(
@@ -150,7 +153,7 @@ async fn deps_trading_names_mint_again() -> anyhow::Result<()> {
 }
 
 /// The same swap in an uncached dep, which keys on its definition and not on
-/// its output: where it reads its own inputs is bound too.
+/// its output. Where it reads its own inputs is in the key too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deps_trading_names_under_an_uncached_dep_mint_again() -> anyhow::Result<()> {
     let build = |one: &str, two: &str| {
@@ -177,8 +180,8 @@ async fn a_dep_read_under_two_names_then_one_mints_again() -> anyhow::Result<()>
     .await
 }
 
-/// The same dep under two nodes, the producer and its uncached dep: which of
-/// the two reads it where is bound for both.
+/// The producer and its uncached dep share a dep. The key holds where each of
+/// the two reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dep_shared_with_an_uncached_dep_counts_under_each() -> anyhow::Result<()> {
     let build = |role: &str, one: &str, two: &str| {
@@ -193,8 +196,8 @@ async fn a_dep_shared_with_an_uncached_dep_counts_under_each() -> anyhow::Result
     assert_mints_again(&build("x", "x", "y"), &build("y", "x", "y"), ["xxy", "yxy"]).await
 }
 
-/// The credentials `fetch` and its uncached deps `mid` and `other` name, each
-/// run printing the identity it was presented as `$CRED`, or `none`. `:admin`
+/// The credentials that `fetch` and its uncached deps `mid` and `other` name.
+/// Each run prints the identity it gets in `$CRED`, or `none`. `:admin`
 /// presents its token as `admin_as` says.
 struct Identities<'a> {
     fetch: &'a str,
@@ -214,8 +217,8 @@ impl Default for Identities<'_> {
     }
 }
 
-/// `//auth:c` over a producer that mints its own identity, then those its
-/// deps' runs held.
+/// `//auth:c` over a producer that mints its own identity, followed by the
+/// identities that the runs of its deps held.
 fn identities_build(ids: &Identities<'_>) -> String {
     let Identities {
         fetch,
@@ -253,7 +256,7 @@ target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], ttl =
 }
 
 /// The closure uses the same two credentials under the same keys, and no def
-/// hash holds a `credentials` list: only which target acts as which differs.
+/// hash holds a `credentials` list. Only which target acts as which differs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_producer_and_its_dep_trading_credentials_mint_again() -> anyhow::Result<()> {
     assert_mints_again(
@@ -272,7 +275,7 @@ async fn a_producer_and_its_dep_trading_credentials_mint_again() -> anyhow::Resu
     .await
 }
 
-/// The closure used `:reader` before the producer named it too.
+/// The closure already uses `:reader` when the producer starts to name it too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_producer_given_a_credential_its_dep_uses_mints_again() -> anyhow::Result<()> {
     assert_mints_again(
@@ -290,8 +293,9 @@ async fn a_producer_given_a_credential_its_dep_uses_mints_again() -> anyhow::Res
     .await
 }
 
-/// A credential's own `present` is in no key of its own: the material is the
-/// same. What the producer's run is handed is not.
+/// A credential's `present` is not in its own key, since the material is the
+/// same. It is in the key of a credential whose producer uses it, since it
+/// changes what the producer's run gets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn presenting_a_producers_credential_otherwise_mints_again() -> anyhow::Result<()> {
     let build = |admin_as| {
@@ -310,7 +314,8 @@ async fn presenting_a_producers_credential_otherwise_mints_again() -> anyhow::Re
 }
 
 /// The walk meets the deps, and so the credentials they use, in the order
-/// they are listed, which the run cannot see: the key does not move with it.
+/// they are listed. The run cannot see that order, so it does not change the
+/// key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_order_a_closure_is_walked_in_is_served_from_the_store() -> anyhow::Result<()> {
     let ws = Workspace::new();

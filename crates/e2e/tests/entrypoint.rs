@@ -5,16 +5,17 @@
 )]
 
 //! `entrypoint = True` on exec/bash end to end, in-process: `Engine::invoke`
-//! over a real workspace — the closure built, the driver's ordinary `run`
-//! called with `RunOptions` in a per-invocation sandbox, and the outcome.
+//! over a real workspace. It builds the closure and calls the driver's ordinary
+//! `run` with `RunOptions` in a per-invocation sandbox.
 //!
 //! Under `RunStdio::Inherit` the tool writes to the test process's own fds, so
 //! every tool here writes what it saw to the file `$HEPH_TEST_OUT` names
-//! instead. What only a real process can show — a tty, exit codes, signal
-//! deaths, stdin — is in `crates/bin-e2e/tests/entrypoint.rs`. A plugin
-//! driver's side (`cdylib_entrypoint_runs`, the seam rows of
+//! instead. What only a real process can show (a tty, exit codes, signal
+//! deaths, stdin) is in `crates/bin-e2e/tests/entrypoint.rs`.
+//!
+//! A plugin driver's side (`cdylib_entrypoint_runs`, the plugin rows of
 //! `entrypoint_survives_apply_transitive`) crosses the plugin interface
-//! in-process, as `plugin_fn_declarations.rs` does; the same driver as a real
+//! in-process, as `plugin_fn_declarations.rs` does. The same driver as a real
 //! cdylib, through `dlopen`, is `crates/bin-e2e/tests/cdylib_entrypoint.rs`.
 
 mod common;
@@ -82,7 +83,7 @@ fn failed(outcome: anyhow::Result<InvokeOutcome>) -> anyhow::Error {
     }
 }
 
-/// Every invocation sandbox of `//<pkg>:<name>` on disk now.
+/// Every invocation sandbox of `//<pkg>:<name>` on disk.
 fn invoke_sandboxes(engine: &Engine, pkg: &str, name: &str) -> Vec<PathBuf> {
     let parent = engine
         .home
@@ -118,10 +119,9 @@ target(name = "tool", driver = "bash",
        out = "mytool")
 "#;
 
-/// The closure (a dep at its sandbox path, a tool first on `PATH`), the
-/// caller's env and `HEPH_ROOT`, and the args in order and byte for byte, with
-/// the program running in the caller's cwd; the sandbox is gone afterwards
-/// (N4, N8, R17).
+/// The program runs in the caller's cwd. It gets its closure (a dep at its
+/// sandbox path, a tool first on `PATH`), the caller's env and `HEPH_ROOT`, and
+/// the args in order and byte for byte. The sandbox is gone afterwards.
 #[tokio::test]
 async fn entrypoint_runs_in_caller_cwd_and_env() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -180,8 +180,8 @@ target(name = "ep", driver = "bash", entrypoint = True, args = True,
 }
 
 /// Undeclared args are refused after the def resolves and before any dep
-/// builds, and no sandbox is created; declared, they are appended in order,
-/// and none given is `Some(vec![])` (N5, R4).
+/// builds, and no sandbox is created. Declared args are appended in order, and
+/// none given is `Some(vec![])`.
 #[tokio::test]
 async fn entrypoint_args_must_be_declared() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -218,7 +218,7 @@ target(name = "withargs", driver = "exec", entrypoint = True, args = True,
         "no sandbox for a refused invocation"
     );
 
-    // No args at all is fine — the dep then builds, and fails, as it should,
+    // No args at all is accepted. The dep then builds, and fails as it should,
     // before any sandbox exists.
     let err = failed(invoke(&ws.engine, request("//app:noargs", &cwd, &[], &out)?).await);
     assert!(
@@ -278,11 +278,14 @@ target(name = "sh", driver = "bash", entrypoint = True, args = True,
     Ok(())
 }
 
-/// `workdir = "caller"` is the caller's cwd, nested or outside the workspace;
-/// `"tree_root"` the workspace root; `"tree_package"` the target's package dir
-/// in the real tree (the root itself for the root package); `"sandbox"` the
-/// invocation's own sandbox package dir. `scratch` is accepted only in sandbox
-/// mode (E21).
+/// What each `workdir` is:
+/// - `"caller"`: the caller's cwd, nested or outside the workspace;
+/// - `"tree_root"`: the workspace root;
+/// - `"tree_package"`: the target's package dir in the real tree (the root
+///   itself for the root package);
+/// - `"sandbox"`: the invocation's own sandbox package dir.
+///
+/// `scratch` is accepted only in sandbox mode.
 #[tokio::test]
 async fn workdir_modes() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -379,9 +382,9 @@ target(name = "scr_sandbox", driver = "exec", entrypoint = True, workdir = "sand
 }
 
 /// A `workdir = "sandbox"` entrypoint's `failure_out`: a failed exit keeps the
-/// matches, and nothing else, in the failure slot before the sandbox goes,
-/// with no `log.txt` (an invocation is never logged); a run that keeps
-/// nothing leaves no slot; the next invocation clears the slot.
+/// matches, and nothing else, in the failure slot before the sandbox is
+/// removed. There is no `log.txt`, because an invocation is never logged. A run
+/// that keeps nothing leaves no slot, and the next invocation clears the slot.
 #[tokio::test]
 async fn sandbox_entrypoint_keeps_failure_out() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -453,8 +456,8 @@ target(name = "bare", driver = "bash", entrypoint = True, workdir = "sandbox",
 }
 
 /// Every path by which an entrypoint could be pulled in as an input, or built,
-/// refuses it, naming it (N2, R14). `inspect outputs` and `inspect hashout`
-/// are `result_addr` on the target — the direct-build row.
+/// refuses it and names it. `inspect outputs` and `inspect hashout` are
+/// `result_addr` on the target, which the direct build below covers.
 #[tokio::test]
 async fn entrypoint_refused_as_input() -> anyhow::Result<()> {
     let _env = EnvVar::set("HEPH_E2E_EP_REFUSE_TOKEN", "t");
@@ -527,10 +530,10 @@ target(name = "ep_dep", driver = "exec", entrypoint = True, run = ["true"], deps
     );
     assert!(format!("{err:#}").contains("cannot be an input"), "{err:#}");
 
-    // Selections: a label, a package pattern. Under keep-going (the CLI's
-    // default) the walk finishes and the refusal names the selection's size
-    // (R18): even a selection of one is not an invocation. Fail-fast stops the
-    // walk at the refusal, so it names no count.
+    // Selections: a label, a package pattern. Even a selection of one is not an
+    // invocation. Under keep-going (the CLI's default) the walk finishes and
+    // the refusal names the selection's size. Fail-fast stops the walk at the
+    // refusal, so it names no count.
     for (matcher, size) in [
         (
             heph::htmatcher::Matcher::Label("shim".to_string()),
@@ -566,8 +569,8 @@ target(name = "ep_dep", driver = "exec", entrypoint = True, run = ["true"], deps
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert!(refused[0].contains(size), "{}", refused[0]);
     }
-    // A direct build — `heph run` of it as a build, `inspect outputs`,
-    // `inspect hashout`, all `result_addr` on it — hits the execute backstop.
+    // A direct build is refused by the last check, in execute. `heph run` of it
+    // as a build, `inspect outputs` and `inspect hashout` are all `result_addr`.
     let err = match Arc::clone(&ws.engine)
         .result_addr(
             ws.engine.new_state(),
@@ -584,9 +587,8 @@ target(name = "ep_dep", driver = "exec", entrypoint = True, run = ["true"], deps
     Ok(())
 }
 
-/// Never cached: a second invocation runs again, and no cache entry — local
-/// or remote — is ever written for the entrypoint, though its dep is cached in
-/// both (N1).
+/// Never cached: a second invocation runs again, and no local or remote cache
+/// entry is ever written for the entrypoint, though its dep is cached in both.
 #[tokio::test]
 async fn entrypoint_never_cached() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
@@ -615,8 +617,8 @@ target(name = "entrypoint_unique_name", driver = "exec", entrypoint = True,
     let local_cache = engine.home.join("cache");
     drop(engine);
 
-    // A black-box look at both stores: the entrypoint's address appears in
-    // neither, while its dep's does — so the scan can see an address.
+    // The entrypoint's address appears in neither store. Its dep's address
+    // does, which shows that the scan can see an address.
     let mut haystack = Vec::new();
     for dir in [local_cache, remote.path().to_path_buf()] {
         for ent in walk(&dir) {
@@ -701,9 +703,9 @@ struct SeenOptions {
     allotment: Option<hplugin::driver::Allotment>,
 }
 
-/// A plain driver whose def is an entrypoint that says "cache me" — the shape
-/// a provider or option default reaching the def would have — and whose run
-/// records the options the engine sent.
+/// A plain driver whose def is an entrypoint that asks to be cached, as it
+/// would be if a provider or option default reached the def. Its run records
+/// the options the engine sent.
 struct RecordingEntrypoint {
     seen: Arc<std::sync::Mutex<Option<SeenOptions>>>,
     /// Leave `--shell` to the host's exec fallback, as a cdylib driver does.
@@ -789,11 +791,11 @@ impl hplugin::driver::Driver for RecordingEntrypoint {
     }
 }
 
-/// Any driver: the engine forces cache off from the def's attribute in
-/// `get_def`, whatever the driver said (N1, E15), and `invoke` reaches the
-/// driver's ordinary `run` with the options resolved from the def — the
-/// workdir, the caller's env plus `HEPH_ROOT`, no args for a target that takes
-/// none, the caller's terminal (N8, N9, R17).
+/// For any driver, the engine forces cache off from the def's attribute in
+/// `get_def`, whatever the driver said. `invoke` reaches the driver's ordinary
+/// `run` with the options resolved from the def: the workdir, the caller's env
+/// plus `HEPH_ROOT`, no args for a target that takes none, and the caller's
+/// terminal.
 #[tokio::test]
 async fn entrypoint_runs_through_driver_run_with_options() -> anyhow::Result<()> {
     let handovers = Arc::new(AtomicUsize::new(0));
@@ -874,9 +876,9 @@ async fn entrypoint_runs_through_driver_run_with_options() -> anyhow::Result<()>
     Ok(())
 }
 
-/// An entrypoint reserves nothing and is told the whole cpu capacity (D6):
-/// with a build holding every CPU of the pool, the invocation still runs, and
-/// its run request carries `cpu` = the capacity and no memory.
+/// An entrypoint reserves nothing and is told the whole cpu capacity. With a
+/// build holding every CPU of the pool, the invocation still runs, and its run
+/// request carries `cpu` = the capacity and no memory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn entrypoint_is_told_the_capacity_and_reserves_nothing() -> anyhow::Result<()> {
     let seen = Arc::new(std::sync::Mutex::new(None));
@@ -989,9 +991,9 @@ target(
     Ok(())
 }
 
-/// The exec half of D6/D7: a `bash` entrypoint's `${resource:cpu}` is the cpu
-/// capacity, and the caller's own environment reaches the command as it was
-/// (heph exports nothing of its own, so the caller's `HEPH_CPUS` is untouched).
+/// A `bash` entrypoint's `${resource:cpu}` is the cpu capacity. The caller's own
+/// environment reaches the command as it was: heph exports nothing about
+/// resources, so the caller's `HEPH_CPUS` is untouched.
 #[tokio::test]
 async fn bash_entrypoint_sees_the_capacity_through_a_reference() -> anyhow::Result<()> {
     let ws = WorkspaceBuilder::new()?
@@ -1023,7 +1025,7 @@ target(name = "ep", driver = "bash", entrypoint = True,
 }
 
 /// An entrypoint that declares `resources` is refused at def time, before
-/// anything runs (D6; the message rows are `entrypoint_parse_refusals`).
+/// anything runs. `entrypoint_parse_refusals` checks the messages.
 #[tokio::test]
 async fn entrypoint_declaring_resources_is_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1045,7 +1047,7 @@ async fn entrypoint_declaring_resources_is_refused() -> anyhow::Result<()> {
 }
 
 /// The process exit is the driver's `ProcessFailed.exit`: a code, or the
-/// signal that killed the tool (N8, R4).
+/// signal that killed the tool.
 #[tokio::test]
 async fn entrypoint_runs_through_driver_run() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1072,9 +1074,10 @@ target(name = "term", driver = "exec", entrypoint = True, run = ["/bin/sh", "-c"
 struct TransitiveTamper {
     exec: pluginexec::Driver,
     tamper: fn(&mut Option<hplugin::driver::targetdef::Entrypoint>),
-    /// Behind the seam the def arrives with its `raw_def` as serialized bytes,
-    /// which exec's `apply_transitive` (an in-process driver, reading it with
-    /// `def::<T>()`) cannot take: pass the def through instead, and tamper.
+    /// Pass the def through instead of calling exec's `apply_transitive`, and
+    /// tamper. Behind the plugin interface the def arrives with its `raw_def` as
+    /// serialized bytes. Exec is an in-process driver that reads it with
+    /// `def::<T>()`, so it cannot take them.
     passthrough: bool,
 }
 
@@ -1123,9 +1126,9 @@ impl heph::engine::driver_managed::ManagedDriver for TransitiveTamper {
     }
 }
 
-/// `driver` over the plugin interface that a library's crosses, as the parts
-/// of a plugin that has nothing else. The driver has the plugin's name, so it
-/// is reached as the plugin.
+/// `driver` behind the same plugin interface as a loaded library's driver, as
+/// the parts of a plugin that has nothing else. The driver has the plugin's
+/// name, so it is reached as the plugin.
 fn behind_the_seam(
     init: &heph::engine::PluginInit,
     driver: impl heph::engine::driver_managed::ManagedDriver + 'static,
@@ -1135,15 +1138,15 @@ fn behind_the_seam(
     })
 }
 
-/// The entrypoint attribute is the parse's: a driver whose `apply_transitive`
-/// drops it does not make the target buildable or cacheable, and one that
-/// changes it — or makes a plain target an entrypoint — is refused (R13).
+/// Only the parse sets the entrypoint attribute. A driver whose
+/// `apply_transitive` drops it does not make the target buildable or cacheable.
+/// One that changes it, or makes a plain target an entrypoint, is refused.
 ///
-/// Every row runs twice: the driver in-process, and the same driver behind the
-/// plugin interface (SDK ↔ heph's proxy, the def encoded both ways), which is
-/// where a third-party cdylib's `apply_transitive` reaches the engine from.
-/// Not through `dlopen`: the def rides the `ApplyTransitive` payload, so a
-/// loaded library would have nothing new to reject.
+/// Every row runs twice: with the driver in-process, and with the same driver
+/// behind the plugin interface (the SDK and heph's proxy, the def encoded both
+/// ways). A third-party cdylib's `apply_transitive` reaches the engine through
+/// that interface. `dlopen` would add nothing: the def is in the
+/// `ApplyTransitive` payload either way.
 #[tokio::test]
 async fn entrypoint_survives_apply_transitive() -> anyhow::Result<()> {
     type Tamper = fn(&mut Option<hplugin::driver::targetdef::Entrypoint>);
@@ -1303,21 +1306,21 @@ async fn approval_on_a_loaded_plugins_entrypoint_asks() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// N invocations of one target run at once — two engines on one home, several
-/// calls in each — each in its own sandbox, sharing one build of the dep. Each
-/// tool waits for every other's marker under a timeout, so a serialized run
-/// fails rather than passing slowly; `gc` and the sibling sweep run while all
-/// of them are live and take nothing (N10, R23).
+/// N invocations of one target run at once, from two engines on one home with
+/// several calls in each. Each has its own sandbox, and they share one build of
+/// the dep. Each tool waits for every other's marker under a timeout, so a
+/// serialized run fails rather than passing slowly. `gc` and the sibling sweep
+/// run while all of them are live and take nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn concurrent_invocations_run_in_parallel() -> anyhow::Result<()> {
     const N: usize = 16;
     let ws = Workspace::new();
     let markers = tempfile::tempdir()?;
     let counter = ws.dir.path().join("dep-built.txt");
-    // Each tool writes its sandbox path to `t-$$` and renames it to `m-$$`:
+    // Each tool writes its sandbox path to `t-$$` and renames it to `m-$$`.
     // `>` creates the file before `printf` fills it, so a marker written in
-    // place can be listed — and read — empty, and the test then checks
-    // that "" survives gc.
+    // place can be read while it is empty. The test would then check that ""
+    // survives gc.
     ws.write_build_file(
         "app",
         &format!(
@@ -1346,9 +1349,9 @@ target(name = "ep", driver = "bash", entrypoint = True, deps = {{"d": ":dep"}},
             .unwrap_or_default()
     };
     // All cold, all at once, alternating engines: every request but one
-    // misses on the dep, and each must share the one build rather than wait
-    // for the running tools — which hold the dep's read for their whole run —
-    // to exit.
+    // misses on the dep, and each must share the one build. None may wait for
+    // the running tools to exit, which hold the dep's read lock for their whole
+    // run.
     let mut runs = Vec::new();
     for i in 0..N {
         let engine = Arc::clone(&engines[i % 2]);
@@ -1389,9 +1392,9 @@ target(name = "ep", driver = "bash", entrypoint = True, deps = {{"d": ":dep"}},
     Ok(())
 }
 
-/// The invocation's sandbox is gone after every exit — success, failure, a
-/// signal death, a cancellation, and each heph-side failure inside the
-/// sandbox — and none is created for a failure before it (N10, E20, R23).
+/// The invocation's sandbox is gone after every exit: success, failure, a
+/// signal death, a cancellation, and each heph-side failure inside the sandbox.
+/// None is created for a failure that comes before it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invoke_sandbox_always_removed() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1457,7 +1460,7 @@ target(name = "cancel", driver = "exec", entrypoint = True,
     }
 
     // Cancelled while the tool runs: the driver kills it, and the sandbox
-    // still goes before `invoke` returns.
+    // is still removed before `invoke` returns.
     let rs = ws.engine.new_state();
     let req = request("//app:cancel", cwd, &[], &out)?;
     let run = tokio::spawn({
@@ -1470,7 +1473,7 @@ target(name = "cancel", driver = "exec", entrypoint = True,
         .await
         .context("a cancelled invocation never returned")??;
     let err = failed(outcome);
-    // Exec's run reports a cancellation as the bare `cancelled` it always has.
+    // Exec's run reports a cancellation as a bare `cancelled`.
     assert!(
         hplugin::error::is_cancelled(&err) || format!("{err:#}").ends_with("cancelled"),
         "{err:#}"
@@ -1479,13 +1482,14 @@ target(name = "cancel", driver = "exec", entrypoint = True,
     Ok(())
 }
 
-/// An invocation lays out its closure as a build does (R29, replacing R1):
-/// a `read_only_deps` dep is symlinked from the shared stage, a transitive
-/// tool is linked from it (a hardlink; an APFS clone on macOS, see
-/// `stage::share_file`), and an ordinary dep is a copy in the invocation's
-/// sandbox. The first two lines are resolved paths; the third names the stage
-/// file the tool is the same inode as (Linux) or a clone of (macOS: same bytes,
-/// and the stage entry exists only because the tool was staged).
+/// An invocation lays out its closure as a build does. A `read_only_deps` dep is
+/// symlinked from the shared stage. A transitive tool is linked from it (a
+/// hardlink; an APFS clone on macOS, see `stage::share_file`). An ordinary dep
+/// is a copy in the invocation's sandbox.
+///
+/// The first two lines the tool writes are resolved paths. The third names the
+/// stage file that the tool shares: the same inode on Linux, a clone on macOS
+/// (same bytes, and the stage entry exists only because the tool was staged).
 #[tokio::test]
 async fn entrypoint_closure_is_staged_like_a_build() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1552,9 +1556,9 @@ impl Drop for EnvVar {
     }
 }
 
-/// A credential's env var and presented file reach the tool unredacted, the
-/// file inside the invocation's sandbox and gone with it; one whose acquire
-/// fails is a heph-side failure that leaves no sandbox (E18, R23).
+/// A credential's env var and presented file reach the tool unredacted. The file
+/// is inside the invocation's sandbox and is removed with it. A credential whose
+/// acquire fails is a heph-side failure that leaves no sandbox.
 #[tokio::test]
 async fn entrypoint_receives_credentials() -> anyhow::Result<()> {
     let _env = EnvVar::set("HEPH_E2E_EP_CRED_TOKEN", "s3cr3t-material");
@@ -1588,7 +1592,7 @@ target(name = "nocred", driver = "bash", entrypoint = True, credentials = ["//au
     assert_eq!(
         lines.first(),
         Some(&"s3cr3t-material"),
-        "the material reaches the tool unredacted (X4 frozen): {got}"
+        "the material reaches the tool unredacted: {got}"
     );
     assert_eq!(lines.get(1), Some(&"s3cr3t-material"), "{got}");
     let file = Path::new(lines.get(2).context("the file's path")?);
@@ -1611,16 +1615,17 @@ target(name = "nocred", driver = "bash", entrypoint = True, credentials = ["//au
     Ok(())
 }
 
-/// An invocation is handed no lapsed material, as a build's run is not:
-/// material its source hands back already expired fails the invocation in
-/// its credentials stage, before its tool runs or its sandbox exists, after
-/// one acquisition (acquiring again hands back the same), typed and naming
-/// the credential's source.
+/// An invocation is handed no expired material, as a build's run is not. When a
+/// source returns material that has already expired, the invocation fails while
+/// it gets its credentials, before its tool runs or its sandbox exists. It
+/// acquires only once, because a second acquisition returns the same. The error
+/// is typed and names the credential's source.
 #[tokio::test]
 async fn an_entrypoint_is_handed_no_lapsed_material() -> anyhow::Result<()> {
     let ws = Workspace::new();
     let counter = ws.dir.path().join("acquisitions");
-    // `"1"` is a unix timestamp in 1970: lapsed the moment it is acquired.
+    // `"1"` is a unix timestamp in 1970, so the material is already expired
+    // when it is acquired.
     ws.write_build_file(
         "auth",
         &format!(
@@ -1664,9 +1669,9 @@ target(name = "ep", driver = "bash", entrypoint = True, credentials = ["//auth:t
     Ok(())
 }
 
-/// Refresh ahead reaches an invocation as it does a build (R-I2): a tool
-/// holding a 20 s credential presented as a file sees the file rewritten
-/// with a fresh token while it runs, before the first one expired. The
+/// A credential is refreshed before it expires during an invocation, as during a
+/// build. A tool holding a 20 s credential presented as a file sees the file
+/// rewritten with a fresh token while it runs, before the first one expires. The
 /// timers run with a 1 s floor and slice, so the refresh comes about 5 s in.
 #[tokio::test]
 async fn an_entrypoint_run_refreshes_its_file() -> anyhow::Result<()> {
@@ -1723,7 +1728,7 @@ target(name = "ep", driver = "bash", entrypoint = True, credentials = ["//auth:c
 }
 
 /// While the tool runs, `gc` takes neither its sandbox nor anything in it:
-/// the closure read after the sweep is whole (N3, N10).
+/// the closure read after the sweep is whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gc_keeps_closure_of_running_tool() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1765,8 +1770,8 @@ target(name = "ep", driver = "bash", entrypoint = True,
 }
 
 /// A `--force` rebuild of a dep revision the running tool came from finishes
-/// while the tool runs, and the tool still reads the bytes it started with: its
-/// closure's read lock (N3) only means "do not delete".
+/// while the tool runs, and the tool still reads the bytes it started with. Its
+/// closure's read lock only means "do not delete".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn force_rebuild_leaves_running_tool_its_deps() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1884,12 +1889,12 @@ target(name = "ep", driver = "bash", entrypoint = True, transitive = {transitive
 }
 
 /// The process exits as soon as the tool does, so `invoke` drains the cache
-/// writes its dep builds queued before the tool starts: with the writer held,
-/// it does not finish; released, it does, and a second engine finds the dep
-/// cached (E15).
+/// writes its dep builds queued before the tool starts. With the writer held, it
+/// does not finish. Once the writer is released, it does, and a second engine
+/// finds the dep cached.
 ///
-/// A `hash_deps` dep, on purpose: it is built but never materialized, so
-/// nothing but the drain waits for its write.
+/// The dep is a `hash_deps` one because that is built but never materialized,
+/// so nothing but the drain waits for its write.
 #[tokio::test]
 async fn fast_exit_flushes_pending_cache_writes() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1931,8 +1936,8 @@ target(name = "ep", driver = "exec", entrypoint = True, hash_deps = [":dep"], ru
     Ok(())
 }
 
-/// `${read://…}` in the entrypoint's own options is the producer's content,
-/// the producer built first.
+/// `${read://…}` in the entrypoint's own options is the producer's content. The
+/// producer is built first.
 #[tokio::test]
 async fn entrypoint_resolves_deferred_config() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1954,8 +1959,8 @@ async fn entrypoint_resolves_deferred_config() -> anyhow::Result<()> {
 }
 
 /// `--shell` keeps the args rule: undeclared trailing args are refused before
-/// anything builds (N5). The shell itself needs a tty: `entrypoint_shell_pty`
-/// in `crates/bin-e2e`.
+/// anything builds. The shell itself needs a tty, so `entrypoint_shell_pty` in
+/// `crates/bin-e2e` tests it.
 #[tokio::test]
 async fn entrypoint_shell_refuses_undeclared_args() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1977,11 +1982,11 @@ target(name = "noargs", driver = "exec", entrypoint = True, deps = {"b": ":boom"
     Ok(())
 }
 
-/// The handover — where the CLI stops reading Ctrl-C as "cancel" (R9) —
-/// fires exactly once, after everything heph does first and before the tool
-/// runs: the managed layer fires it for exec once the closure is
-/// materialized. A run that fails before the tool (a refused arg, a failing
-/// dep) never hands over, so Ctrl-C keeps cancelling it.
+/// At the handover the CLI stops reading Ctrl-C as "cancel". It fires exactly
+/// once, after everything heph does first and before the tool runs: the managed
+/// layer fires it for exec once the closure is materialized. A run that fails
+/// before the tool (a refused arg, a failing dep) never hands over, so Ctrl-C
+/// keeps cancelling it.
 #[tokio::test]
 async fn entrypoint_handover_fires_once_before_the_tool() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2020,13 +2025,14 @@ target(name = "broken", driver = "exec", entrypoint = True, deps = {"b": ":boom"
     Ok(())
 }
 
-/// The exit hook — where the CLI stops reading a TERM as the user cancelling
-/// the tool (R27, U42) — fires once, from the driver that reaped the tool:
-/// after the tool ended and before the driver's run hands back to anything
-/// heph does next (the wrapper's return, the sandbox teardown). A TERM landing
-/// after the tool's exit but before `invoke` returned once made heph exit 130
-/// instead of 1, because the CLI marked the exit only when `invoke` returned.
-/// A run that fails before the tool never fires it.
+/// At the exit hook the CLI stops reading a TERM as the user cancelling the
+/// tool. It fires once, from the driver that reaped the tool: after the tool
+/// ended, and before the driver's run returns to anything heph does next (the
+/// wrapper's return, the sandbox teardown). A run that fails before the tool
+/// never fires it.
+///
+/// If the CLI marked the exit only when `invoke` returned, a TERM between the
+/// tool's exit and that return would make heph exit 130 instead of 1.
 #[tokio::test]
 async fn entrypoint_exit_hook_fires_where_the_tool_is_reaped() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2054,7 +2060,7 @@ target(name = "broken", driver = "exec", entrypoint = True, deps = {"b": ":boom"
         })
     };
     // How many times the hook had fired when the driver's run returned to the
-    // wrapper: everything after that is the window a late TERM lands in.
+    // wrapper. A late TERM can arrive at any time after that.
     let at_return = Arc::new(AtomicUsize::new(usize::MAX));
     let wrapper: heph::engine::InteractiveWrapper = {
         let seen = Arc::clone(&seen);
@@ -2107,9 +2113,9 @@ target(name = "broken", driver = "exec", entrypoint = True, deps = {"b": ":boom"
 /// A third-party driver as a cdylib would ship it: its own parse declares the
 /// entrypoint (no exec underneath), and its run spawns the tool with the SDK's
 /// `foreground` spawn, honouring every `RunOptions` field it is sent. The tool
-/// is `/bin/sh -c SCRIPT sh <args>` — it writes what it saw to
-/// `$HEPH_TEST_OUT`, then exits 42, or with `HEPH_TEST_MODE=wait` traps TERM
-/// (marker, exit 7) and waits for one.
+/// is `/bin/sh -c SCRIPT sh <args>`. It writes what it saw to `$HEPH_TEST_OUT`,
+/// then exits 42. With `HEPH_TEST_MODE=wait` it traps TERM instead (marker,
+/// exit 7) and waits for one.
 struct ForegroundTool;
 
 const FOREGROUND_TOOL_SCRIPT: &str = r#"
@@ -2203,23 +2209,25 @@ impl heph::engine::driver_managed::ManagedDriver for ForegroundTool {
     }
 }
 
-/// `cdylib_entrypoint_runs`, over the plugin interface in-process: a plugin's
-/// driver behind the SDK declares an entrypoint and spawns its tool through
-/// `hplugin_sdk::foreground`, and the real `Engine::invoke` drives it. The tool
-/// runs in the caller's cwd with the caller's env plus `HEPH_ROOT` and the args
-/// byte for byte; its exit code is the outcome; and a SIGTERM pushed into the
-/// request's signal channel is relayed to the plugin, reaches the tool's trap,
-/// and its chosen exit code comes back.
+/// Over the plugin interface, in-process: a plugin's driver behind the SDK
+/// declares an entrypoint and spawns its tool through `hplugin_sdk::foreground`,
+/// and the real `Engine::invoke` drives it. The tool runs in the caller's cwd
+/// with the caller's env plus `HEPH_ROOT` and the args byte for byte. Its exit
+/// code is the outcome. A SIGTERM pushed into the request's signal channel is
+/// relayed to the plugin and reaches the tool's trap, and the exit code the trap
+/// chose comes back.
 ///
-/// The same rows through a real `dlopen` are `crates/bin-e2e`'s
-/// `cdylib_entrypoint_runs` (`tests/cdylib_entrypoint.rs`, against the
-/// test-only `crates/plugin-entrypoint-test-cdylib`, this driver's twin),
-/// which adds what this one cannot: the library's entry, the plugin's own
-/// copies of the SDK's statics and of `tracing`/the supervisor sink (here they
-/// are the test binary's, shared with the host), the plugin's runtime being a
-/// separate library instance, and a tty (in-process the tool inherits the test
-/// runner's fds). This one stays for its cheaper rows: the sandbox being gone
-/// and the run in seconds.
+/// `crates/bin-e2e` has a test of the same name (`tests/cdylib_entrypoint.rs`)
+/// that goes through a real `dlopen`, against the test-only
+/// `crates/plugin-entrypoint-test-cdylib`, which has the same driver. It covers
+/// what this one cannot:
+/// - the library's entry;
+/// - the plugin's own copies of the SDK's statics and of `tracing`/the
+///   supervisor sink (here they are the test binary's, shared with the host);
+/// - the plugin's runtime being a separate library instance;
+/// - a tty (in-process the tool inherits the test runner's fds).
+///
+/// This one runs in seconds, and also checks that the sandbox is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cdylib_entrypoint_runs() -> anyhow::Result<()> {
     let ws = WorkspaceBuilder::new()?
@@ -2294,11 +2302,11 @@ fn lowered_nofile() -> u64 {
     now.rlim_cur.min(1024) - 1
 }
 
-/// R8/D5: the caller's open-file soft limit and signal mask reach the tool —
-/// heph's raised limit and std's cleared mask do not — for a builtin driver
-/// and for a plugin driver over the plugin interface alike (both travel on
-/// the run's `Foreground`). The blocked SIGUSR1 the tool sends itself stays
-/// pending, so it lives on to say so.
+/// The caller's open-file soft limit and signal mask reach the tool, not heph's
+/// raised limit and std's cleared mask. This holds for a builtin driver and for
+/// a plugin driver over the plugin interface: both values travel on the run's
+/// `Foreground`. The SIGUSR1 the tool sends itself is blocked and stays pending,
+/// so the tool survives it and can report that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn entrypoint_restores_callers_nofile_and_mask() -> anyhow::Result<()> {
     let nofile = lowered_nofile();
@@ -2321,7 +2329,7 @@ target(name = "ep", driver = "bash", entrypoint = True,
     assert_eq!(exited(invoke(&ws.engine, req).await), Exit::Code(0));
     assert_eq!(read(&out)?, want, "builtin");
 
-    // Across the seam.
+    // Over the plugin interface.
     let ws = WorkspaceBuilder::new()?
         .with_provider(|init| {
             Box::new(pluginbuildfile::Provider::new(
@@ -2345,12 +2353,14 @@ target(name = "ep", driver = "bash", entrypoint = True,
     Ok(())
 }
 
-/// Ctrl-C after the deps built but before the handover — here while invoke
-/// waits for their queued cache writes (held), the last wait before the
-/// sandbox is made and the closure materialized — cancels the run: a
-/// heph-side failure, the handover never fired, the tool never ran, no
-/// sandbox left (R9, R23). A `hash_deps` dep, as in
-/// `fast_exit_flushes_pending_cache_writes`: only the drain waits for its
+/// Ctrl-C after the deps built but before the handover cancels the run. It ends
+/// as a heph-side failure: the handover never fired, the tool never ran, and no
+/// sandbox is left.
+///
+/// The cancel comes while `invoke` waits for the deps' queued cache writes,
+/// which the test holds. That is the last wait before the sandbox is made and
+/// the closure materialized. The dep is a `hash_deps` one, as in
+/// `fast_exit_flushes_pending_cache_writes`, so only the drain waits for its
 /// write.
 #[tokio::test]
 async fn cancel_before_the_handover_spawns_nothing() -> anyhow::Result<()> {
@@ -2382,8 +2392,8 @@ target(name = "ep", driver = "exec", entrypoint = True, hash_deps = [":dep"],
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!run.is_finished(), "invoke must wait for the dep's write");
     rs.ctoken().cancel();
-    // Released after the cancel: wherever the wait was — a dep's own write
-    // is not cancellable — the run must not go on to the tool.
+    // Released after the cancel, because a dep's own write is not cancellable.
+    // Wherever the wait was, the run must not go on to the tool.
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(hold);
     let outcome = tokio::time::timeout(Duration::from_secs(60), run)
@@ -2400,9 +2410,9 @@ target(name = "ep", driver = "exec", entrypoint = True, hash_deps = [":dep"],
     Ok(())
 }
 
-/// An invoking future dropped mid-run (its task aborted — the process is not
-/// exiting) still reclaims: the tool is killed, the sandbox removed off the
-/// request's path, and its `.owner` lock released with it (R11, E20).
+/// An invoking future dropped mid-run (its task is aborted, but the process does
+/// not exit) still cleans up. The tool is killed, the sandbox is removed in the
+/// background, and its `.owner` lock is released with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn abandoned_invocation_is_reclaimed() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2452,7 +2462,8 @@ target(name = "hold", driver = "bash", entrypoint = True,
 }
 
 /// An entrypoint named `__target_<x>` would put its invocations inside the
-/// build sandbox of `//<pkg>/__invoke:<x>`: refused, before any dep builds.
+/// build sandbox of `//<pkg>/__invoke:<x>`, so it is refused before any dep
+/// builds.
 #[tokio::test]
 async fn entrypoint_name_with_build_sandbox_prefix_is_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2473,11 +2484,11 @@ async fn entrypoint_name_with_build_sandbox_prefix_is_refused() -> anyhow::Resul
     Ok(())
 }
 
-/// Diagnosability of the contended miss (D1): a target whose dep another
-/// engine on the same home is building — or an invocation's tool is holding
-/// — waits for it, and says so: one `ResultLockWaitStart` for the dep once the
-/// wait outlasts the notice threshold (five seconds), one `ResultLockWaitEnd`
-/// when it ends, and the dep is shared, not rebuilt.
+/// A target waits for a dep that another engine on the same home is building, or
+/// that an invocation's tool is holding, and says so. It sends one
+/// `ResultLockWaitStart` for the dep once the wait is longer than the notice
+/// threshold (five seconds), and one `ResultLockWaitEnd` when it ends. The dep
+/// is shared, not rebuilt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dep_held_by_another_engine_announces_the_wait() -> anyhow::Result<()> {
     use heph::engine::event::BuildEventKind;
@@ -2577,9 +2588,9 @@ fn recording_workspace(no_shell: bool) -> anyhow::Result<htestkit::Workspace> {
     Ok(ws)
 }
 
-/// What the handover is told about the driver that will spawn, which is what
-/// the host falls back on; the host's half is the test of this name in
-/// `src/commands/run.rs`.
+/// Records what the handover is told about the driver that will spawn. The host
+/// decides its fallback from that; `pty_fallback_warns_when_plugin_offers_none`
+/// in `src/commands/run.rs` tests the host's side.
 fn offered_recorder(offered: &Arc<std::sync::Mutex<Vec<bool>>>) -> hplugin::driver::Handover {
     let offered = Arc::clone(offered);
     hplugin::driver::Handover::deciding(move |o| {
@@ -2588,10 +2599,11 @@ fn offered_recorder(offered: &Arc<std::sync::Mutex<Vec<bool>>>) -> hplugin::driv
     })
 }
 
-/// Decision 12, from the driver that spawns: one with no PTY bit gets a default
-/// run inherited and has its `--shell` refused before the handover; one that
-/// leaves `--shell` to the host's exec fallback has it offered whatever its bit
-/// says, since that fallback takes a slave.
+/// What a run gets depends on the driver that spawns. With a driver that has no
+/// PTY bit, a default run inherits the terminal, and `--shell` is refused before
+/// the handover. With a driver that leaves `--shell` to the host's exec
+/// fallback, a PTY is offered to `--shell` whatever the driver's bit says,
+/// because that fallback takes a slave.
 #[tokio::test]
 async fn pty_fallback_warns_when_plugin_offers_none() -> anyhow::Result<()> {
     let elsewhere = tempfile::tempdir()?;
@@ -2648,9 +2660,11 @@ async fn pty_fallback_warns_when_plugin_offers_none() -> anyhow::Result<()> {
 
 /// An entrypoint is held to its `timeout` like a build: the tool is stopped,
 /// the invocation fails as timed out (a heph-side failure, which the CLI exits
-/// 125 on), and its sandbox is removed as on any other end. `exec`, because on
-/// the caller's terminal the tool shares heph's process group and only the
-/// direct child is killed: a forked `sleep` would outlive the test.
+/// 125 on), and its sandbox is removed as on any other end.
+///
+/// The script uses `exec` because on the caller's terminal the tool shares
+/// heph's process group and only the direct child is killed. A forked `sleep`
+/// would outlive the test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn entrypoint_past_its_timeout_fails_as_timed_out() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2677,10 +2691,10 @@ async fn entrypoint_past_its_timeout_fails_as_timed_out() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// `--shell` is never timed: a session on a target with `timeout = 1` that
-/// outlasts it ends as the person ended it. The session is driven on a PTY the
-/// test owns, as the CLI's handover hands one over: it types a command that
-/// takes longer than the timeout, then `exit 0`.
+/// `--shell` is never timed: a session that lasts longer than its target's
+/// `timeout = 1` ends as the person ended it. The test owns the session's PTY,
+/// as the CLI does at the handover. It types a command that takes longer than
+/// the timeout, then `exit 0`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shell_is_not_held_to_the_timeout() -> anyhow::Result<()> {
     use std::io::{Read as _, Write as _};
@@ -2707,13 +2721,14 @@ async fn shell_is_not_held_to_the_timeout() -> anyhow::Result<()> {
         anyhow::ensure!(rc == 0, "openpty: {}", std::io::Error::last_os_error());
         // SAFETY: openpty handed us ownership of the master fd.
         let master = unsafe { OwnedFd::from_raw_fd(m) };
-        // SAFETY: and of the slave fd.
+        // SAFETY: openpty handed us ownership of the slave fd.
         let slave = unsafe { OwnedFd::from_raw_fd(s) };
         (std::fs::File::from(master), slave)
     };
-    // The person at the prompt: drain the session's output (or it blocks on a
-    // full PTY) and, at the first prompt, type the command. Detached: it ends
-    // when the session's last slave fd closes.
+    // This thread acts as the person at the prompt. It drains the session's
+    // output, which would otherwise block on a full PTY, and types the command
+    // at the first prompt. It is detached, and ends when the session's last
+    // slave fd closes.
     let mut typist = master.try_clone()?;
     std::thread::spawn(move || {
         let mut seen = Vec::new();
@@ -2884,9 +2899,9 @@ target(name = "ep", driver = "bash", entrypoint = True,
     Ok(())
 }
 
-/// heph owns `HEPH_TOOLS_DIR` for a target with tools: when its only tool is
-/// an empty `group`, nothing is staged, and the caller's value is taken out of
-/// the entrypoint's environment rather than handed on as if heph had set it.
+/// heph owns `HEPH_TOOLS_DIR` for a target with tools. When its only tool is an
+/// empty `group`, nothing is staged, and the caller's value is removed from the
+/// entrypoint's environment. Otherwise it would look as if heph had set it.
 #[tokio::test]
 async fn entrypoint_unstaged_tools_unset_the_callers_tools_dir() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2910,10 +2925,10 @@ target(name = "ep", driver = "bash", entrypoint = True,
     Ok(())
 }
 
-/// heph owns `TOOL_<G>_ROOT`: when a tool group has no root (a workspace
-/// source file is not under a package of its own), the caller's
-/// `TOOL_ROOT` is taken out of the entrypoint's environment, not handed on
-/// as if heph had set it.
+/// heph owns `TOOL_<G>_ROOT`. When a tool group has no root (a workspace source
+/// file is not under a package of its own), the caller's `TOOL_ROOT` is removed
+/// from the entrypoint's environment. Otherwise it would look as if heph had
+/// set it.
 #[tokio::test]
 async fn entrypoint_rootless_tool_group_unsets_the_callers_tool_root() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2937,7 +2952,7 @@ target(name = "ep", driver = "bash", entrypoint = True,
     Ok(())
 }
 
-// ---- `heph run --invocation <ID>` (EP6) ----
+// ---- `heph run --invocation <ID>` ----
 
 use hcore::diagnostic::HintKind;
 use heph::engine::sandbox_cleaner::RemovalGate;
@@ -2962,7 +2977,7 @@ fn in_use(outcome: anyhow::Result<InvokeOutcome>) -> InvocationInUse {
     }
 }
 
-/// A leftover a SIGKILLed owner of `id-<id>` leaves: the directory, its free
+/// Makes what a SIGKILLed owner of `id-<id>` leaves: the directory, its free
 /// lock file, the tool's files (one read-only directory), and a symlink out
 /// of it to `outside`, which must survive the reclaim.
 fn leftover(parent: &Path, id: &str, lock: &str, outside: &Path) -> anyhow::Result<PathBuf> {
@@ -2990,7 +3005,7 @@ target(name = "quick", driver = "bash", entrypoint = True, run = "true")
 "#;
 
 /// `--invocation x` runs in `id-x` under the args-hashed invocation parent,
-/// and leaves nothing behind: no tree, no ID lock (ED11, EP6).
+/// and leaves nothing behind: no tree, no ID lock.
 #[tokio::test]
 async fn invocation_id_places_sandbox() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3019,8 +3034,8 @@ async fn invocation_id_places_sandbox() -> anyhow::Result<()> {
 }
 
 /// A second live run with the same ID is refused with `InvocationInUse`,
-/// naming the holder (its pid and session) and the fix; once the first has
-/// exited, the ID is free again (EP6, ED16).
+/// naming the holder (its pid and session) and the fix. Once the first has
+/// exited, the ID is free again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invocation_id_in_use() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3061,7 +3076,7 @@ async fn invocation_id_in_use() -> anyhow::Result<()> {
         );
         assert!(text.contains("see `heph session show session-a`"), "{text}");
     }
-    // The same ID of another target is its own.
+    // The same ID on another target is a different invocation.
     let req = named_request("//app:quick", ws.dir.path(), &out, "x")?;
     assert_eq!(exited(invoke(&ws.engine, req).await), Exit::Code(0));
 
@@ -3076,10 +3091,10 @@ async fn invocation_id_in_use() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A dropped run's queued teardown holds the ID until its tree is gone: a
-/// rerun while the teardown is held at its gate is refused, and one after it
-/// ends runs (EP6). The gate, not the size of the tree, decides how long the
-/// teardown takes, so the refusal does not race it.
+/// A dropped run's queued teardown holds the ID until its tree is gone. A rerun
+/// while the teardown is held at its gate is refused, and one after it ends
+/// runs. The gate, not the size of the tree, decides how long the teardown
+/// takes, so the refusal does not race it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invocation_id_after_cancel() -> anyhow::Result<()> {
     // Shared with the engine's setup, which cannot borrow it. The gate opens
@@ -3109,8 +3124,8 @@ async fn invocation_id_after_cancel() -> anyhow::Result<()> {
     run.abort();
     assert!(run.await.is_err_and(|e| e.is_cancelled()));
 
-    // The queued teardown is parked at the gate, under the ID's lock: the
-    // tree is still there, and a rerun is refused, however long it waits.
+    // The queued teardown waits at the gate, under the ID's lock. However long
+    // it waits, the tree is still there and a rerun is refused.
     let parent = invoke_parent(&ws.engine, "parked");
     in_use(
         invoke(
@@ -3128,7 +3143,7 @@ async fn invocation_id_after_cancel() -> anyhow::Result<()> {
         std::fs::read_dir(&parent).is_ok_and(|rd| rd.count() == 0)
     })
     .await?;
-    // Free now: a run takes it (stopped by its signal, as above).
+    // The ID is free, so a run takes it (stopped by its signal, as above).
     let req = named_request("//app:parked", ws.dir.path(), &out, "x")?.with_signals({
         let (tx, rx) = hplugin::driver::signal_channel();
         tx.send(hplugin::driver::Signal::from_raw(libc::SIGTERM))?;
@@ -3141,9 +3156,9 @@ async fn invocation_id_after_cancel() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A leftover `id-x` a dead owner left (`.owner`), and one with only
+/// An `id-x` that a dead owner left (`.owner`), and one with only
 /// `.owner-pending`, are each removed under the ID's lock without following
-/// a symlink out of them, and the ID runs in an empty tree (EP6).
+/// a symlink out of them. The ID then runs in an empty tree.
 #[tokio::test]
 async fn invocation_leftover_reclaimed() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3175,9 +3190,9 @@ async fn invocation_leftover_reclaimed() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An `id-x` heph did not make — a symlink (to a tree that even has an
-/// `.owner`), a file, a directory with no lock file — is refused, and
-/// neither followed, entered nor removed (EP6).
+/// An `id-x` that heph did not make is refused, and is not followed, entered or
+/// removed. The cases are a symlink (to a tree that even has an `.owner`), a
+/// file, and a directory with no lock file.
 #[tokio::test]
 async fn invocation_foreign_entry_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3202,7 +3217,8 @@ async fn invocation_foreign_entry_refused() -> anyhow::Result<()> {
         assert_eq!(foreign.path, parent.join(format!("id-{id}")));
     }
     // The ID's lock file itself: a symlink (never followed), a directory, a
-    // FIFO (whose open must not block). Each refused at once, typed.
+    // FIFO (whose open must not block). Each is refused at once, with a typed
+    // error.
     std::os::unix::fs::symlink(victim.join("data"), parent.join(".id-lnk.lock"))?;
     std::fs::create_dir_all(parent.join(".id-dir.lock"))?;
     let fifo = std::ffi::CString::new(std::os::unix::ffi::OsStringExt::into_vec(
@@ -3248,9 +3264,10 @@ async fn invocation_foreign_entry_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Two creators on one dead leftover: exactly one runs, the other is
-/// refused with `InvocationInUse`. And `heph gc`'s sweep racing a creator
-/// reclaiming a leftover at the same path never refuses or fails it (EP6).
+/// Of two creators on one dead leftover, exactly one runs and the other is
+/// refused with `InvocationInUse`. When the sweep of `heph gc` races a creator
+/// that reclaims a leftover at the same path, the creator is never refused and
+/// never fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn invocation_races() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3319,7 +3336,7 @@ fn fake_fuse_workspace(lower: &Path, upper: &Path) -> anyhow::Result<htestkit::W
         .build()
 }
 
-/// An invocation never goes through FUSE, on any platform: with the engine
+/// An invocation never goes through FUSE, on any platform. With the engine
 /// mapping build sandboxes through (fake) FUSE roots, `--prepare`'s
 /// `sandbox_ws` and the run's `InvocationStart` sandbox are still the plain
 /// paths under `<home>/sandbox`, where the tool actually runs.
@@ -3388,11 +3405,11 @@ target(name = "ep", driver = "bash", entrypoint = True, deps = [":bin"],
     endpoints = {"debug": heph.core.endpoint(protocol = "gdb-remote", port = 2345, program = "//app:bin")})
 "#;
 
-/// Replaces the original spec row `prepare_paths_under_fuse` under amended
-/// ED17 (an invocation never goes through FUSE): with the engine mapping
-/// build sandboxes through (fake) FUSE roots, `--prepare`'s `sandbox_ws` is
-/// the workspace the run with the same ID actually runs in, its `program` is
-/// a file there while the tool runs, and nothing is made under FUSE's roots.
+/// An invocation never goes through FUSE, so what `--prepare` prints is where
+/// the run is. With the engine mapping build sandboxes through (fake) FUSE
+/// roots, its `sandbox_ws` is the workspace the run with the same ID actually
+/// runs in. Its `program` is a file there while the tool runs, and nothing is
+/// made under FUSE's roots.
 #[tokio::test]
 async fn prepare_paths_under_fuse() -> anyhow::Result<()> {
     let fake = tempfile::tempdir()?;
@@ -3464,11 +3481,11 @@ target(name = "litter", driver = "bash", entrypoint = True,
     run = 'if [ -e "$WORKSPACE_ROOT/stray" ]; then echo present; else echo absent; fi > "$HEPH_TEST_OUT"; echo stray > "$WORKSPACE_ROOT/stray"')
 "#;
 
-/// Replaces the original spec row `invocation_reuse_under_fuse_starts_empty`
-/// under amended ED17 (an invocation never goes through FUSE): with the
-/// engine mapping build sandboxes through (fake) FUSE roots, a stray file a
-/// run of ID x leaves in its workspace is gone when ID x runs again, the
-/// tree is torn down after each run, and nothing is made under FUSE's roots.
+/// An ID that runs again starts in an empty tree, also with the engine mapping
+/// build sandboxes through (fake) FUSE roots, which an invocation never uses. A
+/// stray file that a run of ID x leaves in its workspace is gone when ID x runs
+/// again. The tree is removed after each run, and nothing is made under FUSE's
+/// roots.
 #[tokio::test]
 async fn invocation_reuse_under_fuse_starts_empty() -> anyhow::Result<()> {
     let fake = tempfile::tempdir()?;
@@ -3502,8 +3519,8 @@ async fn invocation_reuse_under_fuse_starts_empty() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A `.id-<ID>.lock` a SIGKILLed owner left, free, is no obstacle whatever
-/// its stamp: the ID runs, and the stale file goes with the run (EP6).
+/// A free `.id-<ID>.lock` that a SIGKILLed owner left does not block the ID,
+/// whatever its stamp: the ID runs, and the stale file is removed with the run.
 #[tokio::test]
 async fn invocation_stale_id_lock_acquirable() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3529,7 +3546,7 @@ async fn invocation_stale_id_lock_acquirable() -> anyhow::Result<()> {
 
 /// An upper-case ID is refused before anything touches the disk, by the
 /// same check on every platform: on a case-insensitive volume `id-Vsc` and
-/// `id-vsc` would be one directory (ED13).
+/// `id-vsc` would be one directory.
 #[test]
 fn invocation_id_case() {
     let err = InvocationId::new("Vsc").expect_err("upper case refused");

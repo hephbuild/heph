@@ -152,7 +152,7 @@ async fn execute_async(
                         .is_some_and(|nf| nf.addr != addr) =>
                 {
                     // A declared dep that does not exist fails the def; the
-                    // command that debugs it lists them anyway (GRAPH-17).
+                    // command that debugs it lists them anyway.
                     return marking_missing(&engine, &rs, &ctx, &addr, &json, e).await;
                 }
                 res => res,
@@ -178,11 +178,11 @@ async fn execute_async(
     .await
 }
 
-/// `inspect deps` of a target one of whose declared deps does not exist
-/// (GRAPH-17): the refs its direct def declares, each that does not resolve
-/// marked with why (`--json`: its `missing`), then the first missing one's
-/// error, exit 1. `err` is `get_def`'s failure, the command's error when the
-/// direct def does not parse either.
+/// `inspect deps` of a target with a declared dep that does not exist. It lists
+/// the refs of the direct def and marks each one that does not resolve with the
+/// reason (`--json`: its `missing`). It then fails with the error of the first
+/// missing one, exit 1. `err` is `get_def`'s failure. It is the command's error
+/// when the direct def does not parse either.
 async fn marking_missing(
     engine: &Arc<crate::engine::Engine>,
     rs: &Arc<crate::engine::request_state::RequestState>,

@@ -1,15 +1,15 @@
-//! Serving a plugin over heph's plugin interface ([`plugin_abi::protocol`]). The entry it exports is
-//! `heph_plugin_connect`, as `heph_plugin.h` has it.
+//! Serves a plugin over heph's plugin interface ([`plugin_abi::protocol`]). The library exports the
+//! entry point `heph_plugin_connect`, which `heph_plugin.h` declares.
 //!
-//! What an author has written is behind [`export!`](crate::export): a function that builds the plugin
-//! out of its configuration. Its components are the same [`Provider`]s as those of a plugin in heph
-//! itself.
+//! An author gives [`export!`](crate::export) a function that builds the plugin from its
+//! configuration. The components implement the same traits, such as [`Provider`], as those of a
+//! plugin that is built into heph.
 //!
-//! heph asks from threads of its own, which are not to be kept. So every call that comes in is
-//! handed to the plugin's [`runtime`] at once, before heph has its future.
+//! heph calls from its own threads, which a call must not block. So each call hands its work to the
+//! plugin's [`runtime`] at once, before heph gets the future of the call.
 //!
-//! Each kind of component has a module of its own, whose `serve` adds one to `create`'s reply
-//! ([`components`]).
+//! Each kind of component has its own module. The `serve` function of the module adds a component to
+//! the reply to `create` ([`components`]).
 
 mod artifact;
 mod assets;
@@ -61,12 +61,12 @@ use plugin_abi::session::{self, Cx, Limits, Refs};
 use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
-/// For [`export!`](crate::export) alone.
+/// Only [`export!`](crate::export) may use this.
 #[doc(hidden)]
 pub use plugin_abi::capi;
 
-/// Everything a plugin has. A component is reached by its name within the plugin, or as the plugin
-/// itself if it has the plugin's name.
+/// Everything a plugin has. A user reaches a component by its name within the plugin. A component that
+/// has the plugin's own name is reached by the name of the plugin alone.
 #[derive(Default)]
 pub struct Plugin {
     providers: Kind<Arc<dyn Provider>>,
@@ -88,18 +88,18 @@ impl Plugin {
         Self::default()
     }
 
-    /// The provider has the name that its own [`config`](Provider::config) says. An empty one is the
-    /// plugin's own, which is what most providers have.
+    /// Adds the provider. Its name comes from its [`config`](Provider::config). An empty name stands
+    /// for the plugin's own name, which most providers use.
     ///
-    /// At most one, and a plugin can do without: heph refuses a plugin that has two.
+    /// A plugin has at most one provider: heph refuses a plugin that has two.
     #[must_use]
     pub fn provider(mut self, provider: Arc<dyn Provider>) -> Self {
         self.providers.add(provider, provider::serve);
         self
     }
 
-    /// The driver has the name that its own [`config`](ManagedDriver::config) says. An empty one is the
-    /// plugin's own.
+    /// Adds a driver. Its name comes from its [`config`](ManagedDriver::config). An empty name stands
+    /// for the plugin's own name.
     #[must_use]
     pub fn driver(mut self, driver: Arc<dyn ManagedDriver>) -> Self {
         self.drivers.add(driver, driver::serve);
@@ -130,7 +130,8 @@ impl Plugin {
         self
     }
 
-    /// What the plugin says about credentials beside its components. The last one counts.
+    /// Sets what the plugin declares about credentials, apart from its components. A second call
+    /// replaces the first.
     #[must_use]
     pub fn credentials(mut self, decl: PluginCredentialDecl) -> Self {
         self.credentials = decl;
@@ -149,20 +150,21 @@ impl Plugin {
         self
     }
 
-    /// A host, on which other plugins run. It has the name that its own [`info`](Adapter::info) says,
-    /// and a plugin can have several.
+    /// Adds a host, which runs other plugins, its guests. Its name comes from its
+    /// [`info`](Adapter::info). A plugin can have several hosts.
     ///
-    /// A log line or a process of `start`, or of a call to a guest's component, is the guest's. A
-    /// thread or a task that the host starts itself works for the host.
+    /// A log line or a process belongs to the guest if it comes from `start` or from a call to a
+    /// component of the guest. It belongs to the host if it comes from a thread or a task that the
+    /// host started itself.
     #[must_use]
     pub fn adapter(mut self, adapter: Arc<dyn Adapter>) -> Self {
         self.adapters.add(adapter, host::serve);
         self
     }
 
-    /// A host that passes messages on, to guests that speak heph's plugin protocol themselves. Else as
-    /// [`adapter`](Self::adapter). Only `open` is a call here, so whatever else the relay logs or starts
-    /// is the host's.
+    /// Adds a host that passes messages on to guests that speak heph's plugin protocol themselves.
+    /// Otherwise it is like [`adapter`](Self::adapter). The only call for a guest that this library
+    /// handles is `open`. So everything else that the relay logs or starts belongs to the host.
     ///
     /// Unstable: it can change in any release.
     #[cfg(feature = "unstable-relay")]
@@ -175,7 +177,7 @@ impl Plugin {
 
 impl std::fmt::Debug for Plugin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // No names: the author's code says them, and may panic as it does.
+        // Leaves out the names, because they come from the author's code, which may panic.
         f.debug_struct("Plugin")
             .field("providers", &self.providers.built.len())
             .field("drivers", &self.drivers.built.len())
@@ -183,15 +185,15 @@ impl std::fmt::Debug for Plugin {
     }
 }
 
-/// The name of the plugin that the code running here works for.
+/// The name of the plugin that the calling code works for.
 pub(crate) fn plugin_name() -> Option<String> {
     let connection = connection::current()?;
     connection.name.get().map(|name| (**name).to_owned())
 }
 
-/// What builds a library's own plugin.
+/// Builds the library's own plugin.
 type Build = fn(CreateCx) -> anyhow::Result<Plugin>;
-/// What builds a guest's: it has the guest's files.
+/// Builds the plugin of a guest. It holds the guest's files.
 type Starts = Arc<dyn Fn(CreateCx) -> anyhow::Result<Plugin> + Send + Sync>;
 type Says = fn(&mut Hello);
 
@@ -203,21 +205,21 @@ pub struct PluginDef {
     says: Says,
 }
 
-/// One of the things in [`heph`]. It shows nothing of the protocol, whose numbers an author never
-/// deals with.
+/// One of the features in [`heph`]. It hides the protocol and its numbers, which an author does not
+/// need to know.
 #[derive(Debug, Clone, Copy)]
 pub struct Need(&'static Feature);
 
 impl Need {
-    /// As heph's messages have it.
+    /// The name that heph's messages use for the feature.
     pub const fn name(self) -> &'static str {
         self.0.name
     }
 }
 
 impl PluginDef {
-    /// `build` may wait: it has a thread of its own. An error or a panic of it is why the plugin does
-    /// not load.
+    /// `build` may wait, because it runs on a thread of its own. If it fails or panics, the plugin does
+    /// not load, and heph reports that error.
     pub const fn new(build: Build) -> Self {
         Self {
             build,
@@ -226,11 +228,11 @@ impl PluginDef {
         }
     }
 
-    /// What of [`heph`] the plugin cannot do without. A heph that does not have it, or cannot give it
-    /// over the way that it reaches the plugin, refuses the plugin and says why.
+    /// Declares the features of [`heph`] that the plugin requires. heph refuses the plugin and says why
+    /// if it does not have one of them, or cannot offer it over its link to the plugin.
     ///
-    /// A plugin that would make something else without it needs it: heph's cache cannot tell the two
-    /// apart.
+    /// A plugin must require a feature if its output would be different without it. heph's cache cannot
+    /// tell the two outputs apart.
     ///
     /// ```ignore
     /// plugin_sdk::export!(PluginDef::new(build).needs(&[heph::PLUGIN_ASSETS]));
@@ -241,10 +243,11 @@ impl PluginDef {
         self
     }
 
-    /// For heph's own tests: changes what the plugin says of itself, so that it is one that was built
-    /// with less, or later. It runs on the thread that loads the plugin, once for each hello. heph
-    /// judges a plugin by what it says, so a plugin harms only itself with it. A real plugin does not
-    /// have it: what it says is the same at every load of one build.
+    /// Only for heph's own tests. It changes what the plugin says about itself in its hello, so that it
+    /// looks like a plugin that was built with fewer features, or later. It runs on the thread that
+    /// loads the plugin, once for each hello. heph judges a plugin by its hello, so a plugin that uses
+    /// this harms only itself. A real plugin does not use it: one build must send the same hello at
+    /// every load.
     #[doc(hidden)]
     #[must_use]
     pub const fn says(mut self, says: Says) -> Self {
@@ -253,7 +256,7 @@ impl PluginDef {
     }
 }
 
-/// What heph has for plugins, for [`PluginDef::needs`] and [`CreateCx::heph`].
+/// The features that heph offers to plugins, for [`PluginDef::needs`] and [`CreateCx::heph`].
 pub mod heph {
     use super::Need;
     use plugin_abi::protocol::features;
@@ -262,13 +265,13 @@ pub mod heph {
     pub const PLUGIN_ASSETS: Need = Need(&features::PLUGIN_ASSETS);
     /// Another target's output as a file.
     pub const ARTIFACT_LOCAL_PATH: Need = Need(&features::ARTIFACT_LOCAL_PATH);
-    /// Runs in the place of the caller, with its terminal.
+    /// Runs in the place of the caller, with the caller's terminal.
     pub const RUN_ATTACHED: Need = Need(&features::RUN_ATTACHED);
-    /// Which run wrote a failed target's log.
+    /// The id of the run that wrote the log of a failed target.
     pub const FAILURE_LOG_ID: Need = Need(&features::FAILURE_LOG_ID);
 }
 
-/// What [`export!`](crate::export) makes of a library.
+/// [`export!`](crate::export) implements this for the plugin of a library.
 #[doc(hidden)]
 pub trait Exported: 'static {
     const DEF: PluginDef;
@@ -320,20 +323,21 @@ impl<E: Exported> link::Plugin for Library<E> {
     }
 }
 
-/// The plugin's root object: for one connection, or for one guest of a host of the library's.
+/// The root object of a plugin. There is one for each connection, and one for each guest of a host in
+/// this library.
 struct Root {
     of: Of,
-    /// From `create` on. heph drops the root when it closes the connection, or ends the guest.
+    /// `create` sets it. heph drops the root when it closes the connection or ends the guest.
     opened: OnceLock<Opened>,
 }
 
 /// Which plugin a [`Root`] is.
 #[derive(Clone)]
 enum Of {
-    /// The library's own.
+    /// The library's own plugin.
     Library(Build),
-    /// A guest. What is there once for the whole library is not its to change: which log lines are
-    /// sent, and who has the processes that no call says anything of.
+    /// A guest. It must not change what exists once for the whole library: the log filter, and the
+    /// owner of the processes that no call is known for.
     Guest(Starts),
 }
 
@@ -352,7 +356,8 @@ impl plugin::Plugin for Root {
         request: pb::CreateRequest,
         cx: Cx,
     ) -> anyhow::Result<(pb::CreateReply, Refs)> {
-        // First, so that heph hears why it fails, if it does. heph sends one `create` only.
+        // Open the connection first. If a later step fails, its log lines then still reach heph. heph
+        // sends only one `create`.
         let opened = self.opened.get_or_init(|| match self.of {
             Of::Library(_) => Opened::new(&cx),
             Of::Guest(_) => Opened::guest(&cx),
@@ -360,7 +365,7 @@ impl plugin::Plugin for Root {
         let connection = opened.0.clone();
         let config = request.config.into_option();
         let config = config.context("CreateRequest.config")?;
-        // Its host has done all of this for a guest.
+        // For a guest, the `create` of its host has already done this.
         if let Of::Library(_) = self.of {
             logs::install();
             processes::install();
@@ -384,8 +389,8 @@ impl plugin::Plugin for Root {
             });
             let built =
                 built.map_err(|panic| anyhow::anyhow!("panicked during create: {panic}"))?;
-            // Here too: the author's code says what the components are, and drops those that heph
-            // cannot use.
+            // This also runs on the thread that may wait. It calls the author's code for the
+            // declaration of each component, and drops the components that heph cannot use.
             components::reply(&name, &root, built?, &to, &cx)
         };
         runtime::blocking(connection, reply).await?
@@ -401,8 +406,7 @@ impl plugin::Plugin for Root {
     }
 }
 
-/// Exports a [`PluginDef`](crate::PluginDef) as the plugin that this library is. Once per
-/// library.
+/// Exports a [`PluginDef`](crate::PluginDef) as the plugin of this library. Use it once per library.
 ///
 /// ```ignore
 /// fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
@@ -411,9 +415,9 @@ impl plugin::Plugin for Root {
 /// plugin_sdk::export!(PluginDef::new(build));
 /// ```
 ///
-/// `build` runs on a thread of its own and may wait there. There is no runtime inside it:
-/// `tokio::runtime::Handle::current()` panics, and what needs one is made in a component's first
-/// call.
+/// `build` runs on a thread of its own and may wait there. It has no tokio runtime:
+/// `tokio::runtime::Handle::current()` panics. Create what needs a runtime in the first call to a
+/// component.
 #[macro_export]
 macro_rules! export {
     ($def:expr) => {
@@ -428,7 +432,7 @@ macro_rules! export {
         }
 
         /// # Safety
-        /// As `heph_plugin.h` has it for `heph_plugin_connect`.
+        /// The caller keeps the contract that `heph_plugin.h` states for `heph_plugin_connect`.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn heph_plugin_connect(
             hello: *const $crate::capi::raw::HephMsg,
@@ -442,9 +446,9 @@ macro_rules! export {
             }
         }
 
-        /// No heph with this interface reads it. One from before asks every plugin for its ABI
-        /// version before anything else, and to all of them this one is too new: they refuse the
-        /// plugin and say why. So it is the same for ever.
+        /// A heph that has this interface does not read it. An older heph first asks every plugin for
+        /// its ABI version. This version is too new for all of them, so they refuse the plugin and say
+        /// why. It must never change.
         #[unsafe(no_mangle)]
         pub extern "C" fn heph_plugin_abi_semver() -> *const ::std::ffi::c_char {
             c"1.0.0".as_ptr()

@@ -26,7 +26,7 @@ fn expand(name: &str, named: &[(&str, Value)]) -> anyhow::Result<serde_json::Val
     call(&def(name), named).map(|v| canonical(&v))
 }
 
-/// D3: the expansion is the `heph.auth.exec(...)` docs/plugins/aws.md writes
+/// The expansion is the `heph.auth.exec(...)` that docs/plugins/aws.md writes
 /// out, field for field: argv, field map, expiry key, kind, login, tool and
 /// the default presentation. The engine's golden test holds its key to the
 /// hand-written call's.
@@ -145,11 +145,10 @@ fn sso_profile_passes_bin_ttl_and_the_common_fields_through() -> anyhow::Result<
     Ok(())
 }
 
-/// `login` and `env` are written only when set: a call without them gives
-/// the declaration, byte for byte, that it gave before they existed, and so
-/// every existing credential's resolution key stays put. One `tools` string
-/// and a list of that one target are the same declaration. (It moved once,
-/// on purpose, when the default `pass_env` was added.)
+/// `login` and `env` are written only when set. Without them, the
+/// declaration must stay byte for byte the pinned one: a change to it moves
+/// the resolution key of every existing credential. One `tools` string and a
+/// list of that one target are the same declaration.
 #[test]
 fn sso_profile_without_login_env_is_byte_identical() -> anyhow::Result<()> {
     const PINNED: &str = concat!(
@@ -269,9 +268,10 @@ fn sso_profile_reads_login_as_exec_does() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The expansion's field map holds the literal username `AWS` (D21, tagged),
-/// declares `basic` so the raw stdout lands in `password`, and carries the
-/// ttl under the 12-hour token's life; it presents nothing of its own.
+/// The expansion's field map holds the username `AWS`, tagged as a `literal`
+/// so it is not read as the name of an output field. It declares `basic`, so
+/// the raw stdout becomes the `password`. Its ttl is shorter than the 12
+/// hours the token lives. It has no presentation of its own.
 #[test]
 fn ecr_login_yields_basic_with_username_aws() -> anyhow::Result<()> {
     let got = expand("ecr_login", &[("tools", s("//tools:aws"))])?;
@@ -311,8 +311,8 @@ fn ecr_login_reads_the_region_from_the_registry() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The registry parser's adversarial table: each near miss is refused rather
-/// than read as some region.
+/// A host that only looks like an ECR registry is refused, not read as some
+/// region.
 #[test]
 fn ecr_region_accepts_only_an_ecr_host() {
     let cases: &[(&str, Option<&str>)] = &[
@@ -554,8 +554,7 @@ fn convenience_functions_are_pure() {
 /// A function, its arguments, and the dict it must return.
 type Expansion<'a> = (&'a str, Vec<(&'a str, Value)>, serde_json::Value);
 
-/// The presentation functions, moved here from `heph.auth` (G7): each returns
-/// the dict an author could write by hand, unchanged but for the name.
+/// Each presentation function returns the dict an author could write by hand.
 #[test]
 fn process_and_web_identity_expand_to_the_documented_presentations() -> anyhow::Result<()> {
     let role = s("arn:aws:iam::123:role/deployer");
@@ -566,7 +565,7 @@ fn process_and_web_identity_expand_to_the_documented_presentations() -> anyhow::
             vec![("profile", s("ecr")), ("default", Value::Bool(true))],
             json!({"helper": {"presenter": "aws", "profile": "ecr", "default": true}}),
         ),
-        // An empty `profile` is no profile, as `heph.auth.aws_process` had it.
+        // An empty `profile` is no profile.
         (
             "process",
             vec![("profile", s(""))],
@@ -584,9 +583,9 @@ fn process_and_web_identity_expand_to_the_documented_presentations() -> anyhow::
                 },
             }),
         ),
-        // With a `profile`, the role moves out of the environment and into
-        // the target's one AWS config: three variables can name one role per
-        // target, a profile section one role per profile.
+        // With a `profile`, the role is in the target's one AWS config, not
+        // in the environment. The three variables can name only one role per
+        // target, but the config can name one role per profile.
         (
             "web_identity",
             vec![

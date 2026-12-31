@@ -18,7 +18,7 @@ enum Hephs {
     /// Never answers.
     Never(Never),
     Says(&'static str),
-    /// Has the plugin's `relays` call it again, without end.
+    /// Calls the plugin's `relays`, which calls this function again, without end.
     Circles(Arc<OnceLock<Weak<FunctionRegistry>>>),
     /// Fails with this text.
     Fails(&'static str),
@@ -52,12 +52,12 @@ impl PluginFn for Hephs {
     }
 }
 
-/// Every function that there is, the plugin's under `fixture`.
+/// The registry with heph's functions under `x` and the plugin's under `fixture`.
 fn every_function(begun: Sender<PathBuf>) -> Arc<FunctionRegistry> {
     every_function_and(Hephs::Begun(begun))
 }
 
-/// [`every_function`], of which `x.begun` does what `begun` says.
+/// [`every_function`], with `begun` as the function `x.begun`.
 fn every_function_and(begun: Hephs) -> Arc<FunctionRegistry> {
     let home = tempfile::tempdir().expect("heph's home");
     let slot = FunctionSlot::new();
@@ -106,7 +106,7 @@ async fn call_func(func: &dyn PluginFn, args: &[&str]) -> anyhow::Result<FnOutco
     done.expect("it ends")
 }
 
-/// What the innermost of three calls declares is there after the outermost.
+/// The outcome of the outermost of three calls has what the innermost one declared.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_called_function_declares_is_passed_on() {
     let all = every_function(channel().0);
@@ -117,14 +117,14 @@ async fn what_a_called_function_declares_is_passed_on() {
     assert_eq!(names.collect::<Vec<_>>(), ["declared"]);
     let states = outcome.states().iter().map(|state| &*state.provider);
     assert_eq!(states.collect::<Vec<_>>(), ["stated"]);
-    // Whoever takes the value alone hears that there is more.
+    // A caller that takes only the value gets an error, because the declarations would be lost.
     outcome
         .into_value_only()
         .expect_err("it declared something");
 }
 
-/// A plugin's function and another's that call each other without end are an
-/// error that names one, though each call is a task of its own.
+/// When functions of two plugins call each other without end, the call fails with an error that names one
+/// of them. heph sees this although each call runs in its own task.
 #[tokio::test(flavor = "multi_thread")]
 async fn endless_calls_end_in_an_error() {
     let cell = Arc::new(OnceLock::new());
@@ -206,14 +206,14 @@ async fn a_functions_failure_says_whose_it_is() {
     assert!(why.contains("a panic in a function"), "{why}");
     assert!(why.contains("fixture.panics"), "{why}");
 
-    // Of another plugin's function, through this one.
+    // The failure of another plugin's function, called by this plugin's function.
     let why = call(&all, "relays", &["x", "nothing"]).await;
     let why = format!("{:#}", why.expect_err("there is none"));
     assert!(why.contains("`x.nothing`"), "{why}");
     assert!(why.contains("available: begun, declares"), "{why}");
 }
 
-/// The plugin passes on what it heard, so its own error shows it.
+/// The plugin puts the error that it got into its own error, so its own error shows what it heard.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_does_not_hear_a_secret_in_the_error_of_a_function() {
     const SECRET: &str = "function-secret-0123456789";
@@ -225,8 +225,8 @@ async fn a_plugin_does_not_hear_a_secret_in_the_error_of_a_function() {
     assert!(why.ends_with("no access with [redacted]"), "{why}");
 }
 
-/// One library, loaded by two engines of one process. Once an engine is gone, its plugin calls nothing any
-/// more, and not the other's.
+/// Two engines of one process load the same library. Once an engine is gone, the calls of its plugin fail,
+/// and do not reach the functions of the other engine.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_plugin_calls_the_functions_of_its_own_heph() {
     let hephs = ["one", "other"].map(|says| every_function_and(Hephs::Says(says)));
@@ -253,8 +253,8 @@ async fn each_plugin_calls_the_functions_of_its_own_heph() {
     drop(other);
 }
 
-/// The registry has the plugins' functions, and with them an engine's plugins: a call that never ends would
-/// keep them all.
+/// The registry holds the functions of the plugins, and so keeps an engine's plugins. If a call held the
+/// registry, a call that never ends would keep all plugins.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_function_at_work_does_not_keep_its_engine() {
     let (begun, heard) = channel();
@@ -267,7 +267,7 @@ async fn a_function_at_work_does_not_keep_its_engine() {
     calls.abort();
 }
 
-/// The other way round: what a plugin's function called stops when that lets go of it.
+/// When a plugin's function drops its call of one of heph's functions, that function stops in heph.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_that_a_function_drops_ends_in_heph() {
     let (begun, heard) = channel();
@@ -279,7 +279,7 @@ async fn a_call_that_a_function_drops_ends_in_heph() {
     assert_eq!(outcome.value(), &Value::String("gave up".to_owned()));
 }
 
-/// The plugin's function stops when heph drops the call, and lets go of what it had.
+/// When heph drops the call, the plugin's function stops, and its values are dropped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_call_of_a_function_ends_it() {
     let (begun, begins) = channel();

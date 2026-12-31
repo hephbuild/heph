@@ -4,9 +4,9 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! `heph.core.resource(name)` end to end (D14): the value is the host's capacity,
-//! whatever this run's pools are, and a target that declares the whole of it
-//! is clamped to the run's `cpu` pool like any oversize declaration.
+//! `heph.core.resource(name)` end to end. The value is the host's capacity,
+//! whatever the pools of this run are. A target that declares the whole of it
+//! is clamped to the run's `cpu` pool, like any declaration that is too large.
 
 use hcore::capacity::{Capacity, PoolSpec, Unit};
 use hcore::htvalue::Value;
@@ -23,8 +23,9 @@ use std::sync::Arc;
 const MICROS: u64 = 1_000_000;
 
 /// An engine over `root` with the buildfile provider and the bash driver.
-/// `jobs` is what `-j N` resolves to (`--resource cpu=N`), and also sizes the
-/// engine's own `parallelism`, so neither knob can leak into the value.
+/// `jobs` is what `-j N` resolves to (`--resource cpu=N`). It also sizes the
+/// engine's own `parallelism`, so the tests show that neither setting changes
+/// the value.
 fn engine(root: &Path, jobs: Option<u64>) -> anyhow::Result<Arc<Engine>> {
     let resources: BTreeMap<PoolName, PoolSpec> = jobs
         .map(|n| {
@@ -77,9 +78,9 @@ fn whole(config: &std::collections::HashMap<String, Value>, key: &str) -> u64 {
     }
 }
 
-/// `-j 1` (and a 1-wide engine) leaves both values where they are without
-/// it: they are the machine, not the run, so a BUILD file reading them
-/// evaluates the same whatever the run's flags.
+/// `-j 1`, with an engine whose `parallelism` is 1, does not change either
+/// value. They describe the machine, not the run. So a BUILD file that reads
+/// them evaluates the same whatever the flags of the run are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn core_resource_is_unchanged_by_jobs() -> anyhow::Result<()> {
     let build = r#"
@@ -109,10 +110,10 @@ target(
     Ok(())
 }
 
-/// `resources = {"cpu": heph.core.resource("cpu")}` declares the host's
-/// width and, under `-j 1`, reserves the whole 1-cpu pool: the declaration is
-/// the machine's, the grant is the run's. On a host with more than one CPU
-/// that is a clamp.
+/// `resources = {"cpu": heph.core.resource("cpu")}` declares every CPU of the
+/// host. Under `-j 1` it reserves the whole pool, which is 1 cpu: the machine
+/// sets the declaration, and the run sets the grant. On a host with more than
+/// one CPU that is a clamp.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn declared_from_core_resource_clamps_under_j() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;

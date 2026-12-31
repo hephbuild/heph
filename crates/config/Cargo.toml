@@ -13,12 +13,12 @@ test-support = []
 [dependencies]
 anyhow = "1.0.104"
 hcore = { package = "core", path = "../core" }
-# The `.hephconfig` JSON Schema editors validate against: derived from the
-# serde types, except four hand-written impls (`src/schema.rs`); the schema's
-# tests against the parser are what keep the two from drifting.
+# The JSON Schema of `.hephconfig`, which editors validate against. It is derived
+# from the serde types, except the hand-written impls in `src/schema.rs`. The
+# tests that compare the schema with the parser keep the two in agreement.
 schemars = { version = "1.2.3", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
-# `Value::sort_all_objects` (1.0.129).
+# `Value::sort_all_objects` needs 1.0.129.
 serde_json = "1.0.154"
 serde_yaml = "0.9"
 tracing = "0.1"

@@ -1,5 +1,5 @@
 //! What a plugin runs on: its host, the host that this one runs on, and so on.
-//! Of these it matters which are local code, for remote cache writes.
+//! Remote cache writes depend on which of these are local code.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,7 +14,8 @@ pub(crate) struct Chain {
     local: Vec<String>,
 }
 
-/// What the components of one plugin run on. Of a builtin plugin's: nothing.
+/// What the components of one plugin run on. Those of a builtin plugin run on
+/// nothing.
 #[derive(Debug, Default)]
 pub(crate) struct RunsOn {
     /// The plugin's own version. A builtin one has none.
@@ -33,7 +34,7 @@ pub(crate) struct RunsOn {
 pub(super) enum Blocks {
     /// Their plugin has a local asset.
     Own,
-    /// The plugin of this host below them has.
+    /// The plugin of this host, which they run on, has a local asset.
     Host(String),
 }
 
@@ -49,10 +50,10 @@ impl Chain {
 }
 
 impl RunsOn {
-    /// Of `p` on `platform`, before any of its entries is added.
+    /// What `p` runs on, on `platform`, before any of its entries is added.
     pub(super) fn new(p: &PendingPlugin, platform: &Platform) -> Self {
         let m = &p.manifest;
-        // Any asset: which of them its code reads, nobody says.
+        // Any asset counts, because nothing says which of them its code reads.
         let mut selected = m.assets.values().filter_map(|asset| asset.select(platform));
         let has_local = selected.any(|v| matches!(v.source, VariantSource::Local { .. }));
         Self {
@@ -81,8 +82,8 @@ impl RunsOn {
     }
 }
 
-/// Why remote cache writes are off with these plugins, in config order, each by
-/// its name and what about it does that. `None` if they are not.
+/// Why remote cache writes are off with these plugins, which are given in config
+/// order, each with its name and its reasons. `None` if writes are on.
 pub(super) fn why_writes_are_off(plugins: &[(&str, Vec<Blocks>)]) -> Option<String> {
     let mut own = Vec::new();
     let mut hosts: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();

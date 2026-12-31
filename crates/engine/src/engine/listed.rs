@@ -3,17 +3,17 @@
 //! true.
 //!
 //! The walks trust a listed **No**: a candidate whose merged facts rule it out
-//! is dropped and never resolved — on selection walks and in the dep set of a
-//! query target alike. A listed **Yes** is only a candidate whose existence is
-//! confirmed as for any other. Nothing on the build path checks the facts —
-//! that is the point of trusting them — so this is where they are held to the
-//! specs and defs they describe.
+//! is dropped and never resolved. This holds on selection walks and in the dep
+//! set of a query target. A listed **Yes** is only a candidate, whose existence
+//! is confirmed as for any other. Nothing on the build path checks the facts,
+//! because a check would cost the `get` that they save. This module compares
+//! them with the specs and defs they describe.
 //!
-//! One reader goes further and trusts a listed Yes: `heph inspect labels`
-//! (`LabelSource::Listed`) folds each candidate's listed labels without
-//! confirming the candidate exists, so a label only an unresolvable listing
-//! carries is printed. It prints, and never selects or builds; `--exact`
-//! (`LabelSource::Resolved`) is the exact answer.
+//! One reader also trusts a listed Yes: `heph inspect labels`
+//! (`LabelSource::Listed`) collects each candidate's listed labels without
+//! confirming that the candidate exists. It therefore prints a label that only
+//! an unresolvable listing carries. It never selects or builds. `--exact`
+//! (`LabelSource::Resolved`) gives the exact answer.
 
 use crate::engine::Engine;
 use crate::engine::discovery::{Discovery, GapScope, Stage, is_cancellation, provider_of};
@@ -35,18 +35,17 @@ use std::sync::Arc;
 
 /// Whether a request's walks act on listed facts.
 ///
-/// Set per request by the front end — the CLI maps `HEPH_NO_LISTED_FACTS=1` to
-/// [`Ignore`](Self::Ignore) — and never read from the environment by the
-/// engine. It is outside every cache key on purpose: the dep set a query target
-/// gets is already in its def hash, so a key moves only when trust changed the
-/// dep set, which only a lying fact can do.
+/// The front end sets it per request: the CLI maps `HEPH_NO_LISTED_FACTS=1` to
+/// [`Ignore`](Self::Ignore). The engine never reads it from the environment. It
+/// is in no cache key on purpose. The dep set of a query target is already in
+/// its def hash, so a key moves only when trust changes the dep set, and only a
+/// wrong fact can do that.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ListedFactsTrust {
     /// A listed No drops a candidate without `get`.
     #[default]
     Trust,
-    /// Every candidate a fact would have decided is resolved instead, as
-    /// before listed facts existed.
+    /// Every candidate that a fact would decide is resolved instead.
     Ignore,
 }
 
@@ -61,7 +60,7 @@ impl ListedFactsTrust {
     }
 }
 
-/// Whether any path in the def's outputs is codegen — what a listed
+/// Whether any path in the def's outputs is codegen, which is what a listed
 /// `has_codegen` claims. `support_files` don't count.
 pub fn def_has_codegen(def: &TargetDef) -> bool {
     use crate::engine::driver::targetdef::path::CodegenMode;
@@ -98,9 +97,9 @@ impl fmt::Display for ListedField {
 /// `meta`. `def` is `None` when it was not resolved, and then `has_codegen` is
 /// not compared.
 ///
-/// A listed `attach_hint` is a covering set, not an exact one (D22): it is
-/// wrong only when it fails to cover a file the entries can match
-/// ([`hattach::hint_covers`]), since a "no" from it is trusted.
+/// A listed `attach_hint` is a covering set, not an exact one. It is wrong only
+/// when it does not cover a file that the entries can match
+/// ([`hattach::hint_covers`]), because a "no" from it is trusted.
 pub fn listed_differences(
     facts: &ListedFacts,
     spec: &TargetSpec,
@@ -157,8 +156,9 @@ pub fn listed_differences(
     out
 }
 
-/// How to stop acting on listed facts, for every message that reports one
-/// wrong: the run's shrug-path warning and `heph validate`.
+/// How to stop acting on listed facts. Every message that reports a wrong fact
+/// carries it: the warning a walk logs when a resolved target differs from its
+/// listed facts, and `heph validate`.
 pub const KILL_SWITCH_HINT: &str =
     "set HEPH_NO_LISTED_FACTS=1 to resolve every target instead of trusting listed facts";
 
@@ -176,9 +176,9 @@ pub enum ListedFactMismatch {
     },
     /// A listing with a known field, for an addr another provider resolves.
     /// Every provider that lists the addr's name describes the addr (by its
-    /// listing of that exact addr, else by all of its listings of the name),
-    /// so this one's facts decide alongside the resolver's — or alone, if the
-    /// resolver does not list the name.
+    /// listing of that exact addr, else by all of its listings of the name).
+    /// So this one's facts decide together with the resolver's, or alone if
+    /// the resolver does not list the name.
     NotResolver {
         addr: Addr,
         provider: String,
@@ -186,8 +186,9 @@ pub enum ListedFactMismatch {
     },
     /// A listing whose target refuses its args: the target that answers the
     /// name takes no `arg` (typically another provider's target of the same
-    /// name, which declares no such param). Selections skip it as one nobody
-    /// answers (`skip_unresolvable`); named outright, it fails.
+    /// name, which declares no such param). Selections skip it like an addr
+    /// that no provider answers (`skip_unresolvable`). A command that names it
+    /// directly fails.
     ArgsRefused {
         addr: Addr,
         /// The provider whose `list` made the claim.
@@ -237,10 +238,9 @@ impl fmt::Display for ListedFactMismatch {
                  facts equal to what `{resolved_by}` resolves; {KILL_SWITCH_HINT}",
                 addr.format(),
             ),
-            // No `KILL_SWITCH_HINT`: the switch stops the walks trusting
-            // listed facts, but a listing whose target refuses its args is
-            // skipped on its `get` (`skip_unresolvable`) whether or not
-            // facts are trusted, so it would change nothing here.
+            // No `KILL_SWITCH_HINT`, because the switch changes nothing here. A
+            // listing whose target refuses its args is skipped on its `get`
+            // (`skip_unresolvable`), whether or not facts are trusted.
             Self::ArgsRefused {
                 addr,
                 provider,
@@ -278,17 +278,18 @@ impl Engine {
     /// another provider resolves, and every listing whose target refuses its
     /// args, with facts or without.
     ///
-    /// Lists each package `m` can reach and resolves every listed entry — on
-    /// its own, never trusting a listed fact; one `get` per listing, memoized
-    /// across providers listing the same addr. An entry no provider resolves
-    /// is a candidate that is not there, and has nothing to get wrong. One
-    /// whose target refuses its args is skipped by selections the same way,
-    /// but a provider listed it, so it is reported
-    /// ([`ListedFactMismatch::ArgsRefused`]) whether or not the listing
-    /// carries facts: nothing else would say it. A listing without facts is
-    /// checked for that alone. Under [`Discovery::KeepGoing`] a package or
-    /// candidate that cannot be read is recorded and skipped, like the other
-    /// checks' walks.
+    /// Lists each package `m` can reach and resolves every listed entry,
+    /// without trusting any listed fact. Each listing costs one `get`, memoized
+    /// across the providers that list the same addr. An entry that no provider
+    /// resolves does not exist, so no fact about it can be wrong.
+    ///
+    /// Selections also skip an entry whose target refuses its args. This check
+    /// reports it ([`ListedFactMismatch::ArgsRefused`]), with facts or without,
+    /// because a provider listed it and nothing else reports it. That refusal
+    /// is the only thing checked for a listing without facts.
+    ///
+    /// Under [`Discovery::KeepGoing`] a package or candidate that cannot be
+    /// read is recorded and skipped, as in the walks of the other checks.
     pub async fn listed_fact_mismatches(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -297,8 +298,8 @@ impl Engine {
     ) -> anyhow::Result<Vec<ListedFactMismatch>> {
         let gaps = discovery.gaps().cloned();
         let pkgs = self.packages(m, &rs).await?;
-        // One `list` callback surface for the whole walk, as `query` builds
-        // it: stateless apart from the engine handle and the request.
+        // One executor serves the whole walk, as in `query`: it holds only the
+        // engine handle and the request.
         let executor: Arc<dyn ProviderExecutor> = Arc::new(EngineProviderExecutor::for_list(
             Arc::downgrade(&self),
             Arc::clone(&rs),
@@ -334,10 +335,11 @@ impl Engine {
         pkg: &PkgBuf,
         gaps: Option<&crate::engine::discovery::Gaps>,
     ) -> anyhow::Result<Vec<ListedFactMismatch>> {
-        // Keep-going with a sink, as the walks scan: a failed probe is the
-        // probe skip they record and a failed `list` the listing skip, each
-        // under the provider that failed, so the one sink counts it once
-        // (EVAL-11). The other providers' listings are still checked.
+        // With a sink, the scan keeps going, as the walks do. A failed probe is
+        // recorded as the walks' probe skip and a failed `list` as their
+        // listing skip, each under the provider that failed, so the shared sink
+        // counts each failure once. The other providers' listings are still
+        // checked.
         let mut scan = Arc::clone(&self)
             .scan_package(rs, executor, pkg.clone(), gaps.is_some())
             .await?;
@@ -346,9 +348,9 @@ impl Engine {
         }
 
         // Each provider's own claims, one per distinct (provider, addr,
-        // facts): a provider listing an addr twice the same way is one claim,
-        // twice differently is two. A listing with no facts is checked too,
-        // only for the refusal of its args.
+        // facts). A provider that lists an addr twice with the same facts makes
+        // one claim, and with different facts two. A listing with no facts is
+        // checked only for the refusal of its args.
         let mut seen = FxHashSet::default();
         let listings: Vec<&Candidate> = scan
             .candidates
@@ -373,7 +375,7 @@ impl Engine {
                 .name
                 .as_str();
             let res = Arc::clone(&self).get_spec(Arc::clone(rs), addr).await;
-            // Skipped by every selection, so said here: nothing else would.
+            // Every selection skips such a target, so nothing else reports it.
             if let Err(e) = &res
                 && let Some((arg, answered_by)) = refused_arg(addr, e)
             {
@@ -385,11 +387,10 @@ impl Engine {
                 });
                 continue;
             }
-            // No fact to compare: the refusal was all there was to check, and
-            // any other failure is its build's to report, as for any target.
-            // A cancellation is not a failure of this target: it ends the
-            // check as on the fact path below, so an interrupted validate
-            // never reports a partial walk as complete.
+            // Without facts, only the refusal is checked. The target's build
+            // reports any other failure. A cancellation is not a failure of
+            // this target. It ends the check, as on the fact path below, so an
+            // interrupted validate never reports a partial walk as complete.
             if facts.is_unknown() {
                 match res {
                     Err(e) if is_cancellation(rs, &e) => return Err(e),
@@ -422,8 +423,9 @@ impl Engine {
                 });
                 continue;
             }
-            // A family has no def (I2): `get_def` refuses it, so its listed
-            // `has_codegen` goes unchecked, like any other unresolved def.
+            // A family (a target with a required param) has no def:
+            // `get_def` refuses it. Its listed `has_codegen` is not checked, as
+            // for any def that does not resolve.
             let family = spec
                 .meta
                 .as_deref()
@@ -476,8 +478,8 @@ mod tests {
     use hmodel::htpkg::PkgBuf;
     use hplugin::provider::{AttachDecl, MetaDecl, TargetMeta};
 
-    /// The whole message `heph validate` prints for a lying field, pinned:
-    /// it is what a user reads to find the provider and the way out.
+    /// Pins the whole message `heph validate` prints for a wrong field. A user
+    /// reads it to find the provider and how to stop trusting listed facts.
     #[test]
     fn field_mismatch_display() {
         let m = ListedFactMismatch::Field {
@@ -496,10 +498,10 @@ mod tests {
         );
     }
 
-    /// What `heph validate` prints for a listing selections skip because its
-    /// target refuses its args, pinned: it names the arg, the provider whose
-    /// target answers it, and the ways out — for another provider's target,
-    /// and for the lister's own.
+    /// Pins what `heph validate` prints for a listing that selections skip
+    /// because its target refuses its args. The message names the arg, the
+    /// provider whose target answers, and the possible fixes. The fixes differ
+    /// between another provider's target and the lister's own.
     #[test]
     fn args_refused_display() {
         let refused = |answered_by: &str| ListedFactMismatch::ArgsRefused {
@@ -630,10 +632,9 @@ mod tests {
         out
     }
 
-    /// Invariant 2's other half: facts consistent with a target never decide
-    /// differently from the target itself. Exhaustive over a small domain —
-    /// every matcher above, every truthful listing, every target shape —
-    /// rather than sampled.
+    /// Facts that are true of a target never decide differently from the target
+    /// itself. The test covers a small domain completely: every matcher above,
+    /// every truthful listing and every target shape.
     #[test]
     fn listed_verdict_agrees_with_resolved() {
         let mut decided = 0usize;
@@ -706,8 +707,9 @@ mod tests {
         let shuffled = target(&["b", "a"], "bash", true).0;
         let honest = ListedFacts::default().with_labels(["a", "b", "a"]);
         assert!(listed_differences(&honest, &shuffled, None, None).is_empty());
-        // A hint is a covering set: broader is honest, and no meta means no
-        // entries, so a claimed family or a missing entry glob lies.
+        // A hint is a covering set, so a broader hint is true. No meta means no
+        // entries, so a claimed family is false, as is a hint that misses an
+        // entry's glob.
         let broader = ListedFacts::default().with_attach_hint(["**"]);
         assert!(listed_differences(&broader, &spec, Some(&family), None).is_empty());
         let by_glob = ListedFacts::default().with_attach_hint(["*.go"]);
@@ -723,12 +725,12 @@ mod tests {
         );
     }
 
-    /// A fact-less listing whose `get` fails for any reason but its args (a
-    /// Go per-platform variant whose `go list` fails) is not reported: that
-    /// failure is its build's to say. Beside it, a fact-less listing whose
-    /// target refuses its args is. Each listing costs one `get`, and a second
-    /// pass in the same request costs none: the spec is memoized, refusal
-    /// and failure alike.
+    /// A listing without facts whose `get` fails for a reason other than its
+    /// args (a Go per-platform variant whose `go list` fails) is not reported,
+    /// because its build reports that failure. A listing without facts whose
+    /// target refuses its args is reported. Each listing costs one `get`. A
+    /// second pass in the same request costs none, because the result is
+    /// memoized for refusals and failures too.
     #[tokio::test]
     async fn factless_listing_failing_get_is_silent() -> anyhow::Result<()> {
         use crate::engine::Config;
@@ -786,10 +788,10 @@ mod tests {
         Ok(())
     }
 
-    /// A cancellation during a fact-less listing's `get` is no failure of
-    /// that target: the check returns the cancellation, as on the fact path,
-    /// rather than an empty report a cancelled `heph validate` would print
-    /// and exit 0 on. Under keep-going it records no gap either.
+    /// A cancellation during the `get` of a listing without facts is not a
+    /// failure of that target. The check returns the cancellation, as on the
+    /// fact path. Otherwise a cancelled `heph validate` prints an empty report
+    /// and exits 0. Under keep-going it records no gap either.
     #[tokio::test]
     async fn factless_listing_cancelled_get_propagates() -> anyhow::Result<()> {
         use crate::engine::Config;

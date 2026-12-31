@@ -1,6 +1,7 @@
-//! A credential source that signs in itself, for tests: the generic shape a
-//! vendor's would have (a session shared by accounts, a per-account choice,
-//! an optional CLI) with no vendor in it, plus a scripted [`LoginTerminal`].
+//! A credential source that signs in itself, for tests, and a scripted
+//! [`LoginTerminal`]. The source has what a vendor's source would have, with no
+//! vendor in it: a session shared by accounts, a per-account choice and an
+//! optional CLI.
 //!
 //! Register it with [`plugin`] as plugin `fake`; a declaration names it as
 //! `{"kind": "fake.account", "config": {...}}`. Its config:
@@ -328,8 +329,8 @@ impl SignIn for FakeAccount {
             }
         };
         let chosen = match chosen {
-            // A source that ignores the host's refusal (which no source
-            // should): the host still ends the login with it.
+            // No source should ignore the host's refusal. When one does, the
+            // host still ends the login with that refusal.
             Err(_) if flag(config, "swallow_refusal") => Chosen {
                 value: "swallowed".to_owned(),
                 from: ChoiceFrom::Declared,

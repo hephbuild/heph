@@ -1,38 +1,35 @@
-//! The exec-runner seam: the single chokepoint every subprocess heph spawns
-//! passes through.
+//! Every subprocess heph spawns goes through this crate.
 //!
-//! Before this crate, seven call sites reached straight into
-//! [`hproc::proc_exec`] and built their own [`proc_exec::Spec`]. They now go
-//! through [`spawn`] / [`output`], which take the runner's *address* first and
-//! the spec second. What a runner does is rewrite the spec — argv, env, cwd —
-//! and hand it back; the host then spawns it exactly as before.
+//! [`spawn`] and [`output`] take the runner's *address* first and a
+//! [`proc_exec::Spec`] second. A runner rewrites the argv, env and cwd of the spec
+//! and hands it back. The host then spawns the result with [`hproc::proc_exec`].
 //!
-//! **A runner is a spec rewrite, not a process abstraction.** That constraint
-//! is what keeps this cheap: [`spawn`] returns a real [`proc_exec::Handle`], so
-//! the bounded drain, the PTY line discipline, the `DRAIN_DEADLINE` handling,
-//! the `setsid`/`killpg` contract and supervisor registration are untouched and
-//! not re-derived on a new transport. It also means every runner must be
-//! expressible as "spawn a different local process". A true remote-execution
-//! runner does not fit; the escape hatch, if it is ever needed, is the one an
-//! agent runner already uses — a small local client process standing in for the
+//! **A runner is a spec rewrite, not a process abstraction.** [`spawn`] returns a
+//! real [`proc_exec::Handle`]. So the bounded drain, the PTY line discipline, the
+//! `DRAIN_DEADLINE` handling, the `setsid`/`killpg` contract and the supervisor
+//! registration are the same with and without a runner.
+//!
+//! The price is that every runner must be expressible as "spawn a different local
+//! process". A true remote-execution runner does not fit. It would have to do what
+//! an agent runner does: spawn a small local client process that stands for the
 //! remote one.
 //!
 //! # Who resolves the runner
 //!
-//! Resolving a runner address means reading the target's output, which is
-//! `Engine::result_addr` — and the engine already depends on this crate through
-//! the drivers. So the resolver cannot be named here: it is an installed trait
-//! object ([`RunnerHost`]), handed over at engine construction the same way
-//! `hproc`'s supervisor sink is installed.
+//! Resolving a runner address means reading the target's output, with
+//! `Engine::result_addr`. This crate cannot name the engine, because the engine
+//! already depends on it through the drivers. So the resolver is a trait object
+//! ([`RunnerHost`]), installed when the engine is constructed, as `hproc`'s
+//! supervisor sink is.
 //!
 //! A cdylib statically links its **own** copy of this crate, so its host
 //! registry is a different global from the host binary's and starts empty. The
-//! plugin SDK installs a host there when the plugin starts, which asks heph
-//! through the run itself. An uninstalled host with a non-local runner is a
-//! hard error, never a silent fall back to a local spawn — see [`prepare`].
+//! plugin SDK installs a host there when the plugin starts, and that host asks
+//! heph through the run itself. A non-local runner with no host installed is an
+//! error, never a silent local spawn: see [`prepare`].
 //!
-//! The registry is a *list* of hosts purely to serve test binaries, which build
-//! many engines in one process. A shipped `heph` installs exactly one. See
+//! The registry is a *list* of hosts only for test binaries, which build many
+//! engines in one process. A shipped `heph` installs exactly one. See
 //! [`RunnerHost::owns`].
 
 pub mod agent;
@@ -52,33 +49,30 @@ use std::sync::{Arc, OnceLock};
 
 /// Which runner an exec goes through, and the run that asks for it.
 ///
-/// Carries an *address*, never a config: the config lives in the runner
-/// target's output and is read by the host (see [`RunnerHost`]). `run_id` is
-/// the run's own (`hplugin::driver::RunRequest::run_id`): the host resolves
-/// the runner for that run, and only when the run's target declares it.
+/// It carries an *address* and no config, except for a [`PreparedRunner`]. The
+/// config is in the runner target's output, and the host reads it (see
+/// [`RunnerHost`]). `run_id` is the run's own
+/// (`hplugin::driver::RunRequest::run_id`): the host resolves the runner for that
+/// run, and only when the run's target declares it.
 #[derive(Debug, Clone, Copy)]
 pub struct RunnerRef<'a> {
     pub run_id: &'a str,
     /// `None` is the builtin `local` runner: spawn directly on this host.
     ///
-    /// The ref as the target declared it, `|group` included: a runner is read
-    /// whole, so the host refuses one that selects a group rather than read
-    /// what the selection's key does not cover.
+    /// The ref as the target declared it, `|group` included. A runner is read
+    /// whole, and the key of a group selection does not cover the whole target.
+    /// So the host refuses a ref that selects a group.
     pub addr: Option<&'a TargetAddr>,
-    /// A runner its caller already resolved: dispatched through the
+    /// A runner its caller already resolved. It is dispatched through the
     /// registry it carries, with no host lookup and no request.
     prepared: Option<&'a PreparedRunner>,
 }
 
 impl RunnerRef<'static> {
-    /// The builtin `local` runner — an identity rewrite.
+    /// The builtin `local` runner, which changes nothing in the spec.
     ///
-    /// Takes no request scope, because nothing resolves: the request id exists
-    /// only so the host can reach the right engine state when it has a runner
-    /// target to read, and a local runner has none. Six of the seven call sites
-    /// this crate replaced are internal host-tool invocations that are always
-    /// local, and threading a request id through them would be churn for a
-    /// value nobody reads.
+    /// It takes no run id. The host needs one only to reach the right engine
+    /// state when it reads a runner target, and a local runner has no target.
     pub fn local() -> Self {
         Self {
             run_id: "",
@@ -116,11 +110,11 @@ impl<'a> RunnerRef<'a> {
 /// A runner resolved ahead of its spawns: its address, its parsed config and
 /// the registry of the engine that resolved it.
 ///
-/// For a caller that must resolve the runner on a request state of its own
-/// choosing (so the resolution is an edge in that request's graph) and then
-/// spawn where no request lookup is wanted. Spawning through it dispatches
-/// straight to `registry`, never through [`host_for`]. Holds the parsed
-/// config, never the runner target's result, so it pins nothing.
+/// It is for a caller that must resolve the runner on a request state it chooses,
+/// so that the resolution is an edge in that request's graph, and then spawn
+/// without a request lookup. A spawn through it dispatches straight to
+/// `registry`, never through [`host_for`]. It holds the parsed config and not the
+/// runner target's result, so it keeps no result alive.
 #[derive(Clone)]
 pub struct PreparedRunner {
     /// Built from an [`Addr`], so it never selects a group.
@@ -159,15 +153,15 @@ impl std::fmt::Debug for PreparedRunner {
 
 /// The part of a [`proc_exec::Spec`] a runner may rewrite.
 ///
-/// Deliberately not the whole `Spec`. Stdio is live [`std::os::fd::OwnedFd`]s
-/// that must never cross a plugin boundary, and `setsid`/`ctty` are the
-/// caller's process-group contract with the supervisor, not the runner's to
-/// change. Splitting the rewritable half out means the seam carries plain data
-/// and the descriptors stay where they were opened.
+/// It is deliberately not the whole `Spec`. Stdio is live
+/// [`std::os::fd::OwnedFd`]s, which must never cross a plugin boundary.
+/// `setsid`/`ctty` are the caller's process-group contract with the supervisor,
+/// and a runner must not change them. So a runner gets plain data only, and the
+/// descriptors stay where they were opened.
 ///
-/// `args`/`env`/`cwd` stay in OS-string form end to end: a non-UTF-8 env value
-/// or path is legal on every supported target, and lossy conversion here would
-/// corrupt it invisibly.
+/// `args`/`env`/`cwd` stay OS strings throughout. A non-UTF-8 env value or path is
+/// legal on every supported target, and a lossy conversion here would corrupt it
+/// without an error.
 ///
 /// `Debug` is hand-written, since a credential is presented in `env`: it shows
 /// the variables' names and how many arguments there are, and never a value.
@@ -199,45 +193,47 @@ impl std::fmt::Debug for SpecRewrite {
 
 /// How `PATH` is composed when the target may not be the one supplying it.
 ///
-/// `PATH` is the one variable a runner and its target both always have an
-/// opinion about, and it is a *list*, so "who wins" is the wrong question — the
-/// answer is an order:
+/// Both a runner and its target can set `PATH`. It is a *list*, so heph keeps the
+/// entries of both, in this order:
 ///
 /// ```text
 /// PATH = prefix ++ what the target declared ++ what the runner provides
 /// ```
 ///
-/// - **prefix** is the target's own tools. They lead, so a target that declares
-///   a tool gets *that* one even when the environment it runs in ships another.
-/// - **the target's** own `env`/`pass_env` next: it asked for it explicitly.
-/// - **the runner's** last: the environment is the base, not an override.
+/// - **prefix** is the target's own tools. They come first, so a target that
+///   declares a tool gets *that* one even when the environment it runs in ships
+///   another.
+/// - **The target's** own `env`/`pass_env` comes next: it asked for it explicitly.
+/// - **The runner's** comes after them: the environment is the base, not an
+///   override.
 ///
-/// [`PathPolicy::fallback`] is what a *local* spawn falls back to when none of
-/// the three produced anything — the driver's sandbox `PATH`. It is deliberately
-/// not part of the composition: a driver that injected it unconditionally would
-/// put `/usr/bin` ahead of the environment the target asked to run in, and a
-/// host-installed tool would quietly shadow the runner's.
+/// [`PathPolicy::suffix`] goes behind all of these.
+///
+/// [`PathPolicy::fallback`] is the driver's sandbox `PATH`. A *local* spawn uses
+/// it when none of the three produced anything. It is deliberately not part of the
+/// order above. A driver that always added it would put `/usr/bin` ahead of the
+/// environment the target asked to run in, and a tool of the host would shadow the
+/// runner's.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct PathPolicy {
-    /// Entries that lead wherever the target runs — its declared tools.
+    /// Entries that come first wherever the target runs: its declared tools.
     pub prefix: Vec<OsString>,
     /// Used only when nothing else provides a `PATH`, and never under a runner
     /// that supplies an environment of its own.
     pub fallback: Option<OsString>,
     /// Entries that come **last**, behind everything the environment provides.
     ///
-    /// For tools heph supplies rather than the target: they should fill a gap
-    /// the environment leaves, and never shadow a binary that environment
-    /// deliberately ships. `prefix` is the opposite — what the target declared,
-    /// which wins over everything.
+    /// They are for tools that heph supplies rather than the target. Such a tool
+    /// is there when the environment has none, and never shadows a binary that
+    /// the environment ships. `prefix` is the opposite: the target declared it,
+    /// and it wins over everything.
     ///
-    /// It is composed into the environment *this process* spawns, and so it
-    /// deliberately does not reach a runner that carries the environment out of
-    /// band: those entries are host paths, and a container's filesystem is not
-    /// this one. A runner that relocates the environment gets the prefix (which
-    /// is the target's own, and lives on paths the runner is responsible for
-    /// making visible) and not the suffix.
+    /// The suffix is added to the environment that *this process* spawns. It
+    /// deliberately does not reach a runner that carries the environment
+    /// elsewhere, because its entries are host paths and a container has another
+    /// filesystem. Such a runner gets only the prefix: those are the target's own
+    /// tools, on paths that the runner must make visible.
     pub suffix: Vec<OsString>,
 }
 
@@ -269,9 +265,9 @@ fn get_env(env: &[(OsString, OsString)], key: &str) -> Option<OsString> {
 
 /// Join `PATH` fragments in order, dropping empties and repeats.
 ///
-/// Deduplicated because the fragments genuinely overlap — a runner's `PATH` and
-/// a driver's fallback both tend to end in `/usr/bin` — and a `PATH` that grows
-/// a duplicate per exec is a real cost on every `execvp` the target makes.
+/// The fragments often overlap: a runner's `PATH` and a driver's fallback both
+/// tend to end in `/usr/bin`. Each repeat would add a lookup to every `execvp`
+/// that the target makes.
 pub fn join_path(fragments: impl IntoIterator<Item = OsString>) -> Option<OsString> {
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<OsString> = Vec::new();
@@ -292,8 +288,8 @@ pub fn join_path(fragments: impl IntoIterator<Item = OsString>) -> Option<OsStri
 }
 
 impl SpecRewrite {
-    /// A runner changes the one that it is handed, so that what it doesn't
-    /// know of is kept.
+    /// A runner does not call this. It changes the rewrite that it is handed, so
+    /// that a field it does not know about is kept.
     pub fn new(
         program: PathBuf,
         args: Vec<OsString>,
@@ -330,48 +326,43 @@ impl SpecRewrite {
 
 /// Resolves a runner address and rewrites the spec it applies to.
 ///
-/// Implemented by the engine (which can read a runner target's output) and
-/// installed into this crate's process-global slot with [`install_host`]. Kept
-/// as a trait so this crate depends on nothing above `hproc`/`hcore`/`hmodel` —
-/// the engine already depends on the drivers that call [`spawn`], so naming it
-/// here would close a dependency cycle.
+/// The engine implements it, because it can read a runner target's output, and
+/// installs it into this crate's process-global list with [`install_host`]. It is
+/// a trait because the engine depends on the drivers that call [`spawn`]: naming
+/// the engine here would close a dependency cycle.
 #[async_trait::async_trait]
 pub trait RunnerHost: Send + Sync {
-    /// Whether this host can resolve `run_id`.
+    /// Whether this host can resolve `run_id`, i.e. whether that run is live in it.
     ///
-    /// **This exists for the test harness.** A shipped `heph` runs one command
-    /// per process and constructs exactly one engine, so the installed list
-    /// always holds one host and this always answers `true`. A test binary is
-    /// the opposite: `testkit`'s `WorkspaceBuilder::build` installs a host per
-    /// workspace and one binary builds dozens, plus `Workspace::reopen` builds a
-    /// second engine over the same root — all into the same process-global.
+    /// **Choosing between hosts matters only for tests.** A shipped `heph` runs
+    /// one command per process and constructs exactly one engine, so it installs
+    /// one host. A plugin cdylib also has one, which the plugin SDK installs. A
+    /// test binary installs many into the same process-global list:
+    /// `testkit`'s `WorkspaceBuilder::build` installs one per workspace, and
+    /// `Workspace::reopen` builds a second engine over the same root.
     ///
-    /// That is why the hosts are a list and not a `OnceLock`. With a slot the
-    /// first engine installed wins forever and every later workspace resolves
-    /// against it, which fails as `request '<id>' is no longer live` — the
-    /// actual bug that produced this design. Request ids are process-unique, so
-    /// at most one host answers.
-    ///
-    /// A plugin cdylib never has more than one either: its registry holds a
-    /// single forwarder to the host, which claims every request because the
-    /// routing happens on the far side.
+    /// That is why the hosts are a list and not a `OnceLock`. With a `OnceLock`,
+    /// every later workspace would resolve against the first engine, which does
+    /// not know its runs. Run ids are unique in the process, so at most one host
+    /// answers.
     fn owns(&self, run_id: &str) -> bool;
 
     /// Whether the engine behind this host is still alive.
     ///
-    /// Dead hosts are pruned on the next install. Also for the test harness —
-    /// a process that builds one engine has nothing to accumulate; a test binary
-    /// that builds dozens would otherwise keep every dead one on the list.
+    /// The next install removes dead hosts. This also matters only for tests: a
+    /// test binary that builds dozens of engines would otherwise keep every dead
+    /// one on the list.
     fn alive(&self) -> bool;
 
     /// Rewrite `rewrite` for the runner at `addr`, within the run `run_id`,
-    /// whose target must declare that runner. `tty` is [`registry::RunnerCtx::tty`]: the target runs on a terminal.
+    /// whose target must declare that runner. `tty` is
+    /// [`registry::RunnerCtx::tty`]: the target runs on a terminal.
     ///
-    /// `addr` is the ref as declared; a host fails one that carries a
-    /// `|group`, since a runner is read whole.
+    /// `addr` is the ref as declared. A host fails one that carries a `|group`,
+    /// because a runner is read whole.
     ///
-    /// May start a session (an agent runner holds a live environment), so it is
-    /// async and may be slow on first use for a given runner.
+    /// It may start a session (an agent runner holds a live environment), so it
+    /// is async and can be slow on the first use of a runner.
     async fn prepare(
         &self,
         run_id: &str,
@@ -381,10 +372,11 @@ pub trait RunnerHost: Send + Sync {
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<PrepareOutcome>;
 
-    /// What to start instead of `command`, as it is: [`prepare`](Self::prepare), with `PATH` put
-    /// together by `path`. The `PATH` in `command` starts with `path`'s prefix already.
+    /// The complete command to start instead of `command`: [`prepare`](Self::prepare),
+    /// with `PATH` composed by `path`. The `PATH` in `command` already starts with
+    /// `path`'s prefix.
     ///
-    /// A host that stands for heph's in a plugin has heph do all of it.
+    /// The host that the plugin SDK installs in a plugin has heph do all of it.
     async fn prepare_command(
         &self,
         run_id: &str,
@@ -405,30 +397,19 @@ pub trait RunnerHost: Send + Sync {
 pub struct PrepareOutcome {
     pub rewrite: SpecRewrite,
     /// The runner puts the target in an environment of its own, so the driver's
-    /// fallback `PATH` must not be reinstated here — see [`PathPolicy`].
+    /// fallback `PATH` must not be added here: see [`PathPolicy`].
     ///
-    /// True for an agent runner, whose environment is not visible from this
-    /// process at all: it is the agent's `environ`, and the agent composes the
-    /// final `PATH` from what this side sends it.
+    /// True for an agent runner. Its environment is the agent's `environ`, which
+    /// this process cannot see. The agent composes the final `PATH` from what this
+    /// side sends it.
     pub supplies_environment: bool,
 }
 
-/// The installed hosts, newest last.
+/// The installed hosts for *this* copy of the crate, newest last.
 ///
-/// A list rather than a `OnceLock` slot because a process can hold several
-/// engines: every `WorkspaceBuilder::build` in the test suite makes one, and
-/// `reopen` makes a second over the same root deliberately. With a single slot
-/// the first engine to install would silently answer for all of them, and a
-/// target in the second engine would resolve its runner against the first
-/// engine's request registry — which fails, confusingly, as "request is no
-/// longer live". Routing by request id is what makes many engines behave the
-/// way one does.
-/// The installed hosts for *this* copy of the crate.
-///
-/// A `Vec` rather than a slot **only because of the test harness** — in a
-/// shipped `heph` this holds exactly one host for the process's lifetime. See
-/// [`RunnerHost::owns`] for why a slot does not work, and what broke when it
-/// was one.
+/// It is a list **only for test binaries**, which build several engines in one
+/// process. In a shipped `heph` it holds exactly one host. See
+/// [`RunnerHost::owns`] for what breaks with a single slot.
 static HOSTS: OnceLock<std::sync::Mutex<Vec<Arc<dyn RunnerHost>>>> = OnceLock::new();
 
 fn hosts() -> &'static std::sync::Mutex<Vec<Arc<dyn RunnerHost>>> {
@@ -437,9 +418,9 @@ fn hosts() -> &'static std::sync::Mutex<Vec<Arc<dyn RunnerHost>>> {
 
 /// Install a runner host.
 ///
-/// Called once per engine — once per process in a shipped `heph`, once per
-/// workspace in a test binary — and once per loaded cdylib by the plugin SDK,
-/// since each cdylib links its own copy of this static.
+/// Called once per engine: once per process in a shipped `heph`, once per
+/// workspace in a test binary. The plugin SDK also calls it once in each loaded
+/// cdylib, which links its own copy of this static.
 pub fn install_host(host: Arc<dyn RunnerHost>) {
     let Ok(mut list) = hosts().lock() else {
         tracing::error!("exec-runner host registry poisoned; runner resolution will fail");
@@ -463,17 +444,16 @@ fn host_for(run_id: &str) -> Option<Arc<dyn RunnerHost>> {
 /// Run one `prepare` against the host installed in *this* component, on behalf
 /// of a caller that has none of its own.
 ///
-/// This is the host side of the plugin seam: a cdylib's copy of this crate has
-/// an empty registry (statics are not shared across a dylib boundary), so the
-/// plugin forwards its `prepare` here through the ABI handle it was given at
-/// load time, and the host answers from the registry the engine installed.
+/// This is heph's side of a plugin's `prepare`. A cdylib's copy of this crate does
+/// not have the engine's host, because statics are not shared across a dylib
+/// boundary. So the plugin sends its `prepare` to heph, which answers from the
+/// host that the engine installed.
 ///
-/// Keeping the *whole* `prepare` on this side is deliberate. The alternative —
-/// shipping the resolved `runner.json` to the plugin and letting it run the
-/// registry locally — would give every cdylib its own session pool, so a build
-/// touching two plugins would hold two `devenv shell`s open for one environment
-/// and each would have to tear down its own. The host owns the pool; a plugin
-/// sends a spec and gets a spec.
+/// The *whole* `prepare` runs on this side deliberately. If heph sent the resolved
+/// `runner.json` to the plugin instead, every cdylib would have its own session
+/// pool. A build that uses two plugins would then hold two `devenv shell`s open for
+/// one environment, and each plugin would have to end its own. The host owns the
+/// pool: a plugin sends a spec and gets a spec.
 pub async fn prepare_for_plugin(
     run_id: &str,
     addr: &TargetAddr,
@@ -496,9 +476,9 @@ fn host_of_plugins(run_id: &str, addr: &TargetAddr) -> anyhow::Result<Arc<dyn Ru
     })
 }
 
-/// What a plugin's run starts instead of `command`: [`prepare_for_plugin`], with `PATH` put together
-/// too, so that the plugin adds nothing. `path` is what its driver says of `PATH`; the prefix is in
-/// `command` already.
+/// What a plugin's run starts instead of `command`: [`prepare_for_plugin`], with
+/// `PATH` composed too, so that the plugin adds nothing. `path` is the `PATH` policy
+/// of the plugin's driver. Its prefix is already in `command`.
 pub async fn prepare_command(
     run_id: &str,
     addr: &TargetAddr,
@@ -514,19 +494,18 @@ pub async fn prepare_command(
 
 /// Resolve the runner and rewrite the spec in place.
 ///
-/// A local runner returns immediately, having touched nothing — that is the
-/// default for every target in an unconfigured workspace, so it must stay free.
+/// A local runner changes only `PATH` and returns at once. It is the default for
+/// every target in an unconfigured workspace, so it must stay cheap.
 ///
-/// A non-local runner with no installed host is an **error**, never a fall back
-/// to a local spawn. Falling back would run the target outside the environment
-/// its cache key already claims, which is a silently wrong build — the worst
-/// outcome this system can produce. (`hproc`'s supervisor tracker degrades to a
-/// no-op when uninstalled; that is right for a best-effort reaper and wrong
-/// here.)
+/// A non-local runner with no installed host is an **error**, never a local spawn.
+/// A local spawn would run the target outside the environment that its cache key
+/// stands for, which is a wrong build with no error. (`hproc`'s supervisor tracker
+/// does nothing when it is not installed. That is right for a best-effort reaper
+/// and wrong here.)
 ///
-/// `tty` is whether the target's stdio is a terminal — [`registry::RunnerCtx::tty`].
-/// The caller says, because `spec` cannot: the foreground path spawns outside
-/// `proc_exec` and its `ctty` is a placeholder.
+/// `tty` is whether the target's stdio is a terminal ([`registry::RunnerCtx::tty`]).
+/// The caller says so, because `spec` cannot: the foreground path spawns outside
+/// `proc_exec`, and its `ctty` is a placeholder.
 async fn prepare(
     runner: RunnerRef<'_>,
     spec: &mut proc_exec::Spec,
@@ -535,34 +514,30 @@ async fn prepare(
     ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<()> {
     let Some(addr) = runner.addr else {
-        // Nothing supplies an environment, so the target's own `PATH` is the
-        // whole of it and the driver's fallback stands behind it — the plain
-        // local spawn, unchanged.
+        // No runner provides a `PATH`, so it is the prefix and the target's own,
+        // or the driver's fallback when both are empty.
         let declared = get_env(&spec.env, "PATH");
         compose_path(&mut spec.env, path, declared, true);
         append_path(&mut spec.env, path.suffix.iter().cloned());
         return Ok(());
     };
 
-    // Captured before the runner touches it, so what the *target* declared can
-    // still be told apart from what the runner provides afterwards. Without the
-    // distinction there is no order to compose: a `PATH` in the env on the far
-    // side could equally be either.
+    // Captured before the runner changes it, to tell what the *target* declared
+    // from what the runner provides. A `PATH` in the rewritten env could be
+    // either, and the two have different places in the order.
     let declared = get_env(&spec.env, "PATH");
 
-    // The prefix has to be on the environment the runner *carries*, not only on
-    // the one this process ends up spawning. A runner may move the target's
-    // environment out of band — `oci` turns it into `docker exec -e KEY=VALUE`
-    // arguments and hands back the *client's* environment — and anything
-    // composed after `prepare` then decorates the docker client while the
-    // target inside the container gets neither its declared tools nor heph's
-    // builtins. Silently: the container falls back to the image's own tools, so
-    // the recipe keeps working with a different binary than its cache key names.
+    // The prefix has to be in the environment the runner *carries*, not only in
+    // the one this process spawns. `oci` turns the target's environment into
+    // `docker exec -e KEY=VALUE` arguments and hands back the *client's*
+    // environment. A `PATH` composed only after `prepare` would then change the
+    // docker client's, and the target in the container would not get its declared
+    // tools. Nothing would fail: the target would use the image's own tools, so it
+    // would run another binary than the one its cache key names.
     //
-    // Composing here puts the prefix on the wire the runner already carries.
-    // The composition after `prepare` still runs, and still orders the runner's
-    // own `PATH` behind the prefix for every runner that leaves the environment
-    // in place; `join_path` dedupes, so doing both is idempotent.
+    // The composition after `prepare` still runs. It orders the runner's own
+    // `PATH` behind the prefix, for every runner that leaves the environment in
+    // place. `join_path` drops repeats, so doing both is safe.
     if let Some(carried) = carried_path(path, declared.as_ref()) {
         set_path(&mut spec.env, carried);
     }
@@ -625,17 +600,17 @@ fn finish(path: &PathPolicy, declared: Option<OsString>, outcome: PrepareOutcome
         supplies_environment,
     } = outcome;
 
-    // Whatever the runner put there, minus what was already there — i.e. the
-    // runner's own contribution.
+    // The runner's own `PATH`: a value equal to what the target declared is not
+    // the runner's.
     let provided = get_env(&rewrite.env, "PATH").filter(|now| Some(now) != declared.as_ref());
     compose_path(
         &mut rewrite.env,
         path,
         declared,
-        // An agent runner's environment lives in the agent, not here, so there
-        // is nothing to compose against yet and the fallback must not be
-        // reinstated: it would put the driver's `/usr/bin` ahead of the
-        // environment the target asked to run in. The agent finishes the job.
+        // An agent runner's environment is in the agent, not here, and the agent
+        // composes the final `PATH`. A fallback added here would put the
+        // driver's `/usr/bin` ahead of the environment the target asked to run
+        // in.
         !supplies_environment,
     );
     if let Some(provided) = provided {
@@ -647,14 +622,17 @@ fn finish(path: &PathPolicy, declared: Option<OsString>, outcome: PrepareOutcome
 
 /// Put [`PathPolicy::suffix`] last, behind the environment the target runs in.
 ///
-/// For a runner that left that environment in `spec.env`, it is already here,
-/// so the suffix is appended. For one that supplies its own, it is not: an
-/// agent's `PATH` lives in the agent, and appending here would land the suffix
-/// *ahead* of it once the agent joins the two — heph's `sed` shadowing the one
-/// a devenv pinned. So it travels under [`agent::PATH_SUFFIX_ENV`] and the
-/// agent appends it after its own `PATH`. A runner that carried the
-/// environment out of band (`oci`) has already taken its copy and never sees
-/// this, which is the intended outcome — see [`PathPolicy::suffix`].
+/// When the runner left that environment in `spec.env`, the suffix is appended to
+/// its `PATH` here.
+///
+/// When the runner supplies its own environment, that `PATH` is not here: an
+/// agent's is in the agent. A suffix appended here would come *ahead* of it once
+/// the agent joins the two, and heph's `sed` would shadow the one a devenv pinned.
+/// So the suffix is sent as [`agent::PATH_SUFFIX_ENV`], and the agent appends it
+/// after its own `PATH`.
+///
+/// A runner that carries the environment elsewhere (`oci`) has already taken its
+/// copy and never sees the suffix. That is intended: see [`PathPolicy::suffix`].
 fn finish_suffix(
     env: &mut Vec<(OsString, OsString)>,
     path: &PathPolicy,
@@ -684,9 +662,9 @@ fn compose_path(
         None if use_fallback => path.fallback.clone(),
         None => None,
     };
-    // A `None` says nothing about PATH: leave whatever is there (a runner may
-    // have just set it) rather than inserting an empty one, which would make
-    // every `execvp` in the target fail with a confusing ENOENT.
+    // On `None`, leave the `PATH` that is there: a runner may have just set it. An
+    // empty one would make every `execvp` in the target fail with a confusing
+    // ENOENT.
     if let Some(p) = composed {
         set_path(env, p);
     }
@@ -695,9 +673,9 @@ fn compose_path(
 /// The `PATH` handed to the runner: the target's prefix ahead of what it
 /// declared.
 ///
-/// Separate from the composition that follows `prepare` because a runner may
-/// carry the environment out of band, and then this is the only copy the target
-/// ever sees. See [`PathPolicy`].
+/// It is separate from the composition that follows `prepare`. A runner may carry
+/// the environment elsewhere, and then this is the only copy the target ever sees.
+/// See [`PathPolicy`].
 fn carried_path(path: &PathPolicy, declared: Option<&OsString>) -> Option<OsString> {
     join_path(path.prefix.iter().cloned().chain(declared.cloned()))
 }
@@ -739,11 +717,9 @@ pub async fn output_with_path(
     let named = runner.addr.map(ToString::to_string);
     let tty = spec.ctty;
     prepare(runner, &mut spec, path, tty, ctoken).await?;
-    // Name what was *actually* executed when a runner changed it. Under a wrap
-    // runner the program is the prefix head, not the caller's — so a bare
-    // `No such file or directory` sends the reader looking for the wrong binary.
-    // The exec driver already does this by hand for its own spawn; every other
-    // caller of this function gets it here instead of not at all.
+    // The error names what was *actually* executed. Under a wrap runner that is
+    // the first word of the runner's prefix, not the caller's program, so a bare
+    // `No such file or directory` would point the reader at the wrong binary.
     let program = spec.program.clone();
     proc_exec::output(spec, ctoken)
         .await
@@ -757,14 +733,12 @@ pub async fn output_with_path(
 
 /// Streaming spawn under `runner`, returning a real [`proc_exec::Handle`].
 ///
-/// The runner equivalent of [`proc_exec::spawn`]. The returned handle is the
-/// same type the caller would have got from a direct spawn, so every existing
-/// drain/wait/cancel path applies unchanged.
+/// The runner equivalent of [`proc_exec::spawn`]. The handle has the same type as
+/// that of a direct spawn, so every drain/wait/cancel path applies unchanged.
 ///
-/// Returns the spawn's `io::Error` untouched inside the `anyhow` chain, so a
-/// caller that inspects [`std::io::ErrorKind::NotFound`] to render a
-/// "not on PATH" diagnostic still can — see [`spawn_io`] for the variant that
-/// keeps the error typed.
+/// The spawn's `io::Error` stays untouched inside the `anyhow` chain, so a caller
+/// can still look for [`std::io::ErrorKind::NotFound`] to render a "not on PATH"
+/// diagnostic. [`spawn_io`] is the variant that keeps the error typed.
 pub async fn spawn(
     runner: RunnerRef<'_>,
     spec: proc_exec::Spec,
@@ -777,13 +751,15 @@ pub async fn spawn(
 /// Like [`spawn`], but the spawn failure stays a [`std::io::Error`] so the
 /// caller can branch on its `kind()`.
 ///
-/// Two error channels, deliberately: resolving the runner can fail (a missing
-/// runner target, an unreachable session) and that is an `anyhow` error the
-/// caller has nothing useful to add to; the `execve` itself failing is the
-/// caller's to describe, because only it knows what PATH it configured and what
-/// the program was for. The rewritten spec travels back with the error so the
-/// diagnostic names the program that was *actually* spawned rather than the one
-/// the caller asked for — under a runner those differ.
+/// There are two error channels, deliberately. Resolving the runner can fail (a
+/// missing runner target, an unreachable session). That is an `anyhow` error, to
+/// which the caller has nothing useful to add. When the `execve` itself fails, the
+/// caller describes it, because only the caller knows what PATH it configured and
+/// what the program was for.
+///
+/// [`SpawnedAs`] comes back with the error, so the diagnostic can name the program
+/// that was *actually* spawned. Under a runner that is not the one the caller asked
+/// for.
 pub async fn spawn_io(
     runner: RunnerRef<'_>,
     spec: proc_exec::Spec,
@@ -792,19 +768,18 @@ pub async fn spawn_io(
     spawn_io_with_path(runner, spec, &PathPolicy::default(), ctoken).await
 }
 
-/// [`spawn_io`], with the caller's `PATH` composition — see [`PathPolicy`].
+/// [`spawn_io`], with the caller's `PATH` composition: see [`PathPolicy`].
 ///
-/// The exec driver is the caller that needs it: it is the one that knows which
-/// `PATH` entries are the target's declared tools and which are only its own
-/// sandbox default.
+/// The exec driver needs it, because it knows which `PATH` entries are the target's
+/// declared tools and which ones heph supplies.
 pub async fn spawn_io_with_path(
     runner: RunnerRef<'_>,
     mut spec: proc_exec::Spec,
     path: &PathPolicy,
     ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<(std::io::Result<proc_exec::Handle>, SpawnedAs)> {
-    // `ctty` is set exactly when stdin is a PTY slave the target will own — a
-    // build target's `--shell`, on the driver's own PTY.
+    // `ctty` is set exactly when stdin is a PTY slave the target will own: a build
+    // target's `--shell`, on the driver's own PTY.
     let tty = spec.ctty;
     prepare(runner, &mut spec, path, tty, ctoken).await?;
     let spawned_as = SpawnedAs {
@@ -878,8 +853,8 @@ mod tests {
         }
     }
 
-    /// The order the whole feature rests on: the target's tools, then what the
-    /// target declared, then the environment it runs in.
+    /// The order is the target's tools, then what the target declared, then the
+    /// environment it runs in.
     #[test]
     fn the_targets_tools_lead_and_what_it_declared_follows() {
         let mut env = vec![(os("PATH"), os("/declared"))];
@@ -892,8 +867,8 @@ mod tests {
         assert_eq!(path_of(&env).as_deref(), Some("/tools:/declared"));
     }
 
-    /// The driver's sandbox `PATH` is a fallback, not a contribution: it applies
-    /// when nothing else produced one, and never ahead of what did.
+    /// The driver's sandbox `PATH` is only a fallback: it applies when nothing else
+    /// produced one.
     #[test]
     fn the_fallback_applies_only_when_nothing_else_did() {
         let mut env = vec![];
@@ -914,9 +889,9 @@ mod tests {
         );
     }
 
-    /// A runner that supplies an environment gets no fallback: reinstating
-    /// `/usr/bin` here would arrive ahead of the environment the target asked to
-    /// run in, and a host-installed tool would quietly shadow the runner's.
+    /// A runner that supplies an environment gets no fallback. A `/usr/bin` added
+    /// here would come ahead of the environment the target asked to run in, and a
+    /// tool of the host would shadow the runner's.
     #[test]
     fn a_runner_that_supplies_an_environment_gets_no_fallback() {
         let mut env = vec![];
@@ -924,10 +899,9 @@ mod tests {
         assert_eq!(path_of(&env), None);
     }
 
-    /// The regression the local branch nearly shipped: composing from the
-    /// policy alone would have replaced a target's whole `PATH` with its tool
-    /// dir, dropping the driver's sandbox `PATH` on every target that declares
-    /// a tool and no runner.
+    /// A local spawn composes from the policy and the `PATH` already in the env.
+    /// From the policy alone, a target that declares a tool and no runner would get
+    /// its tool dir as its whole `PATH`, and lose the `PATH` it already had.
     #[tokio::test]
     async fn a_local_spawn_keeps_the_path_it_already_had_behind_its_tools() {
         let mut spec = spec("/bin/true");
@@ -943,17 +917,14 @@ mod tests {
         );
     }
 
-    /// A runner may carry the target's environment **out of band**: `oci` turns
-    /// it into `docker exec -e KEY=VALUE` arguments and hands back the *docker
-    /// client's* environment. So the prefix — the target's declared tools, and
-    /// heph's builtin utilities — has to be on the environment handed *to* the
-    /// runner, because for such a runner that is the only copy the target ever
-    /// sees.
+    /// The prefix (the target's declared tools) has to be in the environment handed
+    /// *to* the runner. `oci` turns that environment into `docker exec -e KEY=VALUE`
+    /// arguments and hands back the *docker client's*, so it is the only copy the
+    /// target ever sees.
     ///
-    /// Composing only after `prepare` decorated the docker client instead, and
-    /// the target inside the container got neither. Silently: the container
-    /// falls back to the image's own tools, so the recipe keeps working with a
-    /// different binary than its cache key names.
+    /// With a prefix added only after `prepare`, the target in the container would
+    /// not get its tools. Nothing would fail: it would use the image's own tools,
+    /// and run another binary than the one its cache key names.
     #[test]
     fn the_path_handed_to_a_runner_leads_with_the_targets_prefix() {
         let carried = carried_path(
@@ -969,10 +940,9 @@ mod tests {
         );
     }
 
-    /// The suffix is for tools *heph* supplies rather than the target: they fill
-    /// a gap the environment leaves and never shadow what it deliberately
-    /// ships. So it composes behind everything — the target's tools lead, what
-    /// the target declared follows, then the environment, then these.
+    /// The suffix is for tools that *heph* supplies rather than the target. They
+    /// must never shadow what the environment ships, so they come last: after the
+    /// target's tools, what the target declared, and the environment.
     #[tokio::test]
     async fn what_heph_supplies_composes_behind_the_environment() {
         let mut spec = spec("/bin/true");
@@ -988,10 +958,10 @@ mod tests {
         );
     }
 
-    /// For a runner whose environment lives elsewhere, the suffix cannot be
-    /// placed behind that environment from here — this process never sees it.
-    /// Appending it to `PATH` put heph's builtins *ahead* of an agent's own
-    /// `PATH`, so it travels separately and the agent puts it last.
+    /// This process never sees the environment of a runner that supplies its own,
+    /// so it cannot put the suffix behind it. Appended to `PATH` here, heph's
+    /// builtins would come *ahead* of an agent's own `PATH`. So the suffix is sent
+    /// separately, and the agent puts it last.
     #[test]
     fn a_runner_that_supplies_an_environment_gets_the_suffix_separately() {
         let policy = policy_with_suffix(&["/sandbox/bin"], &["/heph/coreutils/bin"]);
@@ -1013,13 +983,12 @@ mod tests {
         assert_eq!(get_env(&env, agent::PATH_SUFFIX_ENV), None);
     }
 
-    /// The suffix is not part of what a runner carries. Those entries are host
-    /// paths, and the whole point of naming a runner is that the filesystem may
-    /// not be this one — a container would get a directory of symlinks into a
-    /// binary built for the wrong platform.
+    /// The suffix is not part of what a runner carries. Its entries are host paths,
+    /// and a runner may use another filesystem. A container would get a directory
+    /// of symlinks to a binary built for the wrong platform.
     ///
-    /// The prefix still is carried: it is the target's own, on paths the runner
-    /// is responsible for making visible.
+    /// The prefix is carried: those are the target's own tools, on paths that the
+    /// runner must make visible.
     #[test]
     fn what_heph_supplies_is_not_carried_to_a_runner() {
         let carried = carried_path(
@@ -1034,8 +1003,8 @@ mod tests {
     }
 
     /// The fallback is the driver's sandbox `PATH`, and it is not part of what a
-    /// runner carries: reinstating it out of band would put `/usr/bin` inside
-    /// the environment the target asked to run in.
+    /// runner carries. It would put the host's `/usr/bin` in the environment the
+    /// target asked to run in.
     #[test]
     fn nothing_is_carried_to_a_runner_when_there_is_no_prefix_and_no_declaration() {
         assert_eq!(carried_path(&policy(&[], Some("/usr/bin")), None), None);
@@ -1059,8 +1028,8 @@ mod tests {
     }
 
     /// The rewritable half must carry the fields a runner changes and leave the
-    /// descriptors and process-group flags behind — those are the caller's
-    /// contract with the supervisor, not the runner's to touch.
+    /// descriptors and process-group flags behind. Those are the caller's contract
+    /// with the supervisor, and a runner must not change them.
     #[test]
     fn split_and_apply_round_trips_the_rewritable_half() {
         let mut s = spec("/bin/echo");
@@ -1080,8 +1049,8 @@ mod tests {
         assert!(s.setsid);
     }
 
-    /// Non-UTF-8 argv and env survive a rewrite. Legal on every supported
-    /// target, and lossy conversion at the seam would corrupt it invisibly.
+    /// Non-UTF-8 argv and env survive a rewrite. They are legal on every supported
+    /// target, and a lossy conversion would corrupt them without an error.
     #[test]
     fn rewritable_half_preserves_non_utf8_bytes() {
         use std::os::unix::ffi::OsStringExt;
@@ -1095,14 +1064,12 @@ mod tests {
         assert_eq!(half.env, vec![(OsString::from("K"), raw)]);
     }
 
-    /// A non-local runner with no installed host must fail loudly. Falling back
-    /// to a local spawn would run the target outside the environment its cache
-    /// key claims.
+    /// A non-local runner with no installed host must be an error. A local spawn
+    /// would run the target outside the environment that its cache key stands for.
     #[tokio::test]
     async fn non_local_runner_without_host_is_an_error() {
-        // This test owns the process-global only in the sense that it never
-        // installs one; `install_host` is never called anywhere in this crate's
-        // suite, so the slot stays empty.
+        // No unit test of this crate calls `install_host`, so the process-global
+        // list stays empty.
         let a = addr();
         let ctoken = StdCancellationToken::new();
         let err = output(RunnerRef::target("req", &a), spec("/bin/true"), &ctoken)
@@ -1113,8 +1080,9 @@ mod tests {
         assert!(msg.contains("//tools:runner"), "{msg}");
     }
 
-    /// heph puts a plugin's `PATH` together with no policy of the plugin's, from one that has the
-    /// target's tools already. It comes to what heph's own driver gets with those tools as its prefix.
+    /// heph composes a plugin's `PATH` without a policy from the plugin, from a `PATH`
+    /// that already has the target's tools. The result is the `PATH` that heph's own
+    /// driver gets with those tools as its prefix.
     #[test]
     fn a_plugins_path_is_that_of_hephs_own_driver() {
         for (tools, own, runners, wanted) in [
@@ -1173,9 +1141,9 @@ mod tests {
         }
     }
 
-    /// A prepared runner dispatches through the registry it carries: it
-    /// needs no installed host (none is, in this suite) and no request, and
-    /// its rewrite reaches the child.
+    /// A prepared runner dispatches through the registry it carries, and its rewrite
+    /// reaches the child. It needs no request and no installed host: none is
+    /// installed in these tests.
     #[tokio::test]
     async fn a_prepared_runner_dispatches_through_its_registry() {
         let cfg = config::RunnerConfig::parse(

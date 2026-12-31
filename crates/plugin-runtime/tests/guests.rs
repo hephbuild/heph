@@ -1,7 +1,7 @@
-//! Guests of a host that is linked into this process and goes through the protocol: when they end, what
-//! they hear of what heph holds back, and a host that breaks the protocol.
+//! Tests the guests of a host that is linked into this process and goes through the protocol: when they
+//! end, which features heph holds back from them, and a host that breaks the protocol.
 //!
-//! A binary of its own: a plugin that is linked in shares heph's statics.
+//! This is a separate test binary, because a plugin that is linked in shares heph's statics.
 
 use hcore::events::BuildEvent;
 use hcore::htvalue::signature::{FnSignature, ParamType};
@@ -29,10 +29,10 @@ use tokio::runtime::Handle;
 
 const LONG: Duration = Duration::from_secs(30);
 
-/// What of the test's plugins has ended, in order, each as `<test> <what>`.
+/// The parts of the tests' plugins that have ended, in order, each as `<test> <what>`.
 static ENDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Says so when it goes.
+/// Adds its text to [`ENDED`] when it is dropped.
 struct Ends(String);
 
 impl Drop for Ends {
@@ -59,7 +59,7 @@ async fn until_ended(test: &str, count: usize) -> Vec<String> {
     ended(test)
 }
 
-/// Its guests have the functions `a` and `b`, which never answer. It has the test's name.
+/// A host whose guests have the functions `a` and `b`, which never answer. It holds the test's name.
 struct Here(String);
 
 impl Adapter for Here {
@@ -109,9 +109,10 @@ impl Exported for Hosting {
     const SOFTWARE: &'static str = "hosting 1.2.3";
 }
 
-/// The one file of a plugin. It goes with heph's root for the plugin, which goes as the plugin's
-/// connection is closed or its host ends the reference. That is heph's order. The `Drop`s of an author
-/// run on threads of their own, so they have none.
+/// The one file of a plugin. It is dropped with heph's root object for the plugin, which is dropped when
+/// the plugin's connection is closed or when its host ends the reference. So its drop shows the order in
+/// which heph ends plugins. The `Drop`s of a plugin author's types show no order, because they run on
+/// threads of their own.
 struct Code(#[expect(dead_code, reason = "it says when it goes")] Ends);
 
 impl HostAssets for Code {
@@ -152,7 +153,8 @@ fn entries() -> Vec<HostedEntry> {
     vec![HostedEntry { kind, path }]
 }
 
-/// The host, what else heph has of its plugin, and a guest of it. The plugin is named after the test.
+/// The host, the rest of what heph has of its plugin, and a guest of the host. The plugin is named after
+/// the test.
 fn started(test: &str, home: &Path) -> (RemoteHost, Loaded, Loaded) {
     let own = linked::<Library<Hosting>>(&load(test, test, home), Handle::current());
     let mut own = own.expect("the host's plugin");
@@ -178,7 +180,7 @@ fn orders(count: usize) -> Vec<Vec<usize>> {
     all.collect()
 }
 
-/// I5: whatever heph lets go of first, the host goes after everything of its guest.
+/// In whatever order heph drops its parts, the host ends after its guest.
 #[tokio::test(flavor = "multi_thread")]
 async fn guests_end_before_their_host() {
     let home = tempfile::tempdir().expect("a home");
@@ -213,8 +215,8 @@ fn roots(ended: &[String]) -> Vec<&str> {
     ended.filter(|it| it.starts_with("root")).collect()
 }
 
-/// The engine is dropped while a call of the guest hangs: neither the guest nor the host goes before the
-/// call is given up, and then the guest is first.
+/// The engine is dropped while a call to the guest hangs. Neither the guest nor the host ends before the
+/// call is given up. Then the guest ends first.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hung_call_holds_the_guest_and_its_host() {
     let home = tempfile::tempdir().expect("a home");
@@ -227,19 +229,19 @@ async fn a_hung_call_holds_the_guest_and_its_host() {
     });
     assert_eq!(until_ended("hung", 1).await, ["called"]);
     drop((host, own, guest));
-    // The other function is nobody's any more, and the one that is called is.
+    // Nothing holds the function `b` any more. The call still holds `a`.
     assert_eq!(until_ended("hung", 2).await, ["called", "b"]);
     assert!(!call.is_finished());
     call.abort();
     let all = until_ended("hung", 6).await;
     assert_eq!(roots(&all), ["root of guest", "root of hung"]);
-    // heph doesn't wait for the call to stop, and the function outlives it.
+    // heph does not wait for the call to stop. The function still outlives the call.
     let at = |what: &str| all.iter().position(|it| it == what).expect(what);
     assert!(at("call") < at("a"), "{all:?}");
 }
 
-/// What `HEPH_PROTOCOL_WITHOUT` holds back from the host's plugin is held back from its guests, although
-/// host and guest would have it.
+/// A feature that `HEPH_PROTOCOL_WITHOUT` holds back from the host's plugin is also held back from its
+/// guests, although both the host and the guest have it.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_heph_holds_back_is_held_back_from_guests() {
     let instantiated = |without: Option<&str>| {
@@ -303,8 +305,8 @@ fn init(home: &Path) -> PluginInit {
     }
 }
 
-/// A host by hand, since the SDK breaks no rule: what is wrong with its answer is the name of the plugin
-/// that it is asked about.
+/// A host written without the SDK, because the SDK breaks no rule. The name of the plugin that it is
+/// asked about selects what is wrong with its answer.
 struct Silent;
 
 impl host::Host for Silent {
@@ -341,8 +343,8 @@ impl host::Host for Silent {
     }
 }
 
-/// A guest by hand: the side of `older` was built without functions, and that of `first` with protocol
-/// number 1 only.
+/// A guest written without the SDK. `older` acts as if it was built without functions, and `first` as if
+/// it was built with protocol number 1 only.
 fn connected(request: &pb::OpenRequest, heph: Remote) -> anyhow::Result<(pb::OpenReply, Refs)> {
     let mut own = plugin_hello("guest 1", &[])?;
     if request.plugin.as_deref() == Some("first") {
@@ -389,7 +391,8 @@ impl hook::Hook for Hears {
     }
 }
 
-/// The plugin that has it, and the guests of [`connected`]: `older` has nothing, `first` a hook.
+/// The plugin that provides the host [`Silent`]. It is also the guests of [`connected`]: `older` has no
+/// component, and `first` has a hook.
 struct ByHand;
 
 impl plugin::Plugin for ByHand {
@@ -473,7 +476,7 @@ impl link::Plugin for ByHand {
     }
 }
 
-/// The host is to blame, not the plugin that asks for it.
+/// The error blames the host, not the plugin that asks for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_requires_without_an_answer_blames_the_host() {
     let home = tempfile::tempdir().expect("a home");
@@ -500,7 +503,7 @@ fn by_hand(name: &str, home: &Path) -> anyhow::Result<(RemoteHost, Loaded)> {
     own.map(|mut own| (own.hosts.remove(0), own))
 }
 
-/// Whoever closes the engine lets go of the rest of the plugin, and may keep the host.
+/// When the engine is closed, the rest of the plugin is dropped, but something may still hold the host.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_does_not_keep_its_plugins_processes() {
     let home = tempfile::tempdir().expect("a home");
@@ -515,7 +518,7 @@ async fn a_host_does_not_keep_its_plugins_processes() {
     assert_eq!(format!("{why:#}"), says);
 }
 
-/// The host's plugin is refused for not saying `what`.
+/// The error that refuses the host's plugin because the host did not say `what`.
 fn broken(what: &str, why: &str) -> String {
     format!(
         "plugin \"by_hand\" is not a usable heph plugin: its host \"silent\" did not say {what}: \
@@ -524,7 +527,7 @@ fn broken(what: &str, why: &str) -> String {
     )
 }
 
-/// Nor is a guest to blame for an answer of its host's that is none.
+/// The error does not blame a guest when its host gives an unusable answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_without_a_root_blames_the_host() {
     let home = tempfile::tempdir().expect("a home");
@@ -549,8 +552,8 @@ async fn an_open_without_a_root_blames_the_host() {
     }
 }
 
-/// A guest lacks a kind that its manifest lists. Where the host makes the guests' components, a newer guest
-/// would not help.
+/// A guest lacks a kind that its manifest lists. If the host makes the guests' components, a newer guest
+/// would not help, so the error asks for a newer host.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_adapters_guest_asks_for_a_newer_host() {
     let home = tempfile::tempdir().expect("a home");
@@ -581,7 +584,8 @@ async fn an_adapters_guest_asks_for_a_newer_host() {
     }
 }
 
-/// Its host is at the newest number, and it hears of a failed run's log what number 1 has: no id.
+/// The host speaks the newest protocol number and the guest speaks number 1. The guest is told of a
+/// failed run's log only what number 1 has, so without the id.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_adapters_guest_of_number_1_hears_what_that_has() {
     let home = tempfile::tempdir().expect("a home");
@@ -611,7 +615,7 @@ async fn an_adapters_guest_of_number_1_hears_what_that_has() {
     assert_eq!(*TOLD.lock().expect("the logs"), [log]);
 }
 
-/// Nobody could name it.
+/// No manifest could name such a host.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_without_a_name_refuses_its_plugin() {
     let home = tempfile::tempdir().expect("a home");

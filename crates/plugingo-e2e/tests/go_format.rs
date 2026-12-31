@@ -1,8 +1,7 @@
 //! `go_format` (`//pkg:format`) and `go_format_check` (`//pkg:format-check`)
-//! when the formatter fails: the fixer is an `in_place` target, so the files it
-//! formatted before failing are written back while the target stays red (D12
-//! of the failure-outputs spec); the checker declares no outputs and never
-//! writes.
+//! when the formatter fails. The fixer is an `in_place` target, so heph writes
+//! back the files that it formatted before it failed, and the target still
+//! fails. The checker declares no outputs and never writes.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -19,8 +18,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-/// Unformatted, and sorted before the broken file: formatted before the
-/// formatter dies.
+/// Unformatted. Its file sorts before the broken one, so the formatter formats
+/// it before it fails.
 const UNFORMATTED: &str = "package lib\n\nfunc  A()  int {return 1}\n";
 const FORMATTED: &str = "package lib\n\nfunc A() int { return 1 }\n";
 /// Sorted last, and not Go: `heph-govet -format` fails on it with exit 2.
@@ -47,8 +46,8 @@ async fn resolve_failing(
     Ok((error, rs.take_failures()))
 }
 
-/// Pin `path`'s mtime well in the past, so a rewrite of it cannot go unseen
-/// within the filesystem's timestamp granularity.
+/// Sets the mtime of `path` far in the past. Otherwise the timestamp granularity
+/// of the filesystem could hide a rewrite.
 fn age(path: &Path) -> anyhow::Result<SystemTime> {
     let then = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
     std::fs::File::options()
@@ -58,9 +57,9 @@ fn age(path: &Path) -> anyhow::Result<SystemTime> {
     Ok(std::fs::metadata(path)?.modified()?)
 }
 
-/// A formatter that fails part-way still writes back what it formatted
-/// before failing (D12): `a.go` is formatted, the target is red, and
-/// `lib.go`, already formatted, is not rewritten, so its mtime is kept.
+/// When the formatter fails part-way, heph still writes back what it formatted
+/// before that. `a.go` is formatted and the target fails. `lib.go` is already
+/// formatted, so it is not rewritten and keeps its mtime.
 #[tokio::test]
 async fn failure_writes_back_formatted_siblings() -> anyhow::Result<()> {
     require_go!();
@@ -107,8 +106,8 @@ const MAIN_UNGROUPED: &str = "package main\n\nimport (\n\t\"example.com/with_dep
     \t\"github.com/third/party\"\n\t\"example.com/with_dep/lib/sub\"\n\t\"fmt\"\n)\n\n\
     func main() {\n\tfmt.Println(lib.Greet(\"world\"), party.X, sub.Y)\n}\n";
 /// gci's sections: standard, then default (the third party), then
-/// localmodule (both of the module's imports). Had gci not known the module,
-/// all three non-std imports would share the default section.
+/// localmodule (both of the module's imports). If gci does not know the module,
+/// all three non-std imports share the default section.
 const MAIN_GROUPED: &str = "package main\n\nimport (\n\t\"fmt\"\n\n\t\"github.com/third/party\"\n\n\
     \t\"example.com/with_dep/lib\"\n\t\"example.com/with_dep/lib/sub\"\n)\n\n\
     func main() {\n\tfmt.Println(lib.Greet(\"world\"), party.X, sub.Y)\n}\n";
@@ -131,11 +130,11 @@ async fn resolve_ok(ws: &htestkit::Workspace, addr: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// The module's `formatters:` run golangci-lint's formatters (spec D7/D19):
-/// gci puts the module's own imports in the `localmodule` section, apart from
-/// a third-party one in `default`, which needs the def's module path to reach
-/// gci (the sandbox holds no go.mod and no `go`), and
-/// golines splits a line over `max-len`. The check reports the file first.
+/// The module's `formatters:` setting runs golangci-lint's formatters. gci puts
+/// the module's own imports in the `localmodule` section, apart from a
+/// third-party one in `default`. For that, gci must get the module path from the
+/// def, because the sandbox holds no go.mod and no `go`. golines splits a line
+/// over `max-len`. Before the fix, the check reports the file.
 #[tokio::test]
 async fn format_runs_gci_and_golines_from_the_config() -> anyhow::Result<()> {
     require_go!();
@@ -165,8 +164,8 @@ async fn format_runs_gci_and_golines_from_the_config() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The checker is unaffected: it reports the unformatted file and writes
-/// nothing, on failure as on success.
+/// The checker reports the unformatted file and writes nothing, even though it
+/// fails.
 #[tokio::test]
 async fn check_never_writes() -> anyhow::Result<()> {
     require_go!();

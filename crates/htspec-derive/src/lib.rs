@@ -155,12 +155,10 @@ struct FieldCodegen {
     /// Whether any field is a `Deferred<…>`, which is what makes the whole
     /// driver accept `${read://…}` references.
     ///
-    /// Derived from the field types rather than declared, because "one field
-    /// type changes and nothing else" is the claim the whole design rests on. A
-    /// separate `#[spec(accepts_deferred)]` would be a second thing to remember,
-    /// and forgetting it fails the way this feature exists to stop: the host
-    /// refuses the reference and the author is told their driver does not take
-    /// one, when it plainly does.
+    /// Derived from the field types, so that a driver changes one field type and
+    /// nothing else. An author could forget a separate
+    /// `#[spec(accepts_deferred)]`. The host would then refuse the reference and
+    /// say that the driver does not take one, although it does.
     any_deferred: bool,
     /// The config key of every field, in declared order. Distinct: a struct
     /// that maps two fields to one key fails to compile.
@@ -169,18 +167,19 @@ struct FieldCodegen {
 
 /// Whether `ty` is a `Deferred<…>`, or a container of one.
 ///
-/// Structural rather than a scan of the type's token text. A substring match
-/// answers `true` for `DeferredPolicy` and for a module path that merely contains
-/// the word, and a driver that advertises `accepts_deferred` it does not have
-/// stops the host refusing references for it — which is the mixed-version gate
-/// switched off by a name.
+/// This reads the structure of the type, not its token text. A substring match
+/// would also accept `DeferredPolicy`, or a module path that contains the word.
+/// The driver would then report `accepts_deferred` without support for it, and
+/// the host would no longer refuse references that the driver cannot handle.
 ///
-/// The remaining limit is honest and fails safe: a type alias
-/// (`type Role = Deferred<String>`) is invisible here, so the driver
-/// under-reports `false` and the host refuses a reference it could have handled,
-/// naming the driver. So is a `Deferred` nested inside another `#[derive(Spec)]`
-/// struct — which is why the credential driver, whose references live three
-/// levels inside a `sources` list, writes its schema by hand.
+/// Two cases are not seen here. The driver then reports `false`, and the host
+/// refuses a reference that the driver could handle, with an error that names
+/// the driver:
+///
+/// * a type alias (`type Role = Deferred<String>`);
+/// * a `Deferred` nested inside another `#[derive(Spec)]` struct. This is why
+///   the credential driver writes its schema by hand: its references are three
+///   levels inside a `sources` list.
 fn mentions_deferred(ty: &syn::Type) -> bool {
     let syn::Type::Path(p) = ty else { return false };
     let Some(last) = p.path.segments.last() else {
@@ -289,10 +288,10 @@ fn field_codegen(
 }
 
 /// The field parse statements of `Spec` / `SpecStruct`, then the unknown-key
-/// guard: each field reads its key in place from `__m` and counts a hit, so
-/// the config has an unknown key exactly when it holds more keys than were
-/// hit. Only then are the keys checked against the known ones, so a valid
-/// config costs one lookup per field and no map of its own.
+/// guard. Each field reads its key in place from `__m` and counts a hit, so
+/// the config has an unknown key exactly when it holds more keys than hits.
+/// Only then are the keys checked against the known ones, so a valid config
+/// costs one lookup per field and no map of its own.
 fn parse_body(cg: &FieldCodegen) -> proc_macro2::TokenStream {
     let parse_stmts = &cg.parse_stmts;
     let keys = &cg.keys;
@@ -364,8 +363,8 @@ fn expand_spec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     } = cg;
 
     Ok(quote! {
-        // A trait impl rather than an inherent const: one no caller reads is not
-        // dead code, and a struct that never names its keys pays nothing.
+        // A trait impl rather than an inherent const: the compiler does not
+        // report it as dead code when no caller reads it.
         impl crate::htspec::SpecFields for #name {
             const KEYS: &'static [&'static str] = &[ #(#keys),* ];
 
@@ -380,11 +379,10 @@ fn expand_spec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             ///
             /// Borrows the config: every field is decoded through
             /// `FromSpecValue::from_spec_value(&Value)`, so nothing is ever moved
-            /// out of the map. Taking it by value only forced each driver's
-            /// `parse` to deep-clone the `Arc<TargetSpec>`'s config first — for a
-            /// `go_compile` target that map holds one entry per transitive lib, so
-            /// the clone alone was ~5 allocations per dependency edge, discarded
-            /// as soon as `from` returned.
+            /// out of the map. Taking the map by value would force each driver's
+            /// `parse` to deep-clone the config of the `Arc<TargetSpec>`. For a
+            /// `go_compile` target, whose map holds one entry per transitive lib,
+            /// that clone costs about 5 allocations per dependency edge.
             pub fn from(
                 __config: &::std::collections::HashMap<::std::string::String, crate::htvalue::Value>,
             ) -> ::anyhow::Result<Self> {
@@ -505,8 +503,8 @@ fn expand_spec_enum(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream>
         valid_names.push(key);
     }
 
-    // An empty set would schema as an empty union, a field no value can
-    // satisfy: a type that only says the enum is broken.
+    // The schema of an empty set would be an empty union, which no value can
+    // satisfy.
     if valid_names.is_empty() {
         return Err(syn::Error::new_spanned(
             name,

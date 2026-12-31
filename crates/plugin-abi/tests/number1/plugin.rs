@@ -157,16 +157,16 @@ struct Targets {
 impl provider::Provider for Targets {
     type Abilities = ();
 
-    /// By the target's name:
-    /// - `needs-dep` is found once heph has taken note of its dependency,
-    /// - `waits` tells heph that it has begun, and then waits until it is cancelled,
-    /// - `fails` fails,
-    /// - `exits`, `stops` and `blames` fail with an error that has a type: a process, a cancel that a
-    ///   memoizer shares, and a diagnostic,
-    /// - `asks` fails with what it found in heph's own errors,
-    /// - `result` and `asset` fail with the path that heph gave for one of those, `asset` with the
-    ///   refusal where there is none to ask for,
-    /// - any other is not there.
+    /// The answer depends on the target's name:
+    /// - `needs-dep` is found, after it reported a dependency to heph.
+    /// - `waits` tells heph that it has begun, and then waits until it is cancelled.
+    /// - `fails` fails with plain texts.
+    /// - `exits`, `stops` and `blames` fail with a typed error: a process that failed, a cancellation
+    ///   that a memoizer shares, and a diagnostic.
+    /// - `asks` fails with a text that says what it found in heph's own errors.
+    /// - `result` and `asset` fail with the path that heph gave for an artifact or an asset. `asset`
+    ///   fails with the refusal if the connection cannot carry assets.
+    /// - Any other target is not found.
     async fn get(
         &self,
         request: pb::GetRequest,
@@ -262,8 +262,8 @@ impl provider::Provider for Targets {
     }
 }
 
-/// Leaves heph's `start`, inside which this side may not call. A real plugin goes to a thread of its
-/// own instead.
+/// Returns to heph's `start` once, because a plugin may not call heph inside it. A real plugin moves
+/// to a thread of its own instead.
 async fn polled_again() {
     let mut first = true;
     poll_fn(|cx| {

@@ -1,5 +1,5 @@
-//! What the tests with a real plugin library share: the library cargo built, its manifest, and the
-//! process that a plugin starts.
+//! Shared by the tests with a real plugin library: the library that cargo built, its manifest, and
+//! the process that a plugin starts.
 
 use engine::engine::Engine;
 use engine::engine::config_yaml::{PluginIdentifier, PluginSpec};
@@ -10,8 +10,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// A supervisor that takes everything and does nothing: every process that ends
-/// here is ended by the engine.
+/// A supervisor that accepts everything and does nothing, so only the engine can
+/// end a process in these tests.
 #[derive(Debug)]
 struct Taking;
 
@@ -31,7 +31,7 @@ impl process_supervisor::SupervisorSink for Taking {
 pub struct Process(pub UnixStream);
 
 impl Process {
-    /// Whether it lives: it answers, however late a signal lands.
+    /// Whether the process is alive and answers.
     pub fn answers(&mut self) -> bool {
         let mut answer = [0; 4];
         self.0.write_all(b"ping").is_ok()
@@ -39,7 +39,7 @@ impl Process {
             && answer == *b"ping"
     }
 
-    /// Waits for its end, which only a signal brings: its input is open.
+    /// Waits until the process ends. Its input stays open, so only a signal ends it.
     pub fn assert_ended(&mut self) {
         let read = self.0.read(&mut [0]).expect("the process was not ended");
         assert_eq!(read, 0);
@@ -49,14 +49,14 @@ impl Process {
 /// A socket's two ends: the test's, and a descriptor for the plugin to own.
 pub fn socket() -> (UnixStream, i32) {
     let (ours, theirs) = UnixStream::pair().expect("socket pair");
-    // Only for a process that is wrongly left alone: a failure, not a hang.
+    // A process that is wrongly left running then fails the test instead of hanging it.
     ours.set_read_timeout(Some(Duration::from_secs(60)))
         .expect("read timeout");
     (ours, theirs.into_raw_fd())
 }
 
-/// A copy of the library that cargo built of the example `library`, so that no other test shares its
-/// statics, and the manifest of a plugin in it.
+/// A copy of the library that cargo built from the example `library`, in a directory that also holds
+/// the manifests of its plugins. It is a copy so that no other test shares its statics.
 pub struct Plugin {
     pub dir: hcore::fsutil::TempDir,
     pub library: String,
@@ -73,7 +73,7 @@ impl Plugin {
         Self { dir, library }
     }
 
-    /// Loads it into `engine` as the plugin `name`, which has components of `kinds`.
+    /// Loads the library into `engine` as the plugin `name`, which has components of `kinds`.
     pub fn register(
         &self,
         engine: &mut Engine,
@@ -84,7 +84,8 @@ impl Plugin {
         engine.register_plugins(&[self.named(name, kinds, options)?])
     }
 
-    /// The same as a workspace's configuration has it. An engine takes all of its plugins at once.
+    /// The plugin `name` as a workspace's configuration names it, with its manifest written. An engine
+    /// takes all of its plugins at once, so a test with several collects them first.
     pub fn named(
         &self,
         name: &str,
@@ -100,8 +101,8 @@ impl Plugin {
             "aarch64" => "arm64",
             arch => arch,
         };
-        // What it says itself. A library that does not is refused by the test
-        // that loads it, whatever is written here.
+        // The library says what it requires. One that does not say is refused
+        // when a test loads it, whatever is written here.
         let says = hplugin_runtime::load::required(&self.dir.path().join(&self.library));
         let requires = match says {
             Ok(requires) => requires.to_json(),
@@ -134,8 +135,9 @@ impl Plugin {
     }
 }
 
-/// What cargo built of the example, in `target/<profile>/examples/`. How far
-/// above this test that is depends on cargo's version.
+/// The library that cargo built from the example, in
+/// `target/<profile>/examples/`. How many directories above this test binary
+/// that is depends on cargo's version.
 fn built(library: &str) -> PathBuf {
     let name = format!(
         "examples/{}{library}{}",

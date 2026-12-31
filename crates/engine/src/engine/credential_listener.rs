@@ -1,64 +1,75 @@
 //! A credential presenter's HTTP listener ([`PresenterDecl::listener`]).
 //!
-//! Some tools take a credential from nothing but an HTTP endpoint they are
-//! pointed at. A presenter that declares a listener gets one per credential
-//! it presents: the host binds it, hands its address to the presenter's
-//! `present` (which renders the variables that point the tool at it), hands
-//! each request to the presenter's `admit` to judge, with no material, and
-//! only an admitted one to its `serve`, with the current material. The
-//! presenter owns the protocol; the host knows nothing of it.
+//! Some tools take a credential only from an HTTP endpoint. A presenter that
+//! declares a listener gets one for each credential it presents:
+//!
+//! - The host binds it and gives its address to the presenter's `present`,
+//!   which renders the variables that point the tool at it.
+//! - The host gives each request to the presenter's `admit`, without the
+//!   material.
+//! - The host gives an admitted request to its `serve`, with the current
+//!   material.
+//!
+//! The presenter owns the protocol; the host knows nothing of it.
 //!
 //! # Lifetime
 //!
-//! One listener per credential presented through it, per consumer run, owned
-//! by the run's [`CredentialTeardown`] beside the helper socket: when the
-//! run's frame lets go (the run exited, was cancelled, or was abandoned on a
-//! timeout) the listener is marked closed at once, so no request is answered
-//! from then on (one already being written excepted), and the accept task
-//! and every connection, idle or mid-request, are aborted at the runtime's
+//! Each consumer run has one listener per credential presented through one.
+//! The run's [`CredentialTeardown`] owns it, beside the helper socket. The
+//! run's frame ends when the run exits, is cancelled, or is abandoned on a
+//! timeout. The listener is then marked closed at once: no request is answered
+//! after that, except one whose answer is already being written. The runtime
+//! aborts the accept task and every connection, idle or mid-request, at its
 //! next poll of them, which releases the port. Nothing is written to disk.
 //!
 //! # Who may ask
 //!
 //! Anyone on this machine who can reach `127.0.0.1`, while the run lasts.
 //! Unlike the helper socket, a TCP port carries no peer uid to check, and the
-//! tools this serves send no token the host could hand them. The port is
-//! picked by the kernel per run; what a presenter requires of a request (the
-//! listener's secret in a header or a form, say) is its own, and it says so
-//! in `admit`, before the host fetches anything: a request it refuses is
-//! answered with its refusal at once, starts no refresh of the credential,
-//! and so holds a connection slot only as long as reading it took. An
-//! `admit` that fails is a 500, with nothing fetched either.
+//! tools this serves send no token the host could hand them. The kernel picks
+//! the port for each run.
 //!
-//! What the host requires of every request, for every presenter: its `Host`
-//! is exactly the bound `127.0.0.1:<port>`. A web page that rebinds its own
-//! name to 127.0.0.1 is same-origin with itself, so a header a presenter
+//! Each presenter decides what it requires of a request, for example the
+//! listener's secret in a header or a form. It decides in `admit`, before the
+//! host fetches anything. A refused request is answered at once and starts no
+//! refresh of the credential, so it holds a connection slot only as long as
+//! reading it took. An `admit` that fails is a 500, with nothing fetched
+//! either.
+//!
+//! The host requires one thing of every request, for every presenter: its
+//! `Host` is exactly the bound `127.0.0.1:<port>`. A web page that rebinds its
+//! own name to 127.0.0.1 is same-origin with itself, so a header a presenter
 //! requires does not stop it; the `Host` it must send does. It is refused
 //! before any material is fetched.
 //!
 //! # Limits
 //!
-//! [`MAX_CONNECTIONS`] connections at once; a connection beyond them waits in
-//! the kernel's backlog until one ends. A connection must send its request's
-//! headers within [`HEADER_TIMEOUT`], and, to a presenter that reads bodies,
-//! its body within [`BODY_TIMEOUT`] after them; it is closed after one answer
-//! (no keep-alive). So a client holds a slot for at most the two timeouts
-//! together (one that sends its headers and then trickles a body), plus the
-//! time its answer takes, which for a request `admit` refused includes no
-//! fetch of the material. A body is at most [`LISTENER_BODY_MAX_BYTES`]: one
-//! announced larger is refused before any of it is read, one that turns out
-//! larger as soon as it passes the cap. A local process can still deny the
-//! run its token by holding every slot.
+//! At most [`MAX_CONNECTIONS`] connections are served at once. A connection
+//! beyond them waits in the kernel's backlog until one ends. A connection must
+//! send its request's headers within [`HEADER_TIMEOUT`]. If the presenter
+//! reads bodies, the body must follow within [`BODY_TIMEOUT`]. The connection
+//! is closed after one answer (no keep-alive).
+//!
+//! So a client holds a slot for at most the two timeouts together, plus the
+//! time its answer takes. For a request that `admit` refused, that time
+//! includes no fetch of the material. A local process can still deny the run
+//! its token by holding every slot.
+//!
+//! A body is at most [`LISTENER_BODY_MAX_BYTES`]. One announced larger is
+//! refused before any of it is read. One that turns out larger is refused as
+//! soon as it passes the cap.
 //!
 //! # What it answers with
 //!
 //! For an admitted request, the material is the run's live hold on the
-//! credential, exactly as the helper socket reads it: valid material is
-//! served as held, lapsed material is refreshed from the source the host
-//! chose, one refresh at a time per credential. A failed refresh reaches the presenter as `material_error`, so
-//! its answer can say why. A client that closes its side while a refresh runs
-//! does not cancel it (`half_close`): its answer is computed, the refreshed
-//! material adopted, and only the write to the gone client fails.
+//! credential, exactly as the helper socket reads it. Valid material is served
+//! as held. Lapsed material is refreshed from the source the host chose, one
+//! refresh at a time per credential. A failed refresh reaches the presenter as
+//! `material_error`, so its answer can say why.
+//!
+//! A client that closes its side while a refresh runs does not cancel it
+//! (`half_close`). Its answer is computed, the refreshed material is adopted,
+//! and only the write to the closed client fails.
 //!
 //! [`PresenterDecl::listener`]: hplugin::credential::PresenterDecl::listener
 //! [`CredentialTeardown`]: crate::engine::credential::CredentialTeardown
@@ -105,9 +116,9 @@ impl Limits {
     };
 }
 
-/// One credential's presentation went through two presenters that each serve
-/// a listener: a presentation has at most one, so the second is refused
-/// rather than silently replacing the first.
+/// One credential's presentation names two presenters that each serve a
+/// listener. A presentation has at most one, so the second is refused:
+/// otherwise it would silently replace the first.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "credential {addr} is presented through two presenters that each serve a listener \
@@ -322,7 +333,8 @@ async fn accept(
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             Err(e) => {
-                // Out of descriptors, most likely: back off rather than spin.
+                // Most likely out of descriptors. Without the sleep, this loop
+                // would spin.
                 tracing::debug!(error = %e, "credential listener: accept failed");
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
@@ -341,9 +353,9 @@ async fn accept(
             let conn = hyper::server::conn::http1::Builder::new()
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(limits.header_timeout)
-                // A client that gives up and closes while its answer waits on
-                // a refresh must not cancel the refresh: the next one would
-                // start it again, and give up again (a livelock after a wake).
+                // A client that closes while its answer waits on a refresh must
+                // not cancel the refresh. Otherwise the next client would start
+                // it again and close again, and no refresh would ever finish.
                 .half_close(true)
                 // One answer per connection: an idle client holds no slot.
                 .keep_alive(false)
@@ -449,7 +461,7 @@ async fn answer_inner(
             },
         )
         .await;
-    // Nor is the answer, which holds the material, sent once it ended.
+    // The answer holds the material, so it is not sent once the run ended.
     if entry.is_closed() {
         return ended(entry);
     }
@@ -467,9 +479,9 @@ fn presenter_failed(entry: &Entry, e: &anyhow::Error) -> hyper::Response<Full<By
     ))
 }
 
-/// The host a request names, when it is not the listener's own address: a
-/// `Host` header, or an absolute request target's authority, naming anything
-/// else, or no `Host` at all.
+/// The host a request names, when it is not the listener's own address. The
+/// name comes from the `Host` header or from the authority of an absolute
+/// request target. A request without a `Host` also counts as foreign.
 fn foreign_host(req: &hyper::http::request::Parts, entry: &Entry) -> Option<String> {
     let header = req.headers.get(hyper::header::HOST);
     let named = match header {

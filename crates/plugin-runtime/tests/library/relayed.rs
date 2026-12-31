@@ -1,5 +1,5 @@
-//! The same library as a guest: a relay out of another library, `fixture/passes.rs`, passes on what heph
-//! and it say to each other.
+//! The same library as a guest. A relay from another library, `fixture/passes.rs`, passes on the messages
+//! between heph and the guest.
 
 use super::*;
 use hmodel::plugin_path::PluginPath;
@@ -13,23 +13,23 @@ use std::cell::RefCell;
 use std::sync::LazyLock;
 use tokio::runtime::{Runtime, RuntimeFlavor};
 
-/// The tests' own `load` has every plugin on a relay where this is set.
+/// When this variable is set, the tests' own `load` runs every plugin on a relay.
 const RELAYED: &str = "HEPH_LIBRARY_RELAYED";
 
-/// Whether [`load`] is what a plugin is loaded with now.
+/// Whether plugins are loaded with [`load`] at this moment.
 pub(super) fn is_on() -> bool {
     std::env::var_os(RELAYED).is_some() || GIVEN.with_borrow(Option::is_some)
 }
 
 thread_local! {
-    /// The host that [`through`] has, and what it is told of each plugin.
+    /// The host that [`through`] sets, and the `requires` that it is told for each plugin.
     static GIVEN: RefCell<Option<(Arc<RemoteHost>, Json)>> = const { RefCell::new(None) };
     /// What [`features::saying`] has said to the library on this thread. The relay connects to its
-    /// guests on another, and says it there.
+    /// guests on another thread, and says it there.
     pub(super) static SAYS: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-/// The plugin's files, with its library as one more, which its host reads.
+/// The plugin's files, plus its library as one more file, which its host reads.
 struct WithLibrary(PathBuf, Option<Arc<dyn HostAssets>>);
 
 const LIBRARY: &str = "the_library";
@@ -118,7 +118,8 @@ pub(super) fn load(library: &Path, given: &Load, runtime: Handle) -> anyhow::Res
     if runtime.runtime_flavor() != RuntimeFlavor::CurrentThread {
         return loads(runtime);
     }
-    // heph reads a guest's files on it, while this thread, its only one, waits for them.
+    // heph reads a guest's files on the runtime. `runtime` has only this thread, which waits for them, so
+    // the load needs another runtime.
     static ANOTHER: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().expect("a runtime"));
     std::thread::scope(|scope| {
         let loaded = scope.spawn(|| loads(ANOTHER.handle().clone())).join();
@@ -126,7 +127,7 @@ pub(super) fn load(library: &Path, given: &Load, runtime: Handle) -> anyhow::Res
     })
 }
 
-/// The tests that say nothing of a guest, by the start of their names, and why.
+/// The tests that prove nothing about a guest: the start of their names, and the reason.
 const NOT_RELAYED: &[(&str, &str)] = &[
     ("relayed::", "they have relays anyway"),
     ("guests::", "they have relays anyway"),
@@ -145,10 +146,10 @@ const NOT_RELAYED: &[(&str, &str)] = &[
     ),
 ];
 
-/// The tests of this binary once more, with every plugin that they load on the relay. In one process of
-/// their own, as `cargo test` runs them, and not again in one each.
+/// Runs the tests of this binary once more, with every plugin that they load on the relay. They all run in
+/// one new process, as `cargo test` runs them, and not in one process each.
 ///
-/// One of them by itself: `HEPH_LIBRARY_RELAYED=1 cargo test -p plugin-runtime --test library <name>`.
+/// To run one of them alone: `HEPH_LIBRARY_RELAYED=1 cargo test -p plugin-runtime --test library <name>`.
 #[test]
 fn a_relayed_plugin_does_what_a_loaded_one_does() {
     let exe = std::env::current_exe().expect("this binary");
@@ -159,7 +160,7 @@ fn a_relayed_plugin_does_what_a_loaded_one_does() {
         names.map(ToOwned::to_owned).collect()
     };
     let mut all = list(&[]);
-    // Another test runs those.
+    // Ignored tests are left out: another test runs those.
     let ignored = list(&["--ignored"]);
     all.retain(|test| !ignored.contains(test));
     for (name, _) in NOT_RELAYED {
@@ -180,7 +181,7 @@ fn a_relayed_plugin_does_what_a_loaded_one_does() {
     let said = String::from_utf8_lossy(&ran.stdout);
     let errors = String::from_utf8_lossy(&ran.stderr);
     assert!(ran.status.success(), "{said}\n{errors}");
-    // One that nobody ran would pass too.
+    // Checks the count, because a run that skipped a test also exits with success.
     let passed = format!(" {} passed; 0 failed;", all.len() - skipped.len());
     assert!(said.contains(&passed), "not{passed} {said}");
     println!("{passed} {} not relayed", skipped.len());

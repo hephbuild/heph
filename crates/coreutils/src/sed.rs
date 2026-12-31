@@ -1,25 +1,22 @@
 //! `sed`, over the `regex` crate.
 //!
-//! The divergence this removes is the sharpest in the set: GNU's `-i` takes an
-//! optional suffix and BSD's requires one, so `sed -i 's/a/b/' f` edits the file
-//! on Linux and eats the next argument as a filename on macOS. `-E` versus `-r`,
-//! and the `a`/`i`/`c` commands needing a backslash-newline on BSD, are close
-//! behind.
+//! GNU and BSD `sed` differ in ways that break scripts. The suffix of `-i` is
+//! optional in GNU and required in BSD. So `sed -i 's/a/b/' f` edits the file on
+//! Linux, but on macOS it takes the script as the suffix. They also differ on
+//! `-E` and `-r`, and BSD needs a backslash and a newline after the `a`, `i` and
+//! `c` commands.
 //!
-//! ## What this is not
+//! ## Limits
 //!
-//! No embeddable POSIX sed exists in Rust, so this is written here — and the
-//! engine underneath is the `regex` crate, which has **no backreferences and no
-//! lookaround, by design**. That is a real gap, and the rule for it is: *reject
-//! loudly, never approximate*. An unsupported construct is an error naming the
-//! construct, never a silently different match. A wrong `sed` that keeps going
-//! is far worse than one that stops.
+//! No POSIX sed that heph could embed exists in Rust, so this one is written
+//! here. It uses the `regex` crate, which has **no backreferences and no
+//! lookaround, by design**. An unsupported construct is an error that names it,
+//! never a silently different match.
 //!
-//! Basic regular expressions *are* supported, by translating them to the
-//! extended syntax the engine speaks — `\(` becomes `(`, a bare `+` becomes
-//! `\+`, and so on. Without that, the single most common idiom in real scripts
-//! (`s/\(a\)\(b\)/\2\1/`) would not compile, and "reject loudly" would mean
-//! rejecting almost everything.
+//! Basic regular expressions *are* supported. They are translated to the
+//! extended syntax that the `regex` crate reads: `\(` becomes `(`, a bare `+`
+//! becomes `\+`, and so on. Real scripts depend on them, for example
+//! `s/\(a\)\(b\)/\2\1/`.
 
 use regex::Regex;
 use std::ffi::OsString;
@@ -34,9 +31,8 @@ const ERROR: i32 = 1;
 /// Translate a POSIX basic regular expression into the extended syntax.
 ///
 /// In a BRE the *escaped* forms are the special ones and the bare characters
-/// are literal, which is exactly backwards from ERE. Everything inside a
-/// bracket expression is passed through untouched, since its contents follow
-/// neither set of rules.
+/// are literal. In an ERE it is the opposite. The content of a bracket
+/// expression follows neither set of rules, so it is passed through unchanged.
 fn bre_to_ere(pattern: &str) -> anyhow::Result<String> {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
@@ -250,9 +246,9 @@ impl<'a> Parser<'a> {
     }
 
     fn read_text(&mut self) -> String {
-        // `a text` (GNU) and `a\` + newline (BSD/POSIX) both reach here; the
-        // leading backslash and blanks are skipped either way, so a script
-        // written for either host does the same thing.
+        // `a text` (GNU) and `a\` + newline (BSD/POSIX) both reach here. The
+        // leading backslash and blanks are skipped in both, so a script written
+        // for either one does the same thing.
         while matches!(self.src.peek(), Some(' ' | '\t' | '\\' | '\n')) {
             self.src.next();
         }
@@ -460,9 +456,8 @@ fn selected(cmd: &Command, line: &str, lineno: u64, last_line: bool) -> bool {
                 }
                 true
             } else if hit(start) {
-                // A single-line range (`/x/,/x/`) closes on a later line, which
-                // is GNU's behaviour: the end address is looked for *after* the
-                // start, never on the same line.
+                // The end address is looked for *after* the start, never on the
+                // same line. So `/x/,/x/` closes on a later line, as in GNU sed.
                 cmd.in_range.set(true);
                 true
             } else {
@@ -522,12 +517,11 @@ fn parse_args(argv: &[OsString]) -> anyhow::Result<Options> {
                 'E' | 'r' => o.extended = true,
                 's' => {}
                 'i' => {
-                    // The headline divergence: GNU takes an *optional* attached
-                    // suffix, BSD requires a separate one. Taking only the
-                    // attached form means `sed -i 's/a/b/' f` works, and
-                    // `sed -i '' 's/a/b/' f` (the BSD spelling) leaves `''` as
-                    // the script — which is why that form is rejected below
-                    // rather than silently doing nothing.
+                    // GNU takes an *optional* attached suffix, and BSD requires a
+                    // separate one. Only the attached form is taken here, so
+                    // `sed -i 's/a/b/' f` works. The BSD form,
+                    // `sed -i '' 's/a/b/' f`, would take `''` as the script and
+                    // silently do nothing, so it is rejected below.
                     let rest: String = chars.by_ref().collect();
                     o.in_place = Some(rest);
                 }
@@ -710,9 +704,9 @@ pub fn main(argv: Vec<OsString>) -> i32 {
                     let backup = PathBuf::from(format!("{}{suffix}", path.display()));
                     std::fs::copy(path, backup)?;
                 }
-                // Written through a temporary in the same directory and renamed:
-                // a truncate-then-write loses the file if anything fails halfway,
-                // and this is editing someone's source.
+                // Written to a temporary file in the same directory, then renamed.
+                // Writing over the file in place would lose it if the write
+                // fails halfway.
                 let dir = path.parent().unwrap_or(std::path::Path::new("."));
                 let tmp = tempfile_in(dir)?;
                 std::fs::write(&tmp, &buf)?;
@@ -759,11 +753,10 @@ mod tests {
         parts.iter().map(OsString::from).collect()
     }
 
-    // ---- BRE translation, the thing most scripts depend on ----
+    // ---- BRE translation ----
 
     #[test]
     fn bre_groups_translate_to_ere() {
-        // `s/\(a\)\(b\)/\2\1/` is the single most common idiom in real scripts.
         assert_eq!(run(r"s/\(a\)\(b\)/\2\1/", "ab\n"), "ba\n");
     }
 
@@ -788,8 +781,8 @@ mod tests {
 
     #[test]
     fn backreferences_in_a_pattern_are_refused_by_name() {
-        // The documented gap. Silently matching something else would be worse
-        // than failing.
+        // The `regex` crate has no backreferences. The pattern must fail, not
+        // silently match something else.
         let err = bre_to_ere(r"\(a\)\1").expect_err("must refuse");
         let msg = format!("{err:#}");
         assert!(msg.contains("backreference"), "{msg}");
@@ -832,7 +825,6 @@ mod tests {
 
     #[test]
     fn an_alternate_delimiter_avoids_escaping_slashes() {
-        // `s|/usr|/opt|` is why delimiters are configurable at all.
         assert_eq!(run("s|/usr|/opt|", "/usr/bin\n"), "/opt/bin\n");
     }
 
@@ -867,7 +859,6 @@ mod tests {
 
     #[test]
     fn quiet_plus_p_prints_only_what_was_selected() {
-        // `sed -n '/x/p'` is grep-by-another-name and extremely common.
         assert_eq!(run_opts("/b/p", "a\nb\nc\n", true, false), "b\n");
     }
 
@@ -896,8 +887,8 @@ mod tests {
 
     #[test]
     fn bsd_style_a_backslash_is_accepted() {
-        // BSD needs `a\` + newline; GNU takes `a text`. Both must work, since
-        // the point is that one script runs on both hosts.
+        // BSD needs `a\` + newline, and GNU takes `a text`. Both must work, so
+        // that a script written for either one runs.
         assert_eq!(run("1a\\\ntext", "x\n"), "x\ntext\n");
     }
 
@@ -927,7 +918,7 @@ mod tests {
     #[test]
     fn the_bsd_spelling_of_i_is_refused_with_the_fix() {
         // `sed -i '' 's/a/b/' f` would otherwise take `''` as the script and
-        // silently do nothing — the exact failure this applet exists to remove.
+        // silently do nothing.
         let err = parse_args(&argv(&["sed", "-i", "", "s/a/b/", "f"])).expect_err("must refuse");
         let msg = format!("{err:#}");
         assert!(msg.contains("BSD"), "{msg}");

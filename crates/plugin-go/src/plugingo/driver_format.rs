@@ -1,17 +1,18 @@
-//! `go_format` / `go_format_check` — per-package Go formatting.
+//! `go_format` / `go_format_check`: per-package Go formatting.
 //!
-//! Formatting is a whole-file rewrite (gofmt/gofumpt/goimports), not go/analysis,
-//! but it reuses the same hermetic `heph-govet` binary in its `-format` mode so
-//! there is no second expensive tool build. Two targets, mirroring lint:
+//! Formatting is a whole-file rewrite (gofmt/gofumpt/goimports), not go/analysis.
+//! It still uses the hermetic `heph-govet` binary, in its `-format` mode, so
+//! there is no second expensive tool build. There are two targets, as for lint:
 //!
-//!   - `format` (`go_format`) — the fixer: rewrites the sources and declares them
-//!     `codegen=in_place`, so the engine writes them back over the tracked files;
-//!   - `format-check` (`go_format_check`) — runs `-format -check`, failing the
-//!     build when any file is not formatted (it writes nothing).
+//!   - `format` (`go_format`) is the fixer. It rewrites the sources and declares
+//!     them `codegen=in_place`, so the engine writes them back over the tracked
+//!     files.
+//!   - `format-check` (`go_format_check`) runs `-format -check`. It fails the
+//!     build when any file is not formatted, and writes nothing.
 //!
-//! Which formatters run + their settings come from the workspace `.golangci.yml`
-//! (`formatters:` block), passed via `HEPH_GOVET_GOLANGCI_CONFIG` exactly like
-//! the lint config. Absent → gofmt.
+//! The `formatters:` block of the workspace `.golangci.yml` names the formatters
+//! and their settings. The file is passed via `HEPH_GOVET_GOLANGCI_CONFIG`, like
+//! the lint config. Without it, gofmt runs.
 
 use crate::plugingo::tool_log::{ProcessGroup, ToolLog, echo_failure, run_captured};
 use anyhow::Context;
@@ -42,8 +43,8 @@ const GOVET_TOOL_GROUP: &str = "govet_tool";
 /// Bump to invalidate cached format results when the cfg/tool contract changes
 /// in a way the tool's own input hash does not already capture.
 ///
-/// 2: golangci-lint's formatters (spec D7), keyed on the module path and
-/// `run.go` (D19).
+/// Version 2 runs golangci-lint's formatters, and keys on the module path and
+/// `run.go`.
 const GO_FORMAT_FORMAT_VERSION: u32 = 2;
 
 /// The output group the fix driver declares its rewritten sources under.
@@ -65,9 +66,9 @@ pub fn format_sources_pattern(pkg: &str) -> String {
 /// The fix driver's `in_place` output: the same files as
 /// [`format_sources_pattern`], spelled in the output-glob dialect the
 /// collector compiles (`escape_glob_literal`). The engine maps it back to an
-/// fs glob with `pluginfs::output_fs_addr`, which lands on
-/// [`format_sources_addr`] exactly — that is how the in-place guard pairs the
-/// output with the input it read.
+/// fs glob with `pluginfs::output_fs_addr`. The result must be exactly
+/// [`format_sources_addr`], because the in-place guard pairs the output with
+/// the input by that address.
 fn format_output_pattern(pkg: &str) -> String {
     if pkg.is_empty() {
         return "*.go".to_string();
@@ -117,9 +118,10 @@ fn arg_file(pkg_dir: &std::path::Path, files: &[String]) -> anyhow::Result<OsStr
     Ok(arg)
 }
 
-/// What a run makes of `heph-govet -format`'s exit. Rewriting prints only
-/// diagnostics, so on success both streams are log; a failure is
-/// [`ToolLog::failed`]'s (both streams, and the own `log.txt` on an older host).
+/// Turns the exit of `heph-govet -format` into the run's result. Rewriting
+/// prints only diagnostics, so on success both streams go to the log.
+/// [`ToolLog::failed`] handles a failure: it logs both streams, and writes the
+/// target's own `log.txt` on an older host.
 async fn format_outcome(
     log: &mut ToolLog<'_>,
     output: &std::process::Output,
@@ -134,10 +136,10 @@ async fn format_outcome(
     Ok(())
 }
 
-/// What a run makes of `heph-govet -format -check`'s exit. Exit 0 or 1 is an
-/// answer: stderr is log, and exit 1's stdout — the files that need
-/// formatting — is the check's answer, named in the message and never the log.
-/// Any other exit is the tool failing, [`ToolLog::failed`]'s.
+/// Turns the exit of `heph-govet -format -check` into the run's result. Exit 0
+/// or 1 is an answer, and stderr goes to the log. On exit 1, stdout lists the
+/// files that need formatting: it goes in the error message, never in the log.
+/// On any other exit the tool failed, and [`ToolLog::failed`] handles it.
 async fn check_outcome(log: &mut ToolLog<'_>, output: &std::process::Output) -> anyhow::Result<()> {
     if matches!(output.status.code(), Some(0 | 1)) {
         log.write(output, Streams::STDERR).await;
@@ -167,22 +169,23 @@ async fn check_outcome(log: &mut ToolLog<'_>, output: &std::process::Output) -> 
 /// Shared config for both format drivers.
 #[derive(Spec)]
 struct GoFormatSpec {
-    /// Dependencies, grouped by name → target addresses. The default (`""`) group
-    /// is the package `.go` sources (one fs glob, see [`format_sources_addr`]);
-    /// `govet_tool` the binary; `config` the optional `.golangci.yml`.
+    /// Dependencies: the target addresses of each named group. The default
+    /// (`""`) group is the package `.go` sources (one fs glob, see
+    /// [`format_sources_addr`]). `govet_tool` is the binary, and `config` is the
+    /// optional `.golangci.yml`.
     deps: HashMap<String, Vec<String>>,
-    /// The package's module path: gci's `localmodule` section (heph-govet's
-    /// `-heph-module`). Empty leaves gci to golangci-lint's own lookup, which
-    /// finds no module in the sandbox.
+    /// The package's module path, for gci's `localmodule` section (heph-govet's
+    /// `-heph-module`). When it is empty, gci uses golangci-lint's own lookup,
+    /// which finds no module in the sandbox.
     module_path: String,
-    /// golangci-lint's `run.go` default: go.mod's `toolchain`, else `go` plus
-    /// its `go` directive (heph-govet's `-heph-run-go`), gofumpt's language
-    /// version. Empty is golangci-lint's fallback.
+    /// golangci-lint's `run.go` default, which gofumpt uses as its language
+    /// version (heph-govet's `-heph-run-go`). It is go.mod's `toolchain`, else
+    /// `go` plus its `go` directive. Empty means golangci-lint's fallback.
     run_go: String,
     /// Exec runner this tool runs under: a target address producing a
     /// `runner.json`, so the tool runs inside a described environment (a devenv
     /// shell, a container) instead of on the bare host. Absent, or the literal
-    /// `"local"`, spawns here as before. A hashed dependency, so changing the
+    /// `"local"`, spawns on the host. It is a hashed dependency, so changing the
     /// environment re-keys this target.
     runner: String,
     /// What the target reserves from the resource pools while it runs, e.g.
@@ -199,9 +202,9 @@ struct GoFormatDef {
     /// `-heph-run-go`; empty passes no flag.
     #[serde(default)]
     run_go: String,
-    /// Exec runner for `gofmt`. Deliberately absent from `Hash` — see
-    /// `plugingo::runner`: it reaches the cache key through the hashout of the
-    /// input `parse` emits, exactly as a `hash_dep` does.
+    /// Exec runner for `heph-govet`. Deliberately absent from `Hash`: it reaches
+    /// the cache key through the hashout of the input `parse` emits, as a
+    /// `hash_dep` does. See `plugingo::runner`.
     runner: Option<hplugin::driver::TargetAddr>,
     /// Deliberately absent from `Hash`: see [`DepGroups`].
     #[serde(default)]
@@ -217,19 +220,19 @@ impl Hash for GoFormatDef {
     }
 }
 
-/// Parse the shared inputs (sources + tool + config) into engine inputs. The
-/// `config` group is unhashed-annotation-free (it is hashed like the rest so a
-/// config edit re-formats), the tool is staged read-only.
+/// Parse the shared inputs (sources, tool and config) into engine inputs. The
+/// `config` group is hashed like the rest, so a config edit formats again. The
+/// tool is staged read-only.
 ///
 /// Every group is a set: each source is formatted on its own.
 fn parse_inputs(
     spec: &GoFormatSpec,
     pkg: &hmodel::htpkg::PkgBuf,
 ) -> anyhow::Result<(Vec<Input>, DepGroups)> {
-    // Read-only (one shared tool) *and* per-file: whole-tree read-only staging
-    // symlinks the subtree in and lists only its root directory, which
-    // `single_staged_path` would then hand to exec (a directory → EACCES).
-    // Per-file staging hardlinks each file and lists it, so we exec the binary.
+    // The tool is shared, so it is staged read-only. It is also staged per file,
+    // which hardlinks and lists each file, so the listed path is the binary.
+    // Whole-tree read-only staging symlinks the subtree and lists only its root
+    // directory, and running a directory fails with EACCES.
     dep_inputs(&spec.deps, pkg, &[], |group, _| {
         if group == GOVET_TOOL_GROUP {
             DepShape::staged(&[
@@ -324,10 +327,10 @@ impl ManagedDriver for GoFormatDriver {
         )?;
         inputs.extend(runner_input);
 
-        // The fixer's rewritten sources, written back in place: the same glob
-        // the `""` group stages, so the output covers exactly what was staged
-        // (generated files are never staged, so never collected or written back)
-        // and the engine's in-place guard pairs it with that input by addr. The
+        // The fixer's rewritten sources are written back in place. The output is
+        // the same glob the `""` group stages, so it covers exactly what was
+        // staged: a generated file is never staged, collected or written back.
+        // The engine's in-place guard pairs it with that input by address. The
         // check gate writes nothing.
         let outputs = if self.check {
             vec![]
@@ -445,7 +448,8 @@ pub struct FormatParams<'a> {
     pub addr: Addr,
     /// `build` addr of the `heph-govet` binary (host factors).
     pub govet_addr: &'a Addr,
-    /// `.golangci.yml` addr → `config` dep group. `None` → gofmt default.
+    /// The address of `.golangci.yml`, for the `config` dep group. `None` means
+    /// the gofmt default.
     pub config_addr: Option<&'a Addr>,
     /// The package's module path (gci's `localmodule`).
     pub module_path: &'a str,
@@ -490,9 +494,9 @@ pub fn build_format_spec(p: FormatParams) -> TargetSpec {
         addr: p.addr,
         driver: listed::DRIVER_FORMAT.to_string(),
         config,
-        // The plain `format` target is the FIXER (it rewrites sources), so it owns
-        // the plain labels — `go-format` + `format` — plus `fix`. Checking without
-        // rewriting is `format-check`.
+        // The plain `format` target is the fixer: it rewrites sources. So it has
+        // the plain labels `go-format` and `format`, and also `fix`. The
+        // `format-check` target checks without rewriting.
         labels: listed::owned(listed::FORMAT),
         transitive: Default::default(),
         approval: Default::default(),
@@ -500,7 +504,8 @@ pub fn build_format_spec(p: FormatParams) -> TargetSpec {
     }
 }
 
-/// Build the `format` (`go_format_check`) gate spec: fails on unformatted files.
+/// Build the `format-check` (`go_format_check`) gate spec: fails on unformatted
+/// files.
 pub fn build_format_check_spec(p: FormatParams) -> TargetSpec {
     let config = base_config(&p);
     TargetSpec {
@@ -556,9 +561,9 @@ mod tests {
         (log, out, err)
     }
 
-    /// `-format -check` exit 1: the file list is the check's answer — in the
-    /// error, never in the log — and stderr is logged. Exit 2 is the tool
-    /// failing: both streams are logged, and under `log_capture` the error
+    /// On exit 1 of `-format -check`, the file list is the check's answer: it is
+    /// in the error, never in the log, and stderr is logged. On exit 2 the tool
+    /// failed: both streams are logged, and under `log_capture` the error
     /// carries no log path.
     #[tokio::test]
     async fn check_keeps_the_file_list_out_of_the_log() {
@@ -607,8 +612,8 @@ mod tests {
         assert_eq!(err.text(), "warn\n");
     }
 
-    /// On an older host nothing is logged of a success or of exit 1, and a
-    /// failed tool writes the target's own `log.txt` and returns it.
+    /// On an older host, a success or an exit 1 logs nothing. A failed tool
+    /// writes the target's own `log.txt` and returns it.
     #[tokio::test]
     async fn an_older_host_keeps_its_own_log_of_a_failure_only() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -646,9 +651,9 @@ mod tests {
         }
     }
 
-    /// D19: a format target stages its sources, heph-govet and the config,
-    /// and no toolchain; the module path and `run.go` reach the def, and its
-    /// hash, as values.
+    /// A format target stages its sources, heph-govet and the config, and no
+    /// toolchain. The module path and `run.go` reach the def, and its hash, as
+    /// values.
     #[tokio::test]
     async fn format_stages_no_toolchain_and_keys_on_the_module() {
         let cfg = Addr::new(
@@ -772,15 +777,14 @@ mod tests {
     }
 
     /// The def hash is part of every `format` / `format-check` cache key, and
-    /// moving it invalidates every one of them. Reading sources through an fs
-    /// glob (instead of one `file` per source) and declaring a `Glob` output
-    /// (instead of one `FilePath` per source) must leave it where it was, so a
-    /// package whose source set is unchanged keeps hitting its old entry. The
-    /// literals are the hashes from before that change.
+    /// moving it invalidates every one of them. It must not depend on how the
+    /// sources are declared: one fs glob and one `Glob` output give the same
+    /// hash as one `file` and one `FilePath` per source. So a package whose
+    /// source set is unchanged keeps hitting its older entry.
     #[tokio::test]
     async fn def_hash_did_not_move_with_the_glob_sources() {
         let fix = parse_fix(build_format_spec(params(&govet(), None))).await;
-        // Moved once since, with GO_FORMAT_FORMAT_VERSION 2 (D7/D19).
+        // The hash at `GO_FORMAT_FORMAT_VERSION` 2.
         assert_eq!(String::from_utf8_lossy(&fix.hash), "88e465b3236a1567");
 
         let ct = hcore::hasync::StdCancellationToken::new();
@@ -801,8 +805,8 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&check.hash), "2453c02064267d78");
     }
 
-    /// The fix driver's one `in_place` output is the very glob its `""` group
-    /// stages — what lets the engine's in-place guard and fixpoint check pair
+    /// The fix driver's one `in_place` output is the same glob its `""` group
+    /// stages. The engine's in-place guard and fixpoint check need this to pair
     /// the input with the output.
     #[tokio::test]
     async fn fix_output_is_the_staged_glob() {
@@ -881,12 +885,12 @@ mod tests {
             "`[i]` must be a literal, not a character class"
         );
 
-        // Known gap: wax 0.7 has no spelling for a literal `\` — its literal
+        // Known limitation: wax 0.7 cannot express a literal `\`. Its literal
         // parser accepts `\` only before a metacharacter, and its character
-        // classes exclude `\` too — so a package path holding one cannot be
-        // globbed, and its `format` target fails at the fs glob's parse. Go
-        // itself refuses `\` in an import path. Pinned so a wax that learns to
-        // spell it turns this red and the gap gets closed.
+        // classes exclude `\` too. So a package path with a `\` cannot be
+        // globbed, and its `format` target fails when the fs glob is parsed. Go
+        // itself refuses `\` in an import path. When a wax release accepts it,
+        // this assertion fails, and the limitation can be removed.
         let pattern = format_sources_pattern(r"back\slash");
         assert!(
             wax::Glob::new(&pattern).is_err(),
@@ -894,10 +898,10 @@ mod tests {
         );
     }
 
-    /// The fix output is the collector's glob for the package's sources, and
-    /// maps back to exactly the fs glob the `""` group stages, so the in-place
-    /// guard pairs them — for a package with metacharacters too, where the two
-    /// dialects spell it differently.
+    /// The fix output is the collector's glob for the package's sources. It maps
+    /// back to exactly the fs glob the `""` group stages, so the in-place guard
+    /// pairs them. This also holds for a package with metacharacters, which the
+    /// two dialects spell differently.
     #[test]
     fn format_output_pairs_with_the_sources_glob() {
         for pkg in ["", "mylib", "app/[slug]", "a?b*c$d:e(f),g"] {
@@ -924,9 +928,9 @@ mod tests {
         }
     }
 
-    /// Same split as lint: the fixer (`format`) owns the plain `go-format`/`format`
-    /// labels plus `fix`; the read-only checker (`format-check`) owns
-    /// `go-format-check`/`format-check` and never `fix`.
+    /// The labels are split as for lint. The fixer (`format`) has the plain
+    /// `go-format`/`format` labels and `fix`. The read-only checker
+    /// (`format-check`) has `go-format-check`/`format-check` and never `fix`.
     #[test]
     fn check_and_fix_labels_separate_checking_from_fixing() {
         let g = govet();
@@ -1054,9 +1058,9 @@ mod tests {
             .collect()
     }
 
-    /// D19: run() hands heph-govet the def's module path (gci's
-    /// `localmodule`) and `run.go` (gofumpt's language version), and passes
-    /// neither flag when the def has no value for it.
+    /// `run()` gives heph-govet the def's module path (gci's `localmodule`) and
+    /// `run.go` (gofumpt's language version). It leaves out the flag of a value
+    /// that the def does not have.
     #[tokio::test]
     async fn run_passes_the_module_and_run_go_to_heph_govet() {
         let g = govet();

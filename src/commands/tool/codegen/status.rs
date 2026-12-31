@@ -37,7 +37,7 @@ pub struct Options {
     pub settle: bool,
     /// Compute the `codegen import` hint: on an empty index, a walk of the
     /// tree counting the files the section matches. `validate` leaves it
-    /// off, so a fresh checkout walks nothing (Lifecycle row 22).
+    /// off, so a fresh checkout walks nothing.
     pub hint: bool,
 }
 
@@ -227,8 +227,8 @@ fn keep_or_discard(path: &str) -> String {
 }
 
 /// Compute what needs a decision. With `settle`, pending rows are settled
-/// first, each target under its own lock; defs are resolved before any lock
-/// (J9). A broken BUILD file never fails it: its package is listed as
+/// first, each target under its own lock; defs are resolved before any lock.
+/// A broken BUILD file never fails it: its package is listed as
 /// `unresolved` and its rows still appear under their other kinds.
 pub async fn status(
     engine: &Arc<Engine>,

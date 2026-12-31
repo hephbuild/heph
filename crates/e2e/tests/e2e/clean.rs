@@ -4,14 +4,14 @@
 )]
 //! `heph tool clean` against a real cache, written by a real run.
 //!
-//! The unit tests in `engine::clean` plant revisions directly; these drive the
-//! whole path — build a target, let its cache write land, then evict it and
-//! observe that the eviction is real.
+//! The unit tests in `engine::clean` plant revisions directly. These tests drive
+//! the whole path: build a target, wait for its cache write, evict it, and check
+//! that the entry is gone.
 //!
-//! The oracle throughout is `clean`'s own `revisions_removed` on a *second*
-//! call, plus `gc_all`'s view of what is left. Both are destructive, which is
-//! what makes them tight: each leaves the cache in the state the previous step
-//! should already have produced, so a failure is attributable to one step.
+//! The check is `revisions_removed` of a *second* `clean`, and what `gc_all`
+//! finds left. Both delete what they find, so each leaves the cache in the state
+//! that the previous step should have produced. A failure then points to one
+//! step.
 
 use crate::common;
 
@@ -23,16 +23,14 @@ use heph::htpkg::PkgBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// Build `addr` through a *fresh* engine over `ws`'s root — the next `heph run`'s
-/// view of the same on-disk cache — and don't return until the run's background
-/// cache work has drained.
+/// Build `addr` through a *fresh* engine over `ws`'s root, as the next `heph run`
+/// would, and return once the run's background cache work has drained.
 ///
-/// Both halves matter. A fresh engine because an in-process re-run replays the
-/// memoized spec, so a rewritten BUILD file would resolve to the same `hashin`
-/// and write no new revision. The drain because the cache write is *not* part of
-/// `result_addr`'s future: `bg` is the same counter the CLI blocks on before
-/// exiting, and cleaning before it reads zero would race the write this test is
-/// trying to evict.
+/// The engine is fresh because a second run in one engine replays the memoized
+/// spec: a rewritten BUILD file would resolve to the same `hashin` and write no
+/// new revision. The drain is needed because the cache write is *not* part of
+/// `result_addr`'s future. `bg` is the counter the CLI waits on before it exits.
+/// A clean before `bg` reads zero would race the write that the test evicts.
 async fn run_and_settle(ws: &Workspace, addr_str: &str) -> anyhow::Result<String> {
     let addr = parse_addr(addr_str)?;
     let engine = ws.reopen()?;
@@ -54,8 +52,8 @@ async fn run_and_settle(ws: &Workspace, addr_str: &str) -> anyhow::Result<String
         )
         .await?;
     let out = common::artifact_string(&result);
-    // The order `heph run`'s locals unwind in, and the order that frees the
-    // addr's riding cache read.
+    // `heph run` drops its locals in this order too. The result holds a read lock
+    // on the addr's cache entry, which this drop frees.
     drop(result);
     drop(rs);
 
@@ -98,14 +96,13 @@ async fn clean_evicts_a_run_s_cache_entry_and_the_next_run_repopulates_it() -> a
         "a real artifact was freed: {stats:?}"
     );
 
-    // The eviction is real, not just reported: a second clean finds nothing.
+    // The entry is really gone, not just reported as removed.
     let again = clean(&ws, &addr).await?;
     assert_eq!(again.revisions_removed, 0, "{again:?}");
     assert_eq!(again.targets_cleaned, 0, "{again:?}");
 
-    // And the target still builds — to the same bytes, since nothing about its
-    // inputs changed — writing a fresh revision, which is only possible if the
-    // cache really was empty.
+    // The target still builds to the same bytes, because its inputs did not
+    // change. It writes a new revision, which happens only if the cache was empty.
     assert_eq!(run_and_settle(&ws, "//c:t").await?, "first");
     let refilled = clean(&ws, &addr).await?;
     assert_eq!(
@@ -117,9 +114,8 @@ async fn clean_evicts_a_run_s_cache_entry_and_the_next_run_repopulates_it() -> a
 
 #[tokio::test]
 async fn clean_removes_the_revision_gc_deliberately_keeps() -> anyhow::Result<()> {
-    // The whole reason `clean` exists next to `gc`: gc trims a live target to its
-    // `cache.history` newest revisions and keeps them, so it can never evict the
-    // entry you actually want gone.
+    // `clean` exists beside `gc` because gc keeps the `cache.history` newest
+    // revisions of a live target, so it can never evict the current entry.
     let ws = Workspace::new();
     ws.write_build_file(
         "keepme",
@@ -168,9 +164,9 @@ async fn a_package_matcher_cleans_its_subtree_and_nothing_else() -> anyhow::Resu
 
 #[tokio::test]
 async fn a_label_selection_cleans_what_run_would_have_selected() -> anyhow::Result<()> {
-    // `heph tool clean test //...` — the form that cannot be answered from cache keys,
-    // because a label set only exists after the target is resolved. It must select
-    // the same targets `heph run test //...` would.
+    // `heph tool clean test //...` cannot be answered from cache keys, because the
+    // labels of a target are known only after it is resolved. It must select the
+    // same targets as `heph run test //...`.
     let ws = Workspace::new();
     ws.write_build_file(
         "lbl",
@@ -202,10 +198,10 @@ target(name = "plain", driver = "bash", run = "printf 'b' > $OUT", out = "out.tx
 #[tokio::test]
 async fn a_label_selection_cannot_reach_an_entry_the_graph_no_longer_defines() -> anyhow::Result<()>
 {
-    // The cost of asking a question only a definition can answer: with the BUILD
-    // file gone there is no label set to test, so the entry is unreachable by
-    // label — and reachable by the addr-only forms, which is the documented way
-    // out. Pinned because it is the one place the two paths genuinely differ.
+    // Only a definition holds labels. With the BUILD file gone, a label selection
+    // cannot reach the entry. A selection by addr or package still can, and is the
+    // documented way to clean it. This is the one case where the two kinds of
+    // selection differ.
     let ws = Workspace::new();
     ws.write_build_file(
         "orphan",
@@ -228,9 +224,9 @@ async fn a_label_selection_cannot_reach_an_entry_the_graph_no_longer_defines() -
 
 #[tokio::test]
 async fn clean_evicts_an_entry_whose_target_no_longer_exists() -> anyhow::Result<()> {
-    // `clean` resolves nothing, so a cached entry outlives its BUILD file and is
-    // still cleanable — which is exactly the state a user reaches by deleting or
-    // renaming a target and then wanting its cache gone.
+    // A selection by addr or package resolves nothing, so it can still clean an
+    // entry whose BUILD file is gone. A user gets there by deleting or renaming a
+    // target.
     let ws = Workspace::new();
     ws.write_build_file(
         "gone",

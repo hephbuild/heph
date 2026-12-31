@@ -1,7 +1,7 @@
 edition = "2024";
 
-// Remote cache backends. heph owns a cache's keys, what is stored under them, its retries and when it
-// is given up; a backend moves objects to and from one kind of store.
+// Remote cache backends. heph decides a cache's keys, what is stored under them, its retries and when
+// heph stops using it. A backend moves objects to and from one kind of store.
 //
 // KEYS. An object's key is one or more parts separated by `/`, relative to the place that the cache's
 // URI names. A part is 1 to 255 ASCII letters, digits and `. _ - @ = ,`, and never `.` or `..`. Two
@@ -11,12 +11,12 @@ edition = "2024";
 // SECRETS. The rules at the top of `credential.proto` hold here too, except for how long a backend may
 // keep what it is given:
 // - A MATERIAL, and anything made from it, for the one request to the store that it signs. A backend
-//   asks for it again for each request, also within one op: heph has it at hand, renews it, and can
+//   asks for it again for each request, also within one op. heph keeps it ready, renews it, and can
 //   take it away at any time.
 // - Of `BackendOpenRequest.env` and `options`, the settings that say where the store is and how to
 //   reach and use it, for as long as the instance lasts: an endpoint, a region, a time limit. Some of
-//   those are secrets, such as a proxy's address with a password in it, or the key that the store is to
-//   encrypt objects with.
+//   those are secrets, such as a proxy's address with a password in it, or the key with which the store
+//   encrypts objects.
 // - The rest of `env` no longer than `open`. It is heph's whole environment and can hold the user's
 //   keys and tokens for anything. What would choose who signs is never used, as `credentialed` says, so
 //   it is not kept either.
@@ -35,9 +35,9 @@ service Backend {
     component: true
   };
 
-  // Makes one configured cache ready. Called when heph first needs the cache, and again, by its next
-  // use, when it failed. Two caches of one kind are two instances. Nothing in the store is needed for
-  // it: a store that cannot be reached is found out by the first op on the instance.
+  // Makes one configured cache ready. Called when heph first needs the cache. If it failed, the next use
+  // of the cache calls it again. Two caches of one kind are two instances. It needs nothing in the
+  // store: the first op on the instance finds out that a store cannot be reached.
   rpc Open(BackendOpenRequest) returns (BackendOpenReply) {
     option (heph.op) = {
       id: 31
@@ -50,8 +50,8 @@ service Backend {
 // One opened cache. heph releases it when it is done with the cache, and starts no op on it after that.
 //
 // Many ops can run at once, also on one key. A failed one leaves the instance usable. Each of the six
-// answers a failure with a `BackendFailure` in its reply. An `Error` in place of a reply counts as one
-// of the kind OTHER, unless heph had cancelled the op.
+// ops answers a failure with a `BackendFailure` in its reply. An `Error` in place of a reply counts as
+// a `BackendFailure` of the kind OTHER, unless heph had cancelled the op.
 service BackendInstance {
   option (heph.object) = {
     name: "backend_instance"
@@ -67,9 +67,9 @@ service BackendInstance {
       feature: "cache_backend"
     };
   }
-  // Stores a file as an object. Like `write_small`, it replaces what is there, and whoever reads the
-  // key meanwhile finds the old object or the new one, never a part: one that fails or is cancelled
-  // leaves the old one, or none.
+  // Stores a file as an object. Like `write_small`, it replaces what is there. Whoever reads the key
+  // meanwhile finds the old object or the new one, never a part of one. An op that fails or is
+  // cancelled leaves the old object, or none.
   rpc PutFromFile(PutFromFileRequest) returns (PutFromFileReply) {
     option (heph.op) = {
       id: 33
@@ -129,9 +129,9 @@ service BackendCx {
 
 message BackendDecl {
   // The URI schemes it serves, without `://`: `[a-z][a-z0-9+.-]*`. At least one; heph names the first
-  // one to users. heph refuses the plugin for one that another backend serves, and for its own: `http`,
-  // `https`, `file`, `memory`, and all that begin with `heph`. Where a later heph serves another scheme
-  // itself, a plugin that serves it goes first.
+  // one to users. heph refuses the plugin for one that another backend serves, and for one of heph's own:
+  // `http`, `https`, `file`, `memory`, and all that begin with `heph`. Where a later heph serves another
+  // scheme itself, a plugin that serves it goes first.
   repeated string schemes = 1;
   // The kinds of material it can sign with, by `MaterialKind.name`, the preferred one first. heph
   // refuses a cache whose credential yields none of them. Empty: its caches cannot name a credential.
@@ -139,28 +139,28 @@ message BackendDecl {
   // What telemetry and messages call it: `http`. One word that says nothing about the user. Never empty.
   string kind_label = 3;
   // The hosts on which its stores answer over `https://`. heph would reach one of those as a plain HTTP
-  // cache and without a signature, so it refuses a cache there and tells the user what to write.
+  // cache and without a signature. So it refuses a cache there and tells the user what to write.
   repeated HttpsHost https_hosts = 4;
 }
 
 // Hosts below one domain that belong to a backend's store.
 //
 // A cache's URI is one of theirs when its scheme is `https`, its host lies below `suffix`, and the
-// pattern of one of the `rewrites` matches the whole host. Any other host is none of the backend's, also
-// one below `suffix`: it can be another service of the same provider.
+// pattern of one of the `rewrites` matches the whole host. Any other host does not belong to the
+// backend, also one below `suffix`: it can be another service of the same provider.
 //
 // What is matched is the host as a URI library gives it: without user and port, in ASCII, with its
-// letters in lower case, and without the one `.` that a full name may end with. A port changes nothing,
-// and neither it nor the URI's user, query and fragment are in what is rendered. A URI without a host is
-// nobody's.
+// letters in lower case, and without the one `.` that a full name may end with. A port changes nothing.
+// What is rendered has neither the port nor the URI's user, query and fragment. A URI without a host
+// belongs to no backend.
 message HttpsHost {
   // Names of `[a-z0-9-]`, separated by single dots: `example.com`. A host lies below it when it is equal
-  // to it or ends with a dot and it: `a.example.com`, never `anexample.com`. heph refuses the plugin for
-  // one that is there twice, in any plugin. Where several suffixes, each with a pattern that matches,
-  // claim one host, the longest has it, whichever backend it is of.
+  // to it, or ends with a dot and the suffix: `a.example.com`, never `anexample.com`. heph refuses the
+  // plugin for one that is there twice, in any plugin. Several suffixes, each with a pattern that
+  // matches, can claim one host. Then the longest suffix has it, whichever backend it is of.
   string suffix = 1;
-  // Tried in this order: the first one whose pattern matches holds, and no later one is looked at, even
-  // if its templates give nothing. At least one.
+  // Tried in this order. The first one whose pattern matches is used, and heph looks at no later one,
+  // even if the templates of the first give nothing. At least one.
   repeated HostRewrite rewrites = 2;
 }
 
@@ -175,11 +175,11 @@ message HttpsHost {
 //   `[a-z_]+`, is there once, and is none of `host`, `path`, `first` and `rest`.
 // `***` is an error, and so is a `{` that is not closed. There is no way to quote a character.
 // Where a pattern matches in several ways, the piece furthest to the left that is not a text takes the
-// longest run with which the rest still matches; then the next one, and so on. `a{b}-{c}` on `a1-2-3`
-// gives `1-2` and `3`.
+// longest run with which the rest still matches. Then the next such piece does the same, and so on.
+// `a{b}-{c}` on `a1-2-3` gives `1-2` and `3`.
 //
 // A TEMPLATE is text in which `{…}` stands for something. Everything outside of it is kept as it is, a
-// `}` too. What is put in is not searched again. Beside the pattern's names there are:
+// `}` too. What is put in is not searched again. The names are those of the pattern and these:
 // - `{host}`: the whole host, as it was matched;
 // - `{path}`: the URI's path without the slashes it starts with. Its percent-encoding is kept, and `.`
 //   and `..` have been resolved. It may be empty;
@@ -199,36 +199,36 @@ message HostRewrite {
   // backend's first scheme only.
   string uri = 2;
   // What has to stand beside the URI in the cache's configuration, by the option's name, each a template.
-  // One that gives nothing is left out. heph refuses the plugin for an option that a cache cannot have;
-  // there are `endpoint` and `region`.
+  // One that gives nothing is left out. heph refuses the plugin for an option that a cache cannot have.
+  // The options are `endpoint` and `region`.
   map<string, string> options = 3;
 }
 
 message BackendOpenRequest {
   // Released by the plugin when it has released everything that uses it, at the latest when heph has
-  // released the instance; and at once if this op fails.
+  // released the instance. If this op fails, the plugin releases it at once.
   uint32 cx = 1 [(heph.ref) = "backend_cx"];
   // SECRET: it can have a password in it. As configured. Its scheme is one of `BackendDecl.schemes`, in
   // whatever case it was written. No error and no log line of the backend holds it: heph names the cache.
   string uri = 2 [(heph.secret) = true];
   // How many requests to the store may be under way at once, over all ops of the instance. At least 1:
-  // heph sends 1 where the configuration says 0. The backend sees to it; heph can start more ops than
-  // that.
+  // heph sends 1 where the configuration says 0. The backend enforces it, since heph can start more ops
+  // than that.
   uint32 concurrency = 3;
   // SECRET, the values: an endpoint can have a password in it. The cache's other settings, as written, by
-  // name. The backend fails this op for a name or a value it does not take: dropped in silence, it would
-  // leave the user with another store than they wrote. The error names the option and not its value.
+  // name. The backend fails this op for a name or a value it does not take. If it dropped one
+  // silently, the user would get another store than they wrote. The error names the option and not its value.
   map<string, string> options = 4 [(heph.secret) = true];
   // The variables in `env` that start with this are meant for this one cache: `HEPH_CACHE_MAIN_`. They
-  // win over those that the backend reads for all of its caches.
+  // go before those that the backend reads for all of its caches.
   string cache_env_prefix = 5;
-  // SECRET, the values. heph's own environment, without what is not UTF-8; of a name that is there
-  // twice, the first. It is all that the backend reads: a plugin's own process may have another one.
-  // What it may keep of it is at the top of this file.
+  // SECRET, the values. heph's own environment, without what is not UTF-8. Of a name that is there
+  // twice, it has the first. It is the only environment that the backend reads: a plugin's own process
+  // may have another one. What the backend may keep of it is at the top of this file.
   map<string, string> env = 6 [(heph.secret) = true];
-  // The cache names a credential: then every request is signed with what `backend_cx.material` gives.
-  // False: no request is signed, and the backend looks for no identity anywhere else, neither in `env`
-  // nor in a file or at an endpoint. In neither case does it sign with anything of its own choice.
+  // True: the cache names a credential, and every request is signed with what `backend_cx.material`
+  // gives. False: no request is signed, and the backend looks for no identity anywhere else, neither in
+  // `env` nor in a file or at an endpoint. In neither case does it sign with anything of its own choice.
   bool credentialed = 7;
 }
 
@@ -243,47 +243,49 @@ message BackendOpened {
   uint32 instance = 1 [(heph.ref) = "backend_instance"];
   // The command that renews what the backend signs with: `cloud login`. heph runs nothing; it shows the
   // command to the user when the store refuses a cache that names no credential. Absent: none is known,
-  // which is better than a guess. No secret belongs in it. heph blanks those it knows, then shows at
-  // most 1 KiB of it with control characters escaped, a line break too.
+  // which is better than a guess. No secret belongs in it. heph blanks the secrets it knows. Then it
+  // shows at most 1 KiB of it with control characters escaped, a line break too.
   string remedy = 2;
 }
 
 // Why an op on a cache failed.
 message BackendFailure {
   FailureKind kind = 1;
-  // The backend's own error, for the user. Nothing is decided by it.
+  // The backend's own error, for the user. heph decides nothing by it.
   Error error = 2;
 }
 
 // What heph does about a failure.
 enum FailureKind {
   FAILURE_KIND_UNSPECIFIED = 0;
-  // Anything that is none of the others. heph may try the cache again, and gives it up for the rest of
-  // the run when it keeps failing.
+  // Anything that is none of the others. heph may try the cache again. When the cache keeps failing, heph
+  // stops using it for the rest of the run.
   FAILURE_KIND_OTHER = 1;
   // The store refused who asks: the signature, the token, or the lack of one. heph stops using the cache
-  // and tells the user how to sign in. Some stores also answer so for an object that is not there, to
-  // hide that from whoever may not list them; a backend that cannot tell the two apart says AUTH.
+  // and tells the user how to sign in. Some stores also give this answer for an object that is not
+  // there, to hide that from whoever may not list them. A backend that cannot tell the two apart says
+  // AUTH.
   FAILURE_KIND_AUTH = 2;
   // heph would not give the material for this op. Only from `backend_cx.material`, whose failure the
-  // backend hands back. It says nothing about the cache and does not count against it.
+  // backend hands back. It says nothing about the cache, and heph does not count it as a failure of the
+  // cache.
   FAILURE_KIND_SKIP = 3;
 }
 
-// There is no object with this key. No failure.
+// There is no object with this key. This is not a failure.
 message NoObject {}
 
 message GetToFileRequest {
   string key = 1;
   // The file to write to. It is there and empty. The backend opens it and never creates it: heph may
-  // have given up and removed it. It writes what it receives as it comes, since heph takes a transfer
-  // for dead, and cancels the op, when the file has not grown for a minute.
+  // have given up and removed it. The backend writes what it receives as it comes. When the file has not
+  // grown for a minute, heph treats the transfer as stopped and cancels the op.
   string dest = 2;
 }
 
 message GetToFileReply {
   message Written {
-    // How many bytes the object has. heph takes the op for failed when the file has another length.
+    // How many bytes the object has. heph treats the op as failed when the file has another length.
     uint64 size = 1;
   }
 
@@ -368,7 +370,7 @@ message ListNamesReply {
   message Names {
     // The last part of the key of each object, however deep it lies. heph does not nest objects below a
     // prefix that it lists, so no name stands for two. The name of an object that heph did not put there
-    // is passed on as it is. In any order. Empty: there is none, which is no failure.
+    // is passed on as it is. In any order. Empty: there is none, which is not a failure.
     repeated string names = 1;
   }
 
@@ -386,7 +388,7 @@ message MaterialReply {
     // SECRET inside. Of one of the kinds in `BackendDecl.accepts`, and valid now.
     Material material = 1;
     // The backend sends no request and answers its own op with a failure of this kind. It may put frames
-    // of its own around `error`. heph answers so too when the cache names no credential.
+    // of its own around `error`. heph also gives this answer when the cache names no credential.
     BackendFailure failure = 2;
   }
 }

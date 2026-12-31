@@ -1,6 +1,6 @@
-//! heph reads every reference itself, before a driver parses the target:
-//! what it finds reaches the driver split, and what it cannot read, or could
-//! not resolve, is refused before anything runs.
+//! heph reads every reference itself, before a driver parses the target. The
+//! driver gets the references already split from the text. heph refuses a
+//! reference that it cannot read or could not resolve, before anything runs.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -75,9 +75,9 @@ target(name = "through_cred", driver = "bash", out = "o", credentials = [":cred"
     ws
 }
 
-/// A driver computes one def hash from a config whose references heph split
-/// and from the same config as text, for every kind of reference and every
-/// builtin driver that takes one: the split moved no key.
+/// A driver computes the same def hash from a config whose references heph split
+/// and from the same config as text. This holds for every kind of reference and
+/// every builtin driver that takes one. Otherwise the split would move keys.
 #[tokio::test]
 async fn a_template_hashes_as_its_text() -> anyhow::Result<()> {
     let ws = every_reference();
@@ -113,8 +113,8 @@ async fn run_error(ws: &Workspace, addr: &str) -> String {
     }
 }
 
-/// `transitive` holds no reference, whatever the target's driver and whoever
-/// consumes it; an escape and a shell's own forms are passed on.
+/// heph refuses a reference in `transitive`, whatever the target's driver and
+/// whoever consumes it. An escape and a shell's own forms are passed on.
 #[tokio::test]
 async fn transitive_is_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -143,7 +143,7 @@ target(name = "uses_ok", driver = "bash", out = "o", deps = [":ok"], run = 'prin
         "{e}"
     );
     ws.run("//p:param").await?;
-    // What heph does not know, and what is no reference, comes as it stands.
+    // A word heph does not know, and text that is no reference, arrive unchanged.
     let got = ws.run("//p:uses_ok").await?;
     assert_eq!(
         htestkit::artifact_string(&got),
@@ -152,9 +152,9 @@ target(name = "uses_ok", driver = "bash", out = "o", deps = [":ok"], run = 'prin
     Ok(())
 }
 
-/// Whatever provider the target is from: heph checks the spec that it is
-/// given. Nothing fills a param in there, so the text would reach every
-/// consumer. Of a target without params it is a shell's own form.
+/// heph checks the spec that it is given, whatever provider the target is from.
+/// Nothing fills in a param in `transitive`, so its text would reach every
+/// consumer. In a target without params, `${param:x}` is a shell's own form.
 #[tokio::test]
 async fn a_param_in_any_providers_transitive_is_refused() -> anyhow::Result<()> {
     let target = |addr: &str| {
@@ -207,9 +207,10 @@ async fn a_param_in_any_providers_transitive_is_refused() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// `bash` says that a `${word://…}` heph does not know is a mistake: refused
-/// wherever it is in the target's options, before anything runs. bash's own
-/// forms are not, and what the refusal says to write gives the text.
+/// The `bash` driver treats a `${word://…}` that heph does not know as a mistake.
+/// It is refused wherever it is in the target's options, before anything runs.
+/// bash's own forms are not refused. The spelling that the error suggests gives
+/// the text itself.
 #[tokio::test]
 async fn bash_refuses_an_unknown_word() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -261,7 +262,7 @@ printf '%s|' "${v}" "${w:-a}" "${v/a/b}" "${v//a/b}" "${v:1:2}" "${#v}" "${w:-ht
         let addr = format!("//p:{name}");
         let result = ws.run(&addr).await?;
         assert_eq!(htestkit::artifact_string(&result), made, "{name}");
-        // Still said by the def that a dep's `transitive` made anew.
+        // A def rebuilt with a dep's `transitive` keeps the flag.
         let parsed = parse_addr(&addr)?;
         let def = Arc::clone(&ws.engine).get_def(ws.engine.new_state(), &parsed);
         assert!(def.await?.target_def.strict_references, "{name}");
@@ -269,12 +270,12 @@ printf '%s|' "${v}" "${w:-a}" "${v/a/b}" "${v//a/b}" "${v:1:2}" "${#v}" "${w:-ht
     Ok(())
 }
 
-/// Every `${…}` that is not heph's is the program's, for a driver that does not
-/// say otherwise: a word heph does not know included, alone, inside another
-/// form, and beside a reference heph resolves. The driver is given the very
-/// spec the provider wrote, so its def hash is the one that text always had;
-/// behind the plugin interface it is the same, since every byte arrives. (The
-/// builtin `exec` can be parsed there and not run.)
+/// Every `${…}` that is not heph's belongs to the program, unless the driver
+/// says otherwise. That includes a word heph does not know: alone, inside
+/// another form, and beside a reference heph resolves. Without a reference, the
+/// driver gets the same spec that the provider wrote, so the def hash is that of
+/// the text. Behind the plugin interface the hash is the same, because every
+/// byte arrives. The builtin `exec` can be parsed there but not run.
 #[tokio::test]
 async fn unknown_word_is_the_shells() -> anyhow::Result<()> {
     let mut hashes = Vec::new();
@@ -355,8 +356,8 @@ impl PluginFn for DeclareFn {
     }
 }
 
-/// A plugin's text is split where it lands in a target's options, like any
-/// other: nothing resolves or refuses it on the way there.
+/// heph splits a plugin's text in the options of the target that holds it, like
+/// any other text. Nothing resolves or refuses it before that.
 #[tokio::test]
 async fn option_copied_into_a_declared_target_is_split() -> anyhow::Result<()> {
     let option = "printf 'v=%s' '${read://p:v}' > $OUT".to_owned();
@@ -398,7 +399,7 @@ cred("key", [heph.auth.env(["TOK"], present = {"env": {"${read://p:v}": "x"}})])
     for (name, says) in [
         ("source", "`${read://p:v}` is a deferred value reference"),
         ("target", "`${read://p:v}` is a deferred value reference"),
-        // A presentation is a document of heph's: it has no text of a shell's.
+        // heph defines the format of a presentation, so it holds no shell text.
         ("unknown", "unknown template"),
         ("key", "${read://p:v}"),
     ] {

@@ -20,9 +20,10 @@ fn reached(parsed: &ParsedLoads, root: &Path, pkg: &str) -> Vec<String> {
         .collect()
 }
 
-/// Write `content` in place and put the old mtime back, as a user edits a file
-/// well after it was last read: until the kernel's clock has ticked, which is
-/// what the two seconds before a file is settled are for.
+/// Write `content` in place and put the old mtime back, until the ctime of the
+/// file changes. A user edits a file well after it was last read, so the clock
+/// of the kernel has ticked by then. Outside this test, the two seconds before
+/// a file is settled make sure of that.
 fn edit(path: &Path, content: &str) {
     let before = std::fs::metadata(path).expect("stat");
     let ctime = |m: &std::fs::Metadata| (m.ctime(), m.ctime_nsec());
@@ -90,8 +91,8 @@ fn an_edit_between_two_walks_is_seen() {
     );
 }
 
-/// Edits right after each other, which file times may not tell apart, are seen
-/// because a file that recent is not shared at all.
+/// File times may not tell apart two edits right after each other. A walk still
+/// sees both, because the parse of a file that recent is not shared.
 #[test]
 fn edits_within_one_clock_tick_are_seen() {
     let tmp = chain_ws();

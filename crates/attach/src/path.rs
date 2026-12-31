@@ -1,5 +1,5 @@
 //! An `attach` path or glob: package-relative, and unable to leave the
-//! package's subtree (I7).
+//! package's subtree.
 
 use std::fmt;
 use std::path::Path;
@@ -184,7 +184,8 @@ mod tests {
         }
     }
 
-    /// `attach_paths_stay_in_package`: the I7 path table.
+    /// A path that could leave the package's subtree is refused, with the rule
+    /// it broke.
     #[test]
     fn attach_paths_stay_in_package() {
         for (path, rule) in [
@@ -229,8 +230,8 @@ mod tests {
         }
     }
 
-    /// `attach_wax_semantics`: `*` does not cross `/`; `**` does, into a
-    /// nested package's directory too; matching is case-sensitive.
+    /// `*` does not cross `/`. `**` does, into a nested package's directory
+    /// too. Matching is case-sensitive.
     #[test]
     fn attach_wax_semantics() {
         let m = |g: &str, p: &str| {

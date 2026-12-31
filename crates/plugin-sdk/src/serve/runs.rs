@@ -1,8 +1,8 @@
-//! The runs that may start their command in an exec runner, which heph has.
+//! The runs that may start their command in an exec runner. The runners are in heph.
 //!
 //! An author's driver names its runner by address, with
-//! [`RunnerRef::target`](hexecrunner::RunnerRef::target). `hexecrunner` asks the host that has the run,
-//! which here is [`Runs`], and that asks heph through the run itself.
+//! [`RunnerRef::target`](hexecrunner::RunnerRef::target). `hexecrunner` asks the host that owns the
+//! run. In a plugin that host is [`Runs`], which asks heph through the handle of the run.
 
 use anyhow::Context as _;
 use futures::future::{Either, select};
@@ -18,13 +18,13 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once, PoisonError};
 
-/// Those of this library that go on now, by
+/// The current runs of this library, by
 /// [`RunRequest::run_id`](hplugin::driver::RunRequest::run_id).
 static LIVE: LazyLock<Mutex<HashMap<String, Arc<Live>>>> = LazyLock::new(Default::default);
 
 struct Live {
     ours: Arc<run::Handle>,
-    /// `origin_id` and ref of each input that stands for a runner.
+    /// The `origin_id` and the address of each input that stands for a runner.
     runners: Vec<(String, TargetAddr)>,
 }
 
@@ -32,22 +32,23 @@ fn live() -> MutexGuard<'static, HashMap<String, Arc<Live>>> {
     LIVE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// At the start of a plugin, so that a driver that asks for a runner in a run without one hears that,
-/// and not that this library can't have any.
+/// Registers [`Runs`] when a plugin starts. If a driver then asks for a runner in a run that has none,
+/// the error says that, and not that this library cannot use runners.
 pub(super) fn install() {
-    // `hexecrunner` keeps every host that it gets.
+    // `hexecrunner` keeps every host that it gets, so register only once.
     static ONCE: Once = Once::new();
     ONCE.call_once(|| hexecrunner::install_host(Arc::new(Runs)));
 }
 
-/// A run that can ask, until this is dropped.
+/// The run with this id can ask heph for runners until this is dropped.
 pub(super) struct CanAsk(String);
 
 impl CanAsk {
-    /// The run is `id`'s, and gets one if it has none.
+    /// Registers the run under `id`. An empty `id` is replaced by a new one.
     ///
-    /// Also where `target` has no runner: heph then refuses what the driver asks for, in its own words,
-    /// and knows that the run may not pass. This library's words would stay as they were built.
+    /// A run whose `target` has no runner is registered too. If its driver asks for a runner, heph
+    /// refuses the request and knows that the run must not succeed. The error text then comes from the
+    /// current heph, and not from the version of the SDK that this library was built with.
     pub(super) fn of(id: &mut String, target: &TargetDef, ours: &Arc<run::Handle>) -> Self {
         static UNNAMED: AtomicU64 = AtomicU64::new(0);
 
@@ -56,8 +57,9 @@ impl CanAsk {
         let runners: Vec<_> = runners
             .map(|input| (input.origin_id.clone(), input.r#ref.clone()))
             .collect();
-        // Where heph's hosts are in the same list as [`Runs`], the run has heph's id for them and this
-        // one for us: heph would ask the plugin what the plugin asks heph.
+        // With one copy, heph's hosts and [`Runs`] are in the same list. The run then needs an id here
+        // that differs from heph's id. With the same id, heph would ask the plugin what the plugin asks
+        // heph.
         if id.is_empty() || link::one_copy() {
             *id = format!("unnamed-{}", UNNAMED.fetch_add(1, Ordering::Relaxed));
         }
@@ -74,15 +76,16 @@ impl Drop for CanAsk {
 }
 
 impl Live {
-    /// Of a runner that the target does not declare, the address. No input has that for an id, so heph
-    /// refuses it and says which there are, and knows then that the run may not pass.
+    /// The `origin_id` of the input for `runner`. For a runner that the target does not declare, this
+    /// is the address. No input has an address as its id, so heph refuses it and lists the runners that
+    /// there are. heph then also knows that the run must not succeed.
     fn origin_of(&self, runner: &TargetAddr) -> String {
         let declared = self.runners.iter().find(|(_, has)| has == runner);
         declared.map_or_else(|| runner.to_string(), |(id, _)| id.clone())
     }
 }
 
-/// Stands for heph's host.
+/// Stands in for heph's own runner host.
 struct Runs;
 
 #[async_trait::async_trait]
@@ -107,7 +110,7 @@ impl RunnerHost for Runs {
         let command = self.prepare_command(run_id, addr, command, &none, tty, ctoken);
         Ok(PrepareOutcome {
             rewrite: command.await?,
-            // heph has made of it what it had to.
+            // heph has already prepared the command, so no fallback `PATH` may be added here.
             supplies_environment: true,
         })
     }
@@ -128,7 +131,8 @@ impl RunnerHost for Runs {
         let mut pending = run.ours.prepare_exec(request);
         let answer = match select(&mut pending, ctoken.cancelled()).await {
             Either::Left((answer, _)) => answer,
-            // heph hears of it, and the runner may end what it was starting.
+            // Cancel the call in heph and wait for its answer, so that the runner can end what it was
+            // starting.
             Either::Right(_) => {
                 pending.cancel(match ctoken.timed_out() {
                     true => Reason::Timeout,

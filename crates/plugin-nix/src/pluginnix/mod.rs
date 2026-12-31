@@ -28,20 +28,19 @@ pub const DRIVER_NAME: &str = "nix";
 /// Bump to invalidate every cached nix-driver artifact whenever the def shape
 /// or wrapper-script format changes.
 ///
-/// v2: switched from one Output group with N FilePaths to N Output groups
-/// each with 1 FilePath, so the tool can be referenced without a `|<program>`
-/// selector. Cached v1 entries have a single-group shape that the new code
-/// path treats as one binary — bump to force recompute.
+/// v2: one Output group per program, each with 1 FilePath, so a consumer can
+/// name the tool without a `|<program>` selector. A v1 entry has a single group
+/// with every program, which this code would treat as one binary.
 ///
 /// v3: the run declares the env's store path as a host path, so the engine
-/// rebuilds an entry whose store path is gone instead of serving it; and each
-/// wrapper checks its program exists before exec'ing it, exiting 127 with a
-/// `heph run --force` hint when it does not. A v2 entry declares nothing and
-/// would never be checked, so it is rebuilt once.
+/// rebuilds an entry whose store path is gone instead of serving it. Each
+/// wrapper checks that its program exists before it execs it, and otherwise
+/// exits 127 with a `heph run --force` hint. A v2 entry declares nothing and
+/// would never be checked.
 ///
 /// v4 ([`LOCKED_FORMAT_VERSION`]): a target whose refs are locked is evaluated
-/// with [`PURE_EVAL_FLAGS`]. An unlocked one runs as it did, so it stays on v3
-/// and keeps its key.
+/// with [`PURE_EVAL_FLAGS`]. An unlocked one is not, so it stays on v3 and
+/// keeps its key.
 ///
 /// A change to what both write moves both constants, each to a number neither
 /// has had. `format_version_pins_the_bytes` fails on a change that needs it.
@@ -109,11 +108,10 @@ impl NixDef {
 /// Hashes the `nixpkgs` ref as written, not the commit it resolves to. An
 /// unlocked ref (`nixos-unstable`) is therefore resolved again on every run:
 /// the first, one after cache eviction, `--force`, and every stale-miss
-/// re-run. That is sound, since the dependents of such a target always fold
-/// its hashout, so a newer resolution rebuilds them rather than serving stale
-/// output, but not reproducible. A ref locked to a commit resolves to one
-/// nixpkgs everywhere, and only there may dependents be keyed on the `hashin`
-/// ([`NixCache`]).
+/// re-run. That is not reproducible, but it is sound: the dependents of such a
+/// target always fold its hashout, so a newer resolution rebuilds them. A ref
+/// locked to a commit resolves to one nixpkgs everywhere, and only there may
+/// dependents be keyed on the `hashin` ([`NixCache`]).
 impl Hash for NixDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
         let version = match self.unlocked() {
@@ -226,10 +224,10 @@ struct NixSpec {
     resources: hplugin::driver::Resources,
 }
 
-/// Map host (ARCH, OS) to nix system triple. Unknown combos bail loudly so
-/// def.hash always contains a concrete system — otherwise an x86_64-linux
-/// build would cache-hit an aarch64-darwin entry and the wrapper would
-/// exec the wrong-arch binary.
+/// Map host (ARCH, OS) to nix system triple. An unknown combination is an
+/// error, so def.hash always contains a concrete system. Otherwise an
+/// x86_64-linux build would cache-hit an aarch64-darwin entry and the wrapper
+/// would exec the wrong-arch binary.
 fn host_nix_system() -> anyhow::Result<String> {
     let arch = std::env::consts::ARCH;
     let os = std::env::consts::OS;
@@ -251,7 +249,7 @@ fn host_nix_system() -> anyhow::Result<String> {
 /// - find the user store / channels / support tools (`HOME`, `USER`, `NIX_PATH`,
 ///   `XDG_CACHE_HOME`, `PATH`)
 /// - validate TLS for flake fetches (`NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`,
-///   `SSL_CERT_DIR`, `CURL_CA_BUNDLE`) — needed when the host has a
+///   `SSL_CERT_DIR`, `CURL_CA_BUNDLE`), needed when the host has a
 ///   non-default CA bundle (corporate MITM proxy, nixos system cert path, …)
 /// - route through corporate proxies (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`
 ///   + lowercase variants; curl honors both)
@@ -310,10 +308,10 @@ fn build_args(expr: &str, out_link: &Path, eval_flags: &[&str]) -> Vec<OsString>
         "--out-link".into(),
         out_link.into(),
         "--print-out-paths".into(),
-        // jvns: skip lock-file churn when iterating locally.
+        // Do not touch the lock file when iterating locally.
         "--no-update-lock-file".into(),
         "--no-write-lock-file".into(),
-        // Deliberately NOT `--impure`: disables the flake eval cache.
+        // Deliberately NOT `--impure`: it disables the flake eval cache.
     ];
     args.extend(eval_flags.iter().map(OsString::from));
     args
@@ -372,10 +370,11 @@ fn build_nix_expr(
     packages: &[String],
     env_name: &str,
 ) -> String {
-    // packages spliced as raw nix; user controls the syntax. system quoted as a
-    // single attr path component (e.g. legacyPackages."x86_64-linux") so triples
-    // containing `-` parse correctly. Flake URL must be locked (contain rev /
-    // narHash) so `getFlake` works without `--impure`.
+    // `packages` is spliced as raw nix: the user controls the syntax. `system`
+    // is quoted as a single attr path component (e.g.
+    // legacyPackages."x86_64-linux") so triples containing `-` parse correctly.
+    // The flake URL must be locked (contain rev / narHash) so `getFlake` works
+    // without `--impure`.
     let paths = packages.join(" ");
     format!(
         "let flake = builtins.getFlake \"{}\"; pkgs = flake.legacyPackages.\"{}\"; \
@@ -419,9 +418,9 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// The wrapper for one program. It checks the program is still there before
-/// exec'ing it: a store path collected after the entry was cached would
-/// otherwise fail as a bare "not found", with nothing pointing at the fix.
+/// The wrapper for one program. It checks that the program is still there before
+/// it execs it. Otherwise a store path collected after the entry was cached
+/// would fail as a bare "not found" that does not name the fix.
 fn wrapper_script(target_bin: &str, addr: &str) -> String {
     let bin = sh_quote(target_bin);
     let missing = sh_quote(&format!(
@@ -503,10 +502,10 @@ impl ManagedDriver for Driver {
         };
 
         // One Output group per program (group name = program name). Each output
-        // has a single FilePath. Required because the engine's tool-input check
-        // (`engine/link.rs`) refuses a tool target that resolves to more than
-        // one FilePath across the selected output groups — so consumers must
-        // pick a specific program via `tools = ["//pkg:env|<program>"]`.
+        // has a single FilePath, because the engine's tool-input check
+        // (`engine/link.rs`) refuses a selected output group with more than
+        // one. A consumer gets every program with `tools = ["//pkg:env"]`, or
+        // one with `tools = ["//pkg:env|<program>"]`.
         let pkg = req.target_spec.addr.package.as_str();
         let outputs: Vec<Output> = def
             .programs
@@ -571,7 +570,7 @@ impl ManagedDriver for Driver {
         let def = req.request.target.def_de::<NixDef>();
         let addr_str = req.request.target.addr.format();
         // Under `log_capture` the request's writers are the run's log. An older
-        // host gets no log from this driver, as before.
+        // host does not set it, and gets no log from this driver.
         let mut log = req
             .request
             .log_capture
@@ -610,11 +609,11 @@ impl ManagedDriver for Driver {
         }
 
         // Lock the user-supplied flake URL. `builtins.getFlake` refuses
-        // unlocked (mutable) refs like `github:foo/bar/main` without `--impure`;
-        // we deliberately don't use `--impure` because it disables the flake
-        // eval cache (the single biggest avoidable eval cost — jvns).
-        // `nix flake metadata --json <url>` resolves to an immutable URL
-        // (containing rev / narHash) which `getFlake` accepts in pure mode.
+        // unlocked (mutable) refs like `github:foo/bar/main` without `--impure`.
+        // `--impure` disables the flake eval cache, the biggest avoidable eval
+        // cost, so it is deliberately not used. `nix flake metadata --json
+        // <url>` resolves to an immutable URL (containing rev / narHash) which
+        // `getFlake` accepts in pure mode.
         let eval_flags = def.eval_flags();
         let locked_flake_url =
             lock_flake_url(&nix_bin, &def.nixpkgs, &eval_flags, log.as_mut(), ctoken)
@@ -658,7 +657,7 @@ impl ManagedDriver for Driver {
         let store_path = parse_out_path(&output.stdout)?;
         // The env's store path is the one host path the outputs depend on:
         // every wrapper execs under it, and its closure holds everything the
-        // programs reference, which nix never collects while it is live (I2).
+        // programs reference, which nix never collects while it is live.
         let env_path = HostPath::new(store_path).with_context(|| {
             format!("nix build for {addr_str} printed store path {store_path:?}")
         })?;
@@ -849,9 +848,9 @@ mod tests {
             .parse(make_parse_req("//pkg:t", cfg), &ctoken())
             .await
             .unwrap();
-        // One Output group per program — each with exactly 1 FilePath. The
-        // engine's tool-input link check rejects multi-FilePath tool targets,
-        // so consumers must pick a single program via `|<program>`.
+        // One Output group per program, each with exactly 1 FilePath. The
+        // engine's tool-input link check rejects a selected output group with
+        // more than one.
         assert_eq!(res.target_def.outputs.len(), 2);
         let groups: Vec<&str> = res
             .target_def
@@ -1290,10 +1289,10 @@ mod log_tests {
         assert!(!fake.sandbox().join("log.txt").exists());
     }
 
-    /// A failed build under `log_capture`: nix's stderr is in the log, and the
-    /// error is the exit status, naming no log path and not repeating it. An
-    /// older host keeps today's error, with stderr in the message, and its
-    /// writers see nothing.
+    /// A failed build under `log_capture`: nix's stderr is in the log. The error
+    /// is the exit status; it names no log path and does not repeat the stderr.
+    /// An older host, without `log_capture`, gets an error with stderr in the
+    /// message, and its writers see nothing.
     #[tokio::test]
     async fn a_failed_build_is_logged_under_log_capture_and_unchanged_without() {
         let fake = Fake::new();
@@ -1365,7 +1364,7 @@ mod host_path_tests {
     }
 
     /// Every wrapper execs a program under the declared path, so the one path
-    /// covers the whole output (I2).
+    /// covers the whole output.
     #[tokio::test]
     async fn nix_wrappers_all_under_declared_path() {
         let fake = Fake::new();
@@ -1484,8 +1483,9 @@ mod locked_tests {
         ("nixpkgs", Value::String(REF.to_owned()))
     }
 
-    /// I6, I7: only a locked target keys its dependents on its `hashin` and
-    /// leaves the path of nix out of its own key; both still stage nix.
+    /// Only a locked target keys its dependents on its `hashin` and leaves the
+    /// path of nix out of its own key. Locked and unlocked targets both stage
+    /// nix.
     #[tokio::test]
     async fn parse_locked_and_unlocked() -> anyhow::Result<()> {
         let foreign = list(&["(builtins.getFlake \"github:o/r/main\").x"]);
@@ -1611,12 +1611,12 @@ mod locked_tests {
         Ok(())
     }
 
-    /// An unlocked target keeps the key it had before a locked one could be
-    /// told apart, so neither it nor its dependents run again on upgrade.
+    /// An unlocked target has the same key as in a heph that does not tell a
+    /// locked target apart, so neither it nor its dependents run again on
+    /// upgrade.
     ///
-    /// The hashes are not this code's: they were printed by `parse` of the
-    /// driver as it was on master before `cache` came to it (its `mod.rs`,
-    /// built as a second module of this crate) for the same configs.
+    /// The hashes are not this code's: `parse` of the driver without the `cache`
+    /// option printed them for the same configs.
     #[tokio::test]
     async fn an_unlocked_target_keeps_its_def_hash() -> anyhow::Result<()> {
         let foreign = list(&["(builtins.getFlake \"github:o/r/main\").x"]);
@@ -1629,8 +1629,8 @@ mod locked_tests {
             let def = parse(std::slice::from_ref(&with)).await?;
             assert_eq!(String::from_utf8(def.hash)?, want, "{with:?}");
         }
-        // Master's hash of the locked config: its key has to move, since nix
-        // now evaluates it with other flags.
+        // That older driver's hash of the locked config. This key has to differ,
+        // since nix evaluates a locked target with other flags.
         assert_ne!(parse(&[]).await?.hash, b"61032951f537321a");
         Ok(())
     }
@@ -1646,11 +1646,11 @@ mod locked_tests {
         Ok(())
     }
 
-    /// D4: bytes of a wrapper and arguments of a build, beside the versions
-    /// that invalidate them. If this fails, bump `DRIVER_FORMAT_VERSION` and
-    /// `LOCKED_FORMAT_VERSION` (only the latter for the flags) and update it
-    /// here: machines on two heph versions share dependents' results, and the
-    /// version is all that keeps their keys apart.
+    /// Pins the bytes of a wrapper and the arguments of a build, beside the
+    /// versions that invalidate them. If this fails, bump
+    /// `DRIVER_FORMAT_VERSION` and `LOCKED_FORMAT_VERSION` (only the latter for
+    /// the flags) and update them here. Machines on two heph versions share
+    /// dependents' results, and only the version keeps their keys apart.
     #[tokio::test]
     async fn format_version_pins_the_bytes() -> anyhow::Result<()> {
         let wrapper = wrapper_script("/nix/store/abc-env/bin/rg", "//pkg:t");
@@ -1696,9 +1696,8 @@ mod locked_tests {
         Ok(())
     }
 
-    /// D11, D12: both nix commands of a locked target evaluate purely, an
-    /// unlocked one keeps the flags it had, and refusing import-from-derivation
-    /// applies to either.
+    /// Both nix commands of a locked target evaluate purely, and those of an
+    /// unlocked one do not. Refusing import-from-derivation applies to either.
     #[tokio::test]
     async fn eval_flags_reach_every_nix_command() -> anyhow::Result<()> {
         const PURE: &str = "--pure-eval --option allow-unsafe-native-code-during-evaluation false \
@@ -1725,8 +1724,8 @@ mod locked_tests {
         Ok(())
     }
 
-    /// D10: the log of an unlocked target says why nix runs and what to write
-    /// instead; a locked one says nothing.
+    /// The log of an unlocked target says why nix runs and what to write
+    /// instead. The log of a locked one says nothing.
     #[tokio::test]
     async fn an_unlocked_ref_says_so() -> anyhow::Result<()> {
         let foreign = list(&["(builtins.getFlake \"github:o/r/main\").x"]);

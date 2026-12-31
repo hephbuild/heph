@@ -2,9 +2,9 @@
 //!
 //! A devenv shell's `$DEVENV_ROOT` is wherever the shell was started. An
 //! agent in a second worktree runs `gen` from a shell started in the main
-//! checkout, so a `gen` anchored at `$DEVENV_ROOT` would write the main
-//! checkout's generated code, under whatever was building there, and leave the
-//! worktree without any. `gen` works on the cargo workspace around the current
+//! checkout. A `gen` that used `$DEVENV_ROOT` would write the main checkout's
+//! generated code, possibly during a build there, and leave the worktree
+//! without any. `gen` works on the cargo workspace around the current
 //! directory, as `target-dir .` does, and refuses one that is not a heph
 //! checkout.
 //!
@@ -116,8 +116,8 @@ fn gen_fails_with_its_generator() {
     assert!(!out.status.success(), "protogen failed");
 }
 
-/// CI's `Codegen` job hands its tree to every other one. A stale `Cargo.lock`
-/// that cargo mended there would pass each `--locked` after it.
+/// CI's `Codegen` job gives its tree to every other job. If cargo updated a
+/// stale `Cargo.lock` there, each later `--locked` would pass.
 #[test]
 fn gen_mends_no_lockfile_in_ci() {
     let dir = tempfile::tempdir().expect("tempdir");

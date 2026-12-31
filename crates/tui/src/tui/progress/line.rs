@@ -2,16 +2,16 @@
 //!
 //! Left to right: spinner and clock, the counts, the CPU the running targets
 //! reserved, a standing approval decision, the spotlight, and the hint for
-//! the dashboard right-aligned. It never wraps (I2). As the terminal
-//! narrows, segments go in a fixed order — the spotlight (shortened first),
-//! then the CPU figure, then
-//! the words collapse to short forms; below [`BARE_BELOW`] columns only the
-//! clock and the counts are left. The clock, the done count, the failed count
-//! and a standing decision never drop above that.
+//! the dashboard right-aligned. The line never wraps.
 //!
-//! Every tier is tried from the one the width selects downwards, so a tier
-//! whose content overflows (large counts, a long standing indicator) falls to
-//! the next instead of overrunning.
+//! As the terminal narrows, segments go in a fixed order: the spotlight
+//! (shortened first), then the CPU figure, then the words become short forms.
+//! Below [`BARE_BELOW`] columns only the clock and the counts are left. The
+//! clock, the done count, the failed count and a standing decision never drop
+//! above that.
+//!
+//! The width selects a tier. When the content of that tier is too wide (large
+//! counts, a long standing indicator), the next narrower tier is tried.
 
 use std::borrow::Cow;
 
@@ -262,9 +262,10 @@ fn counts(m: &LineModel<'_>, tier: Tier) -> Vec<Seg> {
     segs
 }
 
-/// The spotlight in at most `room` columns: whole, else its name cut from
-/// the left (the end of an address names it) and then its detail from the
-/// right, each down to a floor; `None` when even that does not fit.
+/// The spotlight in at most `room` columns. When it does not fit whole, its
+/// name is cut from the left (the end of an address names it), then its
+/// detail from the right, each down to a minimum. `None` when even that does
+/// not fit.
 fn spot(spot: &Spot, room: usize) -> Option<Seg> {
     let icon_w = width(spot.icon) + 1;
     let name_w = width(&spot.name);
@@ -418,8 +419,8 @@ mod tests {
         }
     }
 
-    /// An attached viewer's line says `q` detaches where the full hint fits,
-    /// and narrows to the live line's hint below that: the rest is the same.
+    /// An attached viewer's line says `q` detaches where the full hint fits.
+    /// Below that it has the live line's hint. The rest is the same.
     #[test]
     fn attached_line_hint_says_detach() {
         let live = model(Some(run_spot("//a:b")));
@@ -448,7 +449,7 @@ mod tests {
         }
     }
 
-    /// The mockups of the spec, at their widths.
+    /// The exact text of the line at one width or more of each tier.
     #[test]
     fn line_matches_the_mockups() {
         let m = model(Some(run_spot("//go/cmd/heph-govet:build")));
@@ -669,9 +670,9 @@ mod tests {
         }
     }
 
-    /// Text the line draws from the stream — an address, a failure, the
-    /// approval prompt — reaches the terminal with no control
-    /// byte left in it, whatever the stream carried.
+    /// Text the line draws from the stream (an address, a failure, the
+    /// approval prompt) reaches the terminal with no control byte left in it,
+    /// whatever the stream carried.
     #[test]
     fn control_bytes_never_reach_terminal_line() {
         use crate::tui::app::TUIAppView;
@@ -797,9 +798,9 @@ mod tests {
         assert!(!t.contains(HOME), "{t}");
     }
 
-    /// I9's error-text clause: a root failure with no exit status is named
-    /// by its error's first line, with heph's home redacted; the finished
-    /// line splits roots from what they took down.
+    /// A root failure with no exit status is named by its error's first line,
+    /// with heph's home redacted. The finished line counts the root failures
+    /// apart from the failures they caused.
     #[test]
     fn no_home_path_in_a_failure_with_no_exit() {
         use crate::tui::app::TUIAppView;
@@ -915,9 +916,9 @@ mod tests {
         (n(3), n(1))
     }
 
-    /// The line and the dashboard's tabs read one `Counts`: cached and
-    /// failed equal those tabs, waiting the `⧗` rows of Pending, done the
-    /// Done and Cached tabs together, in either scope.
+    /// The line and the dashboard's tabs read one `Counts`, in either scope.
+    /// Cached and failed equal those tabs, waiting equals the `⧗` rows of
+    /// Pending, and done equals the Done and Cached tabs together.
     #[test]
     fn line_counts_match_tab_counts() {
         use crate::tui::app::TUIAppView;
@@ -1002,9 +1003,9 @@ mod tests {
         }
     }
 
-    /// Root and upstream failures during the build stay on the one row: the
-    /// failed count and the spotlight update, nothing else is drawn, and the
-    /// blocks wait for the report.
+    /// Root and upstream failures during the build stay on the one row. The
+    /// failed count and the spotlight update, and nothing else is drawn: the
+    /// report prints the failure blocks after the build.
     #[test]
     fn failure_prints_nothing_until_report() {
         use crate::tui::app::TUIAppView;
@@ -1027,9 +1028,9 @@ mod tests {
         assert!(!t.contains("dependency"), "no block mid-build: {t}");
     }
 
-    /// A stop is not a failure: after Ctrl-C the cancelled ends count in
-    /// neither the failed nor the roots, never take the spotlight, and the
-    /// finished line still reads ✗.
+    /// A stop is not a failure. After Ctrl-C the cancelled ends count neither
+    /// as failed nor as roots, and never take the spotlight. The finished line
+    /// still reads ✗.
     #[test]
     fn a_stop_is_not_a_root_failure() {
         use crate::tui::app::TUIAppView;
@@ -1198,10 +1199,10 @@ mod tests {
         );
     }
 
-    /// With colour the finished line is painted as the spec's mockup: ✓
-    /// green bold, or ✗ red bold with the failed count red bold and its
-    /// split dim, the clock bold. Without colour it is `final_line`, which
-    /// session viewers compare, with no escape at all.
+    /// With colour, the finished line has a bold clock and ✓ in green bold, or
+    /// ✗ and the failed count in red bold, with the split of that count dim.
+    /// Without colour it is `final_line`, which session viewers compare, and
+    /// it has no escape at all.
     #[test]
     fn the_final_line_is_coloured_only_with_colour() {
         use crate::tui::app::TUIAppView;

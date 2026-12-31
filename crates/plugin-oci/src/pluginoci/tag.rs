@@ -1,30 +1,28 @@
 //! The `oci_tag` driver: points more tags at an image already in a registry.
 //!
-//! An *action* with an external side effect (moving tags), so it is **not
-//! cached**: it runs every time it is requested.
+//! It has an external side effect (moving tags), so it is **not cached**: it runs
+//! every time it is requested.
 //!
 //! The image's manifest is fetched and pushed back, byte for byte, under each
-//! new tag. Nothing is downloaded beyond the manifest and nothing is rebuilt,
-//! and every tag resolves to the same digest as `ref` — including a
-//! multi-platform list, which is retagged whole. A tag is added in the
-//! repository `ref` names: the blobs are already there, and copying an image to
-//! another repository is a push, not a tag.
+//! new tag. Only the manifest is downloaded and nothing is rebuilt, so every tag
+//! resolves to the same digest as `ref`. A multi-platform list is retagged
+//! whole. A tag is added in the repository `ref` names, because the blobs are
+//! already there. Copying an image to another repository is a push, not a tag.
 //!
-//! A tag that already exists is moved, silently; one that already points at
-//! the image is not written at all, so a re-run costs the registry reads, not
+//! A tag that already exists is moved, with no message. One that already points
+//! at the image is not written, so a re-run costs the registry reads, not
 //! writes. The tags are not moved atomically: each is its own `PUT`, so a
 //! failure partway leaves the earlier ones moved. The error names them, and a
 //! re-run moves the rest.
 //!
 //! A request the registry turns away for now (HTTP 429, 502, 503, 504) is
-//! retried with a growing, jittered wait (`retry.rs`). To keep many tag
-//! targets from tripping a registry's rate limit in the first place, give them
-//! a custom `resources` pool (e.g. `registry_write`) and cap it in
-//! `.hephconfig`.
+//! retried with a growing wait that has jitter (`retry.rs`). To keep many tag
+//! targets below a registry's rate limit, give them a custom `resources` pool
+//! (e.g. `registry_write`) and cap it in `.hephconfig`.
 //!
-//! Its one output, `<name>.ref`, is the reference pinned to what the tags now
-//! point at, `registry/repository@digest` — the digest, unlike `oci.push`'s
-//! `registry/repository:tag`.
+//! Its one output, `<name>.ref`, is the reference pinned to the image the tags
+//! point at, `registry/repository@digest`. `oci.push` writes
+//! `registry/repository:tag` instead.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -70,8 +68,8 @@ struct OciTagSpec {
     insecure: bool,
     /// Credentials to tag with, as `credential` target addresses presented
     /// with `heph.oci.docker([...])`. They need push access to the
-    /// repository. When set, the registry is authenticated with these only —
-    /// never with the host's own docker login — and a registry none of them
+    /// repository. When set, the registry is authenticated with these only,
+    /// never with the host's own docker login, and a registry that none of them
     /// covers is an error. When empty, the request is anonymous unless
     /// `ambient_credentials` is set.
     ///
@@ -92,9 +90,9 @@ struct OciTagDef {
     /// Unresolved: `Deferred` hashes and serializes as the text the BUILD file
     /// wrote.
     reference: Deferred<String>,
-    /// Deduplicated by their text, in the order written; a literal one is
-    /// checked. Unresolved, as `reference`: a def holding only literal tags
-    /// hashes and serializes as it did when they were plain strings.
+    /// Deduplicated by their text, in the order written. A literal one is
+    /// checked. Unresolved, as `reference` is: a literal tag hashes and
+    /// serializes as a plain string, which keeps the def hashes of older hephs.
     tags: Vec<Deferred<String>>,
     insecure: bool,
     /// Not hashed: the target is never cached, and its output is a content
@@ -143,9 +141,9 @@ fn check_tag(tag: &str) -> anyhow::Result<()> {
 }
 
 /// `tags` as written, checked as far as parse can, with repeats of one text
-/// dropped (first one wins). A literal tag is checked whole; one holding a
-/// `${read://…}` only for references nothing would substitute, the rest at
-/// run by [`resolved_tags`].
+/// dropped (first one wins). A literal tag is checked whole. One with a
+/// `${read://…}` is checked only for references that nothing would substitute;
+/// [`resolved_tags`] checks the rest at run.
 fn checked_tags(tags: Vec<Deferred<String>>) -> anyhow::Result<Vec<Deferred<String>>> {
     anyhow::ensure!(
         !tags.is_empty(),
@@ -483,8 +481,8 @@ mod tests {
         }
     }
 
-    /// A def hash holds a tag as its parts, and of a read not which target it
-    /// names: the key binds the content to its place.
+    /// A def hash holds a tag as its parts. For a read it does not hold which
+    /// target the read names: the key holds that target's content instead.
     #[tokio::test]
     async fn a_read_in_a_tag_is_hashed_without_its_address() {
         let hash = |tags: &'static [&'static str]| async move {
@@ -535,8 +533,8 @@ mod tests {
         );
     }
 
-    /// I3 / D16: the reference and the tags select what the registry reads and
-    /// writes, so a `${runtime_read://…}` in either is refused, named.
+    /// The reference and the tags select what the registry reads and writes, so
+    /// a `${runtime_read://…}` in either is refused, and the error names it.
     #[tokio::test]
     async fn runtime_read_allowed_or_refused_per_driver() {
         for (field, cfg) in [
@@ -626,9 +624,9 @@ mod tests {
     }
 
     /// A tag read from a target's output is resolved at run and moved like a
-    /// literal, beside a literal it resolves to the same value as; a value
-    /// that is not a tag fails before anything is moved, naming the field's
-    /// text.
+    /// literal, also when a literal beside it has the same value. A value that
+    /// is not a tag fails before anything is moved, and the error has the
+    /// field's text.
     #[tokio::test]
     async fn a_read_tag_is_resolved_at_run() {
         let reg = MockRegistry::start(None);
@@ -898,8 +896,8 @@ mod tests {
     }
 
     /// A tag that already points at the image is not written: `oci_tag` runs
-    /// every time, and the write is what a registry meters hardest (ECR's
-    /// `PutImage`). A tag pointing elsewhere still is.
+    /// every time, and registries rate-limit writes the most (ECR's
+    /// `PutImage`). A tag that points elsewhere is written.
     #[tokio::test]
     async fn a_tag_already_at_the_image_is_not_written() {
         let reg = MockRegistry::start(None);
@@ -1017,8 +1015,8 @@ mod tests {
         );
     }
 
-    /// The target is never cached, which is what keeps the identity off its
-    /// hash safe (see `OciTagDef::ambient_credentials`): `cache` is no option.
+    /// The target is never cached, so its hash can leave out the identity (see
+    /// `OciTagDef::ambient_credentials`). `cache` is therefore not an option.
     #[tokio::test]
     async fn cache_is_refused() {
         let err = parse(&[

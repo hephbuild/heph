@@ -2,16 +2,15 @@
 
 package main
 
-// The standard library's export data, from the cfg rather than `go list`
-// (spec D57).
+// The standard library's export data, from the cfg rather than `go list`.
 //
 // revive type-checks each package with go/importer's gc importer
 // (importer.Default, lint/package.go), and ruleguard falls back to it when its
 // source importer fails. With no lookup function that importer finds a
 // package through internal/exportdata.FindPkg, which calls go/build's Import
-// with AllowBinary: a std package has no installed archive since Go 1.20, so
+// with AllowBinary. A std package has no installed archive since Go 1.20, so
 // FindPkg runs `$GOROOT/bin/go list -export` for it. In an analyze unit that
-// meant one go process per std import, each compiling the package into the
+// would be one go process per std import, each compiling the package into the
 // unit's empty GOCACHE: about 30 per unit for x/net/http2, seconds each.
 //
 // The cfg's PackageFile already holds every std package of the unit's
@@ -20,13 +19,13 @@ package main
 // the importer instead:
 //   - GODEBUG installgoroot=all (the go:debug line above, the binary's
 //     default, never in a subprocess's environment) makes go/build name a std
-//     package's archive, $GOROOT/pkg/<goos>_<goarch>/<path>.a, as before Go
-//     1.20. FindPkg then stats that file and never runs go.
+//     package's archive, $GOROOT/pkg/<goos>_<goarch>/<path>.a, as Go releases
+//     before 1.20 do. FindPkg then stats that file and never runs go.
 //   - build.Default.JoinPath, which go/build builds that name with, maps it to
 //     the cfg's archive for <path>.
 //
-// A std package outside the unit's closure has no archive there: the import
-// fails, as a non-std one already does (exemption E7), and no go runs.
+// A std package outside the unit's closure has no archive there. Its import
+// fails, as the import of any non-std package does here, and no go runs.
 // checkStdExportLookup refuses to run when go/build stops naming the archive,
 // and TestStdExportSourceIsPinned pins the std code this rests on.
 
@@ -41,8 +40,8 @@ import (
 
 // serveStdExports makes go/build name packageFile's archive for each std
 // package of goroot that it maps, and checks that go/build asks. FindPkg
-// reads only a name ending in .a (or .o): heph's archives do; another one (a
-// build cache file, in tests) gets a .a symlink under gotmp.
+// reads only a name that ends in .a (or .o), as heph's archives do. Any other
+// name (a build cache file, in tests) gets a .a symlink under gotmp.
 func serveStdExports(goroot, gotmp string, packageFile map[string]string) error {
 	archives := make(map[string]string, len(packageFile))
 	for path, archive := range packageFile {
@@ -84,7 +83,7 @@ func serveStdExports(goroot, gotmp string, packageFile map[string]string) error 
 
 // checkStdExportLookup proves the hook is reached: go/build names an
 // installed archive for a std package. Without one, FindPkg would run
-// `go list -export` for every std import again. It asks a GOROOT of its own,
+// `go list -export` for every std import. It asks a GOROOT of its own,
 // whose only package is `errors`, so it checks the Go release heph-govet was
 // built with, whatever the staged toolchain holds.
 func checkStdExportLookup() error {
@@ -97,7 +96,7 @@ func checkStdExportLookup() error {
 	bp, _ := ctxt.Import("errors", "", build.FindOnly|build.AllowBinary)
 	if bp == nil || !bp.Goroot || bp.PkgObj == "" {
 		return errors.New("go/build names no archive for the standard library's `errors` under GODEBUG installgoroot=all, " +
-			"so go/importer would run `go list -export` for every std import (spec D57): " +
+			"so go/importer would run `go list -export` for every std import: " +
 			"heph-govet was built with a Go release stdexport.go does not support")
 	}
 	return nil

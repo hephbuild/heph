@@ -10,20 +10,19 @@ use tracing::{error, warn};
 use heph::diag;
 mod pprof_dump;
 
-/// Resolution is allocator-bound: a warm 85k-target `validate` spends ~15% of
-/// its on-CPU samples inside the platform allocator, spread across every worker
-/// thread. mimalloc's per-thread free lists take that traffic off the shared
-/// arena locks that libmalloc/glibc-malloc serialize on.
+/// The allocator limits how fast targets resolve: with the platform allocator, a
+/// warm `validate` of 85k targets spends ~15% of its on-CPU samples in it, on
+/// every worker thread. libmalloc and glibc malloc serialize threads on shared
+/// arena locks. mimalloc has free lists per thread, which avoid those locks.
 ///
-/// This binary only. A plugin cdylib that sets it too, as the crate builds it by
-/// default, crashes on macOS:
-/// `docs/CONCURRENCY_MEASUREMENTS.md`, section 3.
+/// This binary only. A plugin cdylib that also uses mimalloc, in the crate's
+/// default build, crashes on macOS: `docs/CONCURRENCY_MEASUREMENTS.md`, section 3.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// SIGPIPE as the caller gave it, read before `main`: std's runtime setup
-/// ignores SIGPIPE before calling `main`, so `record_inherited` alone could
-/// never tell an inherited ignore (`trap '' PIPE`) from heph's own. The
+/// SIGPIPE as the caller gave it, read before `main`. std's runtime setup
+/// ignores SIGPIPE before it calls `main`, so `record_inherited` alone cannot
+/// tell an inherited ignore (`trap '' PIPE`) from the one std sets. The
 /// loader runs this entry (glibc's `.init_array`, dyld's `__mod_init_func`)
 /// before std's `lang_start`. It only reads the disposition and stores an
 /// atomic, which is sound before std is initialized.
@@ -48,10 +47,10 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
-    // The builtin coreutils, dispatched first because this is the hottest entry
-    // point in the binary — a recipe may invoke `cp` thousands of times in one
-    // build, and every one of those is a fresh `heph` process. Nothing above it
-    // may allocate a runtime, install a subscriber, or parse with clap.
+    // The builtin coreutils, dispatched first because this entry point runs most
+    // often: a recipe may invoke `cp` thousands of times in one build, and each
+    // of those is a new `heph` process. Nothing above it may allocate a runtime,
+    // install a subscriber, or parse with clap.
     if let Some(argv) = parse_coreutils_args() {
         coreutils_main(argv);
     }
@@ -63,52 +62,48 @@ fn main() -> ExitCode {
         heph::process_supervisor::run_supervisor_main(fd);
     }
 
-    // What the caller gave this process — signal dispositions and the
-    // open-file limit — before anything below changes them (the TTOU/TTIN
-    // ignore, the INT/QUIT/USR handlers, the raised limit). An entrypoint gets
-    // them back (N4, R8). The self-upgrade restores them before its `execv`,
-    // so the pinned binary records the caller's too.
+    // Record the signal dispositions and the open-file limit that the caller gave
+    // this process, before anything below changes them (the TTOU/TTIN ignore, the
+    // INT/QUIT/USR handlers, the raised limit). An entrypoint gets them back. The
+    // self-upgrade restores them before its `execv`, so the pinned binary also
+    // records the caller's.
     hcore::process::record_inherited();
     hproc::descriptors::record_inherited();
 
-    // Once, while this process is still single-threaded, so every later fork
-    // from any thread — the runner agent's, telemetry's, a build's, an
-    // entrypoint's — copies a settled libSystem state (`hproc::fork_safety`;
-    // a no-op on Linux). The spawns that call it themselves keep doing so for
-    // the processes that never run this `main` (tests, embedders).
+    // Once, while this process is still single-threaded. Every later fork from
+    // any thread (by the runner agent, telemetry, a build or an entrypoint) then
+    // copies a settled libSystem state (`hproc::fork_safety`; a no-op on Linux).
+    // Some spawns also call it themselves, for processes that never run this
+    // `main` (tests, embedders).
     hproc::fork_safety::prime();
 
-    // The two exec-runner subcommands, dispatched here for the same reason:
-    // they must not pull in logging, a runtime, clap or the TUI. Unlike
-    // `__supervisor` these are a pure prefix strip — `__runner-exec`'s argv IS
-    // the target's argv, so parsing it as flags would misread the target's own
-    // options — and they read `args_os`, because a non-UTF-8 filename would
-    // panic `args()`.
+    // The two exec-runner subcommands. They must not start logging, a runtime,
+    // clap or the TUI. The argv of `__runner-exec` *is* the argv of the target, so
+    // only the prefix is removed: parsing it as flags would misread the target's
+    // own options. They read `args_os`, because a non-UTF-8 filename would panic
+    // `args()`.
     match parse_runner_args() {
         Some(RunnerInvocation::Client { argv }) => hexecrunner::agent::client_main(argv),
         Some(RunnerInvocation::Agent { socket }) => hexecrunner::agent::agent_main(socket),
         None => {}
     }
 
-    // The credential helper, dispatched here for the same reason as the runner
-    // subcommands: its argv and its stdin belong to the *calling tool* — a container
-    // tool appends `get`, git appends `get`/`store`/`erase`, and both write a request
-    // on stdin — so parsing it as flags would misread somebody else's protocol.
-    // It also must not pull in logging or the TUI: it is a callback running
-    // inside another tool, and anything it writes to stdout is that tool's
-    // document.
+    // The credential helper. The *calling tool* defines its argv and its stdin: a
+    // container tool appends `get`, git appends `get`/`store`/`erase`, and both
+    // write a request on stdin. Parsing that as flags would misread the tool's
+    // protocol. It also must not start logging or the TUI, because the calling
+    // tool reads its stdout as a document.
     if let Some(inv) = commands::auth_helper::parse(std::env::args_os()) {
         commands::auth_helper::run(inv);
     }
 
     // The detached telemetry flusher (`heph __telemetry-flush [--opt-out]
-    // [<root>]`), spawned by a command whose spool came due, or by an
-    // opted-out command with a spool left over (`--opt-out`). Dispatched here
-    // for the same reason: it is a background helper with no terminal, so it
-    // must not parse a command line with clap, start logging, fork the
-    // supervisor or self-upgrade. It re-checks the spawning workspace's config
-    // opt-out (the optional `<root>`), sends the spool and exits; opted out, it
-    // deletes the spool after that one send.
+    // [<root>]`), spawned by a command whose spool is due, or by an opted-out
+    // command that finds a spool (`--opt-out`). It is a background helper with no
+    // terminal, so it must not parse a command line with clap, start logging,
+    // fork the supervisor or self-upgrade. It checks the config opt-out of the
+    // workspace that spawned it again (the optional `<root>`), sends the spool
+    // and exits. When opted out, it deletes the spool after that one send.
     if std::env::args_os()
         .nth(1)
         .is_some_and(|a| a == heph::telemetry::FLUSH_SUBCOMMAND)
@@ -120,28 +115,28 @@ fn main() -> ExitCode {
         });
     }
 
-    // Dynamic shell completion. A no-op unless the `COMPLETE` env var is set
-    // (a tab press or `heph tool completions` registration), in which case it
-    // emits candidates / the registration script and exits the process. Runs
-    // before the supervisor fork and logging init so a tab press never forks
-    // the sidecar or writes log noise; the address completers spin up their
-    // own short-lived engine on demand. The shells are clap's, with zsh's
-    // registration keeping the word open after a `//pkg:` candidate.
+    // Dynamic shell completion. It does nothing unless the `COMPLETE` env var is
+    // set (a tab press or `heph tool completions` registration). When it is set,
+    // it prints the candidates or the registration script and exits the process.
+    // It runs before the supervisor fork and the logger, so a tab press never
+    // forks the sidecar or writes a log line. The address completers start their
+    // own short-lived engine when they need one. The shells are clap's, except
+    // that zsh's registration adds no space after a `//pkg:` candidate.
     clap_complete::CompleteEnv::with_factory(Cli::command)
         .shells(heph::commands::tool::completions::SHELLS)
         .complete();
 
     // Ignore SIGTTOU/SIGTTIN so terminal-control syscalls from a background
     // process group do not stop the process. With SIGTTOU ignored, `tcsetattr`
-    // and `tcsetpgrp` from the background *succeed*, so whoever changes the
-    // terminal's settings checks that it is the foreground first
+    // and `tcsetpgrp` from the background *succeed*, so code that changes the
+    // terminal's settings must first check that it is in the foreground
     // (`hproc::pty::is_foreground`). With SIGTTIN ignored, a read of the
-    // terminal fails with EIO. Test subprocesses can move the foreground process
-    // group off heph3 (e.g. Go test runners that grab the terminal) and exit
-    // without restoring; the next TUI raw-mode toggle in
-    // `crossterm::terminal::enable_raw_mode` would otherwise freeze the entire
-    // process (observed as a deadlock — every thread stopped, tokio runtime
-    // appears hung).
+    // terminal fails with EIO.
+    //
+    // A subprocess (e.g. a Go test runner that takes the terminal) can move the
+    // foreground process group away from heph and exit without restoring it.
+    // Without this, the next `crossterm::terminal::enable_raw_mode` of the TUI
+    // stops every thread of the process, which looks like a deadlock.
     // SAFETY: signal(2) at process startup, before any thread spawns.
     unsafe {
         libc::signal(libc::SIGTTOU, libc::SIG_IGN);
@@ -151,42 +146,39 @@ fn main() -> ExitCode {
         libc::signal(libc::SIGTTIN, libc::SIG_IGN);
     }
 
-    // Raise the open-file limit before any build work: heph holds an flock fd
-    // per in-use cached artifact, and the default macOS soft limit (256) is
-    // exhausted almost immediately on a wide build.
+    // Raise the open-file limit before any build work: heph holds one flock fd
+    // per cached artifact in use, and a wide build soon reaches the default macOS
+    // soft limit (256).
     heph::fdlimit::raise_open_file_limit();
 
     // Before the logger, which `run --raw` silences. A soft parse rather than a
-    // look through argv: after `--`, `--raw` is the tool's.
+    // search through argv: after `--`, `--raw` is an argument of the tool.
     let soft_match = Cli::command().try_get_matches();
-    // The process's session (`heph session …`): owned here and handed to what
-    // records into it — the sink (which tees log lines into it), the command
-    // (which hands it to `new_engine` and `run_app` as their own argument), the
-    // diag sweeper, the error renderer — then finished below with the exit
-    // code. Configured once the command line is parsed.
+    // The session of this process (`heph session …`). `main` owns it and gives it
+    // to everything that records into it: the sink (which copies log lines into
+    // it), the command (which passes it to `new_engine` and `run_app`), the diag
+    // sweeper and the error renderer. It is configured once the command line is
+    // parsed, and finished below with the exit code.
     let session = Arc::new(SessionSlot::new());
-    // `run --raw` is a tool's own invocation: its stderr carries the tool's
-    // bytes and heph's failures, nothing else. It sets up no session at all —
-    // no directory, no recorder, no start line, no "records no session"
-    // warning. The log's quiet filter is the same flag.
+    // With `run --raw`, stderr carries only the bytes of the tool and the failures
+    // of heph. It sets up no session at all: no directory, no recorder, no start
+    // line, no "records no session" warning. The same flag makes the log quiet.
     let raw = raw_requested(&soft_match);
     let sink = log::init(raw, Arc::clone(&session));
     heph::tui::panic::install();
 
-    // Self-upgrade BEFORE matching the command. A workspace can pin a newer heph
-    // that defines subcommands this binary doesn't, and `get_matches()` below
-    // hard-exits on an "unrecognized subcommand" — so if the upgrade ran after
-    // matching, `heph <newcmd>` would die before the upgrade that adds <newcmd>
-    // ever fired. Do a *soft* parse first (tolerates an unknown command), upgrade
-    // (a successful upgrade re-execs into the pin and never returns), then act
-    // on the parse below in whichever binary ends up running. The upgrade also runs
-    // *before* the supervisor fork so a re-exec can't orphan a sidecar.
+    // Self-upgrade BEFORE acting on the parse. A workspace can pin a newer heph
+    // that has subcommands this binary does not know. If the parse error came
+    // first, `heph <newcmd>` would exit before the upgrade that adds <newcmd>.
+    // So the parse above is *soft* (it tolerates an unknown command), then comes
+    // the upgrade, which on success re-execs into the pin and never returns. The
+    // upgrade also runs *before* the supervisor fork, so a re-exec cannot orphan
+    // a sidecar.
     //
-    // A missing-workspace (`NoConfig`) result is fatal only when this binary
-    // positively recognizes a real, non-`version` command: `version` must work
-    // outside a workspace, and an unrecognized command (the forward-compat case)
-    // falls through so the real parse can emit clap's canonical diagnostic.
-    // A command in `NEVER_SELF_UPGRADE_COMMANDS` skips the upgrade entirely.
+    // A missing workspace (`NoConfig`) is fatal only for a command that this
+    // binary knows and that needs a workspace. An unknown command continues, so
+    // that the parse below prints clap's own error.
+    // A command in `NEVER_SELF_UPGRADE_COMMANDS` skips the upgrade.
     let upgrade = if never_self_upgrades(&soft_match) {
         Ok(())
     } else {
@@ -201,24 +193,22 @@ fn main() -> ExitCode {
         }
     }
 
-    // Real parse — by here we've either re-exec'd into the pinned version (never
-    // returns) or stayed on this binary, so the soft parse above is this
-    // binary's parse of the same argv: its error is the one a fresh parse would
-    // raise. Hard-exits with clap's canonical diagnostic on a genuinely unknown
-    // command or bad flags. Keeping the matches also lets the telemetry
-    // reporter enumerate the exact args/flags set — generically, for every
-    // command, with no per-command list.
-    // An output flag on a command without a JSON form gets a tip naming what
-    // to use instead, and a mistyped subcommand is offered the nearest name,
-    // never an alias; the exit code stays clap's 2. A `--jq` filter that does
-    // not compile is heph's failure, not a usage error: exit 1.
+    // This binary is the one that runs the command, so the soft parse above is the
+    // real one. An unknown command or a bad flag exits here with clap's own
+    // error. The matches are kept because telemetry reads from them which args
+    // and flags are set, for every command, without a list per command.
+    //
+    // An output flag on a command without a JSON form gets a tip that names what
+    // to use instead. A mistyped subcommand gets the nearest name, never an
+    // alias. The exit code stays clap's 2. A `--jq` filter that does not compile
+    // is a failure of heph, not a usage error: exit 1.
     let matches = soft_match.unwrap_or_else(|e| {
         let cmd = Cli::command();
         let e = commands::cli_typo::with_subcommand_suggestion(e, &cmd, std::env::args_os());
         let e = commands::json_contract::with_no_json_hint(e, &cmd, std::env::args_os());
         if let Some(code) = output::parse_error_exit_code(&e) {
-            // Best effort, as clap's own `exit`: with stderr gone the exit
-            // code is all that is left to say it.
+            // Best effort, as in clap's own `exit`: when stderr is closed, only
+            // the exit code can report the error.
             if let Err(print_err) = e.print() {
                 drop(print_err);
             }
@@ -231,8 +221,8 @@ fn main() -> ExitCode {
         Err(e) => e.exit(),
     };
     // A build flag on a command that builds nothing is accepted for one
-    // release: named in a warning, then dropped, so `-j 4 --resource cpu=8`
-    // or `--pprof-cpu` does nothing there (D7).
+    // release. A warning names it, and it is dropped, so `-j 4 --resource cpu=8`
+    // or `--pprof-cpu` does nothing there.
     if let Some((command, given)) = cli.command.ignored_build_flags() {
         // Once per flag: `given` holds each flag once, however often it
         // was repeated. stderr only, so a `--json` stdout stays a document.
@@ -249,8 +239,8 @@ fn main() -> ExitCode {
     if let Some(table) = output::fields_help(&matches) {
         use std::io::Write as _;
         return match std::io::stdout().write_all(table.as_bytes()) {
-            // A reader that closed the pipe (`| head -1`) took what it
-            // wanted: exit 0, as every other output path does.
+            // A reader that closed the pipe (`| head -1`) has what it needs:
+            // exit 0, as every other output path does.
             Ok(()) => ExitCode::SUCCESS,
             Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
             Err(e) => {
@@ -260,36 +250,33 @@ fn main() -> ExitCode {
         };
     }
 
-    // Set up the supervisor sidecar that will SIGKILL every tracked child
-    // process group when this binary exits — including hard-kill scenarios.
-    // Only its socketpair is made here, while still single-threaded; the
-    // sidecar process itself is spawned before the first child (or cdylib
-    // plugin load), so a command that spawns nothing never pays for it.
+    // Set up the supervisor sidecar, which SIGKILLs every tracked child process
+    // group when this binary exits, also when it is killed. Only its socketpair is
+    // made here, while the process is still single-threaded. The sidecar itself is
+    // spawned before the first child (or cdylib plugin load), so a command that
+    // spawns nothing does not pay for it.
     if let Err(e) = heph::process_supervisor::init() {
         error!(error = %format!("{e:#}"), "Failed to start process supervisor");
         return ExitCode::FAILURE;
     }
 
-    // Telemetry decision is taken up front (the env kill switch, then the
-    // config read only when the switch is unset), but the event is
-    // recorded at exit: spooled, and handed to a detached flusher when the
-    // spool is due — never waited on. On CI the runner — and its spool — is
-    // ephemeral and kills detached processes, so CI sends synchronously.
+    // Whether telemetry is on is decided here: by the env variable that turns it
+    // off, then by the config, which is read only when the variable is unset. The
+    // event is recorded at exit. It goes to a spool, and when the spool is due, a
+    // detached flusher sends it, which heph never waits for. A CI runner loses its
+    // spool and kills detached processes, so on CI heph sends synchronously.
     let telemetry_on =
         heph::telemetry::is_enabled(commands::bootstrap::telemetry_enabled_from_config);
-    // Warm the repo fingerprint off the hot path: the git root walk runs on a
-    // detached thread now so the exit-time flush only reads the cached result.
+    // Compute the repo fingerprint early: the walk to the git root runs on a
+    // detached thread, so the flush at exit only reads the cached result.
     if telemetry_on {
         heph::telemetry::prewarm();
     }
     let started_at = std::time::Instant::now();
 
-    // Always-on hang diagnostics. An opt-in dumper is useless for the hang you
-    // did not anticipate — you would have to have passed a flag on the run that
-    // is already stuck. Costs one `signal(2)` at startup; the file is opened
-    // lazily inside the handler.
-    // Applied before any engine is constructed, since it decides whether the
-    // engine resolves scratch caches at all.
+    // Hang diagnostics are always on: nobody passes a flag to a run they do not
+    // expect to hang. This costs one `signal(2)` at startup. The dump file is only
+    // opened when a dump is requested.
     diag::install(cli.global.diag_backtrace, Arc::clone(&session));
 
     // `-j` / `--resource`: each engine the command builds reads them from
@@ -312,10 +299,10 @@ fn main() -> ExitCode {
         None => None,
     };
 
-    // Where this process records its session: read from the environment once,
-    // here, and handed to the slot — never by the engine. Outside every cache
-    // key, and the session's id and directory are never exported to the
-    // environment (a target's `pass_env` would see them).
+    // Where this process records its session. The environment is read once, here,
+    // and never by the engine. Nothing about the session is in a cache key, and its
+    // id and directory are never exported to the environment, where the `pass_env`
+    // of a target would see them.
     let home = std::env::var_os("HOME");
     session.configure(
         if raw {
@@ -330,13 +317,14 @@ fn main() -> ExitCode {
             .map(|a| a.to_string_lossy().into_owned())
             .collect(),
     );
-    // A lock-wait notice names the holder's session even when this run records
-    // none: `HEPH_NO_SESSION` turns recording off, not looking.
+    // A lock-wait notice names the session of the lock holder, even when this run
+    // is not listed itself: `HEPH_NO_SESSION` does not stop heph from reading the
+    // sessions of others.
     session.configure_lookup(SessionRoot::for_reading(home.as_deref()));
 
     let exec_result = cli.command.execute(sink, &session, &cli.global);
-    // `heph run --raw` of an entrypoint whose tool a signal killed: heph dies
-    // of the same signal, below, once everything else on the way out ran.
+    // When a signal kills the tool of `heph run --raw`, heph dies of the same
+    // signal, below, after the rest of the exit work.
     let reraise = exec_result
         .as_ref()
         .err()
@@ -352,18 +340,18 @@ fn main() -> ExitCode {
         Err(e) => exit_code_for(e, &session, commands::bootstrap::cancel_requested()),
     };
     let result = ExitCode::from(code);
-    // `End` and the lock release, before anything slow on the way out
+    // Record `End` and release the lock before the slow parts of the exit
     // (telemetry, the profiler). A process killed by a signal has no code.
     session.finish(match reraise {
         Some(_) => None,
         None => Some(i32::from(code)),
     });
 
-    // Best-effort, opt-out usage telemetry: spool this invocation's event and,
-    // when due, spawn the detached flusher (CI sends inline). Opted out, record
-    // nothing; a spool left from before the opt-out is sent once by a detached
-    // `__telemetry-flush --opt-out` (inline on CI) and then deleted, sent or
-    // not. Never changes the exit code.
+    // Best-effort, opt-out usage telemetry: spool the event of this invocation
+    // and, when the spool is due, spawn the detached flusher (CI sends inline).
+    // When opted out, record nothing. A spool from before the opt-out is sent once
+    // by a detached `__telemetry-flush --opt-out` (inline on CI), then deleted even
+    // if the send failed. This never changes the exit code.
     if telemetry_on {
         heph::telemetry::record_invocation(
             &matches,
@@ -397,20 +385,20 @@ fn main() -> ExitCode {
 /// `cancel_requested` is [`commands::bootstrap::cancel_requested`]: the user
 /// stopped the command.
 fn exit_code_for(e: &anyhow::Error, session: &SessionSlot, cancel_requested: bool) -> u8 {
-    // An entrypoint's program ended without success, with a code or killed
-    // by a signal: 1, or 130 when heph received the stop that ended it
-    // (error-reporting U15, U19). Nothing to render: the program said what it
-    // had to say, and its own status is on the `✗` line, its only carrier
-    // (a stable format, docs/ENTRYPOINTS.md; `--json` of an entrypoint is
-    // refused). Under `--raw` the exit is the program's own: its code, or
-    // (re-raised by `main`) its signal, whoever stopped it.
+    // The program of an entrypoint failed, with a code or killed by a signal: 1,
+    // or 130 when heph received the stop that ended it. There is nothing to
+    // render: the program printed its own output, and its status is on the `✗`
+    // line. That line is the only place with the status, so its format is stable
+    // (docs/ENTRYPOINTS.md; `--json` of an entrypoint is refused). Under `--raw`,
+    // heph exits as the program did, whoever stopped it: with its code, or by its
+    // signal, which `main` raises again.
     if let Some(tool) = e.downcast_ref::<commands::run::ToolExit>() {
         if tool.transparent {
             return match tool.exit {
                 // A wait status carries 0–255, so this never falls back.
                 hcore::process::Exit::Code(code) => u8::try_from(code).unwrap_or(1),
-                // Re-raised by `main` once everything else on the way out ran;
-                // the code is what is left if that ever returned.
+                // `main` raises the signal again after the rest of the exit work.
+                // The code only counts if that returns.
                 hcore::process::Exit::Signal(sig) => u8::try_from(128 + sig).unwrap_or(1),
             };
         }
@@ -420,17 +408,17 @@ fn exit_code_for(e: &anyhow::Error, session: &SessionSlot, cancel_requested: boo
             1
         };
     }
-    // `--jq`: a filter that failed while it ran is 1, as every failure of
-    // heph's own; a cancelled one is 130. An output
-    // flag a command refused after parsing (`tool build-fmt -`) is 2, as
-    // clap's refusals are.
+    // `--jq`: a filter that failed while it ran exits 1, like every failure of
+    // heph itself, and a cancelled one exits 130. An output flag that a command
+    // refused after parsing (`tool build-fmt -`) exits 2, like a flag that clap
+    // refuses.
     if let Some(code) = output::exit_code(e) {
         report(e, session);
         return code;
     }
-    // `heph tool codegen` findings: the report is printed, exit 1, or 130
-    // when the user stopped the check (I6). Its failures are ordinary
-    // errors, below: 1, or 130 for a cancel (U15).
+    // `heph tool codegen` has findings, and its report is already printed: exit 1,
+    // or 130 when the user stopped the check. Its failures are ordinary errors,
+    // below: 1, or 130 for a cancel.
     if e.downcast_ref::<commands::tool::codegen::CodegenExit>()
         .is_some()
     {
@@ -440,9 +428,9 @@ fn exit_code_for(e: &anyhow::Error, session: &SessionSlot, cancel_requested: boo
             1
         };
     }
-    // `heph session attach` mirroring the session it followed: 1 or 130,
-    // nothing to render (`session::exit_code`, the mapping its tests pin).
-    // The command's own failures are ordinary errors, below.
+    // `heph session attach` exits like the session it followed: 1 or 130, with
+    // nothing to render (the mapping is in `session::exit_code`). The command's
+    // own failures are ordinary errors, below.
     if let Some(code) = commands::session::exit_code(e) {
         return code;
     }
@@ -450,20 +438,20 @@ fn exit_code_for(e: &anyhow::Error, session: &SessionSlot, cancel_requested: boo
     if e.downcast_ref::<commands::log::NoLog>().is_some() {
         return 1;
     }
-    // heph's own failure after the target resolved to an entrypoint (or a
-    // Ctrl-C before its tool started): its box, and 1 (or 130).
+    // heph itself failed after the target resolved to an entrypoint, or a Ctrl-C
+    // came before its tool started: render the error, and exit 1 (or 130).
     if let Some(failed) = e.downcast_ref::<commands::run::InvokeFailed>() {
         report(&failed.error, session);
         return failed.code;
     }
     report(e, session);
-    // A cancel exits 130 (error-reporting I6), in every mode, and a failure
-    // the user then stopped too: the stop is read from the trigger, since the
-    // failure boxes carry no trace of it. Without the trigger, the error must
-    // be nothing but cancels (inside a `MultiError` or a memoizer-shared
-    // error included, a `.context(CancelledError)` too): a cancel beside a
-    // genuine failure is a sibling `--fail-fast` stopped, and that run
-    // failed, exit 1 (RUN-24). The engine records by the same rule (U39).
+    // A cancel exits 130 in every mode, and so does a failure after which the user
+    // stopped the command. `cancel_requested` reports that stop, because the
+    // failures do not show it. Without a stop, the error must hold only cancels.
+    // They can be inside a `MultiError`, inside an error that the memoizer shares,
+    // or a `.context(CancelledError)`. A cancel beside a real failure is a sibling
+    // that `--fail-fast` stopped: that run failed, exit 1. The engine records the
+    // outcome by the same rule.
     let cancelled = cancel_requested || commands::errors::is_cancelled(e);
     if cancelled {
         commands::run::EXIT_CANCELLED
@@ -472,10 +460,9 @@ fn exit_code_for(e: &anyhow::Error, session: &SessionSlot, cancel_requested: boo
     }
 }
 
-/// Render a graphical diagnostic if the error chain carries one
-/// (Starlark/Go diagnostics from single-error commands). The TUI is already
-/// torn down here, so plain stderr output is safe. Falls back to the one-line
-/// log when nothing renderable is found.
+/// Render a graphical diagnostic if the error chain has one (Starlark/Go
+/// diagnostics from single-error commands), or log one line if it has none. The
+/// TUI has already ended here, so plain stderr output is safe.
 fn report(err: &anyhow::Error, session: &SessionSlot) {
     if !heph::commands::errors::render_anyhow(err, session) {
         error!(error = %format!("{err:#}"), "Failed");
@@ -484,19 +471,19 @@ fn report(err: &anyhow::Error, session: &SessionSlot) {
 
 /// The hidden exec-runner invocations.
 enum RunnerInvocation {
-    /// `heph __runner-exec -- <program> <args…>` — the per-target client heph
-    /// forks in the target's place.
+    /// `heph __runner-exec -- <program> <args…>`: the client that heph forks for
+    /// each target, in place of the target's program.
     Client { argv: Vec<std::ffi::OsString> },
-    /// `heph __runner-agent --socket <path>` — the long-lived helper that lives
-    /// inside a held-open environment.
+    /// `heph __runner-agent --socket <path>`: the long-lived helper that runs
+    /// inside an environment that is kept open.
     Agent { socket: std::path::PathBuf },
 }
 
 /// Detect either exec-runner subcommand.
 ///
-/// `args_os`, not `args`: the client's argv is the target's own, and a target
-/// argument that is not valid UTF-8 is legal on every supported target — a
-/// `String`-based scan would panic the client before it ever reached the agent.
+/// `args_os`, not `args`: the client's argv is that of the target, and a target's
+/// argument need not be valid UTF-8 on any supported platform. `args` would panic
+/// the client before it reaches the agent.
 fn parse_runner_args() -> Option<RunnerInvocation> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next()?;
@@ -522,22 +509,20 @@ fn parse_runner_args() -> Option<RunnerInvocation> {
     None
 }
 
-/// Detect the hidden `__supervisor --ipc-fd <N>` invocation without dragging
-/// clap into a hot path that runs at every startup.
 /// The applet argv for `heph __coreutils <applet> …`, or for a shim symlink
-/// whose `argv[0]` names one — the busybox-style path that
-/// [`hcoreutils::shim_dir`] materializes and the exec driver puts on `PATH`.
+/// whose `argv[0]` names an applet, as in busybox. [`hcoreutils::shim_dir`]
+/// creates the symlinks, and the exec driver puts them on `PATH`.
 ///
 /// Returns argv with the *applet* name at index 0, which is what every
-/// `uumain` expects. Reads `args_os`, because a non-UTF-8 operand (a filename)
-/// would panic `args()` — and filenames are exactly what these take.
+/// `uumain` expects. Reads `args_os`, because the operands are filenames, and
+/// one that is not UTF-8 would panic `args()`.
 fn parse_coreutils_args() -> Option<Vec<std::ffi::OsString>> {
     coreutils_argv(std::env::args_os())
 }
 
-/// The argv split, over any iterator so it can be tested against the other
-/// fast paths `main` dispatches — this one runs first, so it must decline
-/// `__supervisor` and `__runner-exec` cleanly or it would eat them.
+/// The argv split, over any iterator so that a test can call it. It runs before
+/// the other hidden subcommands that `main` dispatches, so it must return `None`
+/// for `__supervisor` and `__runner-exec`.
 fn coreutils_argv(
     mut argv: impl Iterator<Item = std::ffi::OsString>,
 ) -> Option<Vec<std::ffi::OsString>> {
@@ -566,9 +551,9 @@ fn coreutils_argv(
 
 /// Run the applet named by `argv[0]` and exit. Never returns.
 ///
-/// An applet owns stdout/stderr and may exit on its own; that is contained
-/// because this is always a dedicated process, which is also why the engine
-/// must never call into `hcoreutils` in-process.
+/// An applet writes to stdout/stderr and may exit the process. That is safe here,
+/// because this process runs only the applet. For the same reason, the engine must
+/// never call `hcoreutils` in its own process.
 fn coreutils_main(argv: Vec<std::ffi::OsString>) -> ! {
     let name = argv
         .first()
@@ -576,10 +561,9 @@ fn coreutils_main(argv: Vec<std::ffi::OsString>) -> ! {
         .unwrap_or_default();
     match hcoreutils::dispatch(&name, argv) {
         Some(code) => std::process::exit(code),
-        // Only reachable through the explicit `__coreutils` form; the shim path
-        // already checked the name. 127 is the shell's "command not found",
-        // which is what this is. `eprintln!` because no subscriber exists yet —
-        // this runs before logging is initialized, by design.
+        // Only the explicit `__coreutils` form gets here: the shim path already
+        // checked the name. 127 is the shell's "command not found". `eprintln!`
+        // because this runs before the logger, so no subscriber exists.
         None => {
             eprintln!(
                 "heph __coreutils: no builtin utility named {name:?}. \
@@ -591,6 +575,8 @@ fn coreutils_main(argv: Vec<std::ffi::OsString>) -> ! {
     }
 }
 
+/// Detect the hidden `__supervisor --ipc-fd <N>` invocation without clap, because
+/// this runs at every startup.
 fn parse_supervisor_args() -> Option<i32> {
     let mut args = std::env::args().skip(1);
     if args.next()? != "__supervisor" {
@@ -605,12 +591,12 @@ fn parse_supervisor_args() -> Option<i32> {
 
 /// Commands that run outside a workspace, each as its subcommand path. They
 /// neither read `.hephconfig` nor touch the build graph, so a missing workspace
-/// must not block them: `version` prints the build string, `gen-docs` emits the
+/// must not block them: `version` prints the build string, `gen-docs` prints the
 /// CLI reference from clap, `tool config-schema` prints the config's JSON
 /// Schema, `tool completions` prints a shell's registration script (sourced
 /// from a shell rc, in whatever directory the shell starts in). Inside a
-/// workspace the self-upgrade still runs first, which is what makes a pinned
-/// workspace's schema its own version's.
+/// workspace the self-upgrade still runs first, so a workspace that pins a
+/// version gets the schema of that version.
 const NO_CONFIG_COMMANDS: &[&[&str]] = &[
     &["version"],
     &["gen-docs"],
@@ -619,9 +605,9 @@ const NO_CONFIG_COMMANDS: &[&[&str]] = &[
 ];
 
 /// Commands that never self-upgrade, inside a workspace or out of one. They
-/// answer for *this* binary, so handing over to a workspace's pin would answer
-/// for another: `tool probe-native` loads a library into this binary and reports
-/// what it requires, which its author writes into its manifest.
+/// report on *this* binary, and the version that a workspace pins is another one.
+/// `tool probe-native` loads a library into this binary and reports what the
+/// library requires, which its author writes into its manifest.
 const NEVER_SELF_UPGRADE_COMMANDS: &[&[&str]] = &[&["tool", "probe-native"]];
 
 /// Whether the soft pre-parse names a command in `NEVER_SELF_UPGRADE_COMMANDS`.
@@ -640,14 +626,12 @@ fn raw_requested(soft_match: &Result<clap::ArgMatches, clap::Error>) -> bool {
     })
 }
 
-/// Whether a `NoConfig` (not-in-a-workspace) self-upgrade result may be tolerated
-/// for this invocation, decided from a soft pre-parse of the CLI args.
+/// Whether this invocation may continue when the self-upgrade returns `NoConfig`
+/// (no workspace), decided from a soft pre-parse of the CLI args.
 ///
-/// Tolerated unless the args name a real, workspace-requiring command. The
-/// commands in `NO_CONFIG_COMMANDS` run anywhere, and an *unrecognized* command
-/// (the `Err` case — a workspace pin may add it) falls through to the real parse,
-/// which surfaces clap's canonical error. Any other recognized command
-/// legitimately needs a workspace, so its `NoConfig` stays fatal.
+/// The commands in `NO_CONFIG_COMMANDS` run anywhere. An *unknown* command (the
+/// `Err` case) also continues, so that `main` prints clap's own error. Every
+/// other command needs a workspace, so its `NoConfig` is fatal.
 fn no_config_tolerable(soft_match: &Result<clap::ArgMatches, clap::Error>) -> bool {
     match soft_match {
         Ok(m) => NO_CONFIG_COMMANDS.iter().any(|path| names_command(m, path)),
@@ -671,12 +655,11 @@ fn names_command(m: &clap::ArgMatches, path: &[&str]) -> bool {
 mod tests {
     use super::*;
 
-    /// A cancel exits 130 (I6): an error that is only a cancel (in the
-    /// chain, every member of a `MultiError`, behind a memoizer's shared
-    /// error), and any failure the user then stopped (the trigger fired). An
-    /// ordinary failure exits 1, and so does one `--fail-fast` then stopped
-    /// the siblings of (RUN-24): the cancels beside it are its doing, not the
-    /// user's.
+    /// An error that is only a cancel exits 130: in the chain, as every member of a
+    /// `MultiError`, or behind an error that the memoizer shares. So does any
+    /// failure after which the user stopped the command. An ordinary failure
+    /// exits 1, also when `--fail-fast` then stopped its siblings: the user did
+    /// not cause the cancels beside it.
     #[test]
     fn exit_code_for_maps_a_cancel_to_130() {
         use heph::engine::error::CancelledError;
@@ -707,7 +690,7 @@ mod tests {
             130,
             "a failure, the fail-fast stop, then the user's stop"
         );
-        // A second holder, so the memoizer cannot hand the error back whole.
+        // A second reference, so `unwrap_arc_err` cannot return the error itself.
         let shared = Arc::new(cancel());
         let behind = hcore::hmemoizer::unwrap_arc_err(Arc::clone(&shared));
         assert!(
@@ -715,8 +698,8 @@ mod tests {
             "the shared wrapper hides the type from a plain downcast"
         );
         assert_eq!(code(behind, false), 130, "a cancel behind SharedAnyhow");
-        // A run the stop ended, its own error kept under the cancel
-        // (execute's `.context(CancelledError)`).
+        // A run that the stop ended keeps its own error under the cancel:
+        // `execute` adds `.context(CancelledError)`.
         let stopped_run = || anyhow::anyhow!("boom").context(CancelledError);
         assert_eq!(code(stopped_run(), false), 130, "a cancel as a context");
         let stopped_runs =
@@ -739,9 +722,9 @@ mod tests {
         );
     }
 
-    /// `heph tool codegen` exits 1 for findings or a failure (U15), and 130
-    /// for a cancel (I6): a failure that is only a cancel, or any end the
-    /// user stopped, findings included.
+    /// `heph tool codegen` exits 1 for findings or a failure. It exits 130 for a
+    /// failure that is only a cancel, and whenever the user stopped it, also with
+    /// findings.
     #[test]
     fn exit_code_for_maps_a_codegen_cancel_to_130() {
         use heph::commands::tool::codegen::CodegenExit;
@@ -759,9 +742,10 @@ mod tests {
         assert_eq!(code(findings(), false), 1, "findings");
     }
 
-    /// An entrypoint's tool that failed: 1, or 130 when the user stopped it
-    /// (U15, U19); under `--raw` its own code whoever stopped it (a signal
-    /// death is re-raised by `main`, 128+N only if that returned).
+    /// When the tool of an entrypoint fails, heph exits 1, or 130 when the user
+    /// stopped it. Under `--raw` it exits with the code of the tool, whoever
+    /// stopped it. When a signal killed the tool, `main` raises that signal again,
+    /// and 128+N only counts if that returns.
     #[test]
     fn exit_code_for_passes_a_raw_tool_exit_through() {
         use hcore::process::Exit;
@@ -794,9 +778,9 @@ mod tests {
 
     #[test]
     fn coreutils_dispatch_declines_the_other_fast_paths() {
-        // This runs *first* in `main`, ahead of the supervisor and runner
-        // branches. Eating one of their invocations would kill the sidecar with
-        // a broken pipe rather than an error anyone could read.
+        // This runs *first* in `main`, before the supervisor and runner
+        // branches. If it took one of their invocations, the sidecar would die
+        // with a broken pipe and no readable error.
         assert_eq!(
             split(&["/usr/local/bin/heph", "__supervisor", "--ipc-fd", "3"]),
             None
@@ -811,14 +795,14 @@ mod tests {
 
     #[test]
     fn coreutils_dispatch_reads_the_explicit_form() {
-        // The applet name leads the argv it is handed, which is what every
-        // `uumain` expects.
+        // The applet name comes first in the argv, which is what every `uumain`
+        // expects.
         assert_eq!(
             split(&["/usr/local/bin/heph", "__coreutils", "cp", "-r", "a", "b"]),
             Some(vec!["cp".into(), "-r".into(), "a".into(), "b".into()])
         );
-        // Named, but not one of ours: still parsed here, and rejected with a
-        // "command not found" by the caller rather than falling into clap.
+        // An applet that heph does not have is still parsed here, so the caller
+        // rejects it with "command not found" and clap never sees it.
         assert_eq!(
             split(&["/usr/local/bin/heph", "__coreutils", "awk"]),
             Some(vec!["awk".to_string()])
@@ -829,7 +813,7 @@ mod tests {
     #[test]
     fn coreutils_dispatch_reads_a_shim_symlink() {
         // `<shim dir>/cp -r a b`: argv[0] is the applet, and the rest is the
-        // recipe's own arguments untouched.
+        // recipe's own arguments, unchanged.
         assert_eq!(
             split(&["/heph-home/coreutils/v1-abc/bin/cp", "-r", "a", "b"]),
             Some(vec!["cp".into(), "-r".into(), "a".into(), "b".into()])
@@ -841,7 +825,8 @@ mod tests {
 
     #[test]
     fn raw_after_the_separator_is_the_tools() {
-        // What follows `--` is the tool's argument: it must not quiet heph's log.
+        // What follows `--` is an argument of the tool, so it must not make the log
+        // of heph quiet.
         assert!(raw_requested(&soft(&["heph", "run", "//x", "--raw"])));
         assert!(!raw_requested(&soft(&[
             "heph", "run", "//x", "--", "--raw"
@@ -850,20 +835,19 @@ mod tests {
 
     #[test]
     fn version_tolerates_missing_workspace() {
-        // `heph version` must keep working outside a workspace.
         assert!(no_config_tolerable(&soft(&["heph", "version"])));
     }
 
     #[test]
     fn gen_docs_tolerates_missing_workspace() {
-        // `heph gen-docs` only renders clap's CLI reference — no workspace needed.
+        // `heph gen-docs` only renders clap's CLI reference.
         assert!(no_config_tolerable(&soft(&["heph", "gen-docs"])));
     }
 
     #[test]
     fn config_schema_tolerates_missing_workspace() {
-        // The schema is the binary's own; an editor setup may ask for it from
-        // anywhere.
+        // The schema comes from the binary, and an editor setup may ask for it
+        // from any directory.
         assert!(no_config_tolerable(&soft(&[
             "heph",
             "tool",
@@ -877,8 +861,8 @@ mod tests {
     #[test]
     fn completions_tolerate_missing_workspace() {
         // `source <(heph tool completions zsh)` runs from a shell rc, in
-        // whatever directory the shell starts in. The script is the binary's
-        // own; candidates are resolved later, per tab press.
+        // whatever directory the shell starts in. The script comes from the
+        // binary, and candidates are resolved later, at each tab press.
         for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
             assert!(
                 no_config_tolerable(&soft(&["heph", "tool", "completions", shell])),
@@ -889,8 +873,8 @@ mod tests {
 
     #[test]
     fn probe_native_never_self_upgrades() {
-        // `heph-bench` runs it outside any workspace (no `.hephconfig`), and
-        // inside one it must still answer for this binary, not the pin.
+        // `heph-bench` runs it outside any workspace (no `.hephconfig`). Inside
+        // one, it must report on this binary, not on the version pinned there.
         assert!(never_self_upgrades(&soft(&[
             "heph",
             "tool",
@@ -907,16 +891,13 @@ mod tests {
 
     #[test]
     fn unknown_command_tolerates_missing_workspace() {
-        // Forward-compat: a workspace pin may add this command. Upgrading is the
-        // whole point, so a NoConfig here must not be fatal — the real parse
-        // afterward surfaces clap's "unrecognized subcommand" diagnostic.
+        // A newer heph may have this command. `NoConfig` must not be fatal here, so
+        // that the user gets clap's "unrecognized subcommand" error.
         assert!(no_config_tolerable(&soft(&["heph", "totally-new-cmd"])));
     }
 
     #[test]
     fn real_command_requires_workspace() {
-        // A recognized, non-`version` command run outside a workspace is a genuine
-        // error — keep NoConfig fatal so it isn't silently tolerated.
         assert!(!no_config_tolerable(&soft(&["heph", "validate"])));
     }
 }

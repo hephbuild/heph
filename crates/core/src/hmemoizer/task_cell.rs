@@ -1,63 +1,57 @@
-//! Task-backed memoizer cell: the computation is a spawned tokio task, not a
-//! future cooperatively polled by its awaiters.
+//! A memoizer cell backed by a task: the computation is a spawned tokio task,
+//! not a future that its awaiters poll.
 //!
-//! The poll-based cell it replaced existed for two constraints that no longer
-//! hold: plugin-linked code had no runtime context (fixed by spawn-at-the-seam
-//! — every ABI entry point body now runs on its side's runtime), and
-//! cancellation-by-abandonment (a future nobody polls) broke `futures::Shared`
-//! and fair-semaphore semantics. Here the computation is always polled by the
-//! runtime, and cancellation is an explicit `JoinHandle::abort`, so the driver
-//! election, the hand-rolled waker slab, and the stall-ticker insurance all
-//! have nothing left to insure.
+//! The runtime always polls the computation, and cancellation is an explicit
+//! `JoinHandle::abort`. If the awaiters polled it, abandoning it would leave a
+//! future that nobody polls. Such a future breaks `futures::Shared` and fair
+//! semaphores.
 //!
-//! State machine: a cell is spawned `Running` and only ever moves to `Done`.
-//! There is no `Idle` and no reuse: cancellation *evicts* the cell from the
-//! map (the `cancel_abandoned` protocol carried over from the poll cell, with
-//! `abort()` in place of take-future-and-drop), and a later caller builds a
-//! fresh cell. A task publishes only into its own cell, so a publish that
-//! races eviction lands in an unreachable cell and is harmless. A value from
-//! elsewhere can end a cell too ([`TaskInner::settle`]): its task then has
-//! nothing left to publish, and is aborted.
+//! State machine: a cell starts as `Running` and only ever moves to `Done`.
+//! There is no `Idle` state, and a cell is not reused. Cancellation *evicts* the
+//! cell from the map, and a later caller builds a fresh one. A task publishes
+//! only into its own cell. So a publish that races an eviction writes to a cell
+//! that nobody can reach, which is harmless. A value from elsewhere can also end
+//! a cell ([`TaskInner::settle`]). Its task then has nothing left to publish,
+//! and is aborted.
 //!
 //! ## The arbiter lock
 //!
-//! The poll cell proves "interest == 0 ∧ !done ⇒ abandoned" through the
-//! completer's own interest release. That proof's premise dies here — the
-//! completer is the task, and it holds no interest. Instead, publish and the
-//! cancel decision serialize on the *cache* lock: publish sets `done` (and
-//! drops the task handle) inside a cache-lock section, and cancellation
-//! re-reads `interest` and `is_done` under that same lock before evicting.
-//! No fence argument, no reasoning from the atomic alone.
+//! "interest == 0 ∧ !done ⇒ abandoned" does not follow from the `interest`
+//! atomic alone, because the task that completes the cell holds no interest.
+//! So publish and the cancel decision serialize on the *cache* lock. Publish
+//! sets `done` and drops the task handle while it holds the cache lock.
+//! Cancellation reads `interest` and `is_done` again under that same lock before
+//! it evicts. The argument needs no fence.
 //!
-//! The arbiter is **sharded by key hash** (see [`Maps::cells`]) — it is a
-//! per-key arbiter that happened to be implemented as one lock, and every
-//! operation on the map is confined to a single key. Read "the cache lock"
-//! throughout this module as "the shard owning this key"; publish and the
-//! cancel decision for one key still take the very same lock as each other,
-//! which is the whole of what the argument above needs.
+//! The arbiter is **sharded by key hash** (see [`Maps::cells`]). This is enough,
+//! because every operation on the map is confined to one key. In this module,
+//! "the cache lock" means "the lock of the shard that owns this key". Publish
+//! and the cancel decision for one key take the same lock, which is all that the
+//! argument above needs.
 //!
 //! ## No two bodies for one key, ever
 //!
-//! `abort()` is a request — the task dies when the runtime next processes it,
-//! and its destructors run on a runtime worker, not on the canceller's stack.
-//! A successor spawned in that window must not overlap the predecessor, so the
-//! canceller parks the aborted `JoinHandle` in a per-key grave and the
-//! successor's task awaits it before running its own body. Three orderings
-//! make this airtight rather than merely likely:
+//! `abort()` is only a request. The task dies when the runtime next processes
+//! it, and its destructors run on a runtime worker, not on the canceller's
+//! stack. A successor spawned before that must not overlap the predecessor. So
+//! the canceller puts the aborted `JoinHandle` in a per-key grave, and the
+//! successor's task awaits it before it runs its own body. Three orderings
+//! guarantee this:
 //!
-//! * The eviction, the handle-take, and the grave park are **one cache-lock
-//!   critical section** — a caller that finds the map vacant is guaranteed to
-//!   also find the grave (park-after-unlock would let it spawn grave-less).
-//! * A successor aborted *while still awaiting the grave* never started its
-//!   body, so its own handle is the wrong thing for generation N+2 to wait
-//!   on: its drop **re-parks** the not-yet-dead predecessor handle
-//!   (`ReGrave`), with the canceller's own insert ordered before the abort so
-//!   the re-park can never race it.
-//! * The successor **drains the grave in a loop** — a handle it awaited
-//!   resolves only after that task's drop ran, and any re-park that drop
-//!   performed is therefore visible to the re-check. Without the loop,
-//!   generation N+2 could take the dead N+1 handle before N+1's drop re-parks
-//!   the still-live N, and overlap it.
+//! * The eviction, taking the handle, and the insert into the grave are **one
+//!   critical section of the cache lock**. So a caller that finds the map vacant
+//!   also finds the grave. If the insert came after the unlock, that caller
+//!   could spawn without seeing a grave.
+//! * A successor aborted *while it still awaits the grave* never started its
+//!   body, so generation N+2 must not wait on that successor's handle. Its drop
+//!   **puts back** the handle of the predecessor, which may still be alive. The
+//!   canceller does its own insert before the abort, so the two inserts cannot
+//!   race.
+//! * The successor **drains the grave in a loop**. A handle that it awaits
+//!   resolves only after the drop of that task ran. So the next check sees any
+//!   handle that this drop put back. Without the loop, generation N+2 could take
+//!   the dead N+1 handle before the drop of N+1 puts back N, which is still
+//!   alive, and then overlap N.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -70,65 +64,67 @@ use rustc_hash::FxHashMap;
 use super::wait_graph::{WaitCycle, WaitGuard, WaitNode, Waits};
 use crate::hasync::StdCancellationToken;
 
-/// One memoized computation. `Running` while the spawned task lives; `Done`
-/// once `done` is set (at which point `task` is empty — a completed cell pins
-/// no dead task harness).
+/// One memoized computation. It is `Running` while the spawned task lives, and
+/// `Done` once it has a value. `task` is then empty, so a completed cell does
+/// not keep the memory of a dead task.
 pub(crate) struct TaskCell<V> {
-    /// The terminal state: `Ok` is the published value; `Err` is poison — the
-    /// task was dropped without publishing (a panicking body outside
-    /// `once()`'s guard, or its runtime shut down), and waiters surface it
-    /// loudly instead of parking forever. One `OnceLock`, not two: a cell has
-    /// exactly one terminal state, and the merged slot is a footprint win at
+    /// The terminal state. `Ok` is the published value. `Err` is poison: the
+    /// task was dropped without publishing, because a body panicked outside the
+    /// guard of `once()` or its runtime shut down. Waiters then panic instead of
+    /// parking forever. It is one `OnceLock` and not two, because a cell has
+    /// exactly one terminal state, and one slot saves memory when there are
     /// hundreds of thousands of cells.
     outcome: OnceLock<Result<V, &'static str>>,
-    /// Wakes waiters on publish/poison. Waiters use the register-then-recheck
-    /// discipline (see `wait_done`) — `notify_waiters` leaves nothing behind
-    /// for a waiter that registers later, so the recheck is what's load-bearing.
+    /// Wakes the waiters on publish or poison. `notify_waiters` stores nothing
+    /// for a waiter that registers later, so a waiter must register first and
+    /// then check `outcome` again (see `wait_done`).
     notify: tokio::sync::Notify,
-    /// Callers currently interested. Fast-path counter only: the abandonment
-    /// *decision* is always re-taken under the cache lock (module docs).
+    /// How many callers want the value. It is only a hint outside the cache
+    /// lock: the abandonment *decision* reads it again under that lock (module
+    /// docs).
     interest: AtomicUsize,
     /// The running task. Taken on publish (`Done` holds no handle) and on
     /// cancellation (moved to the grave).
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// When the computation was spawned — diagnostic age in the SIGQUIT dump.
+    /// When the computation was spawned. The SIGQUIT dump shows its age.
     created: Instant,
-    /// How many aborted predecessors this key has had. Rendered in the dump so
-    /// abort/rejoin thrash is visible instead of read as "mysteriously slow".
+    /// How many aborted predecessors this key has had. The dump shows it, so
+    /// that a key which is aborted and started again repeatedly is visible.
     restarts: u32,
-    /// Set while [`TaskInner::process`] is driving this cell's body *inline*,
-    /// before any task exists for it (see the inline-first path there).
+    /// Set while [`TaskInner::process`] polls this cell's body *inline*, before
+    /// any task exists for it (see the inline-first path there).
     ///
-    /// [`Self::task_live`] reads it so that window does not read as
-    /// "stranded": during it the cell is genuinely being driven, just by the
-    /// caller's own stack rather than by a spawned task. The body reads it
-    /// through [`super::abandoned_token`], which gets off that stack before
-    /// handing out the token a thread-holding wait would wait on.
+    /// During that poll the caller's own stack drives the cell, and not a
+    /// spawned task. [`Self::task_live`] reads this flag so that it does not
+    /// report the cell as stranded. The body reads it through
+    /// [`super::abandoned_token`], which leaves that stack before it returns a
+    /// token that a thread-holding wait would wait on.
     inline: AtomicBool,
     /// Cancelled when the cell is abandoned, just before its task is aborted
-    /// ([`super::abandoned_token`]). Created on first use, by the body asking
-    /// for it or by the abandonment, whichever comes first, so a cell nobody
-    /// asks about allocates nothing.
+    /// ([`super::abandoned_token`]). It is created on first use, either when the
+    /// body asks for it or by the abandonment. So a cell that uses neither
+    /// allocates nothing.
     ///
-    /// `abort()` alone does not stop a body that never yields: one parked in
-    /// `block_in_place` (exec's output on macOS) is never `Pending`, so the
-    /// abort lands only once it returns, and the work it waits on is never
-    /// told to stop. A token is heard from a task of its own.
+    /// `abort()` alone does not stop a body that never yields. A body parked in
+    /// `block_in_place` (the output of exec on macOS) is never `Pending`. The
+    /// abort then takes effect only after it returns, and nothing tells the work
+    /// it waits on to stop. Another task can listen to the token.
     abandoned: OnceLock<StdCancellationToken>,
     /// The cells this one's body is waiting on (see [`super::wait_graph`]).
     waits: Waits,
 }
 
-/// What a running body can reach of its own cell, without its value type.
+/// The parts of its own cell that a running body can reach, without the type of
+/// the value.
 trait AbandonSignal: Send + Sync {
     fn abandoned_token(&self) -> StdCancellationToken;
-    /// Without creating the token: an abandonment always creates it, so a
-    /// cell with none was not abandoned.
+    /// This does not create the token. An abandonment always creates it, so a
+    /// cell with no token was not abandoned.
     fn is_abandoned(&self) -> bool;
     /// Whether the body may still be in its inline first poll, on its
-    /// caller's stack. Read on the body's own thread during that poll it is
-    /// exact; on the spawned task it can still read `true` for an instant
-    /// (the flag is cleared just after the spawn), never `false` too early.
+    /// caller's stack. During that poll it is exact on the body's own thread.
+    /// On the spawned task it can still return `true` for a moment, because the
+    /// flag is cleared just after the spawn. It never returns `false` too early.
     fn polled_inline(&self) -> bool;
 }
 
@@ -161,16 +157,17 @@ impl<V: Send + Sync> WaitNode for TaskCell<V> {
 
 /// What the current task computes.
 struct Current {
-    /// The cell whose body the task is running. `None` on a task the body
-    /// only handed work to: it is not the task an abandonment aborts.
+    /// The cell whose body the task is running. `None` on a task to which the
+    /// body only gave work, because an abandonment does not abort that task.
     cell: Option<Arc<dyn AbandonSignal>>,
-    /// Who a wait on this task is a wait of: that cell, or a look in it.
+    /// The node that a wait on this task is recorded for: that cell, or a look
+    /// in it.
     waiter: Arc<dyn WaitNode>,
 }
 
 tokio::task_local! {
-    /// Scoped around the body in [`BodyTask::run`], so it holds on the inline
-    /// poll as on the spawned task, and a nested cell's body sees its own.
+    /// Set around the body in [`BodyTask::run`]. So it is there in the inline
+    /// poll and on the spawned task, and the body of a nested cell sees its own.
     static CURRENT: Current;
 }
 
@@ -197,7 +194,7 @@ pub(crate) fn current_polled_inline() -> bool {
     current_cell(|c| c.polled_inline()).unwrap_or(false)
 }
 
-/// Who a wait on this task is a wait of.
+/// The node that a wait on this task is recorded for.
 pub(crate) fn current_waiter() -> Option<Arc<dyn WaitNode>> {
     CURRENT.try_with(|c| Arc::clone(&c.waiter)).ok()
 }
@@ -228,9 +225,9 @@ impl<V> TaskCell<V> {
         self.outcome.get().and_then(|o| o.as_ref().ok())
     }
 
-    /// A published *value*. Poison is deliberately not "done": a poisoned
-    /// cell may be evicted by its unwinding joiner so the next caller
-    /// recomputes.
+    /// Whether the cell has a published *value*. A poisoned cell is not "done",
+    /// so that its unwinding joiner can evict it and the next caller computes
+    /// the value again.
     pub(crate) fn is_done(&self) -> bool {
         matches!(self.outcome.get(), Some(Ok(_)))
     }
@@ -243,16 +240,16 @@ impl<V> TaskCell<V> {
     }
 
     pub(crate) fn acquire_interest(&self) {
-        // Always taken under the cache lock (both `process` arms), so Relaxed
-        // suffices — the lock orders it against every decision that reads it.
+        // The caller holds the cache lock, so Relaxed is enough. The lock orders
+        // this against every decision that reads it.
         self.interest.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Returns the remaining count. "Exactly one guard observes each zero
-    /// crossing" comes from RMW atomicity (any ordering would do); the AcqRel
-    /// is kept only so the guard's unlocked pre-check is a sensible hint. The
-    /// *decision* is always re-taken under the cache lock — nothing correct
-    /// rests on this atomic's ordering.
+    /// Returns the remaining count. Exactly one guard sees each drop to zero,
+    /// because the read-modify-write is atomic. Any ordering would give that.
+    /// AcqRel only makes the guard's check without the lock a good hint. The
+    /// *decision* is always made under the cache lock, so correctness does not
+    /// depend on the ordering of this atomic.
     pub(crate) fn release_interest(&self) -> usize {
         let prev = self.interest.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "interest release without a matching acquire");
@@ -264,31 +261,30 @@ impl<V> TaskCell<V> {
     }
 
     fn task_slot(&self) -> MutexGuard<'_, Option<tokio::task::JoinHandle<()>>> {
-        // Poisoning ignored for the same reason as the poll cell's waker set:
-        // the critical sections only move a handle around, so the slot is
-        // structurally intact, and refusing it would strand the protocol.
+        // Ignore poisoning. The critical sections only move a handle, so the
+        // slot is intact, and refusing it would leave the cell stuck.
         self.task.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether the spawned task is still live (spawned, not finished, not yet
-    /// cancelled away). `false` on an incomplete cell is the stranded signal:
-    /// the task died without publishing.
+    /// Whether the spawned task is still live: spawned, not finished and not
+    /// cancelled. `false` on an incomplete cell means that it is stranded: the
+    /// task died without publishing.
     pub(crate) fn task_live(&self) -> bool {
-        // The inline window has no task by construction, but the body *is*
-        // being polled — on the caller's stack. Reporting it as stranded would
-        // put a false "no driver" line in every SIGQUIT dump taken during one.
+        // During the inline poll there is no task, but the caller's stack polls
+        // the body. Reporting the cell as stranded would put a false "no driver"
+        // line in every SIGQUIT dump taken during such a poll.
         if self.inline.load(Ordering::Acquire) {
             return true;
         }
         match self.task.try_lock() {
             Ok(slot) => slot.as_ref().is_some_and(|h| !h.is_finished()),
-            // Same stance as `task_slot` / `TaskSource::collect`: a poisoned
-            // slot is structurally intact — read through it.
+            // As in `task_slot` and `TaskSource::collect`: a poisoned slot is
+            // intact, so read it.
             Err(std::sync::TryLockError::Poisoned(e)) => {
                 e.into_inner().as_ref().is_some_and(|h| !h.is_finished())
             }
-            // Slot briefly held (spawn/publish/cancel in progress) — the task
-            // is being worked on, which is the opposite of stranded.
+            // A spawn, publish or cancel holds the slot for a moment, so the
+            // cell is not stranded.
             Err(std::sync::TryLockError::WouldBlock) => true,
         }
     }
@@ -302,9 +298,9 @@ impl<V> TaskCell<V> {
     }
 }
 
-/// If less than this much stack remains when a body is polled inline, grow.
-/// Matches `engine::grow_stack`'s red zone — sized for the ~100 KiB frames a
-/// memoized descent puts on the stack.
+/// If less than this much stack remains when a body is polled inline, grow the
+/// stack. It has the value of the red zone of `engine::grow_stack`, which is
+/// sized for the ~100 KiB frames that a memoized descent puts on the stack.
 const INLINE_RED_ZONE: usize = 512 * 1024;
 
 /// Size of each freshly allocated stack segment for the inline poll.
@@ -312,9 +308,9 @@ const INLINE_STACK_PER_GROW: usize = 8 * 1024 * 1024;
 
 /// Whether `process` polls a cold body inline before spawning a task for it.
 ///
-/// On by default. `HEPH_MEMOIZER_INLINE=0` restores the always-spawn path, so
-/// the two can be compared in one binary on one corpus — which is how the
-/// numbers in `process`'s inline-first comment were taken.
+/// On by default. `HEPH_MEMOIZER_INLINE=0` always spawns, so that one binary can
+/// compare the two on one corpus. The numbers in the inline-first comment of
+/// `try_process` were measured that way.
 fn inline_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("HEPH_MEMOIZER_INLINE").as_deref() != Ok("0"))
@@ -322,11 +318,11 @@ fn inline_first() -> bool {
 
 /// Spawn `fut` as this cell's driving task and store the handle.
 ///
-/// The caller must hold the cache lock: `publish` takes it too, so releasing it
-/// between the spawn and the store would let a fast body publish first and
-/// leave a `Done` cell holding a live handle. A spawn that panics (shut-down
-/// runtime) degrades to a poisoned cell rather than unwinding out of this frame
-/// into a cdylib seam.
+/// The caller must hold the cache lock, which `publish` takes too. Without it, a
+/// fast body could publish between the spawn and the store, and leave a `Done`
+/// cell that holds a handle. If the spawn panics because the runtime is shut
+/// down, the cell is poisoned. The panic does not unwind out of this frame into
+/// a cdylib seam.
 fn spawn_body<V, F>(handle: &tokio::runtime::Handle, cell: &Arc<TaskCell<V>>, fut: F)
 where
     F: Future<Output = ()> + Send + 'static,
@@ -346,63 +342,62 @@ where
     }
 }
 
-/// An aborted predecessor for a key: its handle (awaited by the successor
-/// before the successor's body runs) and its accumulated restart count.
+/// An aborted predecessor for a key: its handle and its total restart count.
+/// The successor awaits the handle before it runs its own body.
 struct Grave {
     handle: tokio::task::JoinHandle<()>,
     restarts: u32,
 }
 
-/// Independent shards the key space is split across. See [`Shard::cells`].
+/// How many independent shards the key space is split across. See
+/// [`Shard::cells`].
 ///
-/// Only has to exceed the runtime's worker count by enough that two workers
-/// rarely collide, so it is sized for a machine larger than any heph runs on
-/// rather than tuned. 16 and 64 were measured against each other on a 12-core
-/// host and came out identical — 3.44s/3.02 GB against 3.39s/3.04 GB — so the
-/// larger value costs nothing here and leaves headroom on a wider one.
+/// It must exceed the runtime's worker count by enough that two workers rarely
+/// collide. It is sized for a machine larger than any that heph runs on, and not
+/// tuned. On a 12-core host, 16 and 64 measured the same (3.44s/3.02 GB against
+/// 3.39s/3.04 GB). So the larger value costs nothing there and leaves room for a
+/// host with more cores.
 const SHARDS: usize = 64;
-/// `SHARDS.trailing_zeros()` — the top bits of the hash used to pick a shard.
+/// `SHARDS.trailing_zeros()`: how many top bits of the hash pick a shard.
 const SHARD_BITS: u32 = 6;
 
-/// The memoizer's shared state, behind ONE `Arc`: every spawned body clones a
-/// single pointer instead of two, and the inventory holds a single `Weak`.
+/// The memoizer's shared state, behind ONE `Arc`. So every spawned body clones
+/// one pointer, and the inventory holds one `Weak`.
 pub(crate) struct Maps<K, V> {
-    /// Sharded by key hash; every key's cell and grave live in the one shard
-    /// [`Maps::shard`] picks for it.
+    /// Sharded by key hash. The cell and the grave of a key live in the one shard
+    /// that [`Maps::shard`] picks for it.
     shards: [Shard<K, V>; SHARDS],
 }
 
 /// One shard of [`Maps`]: the cells and graves of the keys hashing to it.
 struct Shard<K, V> {
-    /// Live cells. Also the arbiter lock between publish and the cancel
+    /// Live cells. Its lock is also the arbiter between publish and the cancel
     /// decision (module docs).
     ///
-    /// Sharded because the arbiter was the last process-wide serialization
-    /// point on the resolution path, and it is taken on *every* memoized call —
-    /// hits included. Measured on a warm 85k-target `validate` with one map: the
-    /// runtime's workers spent 19% of their non-idle time parked in
-    /// `__psynch_mutexwait` on this one lock, with `publish`,
-    /// `collect_transitive_deps`, `get_spec_no_track` and `get_def_no_track` the
-    /// four largest waiters — while only ~5.8 of 12 cores were ever busy.
+    /// It is sharded because *every* memoized call takes this lock, hits
+    /// included. One map would serialize the whole process on one lock. Measured
+    /// on a warm 85k-target `validate` with one map: the runtime's workers spent
+    /// 19% of their non-idle time parked in `__psynch_mutexwait` on this lock.
+    /// The four largest waiters were `publish`, `collect_transitive_deps`,
+    /// `get_spec_no_track` and `get_def_no_track`. Only ~5.8 of 12 cores were
+    /// ever busy.
     ///
-    /// Every operation on this map is confined to one key (lookup, insert,
-    /// publish, evict), so per-key locking is not a weakening of the arbiter: it
-    /// *is* the arbiter, since publish and the cancel decision for a given key
-    /// land on the same shard. Nothing takes two shards at once, so the nesting
-    /// discipline (cells → task-slot, cells → graves, both within one shard)
-    /// is unchanged and no shard-order deadlock is reachable.
+    /// Sharding does not weaken the arbiter. Every operation on this map
+    /// (lookup, insert, publish, evict) is confined to one key, and publish and
+    /// the cancel decision for a key use the same shard. Nothing locks two
+    /// shards at once. Locks nest only as cells → task slot and cells → graves,
+    /// both within one shard. So no order between shards can deadlock.
     cells: Mutex<FxHashMap<K, Arc<TaskCell<V>>>>,
-    /// Aborted-but-possibly-still-dying predecessors, per key. Entries are
-    /// consumed by the next caller for the key; unconsumed entries die with
-    /// the memoizer (bounded by cancelled keys per request).
+    /// Aborted predecessors per key, which may still be dying. The next caller
+    /// for the key takes the entry. Entries that nobody takes live as long as
+    /// the memoizer, and there is at most one per key cancelled in the request.
     ///
-    /// Taken on every cold call, not only on cancellation: the vacant arm of
-    /// `process` looks for a grave while it holds `cells`, and every spawned
-    /// body checks again before it runs. Sharded with the cells for that
-    /// reason — one map would serialize every miss in the process on one
-    /// lock. A key's grave lives in the same shard as its cell, so the
-    /// "vacant map ⇒ grave visible" argument (module docs) still runs under
-    /// one shard's `cells` lock.
+    /// Every cold call takes this lock, not only a cancellation: the vacant arm
+    /// of `process` looks for a grave while it holds `cells`, and every spawned
+    /// body checks again before it runs. So it is sharded with the cells, or
+    /// every miss in the process would serialize on one lock. The grave of a key
+    /// lives in the same shard as its cell. So the argument "vacant map ⇒ grave
+    /// visible" (module docs) holds under the `cells` lock of one shard.
     graves: Mutex<FxHashMap<K, Grave>>,
 }
 
@@ -416,17 +411,17 @@ impl<K, V> Maps<K, V> {
         }
     }
 
-    /// The shard owning `key`: its cell and its grave.
+    /// The shard that owns `key`: its cell and its grave.
     ///
-    /// Generic over a borrowed form of `K` for the same reason `HashMap::get`
-    /// is: the hit path looks a key up without owning one. `Borrow`'s contract
-    /// (equal values hash equally) is what makes that sound here — a `&str` and
-    /// the `String` it borrows from must land on the same shard, or a lookup
-    /// would take one lock and miss a cell living under another.
+    /// It is generic over a borrowed form of `K`, as `HashMap::get` is, so that
+    /// the hit path needs no owned key. The contract of `Borrow` (equal values
+    /// hash equally) makes this sound. A `&str` and the `String` it borrows from
+    /// must reach the same shard, or a lookup would lock one shard and miss a
+    /// cell in another.
     ///
-    /// Takes the hash's **top** `SHARD_BITS` rather than its low bits: the inner
-    /// `FxHashMap` buckets on the low bits, so splitting on those would confine
-    /// every key of a shard to a narrow slice of that shard's bucket array.
+    /// It uses the **top** `SHARD_BITS` of the hash, not the low bits. The inner
+    /// `FxHashMap` picks its buckets by the low bits. A split on those would
+    /// confine the keys of a shard to a small part of its bucket array.
     #[expect(
         clippy::indexing_slicing,
         reason = "a u64 shifted right by 64 - SHARD_BITS cannot exceed \
@@ -453,16 +448,15 @@ impl<K, V> Shard<K, V> {
     }
 }
 
-/// Task-backed implementation behind `Memoizer`. Same map + interest protocol
-/// as the poll implementation; the computation lifecycle is the module docs'
-/// state machine.
+/// The implementation behind `Memoizer`. The module docs describe the life of a
+/// computation.
 pub(crate) struct TaskInner<K, V> {
     maps: Arc<Maps<K, V>>,
     tag: &'static str,
-    /// Captured at construction — the runtime every cold cell spawns on. Never
-    /// discovered via `Handle::current()` at spawn time: whichever runtime the
-    /// first caller happened to be on winning silently is exactly the
-    /// environment assumption the plugin rules ban.
+    /// The runtime that every cold cell spawns on, captured at construction.
+    /// `Handle::current()` at spawn time would silently use the runtime of
+    /// whichever caller came first. Plugin code must not assume anything about
+    /// its environment like that.
     handle: tokio::runtime::Handle,
 }
 
@@ -484,9 +478,8 @@ where
         self.tag
     }
 
-    /// Remove `key` iff its cell is completed and its value satisfies `pred`.
-    /// An in-flight cell is never touched — same contract as the poll path's
-    /// cycle-error eviction.
+    /// Remove `key` if and only if its cell is completed and its value satisfies
+    /// `pred`. An in-flight cell is never touched.
     pub(crate) fn evict_if<Q>(&self, key: &Q, pred: impl FnOnce(&V) -> bool)
     where
         K: std::borrow::Borrow<Q>,
@@ -501,30 +494,30 @@ where
         }
     }
 
-    /// `v` becomes the value of `key`, if it has none yet or one that `over`
-    /// gives up. Returns the value it has then. A computation still running is
-    /// not waited for: whoever waits for it gets this value, and it is aborted
-    /// as if nobody wanted it any more.
+    /// Make `v` the value of `key`, if `key` has no value yet or if `over` allows
+    /// its value to be replaced. Returns the value that `key` then has. This does
+    /// not wait for a computation that is still running. Its waiters get this
+    /// value, and it is aborted as if nobody wanted it.
     ///
     /// Why that is safe:
     ///
-    /// - One value. It is decided under the arbiter lock, as in `publish`:
-    ///   the first one there stays, and all who come later are given it, a
-    ///   second caller of this and the computation itself included. So a value
-    ///   handed out is never replaced, but by one `over` gives up.
-    /// - Nothing needed is lost. What the body does is for its value, which is
-    ///   there now. It is taken down as an abandoned one is, a thing it can
-    ///   meet at any time: its waits, permits and scopes end with its future,
-    ///   and what it computed through is abandoned in turn only if nobody else
-    ///   waits for it. That can be the caller itself, if all who wanted it did
-    ///   so for `key`.
-    /// - All are woken: who waited before by the notification, who comes later
-    ///   finds the value.
-    /// - No second body beside it: if the value is evicted while the body is
-    ///   still being taken down, the next one waits for that at its grave. Not
-    ///   so one that is in its first poll, on its caller's stack: it is dropped
-    ///   when that ends, so this is for a `key` whose computation does no harm
-    ///   beside another.
+    /// - There is one value. It is decided under the arbiter lock, as in
+    ///   `publish`. The first value stays, and everyone who comes later gets it,
+    ///   including a second caller of this function and the computation itself.
+    ///   So a value that was handed out is replaced only if `over` allows it.
+    /// - Nothing that is needed is lost. The body works only for its value, which
+    ///   exists already. The body is dropped like an abandoned one, which can
+    ///   happen to a body at any time. Its waits, permits and scopes end with its
+    ///   future. A cell that the body waits on is abandoned in turn only if
+    ///   nobody else waits for it. The caller of this function can itself be
+    ///   abandoned that way, if everyone who wanted it did so for `key`.
+    /// - Every waiter wakes. The notification wakes those that waited before, and
+    ///   those that come later find the value.
+    /// - No second body runs beside it. If the value is evicted while the body is
+    ///   still being dropped, the next body waits for that at its grave. There is
+    ///   one exception: a body in its first poll, on its caller's stack, is
+    ///   dropped only when that poll ends. So use this only for a `key` whose
+    ///   computation does no harm beside another.
     pub(crate) fn settle(&self, key: &K, v: V, over: impl FnOnce(&V) -> bool) -> V {
         let shard = self.maps.shard(key);
         let mut cache = shard.cells();
@@ -543,8 +536,9 @@ where
             return v;
         };
         let _first_publish = cell.outcome.set(Ok(v.clone()));
-        // From here on as in `cancel_abandoned`. `None` while the body is still
-        // polled inline: it is dropped after.
+        // From here on, this does the same as `cancel_abandoned`. The slot is
+        // `None` while the body is still polled inline. `process` drops that
+        // body after the poll.
         let task = cell.task_slot().take();
         let abort = task.map(|handle| {
             let abort = handle.abort_handle();
@@ -566,8 +560,8 @@ where
 
     /// Lock the arbiter shard owning `key` (see [`Shard::cells`]).
     ///
-    /// Borrowed-key generic like `HashMap::get`, so the hit path need not build
-    /// an owned key just to find its shard.
+    /// Takes a borrowed key, as `HashMap::get` does, so that the hit path needs
+    /// no owned key to find its shard.
     fn cache_lock<Q>(&self, key: &Q) -> MutexGuard<'_, FxHashMap<K, Arc<TaskCell<V>>>>
     where
         K: std::borrow::Borrow<Q>,
@@ -576,7 +570,8 @@ where
         self.maps.shard(key).cells()
     }
 
-    /// Borrowed-key generic like `HashMap::get`, so a hit needs no owned key.
+    /// Takes a borrowed key, as `HashMap::get` does, so that a hit needs no owned
+    /// key.
     pub(crate) fn peek<Q>(&self, key: &Q) -> Option<V>
     where
         K: std::borrow::Borrow<Q>,
@@ -603,8 +598,8 @@ where
             .is_some_and(|c| !c.waits.is_empty())
     }
 
-    /// The keys still being computed that satisfy `pred`. Walks every cell,
-    /// one shard's lock at a time.
+    /// The keys still being computed that satisfy `pred`. This walks every cell,
+    /// and locks one shard at a time.
     pub(crate) fn in_flight_keys(&self, pred: impl Fn(&K) -> bool) -> Vec<K> {
         let mut keys = Vec::new();
         for shard in &self.maps.shards {
@@ -617,9 +612,9 @@ where
         keys
     }
 
-    /// [`process`](Self::process) for a caller that never computes: `None` if
-    /// there is no cell to wait for, and none is made then; nor is there one
-    /// if the wait is refused.
+    /// [`process`](Self::process) for a caller that never computes. Returns
+    /// `None` if there is no cell to wait for, and makes no cell. It also returns
+    /// `None` if the wait is refused.
     pub(crate) async fn join(&self, key: &K) -> Option<V> {
         let cell = {
             let cache = self.cache_lock(key);
@@ -631,7 +626,7 @@ where
             cell.acquire_interest();
             Arc::clone(cell)
         };
-        // Before the wait, so it drops after it, as in `process`.
+        // Declared before the wait, so that it drops after it, as in `process`.
         let mut abandon = TaskAbandonGuard {
             inner: self,
             key,
@@ -645,9 +640,9 @@ where
         Some(out)
     }
 
-    /// [`try_process`](Self::try_process) for a caller that has no use for a
-    /// refused wait: it panics as for a cell with no value, which [`catch_poison`]
-    /// makes an error of.
+    /// [`try_process`](Self::try_process) for a caller that cannot handle a
+    /// refused wait. It then panics as for a poisoned cell, and [`catch_poison`]
+    /// turns that panic into an error.
     #[expect(
         clippy::panic,
         reason = "as in `wait_done`: loud, where the wait would last forever"
@@ -666,9 +661,10 @@ where
         }
     }
 
-    /// The value of `key`, computed by `f` if nobody has. [`WaitCycle`] if
-    /// somebody is computing it, and waits on this caller: the wait is
-    /// refused, nothing of it is left, and `key`'s cell does not know.
+    /// The value of `key`, computed by `f` if nobody has. Returns [`WaitCycle`]
+    /// if the computation of `key` is running and waits on this caller. The wait
+    /// is then refused. It leaves nothing behind, and the cell of `key` is not
+    /// affected.
     pub(crate) async fn try_process<F, Fut>(&self, key: K, f: F) -> Result<V, WaitCycle>
     where
         F: FnOnce() -> Fut,
@@ -678,44 +674,42 @@ where
         // Held until this caller stops waiting.
         let mut _wait: Option<WaitGuard> = None;
         let cell = 'cell: {
-            // Hashed once for both locks this arm may take: the cell's and,
-            // on a miss, the grave's.
+            // Hash once for both locks that this may take: the lock of the cells
+            // and, on a miss, the lock of the graves.
             let shard = self.maps.shard(&key);
             let mut cache = shard.cells();
-            // The hit path *borrows* the key. `entry` needs an owned one, so
-            // asking for it up front cloned on every call — including the
-            // hits, which are the common case — to look up a key the map
-            // already holds an equal copy of. For the allocating key types
-            // (`String`, `PkgBuf`, the `(Addr, String)` tuples) that clone is
-            // a malloc + copy per memoized call, discarded microseconds later.
+            // The hit path *borrows* the key. `entry` needs an owned key, so it
+            // would clone on every call, and most calls are hits. For the key
+            // types that allocate (`String`, `PkgBuf`, the `(Addr, String)`
+            // tuples), that is a malloc and a copy per memoized call.
             //
-            // The cold path pays a second hash for the `insert` below, which
-            // is noise next to the task spawn it sits in front of.
+            // The cold path hashes a second time for the `insert` below, which
+            // costs far less than the task spawn after it.
             if let Some(existing) = cache.get(&key) {
                 if let Some(v) = existing.peek() {
                     return Ok(v.clone());
                 }
-                // Under the lock, so a cancellation racing us either sees
-                // this interest and stands down, or already evicted the
-                // entry and we never find it — same rule as the poll cell.
+                // Under the lock, so there are two cases for a cancellation that
+                // races us. Either it sees this interest and does nothing, or it
+                // already evicted the entry and we never find it.
                 existing.acquire_interest();
                 joined = true;
                 break 'cell Arc::clone(existing);
             }
-            // Lazy async blocks: `f()` only builds the state machine,
-            // so constructing it under the lock is free. Built BEFORE
-            // the grave is taken out of the map: a caller closure that
-            // panics here would otherwise unwind with the removed
-            // grave in hand, losing the predecessor's handle — the
-            // next caller would then spawn against a still-dying
-            // predecessor with nothing to serialize on.
+            // An async block is lazy: `f()` only builds the state machine, so
+            // calling it under the lock is cheap. Call it BEFORE the grave is
+            // taken out of the map. Otherwise a closure that panics here would
+            // unwind with the removed grave and lose the predecessor's handle.
+            // The next caller would then spawn beside a predecessor that is
+            // still dying, with nothing to wait for.
             let fut = f();
             let grave = shard.graves().remove(&key);
             let restarts = grave.as_ref().map_or(0, |g| g.restarts + 1);
             let cell = Arc::new(TaskCell::new(restarts, inline_first()));
             cell.acquire_interest();
-            // Before the body is first polled, which may be right below. A
-            // new cell waits on nothing yet, so this closes no cycle.
+            // Record the wait before the first poll of the body, which may happen
+            // just below. A new cell waits on nothing yet, so this closes no
+            // cycle.
             _wait = WaitGuard::enter(&cell);
             let body = BodyTask {
                 cell: Arc::clone(&cell),
@@ -726,57 +720,50 @@ where
             cache.insert(key.clone(), Arc::clone(&cell));
 
             if !inline_first() {
-                // Spawn while still holding the cache lock: publish also
-                // takes that lock, so the task cannot publish before its
-                // handle is stored below — a `Done` cell never ends up
-                // holding a live handle.
+                // Spawn while still holding the cache lock. Publish also takes
+                // that lock, so the task cannot publish before its handle is
+                // stored. So a `Done` cell never holds a handle.
                 //
-                // The spawn itself is guarded: on a shut-down runtime,
-                // tokio either panics the spawn or drops the task without
-                // ever polling it. Both degrade to a poisoned cell (the
-                // drop path via `BodyTask::drop`), so a joiner gets a loud
-                // failure — never an eternal park, and never an unwind out
-                // of this frame into a cdylib seam.
+                // The spawn itself is guarded. On a shut-down runtime, tokio
+                // either panics in the spawn or drops the task without ever
+                // polling it. Both poison the cell (the drop does it through
+                // `BodyTask::drop`), so a joiner fails with a clear error. It
+                // does not park forever, and nothing unwinds out of this frame
+                // into a cdylib seam.
                 spawn_body(&self.handle, &cell, body.run(fut));
                 break 'cell cell;
             }
 
-            // Inline-first: poll the body once on this stack, and only spawn
-            // if it actually suspends.
+            // Inline-first: poll the body once on this stack, and spawn a task
+            // only if it suspends.
             //
-            // A memoized computation that resolves without ever yielding — an
-            // in-memory lookup, a hit that only reads already-loaded state — is
-            // the common case here, and paying a full tokio task for it is pure
-            // overhead: `OwnedTasks` push + a global `added` atomic on spawn,
-            // then a shard-mutex unlink + a global `count` atomic on
-            // completion, plus the `Notify` wake machinery. Measured on a
-            // 192k-target resolution, `OwnedTasks::remove` alone went from
-            // 3.82s of CPU on one core to 25.88s on ten — for identical work.
-            // That is contention on tokio's registry, and the only way heph can
-            // shrink it is to stop handing tokio so many tasks.
+            // Most memoized computations here resolve without ever yielding,
+            // such as an in-memory lookup or a read of loaded state. A tokio
+            // task for one is pure overhead: an `OwnedTasks` push and a global
+            // `added` atomic on spawn, then an unlink under a shard mutex and a
+            // global `count` atomic on completion, plus the `Notify` wake. On a
+            // 192k-target resolution, `OwnedTasks::remove` alone took 3.82s of
+            // CPU on one core and 25.88s on ten, for identical work. That is
+            // contention on tokio's registry, and heph can reduce it only by
+            // giving tokio fewer tasks.
             //
-            // The cache lock MUST be released first: a body that completes
-            // inline calls `publish`, which takes that same lock. Releasing it
-            // is safe because this caller already holds an interest, so no
-            // concurrent `cancel_abandoned` can evict the cell out from under
-            // the poll — the abandonment decision only fires when interest
-            // reaches zero.
+            // The cache lock MUST be released first, because a body that
+            // completes inline calls `publish`, which takes the same lock.
+            // Releasing it is safe: this caller already holds an interest, and
+            // `cancel_abandoned` evicts a cell only when its interest is zero.
+            // So nothing can evict the cell during the poll.
             drop(cache);
             let mut body_fut = Box::pin(body.run(fut));
-            // Under `stacker::maybe_grow`, because this is the one thing the
-            // task-per-cell design was silently buying besides isolation: a
-            // spawned body starts on its *own* stack, so a memoized descent
-            // (`get_spec` -> `get_def` -> `get_spec` -> ...) cost O(1) stack per
-            // level no matter how deep the graph. Polled inline it recurses on
-            // the caller's stack instead, and a deep enough chain overflows a
-            // 2 MiB worker stack — which is exactly what
-            // `deep_warm_chain_completes_on_a_2mib_stack` caught, on all three
-            // targets at once.
+            // `stacker::maybe_grow` is needed because an inline poll recurses on
+            // the caller's stack. A memoized descent (`get_spec` -> `get_def` ->
+            // `get_spec` -> ...) that is deep enough would overflow a 2 MiB
+            // worker stack. A spawned body does not have this problem, because it
+            // starts on its *own* stack.
+            // `deep_warm_chain_completes_on_a_2mib_stack` tests it.
             //
-            // Same wrapper, same constants, and the same reasoning as
-            // `engine::grow_stack` already applies to the transparent-group
-            // re-inline: a couple of instructions on the hot path, a fresh
-            // segment allocated only when headroom actually runs low.
+            // `engine::grow_stack` uses the same wrapper and constants for
+            // transparent groups. It costs a few instructions on the hot path,
+            // and allocates a segment only when little stack is left.
             let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let waker = futures::task::noop_waker();
                 let mut cx = std::task::Context::from_waker(&waker);
@@ -787,42 +774,41 @@ where
             match polled {
                 // Completed on this stack. `run` already published under the
                 // cache lock, so there is nothing to spawn and no handle to
-                // store — exactly the `Done`-cell-holds-no-handle end state.
+                // store.
                 Ok(std::task::Poll::Ready(())) => {}
                 Ok(std::task::Poll::Pending) => {
-                    // Suspended, so it needs a task after all. Re-take the
-                    // cache lock for the same reason the non-inline path never
-                    // let go of it: the handle must be stored before the body
+                    // The body suspended, so it needs a task. Take the cache lock
+                    // again, because the handle must be stored before the body
                     // can publish.
                     //
-                    // Polling with a no-op waker first is sound: a future must
-                    // honour the waker from its most recent poll, and tokio
-                    // polls immediately on spawn — so whatever it registered
-                    // against the no-op waker is re-registered against the real
-                    // one before anything could wake it.
+                    // The first poll with a no-op waker is sound. A future must
+                    // use the waker of its most recent poll, and tokio polls a
+                    // task at once after the spawn. That poll registers the real
+                    // waker in place of the no-op one, and sees anything that
+                    // became ready in between.
                     let arbiter = self.cache_lock(&key);
                     if cell.outcome.get().is_some() {
-                        // Settled meanwhile. Dropped outside the lock: what
-                        // the body holds may take it.
+                        // The cell was settled during the poll. Drop the body
+                        // outside the lock, because what it holds may take the
+                        // lock when dropped.
                         drop(arbiter);
                         drop(body_fut);
                     } else {
                         spawn_body(&self.handle, &cell, body_fut);
                     }
                 }
-                // The body panicked on this stack rather than inside a task.
-                // Dropping `body_fut` ran `BodyTask::drop`, which poisons the
-                // cell, so the wait below surfaces it loudly — the same
-                // outcome as a panicking spawned body, and it must not unwind
-                // further and cross a cdylib seam.
+                // The body panicked on this stack and not inside a task. The
+                // unwind ran `BodyTask::drop`, which poisons the cell, so the
+                // wait below reports it, as for a spawned body that panics. The
+                // panic must not unwind further and cross a cdylib seam.
                 Err(_) => {}
             }
             cell.inline.store(false, Ordering::Release);
             cell
         };
 
-        // Cancel the computation if we turn out to be its last awaiter —
-        // declared before the await so it drops after the wait is gone.
+        // Cancels the computation if this caller is its last awaiter. Declared
+        // before the await, so that it drops after the wait is gone.
         let mut abandon = TaskAbandonGuard {
             inner: self,
             key: &key,
@@ -838,16 +824,20 @@ where
         Ok(out)
     }
 
-    /// Evict-and-abort, unless somebody wants the cell after all. The decision
-    /// re-checks under the cache lock (the arbiter — see module docs), and the
-    /// eviction, handle-take, and grave-park all happen inside that one
-    /// critical section: a successor that finds the map vacant is thereby
-    /// guaranteed to also find the grave — evict-then-unlock-then-park would
-    /// open a window where it spawns grave-less against a still-live
-    /// predecessor. Only the `abort()` itself runs outside the lock (it is a
-    /// request, not teardown — the "never hold the cache lock across
-    /// teardown" discipline is about the destructors, which run on a runtime
-    /// worker here, never on this stack).
+    /// Evict the cell and abort its task, unless somebody wants the cell after
+    /// all. The decision is made under the cache lock, which is the arbiter
+    /// (module docs).
+    ///
+    /// The eviction, taking the handle, and the insert into the grave all happen
+    /// in that one critical section. So a successor that finds the map vacant
+    /// also finds the grave. If the lock were released between the eviction and
+    /// the insert, a successor could spawn without a grave while its predecessor
+    /// is still alive.
+    ///
+    /// Only the `abort()` itself runs outside the lock. The cache lock must never
+    /// be held while destructors run, and here that holds in any case: `abort()`
+    /// is only a request, and the destructors run on a runtime worker, never on
+    /// this stack.
     fn cancel_abandoned(&self, key: &K, cell: &Arc<TaskCell<V>>) {
         let abort = {
             let shard = self.maps.shard(key);
@@ -855,25 +845,25 @@ where
             if cell.interest() != 0 || cell.is_done() {
                 return;
             }
-            // Evict before aborting, so a later caller builds a fresh cell
-            // rather than joining one that can never complete. `ptr_eq`-guarded:
-            // a fresh cell under the same key is never evicted by a stale
-            // cancellation.
+            // Evict before the abort, so that a later caller builds a fresh cell
+            // and does not join one that can never complete. The `ptr_eq` check
+            // stops a stale cancellation from evicting a fresh cell under the
+            // same key.
             if cache.get(key).is_some_and(|c| Arc::ptr_eq(c, cell)) {
                 cache.remove(key);
             }
 
-            // Idempotent across two zero-crossings on the same cell: the loser
-            // finds the slot empty. Lock nesting cache → task-slot and cache →
-            // graves is the established order (publish and the vacant arm use
-            // the same nesting); nothing takes them the other way around.
+            // The interest of one cell can drop to zero twice. The second
+            // cancellation finds the slot empty and does nothing. Locks nest as
+            // cache → task slot and cache → graves here, in publish and in the
+            // vacant arm of `process`. Nothing takes them in the other order.
             let Some(task) = cell.task_slot().take() else {
                 return;
             };
-            // Grave park ordered before the abort is issued: once aborted, the
-            // task can be dropped at any instant and `ReGrave` (its drop path)
-            // may re-park a predecessor under this key — that insert must find
-            // ours already present, never overwrite-race it.
+            // Insert into the grave before the abort. Once aborted, the task can
+            // be dropped at any moment, and `BodyTask::drop` may put a
+            // predecessor back under this key. That insert must come after ours
+            // and replace it, and the two must not race.
             let abort = task.abort_handle();
             shard.graves().insert(
                 key.clone(),
@@ -890,9 +880,10 @@ where
             restarts = cell.restarts,
             "memoized computation abandoned; aborting its task"
         );
-        // Before the abort, which a body that never yields does not see: the
-        // token is how such a body learns it is unwanted. Initialised here if
-        // the body has not asked yet, so asking later finds it cancelled.
+        // Cancel the token before the abort. A body that never yields does not
+        // see the abort, and learns only from the token that nobody wants it.
+        // The token is created here if the body has not asked for it yet, so
+        // that a later request finds it cancelled.
         cell.abandoned
             .get_or_init(StdCancellationToken::new)
             .cancel();
@@ -900,11 +891,13 @@ where
     }
 }
 
-/// The spawned computation: await the predecessor's grave (no two bodies for
-/// one key overlap — module docs), run the body, publish. Publishing is
-/// infallible from the waiters' perspective: if this future is dropped without
-/// publishing (panic in the body outside `once()`'s guard, runtime shutdown),
-/// the drop poisons the cell so waiters fail loudly instead of parking
+/// The spawned computation. It awaits the predecessor's grave, because no two
+/// bodies for one key may overlap (module docs). Then it runs the body and
+/// publishes.
+///
+/// Waiters always get an outcome. This future can be dropped without publishing,
+/// when the body panics outside the guard of `once()` or the runtime shuts down.
+/// The drop then poisons the cell, so the waiters fail instead of parking
 /// forever.
 struct BodyTask<K, V>
 where
@@ -922,27 +915,25 @@ where
     V: Clone + Send + Sync + 'static,
 {
     async fn run<Fut: Future<Output = V>>(mut self, fut: Fut) {
-        // Serialize on every predecessor before touching the body — not just
-        // the spawn-time grave. After each observed death the map is
-        // re-checked: a successor aborted mid-grave-await re-parks *its*
-        // predecessor (`ReGrave` in `Drop`), and that insert runs during the
-        // very drop the JoinHandle await just observed, so the re-check is
-        // guaranteed to see any deeper still-dying handle. Without the loop,
-        // generation N+2 can take the (already dead, body-less) N+1 handle
-        // from the grave before N+1's drop re-parks the still-live N — and
-        // overlap it.
+        // Wait for every predecessor before touching the body, not only for the
+        // grave found at spawn time. Check the map again after each death. A
+        // successor that was aborted while it awaited a grave puts back *its*
+        // predecessor in `Drop`. The await of its JoinHandle resolves only after
+        // that drop, so this check sees any older handle that is still dying.
+        // Without the loop, generation N+2 could take the N+1 handle, which is
+        // dead and never ran its body, before the drop of N+1 puts back N. N is
+        // still alive, so N+2 would overlap it.
         //
-        // Whatever is currently being awaited sits in `self.grave`, so this
-        // task's own abort re-parks it for the next generation.
+        // The handle being awaited stays in `self.grave`. So if this task is
+        // aborted, its drop puts that handle back for the next generation.
         let shard = self.maps.shard(&self.key);
         loop {
             match self.grave.as_mut() {
                 Some(g) => {
-                    // `&mut JoinHandle` is a future (JoinHandle is Unpin), so
-                    // an abort landing mid-await leaves the handle in place
-                    // for `Drop` to re-park. A JoinError here is the expected
-                    // `is_cancelled` — the predecessor was aborted, that's
-                    // why it's in a grave.
+                    // `&mut JoinHandle` is a future (JoinHandle is Unpin). So an
+                    // abort during this await leaves the handle in place, and
+                    // `Drop` puts it back. A JoinError with `is_cancelled` is
+                    // expected here, because the predecessor was aborted.
                     let _cancelled = (&mut g.handle).await;
                     self.grave = None;
                 }
@@ -964,11 +955,12 @@ where
     }
 
     fn publish(self, v: V) {
-        // Under the cache lock — the arbiter between publish and the cancel
-        // decision (module docs). Also drops the task's own handle: a `Done`
-        // cell holds no dead task harness. (Dropping one's own JoinHandle is a
-        // detach, which is exactly right — the task is finishing.)
-        // A value that comes after a settled one is dropped past the lock.
+        // Under the cache lock, the arbiter between publish and the cancel
+        // decision (module docs). This also drops the task's own handle, so a
+        // `Done` cell does not keep the memory of a dead task. Dropping its own
+        // JoinHandle only detaches the task, which is finishing anyway.
+        // If the cell was already settled, this value is dropped after the lock
+        // is released.
         let _first_publish = {
             let _arbiter = self.maps.shard(&self.key).cells();
             let first = self.cell.outcome.set(Ok(v));
@@ -976,8 +968,8 @@ where
             first
         };
         self.cell.notify.notify_waiters();
-        // `self` drops disarmed: the outcome is set, so `Drop` won't poison.
-        // The consumed grave (if any) is gone — nothing to re-park.
+        // The drop of `self` does nothing: the outcome is set, so it does not
+        // poison the cell, and no grave is left to put back.
     }
 }
 
@@ -986,18 +978,19 @@ where
     K: std::hash::Hash + Eq + Clone,
 {
     fn drop(&mut self) {
-        // Aborted while still awaiting a predecessor's grave: this task never
-        // ran its body, so its own handle is the wrong thing for the next
-        // generation to serialize on — re-park the predecessor's. (The
-        // canceller's own grave insert always precedes the abort, so this
-        // overwrite replaces *this* task's handle with the still-dying
-        // predecessor's — the one that might still have body state. A
-        // successor that took this task's handle *before* this overwrite
-        // re-checks the map after that handle resolves — `run`'s drain loop —
-        // and this insert is ordered before that resolve, so it is seen.)
+        // This task was aborted while it still awaited a predecessor's grave. It
+        // never ran its body, so the next generation must not wait on this
+        // task's handle. Put the predecessor's handle back.
+        //
+        // The canceller inserts into the grave before the abort. So this insert
+        // replaces *this* task's handle with that of the predecessor, which may
+        // still be dying and still hold body state. A successor may have taken
+        // this task's handle *before* this insert. It checks the map again after
+        // that handle resolves (the loop in `run`). This insert happens before
+        // the handle resolves, so the successor sees it.
         if let Some(mut g) = self.grave.take() {
-            // The chain's restart count, not the re-parked handle's own: this
-            // generation died too, and the next one's counter must say so.
+            // Use the restart count of the whole chain, not that of the handle
+            // put back. This generation died too, and the next one must count it.
             g.restarts = self.cell.restarts;
             self.maps
                 .shard(&self.key)
@@ -1007,11 +1000,11 @@ where
         if self.cell.outcome.get().is_some() {
             return;
         }
-        // Dropped without publishing. For an aborted cell this is ordinary
-        // (evicted, zero interest — the notify wakes nobody). For a live cell
-        // it means the body panicked (only reachable outside `once()`'s
-        // guard) or the runtime shut down mid-flight: poison so waiters fail
-        // loudly instead of parking forever.
+        // Dropped without publishing. For an aborted cell this is normal: it is
+        // evicted and nobody wants it, so the notify wakes nobody. For a live
+        // cell, the body panicked (only possible outside the guard of `once()`)
+        // or the runtime shut down. Poison the cell, so that waiters fail
+        // instead of parking forever.
         let _already_poisoned = self.cell.outcome.set(Err(
             "memoized task dropped without publishing (body panicked or its runtime shut down)",
         ));
@@ -1019,11 +1012,10 @@ where
     }
 }
 
-/// Await a cell's publication. Register-then-recheck: the `Notified` is
-/// registered (`enable`) *before* the `done`/`poison` check, so a publish
-/// landing between the check and the await is observed — `notify_waiters`
-/// stores nothing for late registrants, making this ordering load-bearing
-/// (same discipline as the engine's former `WorkerPool` acquire loop).
+/// Await the outcome of a cell. The `Notified` must be registered (`enable`)
+/// *before* the `done`/`poison` check. `notify_waiters` stores nothing for a
+/// waiter that registers later. So in the other order, a publish between the
+/// check and the registration would be lost, and the waiter would park forever.
 #[expect(
     clippy::panic,
     reason = "a poisoned cell has no value and never will; the panic is typed \
@@ -1043,13 +1035,12 @@ async fn wait_done<K: std::fmt::Debug, V: Clone>(
             return v.clone();
         }
         if let Some(msg) = cell.poison_msg() {
-            // Loud on purpose: a poisoned cell has no value and never will.
-            // `once()` catches this and memoizes it as an `Err`; a raw
-            // `process()` caller surfaces it as a panic in the joiner. A typed
-            // payload, so `catch_poison` converts exactly this panic and
-            // resumes every other one (the debug stall panic must stay loud).
-            // The key rides along — "which target's cell died" is the first
-            // question the failure raises.
+            // Panic, because a poisoned cell has no value and never will.
+            // `once()` catches this and returns an `Err`. For a direct
+            // `process()` caller, the joiner panics. The payload is typed, so
+            // that `catch_poison` converts exactly this panic and resumes every
+            // other one, such as the debug stall panic. The message has the key,
+            // so that the user sees which cell died.
             std::panic::panic_any(PoisonPanic {
                 tag,
                 msg: format!("{msg} (key={key:?})"),
@@ -1059,18 +1050,17 @@ async fn wait_done<K: std::fmt::Debug, V: Clone>(
     }
 }
 
-/// Panic payload for a poisoned cell — typed so [`catch_poison`] can tell it
-/// apart from panics that must propagate.
+/// The panic payload for a poisoned cell. It is typed, so that [`catch_poison`]
+/// can tell it from panics that must propagate.
 struct PoisonPanic {
     tag: &'static str,
     msg: String,
 }
 
-/// `once()`-side wrapper: a poisoned task cell panics its joiners (see
-/// [`wait_done`]); for the `Result`-typed `once` surface that panic is caught
-/// here and memoized-shaped as an `Err`, so a shut-down runtime or an
-/// unguarded panic degrades to a failed target instead of unwinding into a
-/// cdylib seam (where an unwind is an abort).
+/// The wrapper that `once()` uses. A poisoned cell makes its joiners panic (see
+/// [`wait_done`]), and this turns that panic into an `Err`. So a shut-down
+/// runtime or an unguarded panic only fails a target. It does not unwind into a
+/// cdylib seam, where an unwind aborts the process.
 pub(crate) async fn catch_poison<T, Fut>(fut: Fut) -> Result<T, Arc<anyhow::Error>>
 where
     Fut: Future<Output = Result<T, Arc<anyhow::Error>>>,
@@ -1083,14 +1073,14 @@ where
                 poison.tag,
                 poison.msg
             ))),
-            // Anything else (the debug-only stall panic, a bug) stays loud.
+            // Any other panic (the debug-only stall panic, a bug) propagates.
             Err(other) => std::panic::resume_unwind(other),
         },
     }
 }
 
-/// Last-awaiter cancellation for the task cell — the poll cell's
-/// `AbandonGuard`, with the decision delegated to [`TaskInner::cancel_abandoned`].
+/// Cancels the computation when its last awaiter leaves.
+/// [`TaskInner::cancel_abandoned`] makes the decision.
 struct TaskAbandonGuard<'a, K, V>
 where
     K: std::hash::Hash + Eq + Send + Sync + 'static + std::fmt::Debug + Clone,
@@ -1116,11 +1106,10 @@ where
     }
 }
 
-/// Inventory source for task-cell maps. The existing `StuckCell` semantics
-/// carry over exactly: `has_driver` maps to "the task is live", so
-/// `is_stranded` (waiters, no driver) becomes "the task died without
-/// publishing while joiners wait" — the signal that used to require the
-/// driver-election bookkeeping now falls out of `JoinHandle::is_finished`.
+/// The inventory source for the maps of this module. In a `StuckCell`,
+/// `has_driver` means that the task is live. So `is_stranded` (waiters, but no
+/// driver) means that the task died without publishing while joiners wait.
+/// `JoinHandle::is_finished` tells which it is.
 struct TaskSource<K, V> {
     tag: &'static str,
     maps: std::sync::Weak<Maps<K, V>>,
@@ -1135,14 +1124,14 @@ where
         let Some(maps) = self.maps.upgrade() else {
             return false;
         };
-        // Shard by shard, and one at a time: the dump must never hold two of
-        // the arbiter's locks at once, or it would be the only thing in the
-        // process that can order them against each other.
+        // Lock one shard at a time. Nothing else in the process holds two of the
+        // arbiter's locks at once, so the dump must not either: that would
+        // create an order between them.
         for shard in &maps.shards {
-            // `try_lock`: never block a diagnostic dump on the process being
-            // dumped. A contended shard is skipped rather than abandoning the
-            // whole dump — the other 63 still have cells worth naming, and the
-            // one being written to is the *least* likely to be stuck.
+            // `try_lock`, because a diagnostic dump must never block on the
+            // process it dumps. A contended shard is skipped, and the dump goes
+            // on with the other 63. A shard in use is the *least* likely to be
+            // stuck.
             let map = match shard.cells.try_lock() {
                 Ok(m) => m,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1188,8 +1177,8 @@ mod tests {
             .expect("test future must complete within the timeout")
     }
 
-    /// Spin on this thread, without yielding, until `cond` holds or 10s pass
-    /// (so a red test still lets the runtime shut down).
+    /// Spin on this thread, without yielding, until `cond` holds or 10s pass. The
+    /// limit lets the runtime shut down when a test fails.
     fn spin_until(mut cond: impl FnMut() -> bool) {
         let start = Instant::now();
         while !cond() && start.elapsed() < Duration::from_secs(10) {
@@ -1199,8 +1188,8 @@ mod tests {
 
     type Joiner = std::pin::Pin<Box<dyn Future<Output = u32> + Send>>;
 
-    /// Start `body` as the sole joiner of key `k`, returning the joiner once
-    /// the body has spawned (it must yield first) and set `entered`.
+    /// Start `body` as the only joiner of key `k`. Returns the joiner once the
+    /// body has its own task and has set `entered`. The body must yield first.
     async fn sole_joiner<B>(
         m: &Arc<TaskInner<String, u32>>,
         entered: &AtomicBool,
@@ -1222,10 +1211,10 @@ mod tests {
         joiner
     }
 
-    /// The point of the abandonment token: a body that holds its thread
-    /// (as exec's `block_in_place` output park does) never sees its abort, but
-    /// it hears the token, which is cancelled when its last joiner leaves.
-    /// A successor under the same key gets a fresh, live token.
+    /// A body that holds its thread never sees its abort. The wait of exec for
+    /// its output in `block_in_place` is such a body. But it sees the token,
+    /// which is cancelled when its last joiner leaves. A successor under the same
+    /// key gets a fresh, live token.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn abandoning_a_cell_cancels_the_token_of_a_body_holding_its_thread() {
         let m: Arc<TaskInner<String, u32>> = Arc::new(inner("abandon-token"));
@@ -1263,18 +1252,20 @@ mod tests {
         assert_eq!(fresh, 0, "a successor inherits a cancelled token");
     }
 
-    /// A body none of whose awaits suspends reaches its thread-holding wait
-    /// in the inline first poll, on its caller's stack. When that caller is
-    /// a join whose sibling fails (the engine's dep join under fail-fast),
-    /// the join is stuck inside the wait, never sees the failure, never
-    /// abandons the cell, and the wait never hears its token: it waited on
-    /// itself. Taking the token moves the body onto its own task first, so
-    /// the join sees the failure and the abandonment reaches the wait.
+    /// Taking the token moves a body onto its own task, so that a caller can
+    /// abandon it.
     ///
-    /// Asserts the default. Under `HEPH_MEMOIZER_INLINE=0` (always spawn) it
-    /// fails on its `inline_before` assert, deliberately, as
-    /// `a_body_that_never_suspends_is_driven_inline` does: a silent skip
-    /// would stop it testing the inline poll it exists for.
+    /// If no await of a body suspends, the body reaches its thread-holding wait
+    /// in the inline first poll, on its caller's stack. The caller can be a join
+    /// whose sibling fails, such as the engine's dep join under fail-fast.
+    /// Without the move, the join is stuck inside the wait. It never sees the
+    /// failure and never abandons the cell, so the token is never cancelled and
+    /// the wait waits on itself.
+    ///
+    /// This tests the default. Under `HEPH_MEMOIZER_INLINE=0` (always spawn) its
+    /// `inline_before` assert fails on purpose, as in
+    /// `a_body_that_never_suspends_is_driven_inline`. A silent skip would stop
+    /// the test of the inline poll.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_body_holding_its_thread_off_its_callers_stack_hears_a_sibling_fail() {
         let m: Arc<TaskInner<String, u32>> = Arc::new(inner("leave-stack"));
@@ -1315,10 +1306,10 @@ mod tests {
         assert!(heard, "the wait never heard its cell abandoned");
     }
 
-    /// A body dropped while it is leaving its caller's stack (yielded, its
-    /// task spawned but not yet run) is abandoned like any other: the code
-    /// after the leave never runs, its token is cancelled, its cell is
-    /// evicted, and the next caller of the key starts a new body.
+    /// A body can be dropped while it leaves its caller's stack: it has yielded,
+    /// and its task is spawned but has not run yet. It is abandoned like any
+    /// other. The code after the yield never runs, its token is cancelled, its
+    /// cell is evicted, and the next caller of the key starts a new body.
     #[tokio::test]
     async fn a_body_dropped_while_leaving_its_callers_stack_is_abandoned() {
         let m: TaskInner<String, u32> = inner("leave-dropped");
@@ -1339,7 +1330,7 @@ mod tests {
             "taking the token yields on the caller's stack"
         );
         drop(joiner);
-        // Let the runtime turn: the aborted task, had it survived, would run.
+        // Let the runtime work. If the aborted task had survived, it would run.
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
@@ -1354,11 +1345,11 @@ mod tests {
         assert_eq!(fresh, 2, "the next caller starts a new body");
     }
 
-    /// Nested cells: A's body awaits B's, and B takes its token and then
-    /// holds its thread. A is polled inline from a join whose sibling fails.
-    /// B left its caller's stack (A's inline poll, itself on the join's), so
-    /// A suspends, the join sees the failure, A is abandoned, its drop drops
-    /// B's last interest, and B hears its token.
+    /// Nested cells: the body of A awaits B, and B takes its token and then holds
+    /// its thread. A is polled inline from a join whose sibling fails. B leaves
+    /// its caller's stack, which is that of A's inline poll and of the join. So A
+    /// suspends, the join sees the failure, and A is abandoned. The drop of A
+    /// drops the last interest in B, so the token of B is cancelled.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_nested_body_holding_its_thread_hears_a_sibling_fail() {
         let m: Arc<TaskInner<String, u32>> = Arc::new(inner("leave-nested"));
@@ -1398,8 +1389,8 @@ mod tests {
         assert!(heard, "B never heard its cell abandoned");
     }
 
-    /// Outside any memoized body there is no caller's stack to leave: taking
-    /// the token is ready on its first poll, and there is none.
+    /// Outside any memoized body there is no caller's stack to leave and no
+    /// token. So the call is ready on its first poll and returns `None`.
     #[tokio::test]
     async fn outside_a_body_taking_the_token_is_ready_at_once() {
         let mut fut = Box::pin(super::super::abandoned_token());
@@ -1409,8 +1400,8 @@ mod tests {
         );
     }
 
-    /// A body that asks only after it was abandoned finds the token already
-    /// cancelled: the abandonment creates it when nobody asked yet.
+    /// A body that asks for the token only after it was abandoned gets a
+    /// cancelled token. The abandonment creates it if nobody asked before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn asking_after_the_abandonment_finds_the_token_cancelled() {
         let m: Arc<TaskInner<String, u32>> = Arc::new(inner("abandon-late"));
@@ -1441,9 +1432,9 @@ mod tests {
         assert!(cancelled, "a token asked for after the abandonment is live");
     }
 
-    /// A joiner leaving while another still waits abandons nothing, and
-    /// publishing cancels nothing: the token fires only for a cell nobody
-    /// wants.
+    /// The token is cancelled only for a cell that nobody wants. It is not
+    /// cancelled when a joiner leaves while another still waits, or when the cell
+    /// publishes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_remaining_joiner_or_a_publish_never_cancels_the_token() {
         let m: Arc<TaskInner<String, u32>> = Arc::new(inner("abandon-shared"));
@@ -1480,9 +1471,9 @@ mod tests {
         assert!(!token.is_cancelled(), "a published cell is not abandoned");
     }
 
-    /// Each body sees its own cell's token, a nested one included, and its
-    /// own again once the nested call returns. Outside a body, and in a task
-    /// the body spawns, there is none.
+    /// Each body sees the token of its own cell, also when it is nested. After a
+    /// nested call returns, the outer body sees its own token again. Outside a
+    /// body, and in a task that the body spawns, there is no token.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_body_sees_its_own_cells_token_and_nothing_leaks_outside() {
         assert!(current_abandoned_token().is_none(), "outside any body");
@@ -1513,18 +1504,15 @@ mod tests {
     /// A borrowed key must reach the same shard as the owned key it borrows
     /// from, and every key must reach a shard that exists.
     ///
-    /// The sharp edge sharding introduces: [`TaskInner::peek`] and the hit path
-    /// in `process` look a cell up through `Borrow` (`&str` against a `String`
-    /// map). If the two spellings hashed to different shards, the lookup would
-    /// take one lock, find that shard empty, and report a miss for a cell that
-    /// is very much present — a silently-lost memoization, not a crash, and one
-    /// no functional test would attribute to sharding.
+    /// [`TaskInner::peek`] and the hit path in `process` look a cell up through
+    /// `Borrow` (`&str` against a `String` map). If the two forms hashed to
+    /// different shards, the lookup would lock one shard, find nothing, and
+    /// report a miss for a cell that exists. That silently loses a memoized
+    /// value, and no functional test would point to sharding.
     ///
-    /// Asserted directly on the shard pointers rather than through a `process`
-    /// round trip, because the failure this guards is a *coincidence* the round
-    /// trip would hide: with 64 shards a mismatched pair still agrees 1 time in
-    /// 64, so a test that memoized one key and read it back would pass on most
-    /// keys even with the property broken.
+    /// The test compares the shard pointers directly. It does not go through
+    /// `process`, because with 64 shards a mismatched pair still agrees 1 time in
+    /// 64, and such a test could pass by chance.
     #[test]
     fn a_borrowed_key_and_its_owned_form_share_a_shard() {
         let maps: Maps<String, ()> = Maps::new();
@@ -1539,9 +1527,9 @@ mod tests {
             );
             seen.insert(std::ptr::from_ref(maps.shard(&owned)));
         }
-        // Not a distribution assertion — just that the index is not stuck. A
-        // shift that took the wrong end of the hash, or a mask that collapsed,
-        // would land every key on one shard and quietly restore the single lock.
+        // This does not test the distribution, only that the index varies. A
+        // wrong shift or mask would put every key on one shard, and so
+        // serialize everything on one lock without any other sign.
         assert!(
             seen.len() > SHARDS / 2,
             "512 distinct keys reached only {} of {SHARDS} shards; the shard index \
@@ -1550,9 +1538,9 @@ mod tests {
         );
     }
 
-    /// RAII occupancy guard for the no-overlap tests: `enter` fails the body
-    /// (and thereby the test, via the poison path) if another body for the
-    /// same key is still alive — including still running its destructors.
+    /// An RAII guard for the no-overlap tests. `enter` panics if another body for
+    /// the same key is still alive, or still runs its destructors. The panic
+    /// poisons the cell, and so fails the test.
     struct Occupancy(Arc<AtomicUsize>);
     impl Occupancy {
         fn enter(counter: &Arc<AtomicUsize>) -> Self {
@@ -1567,45 +1555,41 @@ mod tests {
         }
     }
 
-    /// A body that holds the occupancy guard and busy-spins on `release`
-    /// WITHOUT an await point: the abort issued against it cannot take effect
-    /// until the flag flips (an aborted task dies only at a yield boundary),
-    /// which makes the "predecessor still alive after its abort" window a
-    /// deterministic state instead of a nanosecond race.
+    /// A body that holds the occupancy guard and spins on `release` WITHOUT an
+    /// await point. An aborted task dies only when it yields, so an abort has no
+    /// effect until `release` is set. This makes "the predecessor is still alive
+    /// after its abort" a deterministic state, and not a race of nanoseconds.
     async fn spinning_body(
         occupancy: Arc<AtomicUsize>,
         entered: Arc<std::sync::atomic::AtomicBool>,
         release: Arc<std::sync::atomic::AtomicBool>,
     ) -> u32 {
-        // Suspend before doing anything else, so `process` spawns a task for
-        // this body instead of running it inline (see `inline_first`). Every
-        // test using this body is about aborting a *live predecessor*, and
-        // there is no predecessor to abort if the body already ran to
-        // completion on the caller's stack. This is the harness constructing
-        // the scenario, not a workaround: a body that never suspends is one
-        // nothing can cancel, by construction.
+        // Suspend before anything else, so that `process` spawns a task for this
+        // body and does not finish it inline (see `inline_first`). Every test
+        // that uses this body aborts a *live predecessor*. Nothing can cancel a
+        // body that never suspends, because it runs to completion on the
+        // caller's stack.
         tokio::task::yield_now().await;
         let _occ = Occupancy::enter(&occupancy);
         entered.store(true, Ordering::SeqCst);
-        // Time-bounded: if the test panics before flipping `release`, the
-        // spin must still end — a poll that never returns wedges runtime
-        // shutdown and turns a red test into a hung binary.
+        // The spin has a time limit, for a test that panics before it sets
+        // `release`. A poll that never returns blocks the shutdown of the
+        // runtime, so the failed test would hang.
         let start = Instant::now();
         while !release.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
             std::thread::yield_now();
         }
-        // First yield point after release: a pending abort lands here and
-        // the guard drops with the future.
+        // The first yield point after `release`. A pending abort takes effect
+        // here, and the guard drops with the future.
         futures::future::pending::<()>().await;
         0u32
     }
 
-    /// The core no-overlap guarantee, deterministically: the predecessor is
-    /// kept alive *through* its abort by a spin with no await point, the
-    /// successor is spawned into exactly that window, and only releasing the
-    /// spin may let the successor's body run. Mutation-verified: deleting the
-    /// grave await in `BodyTask::run` turns this red every run (the successor
-    /// enters while the predecessor's guard is live → poison → joiner fails).
+    /// Two bodies for one key never overlap. A spin with no await point keeps the
+    /// predecessor alive *after* its abort. The successor is spawned during that
+    /// time, and its body may run only once the spin is released. Without the
+    /// grave await in `BodyTask::run`, this fails on every run: the successor
+    /// enters while the predecessor's guard is live, which poisons its cell.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn no_two_bodies_for_one_key_ever_overlap() {
         let m: Arc<TaskInner<String, u32>> = Arc::new(inner("overlap-test"));
@@ -1624,7 +1608,7 @@ mod tests {
             assert!(futures::poll!(&mut fut).is_pending());
             fut
         };
-        // Wait until the predecessor is provably inside the section.
+        // Wait until the predecessor holds the guard.
         within(async {
             while !entered.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
@@ -1632,12 +1616,13 @@ mod tests {
         })
         .await;
 
-        // Last-interest abort. The predecessor CANNOT die yet — it is spinning
-        // with no await point — so the no-overlap window is held open.
+        // This drops the last interest, so the predecessor is aborted. It CANNOT
+        // die yet, because it spins with no await point.
         drop(first);
 
-        // Successor into the held-open window. Its body asserts sole
-        // occupancy; without the grave await it runs immediately and trips.
+        // Spawn the successor while the predecessor is still alive. Its body
+        // asserts that it is alone. Without the grave await, it would run at once
+        // and fail that assertion.
         let successor = {
             let (m, occupancy) = (Arc::clone(&m), Arc::clone(&occupancy));
             tokio::spawn(async move {
@@ -1648,7 +1633,7 @@ mod tests {
                 .await
             })
         };
-        // Give a broken implementation ample room to run the successor's body
+        // Give a broken implementation enough time to run the successor's body
         // while the predecessor still holds the guard.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
@@ -1657,18 +1642,18 @@ mod tests {
             "the successor's body must not have started while the predecessor lives"
         );
 
-        // Let the predecessor reach an await point and die; the successor may
-        // only now proceed.
+        // Let the predecessor reach an await point and die. Only then may the
+        // successor continue.
         release.store(true, Ordering::SeqCst);
         let v = within(successor).await.expect("successor joiner");
         assert_eq!(v, 7);
     }
 
-    /// Transitive no-overlap across three generations — the `ReGrave` path.
-    /// Gen 1 is held alive by the spin; gen 2 is aborted while still awaiting
-    /// gen 1's grave (it never runs its body); gen 3 must serialize on gen 1,
-    /// not on gen 2's already-dead handle, and must report the chain's
-    /// restart count. Deterministic by the same no-await-point construction.
+    /// Bodies do not overlap across three generations. The spin keeps gen 1
+    /// alive. Gen 2 is aborted while it still awaits gen 1's grave, and never
+    /// runs its body. Its drop puts gen 1's handle back. Gen 3 must wait for gen
+    /// 1, not for the handle of gen 2, which is already dead. It must also report
+    /// the restart count of the whole chain.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_regraved_predecessor_still_serializes_generation_three() {
         let m: Arc<TaskInner<String, u32>> = Arc::new(inner("regrave-test"));
@@ -1676,7 +1661,7 @@ mod tests {
         let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        // Gen 1: spinning in the section.
+        // Gen 1: spins while it holds the guard.
         let gen1 = {
             let m = Arc::clone(&m);
             let body = spinning_body(
@@ -1704,9 +1689,9 @@ mod tests {
             assert!(futures::poll!(&mut fut).is_pending());
             fut
         };
-        // Let gen 2's spawned task actually reach the grave await.
+        // Let gen 2's spawned task reach the grave await.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        // Abort gen 2 mid-grave-await: its Drop must re-park gen 1's handle.
+        // Abort gen 2 during that await. Its Drop must put gen 1's handle back.
         drop(gen2);
 
         // Gen 3: must wait for gen 1 (still spinning), and must carry
@@ -1742,23 +1727,17 @@ mod tests {
     /// A body that never suspends is finished on the caller's stack, without a
     /// task ever existing for it.
     ///
-    /// This is the whole point of `inline_first`: a memoized computation that
-    /// resolves without yielding used to cost a full tokio task — `OwnedTasks`
-    /// push plus a global `added` atomic on spawn, a shard-mutex unlink plus a
-    /// global `count` atomic on completion, and the `Notify` wake machinery in
-    /// between. On a 192k-target resolution that overhead was the single
-    /// largest cost in the profile, and it is contention, not work:
-    /// `OwnedTasks::remove` measured 3.82s of CPU on one core against 25.88s on
-    /// ten, for byte-identical work.
+    /// Otherwise each such computation costs a tokio task, and on a large graph
+    /// the contention on tokio's task registry becomes the largest cost. The
+    /// inline-first comment in `try_process` has the numbers.
     ///
-    /// Asserting on the *first poll* is what makes this observable: driven
-    /// inline the value is already there when `process` first returns, where a
-    /// spawned body could only publish from another thread later.
+    /// The test asserts on the *first poll*. An inline body has published its
+    /// value when `process` first returns. A spawned body could publish only
+    /// later, from its task.
     ///
-    /// Asserts the default. Under `HEPH_MEMOIZER_INLINE=0` — the escape hatch
-    /// that restores always-spawn — this test fails, deliberately: a silent
-    /// skip would let the optimization rot away unnoticed, which is the whole
-    /// failure mode a regression test exists to prevent.
+    /// This tests the default. It fails on purpose under
+    /// `HEPH_MEMOIZER_INLINE=0` (always spawn). A silent skip would let the
+    /// optimization break without notice.
     #[tokio::test]
     async fn a_body_that_never_suspends_is_driven_inline() {
         let m: TaskInner<String, u32> = inner("inline-first-test");
@@ -1769,7 +1748,7 @@ mod tests {
             std::task::Poll::Ready(7),
             "a non-suspending body must complete on the first poll, not be handed to a task"
         );
-        // And it left the cell in the normal terminal state.
+        // The cell is in the normal terminal state.
         let cell = m.cache_lock("k").get("k").cloned().expect("cell retained");
         assert_eq!(cell.peek(), Some(&7));
         assert!(
@@ -1778,10 +1757,8 @@ mod tests {
         );
     }
 
-    /// A body that *does* suspend still gets a task — inline-first is an
-    /// optimization for the fast path, not a removal of the task-backed model.
-    /// Without this, `inline_first` could regress to "never spawn" and every
-    /// suspending computation would stall with nothing driving it.
+    /// A body that *does* suspend gets a task. Without one, nothing would poll a
+    /// suspended computation, and it would stall.
     #[tokio::test]
     async fn a_body_that_suspends_still_gets_a_task() {
         let m: Arc<TaskInner<String, u32>> = Arc::new(inner("inline-spawn-test"));
@@ -1808,9 +1785,9 @@ mod tests {
         assert_eq!(within(&mut fut).await, 9);
     }
 
-    /// A stale cancellation must never evict a completed cell — the value
-    /// survives and no recompute happens. (The publish/cancel arbitration is
-    /// the cache lock; this drives the loser's path by hand.)
+    /// A stale cancellation must never evict a completed cell. The value stays,
+    /// and nothing is computed again. The cache lock decides between publish and
+    /// cancel, and this test calls the losing cancellation directly.
     #[tokio::test]
     async fn a_stale_cancellation_never_evicts_a_completed_cell() {
         let m: TaskInner<String, u32> = inner("stale-vs-done-test");
@@ -1845,8 +1822,8 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), 1, "no recompute");
     }
 
-    /// The `ptr_eq` eviction guard: a stale cancellation of an old cell never
-    /// evicts the fresh cell a later caller re-created under the same key.
+    /// A stale cancellation of an old cell never evicts the fresh cell that a
+    /// later caller created under the same key. The `ptr_eq` check prevents it.
     #[tokio::test]
     async fn a_stale_cancellation_never_evicts_a_recreated_cell() {
         let m: TaskInner<String, u32> = inner("stale-vs-fresh-test");
@@ -1862,7 +1839,7 @@ mod tests {
             .expect("in-flight cell is in the map");
         drop(first); // last-interest abort + evict
 
-        // Idempotent against the already-evicted cell.
+        // A second cancellation of the evicted cell does nothing.
         m.cancel_abandoned(&"k".to_string(), &old_cell);
 
         let gate = Arc::new(tokio::sync::Notify::new());
@@ -1879,15 +1856,15 @@ mod tests {
         m.cancel_abandoned(&"k".to_string(), &old_cell);
 
         // `notify_one`, not `notify_waiters`: the body runs in a spawned task
-        // that may not have registered yet — `notify_one` leaves a permit for
-        // it, where `notify_waiters` would be lost and the body would park.
+        // that may not have registered yet. `notify_one` leaves a permit for it.
+        // `notify_waiters` would be lost, and the body would park.
         gate.notify_one();
         let v = within(&mut second).await;
         assert_eq!(v, 3);
     }
 
-    /// A `Done` cell holds no `JoinHandle` — a completed computation must not
-    /// pin a dead task harness for the life of the request.
+    /// A `Done` cell holds no `JoinHandle`. Otherwise a completed computation
+    /// would keep the memory of its dead task until the request ends.
     #[tokio::test]
     async fn a_done_cell_holds_no_join_handle() {
         let m: TaskInner<String, u32> = inner("done-handle-test");
@@ -1902,14 +1879,11 @@ mod tests {
 
     /// Smoke test: two concurrent joiners per key both complete, 2000 keys.
     ///
-    /// Honesty note: this does NOT prove the register-then-recheck ordering in
-    /// `wait_done` — the check-then-register bug's window is nanoseconds
-    /// inside one poll, and a black-box test cannot force a publish into it
-    /// (mutation-tested: the inverted ordering still passes here). That
-    /// ordering is proven by review against the documented discipline (see
-    /// `wait_done`'s comment and the former `WorkerPool::acquire` pattern it copied);
-    /// what this test freezes is the end-to-end join/publish path staying
-    /// live under churn.
+    /// This does NOT prove that `wait_done` registers before it checks. The wrong
+    /// order still passes here: its window is a few nanoseconds inside one poll,
+    /// and a black-box test cannot force a publish into it. Only the argument in
+    /// the comment of `wait_done` covers that order. This test covers the whole
+    /// join and publish path under load.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn joiner_racing_completion_never_parks_forever() {
         let m: Arc<TaskInner<u32, u32>> = Arc::new(inner("race-test"));
@@ -1928,9 +1902,9 @@ mod tests {
         }
     }
 
-    /// Cross-runtime: a joiner on runtime A awaits a cell whose task runs on
-    /// runtime B; publish crosses runtimes. Abort from A of a task on B is
-    /// clean, and a successor completes.
+    /// A joiner on runtime A can await a cell whose task runs on runtime B, and
+    /// gets the value that B publishes. A can also abort a task on B, and a
+    /// successor then completes.
     #[tokio::test]
     async fn cross_runtime_join_publish_and_abort() {
         let rt_b = tokio::runtime::Builder::new_multi_thread()
@@ -1960,9 +1934,9 @@ mod tests {
             .expect("drop runtime B");
     }
 
-    /// A cold join against a shut-down runtime fails loudly — poisoned cell,
-    /// not an eternal park. (`once()` additionally converts the loud failure
-    /// into a memoized `Err`; that conversion is asserted separately below.)
+    /// A cold join on a shut-down runtime poisons the cell and panics. It does not
+    /// park forever. `once()` turns that panic into an `Err`, which another test
+    /// below covers.
     #[tokio::test]
     async fn spawn_on_a_shut_down_runtime_is_loud_not_a_hang() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1977,10 +1951,9 @@ mod tests {
             .await
             .expect("shut down the runtime");
 
-        // The body suspends, so `process` must spawn to finish it — which is
-        // what fails here. A body that completed inline would need no runtime
-        // at all and would legitimately succeed, testing nothing about a dead
-        // one (see `inline_first`).
+        // The body suspends, so `process` must spawn a task to finish it, and
+        // that fails here. A body that completes inline needs no runtime and
+        // would succeed (see `inline_first`).
         let joined = within(
             std::panic::AssertUnwindSafe(m.process("k".to_string(), || async {
                 tokio::task::yield_now().await;
@@ -2017,8 +1990,8 @@ mod tests {
         assert!(resumed.is_err(), "a non-poison panic must be resumed");
     }
 
-    /// A body that panics in raw `process` (no `once` guard) poisons the cell:
-    /// the joiner fails loudly instead of parking forever.
+    /// A body that panics in `process`, without the guard of `once`, poisons the
+    /// cell. The joiner then panics instead of parking forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_panicking_body_poisons_the_cell_instead_of_stranding_joiners() {
         let m: Arc<TaskInner<String, u32>> = Arc::new(inner("panic-test"));
@@ -2033,9 +2006,9 @@ mod tests {
         assert!(panic.downcast_ref::<PoisonPanic>().is_some());
     }
 
-    /// Restart accounting: each abort→rejoin generation increments the
-    /// successor cell's counter, and the inventory carries it (with an age)
-    /// so thrash is visible in the dump.
+    /// Each abort followed by a new caller increments the counter of the next
+    /// cell. The inventory reports the counter and an age, so that a key which is
+    /// aborted again and again is visible in the dump.
     #[tokio::test]
     async fn restarts_are_counted_and_reported() {
         let m: TaskInner<String, u32> = inner("restart-count-test");
@@ -2073,10 +2046,11 @@ mod repro {
     use super::*;
     use std::time::Duration;
 
-    /// SCRATCH REPRO (not for commit): the window between cancel_abandoned's
-    /// eviction (cache lock released) and its graves.insert. A successor whose
-    /// vacant-path graves.remove wins the graves lock in that window spawns
-    /// grave-less while the predecessor has not even been aborted yet.
+    /// `cancel_abandoned` must evict the cell and insert the grave in one critical
+    /// section of the cache lock. If it released the lock in between, a successor
+    /// could look for the grave before it is there. It would then spawn without
+    /// one while the predecessor is not even aborted, and the bodies would
+    /// overlap.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn repro_evict_to_grave_window_overlaps_bodies() {
         let m: Arc<TaskInner<String, u32>> = Arc::new(TaskInner::new(
@@ -2098,7 +2072,8 @@ mod repro {
                     m.process(key, move || async move {
                         occ.fetch_add(1, Ordering::SeqCst);
                         entered.notify_one();
-                        // Park forever; occupancy released only via abort+drop.
+                        // Park forever. Only the drop after an abort releases
+                        // the occupancy.
                         struct Un(Arc<AtomicUsize>);
                         impl Drop for Un {
                             fn drop(&mut self) {
@@ -2116,19 +2091,19 @@ mod repro {
             };
             entered.notified().await; // body1 is inside its occupancy section
 
-            // Hold the key's graves lock so the canceller parks between evict
-            // and insert. Graves are sharded like the cells, so only this
-            // key's shard is held — which is the one the canceller needs.
+            // Hold the graves lock of this key's shard, so that the canceller
+            // blocks between its eviction and its insert.
             let graves_guard = m.maps.shard(&key).graves.lock().unwrap();
 
-            // Canceller on its own OS thread: evicts under the cache lock, then
-            // blocks on graves.lock() *before* issuing the abort.
+            // The canceller runs on its own OS thread. It evicts under the cache
+            // lock, then blocks on graves.lock() *before* the abort.
             let canceller = std::thread::spawn(move || drop(first));
             std::thread::sleep(Duration::from_millis(30)); // let it reach the block
 
-            // Release, then immediately run the successor inline: its vacant
-            // path barges the graves mutex ahead of the parked canceller's
-            // OS wakeup (std Mutex allows barging on both Linux and macOS).
+            // Release the lock, then run the successor at once on this thread. If
+            // the canceller had released the cache lock, the successor could take
+            // the graves mutex before the OS wakes the canceller. A std Mutex
+            // allows that on both Linux and macOS.
             let overlap_seen = Arc::new(AtomicUsize::new(0));
             drop(graves_guard);
             let v = {
@@ -2153,7 +2128,7 @@ mod repro {
                     overlap_seen.load(Ordering::SeqCst)
                 );
             }
-            // Drain the grave (if the canceller won) so rounds stay independent.
+            // Remove a grave that is left, so that the rounds stay independent.
             m.maps.shard(&key).graves.lock().unwrap().remove(&key);
         }
     }
@@ -2173,8 +2148,8 @@ mod hit_path_tests {
             .expect("test future must complete within the timeout")
     }
 
-    /// A key whose `Clone` is counted. Equality and hashing go through `name`
-    /// alone, so the counter is invisible to the map.
+    /// A key that counts its clones. Equality and hashing use only `name`, so the
+    /// counter does not affect the map.
     #[derive(Debug)]
     struct CountedKey {
         name: &'static str,
@@ -2213,17 +2188,15 @@ mod hit_path_tests {
         }
     }
 
-    /// A memoizer hit answers from a borrow and takes no key clone.
+    /// A memoizer hit uses a borrowed key and does not clone it.
     ///
-    /// `entry` needs an owned key, so the shape this replaced cloned on every
-    /// call — hits included, and hits are the common case. For the allocating
-    /// key types in the engine (`String`, `PkgBuf`, the `(Addr, String)`
-    /// tuples) that was a malloc + copy per memoized call, thrown away as soon
-    /// as the lookup found the equal key the map already held.
+    /// `entry` needs an owned key, so it would clone on every call, and most
+    /// calls are hits. For the key types of the engine that allocate (`String`,
+    /// `PkgBuf`, the `(Addr, String)` tuples), that is a malloc and a copy per
+    /// memoized call.
     ///
-    /// The cold path is deliberately not asserted on: it must take owned keys,
-    /// one for the map and one for the body task, and that is not a
-    /// regression to guard.
+    /// The test does not count the clones of the cold path. That path needs owned
+    /// keys, one for the map and one for the body task.
     #[tokio::test]
     async fn a_memoizer_hit_never_clones_the_key() {
         let m: TaskInner<CountedKey, u32> =
@@ -2244,8 +2217,8 @@ mod hit_path_tests {
 
         clones.store(0, Ordering::SeqCst);
 
-        // Hit: the value is already published, so this must be answered
-        // without touching the key beyond the borrow the lookup needs.
+        // Hit: the value is already published, so the lookup may only borrow the
+        // key.
         let v = within(m.process(CountedKey::new("k", &clones), {
             let runs = Arc::clone(&runs);
             move || async move {

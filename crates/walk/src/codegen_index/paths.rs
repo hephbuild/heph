@@ -23,7 +23,7 @@ fn is_normal(rel: &[u8]) -> bool {
 
 /// `path` (absolute under `root`, or relative to it) as a normalised
 /// root-relative path: `/`-separated, no `.`, `..` or empty component. `None`
-/// for a path outside the root, or the root itself — never territory.
+/// for a path outside the root, or the root itself: neither is territory.
 ///
 /// Lexical only: a `..` through a symlink is resolved as text, as git does.
 /// Borrows when `path` is already normal, which is every path a walk hands in.
@@ -122,9 +122,10 @@ impl CodegenLockPaths {
         &self.dir
     }
 
-    /// One target's codegen lock: held for one write-back (steps 2–4) or one
-    /// command's handling of that target's rows. Named by a hash of the addr,
-    /// so it never collides with [`Self::section`] or [`Self::import`].
+    /// One target's codegen lock. It is held for one write-back, from marking
+    /// its rows pending to settling them, or for one command's handling of
+    /// that target's rows. Named by a hash of the addr, so it never collides
+    /// with [`Self::section`] or [`Self::import`].
     pub fn target(&self, addr: &str) -> PathBuf {
         self.dir.join(format!("{:016x}", xxh3_64(addr.as_bytes())))
     }
@@ -134,7 +135,8 @@ impl CodegenLockPaths {
         self.dir.join("section")
     }
 
-    /// The import lock: one import or one db creation. Outermost.
+    /// The import lock: one import or one db creation. It is the outermost
+    /// lock: take it before the others.
     pub fn import(&self) -> PathBuf {
         self.dir.join("import")
     }

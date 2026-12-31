@@ -3,9 +3,9 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! `heph.core.matrix()` through the real engine: a matrix declares nothing of
-//! its own (I1), so the targets its cells declare are the targets the same
-//! calls written as a loop would declare, down to the def hash.
+//! `heph.core.matrix()` through the real engine. A matrix declares nothing of
+//! its own: its cells declare the same targets, with the same def hashes, as
+//! the same calls written as a loop.
 
 use futures::TryStreamExt as _;
 use heph::engine::Discovery;
@@ -44,9 +44,9 @@ async fn def_hashes(build: &str) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
     Ok(out)
 }
 
-/// T5: targets declared by cells and by the same calls written as a loop on
-/// that line have equal def hashes, and the package's targets are exactly what
-/// the cells declared.
+/// Targets declared by cells and by the same calls written as a loop on that
+/// line have equal def hashes. The package's targets are exactly what the cells
+/// declared.
 #[tokio::test]
 async fn matrix_adds_nothing_to_def_hash() -> anyhow::Result<()> {
     let cells = def_hashes(

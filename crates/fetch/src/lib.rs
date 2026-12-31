@@ -46,9 +46,9 @@ impl Fetcher {
     /// when the server sends one, before any byte reaches `w`.
     ///
     /// Blocks the calling thread. The request runs on a dedicated thread with its
-    /// own runtime, so this is safe to call from within an async runtime (a
-    /// nested `block_on` would otherwise panic) and needs no reactor from the
-    /// caller — a plugin cdylib has none.
+    /// own runtime, so this is safe to call from within an async runtime, where a
+    /// nested `block_on` would panic. It also needs no reactor from the caller,
+    /// which a plugin cdylib does not have.
     pub fn get(
         &self,
         url: &str,
@@ -149,9 +149,9 @@ pub fn user_agent() -> String {
 }
 
 /// Headers a caller may not set through [`RequestOptions::headers`], and why.
-/// Secrets first: a header there is ordinary configuration, written in a BUILD
-/// file and hashed into a key, so a credential in one would be both. The rest
-/// frame the request, which is the client's job.
+/// The first ones carry secrets. A header set there is ordinary configuration:
+/// a credential in it would be written in a BUILD file and hashed into a key.
+/// The rest frame the request, which is the client's job.
 const REFUSED_HEADERS: &[(&str, &str)] = &[
     (
         "authorization",
@@ -289,8 +289,8 @@ impl Body<'_> {
 /// Run a download future to completion from blocking code.
 ///
 /// The future runs on a dedicated thread with its own runtime, so this is safe
-/// to call from within an async runtime (a nested `block_on` would otherwise
-/// panic) and needs no reactor from the caller — a plugin cdylib has none.
+/// to call from within an async runtime, where a nested `block_on` would panic.
+/// It also needs no reactor from the caller, which a plugin cdylib does not have.
 fn block_on_own_runtime<T: Send>(
     url: &str,
     fut: impl Future<Output = anyhow::Result<T>> + Send,
@@ -313,9 +313,9 @@ pub fn get(url: &str, w: &mut (impl Write + Send)) -> anyhow::Result<u64> {
     Fetcher::default().get(url, w, |_| {})
 }
 
-/// [`get`], also returning the lowercase hex SHA-256 of the body, computed as
-/// it streams into `w` — so a large artifact can be checked against a pinned
-/// checksum without holding it in memory or reading it back.
+/// [`get`], also returning the lowercase hex SHA-256 of the body. The hash is
+/// computed as the body streams into `w`, so a large artifact can be checked
+/// against a pinned checksum without holding it in memory or reading it back.
 pub fn get_sha256(url: &str, w: &mut (impl Write + Send)) -> anyhow::Result<String> {
     block_on_own_runtime(url, get_sha256_async(url, w))
 }
@@ -454,9 +454,10 @@ mod tests {
         }
     }
 
-    /// A transfer taking far longer in total than the read timeout still
-    /// completes, as long as every read makes progress — the regression was a
-    /// 30s bound on the whole request (#463).
+    /// A transfer that takes far longer in total than the read timeout still
+    /// completes, as long as every read makes progress. With a bound on the
+    /// whole request, a large download fails on a slow link:
+    /// https://github.com/hephbuild/heph/issues/463
     #[test]
     fn tolerates_slow_but_progressing_body() {
         let body: &[u8] = b"0123456789";
@@ -529,8 +530,8 @@ mod tests {
     }
 
     /// reqwest prints the URL it failed on, which after a redirect is the
-    /// redirect's target: a signed CDN URL, its secret in the query. Neither
-    /// that nor the URL asked for reaches the error with its query (I7).
+    /// redirect's target: a signed CDN URL, with its secret in the query. The
+    /// error must show neither that query nor the query of the URL asked for.
     #[test]
     fn reqwest_error_url_query_stripped() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

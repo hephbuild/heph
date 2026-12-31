@@ -10,10 +10,10 @@ use crate::process_supervisor::protocol::Msg;
 /// `kill` sends that would otherwise end or stop it.
 ///
 /// `spawn_sidecar` starts the sidecar with these blocked, and they stay blocked
-/// until [`run_supervisor_main`] has ignored them. Exec'ing and loading the
-/// binary takes long enough for the terminal's Ctrl-C to land first. With the
-/// default disposition still in place, that Ctrl-C killed the sidecar, and a
-/// later `kill -9` of heph left nothing to reap the tool.
+/// until [`run_supervisor_main`] has ignored them. The exec and the loading of
+/// the binary take long enough for the terminal's Ctrl-C to arrive first. With
+/// the default disposition still in place, that Ctrl-C would kill the sidecar,
+/// and a later `kill -9` of heph would leave nothing to reap the tool.
 pub(super) const IGNORED_SIGNALS: [libc::c_int; 9] = [
     libc::SIGINT,
     libc::SIGQUIT,
@@ -32,20 +32,20 @@ pub(super) const IGNORED_SIGNALS: [libc::c_int; 9] = [
 ///      an FD into the FUSE mount).
 ///   2. Force-unmounts every registered sandboxfuse root.
 ///
-/// Intentionally synchronous and tokio-free so the supervisor stays small and
-/// has no surprise dependencies that could fail under memory pressure.
+/// It is synchronous and does not use tokio, so the supervisor stays small and
+/// depends on nothing that could fail under memory pressure.
 pub fn run_supervisor_main(ipc_fd: i32) -> ! {
     // Block SIGPIPE so a closed peer never raises a signal in the supervisor.
-    // SAFETY: signal(2) at startup before any threads exist — safe on unix.
+    // SAFETY: signal(2) at startup, before any thread exists.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     // The sidecar shares heph's process group, so every signal sent to the
-    // group — the terminal's Ctrl-C, Ctrl-\, Ctrl-Z and hangup, or a
-    // `kill -<pgid>` — reaches it too. Its only job is to outlive heph, and it
-    // ends when heph's end of the socket closes; dying of the user's Ctrl-C
-    // while heph hands the terminal to an entrypoint (which keeps running)
-    // would leave nothing to reap the tool if heph is then SIGKILLed.
+    // group reaches it too: the terminal's Ctrl-C, Ctrl-\, Ctrl-Z and hangup,
+    // or a `kill -<pgid>`. Its only job is to outlive heph, and it ends when
+    // heph's end of the socket closes. While heph hands the terminal to an
+    // entrypoint, a Ctrl-C leaves the entrypoint running. If that Ctrl-C ended
+    // the sidecar and heph were then SIGKILLed, nothing would reap the tool.
     for sig in IGNORED_SIGNALS {
         // SAFETY: signal(2) at startup, before any thread exists.
         unsafe {
@@ -94,21 +94,21 @@ pub fn run_supervisor_main(ipc_fd: i32) -> ! {
                 fuse_roots.insert(p);
             }
             Err(_) => {
-                // Malformed line — ignore. Parent and supervisor share a
+                // Ignore a malformed line. Parent and supervisor share a
                 // version, so this should only happen on corruption.
             }
         }
     }
 
-    // Parent died (EOF) or socket errored. Reap everything we know about.
-    // Issue BOTH killpg and kill for each tracked pid:
-    //   - killpg only does anything if `id` is a session/group leader (i.e.
-    //     the child called setsid). For pluginexec shell mode this reaps
-    //     the entire descendant tree.
-    //   - kill targets the direct pid for drivers that did NOT setsid
-    //     (plugingo, pluginnix — single-process invocations).
-    // PIDs are unique system-wide and a foreign pgid==our_pid is impossible
-    // (pgids are pids of group leaders), so this is safe.
+    // The parent died (EOF) or the socket failed. Kill everything tracked, with
+    // both killpg and kill for each pid:
+    //   - killpg only does something if `id` is a session or group leader (the
+    //     child called setsid). For pluginexec's shell mode this kills the
+    //     whole tree of descendants.
+    //   - kill targets the pid itself, for drivers that did not call setsid
+    //     (plugingo and pluginnix, which run a single process).
+    // A pgid is the pid of its group's leader, and pids are unique on the
+    // system, so `id` cannot be the pgid of an unrelated group.
     for id in &tracked {
         #[expect(
             clippy::multiple_unsafe_ops_per_block,
@@ -122,10 +122,9 @@ pub fn run_supervisor_main(ipc_fd: i32) -> ! {
         }
     }
 
-    // Force-umount sandboxfuse mounts so a parent crash doesn't leave the
-    // kext wedged. Done after killing children so no held FD blocks
-    // unmount. Best-effort; ignore errors (already unmounted, doesn't
-    // exist, etc.).
+    // Unmount the sandboxfuse mounts by force, so a crash of the parent does not
+    // leave the kext stuck. This comes after the kills, so that no open fd
+    // blocks the unmount. Errors are ignored: the mount may be gone already.
     for root in &fuse_roots {
         let lower = root.join("lower");
         #[cfg(target_os = "linux")]

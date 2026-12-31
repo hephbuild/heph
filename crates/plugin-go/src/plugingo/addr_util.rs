@@ -33,13 +33,13 @@ pub enum GoPackageKind {
     },
 }
 
-/// Maps heph packages to Go packages for one workspace, memoizing both the
-/// decode and the `go.mod` lookup it rests on. Owned by the provider, so the
-/// memo lives exactly as long as the provider that relies on it, and two
-/// providers (or two tests) never share one.
+/// Maps heph packages to Go packages for one workspace, and memoizes both the
+/// decode and the `go.mod` lookup that it uses. The provider owns it, so the
+/// memo lives exactly as long as that provider, and two providers (or two
+/// tests) never share one.
 ///
-/// Both maps are pure functions of the workspace plus filesystem state that is
-/// stable for the duration of a build. They are race-tolerant: a concurrent
+/// Both maps are pure functions of the workspace and of filesystem state that
+/// is stable for the duration of a build. So a race is harmless: a concurrent
 /// miss computes the same value twice and the first insert wins.
 #[derive(Debug)]
 pub struct GoPkgResolver {
@@ -87,7 +87,7 @@ impl GoPkgResolver {
             });
         }
 
-        // Thirdparty — two formats:
+        // Thirdparty has two formats:
         // 1. "@heph/go/thirdparty/..."          → base_pkg = "" → module_root = workspace_root
         // 2. "{base_pkg}/@heph/go/thirdparty/..." → module_root = workspace_root/base_pkg
         if let Some(rest) = s.strip_prefix(THIRD_PREFIX) {
@@ -100,19 +100,19 @@ impl GoPkgResolver {
         }
 
         // First-party: any dir under a go.mod ancestor is a candidate, even if the
-        // dir doesn't exist on disk yet — generated subpackages (codegen output)
-        // are materialized inside the `_golist` sandbox by the codegen target wired
-        // via `go_codegen_deps`. `find_go_mod` walks parent paths via string ops,
-        // so it works on non-existent leaves as long as some ancestor has go.mod.
+        // dir doesn't exist on disk yet. The codegen target named by
+        // `go_codegen_deps` writes a generated subpackage only inside the `_golist`
+        // sandbox. `find_go_mod` walks parent paths via string ops, so it works on
+        // non-existent leaves as long as some ancestor has go.mod.
         //
         // Bound the result to `workspace_root` to avoid picking up an unrelated
         // go.mod above the workspace when no in-workspace go.mod exists.
         //
-        // That leniency must not reach another provider's virtual package
-        // (`@heph/bin`, …): it is a non-existent dir under the root go.mod too, and
-        // existence cannot tell it from a not-yet-generated top-level `genpb/`. What
-        // does is that it can never be a Go import path, so the path below the
-        // module root must pass Go's import-path rules.
+        // Another provider's virtual package (`@heph/bin`, …) must not match. It is
+        // a non-existent dir under the root go.mod too, so existence cannot tell it
+        // from a top-level `genpb/` that is not generated yet. But it can never be a
+        // Go import path, so the path below the module root must pass Go's
+        // import-path rules.
         let src_dir = workspace_root.join(s);
         if let Some((module_root, module_path)) = self.find_go_mod(&src_dir)
             && module_root.starts_with(workspace_root)
@@ -253,7 +253,7 @@ pub const LIB_ARCHIVE_GROUP: &str = "a";
 /// `-linkobj`). Std's archives come from `go install std` and have none.
 pub const LIB_EXPORT_GROUP: &str = "export";
 
-/// What a consumer reads from a lib it depends on (go-early-export I4).
+/// What a consumer reads from a lib it depends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibUse {
     /// A compile or a lint: type information only. A non-std lib's export
@@ -263,9 +263,9 @@ pub enum LibUse {
     Link,
 }
 
-/// The dep ref a consumer that reads `lib` for `use_` names it by. Always
-/// qualified with the group it reads, never the bare address: a compile that
-/// read a whole lib would be keyed on its object code too, and wait for it.
+/// The dep ref by which a consumer names `lib` when it reads it for `use_`. It
+/// always names the group, never the bare address: a compile that read a whole
+/// lib would be keyed on its object code too, and wait for it.
 pub fn lib_dep_ref(lib: &Addr, use_: LibUse) -> String {
     let group = match use_ {
         LibUse::Types if !is_stdlib(lib) => LIB_EXPORT_GROUP,
@@ -303,8 +303,8 @@ pub fn encode_thirdparty(
 ///
 /// Address format: `[<base_pkg>/]@heph/go/thirdparty/<module>@<version>:download`.
 /// The download target is factor-independent (module bytes don't depend on goos/goarch),
-/// so `args` is empty. One target per `(base_pkg, module, version)` — shared across
-/// every consumer of any package under that module.
+/// so `args` is empty. There is one target per `(base_pkg, module, version)`, shared
+/// by every consumer of any package under that module.
 pub fn encode_thirdparty_download(module: &str, version: &str, base_pkg: &str) -> Addr {
     let thirdparty_part = format!("{}{}@{}", THIRD_PREFIX, module, version);
     let pkg = if base_pkg.is_empty() {
@@ -342,15 +342,16 @@ pub fn import_path_to_dep_group(import_path: &str) -> String {
 }
 
 /// Env vars to pass through (at runtime, unhashed) so a non-hermetic toolchain
-/// works inside the sandbox: `PATH`, plus the Go/module cache and proxy knobs
-/// `go` consults. Passed for both the host toolchain and a target-ref toolchain
-/// (`//pkg:go`): the staged `go` still resolves thirdparty modules through the
-/// host module cache/proxy, and a hostbin/nix wrapper may consult `PATH`/`HOME`.
-/// Empty for a hermetic toolchain (reads nothing from the host). Insert the
-/// names under the exec `runtime_pass_env` config key.
+/// works inside the sandbox: `PATH`, plus the variables for the Go and module
+/// caches and the proxy that `go` reads. Passed for both the host toolchain and
+/// a target-ref toolchain (`//pkg:go`): the staged `go` still resolves
+/// thirdparty modules through the host module cache/proxy, and a hostbin/nix
+/// wrapper may read `PATH`/`HOME`. Empty for a hermetic toolchain, which reads
+/// nothing from the host. Insert the names under the exec `runtime_pass_env`
+/// config key.
 ///
-/// Never `GOFLAGS` (D20): it carries `-tags=…`, `-mod=…` and the like, which
-/// change what `go` builds while reaching no key.
+/// Never `GOFLAGS`: it carries `-tags=…`, `-mod=…` and similar flags, which
+/// change what `go` builds but reach no key.
 pub fn go_host_runtime_pass_env(go_version: &str) -> Vec<String> {
     use crate::plugingo::toolchain::{is_host, is_target_ref};
     if is_host(go_version) || is_target_ref(go_version) {
@@ -387,24 +388,27 @@ pub fn go_host_pass_env_config(go_version: &str) -> Option<(String, Value)> {
 }
 
 /// Shell prelude for a `bash` target that takes the toolchain in `tools` under
-/// [`toolchain::TOOLCHAIN_TOOL_GROUP`] ("Finding `go` and GOROOT"): one rule
-/// for every `gotool` mode.
+/// [`toolchain::TOOLCHAIN_TOOL_GROUP`]. The same rule finds `go` and `GOROOT`
+/// in every `gotool` mode.
 ///
-/// `go` is the one on `PATH`: the exec driver puts every tool file on the
-/// target's `PATH` by its file name, ahead of anything else, so a toolchain
-/// that stages several files (`go` and `gofmt`; O4) needs no pick. Per-file
-/// staging makes that `go` resolve into the staged tree. `GOROOT` is what it
-/// reports in the probe environment ([`go_probe_env_shell`]): for a tree,
-/// go's own `../..` rule on its in-tree file; for a launcher, the install the
-/// launcher runs. A sandbox-local `GOCACHE` keeps the build cache off the host.
+/// `go` is the one on `PATH`. The exec driver puts every tool file on the
+/// target's `PATH` by its file name, ahead of anything else, so a toolchain may
+/// stage several files (`go` and `gofmt`). Per-file staging makes that `go`
+/// resolve into the staged tree.
+///
+/// `GOROOT` is what that `go` reports in the probe environment
+/// ([`go_probe_env_shell`]). For a tree, it comes from go's own `../..` rule on
+/// its in-tree file. For a launcher, it is the install that the launcher runs.
+/// A sandbox-local `GOCACHE` keeps the build cache off the host.
 ///
 /// The `go` on `PATH` must be one of the files the toolchain staged (an entry
-/// of `$TOOL_GO`). When none of them is named `go`, `PATH` would fall through
-/// to whatever `go` comes later on it — the host's, when the host `PATH` is
-/// passed through — so the prelude fails instead. The two are compared as
-/// strings: the exec driver writes each `$TOOL_GO` entry as
-/// `<sandbox>/bin/<file name>` and puts that same `<sandbox>/bin` on `PATH`,
-/// so `command -v` spells a staged `go` exactly as `$TOOL_GO` does
+/// of `$TOOL_GO`), or the prelude fails. Otherwise, when no staged file is named
+/// `go`, the lookup finds a later `go` on `PATH`: the host's, when the host
+/// `PATH` is passed through.
+///
+/// The two are compared as strings. The exec driver writes each `$TOOL_GO`
+/// entry as `<sandbox>/bin/<file name>` and puts that same `<sandbox>/bin` on
+/// `PATH`, so `command -v` spells a staged `go` exactly as `$TOOL_GO` does
 /// (`staged_toolchain.rs` in `plugingo-e2e` checks they agree).
 ///
 /// [`toolchain::TOOLCHAIN_TOOL_GROUP`]: crate::plugingo::toolchain::TOOLCHAIN_TOOL_GROUP
@@ -597,8 +601,8 @@ mod tests {
     }
 
     // The memo belongs to one resolver (one provider). A process-wide memo
-    // keyed on `(pkg, root)` answered a later provider for the same root with
-    // what an earlier one saw, here a "not Go" from before the go.mod existed.
+    // keyed on `(pkg, root)` would give a later provider for the same root what
+    // an earlier one saw, here a "not Go" from before the go.mod existed.
     #[test]
     fn test_resolver_memo_is_not_shared() {
         let ws = tempfile::tempdir().unwrap();
@@ -619,10 +623,9 @@ mod tests {
         );
     }
 
-    // Regression: a non-existent dir UNDER a workspace go.mod must decode as
-    // FirstParty so codegen-generated subpackages (e.g. `some/pkg/gen/deep`
-    // produced by a codegen target wired via go_codegen_deps) resolve before
-    // the dir exists on disk.
+    // A non-existent dir under a workspace go.mod must decode as FirstParty.
+    // Otherwise a generated subpackage (e.g. `some/pkg/gen/deep`, from a codegen
+    // target in go_codegen_deps) does not resolve before its dir exists on disk.
     #[test]
     fn test_decode_nonexistent_dir_under_gomod_returns_firstparty() {
         let ws = make_workspace_with_go_mod("example.com/myrepo");
@@ -634,12 +637,12 @@ mod tests {
         ));
     }
 
-    // Regression: another provider's virtual package (`@heph/bin`, hostbin's)
-    // is a non-existent dir under the root go.mod too, but it is not a valid
-    // Go import path, so it is never first-party. Claiming it made the Go
-    // provider list `//@heph/bin:build_lib`, which a `label(go-build)` query
-    // then matched and hostbin failed to run. A non-existent package that *is*
-    // a valid import path (a not-yet-generated `genpb/`) still decodes.
+    // Another provider's virtual package (`@heph/bin`, hostbin's) is a
+    // non-existent dir under the root go.mod too, but it is not a valid Go
+    // import path, so it is never first-party. Otherwise the Go provider lists
+    // `//@heph/bin:build_lib`, a `label(go-build)` query matches it, and hostbin
+    // fails to run it. A non-existent package that *is* a valid import path (a
+    // `genpb/` that is not generated yet) still decodes.
     #[test]
     fn test_decode_nonexistent_dir_under_gomod_needs_valid_import_path() {
         let ws = make_workspace_with_go_mod("example.com/myrepo");
@@ -695,8 +698,8 @@ mod tests {
         );
     }
 
-    /// I4: a compile or lint reads a non-std lib's export data and a std
-    /// lib's archive; a link reads every archive. Every ref names its group.
+    /// A compile or lint reads a non-std lib's export data and a std lib's
+    /// archive. A link reads every archive. Every ref names its group.
     #[test]
     fn lib_dep_ref_selects_by_consumer() {
         let vref = VariantRef::new("host", "");
@@ -749,8 +752,8 @@ mod tests {
         assert!(go_host_runtime_pass_env("host").contains(&"PATH".to_string()));
     }
 
-    /// `GOFLAGS` carries `-tags=…`/`-mod=…`, which change what `go` builds
-    /// while reaching no key, so no mode passes it through (D20).
+    /// `GOFLAGS` carries `-tags=…`/`-mod=…`, which change what `go` builds but
+    /// reach no key, so no mode passes it through.
     #[test]
     fn host_passthrough_has_no_goflags() {
         for gotool in ["host", "//@heph/bin:go", "1.27.0"] {

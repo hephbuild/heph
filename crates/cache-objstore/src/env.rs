@@ -4,22 +4,22 @@
 use crate::client::transfer_opts;
 use hplugin::cache_backend::BackendFailure;
 
-/// How a store's settings bear on who signs its requests, for
+/// Which settings of a store choose who signs its requests, for
 /// [`SchemeEnv::split_signing`].
 #[derive(Debug, Clone, Copy)]
 pub struct Signing<K> {
     /// Whether a setting chooses who signs: a key, a token, a credential
     /// file, an endpoint or a flag that yields a credential. Answer `true`
-    /// for any setting not known to be about something else, so one a later
-    /// store version adds is kept out until it is classified.
+    /// for any setting not known to be about something else. A setting that a
+    /// later store version adds is then kept out until it is classified.
     pub signs: fn(&K) -> bool,
     /// Whether the cache names a credential.
     pub credentialed: bool,
 }
 
-/// A setting in heph's own namespace that would choose who signs a cache
-/// naming no credential. Refused rather than ignored: it was set for heph on
-/// purpose, and only the cache's credential signs.
+/// A setting in heph's own namespace that would choose who signs the requests of
+/// a cache that names no credential. It is refused and not ignored: somebody set
+/// it for heph on purpose, but only the cache's credential signs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SigningSetting {
     /// The environment variable, as it was set.
@@ -39,54 +39,51 @@ impl std::fmt::Display for SigningSetting {
 
 impl std::error::Error for SigningSetting {}
 
-/// The environment one store builder should see, split by whether it was aimed
-/// at heph.
+/// The environment one store builder should see, split by whether it was set for
+/// heph.
 ///
-/// Three sources can describe a store, in order of how specifically they name
-/// it: this one cache (`HEPH_CACHE_<NAME>_*`), any cache of this kind
-/// (`HEPH_<SCHEME>_*`), and the ambient cloud environment. **The most
-/// specific source that says anything configures the store, alone** — the
-/// sources never merge, not even with each other.
+/// Three sources can describe a store. From the most specific to the least:
+/// this one cache (`HEPH_CACHE_<NAME>_*`), any cache of this kind
+/// (`HEPH_<SCHEME>_*`), and the ambient cloud environment. **Only the most
+/// specific source that has a setting configures the store.** The sources never
+/// merge.
 ///
-/// That is deliberate, because a credential set is atomic. Merging per key
-/// would let an ambient session token left over from a cloud CLI login ride
-/// along with a `HEPH_<SCHEME>_*` key pair meant for another provider,
-/// signing every request with a token that key never issued — a 403 with no
-/// trace of its cause in either the config or the variables the user set. So
-/// naming one setting in a namespace means naming all of them there, which is
-/// the point: the cache's credentials stop being a function of whatever else
-/// the shell happens to carry.
+/// The reason is that the settings of one source belong together. With a merge
+/// per key, an ambient session token from a cloud CLI login could join a
+/// `HEPH_<SCHEME>_*` key pair meant for another provider. The store would then
+/// answer 403, and neither the config nor the variables the user set would show
+/// why. So a user who sets one setting in a namespace must set all of them there.
 ///
-/// A cache's own config file settings (its `endpoint`/`region`)
-/// still win over all three — they are the repo's own statement of where its
-/// cache lives.
+/// The settings in a cache's config (its `endpoint`/`region`) win over all three:
+/// there the repo itself says where its cache is.
 ///
-/// A store that signs is split with [`SchemeEnv::split_signing`], which lets
-/// no setting choosing who signs through from any of the three: only the
+/// A store that signs is split with [`SchemeEnv::split_signing`]. It removes
+/// every setting that chooses who signs, from all three sources: only the
 /// cache's credential signs.
 #[derive(Debug, Default)]
 pub struct SchemeEnv {
-    /// `HEPH_<KIND>_*` entries: prefix stripped, name lowercased, each already
-    /// validated against the builder's own `ConfigKey`.
+    /// The entries of the most specific namespace that has any: prefix stripped,
+    /// name lowercased, each already validated against the builder's own
+    /// `ConfigKey`.
     pub scoped: Vec<(String, String)>,
-    /// Everything else, verbatim — the ambient environment the builder's own
-    /// `from_env` would read. Empty whenever `scoped` is not.
+    /// The ambient environment, which the builder's own `from_env` would read.
+    /// Names and values are as they were set. Empty whenever `scoped` is not.
     pub ambient: Vec<(String, String)>,
 }
 
 impl SchemeEnv {
-    /// Split `env` around `prefixes` — most specific first — rejecting a scoped
-    /// name the builder does not know.
+    /// Split `env` by `prefixes`, the most specific first. A name under one of
+    /// them that the builder does not know is an error.
     ///
     /// `K` is the builder's own config-key type, whose `FromStr` decides what is
-    /// a real setting. Unlike the ambient environment — where most variables
-    /// have nothing to do with object storage and silently skipping them is the
-    /// only option — every `prefixes` entry is heph's namespace, so a name that
-    /// does not parse is a typo. Failing here names it at engine startup instead
-    /// of surfacing later as an unexplained missing credential. A typo is
-    /// rejected even in a namespace this store ends up not using: it is still a
-    /// mistake, and reporting it only once a *different* variable is unset would
-    /// be the worst of both.
+    /// a real setting. Every prefix is heph's own namespace, so a name there that
+    /// does not parse is a typo. The error names it at once, instead of a missing
+    /// credential later that nothing explains. In the ambient environment most
+    /// variables have nothing to do with object storage, so those are kept
+    /// without a check.
+    ///
+    /// A typo is an error even in a namespace that this store does not use.
+    /// Otherwise it would show only after somebody unsets a *different* variable.
     pub fn split<K: std::str::FromStr>(
         prefixes: &[&str],
         env: impl IntoIterator<Item = (String, String)>,
@@ -94,22 +91,21 @@ impl SchemeEnv {
         Self::split_with::<K>(prefixes, env, None)
     }
 
-    /// [`split`](Self::split) for a store that signs its requests: no setting
-    /// that chooses who signs survives, from any source. A cache is signed by
-    /// the credential it names and by nothing else, and one that names none
-    /// is sent unsigned.
+    /// [`split`](Self::split) for a store that signs its requests. It removes
+    /// every setting that chooses who signs, from every source. Only the
+    /// credential that a cache names signs its requests. The requests of a cache
+    /// that names none are unsigned.
     ///
-    /// - In heph's own namespaces, such a setting was set for heph on
-    ///   purpose. On a cache that names no credential it is refused, typed
-    ///   ([`SigningSetting`], a refused credential, so the cache is off from
-    ///   its first use): signing silently without it would turn a private
-    ///   cache into a stream of refusals nobody can trace. On a credentialed
-    ///   cache it is dropped: the credential is the only identity.
-    /// - In the ambient environment it is dropped: a vendor's variables, and
-    ///   whatever file or endpoint they name, are not heph's to read.
+    /// - In heph's own namespaces, somebody set such a setting for heph on
+    ///   purpose. On a cache that names no credential it is an error, typed as a
+    ///   refused credential ([`SigningSetting`]), so the cache is off from its
+    ///   first use. If heph ignored it, a private cache would refuse every
+    ///   request and nothing would say why. On a cache that names a credential
+    ///   it is dropped: that credential is the only identity.
+    /// - In the ambient environment it is dropped: heph does not read a vendor's
+    ///   variables, nor the file or endpoint they name.
     ///
-    /// Every other setting (where the store is, how to reach it) keeps its
-    /// place.
+    /// Every other setting (where the store is, how to reach it) is kept.
     pub fn split_signing<K: std::str::FromStr>(
         prefixes: &[&str],
         env: impl IntoIterator<Item = (String, String)>,
@@ -124,7 +120,7 @@ impl SchemeEnv {
         signing: Option<Signing<K>>,
     ) -> anyhow::Result<Self> {
         let signs = |key: &K| signing.as_ref().is_some_and(|s| (s.signs)(key));
-        // One bucket per namespace, in the order given — most specific first.
+        // One bucket per namespace, in the order given: the most specific first.
         let mut buckets: Vec<(&str, Vec<(String, String)>)> = prefixes
             .iter()
             .map(|prefix| (*prefix, Vec::new()))
@@ -163,8 +159,8 @@ impl SchemeEnv {
             }
             bucket.push((key, value));
         }
-        // The most specific namespace that says anything takes the store; the
-        // ambient environment only survives if none of them did.
+        // The most specific namespace that has a setting configures the store.
+        // The ambient environment is kept only when no namespace has one.
         let scoped = buckets
             .into_iter()
             .map(|(_, bucket)| bucket)
@@ -176,12 +172,13 @@ impl SchemeEnv {
         Ok(Self { scoped, ambient })
     }
 
-    /// The `(key, value)` list to fold onto a builder. Order *is* precedence,
-    /// since `with_config` overwrites: the ambient environment first, then
-    /// heph's fixed transfer settings — so a stray `TIMEOUT` in the environment,
-    /// aimed at nothing in particular, cannot chop a multi-GiB transfer — then
-    /// the scoped namespace last, because `HEPH_<KIND>_TIMEOUT` *is* aimed at
-    /// this cache and gets the last word.
+    /// The `(key, value)` list to fold onto a builder. A later entry wins, since
+    /// `with_config` overwrites:
+    /// 1. the ambient environment;
+    /// 2. heph's fixed transfer settings, so an unrelated `TIMEOUT` in the
+    ///    environment cannot cut a multi-GiB transfer;
+    /// 3. the scoped namespace, because `HEPH_<KIND>_TIMEOUT` is meant for this
+    ///    cache.
     pub fn opts(self, scheme: &str) -> Vec<(String, String)> {
         self.ambient
             .into_iter()
@@ -192,8 +189,8 @@ impl SchemeEnv {
 }
 
 /// `str::strip_prefix`, case-insensitive over ASCII. Environment variable names
-/// are conventionally uppercase, but nothing enforces it and a lowercase
-/// `heph_cache_ci_key_id` should not silently become an ambient variable.
+/// are uppercase by convention only, and a lowercase `heph_cache_ci_key_id` must
+/// not silently become an ambient variable.
 fn strip_prefix_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     // `split_at_checked` rather than indexing: a name shorter than the prefix,
     // or one whose first character is multi-byte, has no boundary there.
@@ -248,7 +245,7 @@ mod tests {
     }
 
     /// An ambient signing setting is dropped whether or not the cache names
-    /// a credential; where the store is keeps its place.
+    /// a credential. A setting that says where the store is stays.
     #[test]
     fn an_ambient_signing_setting_is_dropped() {
         for credentialed in [false, true] {
@@ -266,8 +263,8 @@ mod tests {
         }
     }
 
-    /// In heph's namespaces a signing setting is refused, typed, on a cache
-    /// naming no credential, and dropped on one that names one.
+    /// In heph's namespaces, a signing setting is a typed error on a cache that
+    /// names no credential. On a cache that names one, it is dropped.
     #[test]
     fn a_heph_signing_setting_is_refused_without_a_credential() {
         for name in [

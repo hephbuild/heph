@@ -13,15 +13,13 @@ use crate::engine::result::only_cycles;
 
 impl Engine {
     /// Stream every target in `scope` that declares `target` as a direct
-    /// dependency — the reverse of `get_direct_def`'s inputs. This answers
-    /// "which targets reference this one", the precise inverse of the build
-    /// graph edge.
+    /// dependency. This is the reverse of `get_direct_def`'s inputs.
     ///
-    /// Candidates are consumed straight off the query stream and resolved
-    /// concurrently (bounded by `concurrency`); dependents are yielded as they
-    /// are found, so nothing is ever materialized in bulk — the whole graph can
-    /// be many thousands of addrs. Output order follows completion order, not a
-    /// stable sort; a caller that needs determinism sorts the collected result.
+    /// Candidates are taken from the query stream one by one and resolved
+    /// concurrently (bounded by `concurrency`). Dependents are yielded as they
+    /// are found. The list is never held in memory whole, because the graph can
+    /// be many thousands of addrs. Output order follows completion order: a
+    /// caller that needs a stable order sorts the collected result.
     pub fn revdeps<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -29,12 +27,12 @@ impl Engine {
         scope: &'a Matcher,
         discovery: Discovery,
     ) -> impl Stream<Item = anyhow::Result<Addr>> + 'a {
-        // Cap in-flight def resolutions; the engine's own semaphores gate the
-        // real work, this just bounds the orchestration set held off the stream.
+        // Bounds how many candidates are in flight. The engine's own semaphores
+        // bound the real work.
         let concurrency = crate::engine::fanout::discovery_concurrency();
-        // The walk itself rarely resolves anything for a package scope; the
-        // candidate's def is resolved here, so this is where most of a revdeps
-        // run's skips happen.
+        // The walk itself rarely resolves anything for a package scope. The
+        // candidate's def is resolved here, so most skips of a revdeps run
+        // happen here.
         let gaps = discovery.gaps().cloned();
 
         Arc::clone(&self)
@@ -46,15 +44,15 @@ impl Engine {
                 })
             })
             .try_buffer_unordered(concurrency)
-            // Drop the non-dependents (`None`); real errors still propagate.
+            // Drop the non-dependents (`None`). Errors still propagate.
             .try_filter_map(|dependent| async move { Ok(dependent) })
     }
 }
 
-/// Resolve one candidate: is `target` among its direct inputs? Returns the
-/// candidate's addr when it is, `None` when it isn't or when the candidate can't
-/// be resolved standalone — or, with `gaps`, when it could not be resolved at
-/// all, which is then recorded rather than failing the whole run.
+/// Resolve one candidate. Returns its addr when `target` is among its direct
+/// inputs, and `None` when it is not or when the candidate can't be resolved
+/// standalone. With `gaps`, a candidate that fails to resolve is recorded there
+/// and is `None` too. Without, it fails the whole run.
 async fn resolve_dependent(
     engine: &Arc<Engine>,
     rs: &Arc<RequestState>,
@@ -65,9 +63,9 @@ async fn resolve_dependent(
     let res = Arc::clone(engine)
         .get_direct_def(rs.clone(), &candidate)
         .await;
-    // On top of the candidate that is not a target at all (`skip_unresolvable`):
-    // a candidate that cycles back to the query target cannot be a resolvable
-    // dependent either. Skip it the way the query resolver does.
+    // A candidate that cycles back to the query target cannot be a resolvable
+    // dependent, so skip it as the query resolver does. `skip_unresolvable`
+    // below skips a candidate that is not a target at all.
     let res = match res {
         Err(e) if only_cycles(&e) => return Ok(None),
         res => res,
@@ -99,7 +97,7 @@ mod tests {
     use hmodel::htpkg::PkgBuf;
     use std::collections::HashMap;
 
-    /// A static `exec` target depending on `deps` (default group) — addr strings.
+    /// A static `exec` target that depends on the addrs `deps` (default group).
     fn target(addr: &str, deps: &[&str]) -> pluginstatictarget::Target {
         let mut dep_map = HashMap::new();
         if !deps.is_empty() {
@@ -181,7 +179,7 @@ mod tests {
         let rs = engine.new_state();
         let core = parse_addr("//lib:core")?;
 
-        // Only search within //app — //tool:t must not appear.
+        // Only search within //app: //tool:t must not appear.
         let scope = Matcher::PackagePrefix(PkgBuf::from("app"));
         let users = collect_sorted(Arc::clone(&engine), rs, core, scope).await?;
         assert_eq!(users, vec!["//app:a".to_string()]);

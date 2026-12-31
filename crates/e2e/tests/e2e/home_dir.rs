@@ -1,6 +1,6 @@
-//! The heph home end to end: a config file resolved the way `heph` resolves it
-//! (`ConfigYaml` → `resolve(root)` → `Engine::new`), a target run, and the
-//! assertion made on disk — where the cache landed, and where it did not.
+//! The heph home end to end. Each test resolves a config file as `heph` does
+//! (`ConfigYaml` → `resolve(root)` → `Engine::new`) and runs a target. Then it
+//! checks on disk where the cache is, and where it is not.
 
 use heph::engine::config_yaml::ConfigYaml;
 use heph::engine::{ConfigYamlExt as _, DEFAULT_HOME_DIR, Engine, OutputMatcher, ResultOptions};

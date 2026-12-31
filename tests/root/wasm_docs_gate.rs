@@ -1,5 +1,5 @@
-//! Guards that no public text names `crates/plugin-wasm-cdylib`. It is a proof of concept that may
-//! change or go, and a text that names it would read as a promise.
+//! Guards that no public text names `crates/plugin-wasm-cdylib`. That crate is a proof of concept that
+//! may change or disappear, and users would take a public mention as a promise.
 
 use super::execrunner_gate::repo_root;
 use std::path::{Path, PathBuf};

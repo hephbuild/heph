@@ -1,39 +1,36 @@
-//! Deciding whether an artifact's bytes are worth putting through a compressor.
+//! Decides whether the bytes of an artifact are worth compressing.
 //!
-//! Every cache artifact is a tar, so the artifact blob's own first bytes are
-//! always a tar header — sniffing them answers "it's a tar" and nothing else.
-//! The signal lives one level in, in the tar's *members*: a container image layer, a
-//! `.tar.gz`, a jar, a PNG. Compressing those a second time is not a wash, it is
-//! a loss — it burns CPU on the upload and again on every download, and a
-//! deflate pass over incompressible input reliably makes it slightly larger.
+//! Every cache artifact is a tar, so the first bytes of the blob only say that it
+//! is a tar. The scan looks at the *members* of the tar instead: a container image
+//! layer, a `.tar.gz`, a jar, a PNG. To compress those a second time costs CPU on
+//! every write and every read, and makes them slightly larger.
 //!
-//! The scan is deliberately cheap enough to run on the byte-moving path.
+//! The scan is cheap enough to run each time an artifact is stored.
 //! `tar::entries_with_seek` reads the 512-byte header of each member and seeks
-//! past its data, so a 500 MB image tar with a handful of members costs a few
-//! seeks and well under a kilobyte read — no trial compression, no decode.
-//! Weighing members by size is also what makes it robust to layout: a
-//! container image export tar that opens with `manifest.json` and a config blob before
-//! the layers is still judged on where its bytes actually are.
+//! past its data. So a 500 MB image tar with few members costs a few seeks and a
+//! few small reads. Nothing is compressed or decoded.
 //!
-//! This is a *hint about the bytes*, consulted by transports that compress. It
-//! never feeds a hash: the same artifact compressed or not is the same artifact,
-//! so the verdict must not move a cache key.
+//! Members count by their size, so their order does not matter. A container image
+//! export may start with `manifest.json` and a config blob, but its layers hold
+//! most of the bytes and decide the verdict.
+//!
+//! The verdict is only a hint for code that compresses. It must never reach a
+//! hash or a cache key: an artifact is the same whether it is compressed or not.
 
 use anyhow::Context;
 use std::io::{Read, Seek};
 
-/// A magic number identifying a format whose payload is already compressed.
+/// The magic number of a format whose payload is already compressed.
 struct Signature {
     /// Byte offset of `magic` within the member.
     offset: usize,
     magic: &'static [u8],
-    /// Short name, for the "why did it skip compression?" log line.
+    /// Short name, for the log line that says why compression was skipped.
     label: &'static str,
 }
 
-/// Table constructor. A call expression keeps each entry on one line under
-/// rustfmt, which a struct literal does not — and the table is only readable as
-/// a table.
+/// Makes one row of [`SIGNATURES`]. rustfmt keeps a call on one line, but not a
+/// struct literal, and the table is easier to read with one row per line.
 const fn sig(offset: usize, magic: &'static [u8], label: &'static str) -> Signature {
     Signature {
         offset,
@@ -42,21 +39,20 @@ const fn sig(offset: usize, magic: &'static [u8], label: &'static str) -> Signat
     }
 }
 
-/// Formats that actually turn up in a build cache and that a second compressor
-/// pass cannot help. Deliberately a short, conservative list: a format missing
-/// here costs a wasted gzip (the status quo), whereas a wrong entry costs a
-/// missed compression on every upload of that artifact forever.
+/// Formats that occur in a build cache and do not get smaller when compressed
+/// again. The list is short on purpose. A missing format only costs a useless
+/// gzip, but a wrong entry stops the compression of every artifact it matches.
 ///
-/// Not listed, on purpose: ELF/Mach-O binaries, wasm, and PDF — all of which
-/// compress perfectly well despite often being called "binary".
+/// ELF and Mach-O binaries, wasm and PDF are left out on purpose, because they
+/// compress well.
 const SIGNATURES: &[Signature] = &[
-    // Stream codecs. Any `.tar.gz`/`.tgz` member and every container image layer blob.
+    // Stream codecs: `.tar.gz`/`.tgz` members and the layers of container images.
     sig(0, b"\x1f\x8b", "gzip"),
     sig(0, b"\x28\xb5\x2f\xfd", "zstd"),
     sig(0, b"\xfd7zXZ\x00", "xz"),
     sig(0, b"BZh", "bzip2"),
     sig(0, b"\x04\x22\x4d\x18", "lz4"),
-    // Archive containers that deflate their members. jar, whl, apk, egg, nupkg.
+    // Archives that compress their members. `zip` includes jar, whl, apk, egg and nupkg.
     sig(0, b"PK\x03\x04", "zip"),
     sig(0, b"7z\xbc\xaf\x27\x1c", "7z"),
     sig(0, b"Rar!\x1a\x07", "rar"),
@@ -66,8 +62,8 @@ const SIGNATURES: &[Signature] = &[
     sig(0, b"GIF8", "gif"),
     sig(0, b"OggS", "ogg"),
     sig(0, b"fLaC", "flac"),
-    // `RIFF....WEBP` and `....ftyp` (mp4/mov/heif) — the discriminating bytes
-    // sit past the start, which is why the peek window is 12 bytes.
+    // `RIFF....WEBP` and `....ftyp` (mp4/mov/heif). Their magic is not at the
+    // start, so [`PEEK_LEN`] is 12 bytes.
     sig(8, b"WEBP", "webp"),
     sig(4, b"ftyp", "mp4"),
     // Web fonts: both are compressed wrappers around sfnt.
@@ -75,52 +71,48 @@ const SIGNATURES: &[Signature] = &[
     sig(0, b"wOF2", "woff2"),
 ];
 
-/// Bytes read from the head of each sniffed member. Covers the furthest
-/// signature (`WEBP` at offset 8).
+/// Bytes read from the start of each member that is checked. This is enough for
+/// the signature that ends last (`WEBP` at offset 8).
 const PEEK_LEN: usize = 12;
 
-/// A tar block. Every member carries at least one as its header, and that
-/// framing is payload no compressor has to work for.
+/// The size of a tar block. Every member has at least one, its header, and
+/// headers compress very well.
 const BLOCK_BYTES: u64 = 512;
 
-/// Members below this are not sniffed at all.
+/// The scan does not read the start of a member smaller than this, which saves
+/// reads on a tar of many tiny files.
 ///
-/// A blob is called precompressed only when *most* of it is (see
-/// [`PRECOMPRESSED_PERCENT`]), so members too small to move that ratio cannot
-/// change the verdict — and skipping them bounds the read count on a tar of many
-/// tiny files. Skipping can only under-count incompressible bytes, i.e. it errs
-/// toward compressing, which is the safe direction.
+/// Such a member counts as compressible. So the scan can only find too few
+/// compressed bytes, and the worst result is a useless compression.
 const MIN_MEMBER_BYTES: u64 = 4 * 1024;
 
-/// Percentage of a blob that must be already-compressed payload before the blob
-/// as a whole is treated as not worth compressing.
+/// A blob is not worth compressing when at least this percentage of it is
+/// already compressed.
 ///
-/// Measured against the *whole blob*, not the sum of member sizes, so tar
-/// headers and padding count against the verdict: an archive that is mostly
-/// framing (thousands of tiny files) can never reach this bar, which is right —
-/// that framing compresses away to nothing.
+/// It is a percentage of the *whole blob*, not of the sum of the member sizes. So
+/// tar headers and padding count as compressible, which they are. An archive that
+/// is mostly headers and padding (thousands of tiny files) never reaches it.
 ///
-/// Integer percent rather than a float fraction so both this comparison and the
-/// early-exit bound derived from it are exact.
+/// It is an integer to avoid float rounding in the comparison and in the limit
+/// that stops the scan early.
 const PRECOMPRESSED_PERCENT: u64 = 90;
 
-/// What a scan concluded about a tar blob.
+/// The result of the scan of a tar blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
-    /// Whether the blob is not worth compressing.
+    /// True when the blob is not worth compressing.
     pub precompressed: bool,
-    /// Total size of members whose magic identifies an already-compressed
-    /// format. A *lower bound* rather than a census: the scan stops as soon as
-    /// the answer is settled (see [`scan_tar`]), so a blob that is not
-    /// precompressed reports only what it saw before giving up.
+    /// Total size of the members in an already compressed format. This is a
+    /// *lower bound*: the scan can stop early (see [`scan_tar`]), and a blob that
+    /// is not precompressed then reports only the members seen until then.
     pub incompressible_bytes: u64,
-    /// The format holding the most of those bytes — the human-readable half of
-    /// "why was this stored verbatim?". `None` when nothing matched.
+    /// The format that holds the most of those bytes, to tell a person why the
+    /// blob was not compressed. `None` when no member matched.
     pub dominant: Option<&'static str>,
 }
 
-/// Match `head` against the signature table. A `head` too short for a given
-/// signature's window simply does not match it.
+/// Matches `head` against [`SIGNATURES`]. A `head` that ends before the magic of a
+/// signature ends does not match it.
 fn match_signature(head: &[u8]) -> Option<&'static str> {
     SIGNATURES
         .iter()
@@ -131,9 +123,8 @@ fn match_signature(head: &[u8]) -> Option<&'static str> {
         .map(|s| s.label)
 }
 
-/// Read up to `buf.len()` bytes, tolerating short reads. A member shorter than
-/// the peek window fills only its prefix; the rest stays zeroed and simply fails
-/// to match, which is the correct answer for a member that small anyway.
+/// Reads until `buf` is full or `r` ends, and returns the number of bytes read. One
+/// `read` may return fewer bytes than asked, so this calls it in a loop.
 fn peek(mut r: impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut n = 0;
     while let Some(rest) = buf.get_mut(n..).filter(|r| !r.is_empty()) {
@@ -147,55 +138,49 @@ fn peek(mut r: impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(n)
 }
 
-/// Scan a seekable tar of `blob_size` bytes and decide whether it is worth
+/// Scans a seekable tar of `blob_size` bytes and decides whether it is worth
 /// compressing.
 ///
-/// Header-only: each member's first [`PEEK_LEN`] bytes are read and the rest is
-/// seeked past, so cost scales with the member *count*, not the archive size —
-/// roughly 2µs per member.
+/// It reads the header and at most the first [`PEEK_LEN`] bytes of each member,
+/// and seeks past the rest. So the cost depends on the *number* of members, not on
+/// the size of the archive: about 2µs per member.
 ///
-/// **Stops as soon as the answer is settled.** Every byte that is not identified
-/// as compressed payload — a member that failed to match, one below
-/// [`MIN_MEMBER_BYTES`], and all the tar framing — is counted against the
-/// verdict, and once that total passes `100 - PRECOMPRESSED_PERCENT` of the blob
-/// the bar is unreachable and the walk gives up. This is an exact bound, not a
-/// heuristic: those bytes are definitively in the blob and definitively not
-/// known-compressed.
+/// **It stops once the blob cannot be precompressed.** It adds up the bytes that
+/// are not known to be compressed: the header block of each member, and the data
+/// of each member that did not match or is below [`MIN_MEMBER_BYTES`]. When they
+/// are more than `100 - PRECOMPRESSED_PERCENT` percent of the blob, the remaining
+/// members cannot change the verdict.
 ///
-/// It matters because the pathological input for a per-member walk — an archive
-/// of tens of thousands of small files — is also one that can never be judged
-/// precompressed. Without the early exit that case pays the full walk to learn
-/// nothing (~6% on top of its compression); with it, the walk ends a few percent
-/// in. The cases that *do* pay off are unaffected: one big matching member
-/// settles the answer on the first iteration.
+/// Without this, an archive of tens of thousands of small files would be walked to
+/// its end, which adds about 6% to the cost of its compression. With it, the scan
+/// ends after a small part of the members.
 pub fn scan_tar<R: Read + Seek>(reader: R, blob_size: u64) -> anyhow::Result<Verdict> {
     let mut archive = tar::Archive::new(reader);
     let entries = archive
         .entries_with_seek()
         .context("tar archive entries_with_seek")?;
 
-    // Bytes that cannot count toward the verdict. Seeded with the framing the
-    // archive must contain: the two 512-byte end-of-archive blocks, plus one
-    // header block per member as we go.
+    // Bytes that are not known to be compressed. Padding and the two
+    // end-of-archive blocks are not counted, so the total can only be too low.
     let mut rejected_bytes = 0u64;
     let reject_budget = blob_size / 100 * (100 - PRECOMPRESSED_PERCENT);
 
     let mut incompressible_bytes = 0u64;
-    // Bounded by SIGNATURES.len(); a Vec of pairs beats a map at this size.
+    // At most one pair per signature. At this size a Vec is faster than a map.
     let mut by_label: Vec<(&'static str, u64)> = Vec::new();
 
     for entry in entries {
         let mut entry = entry.context("read tar entry header")?;
         let header = entry.header();
         let size = header.size().context("read tar entry size")?;
-        // The member's own header block is framing, never payload.
+        // The header block of the member.
         rejected_bytes = rejected_bytes.saturating_add(BLOCK_BYTES);
 
         let matched = if header.entry_type().is_file() && size >= MIN_MEMBER_BYTES {
             let mut head = [0u8; PEEK_LEN];
-            // Reading from the entry (rather than seeking by
-            // `raw_file_position`) keeps the read clamped to this member and
-            // lets the iterator do the seek to the next header itself.
+            // Read from the entry, not at its `raw_file_position`. The read then
+            // stays inside this member, and the iterator itself seeks to the next
+            // header.
             let n = peek(&mut entry, &mut head).context("read tar entry head")?;
             head.get(..n).and_then(match_signature)
         } else {
@@ -213,9 +198,8 @@ pub fn scan_tar<R: Read + Seek>(reader: R, blob_size: u64) -> anyhow::Result<Ver
             None => {
                 rejected_bytes = rejected_bytes.saturating_add(size);
                 if rejected_bytes > reject_budget {
-                    // Unreachable bar: stop walking. `incompressible_bytes` is
-                    // left partial, which the `precompressed: false` verdict
-                    // already tells the caller.
+                    // The verdict is `precompressed: false` whatever follows.
+                    // `incompressible_bytes` stays incomplete.
                     break;
                 }
             }
@@ -241,7 +225,7 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    /// Build a tar in memory from `(path, contents)` pairs.
+    /// Builds a tar in memory from `(path, contents)` pairs.
     fn tar_of(members: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         for (path, data) in members {
@@ -256,8 +240,8 @@ mod tests {
         builder.into_inner().expect("finish tar")
     }
 
-    /// `len` bytes opening with `magic`. The tail is incompressible-ish filler,
-    /// but nothing in the scan looks at it — only the size and the magic.
+    /// `len` bytes that start with `magic`. The value of the other bytes does not
+    /// matter, because the scan looks only at the size and the magic.
     fn blob(magic: &[u8], len: usize) -> Vec<u8> {
         let mut v = magic.to_vec();
         v.resize(len, 0xA5);
@@ -289,8 +273,8 @@ mod tests {
         assert!(v.precompressed);
     }
 
-    /// A container image export's layout: small JSON first, layer blobs after. A scan
-    /// that only looked at the head of the blob would call this compressible.
+    /// The layout of a container image export: small JSON files first, then the
+    /// layers. A scan of only the start of the blob would call it compressible.
     #[test]
     fn json_before_the_layers_does_not_fool_the_scan() {
         let tar = tar_of(&[
@@ -305,8 +289,8 @@ mod tests {
         assert!(v.precompressed);
     }
 
-    /// The converse: a couple of images inside an otherwise text artifact must
-    /// not suppress compression of the whole thing.
+    /// A small image in an artifact that is mostly text must not stop the
+    /// compression of the artifact.
     #[test]
     fn a_minority_of_compressed_members_still_compresses() {
         let tar = tar_of(&[
@@ -319,9 +303,9 @@ mod tests {
         assert!(!v.precompressed);
     }
 
-    /// Framing counts against the verdict: measuring against the sum of member
-    /// sizes rather than the blob would call this precompressed, but the tar is
-    /// mostly zeroed headers and padding, which compress away.
+    /// Headers and padding count as compressible. A percentage of the sum of the
+    /// member sizes would call this archive precompressed, although most of it is
+    /// zeros, which compress very well.
     #[test]
     fn an_archive_that_is_mostly_framing_is_worth_compressing() {
         let members: Vec<(String, Vec<u8>)> = (0..64)
@@ -332,8 +316,8 @@ mod tests {
             .map(|(p, d)| (p.as_str(), d.clone()))
             .collect();
         let mut tar = tar_of(&refs);
-        // Pad the archive out so member bytes are a minority of the blob, the
-        // shape a tar of very many small files has.
+        // Add padding until the members are less than half of the blob, as in a
+        // tar of very many small files.
         tar.resize(tar.len() * 3, 0);
         let v = scan(&tar);
         assert_eq!(v.incompressible_bytes, 64 * 8 * 1024);
@@ -376,9 +360,8 @@ mod tests {
         }
     }
 
-    /// Binaries are the single most common large artifact in a build cache and
-    /// they compress well — a signature table that caught them would be a
-    /// serious regression.
+    /// Binaries are the most common large artifacts in a build cache, and they
+    /// compress well. No signature may match them.
     #[test]
     fn executables_are_not_treated_as_compressed() {
         let elf = blob(b"\x7fELF\x02\x01\x01\x00", 1024 * 1024);
@@ -390,7 +373,7 @@ mod tests {
         assert!(!v.precompressed);
     }
 
-    /// Counts `read` calls so a test can see how far the walk got.
+    /// Counts the `read` calls, so that a test can see how far the scan went.
     struct CountingReader {
         inner: Cursor<Vec<u8>>,
         reads: std::rc::Rc<std::cell::Cell<usize>>,
@@ -409,9 +392,9 @@ mod tests {
         }
     }
 
-    /// The cost guard. An archive of many small members can never clear the bar,
-    /// and walking all of it would be pure loss — the scan must give up once
-    /// enough rejected bytes have accumulated, not walk to the end.
+    /// The scan must stop once too many bytes are not known to be compressed.
+    /// Without this, it reads every header of an archive of many small members,
+    /// although the verdict is already certain.
     #[test]
     fn the_scan_gives_up_once_the_bar_is_unreachable() {
         let members: Vec<(String, Vec<u8>)> = (0..2000)
@@ -434,17 +417,17 @@ mod tests {
         .expect("scan");
 
         assert!(!v.precompressed);
-        // ~10% of the blob is all it takes to settle this; the walk must not
-        // have touched anything close to all 2000 members.
+        // About 10% of the blob is enough for the verdict, so the scan must read
+        // far fewer than all 2000 members.
         assert!(
             reads.get() < 2000 / 4,
-            "scan read {} times for a 2000-member archive; the early exit is not firing",
+            "the scan read {} times for an archive of 2000 members; it did not stop early",
             reads.get()
         );
     }
 
-    /// The converse: the early exit must not fire on the case it exists to
-    /// serve. One big matching member settles the answer immediately.
+    /// The scan must not stop early on a precompressed archive that also holds a
+    /// small member that did not match.
     #[test]
     fn a_precompressed_archive_is_still_recognized_with_the_early_exit() {
         let tar = tar_of(&[

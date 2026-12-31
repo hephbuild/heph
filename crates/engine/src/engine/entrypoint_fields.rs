@@ -10,8 +10,8 @@ use crate::engine::driver::sandbox::SandboxParts;
 use crate::engine::driver::targetdef::TargetDef;
 use crate::engine::provider::{TargetMeta, TargetSpec};
 
-/// Refuse what `spec` and `def` declare and an entrypoint would ignore without
-/// a word. Nothing to check for a target that is built.
+/// Refuse what `spec` and `def` declare and an entrypoint would silently
+/// ignore. A target that is built has nothing to check.
 ///
 /// Called from `get_def_inner` on the final def, so the refusal is the same
 /// for a run, `heph validate` and `heph inspect`.
@@ -38,8 +38,8 @@ pub(crate) fn validate(
         source: _,
     } = spec;
 
-    // Merged into the targets that depend on this one, and an entrypoint is
-    // refused as anybody's input.
+    // `transitive` is merged into the targets that depend on this one, and no
+    // target may have an entrypoint as its input.
     let SandboxParts { tools, deps, env } = transitive.parts();
     if !(tools.is_empty() && deps.is_empty() && env.is_empty()) {
         anyhow::bail!(
@@ -72,9 +72,9 @@ pub(crate) fn validate(
         entrypoint: _,
         timeout: _,
         failure_outputs: _,
-        // Used in part: it reserves nothing and is told the whole cpu
-        // capacity, but `${resource:<pool>}` reads what it declared of every
-        // other pool.
+        // Used in part: an entrypoint reserves nothing and is told the whole
+        // cpu capacity. For every other pool, `${resource:<pool>}` reads what
+        // it declared.
         resources: _,
         demand: _,
         // No effect, accepted: nothing is collected from an invocation.
@@ -120,8 +120,8 @@ mod tests {
         spec.transitive.push_dep(Dep::default());
     }
 
-    /// Decided by the def's entrypoint attribute, whichever driver set it, and
-    /// only for a field that is set.
+    /// The def's entrypoint attribute decides, whichever driver set it, and only
+    /// a field that is set is refused.
     #[test]
     fn a_field_without_effect_is_refused_with_what_to_do_instead() {
         assert_eq!(

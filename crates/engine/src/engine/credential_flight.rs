@@ -1,22 +1,23 @@
-//! Phase C of a credential fetch: one flight per resolution key in the
+//! The last phase of a credential fetch: one flight per resolution key in the
 //! process.
 //!
-//! A fetch is three phases (`credential.rs`): A checks the cell, B resolves
-//! the source on the request's own edges, C runs it. C is a *flight*: the
-//! first waiter on a resolution key creates it, and every waiter that arrives
-//! while it is in the air joins it, so one source run serves the process.
+//! A fetch has three phases (`credential.rs`). Phase A checks the cell. Phase
+//! B resolves the source on the request's own edges. Phase C runs the source.
+//! Phase C is a *flight*: the first waiter on a resolution key creates it, and
+//! every waiter that arrives while it runs joins it. So one source run serves
+//! the process.
 //!
-//! Nothing here is a lock a waiter holds across an engine edge (I-W1). A
-//! command flight is its own task, holding no request state; a producer flight
-//! is its own task too, running on its owner's state, and ends `Cancelled`
-//! when its owner leaves (I-W5). A waiter only awaits a flight task's handle.
+//! No waiter holds a lock across an engine edge. A command flight is its own
+//! task and holds no request state. A producer flight is also its own task,
+//! but it runs on its owner's state and ends `Cancelled` when its owner
+//! leaves. A waiter only awaits the handle of a flight's task.
 //!
 //! **Leaving.** A waiter that is dropped before its flight settled *cancels*
-//! its wait. The last attached waiter of a command flight that was never
-//! detached cancelling kills the flight; any other waiter's cancel ends only
-//! its own wait (D-W12). The leave, the kill and the removal of the map entry
-//! happen in one critical section, so a joiner never finds a cancelled flight
-//! (§10 A5).
+//! its wait. When the last attached waiter of a command flight cancels, and no
+//! waiter ever detached from it, the flight is killed. Any other waiter's
+//! cancel ends only its own wait. The leave, the kill and the removal of the
+//! map entry happen in one critical section, so a joiner never finds a
+//! cancelled flight.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,7 +33,7 @@ pub(crate) type FlightOutcome = Result<Acquired, Arc<anyhow::Error>>;
 /// The shared end of a flight.
 pub(crate) type FlightFuture = Shared<BoxFuture<'static, FlightOutcome>>;
 
-/// What a flight runs (I-W3).
+/// What a flight runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlightKind {
     /// A source component's `acquire` (an inline command, say): its own task,
@@ -55,7 +56,7 @@ pub enum Phase {
 }
 
 /// A flight's phase, shared by the flight, the map and its waiters. A waiter
-/// with a bound on another process's lock (D33) watches it change.
+/// with a bound on another process's lock watches it change.
 #[derive(Debug)]
 pub(crate) struct PhaseCell(tokio::sync::watch::Sender<Phase>);
 
@@ -96,8 +97,8 @@ struct Flight {
     phase: Arc<PhaseCell>,
     /// Waiters attached and not yet left.
     waiters: usize,
-    /// A waiter left on its own time bound: the flight then runs to its
-    /// source's bound and publishes, whoever cancels later (D-W12).
+    /// A waiter left on its own time bound. The flight then runs to its
+    /// source's bound and publishes, whoever cancels later.
     detached: bool,
     token: StdCancellationToken,
     done: FlightFuture,
@@ -206,20 +207,20 @@ impl FlightMap {
         (id, Role::Owner, done)
     }
 
-    /// Resolves after the next flight is created in this cell, on any key:
-    /// what a waiter queued for a permit to create one on its own key wakes
-    /// on, to join it instead (cq r5 3). [`Notified::enable`] it before
-    /// checking [`join`](Self::join), so a creation between the check and
-    /// the wait is not missed. Wakes every such waiter, each of which
-    /// checks its own key again.
+    /// Resolves after the next flight is created in this cell, on any key. A
+    /// waiter that queues for a permit to create a flight wakes on it, to join
+    /// that flight instead. Call [`Notified::enable`] on it before checking
+    /// [`join`](Self::join), so a creation between the check and the wait is
+    /// not missed. It wakes every such waiter, and each checks its own key
+    /// again.
     ///
     /// [`Notified::enable`]: tokio::sync::futures::Notified::enable
     pub(crate) fn created(&self) -> tokio::sync::futures::Notified<'_> {
         self.1.notified()
     }
 
-    /// Join the flight of `kind` on `key`, if one is in the air; create
-    /// nothing. A flight of another kind is not joined.
+    /// Join the flight of `kind` on `key`, if one is running. Creates nothing,
+    /// and does not join a flight of another kind.
     pub(crate) fn join(&self, key: &str, kind: FlightKind) -> Option<(u64, FlightFuture)> {
         let mut map = self.0.lock();
         let f = map.get_mut(key).filter(|f| f.kind == kind)?;
@@ -227,8 +228,8 @@ impl FlightMap {
         Some((f.id, f.done.clone()))
     }
 
-    /// Remove the flight `id` on `key`, if it is still the one there: what a
-    /// flight does on every exit.
+    /// Remove the flight `id` on `key`, if it is still the one there. A flight
+    /// does this on every exit.
     pub(crate) fn remove(&self, key: &str, id: u64) {
         let mut map = self.0.lock();
         if map.get(key).is_some_and(|f| f.id == id) {
@@ -248,8 +249,8 @@ impl FlightMap {
         let kill = how == Leave::Cancelled
             && match f.kind {
                 FlightKind::Command => f.waiters == 0 && !f.detached,
-                // The producer flight runs on its owner's state: it cannot
-                // outlive the owner's wait (OwnerGuard, D-W16).
+                // The producer flight runs on its owner's state, so it cannot
+                // outlive the owner's wait.
                 FlightKind::Producer => owner,
             };
         if kill {
@@ -319,11 +320,11 @@ impl Attached {
         self.cell.flights.phase_of(&self.key, self.id)
     }
 
-    /// Leave on this waiter's own time bound: the flight runs on and
-    /// publishes (D-W12). The cache client's `W` and D33's `W` leave this
-    /// way. Decided in the map's one critical section with every cancel
-    /// (A5): a flight a waiter detached from is never killed by a later
-    /// cancel.
+    /// Leave on this waiter's own time bound: the flight continues and
+    /// publishes. The remote cache client and a target's refresh leave this
+    /// way when `Engine::lapse_lock_wait` passes. The map decides it in the
+    /// same critical section as every cancel, so a later cancel never kills a
+    /// flight that a waiter detached from.
     pub(crate) fn detach(mut self) {
         self.left = true;
         self.cell
@@ -355,35 +356,36 @@ impl Drop for RemoveOnExit {
     }
 }
 
-/// A flight's own cancellation, seen by a waiter whose request was not
-/// cancelled: it starts again from phase A (§10 A5). A flight is cancelled
-/// by its last waiter leaving (a command flight), by its owner leaving (a
-/// producer flight), by the engine's drop, or by the runtime dropping its
-/// task before it ran.
+/// A flight's own cancellation. A waiter that sees it, and whose own request
+/// was not cancelled, starts its fetch again from the check of the cell. A
+/// flight is cancelled when its last waiter leaves (a command flight), when
+/// its owner leaves (a producer flight), when the engine is dropped, or when
+/// the runtime drops its task before it ran.
 #[derive(Debug, thiserror::Error)]
 #[error("the credential's flight was cancelled before it finished")]
 pub struct FlightCancelled;
 
-/// The flight panicked; every waiter gets this (I-W1).
+/// The flight panicked. Every waiter gets this error.
 #[derive(Debug, thiserror::Error)]
 #[error("a credential fetch panicked: {message}")]
 pub struct FlightPanicked {
     pub message: String,
 }
 
-/// A nested credential lapsed between B and the flight's run: never
-/// remembered, and the waiter goes round again (§2 C step 3).
+/// A nested credential lapsed after the source was resolved and before the
+/// flight ran it. This error is never remembered: the waiter starts its fetch
+/// again.
 #[derive(Debug, thiserror::Error)]
 #[error("credential {credential}, which this source needs, lapsed before the source ran")]
 pub struct InputsLapsed {
     pub credential: hmodel::htaddr::Addr,
 }
 
-/// A nested credential came, at phase C, from another source than the one
-/// the request's walk resolved it from: another request published another
-/// source's material to its cell in between. Terminal for the request: its
-/// walk is memoized on the request, so going round again resolves the same
-/// key and meets the same material. The next `heph` invocation walks afresh.
+/// When the flight ran, a nested credential came from another source than the
+/// one the request's walk resolved. Another request published another source's
+/// material to its cell in between. The request cannot recover: its walk is
+/// memoized, so a second try resolves the same key and meets the same
+/// material. The next `heph` invocation walks again.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "credential {credential} came from another source while {consumer} was being fetched; \
@@ -400,7 +402,7 @@ pub struct NestedSourceChanged {
     pub got: String,
 }
 
-/// A source run that heph stopped at its bound (D-W13).
+/// A source run that heph stopped at its bound.
 #[derive(Debug, thiserror::Error)]
 #[error("credential {credential} source {label} did not finish within {after:?}")]
 pub struct SourceTimedOut {
@@ -410,8 +412,8 @@ pub struct SourceTimedOut {
     pub after: std::time::Duration,
 }
 
-/// What a nested refresh, asked for by a command flight's own command
-/// through its helper socket, answered when it gave no material.
+/// What a nested refresh answered when it gave no material. A command flight's
+/// own command asks for such a refresh through its helper socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NestedAnswer {
     /// It could not run in place ([`RefreshCannot`], a runner the walk did
@@ -420,7 +422,7 @@ pub enum NestedAnswer {
     /// [`RefreshCannot`]: crate::engine::credential::RefreshCannot
     Cannot,
     /// It left at its bound ([`CredentialLockBusy`]): another process held
-    /// the credential's lock (D33).
+    /// the credential's lock.
     ///
     /// [`CredentialLockBusy`]: crate::engine::credential::CredentialLockBusy
     Busy,
@@ -438,9 +440,9 @@ impl std::fmt::Display for NestedAnswer {
     }
 }
 
-/// A source that failed while a credential it needs, asked for again by its
-/// command, had no material for it (A4). Never remembered: the next fetch
-/// walks again.
+/// A source failed while a credential that it needs had no material for it. Its
+/// command had asked for that credential again. This error is never remembered:
+/// the next fetch walks again.
 #[derive(Debug, thiserror::Error)]
 #[error("credential {credential}, which this source needs, lapsed while it ran and {answer}")]
 pub struct NestedNotMaterial {
@@ -453,9 +455,8 @@ pub struct NestedNotMaterial {
 #[cfg(test)]
 tokio::task_local! {
     /// Tests only: the running command flight's [`NestedAnswers`], set
-    /// around its source's `acquire`, so a fake source can record a nested
-    /// ask on it as the helper socket does for a real command (which a fake
-    /// has no socket for).
+    /// around its source's `acquire`. A fake source has no helper socket, so
+    /// it records a nested ask here, as the socket does for a real command.
     pub(crate) static FLIGHT_ANSWERS: Arc<NestedAnswers>;
 }
 
@@ -483,8 +484,8 @@ impl NestedAnswers {
         }
     }
 
-    /// What the source's failure is put down to: a refresh that cannot run
-    /// in place first, else one still pending.
+    /// The refresh that the source's failure is blamed on: first one that
+    /// cannot run in place, else any other without material.
     pub(crate) fn unmet(&self) -> Option<(hmodel::htaddr::Addr, NestedAnswer)> {
         let open = self.open.lock();
         open.iter()
@@ -501,10 +502,10 @@ pub(crate) struct NestedAsk {
 }
 
 impl NestedAsk {
-    /// Record the refresh's outcome: material, or a failure that is not the
-    /// refresh's to make, clears it; a refresh that cannot run in place
-    /// stays, as `Cannot`, and one that left at its bound, as `Busy`
-    /// (D-W14: neither says the asking command's source fails).
+    /// Record the refresh's outcome. A refresh that cannot run in place stays,
+    /// as `Cannot`, and one that left at its bound stays, as `Busy`: neither
+    /// means that the asking command's source fails. Material, or any other
+    /// failure, clears the refresh.
     pub(crate) fn answer<T>(self, outcome: &anyhow::Result<T>) {
         let not_material = outcome.as_ref().err().and_then(|e| {
             if hcore::hmemoizer::find::<crate::engine::credential::RefreshCannot>(e).is_some()
@@ -534,13 +535,14 @@ impl NestedAsk {
 
 #[cfg(debug_assertions)]
 tokio::task_local! {
-    /// `Some(P)` while a producer flight for `P` is polled (I-W1). Scoped
-    /// inside the flight's own task, around its run; `execute(P)` runs with
-    /// it set to `None`.
+    /// `Some(P)` while a producer flight for `P` is polled. Scoped inside the
+    /// flight's own task, around its run. `execute(P)` runs with it set to
+    /// `None`. [`debug_assert_no_producer_flight`] reads it.
     static IN_PRODUCER_FLIGHT: Option<hmodel::htaddr::Addr>;
 }
 
-/// Run a producer flight for `producer` with I-W1's debug check armed.
+/// Run a producer flight for `producer` with
+/// [`debug_assert_no_producer_flight`] active.
 pub(crate) async fn in_producer_flight<F: std::future::Future>(
     producer: &hmodel::htaddr::Addr,
     fut: F,
@@ -556,9 +558,10 @@ pub(crate) async fn in_producer_flight<F: std::future::Future>(
     }
 }
 
-/// Run a producer flight's own `execute(P)` with I-W1's debug check cleared:
-/// what `P`'s execute reaches (its own credentials, joined in DAG order) is
-/// `P`'s, not the flight's.
+/// Run a producer flight's own `execute(P)` with
+/// [`debug_assert_no_producer_flight`] inactive. What `P`'s execute reaches
+/// (its own credentials, joined in DAG order) belongs to `P`, not to the
+/// flight.
 pub(crate) async fn outside_producer_flight<F: std::future::Future>(fut: F) -> F::Output {
     #[cfg(debug_assertions)]
     {
@@ -570,9 +573,10 @@ pub(crate) async fn outside_producer_flight<F: std::future::Future>(fut: F) -> F
     }
 }
 
-/// I-W1, debug only: no producer flight reaches an engine edge (`edge` is its
-/// name, `addr` its target) other than through `execute(P)`. A flight that
-/// did would wait on another target's result while every joiner waits on it.
+/// Checked in debug builds only: no producer flight reaches an engine edge
+/// (`edge` is its name, `addr` its target) other than through `execute(P)`. A
+/// flight that did would wait on another target's result while every joiner
+/// waits on the flight.
 #[inline]
 #[cfg_attr(
     debug_assertions,
@@ -582,7 +586,7 @@ pub(crate) fn debug_assert_no_producer_flight(edge: &str, addr: &hmodel::htaddr:
     #[cfg(debug_assertions)]
     if let Ok(Some(producer)) = IN_PRODUCER_FLIGHT.try_with(Clone::clone) {
         panic!(
-            "I-W1: the producer flight for {producer} reached the engine edge {edge}({addr}); \
+            "the producer flight for {producer} reached the engine edge {edge}({addr}); \
              a producer flight resolves nothing after phase B"
         );
     }
@@ -618,9 +622,9 @@ mod tests {
         Attached::new(Arc::clone(cell), "k".into(), id, owner)
     }
 
-    /// D-W12 / I-W5: the last attached waiter cancelling kills a command
-    /// flight and removes its entry in the same critical section (A5); any
-    /// earlier cancel ends only that wait.
+    /// The cancel of the last attached waiter kills a command flight and
+    /// removes its entry in the same critical section. An earlier cancel ends
+    /// only that wait.
     #[test]
     fn only_the_last_cancelled_waiter_kills_a_command_flight() {
         let cell = Arc::new(CredentialCell::default());
@@ -629,18 +633,14 @@ mod tests {
         drop(creator);
         assert!(
             !token.is_cancelled(),
-            "C1: the creator's cancel leaves it running"
+            "the creator's cancel leaves it running"
         );
         assert_eq!(cell.flights.len(), 1);
         drop(joiner);
-        assert!(
-            token.is_cancelled(),
-            "C2: the sole waiter's cancel kills it"
-        );
+        assert!(token.is_cancelled(), "the sole waiter's cancel kills it");
         assert_eq!(cell.flights.len(), 0, "and no joiner can find it");
     }
 
-    /// C2b: a detached flight is not killed by a later cancel.
     #[test]
     fn a_detached_flight_is_not_killed_by_a_later_cancel() {
         let cell = Arc::new(CredentialCell::default());
@@ -652,7 +652,7 @@ mod tests {
         assert_eq!(cell.flights.len(), 1, "it runs on to publish");
     }
 
-    /// I-W5: a producer flight ends with its owner, whoever else waits.
+    /// A producer flight ends with its owner, whoever else waits.
     #[test]
     fn a_producer_flight_ends_with_its_owner() {
         let cell = Arc::new(CredentialCell::default());
@@ -732,9 +732,9 @@ mod tests {
         .into())
     }
 
-    /// A4's record: an ask is pending until answered (a dropped one stays
-    /// pending), material or a failure not the refresh's own clears it, and
-    /// a `RefreshCannot` (through context) is `Cannot`, which `unmet`
+    /// An ask is pending until it is answered, and a dropped one stays
+    /// pending. Material, or a failure of the source, clears it. A
+    /// `RefreshCannot`, also under added context, is `Cannot`, which `unmet`
     /// prefers to an earlier pending ask.
     #[test]
     fn a_nested_ask_is_pending_until_answered_and_cannot_wins() {
@@ -763,7 +763,7 @@ mod tests {
             "Cannot is preferred to an earlier pending ask"
         );
 
-        // D-W14: a refresh that left at its bound stays, as Busy.
+        // A refresh that left at its bound stays, as Busy.
         let answers = Arc::new(NestedAnswers::default());
         answers.begin(addr("//auth:b")).answer(&Err::<(), _>(
             anyhow::Error::new(crate::engine::credential::CredentialLockBusy {

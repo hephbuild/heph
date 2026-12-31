@@ -2,7 +2,8 @@
 //! target sits in the file, and what each match binds.
 //!
 //! The resolver picks the entries (owners, candidates, globs) and builds the
-//! final [`Row`]s (address, argv, title); this is the pure middle.
+//! final [`Row`]s (address, argv, title). This module is the pure step in
+//! between.
 
 use crate::entry::{AttachEntry, EntryKind};
 use crate::scan::{FileSkip, PatternFailure, Scan};
@@ -40,7 +41,7 @@ impl At {
     }
 
     /// Whether `line` selects this row: every file row, a line row on that
-    /// line, a symbol row whose range holds it. Display only (I9).
+    /// line, a symbol row whose range holds it. For display only.
     pub fn holds(&self, line: u32) -> bool {
         match self {
             Self::File => true,
@@ -52,14 +53,14 @@ impl At {
     }
 }
 
-/// One target attached to one file, as every client sees it (I8).
+/// One target attached to one file, as every client sees it.
 #[derive(Debug, Clone)]
 pub struct Row {
     pub addr: Addr,
     pub title: Arc<str>,
     pub doc: Arc<str>,
     pub at: At,
-    /// `argv[0]` is the heph executable resolved once at startup (D24).
+    /// `argv[0]` is the heph executable resolved once at startup.
     pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub entrypoint: bool,
@@ -88,7 +89,7 @@ fn addr_cmp(a: &Addr, b: &Addr) -> Ordering {
 }
 
 /// An entry that applies to the file, with the file's on-disk path relative to
-/// the entry's declaring package (what `{file}` binds, D17).
+/// the entry's declaring package (what `{file}` binds).
 #[derive(Debug, Clone, Copy)]
 pub struct Applied<'a> {
     pub entry: &'a AttachEntry,
@@ -96,7 +97,8 @@ pub struct Applied<'a> {
 }
 
 /// A row before the resolver gives it an address: which entry, where, and the
-/// values its binds rendered (to merge into the entry's target's args).
+/// values its binds rendered. The resolver merges those values into the args
+/// of the entry's target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryRow {
     /// Index into the `applied` slice given to [`expand`].

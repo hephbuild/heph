@@ -106,8 +106,9 @@ pub(super) async fn told_of_my_log(hook: &dyn Hook, file: &Path, log: &Path) -> 
     told
 }
 
-/// What a failed target's hook reads of its log after another run has replaced it, in the way of the
-/// GitHub comment. Number 1 has the path alone, on whichever side: the hook then shows what is there.
+/// What a hook reads of a failed target's log after another run has replaced the log. The hook reads it as
+/// the hook of the GitHub comment does. If either side speaks only protocol number 1, the hook gets the path
+/// without the id, and shows whatever log is there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_newer_runs_log_is_known_where_both_have_the_id() {
     let heph = |max: Option<&str>, without: Option<&str>| {
@@ -126,7 +127,7 @@ async fn a_newer_runs_log_is_known_where_both_have_the_id() {
         (heph(None, None), "older", None),
         (heph(Some("1"), None), "", None),
         (heph(Some("1"), None), "older", None),
-        // Of one number, and without the feature.
+        // Both speak the same number, and heph holds the feature back.
         (heph(None, Some("failure.log_id")), "", None),
     ] {
         let at = format!("{switches:?}, plugin: {plugin:?}");
@@ -140,15 +141,15 @@ async fn a_newer_runs_log_is_known_where_both_have_the_id() {
         log(home.path(), "newer");
         let shown = id.is_none().then_some("newer");
         assert_eq!(read().as_deref(), shown, "{at}");
-        // It writes to its file until then, which is in `home`.
+        // The hook writes to its file in `home` until it is gone, so wait before `home` is deleted.
         drop(hook);
         until(&file, |heard| heard.ends_with("gone\n")).await;
     }
 }
 
-/// The hook is busy with the first event while more come than fit in two requests. None of them waits
-/// for it, and none is lost. heph lets go of the plugin after its hook's end, also while it has the
-/// hook.
+/// The hook is busy with the first event while more events come than fit in two requests. heph does not
+/// wait for the hook, and no event is lost. heph drops the plugin after the hook's end, even while heph
+/// still holds the hook.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hook_hears_every_event_in_order_and_one_end() {
     let (hook, _home, file) = hook();
@@ -179,9 +180,9 @@ async fn a_hook_hears_every_event_in_order_and_one_end() {
     until(&file, |heard| heard == expected).await;
 }
 
-/// heph's targets run side by side, and each thread tells the hook by itself, the first event included.
-/// All of it is one build for the hook: nothing is lost or comes twice, each thread's events keep their
-/// order, and there is one end.
+/// heph's targets run in parallel, and each thread tells the hook by itself, the first event included. The
+/// hook still sees one build with one end. No event is lost or comes twice, and the events of each thread
+/// keep their order.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hook_that_many_threads_tell_hears_all_of_them() {
     const THREADS: usize = 8;
@@ -240,8 +241,8 @@ fn kinds() -> Vec<&'static str> {
     kinds.lines().filter_map(|line| name(line.trim())).collect()
 }
 
-/// heph's events of this kind, with `text` wherever words can stand. An address, a name out of the
-/// user's configuration and a path of heph's own are none: a hook looks things up by them.
+/// heph's events of this kind, with `text` in every field that holds free text. An address, a name from the
+/// user's configuration and one of heph's own paths are not free text: a hook looks things up by them.
 #[expect(clippy::panic, reason = "a new kind has to fail the test")]
 fn events_of(kind: &str, text: &str) -> Vec<BuildEventKind> {
     use BuildEventKind as E;
@@ -441,9 +442,9 @@ fn events_of(kind: &str, text: &str) -> Vec<BuildEventKind> {
     }]
 }
 
-/// Whoever wrote the text, and whether or not the engine has blanked it before. For every kind of the
-/// schema, and all of its texts at once: what a hook hears of them is what it would hear had
-/// `[redacted]` been there from the start, so nothing else is changed.
+/// This holds whoever wrote the text, and whether or not the engine has already redacted it. The test covers
+/// every kind of event in the schema, with the secret in all of its texts at once. The hook must hear the
+/// same as if `[redacted]` had been there from the start, so nothing else is changed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hook_hears_a_secret_in_no_event() {
     const SECRET: &str = "hooks-secret-0123456789";
@@ -485,7 +486,7 @@ async fn a_hook_hears_a_secret_in_no_event() {
         }
     }
     assert!(leaks.is_empty(), "the secret is in {leaks:?}");
-    // Else a case above has lost its texts.
+    // If this fails, a case above has lost its texts.
     let end = "target_end";
     let some = [
         "selection_incomplete",
@@ -500,7 +501,7 @@ async fn a_hook_hears_a_secret_in_no_event() {
     assert_eq!(texts, some);
 }
 
-/// As when an engine goes and nobody waits for its hooks.
+/// This happens when an engine is dropped and nobody waits for its hooks.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_hook_still_hears_the_rest_and_its_end() {
     let (hook, _home, file) = hook();
@@ -511,8 +512,8 @@ async fn a_dropped_hook_still_hears_the_rest_and_its_end() {
     until(&file, |heard| heard == expected).await;
 }
 
-/// heph goes on, says once whose hook it was, and has nothing more for it: neither the events after the
-/// panic, nor the end.
+/// heph goes on, and says once which plugin's hook panicked. The hook then hears neither the events after
+/// the panic nor the end.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hook_that_panics_hears_nothing_more() {
     listen();

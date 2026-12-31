@@ -1,5 +1,5 @@
 //! `heph tool plugin list|pack|add|check`: the one command group for
-//! plugins (D26). `heph tool plugins` is removed, with no alias (D46).
+//! plugins. The plural `heph tool plugins` is deliberately not an alias.
 
 pub mod add;
 pub mod check;
@@ -37,17 +37,20 @@ pub enum PluginCommands {
     List(list::Args),
     /// Publish a development manifest's local assets beside a url manifest
     ///
-    /// Reads the development manifest in `<dir>` (its one `plugin.json` or
-    /// `plugin-<name>.json`, or the file given) and writes, into `--out`
-    /// (default `dist` beside the manifest), every `local` asset under its
-    /// own name, `plugin-<plugin>-<asset>[_<os>_<arch>].<ext>`: a directory as
-    /// `tar+zstd` (`--encoding tar` for uncompressed), held to every tree
-    /// rule, a file as `zstd` with `executable` from its mode. Then the
-    /// published manifest, `plugin-<plugin>.json`, all-`url` with relative
-    /// urls (absolute under `--base-url`), and its checksum in
-    /// `plugin-<plugin>.json.sha256`. Nothing is written unless every check
-    /// passes; a key this heph does not know, which a load ignores, fails
-    /// here. Upload the files together with the manifest.
+    /// Reads the development manifest in `<dir>`: its one `plugin.json` or
+    /// `plugin-<name>.json`, or the file given. Writes every `local` asset into
+    /// `--out` (default `dist` beside the manifest) under its own name,
+    /// `plugin-<plugin>-<asset>[_<os>_<arch>].<ext>`. A directory is written as
+    /// `tar+zstd` (`--encoding tar` for uncompressed) and must follow every tree
+    /// rule. A file is written as `zstd`, with `executable` from its mode.
+    ///
+    /// Then writes the published manifest, `plugin-<plugin>.json`, and its
+    /// checksum, `plugin-<plugin>.json.sha256`. Every asset in that manifest has
+    /// a relative `url`, or an absolute one under `--base-url`.
+    ///
+    /// Nothing is written unless every check passes. A key that this heph does
+    /// not know is an error here, although a load ignores it. Upload the files
+    /// together with the manifest.
     ///
     /// Example: `heph tool plugin pack plugins/node --json`
     Pack(pack::Args),
@@ -69,14 +72,15 @@ pub enum PluginCommands {
     Add(add::Args),
     /// Check a plugin's manifest, then load it and evaluate every module
     ///
-    /// Runs everything `pack` checks (the known `os`, `arch` and `encoding`
-    /// lists included), but refuses no unknown key, on a plugin, and lists the
+    /// Runs everything `pack` checks on a plugin, the known `os`, `arch` and
+    /// `encoding` lists included, but refuses no unknown key. Lists the
     /// platforms each asset covers. A bare name is a plugin of `plugins:`,
     /// checked with its `options:`, or else a path (`./node` is always the
-    /// path); a plugin's directory, its manifest and a published manifest's
-    /// url work too. Then loads
-    /// the plugin into an empty workspace, fetching a `url` manifest's
-    /// start-up assets and no other, and evaluates every module of a
+    /// path). A plugin's directory, its manifest and a published manifest's
+    /// url work too.
+    ///
+    /// Then loads the plugin into an empty workspace, and fetches a `url`
+    /// manifest's start-up assets and no other. Evaluates every module of a
     /// Starlark plugin; the first error names its `@<name>/<relpath>:<line>`.
     ///
     /// Says what the plugin's connection to this heph is like: `ok`, or

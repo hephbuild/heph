@@ -5,15 +5,15 @@
 
 //! `credentials` on the in-process registry drivers, through the real engine.
 //!
-//! What is under test is the wiring the unit tests in `pluginoci::auth` cannot
-//! see: that a `credentials` reference on `oci.pull` resolves, is acquired by the
-//! host and arrives at the driver as a mount — and that once a target has named
-//! credentials, the driver authenticates with those or not at all.
+//! These tests cover what the unit tests in `pluginoci::auth` cannot see. A
+//! `credentials` reference on `oci.pull` resolves, is acquired by the host and
+//! arrives at the driver as a mount. Once a target has named credentials, the
+//! driver authenticates with those or not at all.
 //!
-//! The helper round trip itself is covered by those unit tests. Here the shim
-//! would call back into `current_exe()`, which in an in-process test is this
-//! test binary rather than heph, so the assertions stop at what the driver
-//! decides before it would call it.
+//! Those unit tests cover the call to the credential helper itself. Here the
+//! shim would call back into `current_exe()`, which in an in-process test is
+//! this test binary rather than heph. So the assertions stop at what the driver
+//! decides before it would call the helper.
 
 mod common;
 
@@ -40,7 +40,7 @@ fn workspace() -> htestkit::Workspace {
                 .with_managed_driver(Box::new(pluginoci::pull::Driver::new()))
                 .with_managed_driver(Box::new(pluginoci::exists::Driver::new()))
                 .with_managed_driver(Box::new(pluginoci::tag::Driver::new()))
-                // `heph.oci.docker` presents through `oci.docker` (D7).
+                // `heph.oci.docker` presents through `oci.docker`.
                 .with_presenters(pluginoci::credential::presenters())
                 .with_functions(pluginoci::credential::functions(&init.name)))
         })
@@ -52,11 +52,11 @@ const PINNED: &str =
     "quay.io/acme/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// A pull naming a credential that covers another registry fails before any
-/// request is made, naming the registry — rather than going to `quay.io`
-/// anonymously, or as whoever the host's own `docker login` happens to be.
+/// request is made, and names the registry. It must not go to `quay.io`
+/// anonymously, or with the host's own `docker login`.
 ///
-/// Reaching that error at all is the proof the mount arrived: without one, the
-/// driver would take the ambient path and attempt the network.
+/// That error also proves that the mount arrived. Without a mount, the driver
+/// would use the host's login and attempt the network.
 #[tokio::test]
 async fn a_pull_whose_credentials_do_not_cover_the_registry_fails_before_the_network()
 -> anyhow::Result<()> {
@@ -83,10 +83,9 @@ async fn a_pull_whose_credentials_do_not_cover_the_registry_fails_before_the_net
     Ok(())
 }
 
-/// The same for a push, which is the case that matters more: a push that fell
-/// back to the host's own login would publish as the developer. The image is
-/// built offline so the only thing standing between it and the network is the
-/// credential check.
+/// The same for a push, where it matters more: a push that fell back to the
+/// host's own login would publish as the developer. The image is built offline,
+/// so only the credential check keeps the push from the network.
 #[tokio::test]
 async fn a_push_whose_credentials_do_not_cover_the_registry_fails_before_the_network()
 -> anyhow::Result<()> {
@@ -117,8 +116,8 @@ target(name = "push", driver = "oci.push", image = ":img", ref = "quay.io/acme/a
 }
 
 /// `ref` reaches the push resolved: the repository from a `${read://…}`
-/// producer, the tag from `${image_hashout}`. Docker-free, through the same
-/// offline image as above — the uncovered credential stops it before the
+/// producer, the tag from `${image_hashout}`. It needs no docker and uses the
+/// same offline image as above. The uncovered credential stops it before the
 /// network, and the error names the reference it would have pushed.
 #[tokio::test]
 async fn a_push_resolves_its_ref_before_the_network() -> anyhow::Result<()> {
@@ -199,7 +198,7 @@ target(name = "tag", driver = "oci.tag", ref = "${read://img:built}", tags = ["1
 }
 
 /// A reference to something that is not a target at all is an ordinary
-/// resolution error at the consumer — not a 401 from the registry much later.
+/// resolution error at the consumer, not a later 401 from the registry.
 #[tokio::test]
 async fn a_missing_credential_is_a_graph_error() -> anyhow::Result<()> {
     let ws = workspace();
@@ -214,8 +213,8 @@ async fn a_missing_credential_is_a_graph_error() -> anyhow::Result<()> {
         Ok(_) => panic!("a missing credential must fail"),
         Err(e) => format!("{e:#}"),
     };
-    // The record's words are its `MissingDep`'s; the not-found it says is
-    // left out.
+    // The record's text is that of its `MissingDep`. It leaves out the
+    // not-found error, which says the same.
     assert!(
         err.contains("//img:app depends on //auth:nope, which no provider defines"),
         "{err}"

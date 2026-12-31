@@ -27,10 +27,10 @@ fn expand(name: &str, named: &[(&str, Value)]) -> anyhow::Result<serde_json::Val
     call(&def(name), named).map(|v| canonical(&v))
 }
 
-/// D3: the expansion is the `heph.auth.exec(...)` docs/plugins/gcp.md writes
-/// out: `config-helper`'s JSON, asked for a token with at least 15 minutes
-/// left, the token and its reported expiry, kind `bearer`, and the `45m` ttl
-/// that bounds a token whose expiry is missing.
+/// The expansion is the `heph.auth.exec(...)` that docs/plugins/gcp.md shows.
+/// It asks `config-helper` for a token with at least 15 minutes left and reads
+/// the token and its reported expiry from the JSON. The kind is `bearer`, and
+/// the `45m` ttl bounds a token whose expiry is missing.
 #[test]
 fn gcp_access_token_yields_bearer_with_the_ttl() -> anyhow::Result<()> {
     let got = expand("access_token", &[("tools", s("//tools:gcloud"))])?;
@@ -59,11 +59,10 @@ fn gcp_access_token_yields_bearer_with_the_ttl() -> anyhow::Result<()> {
 /// `pass_env` defaults to the variables that choose gcloud's configuration,
 /// account and credentials file, so the login the shell selects (or the
 /// file `google-github-actions/auth` names) is the one read, and no
-/// variable holding or naming a token. A list replaces the default rather
-/// than adding to it, sorted as `heph.auth.exec` sorts it; `[]` passes none
-/// and writes nothing, so the declaration is the one before `pass_env`
-/// existed; a name that is not a variable, `PATH` or a duplicate is refused,
-/// naming the function.
+/// variable holding or naming a token. A list replaces the default and does not
+/// add to it, sorted as `heph.auth.exec` sorts it. `[]` passes none and leaves
+/// `pass_env` out of the declaration. A name that is not a variable, `PATH` or
+/// a duplicate is refused, naming the function.
 #[test]
 fn access_token_pass_env_defaults_to_the_config_selecting_variables() -> anyhow::Result<()> {
     let tools = ("tools", s("//tools:gcloud"));
@@ -147,13 +146,10 @@ fn access_token_passes_bin_ttl_and_the_common_fields_through() -> anyhow::Result
     Ok(())
 }
 
-/// `login` and `env` are written only when set: a call without them gives
-/// the declaration, byte for byte, that it gave before they existed, and so
-/// every existing credential's resolution key stays put. One `tools` string
-/// and a list of that one target are the same declaration. (The argv moved
-/// once, on purpose, when it gained `--min-expiry=15m`, and the declaration
-/// once more when the default `pass_env` was added, and again when that
-/// default gained `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`.)
+/// `login` and `env` are written only when set. The declaration of a call
+/// without them is pinned byte for byte, because the resolution key of every
+/// existing credential depends on it. One `tools` string and a list of that one
+/// target are the same declaration.
 #[test]
 fn access_token_without_login_env_is_byte_identical() -> anyhow::Result<()> {
     const PINNED: &str = concat!(
@@ -451,9 +447,8 @@ fn convenience_functions_are_pure() {
     );
 }
 
-/// Moved here from `heph.auth.gcp` (G7), unchanged but for the name: the
-/// token file, the `external_account` document over it, and both variables
-/// naming the document.
+/// The presentation is the token file, the `external_account` document over it,
+/// and both variables naming the document.
 #[test]
 fn workload_identity_presents_the_token_and_the_external_account_document() -> anyhow::Result<()> {
     let got = expand(
@@ -499,10 +494,10 @@ fn the_document_is_the_file_sourced_external_account_form() {
     );
 }
 
-/// D3: `token_env(adc = False)` is the template docs/plugins/gcp.md writes
-/// out: the token in a file gcloud reads through
-/// `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, and in `GOOGLE_OAUTH_ACCESS_TOKEN`. No
-/// helper: nothing calls back for a fresh token, so it is a snapshot.
+/// `token_env(adc = False)` is the template that docs/plugins/gcp.md shows. The
+/// token is in a file gcloud reads through `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`,
+/// and in `GOOGLE_OAUTH_ACCESS_TOKEN`. There is no helper, so nothing calls back
+/// for a fresh token.
 #[test]
 fn token_env_without_adc_presents_the_token_file_and_the_variable() -> anyhow::Result<()> {
     assert_eq!(
@@ -546,7 +541,7 @@ fn token_env_defaults_to_adc_and_drops_the_snapshot_variable() -> anyhow::Result
     Ok(())
 }
 
-/// The presentation reads `token` and nothing else, so the kind check (I14)
+/// The presentation reads `token` and nothing else, so the kind check
 /// accepts a bearer and refuses an `id_token` or an `aws` key pair.
 #[test]
 fn token_env_reads_only_the_bearer_token() -> anyhow::Result<()> {

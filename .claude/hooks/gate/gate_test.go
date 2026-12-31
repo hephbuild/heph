@@ -7,9 +7,10 @@ import (
 	"testing"
 )
 
-// Both directions matter. A gate that misses `cd x && e2e` is a release build
-// nobody asked for; one that fires on `cargo test -p e2e` or a commit message
-// mentioning tst blocks ordinary work, and the agent learns to route around it.
+// Both directions matter. A gate that misses `cd x && e2e` allows a release build
+// that nobody asked for. A gate that refuses `cargo test -p e2e`, or a commit
+// message that mentions tst, blocks ordinary work and teaches the agent to avoid
+// the gate.
 
 func TestBlocks(t *testing.T) {
 	for _, cmd := range []string{
@@ -37,10 +38,10 @@ func TestBlocks(t *testing.T) {
 		"sleep 1m",
 		"sleep 20 10",
 		"sleep 0.5m",
-		// Backticks in double quotes are a command substitution: this
-		// really runs tst, which is the shell's reading and so the gate's.
+		// Backticks in double quotes are a command substitution, so the shell
+		// really runs tst here.
 		"git commit -m \"the `tst` suite\"",
-		// `tst`'s body spelled out is the same full suite.
+		// The body of `tst`, run by hand, is the same full suite.
 		"cargo test --locked --workspace --exclude bin-e2e --no-fail-fast",
 		"(cargo test --workspace; echo done) > log 2>&1",
 		"cargo +stable test --all",
@@ -52,7 +53,7 @@ func TestBlocks(t *testing.T) {
 		"cargo -C crates test --workspace",
 		"cargo --color always test --workspace",
 		"cargo -Z unstable-options test --workspace",
-		// Through every wrapper `tst` itself is caught behind.
+		// Behind a wrapper, as for `tst` itself.
 		"timeout 900 cargo test --workspace",
 		"env X=1 cargo test --workspace",
 		"devenv shell -- cargo test --workspace",
@@ -94,7 +95,8 @@ func TestAllows(t *testing.T) {
 		"sleep 0.4m",
 		"sleep $DELAY",
 		"lint",
-		// zsh-only syntax the bash parser rejects: fail open.
+		// The bash parser rejects zsh-only syntax, and the gate allows what it
+		// cannot parse unless it mentions a push.
 		"print -r -- ${(j:,:)arr}",
 	} {
 		if r := check(cmd, gate{}); r != "" {
@@ -226,8 +228,8 @@ func TestShQuote(t *testing.T) {
 	}
 }
 
-// runLint is what makes a push allowed: it must stamp only a passing run, and
-// stamp the tree it checked — which is HEAD's once that tree is committed.
+// A stamp from runLint allows a push, so runLint must stamp only a passing run,
+// and must stamp the tree it checked. That tree is HEAD's once it is committed.
 func TestRunLintStampsOnlyAPass(t *testing.T) {
 	bin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "lint"), []byte("#!/bin/sh\nexit $FAKE_LINT_RC\n"), 0o755); err != nil {
@@ -271,7 +273,8 @@ func TestRunLintStampsOnlyAPass(t *testing.T) {
 	if code := runLint(dir, nil); code != 0 {
 		t.Fatalf("exit code %d", code)
 	}
-	// Trimmed " M a": unstaged edit, untracked new file — as before the run.
+	// The edit is still unstaged and the new file still untracked, as before the
+	// run. git() trims the leading space of " M a".
 	if status, _ := git(dir, nil, "status", "--porcelain"); status != "M a\n?? b" {
 		t.Errorf("lint touched the real index: %q", status)
 	}

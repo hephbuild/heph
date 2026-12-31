@@ -1,5 +1,7 @@
-//! Proof of concept, may change or go: the plugin's library again, for `tests/wasm.rs`. Cargo builds
-//! an example for a crate's tests, and not the crate's own library.
+//! The plugin's library, built a second time for `tests/wasm.rs`. For a crate's tests, cargo builds the
+//! examples but not the crate's own `cdylib`.
+//!
+//! This is a proof of concept. It may change or be removed.
 
 #[path = "../src/module.rs"]
 pub mod module;

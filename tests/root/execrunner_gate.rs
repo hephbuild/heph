@@ -1,21 +1,20 @@
-//! Guards the exec-runner chokepoint.
+//! Checks that every subprocess heph spawns goes through `hexecrunner`.
 //!
-//! Every subprocess heph spawns goes through `hexecrunner`, so that a target
-//! can be moved into another execution environment by naming a runner, and so
-//! that the runner's identity reaches the cache key. A driver that calls
-//! `proc_exec::spawn`/`output` directly silently opts out of both: it will keep
-//! working, keep passing its own tests, and quietly ignore the runner its
-//! target asked for. Nothing else in the tree would notice.
+//! That is how a target moves into another execution environment by naming a
+//! runner, and how the runner's identity reaches the cache key. A driver that
+//! calls `proc_exec::spawn`/`output` directly gets neither. It still works and
+//! passes its own tests, but it silently ignores the runner its target asked
+//! for, and nothing else in the tree notices.
 //!
-//! That is the whole reason this file exists. The invariant is not "nobody
-//! imports `proc_exec`" — drivers still build a `proc_exec::Spec`, which is the
-//! type the seam takes — it is "nobody *starts a process* outside the seam".
+//! A driver may import `proc_exec`: it builds a `proc_exec::Spec`, which is the
+//! type `hexecrunner` takes. It must not *start a process* itself.
 //!
-//! Scoped to `src/` of each workspace member. Test harnesses that exercise
-//! `proc_exec` itself are the point of `crates/proc`'s own suite and the root
-//! `tests/` files, and are not production spawn sites.
+//! The scan covers `src/` of each workspace member. The tests of `crates/proc`
+//! and the root `tests/` files exercise `proc_exec` itself, and are not
+//! production spawn sites.
 //!
-//! Cheap on purpose: a directory walk and some string work, no build.
+//! The scan is cheap on purpose: a directory walk and some string work, no
+//! build.
 
 use std::path::{Path, PathBuf};
 
@@ -25,20 +24,19 @@ pub(crate) fn repo_root() -> PathBuf {
 
 /// Members allowed to start a process directly.
 ///
-/// Only the seam. `crates/execrunner` is the one caller that is *supposed* to
-/// reach through, and it is where the runner rewrite is applied first.
+/// `crates/execrunner` is the only one: it applies the runner's rewrite first,
+/// then starts the process.
 ///
-/// `crates/proc` is deliberately absent rather than exempt: it *is*
-/// `proc_exec`, so it refers to its own entry points unqualified (`imp::spawn`)
-/// and never writes the pattern this gate looks for. If it ever does, that is
-/// worth a look rather than an exemption.
+/// `crates/proc` is deliberately not listed. It *is* `proc_exec`, so it refers
+/// to its own entry points unqualified (`imp::spawn`) and never writes the
+/// pattern this gate looks for. If it ever does, look at why before you exempt
+/// it.
 const SPAWN_ALLOWED: &[&str] = &["crates/execrunner"];
 
 /// The paths in the root manifest's `workspace.members` array.
 ///
-/// Read from the manifest rather than hardcoded, for the same reason
-/// `lint_gate.rs` does it: a copy of the list would stop covering exactly the
-/// crates this test exists to catch — the new ones.
+/// Read from the manifest rather than hardcoded, as in `lint_gate.rs`: a copy
+/// of the list would miss new crates, which are the ones to catch.
 pub(crate) fn workspace_members(manifest: &str) -> Vec<String> {
     let after = manifest
         .split_once("members = [")
@@ -136,12 +134,13 @@ fn no_workspace_member_spawns_outside_the_exec_runner_seam() {
     );
 }
 
-/// A credential source starts no process itself (D25): it asks the
-/// `SourceContext` it is handed, whose `run_command` the engine implements
-/// over `hexecrunner`. The member scan above already refuses a direct spawn in
-/// any crate; this holds the stronger rule for the sources, which no other
-/// process API (std, tokio, the runner seam itself) may reach either, and
-/// checks the engine's side of the context still goes through the seam.
+/// A credential source starts no process itself. It asks the `SourceContext` it
+/// is given, whose `run_command` the engine implements over `hexecrunner`.
+///
+/// The member scan above already refuses a direct spawn in any crate. The rule
+/// for the sources is stricter: they may not use any other process API either
+/// (std, tokio, `hexecrunner` itself). This test also checks that the engine's
+/// side of the context goes through `hexecrunner`.
 #[test]
 fn run_command_goes_through_execrunner() {
     let root = repo_root();
@@ -170,9 +169,9 @@ fn run_command_goes_through_execrunner() {
         "the exec source no longer asks `run_command`; this check now proves nothing"
     );
 
-    // The engine's `SourceContext::run_command` runs the command it is asked
-    // for through the seam, with the source's runner: the command flight's
-    // context hands it to `run_flight_command`, which calls the seam. (The
+    // The engine's `SourceContext::run_command` runs the command through
+    // `hexecrunner`, with the source's runner: the command flight's context
+    // passes it to `run_flight_command`, which calls `hexecrunner`. (The
     // probe's context refuses to run a command at all.)
     let engine = std::fs::read_to_string(root.join("crates/engine/src/engine/credential.rs"))
         .expect("read the engine's credential module");
@@ -212,9 +211,8 @@ fn run_command_goes_through_execrunner() {
     );
 }
 
-/// The allowlist must not rot into a list of crates that merely happen to
-/// mention `proc_exec`. Both entries exist for a stated reason; if one stops
-/// spawning, it should leave the list.
+/// A member that does not spawn must leave the allowlist. Otherwise the gate
+/// would not see a direct spawn that somebody adds to it later.
 #[test]
 fn the_spawn_allowlist_is_minimal() {
     let root = repo_root();

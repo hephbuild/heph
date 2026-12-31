@@ -72,9 +72,9 @@ impl Engine {
     }
 
     /// Resolves and checks everything of a plugin whose name is checked, and
-    /// registers nothing. `hosts` are those of `parts`, by their names. What it
-    /// claims goes into `shared`, which the plugins checked with it clash with
-    /// as if they were inserted.
+    /// registers nothing. `hosts` are those of `parts`, by their names. What the
+    /// plugin claims goes into `shared`, so a plugin that is checked later
+    /// clashes with it as if it were inserted.
     pub(crate) fn prepare_plugin(
         &self,
         by: Claimant<'_>,
@@ -171,8 +171,8 @@ impl Engine {
                 .with_context(|| format!("reading a driver config of plugin {name:?}"))?
                 .name;
             let full = resolve_component_name(name, &local, "driver")?;
-            // Every driver registers here, a cdylib's included: an option
-            // named like a target's metadata could never be set (I1).
+            // Every driver registers here, a cdylib's included. An option
+            // named like a target's metadata could never be set.
             if let Some(field) = driver
                 .schema()
                 .fields
@@ -199,8 +199,8 @@ impl Engine {
         }
 
         // Plugin names are unique and a component name always starts with its
-        // plugin's, so these only fire for a test-only bare registration racing
-        // a component of the same name — kept as a guard, not a rule.
+        // plugin's. So these checks fail only when a test registered a bare
+        // component of the same name.
         if let Some(p) = &provider
             && self.providers_by_name.contains_key(&p.name)
         {
@@ -256,7 +256,7 @@ impl Engine {
         self.functions
             .check(name, &functions, presenters.id_token_providers())
             .with_context(|| format!("registering the functions of {source}"))?;
-        // Last, since it is what `shared` gets that may be refused.
+        // Last, because these additions to `shared` can still be refused.
         if !runners.is_empty() {
             let mut names = shared.runners.clone();
             for runner in &runners {
@@ -288,8 +288,8 @@ impl Engine {
         })
     }
 
-    /// Registers a plugin that [`Self::prepare_plugin`] has passed. The plugins
-    /// that were checked before it are in, or have no part in it.
+    /// Registers a plugin that [`Self::prepare_plugin`] has passed. Each plugin
+    /// that was checked before it is inserted, or is not needed by it.
     pub(crate) fn insert_prepared(&mut self, plugin: PreparedPlugin) -> anyhow::Result<()> {
         let PreparedPlugin {
             info,
@@ -308,9 +308,10 @@ impl Engine {
         } = plugin;
         let (name, source) = (info.name.as_str(), info.source.as_str());
 
-        // All or nothing, so both are refused before the first part lands.
-        // `get_mut` fails only once a registry has been handed out, which for
-        // the functions sealing does.
+        // A plugin is inserted entirely or not at all, so both registries are
+        // checked before the first part is inserted. `get_mut` fails only once
+        // a registry has been handed out. Sealing hands out the function
+        // registry.
         let mut off = left_out.iter().map(|(kind, _)| *kind);
         let no_runners = off.any(|kind| kind == ComponentKind::Runners);
         let for_runners = no_runners || !runners.is_empty();
@@ -362,8 +363,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Keeps why `plugin` is loaded without its components of `kind`, where
-    /// one of them is looked up.
+    /// Records why `plugin` is loaded without its components of `kind`, in the
+    /// place where such a component is looked up.
     fn leave_out(&mut self, plugin: &str, kind: ComponentKind, why: &str) -> anyhow::Result<()> {
         let of = kind.key().replace('_', " ");
         let why = format!("plugin `{plugin}` is loaded without its {of}: {why}");
@@ -397,10 +398,10 @@ impl Engine {
     }
 
     /// Inserts those of `candidates` that are `loaded`, in order, and returns
-    /// for each by its name why it turns remote-cache writes off. All are
-    /// checked first: one that is refused takes along those that run on its
-    /// hosts, which may be listed before it. What is not inserted is
-    /// `not_loaded`.
+    /// for each, by its name, why it turns remote-cache writes off. All are
+    /// checked first: when one is refused, those that run on its hosts are
+    /// refused too, and they may be listed before it. What is not inserted goes
+    /// into `not_loaded`.
     pub(super) fn insert_loaded<'c>(
         &mut self,
         candidates: &'c [Candidate<'_>],
@@ -447,7 +448,8 @@ impl Engine {
             );
         }
 
-        // Again after each, since a plugin that goes may have a host itself.
+        // Repeats after each removal, because a removed plugin may bring a host
+        // itself.
         while let Some((at, c, host)) = candidates.iter().enumerate().find_map(|(at, c)| {
             ready.get(at)?.as_ref()?;
             let has = |host: &str| {

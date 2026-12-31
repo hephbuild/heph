@@ -1,23 +1,20 @@
-//! Human-readable unit parsing, shared by anything that takes a size from a
-//! person: `heph tool gc`'s caps, a `scratch` declaration's `max_size`, and a
-//! config file. One definition, so `500MB` cannot come to mean two things
-//! depending on which surface it was typed into.
+//! Parsing and formatting of sizes and durations. Everything that takes a size
+//! from a person uses this module: the caps of `heph tool gc`, the `max_size` of a
+//! `scratch` declaration, and a config file. So `500MB` means the same in all of
+//! them.
 //!
-//! Two parsers, one unit table: [`parse_size`] is a CLI and `scratch` cap and
-//! forgives whitespace (`" 8 MiB "`), which its callers' tests and users rely
-//! on; [`parse_memory_size`] is a reservation and refuses it, since `"4 G"` in a
-//! BUILD file is more often a typo than a meaning. Folding the lenient one into
-//! the strict one would change what `heph tool gc --max-size` accepts, so they
-//! stay apart; they must agree on every unit, which `memory_size_parse_table`
-//! checks against `parse_size`.
+//! There are two size parsers. [`parse_size`] reads a cap from the CLI or from
+//! `scratch`, and accepts whitespace (`" 8 MiB "`), which users rely on.
+//! [`parse_memory_size`] reads a memory reservation and refuses whitespace,
+//! because `"4 G"` in a BUILD file is probably a typo. They must agree on every
+//! unit, and the test `memory_size_parse_table` checks that.
 
 use anyhow::Context as _;
 
 /// Parse a human size (`50GiB`, `500MB`, `1024`) into bytes.
 ///
-/// Accepts the binary units people actually type and treats the `B`-less forms
-/// as the same thing, because `50G` meaning something different from `50GiB`
-/// would be a trap and nobody wants decimal gigabytes for a disk cap.
+/// Every unit is binary: `50G`, `50GB` and `50GiB` are the same size. A decimal
+/// gigabyte would surprise a user who sets a disk cap.
 pub fn parse_size(s: &str) -> anyhow::Result<u64> {
     let t = s.trim();
     let digits = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
@@ -37,16 +34,16 @@ pub fn parse_size(s: &str) -> anyhow::Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("size {s:?} overflows"))
 }
 
-/// Parse a memory amount (`4G`, `4GiB`, `4096M`, `4096`) into bytes: the one
-/// parser behind a target's `resources.memory` and a config file's memory
-/// capacity, so `4G` means the same thing in a BUILD file and in `.hephconfig`.
+/// Parse a memory amount (`4G`, `4GiB`, `4096M`, `4096`) into bytes. Both a
+/// target's `resources.memory` and the memory capacity in `.hephconfig` use it.
 ///
-/// Stricter than [`parse_size`] on purpose: an amount is ASCII digits followed
-/// immediately by an optional binary unit (`K`, `M`, `G`, `T`, each optionally
-/// followed by `B` or `iB`, any case; `B` or nothing is bytes). No whitespace
-/// anywhere, no sign, no fraction, no exponent, no `_` separator, no non-ASCII
-/// digit — each is a typo more often than a meaning, and a reservation that
-/// silently read as something else is worse than one refused.
+/// An amount is ASCII digits, then directly an optional binary unit: `K`, `M`,
+/// `G` or `T`, each optionally followed by `B` or `iB`, in any case. `B` or no
+/// unit means bytes.
+///
+/// It is stricter than [`parse_size`]. It refuses whitespace, a sign, a fraction,
+/// an exponent, a `_` separator and a non-ASCII digit, because each is probably a
+/// typo. An error is better than a reservation of the wrong size.
 pub fn parse_memory_size(s: &str) -> anyhow::Result<u64> {
     let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (num, unit) = s.split_at(digits);
@@ -72,18 +69,13 @@ pub fn parse_memory_size(s: &str) -> anyhow::Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("memory amount {s:?} overflows 64 bits of bytes"))
 }
 
-/// Format a byte count the way a person reads one (`512 B`, `3.4 KiB`,
-/// `1.2 GiB`).
+/// Format a byte count for a person (`512 B`, `3.4 KiB`, `1.2 GiB`).
 ///
-/// Binary units throughout, and labelled as such. Three copies of this existed —
-/// in the TUI, in the engine's stall diagnostics, and in `heph tool scratch` —
-/// and the engine's divided by binary powers while labelling the result `GB`,
-/// which is simply wrong: `1 << 30` bytes is a gibibyte. One definition means
-/// one answer, and `heph tool gc` reporting a different number than the TUI for
-/// the same bytes is the kind of discrepancy nobody can explain later.
+/// The units are binary and have binary names: `1 << 30` bytes is `1.0 GiB`, not
+/// `GB`. Use this function everywhere, so that `heph tool gc` and the TUI show
+/// the same text for the same bytes.
 ///
-/// No decimal in the bytes band: `1023 B`, not `1023.0 B`. A fraction of a byte
-/// is not a thing.
+/// A count below 1 KiB has no decimal: `1023 B`, not `1023.0 B`.
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {
@@ -101,9 +93,8 @@ pub fn human_bytes(bytes: u64) -> String {
     format!("{v:.1} {unit}")
 }
 
-/// `n` with `,` between each group of three digits: `1,204`. heph's one count
-/// format, so a failure report and a job summary write the same number the
-/// same way.
+/// `n` with `,` between each group of three digits: `1,204`. Use it for every
+/// count, so that a failure report and a job summary write a number the same way.
 pub fn thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -136,31 +127,28 @@ mod tests {
     #[test]
     fn human_bytes_reads_like_a_person_wrote_it() {
         assert_eq!(human_bytes(0), "0 B");
-        // No decimal in the bytes band — a fraction of a byte is not a thing.
+        // No decimal below 1 KiB.
         assert_eq!(human_bytes(1023), "1023 B");
         assert_eq!(human_bytes(1024), "1.0 KiB");
         assert_eq!(human_bytes(1536), "1.5 KiB");
         assert_eq!(human_bytes(10 * 1024 * 1024 * 1024), "10.0 GiB");
-        // Binary divisors get binary labels. The engine's old copy divided by
-        // `1 << 30` and called it "GB".
+        // A binary divisor has a binary name: "GB" would be wrong.
         assert_eq!(human_bytes(1 << 30), "1.0 GiB");
-        // Saturates at TiB rather than inventing PiB/EiB — nothing this
-        // formats (a cache, a build artifact) reaches a pebibyte, and an
-        // absurd-looking number is better than a unit nobody recognises.
+        // TiB is the largest unit. No cache or build artifact reaches a
+        // pebibyte, and few people know that unit.
         assert_eq!(human_bytes(u64::MAX), "16777216.0 TiB");
     }
 
-    /// Every size this formats must parse back to roughly itself, or the two
-    /// halves of this module disagree about what a unit is.
+    /// A formatted size must parse back to about the same size. Otherwise the
+    /// formatter and the parser disagree about a unit.
     #[test]
     fn the_two_halves_agree_on_units() {
         for n in [1024u64, 1536, 5 * 1024 * 1024, 3 * 1024 * 1024 * 1024] {
             let rendered = human_bytes(n);
             let (num, unit) = rendered.split_once(' ').expect("has a unit");
             let reparsed = parse_size(&format!("1{unit}")).expect("unit parses");
-            // Compare in f64 rather than casting back: the rendered value is
-            // rounded to one decimal, so the point is that the *unit* matches,
-            // not that the bytes survive a lossy round trip.
+            // The text is rounded to one decimal, so this checks that the unit
+            // matches, not that every byte is the same.
             let scaled = num.parse::<f64>().expect("number") * reparsed as f64;
             assert!(
                 (scaled - n as f64).abs() < 1.0,
@@ -173,8 +161,7 @@ mod tests {
     fn parse_size_accepts_the_units_people_type() {
         assert_eq!(parse_size("1024").expect("plain"), 1024);
         assert_eq!(parse_size("1KiB").expect("kib"), 1024);
-        // Binary throughout: `50GB` meaning something different from `50GiB`
-        // would be a trap for a disk cap.
+        // Every unit is binary, also `GB`.
         assert_eq!(
             parse_size("2GB").expect("gb"),
             parse_size("2GiB").expect("gib")
@@ -217,7 +204,7 @@ mod tests {
                 *want,
                 "{s:?}"
             );
-            // The lenient parser agrees on every strict amount.
+            // `parse_size` accepts more, but gives the same bytes for these.
             assert_eq!(parse_size(s).ok(), Some(*want), "parse_size {s:?}");
         }
         let err: &[&str] = &[
@@ -246,14 +233,12 @@ mod tests {
 
 /// Parse a human duration (`55m`, `6h`, `90s`, `1h30m`) into a [`Duration`].
 ///
-/// Same shape as [`parse_size`] and for the same reason: a credential's `ttl` and
-/// a config timeout must not come to mean two things depending on which surface
-/// they were typed into.
+/// Everything that takes a duration uses it, so a credential's `ttl` and a config
+/// timeout have the same format.
 ///
-/// A bare number is **seconds**, matching every vendor API that reports a lease
-/// in them (`lease_duration`, `expires_in`). Fractions are deliberately not
-/// accepted: a credential lifetime measured to the millisecond is a false
-/// precision, and rejecting `1.5h` is cheaper than deciding what it rounds to.
+/// A number without a unit is **seconds**, as in the vendor APIs that report a
+/// lease (`lease_duration`, `expires_in`). A fraction such as `1.5h` is refused:
+/// a lifetime does not need that precision, and there is no rounding to define.
 ///
 /// [`Duration`]: std::time::Duration
 pub fn parse_duration(s: &str) -> anyhow::Result<std::time::Duration> {
@@ -280,7 +265,6 @@ pub fn parse_duration(s: &str) -> anyhow::Result<std::time::Duration> {
             .unwrap_or(tail.len());
         let (unit, next) = tail.split_at(unit_len);
         let mult = match unit.trim().to_ascii_lowercase().as_str() {
-            // Bare number => seconds. See the doc comment.
             "" | "s" | "sec" | "secs" => 1,
             "m" | "min" | "mins" => 60,
             "h" | "hr" | "hrs" => 3600,
@@ -299,17 +283,16 @@ pub fn parse_duration(s: &str) -> anyhow::Result<std::time::Duration> {
     Ok(std::time::Duration::from_secs(total))
 }
 
-/// Format a duration exactly, for a value someone *declared* (a timeout, a
-/// ttl) rather than one that elapsed: every non-zero unit, unpadded —
-/// `0s`, `90s` → `1m30s`, `10m`, `1h5s`, `1d2h3m4s`.
+/// Format a duration exactly, for a value that a user *declared* (a timeout, a
+/// ttl). It writes every non-zero unit, without padding: `0s`, `90s` → `1m30s`,
+/// `10m`, `1h5s`, `1d2h3m4s`.
 ///
 /// A whole number of seconds parses back with [`parse_duration`] to the same
-/// value. A sub-second remainder is kept as `ms` (`1s500ms`, `500ms`), which
-/// [`parse_duration`] does not read: only a value that came from somewhere
-/// finer than the BUILD-file grammar has one.
+/// value. A remainder below one second is kept as `ms` (`1s500ms`, `500ms`),
+/// which [`parse_duration`] does not read. A value from a BUILD file never has
+/// such a remainder.
 ///
-/// For an elapsed time shown to a person, where precision is noise, use
-/// [`human_duration`].
+/// For an elapsed time shown to a person, use [`human_duration`].
 pub fn format_duration(d: std::time::Duration) -> String {
     let secs = d.as_secs();
     let mut out = String::new();
@@ -331,14 +314,12 @@ pub fn format_duration(d: std::time::Duration) -> String {
     out
 }
 
-/// Format a duration the way a person reads an elapsed time or an age, padded
-/// for a column (the TUI, the job summary): the coarsest two units, truncated,
-/// never rounded — `0s`, `59s`, `1m05s`, `1h05m`, `2d03h`.
+/// Format an elapsed time or an age for a person, padded for a column (the TUI,
+/// the job summary). It writes the two largest units and cuts off the rest
+/// without rounding: `0s`, `59s`, `1m05s`, `1h05m`, `2d03h`.
 ///
-/// Sub-second precision is dropped: this is for "how long ago / how long
-/// until", where `12.4s` is noise. The output parses back with
-/// [`parse_duration`] (to the precision shown). Not for a declared value,
-/// which must read back exactly: that is [`format_duration`].
+/// The output parses back with [`parse_duration`], to the precision shown. For a
+/// declared value, which must read back exactly, use [`format_duration`].
 pub fn human_duration(d: std::time::Duration) -> String {
     let secs = d.as_secs();
     if secs < 60 {
@@ -420,8 +401,7 @@ mod duration_tests {
 
     #[test]
     fn a_bare_number_is_seconds() {
-        // Every vendor lease field reports seconds, so this is the form that
-        // arrives from an API rather than from a person.
+        // Vendor APIs report a lease as a number of seconds.
         assert_eq!(
             parse_duration("3600").expect("parse"),
             Duration::from_secs(3600)

@@ -1,10 +1,10 @@
-//! An endpoint's name: what `${endpoint:<name>}` and `heph run --endpoint
-//! <name>=<port>` name, and the key a target's `endpoints` declares (see
+//! The name of an endpoint. A target declares it as a key of `endpoints`, and
+//! `${endpoint:<name>}` and `heph run --endpoint <name>=<port>` refer to it (see
 //! `docs/ATTACH.md`).
 //!
-//! Here, in the lowest crate, because three layers check the same syntax: the
-//! `${…}` tokenizer's claim rule, the meta's declaration check and the CLI. A
-//! name one of them accepts is never refused by another.
+//! This is in the lowest crate because three layers check the same syntax: the
+//! `${…}` tokenizer, the check of a target's declaration and the CLI. So a name
+//! that one of them accepts is never refused by another.
 
 use std::fmt;
 use std::sync::Arc;
@@ -12,8 +12,8 @@ use std::sync::Arc;
 /// The longest name: `[a-z][a-z0-9_]{0,31}`.
 pub const MAX_ENDPOINT_NAME_LEN: usize = 32;
 
-/// A declared endpoint's name: `[a-z][a-z0-9_]{0,31}`. Checked at
-/// construction, so holding one is proof the name is well-formed.
+/// A declared endpoint's name: `[a-z][a-z0-9_]{0,31}`. The constructor checks
+/// it, so every value is well-formed.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EndpointName(Arc<str>);
 

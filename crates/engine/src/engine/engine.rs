@@ -25,8 +25,8 @@ use tracing::{error, warn};
 
 pub use hplugin_runtime::parts::{PluginDriver, PluginInit, PluginParts};
 
-/// True if `entry` contains wax glob metacharacters — used to split `fs.skip`
-/// into literal directories vs glob patterns.
+/// True if `entry` contains wax glob metacharacters. It splits `fs.skip` into
+/// literal directories and glob patterns.
 pub(crate) fn is_skip_glob(entry: &str) -> bool {
     entry.contains(['*', '?', '[', ']', '{', '}'])
 }
@@ -74,8 +74,8 @@ pub(crate) fn plugin_of(component: &str) -> &str {
 pub type PluginFactory =
     Box<dyn FnOnce(&PluginInit, &Options) -> anyhow::Result<PluginParts> + Send + Sync>;
 
-/// One registered plugin and the full name of each component it contributed —
-/// what `heph tool plugin list` lists.
+/// One registered plugin and the full name of each component it contributed, as
+/// shown by `heph tool plugin list`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PluginInfo {
     pub name: String,
@@ -95,8 +95,7 @@ pub struct PluginInfo {
     pub sources: Vec<String>,
     /// The hosts it registered, sorted by name.
     pub hosts: Vec<ProvidedHost>,
-    /// As [`PluginParts::connections`]. Whoever prints them says them in its
-    /// own form.
+    /// As [`PluginParts::connections`]. Each printer gives them its own form.
     #[serde(skip)]
     pub connections: Vec<(String, PluginConnection)>,
 }
@@ -120,8 +119,8 @@ pub struct HttpsHostInfo {
     pub suffix: String,
     /// The patterns of the hosts under [`suffix`](Self::suffix) it claims,
     /// over the whole host: `*` is a run within one label, `**` any run,
-    /// `{name}` a non-empty one. A host
-    /// under the suffix that none matches is not claimed.
+    /// `{name}` a non-empty one. A host under the suffix that matches no
+    /// pattern is not claimed.
     pub hosts: Vec<String>,
 }
 
@@ -136,8 +135,9 @@ pub use hplugin::function::component_name;
 /// the languages providers evaluate (the buildfile plugin's, for example).
 pub const PLUGIN_NAME_RULE: &str = hplugin::function::NAME_RULE;
 
-/// `PluginInit.name` for the test-only bare registrations, whose plugin is
-/// named after the component they construct — so not known until it exists.
+/// `PluginInit.name` for the test-only bare registrations. Their plugin is named
+/// after the component they construct, so its name is not known until that
+/// component exists.
 const BARE_PLUGIN_NAME: &str = "";
 
 /// Names no plugin may take: heph's own static `heph.<name>` namespaces
@@ -163,10 +163,11 @@ pub(super) fn resolve_component_name(
     Ok(component_name(plugin, local))
 }
 
-/// Names no plugin may take that are not `heph.<name>` namespaces of a BUILD
-/// file, so they stay out of [`RESERVED_PLUGIN_NAMES`] (which the LSP offers
-/// as completions and the function-ref check skips), each with its reason:
-/// `plugin` is a plugin module's own handle, `heph.plugin`; `heph` is heph.
+/// More names that no plugin may take, each with its reason: `plugin` is a plugin
+/// module's own handle, `heph.plugin`; `heph` is heph. They are not
+/// `heph.<name>` namespaces of a BUILD file, so they stay out of
+/// [`RESERVED_PLUGIN_NAMES`], which the LSP offers as completions and the
+/// function-ref check skips.
 const RESERVED_OTHER_PLUGIN_NAMES: &[(&str, &str)] = &[
     (
         "plugin",
@@ -205,10 +206,10 @@ pub struct Engine {
     pub(crate) local_cache_tmp: Arc<crate::engine::local_cache_tmp::LocalCacheTmp>,
     /// The durable tier's sqlite store, also inside `local_cache`, kept by its
     /// concrete type so [`Engine::invoke`] can drain its write-behind queue
-    /// before an entrypoint's tool starts (D43).
+    /// before an entrypoint's tool starts.
     pub(crate) sqlite_writes: Arc<LocalCacheSQLite>,
-    /// The clock a root request's start and a local entry's `written_at` are
-    /// both read off (D27); shared with the sqlite tier.
+    /// The one clock for a root request's start and for a local entry's
+    /// `written_at`; shared with the sqlite tier.
     pub(crate) wall_clock: Arc<crate::engine::wall_clock::WallClock>,
     /// The brake on the durable sqlite tier's writer thread, for
     /// [`hold_local_cache_writes`](Self::hold_local_cache_writes).
@@ -233,14 +234,14 @@ pub struct Engine {
     /// The engine-wide skip set ([`Engine::skip_dirs`], [`Engine::skip_globs`]),
     /// shared with the `fs` plugin. Its matchers compile on first use.
     ignore: Arc<hwalk::Ignore>,
-    /// The one way this engine's commands read the provenance xattr an older
-    /// heph stamped: [`Engine::xattr_probe`].
+    /// The only reader, in this engine's commands, of the provenance xattr that
+    /// an older heph stamped: [`Engine::xattr_probe`].
     pub(crate) xattr_probe: Arc<dyn hwalk::codegen_index::import::XattrProbe>,
     /// The codegen index's target, section and import locks.
     pub(crate) codegen_locks: crate::engine::codegen_lock::CodegenLocks,
-    /// The no-section write-back hint was printed by this engine. `meta`
-    /// records it for later runs, but two write-backs of one run can both
-    /// read it unset before either commits; this prints it once.
+    /// Whether this engine printed the no-section write-back hint. `meta`
+    /// records it for later runs, but two write-backs of one run can both read
+    /// it unset before either commits. This flag makes the run print it once.
     pub(crate) codegen_no_section_hint_printed: std::sync::atomic::AtomicBool,
 
     pub(crate) providers: Vec<Arc<Provider>>,
@@ -248,9 +249,10 @@ pub struct Engine {
     pub(crate) drivers: Vec<Arc<Driver>>,
     pub drivers_by_name: HashMap<String, Arc<Driver>>,
 
-    /// Registered build-event hooks. Fed every emitted `BuildEvent` (see
-    /// `RequestState::emit`); unlike providers/drivers they are never queried,
-    /// only observed. Usually empty (a cheap no-op on the emit hot path).
+    /// Registered build-event hooks. Each gets every emitted `BuildEvent` (see
+    /// `RequestState::emit`). The engine never queries them, unlike providers
+    /// and drivers. Usually empty, which costs almost nothing on the emit hot
+    /// path.
     pub(crate) hooks: Vec<Arc<dyn SDKHook>>,
 
     /// Credential presenters, by component (`<plugin>.<local>`), each with the
@@ -268,11 +270,11 @@ pub struct Engine {
     pub(crate) hosts_left_out: HashMap<String, String>,
     /// What each of them answered when asked for its sign-in.
     pub(crate) declared_sign_ins: crate::engine::credential::DeclaredSignIns,
-    /// The locks on per-user sign-in states, made on first use: one
+    /// The locks on per-user sign-in states, made on first use. There is one
     /// instance, so the in-process backend excludes as the file one does.
     pub(crate) sign_in_locks: std::sync::OnceLock<crate::engine::credential_state::StateLocks>,
-    /// How many times a sign-in state's generation was read from disk: what
-    /// a test counts to prove it is read once per run.
+    /// How many times a sign-in state's generation was read from disk. A test
+    /// counts these to prove that it is read once per run.
     pub(crate) sign_in_generation_reads: std::sync::atomic::AtomicUsize,
 
     /// Live root requests by id. Shared (`Arc`) with the fs plugin's codegen
@@ -282,32 +284,33 @@ pub struct Engine {
     /// Every live request's cancellation token, by request id, for
     /// [`cancel_all_requests`](Engine::cancel_all_requests). Not read through
     /// `requests`: that holds the *root* `RequestState`, which the command
-    /// drops when it returns, while its data — and the work riding on it, a
-    /// remote upload holding a child state — lives on to the exit-time drain.
+    /// drops when it returns. Its data stays until the exit-time drain, held by
+    /// work that is still going, such as a remote upload with a child state.
     /// Removed when the data drops.
     pub(crate) request_ctokens: Mutex<HashMap<String, hcore::hasync::StdCancellationToken>>,
-    /// The runs going on, by run id: what the runner host answers from.
+    /// The runs in progress, by run id. The runner host answers from it.
     pub(crate) live_runs: crate::engine::execrunner_host::LiveRuns,
-    /// Every exec runner this host knows, by name: `local`, `wrap`, `session`.
+    /// Every exec runner this host knows, by name: the builtins `local`, `wrap`
+    /// and `session`, and those that plugins contribute.
     ///
-    /// Builtins only. A plugin that wants agent mode does not implement a
-    /// runner — it emits a `runner.json` naming `session` with the argv that
-    /// enters its environment, and the descriptor passing, cancellation and
-    /// pooling are shared. Both in-tree plugins that run targets somewhere else
-    /// (a dev shell, a container) work that way, which is why there is no ABI surface for a
-    /// plugin-exported runner.
+    /// A plugin that wants agent mode does not need a runner of its own. It
+    /// emits a `runner.json` that names `session` with the argv that enters its
+    /// environment, and shares the descriptor passing, cancellation and pooling.
+    /// Both in-tree plugins that run targets somewhere else (a dev shell, a
+    /// container) work that way.
     ///
     /// Held behind an `Arc` so `install_exec_runner_host` can hand the resolver
     /// a clone.
     pub(crate) exec_runners: Arc<hexecrunner::registry::RunnerRegistry>,
-    /// What [`Engine::close`] and `Drop` do, once between them. Shared with
-    /// each [`EngineEnding`](crate::engine::EngineEnding).
+    /// The work that ends the engine. [`Engine::close`] or `Drop` does it, and
+    /// it runs only once. Shared with each
+    /// [`EngineEnding`](crate::engine::EngineEnding).
     pub(crate) end: Arc<crate::engine::engine_end::EngineEnd>,
     /// The workspace's heph home, as resolved into the [`Config`].
     pub home: crate::engine::HomeDir,
     /// The runtime every request's memoizers spawn their computations on.
-    /// Captured once at construction — the engine is handed its runtime, the
-    /// memoizers never discover one at spawn time.
+    /// Captured once at construction, so the memoizers never look for a runtime
+    /// at spawn time.
     pub(crate) runtime: tokio::runtime::Handle,
     /// Execute admission: a target runs once what it reserves fits every pool
     /// it names. Built on first admission (see [`EnginePools`]).
@@ -317,23 +320,24 @@ pub struct Engine {
     /// The `cpu` capacity, in CPUs (rounded up), announced to clients as the
     /// `RequestConfig` build event's `max_workers`.
     pub(crate) max_workers: usize,
-    /// What each sandbox removal holding a `sandbox` slot waits for first
+    /// What each sandbox removal that holds a `sandbox` slot waits for first
     /// ([`set_sandbox_removal_delay`](Self::set_sandbox_removal_delay),
     /// [`set_sandbox_removal_gate`](Self::set_sandbox_removal_gate)).
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) sandbox_removal_hold: crate::engine::sandbox_cleaner::RemovalHold,
-    /// What each invocation sandbox's teardown waits for first, its locks
-    /// held ([`set_invocation_teardown_gate`](Self::set_invocation_teardown_gate)).
+    /// What each invocation sandbox's teardown waits for first, while it holds
+    /// its locks
+    /// ([`set_invocation_teardown_gate`](Self::set_invocation_teardown_gate)).
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) invocation_teardown_hold: crate::engine::sandbox_cleaner::RemovalHold,
-    /// FUSE lower and upper roots the engine maps a build's sandbox paths
-    /// through as though a mount were up, without one
+    /// FUSE lower and upper roots. The engine maps a build's sandbox paths
+    /// through them as if a mount were up, but there is none
     /// ([`set_fake_fuse_dirs`](Self::set_fake_fuse_dirs)).
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fake_fuse_dirs: Option<(PathBuf, PathBuf)>,
     /// The refresh-ahead timer's floor and slice: the default in a binary,
-    /// shrunk by a test ([`set_refresh_timing`](Self::set_refresh_timing)).
-    /// Never hashed (R-I10).
+    /// shorter in a test ([`set_refresh_timing`](Self::set_refresh_timing)).
+    /// Never hashed.
     pub(crate) refresh_timing: crate::engine::credential_refresh::Timing,
     /// How wide the engine's own fan-outs run (top-level spawns, the gc and
     /// clean loops): `2 × parallelism`, independent of the `cpu` capacity, so
@@ -357,7 +361,7 @@ pub struct Engine {
     /// Every registered plugin host by full name, `core.native` first.
     pub(crate) hosts: crate::engine::plugin_host::HostRegistry,
     /// Each manifest plugin's asset tree, by plugin name: kept for the
-    /// engine's life, so every start-up asset stays held (I5).
+    /// engine's life, so every start-up asset stays held.
     pub(crate) plugin_trees: HashMap<String, Arc<crate::engine::plugin_host::PluginAssets>>,
     /// Each manifest plugin's manifest, base and tree, for its
     /// `//@heph/plugin/<plugin>` file targets.
@@ -368,21 +372,21 @@ pub struct Engine {
     pub(crate) refused_plugins: Vec<crate::engine::RefusedPlugin>,
     pub(crate) failed_plugins: Vec<crate::engine::FailedPlugin>,
 
-    /// Process-wide FUSE sandbox state. Mount is eager — attempted in
-    /// `Engine::new` so the bridge gets a ready `LayeredFs` at
-    /// construction (or `None` when unsupported in Auto mode).
+    /// Process-wide FUSE sandbox state. `Engine::new` tries the mount, so the
+    /// bridge gets a ready `LayeredFs` at construction (or `None` when
+    /// unsupported in Auto mode).
     pub(crate) fuse: Arc<EngineFuse>,
 
     /// Each target's last failure log, under `<home>/failures/`. Diagnostics
-    /// only — see [`crate::engine::failure_slot`].
+    /// only: see [`crate::engine::failure_slot`].
     pub(crate) failure_slots: crate::engine::failure_slot::FailureSlots,
 
     /// Each captured run's live log, under `<home>/runs/<id>/`. Diagnostics
-    /// only — see [`crate::engine::run_log`].
+    /// only: see [`crate::engine::run_log`].
     pub(crate) run_logs: crate::engine::run_log::RunLogs,
     /// One remote `Log` fetch at a time per `(addr, hashin)`, so concurrent
-    /// opens of a remote hit's log pull its blob once. In-process: another
-    /// heph's fetch is caught by the `exists_local` re-check after it.
+    /// opens of a remote hit's log pull its blob once. The lock is in-process:
+    /// the `exists_local` re-check after it catches another heph's fetch.
     pub(crate) log_fetches:
         hlock::hlock::KeyedLock<(hmodel::htaddr::Addr, String), hlock::hlock::MemLock>,
 
@@ -399,18 +403,18 @@ pub struct Engine {
     /// [`CredentialCache`](crate::engine::credential::CredentialCache).
     pub(crate) credential_cache: crate::engine::credential::CredentialCache,
     /// The parent of every credential command flight's token, cancelled when
-    /// the engine drops: a flight no waiter is attached to (D-W12) still ends
-    /// with the engine, and its command with it (§10 A2).
+    /// the engine drops. A flight goes on when no waiter is attached to it, but
+    /// it still ends with the engine, and its command ends with it.
     pub(crate) credential_flights: hcore::hasync::StdCancellationToken,
-    /// `W`, in milliseconds: how long a refresh waits on a flight that waits
-    /// for another process's credential lock (D33), and the remote cache
-    /// client's whole refresh wait (D-W5). [`LAPSE_LOCK_WAIT`] unless a test
-    /// set it (D-W19); per engine, so parallel tests do not share it.
+    /// In milliseconds: how long a refresh waits on a flight that waits for
+    /// another process's credential lock. It is also the remote cache client's
+    /// whole refresh wait. [`LAPSE_LOCK_WAIT`] unless a test set it; per engine,
+    /// so parallel tests do not share it.
     ///
     /// [`LAPSE_LOCK_WAIT`]: crate::engine::cache_credential::LAPSE_LOCK_WAIT
     pub(crate) lapse_lock_wait: std::sync::atomic::AtomicU64,
-    /// Test-only: the permits this engine's top-level refreshes take in
-    /// place of the process's [`REFRESH_CLI_MAX`], once a test set them.
+    /// Test-only: once a test sets them, this engine's top-level refreshes take
+    /// these permits in place of the process's [`REFRESH_CLI_MAX`].
     /// Per engine, so a paused-clock test never waits on a permit another
     /// test's runtime holds.
     ///
@@ -420,48 +424,46 @@ pub struct Engine {
     /// Test-only: how many credential walks (phase B) ran.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) credential_walks: std::sync::atomic::AtomicUsize,
-    /// Test-only: run inside a producer flight, after `lock_target(P)` and
-    /// before `execute(P)` (I-W1's T10).
+    /// Test-only: run inside the flight of a producer `P`, after
+    /// `lock_target(P)` and before `execute(P)`.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) producer_flight_hook:
         parking_lot::Mutex<Option<crate::engine::credential::ProducerFlightHook>>,
     /// Serializes acquisition across processes, per resolution key. Two
-    /// concurrent `heph` invocations must not both drive an interactive vendor
+    /// concurrent `heph` invocations must not both run an interactive vendor
     /// CLI for the same credential.
-    /// Shared with the store's sweep, which runs off the build in a blocking
-    /// task and must not keep the engine alive.
+    /// Shared with the store's sweep, which runs in a blocking task apart from
+    /// the build and must not keep the engine alive.
     pub(crate) credential_lock: Arc<crate::engine::credential::CredentialLock>,
     /// The credential store's sweep runs once per engine, at its first
     /// acquisition (`Engine::sweep_credential_store_once`).
     pub(crate) credential_store_swept: std::sync::Once,
-    /// The home's key for env-derived material's digest (D22), read or
-    /// created on the first acquire that needs it. See
-    /// `credential_env_key`.
+    /// The home's key for the digest of env-derived material, read or created
+    /// on the first acquire that needs it. See `credential_env_key`.
     pub(crate) credential_env_key: std::sync::OnceLock<[u8; 32]>,
 
     /// Deferred option values, keyed on the *producer's* `hashin`.
     ///
-    /// Caches the derived value, never the resolution — the rule
-    /// `execrunner_host` already follows for a runner's config. The shape this
-    /// feature invites is fan-out (one `//infra:registry`, every image target),
-    /// and `result_addr` memoizes the producer's *build* but not the artifact
-    /// walk, so without this each consumer re-walks and re-reads the tar.
+    /// Caches the derived value, never the resolution, as `execrunner_host` does
+    /// for a runner's config. Often many targets read one producer (every image
+    /// target reads one `//infra:registry`). `result_addr` memoizes the
+    /// producer's *build* but not the artifact walk, so without this each
+    /// consumer walks and reads the tar again.
     ///
-    /// Per engine rather than process-wide, and through the memoizer rather than
-    /// a bare map, so two concurrent misses single-flight instead of both doing
-    /// the read.
+    /// Per engine, not process-wide. It is a memoizer, not a bare map, so two
+    /// concurrent misses share one read.
     pub(crate) deferred_values:
         hcore::hmemoizer::Memoizer<String, Result<String, Arc<anyhow::Error>>>,
 
-    /// Ordered set of remote (shared) caches fronting the local cache. Empty
-    /// (a cheap no-op on every path) unless `caches:` is configured. Built
+    /// Ordered set of remote (shared) caches behind the local cache. Empty, and
+    /// then almost free on every path, unless `caches:` is configured. Built
     /// after the plugins register, since a cache's backend may be a plugin's
     /// ([`Self::finish_remote_caches`]).
     pub(crate) remote_caches: crate::engine::cache_backend_registry::RemoteCacheSlot,
 
-    /// Targets a provider needs that are blocked out of its request's sight:
-    /// while there is one, no lookup waits on a cache credential's closure
-    /// walk (D36).
+    /// Targets that a provider needs and that are blocked on something its
+    /// request cannot see. While there is one, no lookup waits on a cache
+    /// credential's closure walk.
     pub(crate) blocked_targets: crate::engine::cache_credential::BlockedTargets,
 
     /// Every plugin's functions, keyed `(plugin, fn)`. Built
@@ -487,23 +489,23 @@ pub struct Engine {
     /// creates it.
     pub(crate) scratch_audit_ready: tokio::sync::OnceCell<PathBuf>,
 
-    /// The one attach scanner (`Engine::file_targets`, I5): its compiled
-    /// patterns, pattern sets and scans, bounded and in memory. Its counters
-    /// are the witness that nothing else scans.
+    /// The attach scanner: its compiled patterns, pattern sets and scans, bounded
+    /// and in memory. Only `Engine::file_targets` scans files, and the scanner's
+    /// counters let a test prove it.
     pub(crate) scanner: hattach::Scanner,
     /// Each owner package's listing, metas and entrypoint flags for
     /// [`Engine::file_targets`], until [`Engine::invalidate_package`].
     pub(crate) file_targets_cache: crate::engine::file_targets::FileTargetsCache,
-    /// The heph executable a row's `argv[0]` names, resolved once when the
-    /// engine is built (D24): after a self-update on Linux, `current_exe()`
-    /// reads `… (deleted)`.
+    /// The heph executable that a row's `argv[0]` names. Resolved once, when the
+    /// engine is built: after a self-update on Linux, `current_exe()` reads
+    /// `… (deleted)`.
     pub(crate) heph_exe: PathBuf,
 }
 
 /// Per-process FUSE sandbox state. Owns the `<home>/sandboxfuse<pid>/`
-/// hierarchy and eagerly mounts a single FUSE filesystem at `lower/` if
-/// support is present and config doesn't disable it. `upper/` is a real
-/// disk dir backing passthrough writes + copy-up bytes.
+/// hierarchy. When it is built, it mounts a single FUSE filesystem at `lower/`
+/// if support is present and config doesn't disable it. `upper/` is a real disk
+/// dir that holds passthrough writes and copy-up bytes.
 pub struct EngineFuse {
     pub(crate) root: PathBuf,
     pub(crate) lower: PathBuf,
@@ -522,8 +524,8 @@ pub struct EngineMount {
 }
 
 impl EngineFuse {
-    /// Construct + (when not disabled) mount eagerly. Errors only when
-    /// `cfg.enabled == Some(true)` and the mount cannot be brought up.
+    /// Builds the state and, when not disabled, makes the mount. Errors only
+    /// when `cfg.enabled == Some(true)` and the mount cannot be made.
     pub fn new(cfg: FuseConfig, home: &Path) -> anyhow::Result<Self> {
         let pid = std::process::id();
         let root = home.join(format!("sandboxfuse{pid}"));
@@ -559,19 +561,18 @@ impl EngineFuse {
         std::fs::create_dir_all(&upper)
             .with_context(|| format!("create FUSE upper dir {:?}", upper))?;
         // Ownership marker for `sweep_stale_sandboxfuse_dirs` in a future
-        // process: held for as long as this `EngineFuse` lives. `root` is
-        // freshly named after our own pid and any stale same-named leftover
-        // was already reclaimed by the sweep that ran before this call, so
-        // contention here means a real invariant violation, not a race to
-        // retry.
+        // process: held for as long as this `EngineFuse` lives. `root` is named
+        // after our own pid, and the sweep that ran before this call removed any
+        // stale directory of the same name. So a held lock here is a bug, not a
+        // race to retry.
         let lock = FLock::new(root.join("lock"))
             .try_lock()
             .with_context(|| format!("locking sandboxfuse dir {:?}", root))?
             .with_context(|| format!("sandboxfuse dir {:?} already owned", root))?;
         let fs = Arc::new(sandboxfuse::LayeredFs::new_empty(upper.clone()));
-        // The supervisor is what force-unmounts this on a hard kill of heph, and
-        // it starts lazily — so start it before the mount exists, never after.
-        // If it cannot start, the mount is not made: the same fallback (or, when
+        // The supervisor force-unmounts this on a hard kill of heph. It starts
+        // on first use, so start it before the mount exists, never after. If it
+        // cannot start, the mount is not made: the same fallback (or, when
         // forced on, the same error) as a failed mount.
         let mounted = hproc::process_supervisor::ensure_started()
             .context("starting the process supervisor, which unmounts the sandbox FUSE mount if heph dies")
@@ -613,15 +614,15 @@ impl EngineFuse {
 }
 
 /// Release anything the exec runners hold open, within the limit of
-/// [`Engine::close`], unless that was called already. Who keeps the engine's
-/// [`ending`](Engine::ending) waits for it instead.
+/// [`Engine::close`], unless that was called already. A caller that keeps the
+/// engine's [`ending`](Engine::ending) waits for it instead.
 ///
-/// Not left to the runners' own `Drop`: the registry is also reachable from
+/// The runners' own `Drop` cannot do this. The registry is also reachable from
 /// `hexecrunner`'s process-global installed host, and Rust never runs
-/// destructors for statics — so nothing in that chain is ever dropped at exit.
-/// A session runner relying on `Drop` therefore leaves its agent running after
-/// heph is gone, and an agent that inherited a descriptor will hang whatever is
-/// reading heph's output to EOF.
+/// destructors for statics, so nothing in that chain is dropped at exit. A
+/// session runner that relied on `Drop` would leave its agent running after heph
+/// exits. If that agent inherited a descriptor, whatever reads heph's output to
+/// EOF would hang.
 impl Drop for Engine {
     fn drop(&mut self) {
         self.end_on_drop();
@@ -649,17 +650,17 @@ impl Drop for LocalCacheWriteHold {
 #[cfg(any(test, feature = "test-support"))]
 impl Engine {
     /// Stop this engine's sqlite writer thread from committing until the
-    /// returned hold drops: every sqlite write is queued, none lands. Two
-    /// exceptions: a blob over the spill threshold lands at once through the
-    /// filesystem tier, and a `delete` parks its calling thread until release —
-    /// so a test must not await GC or spill work under a hold. One hold at a
-    /// time: dropping any hold releases the writer.
+    /// returned hold drops: every sqlite write is queued, and none is committed.
+    /// Two exceptions: a blob over the spill threshold is written at once
+    /// through the filesystem tier, and a `delete` blocks its calling thread
+    /// until release. So a test must not await GC or spill work under a hold.
+    /// One hold at a time: dropping any hold releases the writer.
     ///
-    /// The window a slow writer thread opens by chance, held open on purpose,
-    /// so a test can show what another engine over the same home sees while
-    /// this one's writes are still in flight. Released on drop — including on
-    /// an unwinding panic, so a failed assertion does not leave the writer
-    /// parked and the test hung.
+    /// With it, a test can show what another engine over the same home sees
+    /// while this one's writes are not committed yet, a state that a slow writer
+    /// thread otherwise causes only by chance. The hold is released on drop, also
+    /// on an unwinding panic, so a failed assertion does not leave the writer
+    /// blocked and the test hung.
     pub fn hold_local_cache_writes(&self) -> LocalCacheWriteHold {
         self.sqlite_writer_gate.close();
         LocalCacheWriteHold(Arc::clone(&self.sqlite_writer_gate))
@@ -676,8 +677,8 @@ impl Engine {
     }
 
     /// Move this engine's wall clock `by` forward: requests started after the
-    /// call, and entries written after it, read the later time. What ages a
-    /// local entry past its target's `max_age_local` without waiting.
+    /// call, and entries written after it, read the later time. A test uses it
+    /// to age a local entry past its target's `max_age_local` without waiting.
     pub fn advance_wall_clock(&self, by: std::time::Duration) {
         self.wall_clock.advance(by);
     }
@@ -693,13 +694,14 @@ impl Engine {
         self.sqlite_writes.set_maintenance_overrides(overrides);
     }
 
-    /// Run `hook` after every non-frozen codegen write-back — `copy` and
-    /// `in_place` alike, on an executed run or a cache hit, and including one
-    /// that found the tree already matching and wrote nothing — before the
-    /// fixpoint recompute (if any) re-reads the tree: the window in which an
-    /// edit reaches the recomputed key but not the revision stored under it.
-    /// Exists so a test can put an edit there deterministically instead of
-    /// racing the write-back. Runs on the resolving task, so it must not block.
+    /// Run `hook` after every non-frozen codegen write-back, before the fixpoint
+    /// recompute (if any) re-reads the tree. That is every `copy` and `in_place`
+    /// write-back, on an executed run or a cache hit, also one that found the
+    /// tree already matching and wrote nothing.
+    ///
+    /// An edit made at that moment reaches the recomputed key but not the
+    /// revision stored under it. The hook lets a test make the edit exactly
+    /// there. It runs on the resolving task, so it must not block.
     pub fn set_codegen_written_hook(
         &mut self,
         hook: impl Fn(&hmodel::htaddr::Addr) + Send + Sync + 'static,
@@ -707,7 +709,7 @@ impl Engine {
         self.codegen_written_hook = Some(Box::new(hook));
     }
 
-    /// Replace the probe [`xattr_probe`](Self::xattr_probe) hands out, so a
+    /// Replace the probe that [`xattr_probe`](Self::xattr_probe) returns, so a
     /// test can count the xattr reads a command makes, or block one.
     pub fn set_xattr_probe(&mut self, probe: Arc<dyn hwalk::codegen_index::import::XattrProbe>) {
         self.xattr_probe = probe;
@@ -717,20 +719,18 @@ impl Engine {
 impl Drop for EngineFuse {
     fn drop(&mut self) {
         // Drop the mount on a worker thread with a bounded wait. The
-        // FUSE unmount path can hang in the kernel (macFUSE umount
+        // FUSE unmount path can hang in the kernel: macFUSE umount
         // blocks if any FD into the device is still open, and bugs in
-        // userspace teardown have wedged the process in `?E+` for
-        // minutes). The watchdog upgrades to a forced umount + leaks
-        // the worker thread so the process can still exit.
+        // userspace teardown can block the process in `?E+` for
+        // minutes. After the wait, the code below forces the umount and
+        // leaks the worker thread, so the process can still exit.
         if let Some(mount) = self.mount.take() {
             let (tx, rx) = std::sync::mpsc::channel();
-            // Can't propagate a Result from Drop. On spawn failure the
-            // closure (and the `mount` it captured) is dropped in place —
-            // the unmount still runs, just synchronously and without the
-            // bounded-wait/force-umount watchdog below, since there's no
-            // worker thread left to send on `tx`. Log and fall through:
-            // `rx.recv_timeout` observes the disconnected channel and
-            // takes the same force-umount path as a timeout would.
+            // `Drop` cannot return a `Result`. On spawn failure the closure,
+            // and the `mount` it captured, is dropped in place: the unmount
+            // still runs, but synchronously and without the bounded wait
+            // below. Log and continue: `rx.recv_timeout` sees the
+            // disconnected channel and forces the umount, as on a timeout.
             let spawned = std::thread::Builder::new()
                 .name("heph-fuse-unmount".into())
                 .spawn(move || {
@@ -756,9 +756,9 @@ impl Drop for EngineFuse {
     }
 }
 
-/// Force-unmount a FUSE mountpoint. Bounded, idempotent — safe to call
-/// against an already-unmounted path. Used by the EngineFuse drop
-/// watchdog and by stale-dir sweep on next startup.
+/// Force-unmount a FUSE mountpoint. Bounded and idempotent: it is safe to call
+/// on a path that is already unmounted. Used when `EngineFuse` drops, if the
+/// normal unmount takes too long, and by the sweep of stale dirs at startup.
 pub(crate) fn force_umount(path: &Path) {
     #[cfg(target_os = "linux")]
     {
@@ -778,21 +778,18 @@ pub(crate) fn force_umount(path: &Path) {
     }
 }
 
-/// Walk `<home>/` for `sandboxfuse<pid>` directories no longer owned by a
-/// live process. For each: best-effort umount of `<dir>/lower` (idempotent —
-/// works whether stale or not), then `remove_dir_all(<dir>)`. Silent on any
-/// error.
+/// Walk `<home>/` for `sandboxfuse<pid>` directories that no live process owns.
+/// For each: best-effort umount of `<dir>/lower` (idempotent: works whether
+/// stale or not), then `remove_dir_all(<dir>)`. Silent on any error.
 ///
 /// Ownership is decided by probing `<dir>/lock` with [`FLock::is_path_held`],
-/// not by `kill(pid, 0)` on the directory's pid suffix. `kill` cannot tell a
-/// live process owned by another uid from a dead one: both report `EPERM` or
-/// `ESRCH` indistinguishably to a caller that only checks the return code, and
-/// treating `EPERM` (process exists, just not ours) as "dead" reclaims a live
-/// process's sandbox out from under it. The `flock` probe answers for the
-/// lock itself, so it is immune to that inversion, to pid reuse, and to a
-/// zombie whose pid still answers `kill`. `EngineFuse::new` takes the lock for
-/// the directory's whole lifetime, so "held" and "owned by a live process" are
-/// the same fact.
+/// not by `kill(pid, 0)` on the directory's pid suffix. `kill` fails both for a
+/// live process of another uid (`EPERM`) and for a dead one (`ESRCH`). A caller
+/// that only checks the return code takes the first for dead, and deletes the
+/// sandbox of a live process. The `flock` probe has no such error, and neither
+/// pid reuse nor a zombie whose pid still answers `kill` misleads it.
+/// `EngineFuse::new` takes the lock for the directory's whole lifetime, so
+/// "held" and "owned by a live process" are the same fact.
 fn sweep_stale_sandboxfuse_dirs(home: &Path) {
     let Ok(entries) = std::fs::read_dir(home) else {
         return;
@@ -813,11 +810,11 @@ fn sweep_stale_sandboxfuse_dirs(home: &Path) {
             Err(_) => continue,
         }
         let lower = dir.join("lower");
-        // Best-effort force umount. The previous process crashed; any
-        // mount it left is unowned and may have dangling kernel state.
-        // Plain `umount` blocks indefinitely on macFUSE if the kext
-        // still has refs (which is exactly why we're sweeping), so
-        // force is required to make sweep idempotent + bounded.
+        // Best-effort force umount. The previous process crashed, so
+        // nobody owns a mount it left, and kernel state may remain.
+        // Plain `umount` blocks forever on macFUSE if the kext still has
+        // refs, which is likely here. Force keeps the sweep idempotent
+        // and bounded.
         force_umount(&lower);
         drop(crate::engine::sandbox_cleaner::remove_dir_all(&dir));
     }
@@ -835,22 +832,21 @@ pub struct Driver {
     pub name: String,
     pub driver: Box<dyn SDKDriver>,
     /// Registered as a managed driver: wrapped in the sandbox layer, which
-    /// materializes the inputs inside `run` and fires a terminal run's
-    /// handover itself, right before the inner driver spawns
+    /// materializes the inputs inside `run`. That layer also fires a terminal
+    /// run's handover, right before the inner driver spawns
     /// (`RunOptions::fire_handover`). For a plain driver the engine fires it.
     pub managed: bool,
 }
 
 /// Create the home if needed and make it ignore itself: a `<home>/.gitignore`
-/// of `*`, written only when absent (a user's own file is left alone). The
-/// default home's name changed (`.heph3` → `.heph`), and a repo's `.gitignore`
-/// that named the old one would otherwise show the new one as untracked — this
-/// holds for any name and any `homeDir`.
+/// of `*`, written only when absent, so a user's own file is not changed.
+/// Without it, git shows the home as untracked in a repo whose `.gitignore` does
+/// not name it: one that names only `.heph3`, the default home of older hephs,
+/// or one with another `homeDir`.
 ///
-/// Sandboxes live under this `.gitignore`, so a tool inside a sandbox that
+/// Sandboxes are under this `.gitignore`, so a tool inside a sandbox that
 /// honours VCS ignores (git, ripgrep, many linters walking "the repo") sees the
-/// sandbox as ignored. Deliberate, and the same as before the rename: the old
-/// `.heph3` was ignored by the repos that used it too.
+/// sandbox as ignored. This is deliberate.
 fn ensure_home(home: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(home)
         .with_context(|| format!("creating heph home {}", home.display()))?;
@@ -894,13 +890,12 @@ impl Engine {
         ann
     }
 
-    /// Announce `rs`'s `RequestConfig` now, at the start of the request,
-    /// rather than when its first `result` call does (STAGE-18). A command
-    /// that resolves a target before building it (`run` of one address asks
-    /// whether it is an entrypoint) would otherwise send no event for as long
-    /// as that resolution takes, and a client's clock, which counts from the
-    /// first event, would read 0 through a slow provider. Once per request:
-    /// the `result` call's own announcement is then a no-op.
+    /// Announce `rs`'s `RequestConfig` at the start of the request, before its
+    /// first `result` call does. Some commands resolve a target before they
+    /// build it: `run` of one address asks whether it is an entrypoint. Without
+    /// this, no event is sent during that resolution. A client's clock counts
+    /// from the first event, so it would read 0 through a slow provider. Once
+    /// per request: the `result` call's own announcement is then a no-op.
     pub fn announce_request(
         &self,
         rs: &crate::engine::request_state::RequestState,
@@ -924,7 +919,7 @@ impl Engine {
     }
 
     /// Make each removal of a build sandbox that holds a `sandbox` pool slot
-    /// wait `delay` first, so a test can stand in a slow disk.
+    /// wait `delay` first, so a test can simulate a slow disk.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_sandbox_removal_delay(&mut self, delay: std::time::Duration) {
         self.sandbox_removal_hold.delay = delay;
@@ -939,10 +934,10 @@ impl Engine {
         self.sandbox_removal_hold.gate = Some(gate.state());
     }
 
-    /// Hold each invocation sandbox's teardown — a finished run's, or the one
-    /// a dropped run queues — until `gate` opens, with its `.owner` and its
-    /// ID's lock still held, so a test sees the ID taken for exactly as long
-    /// as it needs rather than for as long as a removal happens to take.
+    /// Hold each invocation sandbox's teardown (a finished run's, or the one a
+    /// dropped run queues) until `gate` opens. Its `.owner` and its ID's lock
+    /// stay held, so a test sees the ID taken for exactly as long as it needs,
+    /// however long the removal takes.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_invocation_teardown_gate(
         &mut self,
@@ -951,11 +946,10 @@ impl Engine {
         self.invocation_teardown_hold.gate = Some(gate.state());
     }
 
-    /// Map build sandbox paths through FUSE roots `lower` and `upper` as
-    /// though a mount were up, without mounting anything: what a test needs
-    /// to tell whether a path went through the FUSE mapping on a host with
-    /// no FUSE. Nothing is redirected; only the engine's path arithmetic
-    /// sees them.
+    /// Map build sandbox paths through FUSE roots `lower` and `upper` as if a
+    /// mount were up, without mounting anything. With it, a test on a host with
+    /// no FUSE can tell whether a path went through the FUSE mapping. Nothing is
+    /// redirected: only the engine's computation of paths uses the roots.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_fake_fuse_dirs(&mut self, lower: PathBuf, upper: PathBuf) {
         self.fake_fuse_dirs = Some((lower, upper));
@@ -979,8 +973,8 @@ impl Engine {
         self.run_logs.set_announcer(announcer);
     }
 
-    /// Wait for the sweep of other hephs' run logs this engine started when it
-    /// was made; how many directories it removed.
+    /// Wait for the sweep of other hephs' run logs, which this engine started
+    /// when it was made. Returns how many directories the sweep removed.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn run_logs_start_sweep(&self) -> usize {
         self.run_logs.start_sweep_done().await
@@ -1045,8 +1039,8 @@ impl Engine {
         let result_lock = ResultLock::new(cfg.lock_backend, lock_dir.clone());
         let home_lock = crate::engine::home_lock::HomeLock::new(cfg.lock_backend, &lock_dir);
         // Separate keyed lock, separate files: a scratch slot is keyed by slot id
-        // and an addr's result by addr, and colliding those namespaces would let
-        // one wait on the other for no reason.
+        // and an addr's result by addr. In one namespace the two keys could
+        // collide, and one would wait on the other for no reason.
         let scratch_lock_dir = lock_dir.join("scratch");
         std::fs::create_dir_all(&scratch_lock_dir)
             .with_context(|| format!("create scratch lock dir {scratch_lock_dir:?}"))?;
@@ -1076,8 +1070,8 @@ impl Engine {
             &home.join("cache").join("fswalk.db"),
         ));
         // Nothing is opened here: the first request's opening step opens the
-        // db if it exists (`open_codegen_index`); nothing ever creates it but
-        // the first commit that needs one.
+        // db if it exists (`open_codegen_index`). Only the first commit that
+        // needs the db creates it.
         let codegen_index = Arc::new(hwalk::codegen_index::CodegenIndex::unopened(
             &cfg.root,
             &home,
@@ -1085,8 +1079,8 @@ impl Engine {
         ));
         let codegen_locks = crate::engine::codegen_lock::CodegenLocks::new(cfg.lock_backend, &home);
 
-        // D12: the cpu capacity comes from the same `parallelism` as everything
-        // else here; memory is read on the first admission (`EnginePools`).
+        // The cpu capacity comes from the same `parallelism` as everything else
+        // here. Memory is read on the first admission (`EnginePools`).
         let fan_out = 2 * parallelism;
         let pools = Arc::new(crate::engine::resource_pool::EnginePools::new(
             cfg.resources.clone(),
@@ -1099,16 +1093,16 @@ impl Engine {
         )
         .unwrap_or(usize::MAX);
 
-        // Fails loudly here rather than at first request: every request's
-        // memoizers spawn on this handle, and an engine constructed off-runtime
-        // could only defer that failure to a stranger place.
+        // Every request's memoizers spawn on this handle. An engine built outside
+        // a runtime fails here, where the cause is clear, not at the first
+        // request.
         let runtime = tokio::runtime::Handle::try_current().context(
             "Engine::new must run inside a tokio runtime (request memoizers spawn on it)",
         )?;
 
         // One `Ignore`, shared by the engine and the `fs` plugin. A bad
-        // `fs.skip` glob surfaces as an error here, worded as the `fs`
-        // plugin's: that is the config section to fix. The matchers compile on
+        // `fs.skip` glob is an error here. The error names the `fs` plugin,
+        // because that is the config section to fix. The matchers compile on
         // first use, so a run that never needs them never compiles them.
         let ignore = Arc::new(
             hwalk::Ignore::new(&skip_dirs(&cfg, &home), &skip_globs(&cfg))
@@ -1160,8 +1154,8 @@ impl Engine {
                 registry
                     .register(Arc::new(session))
                     .context("register the builtin session exec runner")?;
-                // Each target's sandbox is below the home, and what its links
-                // lead to is in there or in the workspace.
+                // Each target's sandbox is below the home, and its links lead to
+                // files in the home or in the workspace.
                 registry.set_visible_dirs(vec![cfg.root.clone(), home.to_path_buf()]);
                 registry
             }),
@@ -1169,7 +1163,7 @@ impl Engine {
                 // Two readers of the cpu pool, in CPUs, for two different lines:
                 // the permit accounting (`N max, N free, N running`) and the
                 // `workers` limiter's saturation age. Both must sample when the
-                // report is rendered, not at the last acquire; before the first
+                // report is rendered, not at the last acquire. Before the first
                 // admission builds the pool, all of it is free.
                 let free = {
                     let pools = Arc::clone(&pools);
@@ -1240,10 +1234,11 @@ impl Engine {
             file_targets_cache: crate::engine::file_targets::FileTargetsCache::default(),
             heph_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("heph")),
         };
-        // Ended hephs' run logs, off the hot path: never awaited by a build.
+        // Sweeps the run logs of hephs that ended. No build awaits it.
         engine.run_logs.start_sweep(&engine.runtime);
-        // Fetch sandboxes a crashed or hard-exited heph left (D29): every pid
-        // directory no engine holds. One failing `read_dir` when there are none.
+        // Sweeps the fetch sandboxes that a crashed or hard-exited heph left:
+        // every pid directory that no engine holds. When there are none, it
+        // costs one failing `read_dir`.
         crate::engine::credential_sandbox::sweep_unheld_fetch_sandboxes(&engine.home);
         engine.register_plugin("group", |_| {
             Ok(PluginParts::default().with_driver(Box::new(hbuiltins::plugingroup::Driver)))
@@ -1256,10 +1251,10 @@ impl Engine {
         engine.register_plugin("scratch", |_| {
             Ok(PluginParts::default().with_driver(Box::new(hbuiltins::pluginscratch::Driver)))
         })?;
-        // `auth.credential` plus the `heph.auth.*` functions — no provider: the
-        // functions are the plugin's, so nothing has to stand in for one.
-        // `heph.auth.oidc("<provider>")` calls the function a plugin declares
-        // for that identity-token provider, through the slot (G8).
+        // `auth.credential` plus the `heph.auth.*` functions. There is no
+        // provider, because the functions belong to the plugin.
+        // `heph.auth.oidc("<provider>")` calls the function that a plugin
+        // declares for that identity-token provider, through the slot.
         engine.register_plugin("auth", |init| {
             Ok(PluginParts::default()
                 .with_driver(Box::new(hbuiltins::plugincredential::Driver))
@@ -1277,9 +1272,9 @@ impl Engine {
             )
         })?;
 
-        // The `fs` provider, driver and `heph.fs.*` functions are always-on
-        // built-ins. All walk with the engine's own `Ignore` (home + `fs.skip`
-        // dirs/globs), so every fs glob walk prunes the same paths.
+        // The `fs` provider, driver and `heph.fs.*` functions are builtins that
+        // are always on. All walk with the engine's own `Ignore` (home +
+        // `fs.skip` dirs/globs), so every fs glob walk prunes the same paths.
         //
         // Both read generated files through the engine's codegen index and
         // report what it excluded to the request that read them.
@@ -1325,9 +1320,9 @@ impl Engine {
     /// Cancel every in-flight request's cancellation token. Used to broadcast
     /// graceful shutdown (e.g. on SIGINT). Idempotent.
     ///
-    /// Reaches every request whose data is alive, including one whose root
-    /// state the command already dropped while background work (a remote
-    /// upload) still rides a child of it — what the exit-time drain waits on.
+    /// Reaches every request whose data is alive. That includes a request whose
+    /// root state the command already dropped, while background work (a remote
+    /// upload) still holds a child of it. The exit-time drain waits on that work.
     pub fn cancel_all_requests(&self) {
         let Ok(tokens) = self.request_ctokens.lock() else {
             return;
@@ -1337,7 +1332,6 @@ impl Engine {
         }
     }
 
-    /// The per-addr execute-phase lock.
     /// The scratch lineage this run writes to.
     pub fn scratch_scope(&self) -> &str {
         &self.cfg.scratch.scope
@@ -1353,14 +1347,16 @@ impl Engine {
         self.cfg.scratch.seed_on_fork
     }
 
+    /// The per-addr execute-phase lock.
     pub fn result_lock(&self) -> &ResultLock {
         &self.result_lock
     }
 
-    /// Cover a resolution of `rs`: until the guard drops, no process deletes a
-    /// blob a rebuild superseded, which this resolution may have resolved and
-    /// not read yet. Taken by every entry point that resolves targets, for the
-    /// call and never longer; inside another resolution it costs a counter.
+    /// Cover a resolution of `rs`. Until the guard drops, no process deletes a
+    /// blob that a rebuild replaced, because this resolution may have resolved
+    /// it and not read it yet. Every entry point that resolves targets takes the
+    /// guard, for the call and never longer. Inside another resolution it only
+    /// increments a counter.
     pub(crate) async fn resolving(
         &self,
         rs: &crate::engine::request_state::RequestState,
@@ -1374,21 +1370,22 @@ impl Engine {
     }
 
     /// The sealed plugin-function registry (every plugin's `heph.<p>.<fn>`),
-    /// sealing it if nothing has yet. The same registry a provider's
-    /// evaluation reads — an editor integration (the buildfile LSP, for
-    /// example) assembles its globals from it, and `heph inspect functions`
-    /// lists it. Built once, during registration; never rebuilt.
+    /// sealing it if nothing has yet. A provider's evaluation reads the same
+    /// registry. An editor integration (the buildfile LSP, for example) builds
+    /// its globals from it, and `heph inspect functions` lists it. Built once,
+    /// during registration; never rebuilt.
     pub fn function_registry(&self) -> Arc<FunctionRegistry> {
         self.seal_functions();
         Arc::clone(&self.functions)
     }
 
     /// Build the remote caches over the backends the registered plugins
-    /// provide. Called once every plugin has registered, by the command that
-    /// built the engine: `missing` is what a cache whose scheme no plugin
-    /// provides does ([`MissingCacheBackend`](crate::engine::MissingCacheBackend),
-    /// D23). Idempotent; a set already built (by this call or by a first use)
-    /// is kept. A plugin with a cache backend registered after this is refused.
+    /// provide. The command that built the engine calls this once every plugin
+    /// has registered. `missing` says what happens to a cache whose scheme no
+    /// plugin provides
+    /// ([`MissingCacheBackend`](crate::engine::MissingCacheBackend)).
+    /// Idempotent: a set already built (by this call or by a first use) is kept.
+    /// A plugin with a cache backend registered after this is refused.
     pub fn finish_remote_caches(
         &self,
         missing: crate::engine::MissingBackend,
@@ -1398,7 +1395,7 @@ impl Engine {
 
     /// Each configured remote cache's backend kind (`http`, `file`, or the
     /// `kind_label` its plugin backend declares), for telemetry. Call it
-    /// once every plugin has registered: before, a plugin's scheme reads
+    /// after every plugin has registered: until then, a plugin's scheme reads
     /// `other`.
     pub fn remote_cache_kinds(&self) -> Vec<String> {
         self.remote_caches.kind_labels()
@@ -1414,11 +1411,10 @@ impl Engine {
         self.plugin_files.local_paths()
     }
 
-    /// Seal the function registry: from here on every plugin's slot resolves
-    /// it, and registering another plugin is an error. Idempotent and cheap —
-    /// called at the top of every provider dispatch, by which point
-    /// registration has finished (registering needs `&mut self`, which a
-    /// shared engine no longer hands out).
+    /// Seal the function registry. After this, every plugin's slot resolves it,
+    /// and registering another plugin is an error. Idempotent and cheap: every
+    /// provider dispatch calls it first. Registration has finished by then,
+    /// because it needs `&mut self`, which a shared engine cannot give.
     pub(crate) fn seal_functions(&self) {
         self.function_slot.seal(&self.functions);
         // The driver schemas are sealed at the same point, built once: the
@@ -1456,9 +1452,9 @@ impl Engine {
         names
     }
 
-    /// The error for a target naming `driver`, which no plugin registered:
-    /// the nearest registered names as suggestions (D4), and, when `driver`
-    /// names a plugin, the drivers that plugin registered. Error path only.
+    /// The error for a target naming `driver`, which no plugin registered. It
+    /// suggests the nearest registered names and, when `driver` names a plugin,
+    /// lists the drivers that plugin registered. Error path only.
     pub(crate) fn driver_not_found(&self, driver: &str) -> anyhow::Error {
         let of_plugin = self
             .plugins
@@ -1489,8 +1485,8 @@ impl Engine {
 
     /// Every `(plugin name, function name, rendered signature)` exposed across
     /// all registered plugins, sorted by plugin, then function. The rendered
-    /// signature looks like `glob(pattern: string) -> list[string]`. Surfaced
-    /// via `heph inspect functions`.
+    /// signature looks like `glob(pattern: string) -> list[string]`. The command
+    /// `heph inspect functions` prints them.
     pub fn functions(&self) -> Vec<(String, String, String)> {
         self.function_registry()
             .iter()
@@ -1527,18 +1523,18 @@ impl Engine {
         &self.codegen_index
     }
 
-    /// The provenance-xattr probe every command of this engine reads an older
-    /// heph's stamp through (`codegen import`'s walk). [`RealXattr`] unless a
-    /// test replaced it (`set_xattr_probe`), so a test can count the probes
-    /// a command makes, the `status` / `why` hint's included (spec: Upgrade).
+    /// The provenance-xattr probe. Every command of this engine reads an older
+    /// heph's stamp through it (`codegen import`'s walk). [`RealXattr`] unless a
+    /// test replaced it (`set_xattr_probe`), so a test can count the probes a
+    /// command makes, also those for the hint of `status` and `why`.
     ///
     /// [`RealXattr`]: hwalk::codegen_index::import::RealXattr
     pub fn xattr_probe(&self) -> &Arc<dyn hwalk::codegen_index::import::XattrProbe> {
         &self.xattr_probe
     }
 
-    /// The codegen index's cross-process locks (J9): a command takes them
-    /// after resolving every def it needs, one at a time.
+    /// The codegen index's cross-process locks. A command takes them one at a
+    /// time, after it has resolved every def it needs.
     pub fn codegen_locks(&self) -> &crate::engine::codegen_lock::CodegenLocks {
         &self.codegen_locks
     }
@@ -1546,12 +1542,11 @@ impl Engine {
     /// The opening step of the codegen index: once per engine, at the start
     /// of the first request that can reach a reader (a provider call that may
     /// evaluate its source files, e.g. BUILD files; a target run; a
-    /// write-back). Opens this
-    /// checkout's db if it exists, on the blocking pool, under `rs`'s cancel
-    /// token; never creates, imports or walks. A newer, corrupt or unreadable
-    /// db fails the request, naming the file. A cancelled or failed step
-    /// leaves the cell unset, so the next request tries again. After the
-    /// first success this is one atomic load.
+    /// write-back). Opens this checkout's db if it exists, on the blocking pool,
+    /// under `rs`'s cancel token. It never creates, imports or walks. A newer,
+    /// corrupt or unreadable db fails the request, naming the file. A cancelled
+    /// or failed step leaves the cell unset, so the next request tries again.
+    /// After the first success this is one atomic load.
     pub async fn open_codegen_index(&self, rs: &RequestState) -> anyhow::Result<()> {
         if self.codegen_index_opened.initialized() {
             return Ok(());
@@ -1599,8 +1594,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Registers an always-on builtin plugin: `build` runs now, with the
-    /// [`PluginInit`] every plugin gets, and each part it returns is named after
+    /// Registers an always-on builtin plugin. `build` runs during this call, with
+    /// the [`PluginInit`] every plugin gets. Each part it returns is named after
     /// `name` (see [`component_name`]).
     pub fn register_plugin(
         &mut self,
@@ -1614,10 +1609,10 @@ impl Engine {
         self.insert_plugin(Claimant::builtin(name), source, parts)
     }
 
-    /// The one place a plugin's parts join the engine. `name` has passed
-    /// [`Self::check_plugin_name`]; every component name is resolved and
-    /// checked before anything is registered, so a refused plugin leaves no
-    /// part behind.
+    /// The one place that adds a plugin's parts to the engine. `name` has passed
+    /// [`Self::check_plugin_name`]. Every component name is resolved and checked
+    /// before anything is registered, so a refused plugin leaves no part
+    /// registered.
     pub(crate) fn insert_plugin(
         &mut self,
         by: Claimant<'_>,
@@ -1628,7 +1623,7 @@ impl Engine {
         self.insert_checked_plugin(by, source, parts)
     }
 
-    /// [`Self::insert_plugin`] past the name check: for the engine's own
+    /// [`Self::insert_plugin`] without the name check: for the engine's own
     /// component under a reserved name.
     fn insert_checked_plugin(
         &mut self,
@@ -1652,7 +1647,7 @@ impl Engine {
     }
 
     /// Every registered plugin with the full names of its components, sorted
-    /// by plugin name. Surfaced via `heph tool plugin list`.
+    /// by plugin name. `heph tool plugin list` prints them.
     pub fn plugins(&self) -> Vec<&PluginInfo> {
         let mut plugins: Vec<&PluginInfo> = self.plugins.values().collect();
         plugins.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1716,9 +1711,8 @@ impl Engine {
     ///
     /// Must be called once the engine is behind an `Arc`, because the resolver
     /// holds a `Weak` back to it. Both the CLI and the test harness do this
-    /// immediately after `Arc::new`; without it, a target naming a runner fails
-    /// with "no runner host is installed" rather than silently spawning
-    /// locally.
+    /// immediately after `Arc::new`. Without it, a target naming a runner fails
+    /// with "no runner host is installed"; it does not spawn locally.
     pub fn install_exec_runner_host(self: &Arc<Self>) {
         hexecrunner::install_host(Arc::new(
             crate::engine::execrunner_host::EngineRunnerHost::new(
@@ -1731,12 +1725,11 @@ impl Engine {
     /// Register an exec runner a plugin implements, as a peer of the builtins.
     ///
     /// Takes `&mut self` deliberately. Plugins are loaded while the engine is
-    /// still owned (`register_plugins` runs before `Arc::new`), so the registry
-    /// is still uniquely referenced and `Arc::get_mut` succeeds. Once the engine
-    /// is behind an `Arc` and the resolver holds a clone, the set of runners is
-    /// fixed for the process — which is the property the by-name dispatch wants:
-    /// no runner can appear after a target has already been told the name is
-    /// unknown.
+    /// still owned (`register_plugins` runs before `Arc::new`), so nothing else
+    /// references the registry and `Arc::get_mut` succeeds. Once the engine is
+    /// behind an `Arc` and the resolver holds a clone, the set of runners is
+    /// fixed for the process. The dispatch by name needs that: no runner can
+    /// appear after a target was told that the name is unknown.
     pub fn register_exec_runner(
         &mut self,
         runner: Arc<dyn hexecrunner::registry::ExecRunner>,
@@ -1753,17 +1746,17 @@ impl Engine {
             .register(runner)
     }
 
-    /// Register a build-event hook. Hooks are observers — fed every emitted
-    /// `BuildEvent` and never queried — so they need no name-uniqueness guard
-    /// (two CI summary hooks would just both run). Loaded from out-of-process
-    /// plugins (see `plugin_load`).
+    /// Register a build-event hook. A hook only observes: it gets every emitted
+    /// `BuildEvent` and is never queried. So hook names need not be unique: two
+    /// CI summary hooks both run. Loaded plugins contribute them (see
+    /// `plugin_load`).
     pub fn register_hook(&mut self, hook: Arc<dyn SDKHook>) -> anyhow::Result<()> {
         self.hooks.push(hook);
         Ok(())
     }
 
-    /// Snapshot of the registered hooks, cloned into a request's state so every
-    /// emitted event fans out to them. Empty unless a hook plugin is configured.
+    /// Snapshot of the registered hooks, cloned into a request's state so each
+    /// hook gets every emitted event. Empty unless a hook plugin is configured.
     pub fn hooks(&self) -> Vec<Arc<dyn SDKHook>> {
         self.hooks.clone()
     }
@@ -1785,15 +1778,16 @@ impl Engine {
         Ok(())
     }
 
-    /// Absolute directories every plugin that walks the tree must prune by exact
-    /// path: the engine-owned home (cache/sandboxes/locks — never packages) plus
-    /// the literal (non-glob) `fs.skip` entries, resolved relative to the root.
     /// Whether anonymous usage telemetry is enabled for this engine (config
     /// `telemetry.enabled`, default `true`).
     pub fn telemetry_enabled(&self) -> bool {
         self.cfg.telemetry_enabled
     }
 
+    /// Absolute directories every plugin that walks the tree must prune by exact
+    /// path: the engine-owned home (cache, sandboxes and locks, never packages)
+    /// plus the literal (non-glob) `fs.skip` entries, resolved relative to the
+    /// root.
     pub fn skip_dirs(&self) -> Vec<PathBuf> {
         skip_dirs(&self.cfg, &self.home)
     }
@@ -1809,10 +1803,12 @@ impl Engine {
     /// Whether a caller that goes to one package without a walk may probe
     /// `pkg`: a normalized package path (no leading `/`, no `.` or `..`, no
     /// empty segment) that `fs.skip` and the engine's own exclusions
-    /// ([`ignore`](Self::ignore)) leave in. It does not say a walk would list
-    /// `pkg`: a symlinked directory and a package only a provider's own `skip`
-    /// option excludes both pass, as they do for a `get`. Nor that `pkg`
-    /// exists: probing one that does not answers no states.
+    /// ([`ignore`](Self::ignore)) do not exclude.
+    ///
+    /// `true` does not mean that a walk would list `pkg`: a symlinked directory
+    /// passes, and so does a package that only a provider's own `skip` option
+    /// excludes, as they do for a `get`. It does not mean that `pkg` exists
+    /// either: probing one that does not exist answers no states.
     pub(crate) fn may_probe_package(&self, pkg: &PkgBuf) -> anyhow::Result<bool> {
         let path = pkg.as_str();
         if !join_rel_checked_pkg("", path).is_ok_and(|p| p == path) {
@@ -1826,7 +1822,7 @@ impl Engine {
     /// Instantiate one built-in plugin by name (a `plugins: - { builtin: <name> }`
     /// entry), running its registered factory with `options` and registering
     /// the parts it returns under `name`. Errors if `name` has no registered
-    /// factory. Factories are consumed — applying the same name twice errors.
+    /// factory. A factory is consumed, so applying the same name twice errors.
     pub fn apply_builtin(&mut self, name: &str, options: &Options) -> anyhow::Result<()> {
         let Some(factory) = self.plugin_factories.remove(name) else {
             if self.plugins.contains_key(name) {
@@ -1845,8 +1841,8 @@ impl Engine {
     }
 }
 
-/// What the BUILD-file LSP reads off the registry; [`crate::engine::lsp`]
-/// serves it.
+/// What the BUILD-file LSP reads from the registry, through
+/// [`crate::engine::lsp`].
 impl Engine {
     /// The driver schemas the plugins read (`PluginInit.drivers`), sealed on
     /// demand.
@@ -1872,9 +1868,9 @@ impl Engine {
 
     /// The `options:` a builtin plugin's config entry gives it; empty if absent.
     pub(crate) fn builtin_options(&self, name: &str) -> hplugin::config::Options {
-        // Built-in providers carry their options on the matching `builtin:` plugin
-        // entry. (cdylib-plugin providers self-describe and aren't keyed by name
-        // in config, so they fall through to defaults here.)
+        // A builtin provider has its options on the matching `builtin:` plugin
+        // entry. The config does not key a cdylib plugin's provider by name, so
+        // such a provider gets the defaults here.
         use crate::engine::config_yaml::PluginIdentifier;
         crate::engine::config_yaml::load_from_root(self.root())
             .ok()
@@ -1888,8 +1884,8 @@ impl Engine {
     }
 }
 
-/// The free `cpu` capacity in whole CPUs, for the diag gauges; all of it
-/// before the first admission has built the pool.
+/// The free `cpu` capacity in whole CPUs, for the diag gauges. Before the first
+/// admission has built the pool, the whole capacity is free.
 pub(crate) fn cpu_free_cpus(pools: &crate::engine::resource_pool::EnginePools) -> usize {
     let micros = pools
         .built()
@@ -1902,9 +1898,8 @@ pub(crate) fn cpu_free_cpus(pools: &crate::engine::resource_pool::EnginePools) -
 mod tests {
     use super::*;
 
-    /// D12: the cpu capacity is the engine's `parallelism` CPUs (not today's
-    /// `2 × parallelism` slots), read once beside `max_workers`; the engine's
-    /// own fan-outs keep `2 × parallelism`.
+    /// The cpu capacity is the engine's `parallelism` CPUs, like `max_workers`.
+    /// Only the engine's own fan-outs use `2 × parallelism`.
     #[test]
     fn cpu_capacity_defaults_to_the_engines_parallelism() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1941,7 +1936,7 @@ mod tests {
         let ignore = engine.home.join(".gitignore");
         assert_eq!(std::fs::read_to_string(&ignore).expect("read"), "*\n");
 
-        // A file the user wrote is left alone.
+        // A file the user wrote is not changed.
         std::fs::write(&ignore, "custom\n").expect("write");
         drop(engine);
         let engine = Engine::new(Config::for_tests(dir.path())).expect("engine");
@@ -1970,14 +1965,12 @@ mod tests {
         );
     }
 
-    // Names the dir after pid 1 (init/launchd): always alive, always owned by
-    // another user, so a non-root caller's `kill(1, 0)` always answers
-    // `EPERM`. That is precisely the case the old `kill(pid, 0) == 0` check
-    // got backwards — `EPERM` means the process exists and isn't ours, not
-    // that it's dead — and it is what let the sweep reclaim a live process's
-    // sandbox out from under it. The fix doesn't probe the pid at all: it
-    // probes whether `<dir>/lock` is held, which this test pins by holding it
-    // itself for the sweep's whole duration.
+    // Names the dir after pid 1 (init/launchd). It is always alive and owned by
+    // another user, so a non-root caller's `kill(1, 0)` always answers `EPERM`:
+    // the process exists and isn't ours. A sweep that takes `kill(pid, 0) != 0`
+    // for "dead" deletes the sandbox of a live process. The sweep must probe
+    // whether `<dir>/lock` is held, not the pid, so this test holds that lock for
+    // the whole sweep.
     #[test]
     fn sweep_preserves_a_dir_whose_lock_is_held() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -2002,9 +1995,9 @@ mod tests {
         let home = tempfile::tempdir().expect("tempdir");
         let dir = home.path().join("sandboxfuse2");
         std::fs::create_dir_all(&dir).expect("create sandboxfuse dir");
-        // A lock file can exist without being held (its owner exited without
-        // unlinking it, or it was never acquired): `try_lock` then drop
-        // leaves exactly that on disk.
+        // A lock file can exist without being held: its owner exited without
+        // unlinking it, or nobody acquired it. `try_lock` and then a drop leave
+        // the same state on disk.
         drop(
             FLock::new(dir.join("lock"))
                 .try_lock()
@@ -2163,10 +2156,10 @@ mod tests {
         }
 
         /// A driver option named like a target's metadata (`doc`, `params`,
-        /// `attach`, `endpoints`) would never reach the driver: the provider
-        /// carries those beside the spec (I1). Registering such a driver
-        /// fails, typed, naming the driver and the option, and registers
-        /// nothing (board r1 compatibility MAJOR).
+        /// `attach`, `endpoints`) would never reach the driver, because the
+        /// provider carries those beside the spec. So registering such a driver
+        /// fails with a typed error that names the driver and the option, and
+        /// registers nothing.
         #[tokio::test]
         async fn a_driver_option_named_like_target_metadata_is_refused() {
             for option in ["doc", "params", "attach", "endpoints"] {
@@ -2240,16 +2233,17 @@ mod tests {
                 "nothing half-registered"
             );
             assert!(!e.drivers_by_name.contains_key("twice"));
-            // Nor is the name taken: the plugin can be registered once fixed.
+            // The name is not taken either: the plugin can be registered once
+            // fixed.
             e.register_plugin("twice", |_| {
                 Ok(PluginParts::default().with_driver(Box::new(NamedDriver(""))))
             })
             .expect("name is still free");
         }
 
-        /// A driver name that is a plugin's lists the drivers the registry
-        /// holds for that plugin, and no other plugin's: not `archived`'s,
-        /// whose name starts like it, and none for a name no plugin has.
+        /// When the unknown driver name is a plugin's name, the error lists the
+        /// drivers of that plugin only. It does not list those of `archived`,
+        /// whose name starts the same, and lists none for a name no plugin has.
         #[tokio::test]
         async fn unknown_driver_lists_the_named_plugins_drivers() {
             let (_root, mut e) = engine();
@@ -2376,7 +2370,7 @@ mod tests {
                     )
                 );
             }
-            // The rule's edges are accepted.
+            // The shortest and least usual names that the rule allows.
             for name in ["_", "_x", "a1_b2"] {
                 e.register_plugin(name, |_| Ok(PluginParts::default()))
                     .unwrap_or_else(|err| panic!("{name}: {err:#}"));
@@ -2423,8 +2417,8 @@ mod tests {
         async fn builtin_bundle_registers_provider_drivers_and_functions() {
             let (_root, mut e) = engine();
             e.register_plugin_factory("bundle", |init, opts| {
-                // The factory sees the same init every plugin gets — its own
-                // name included — and its own YAML options.
+                // The factory gets the same init as every plugin, with its own
+                // name, and its own YAML options.
                 assert!(init.root.is_absolute());
                 assert_eq!(init.name, "bundle");
                 let local: String =
@@ -2538,7 +2532,7 @@ mod tests {
             );
         }
 
-        /// D6: the slot every plugin gets errs until the engine seals it, and
+        /// The slot every plugin gets errs until the engine seals it, and
         /// resolves the engine's registry after.
         #[tokio::test]
         async fn registry_read_before_seal_is_an_error() {
@@ -2597,9 +2591,9 @@ mod tests {
 
         /// A presentation's `helper`, wherever a signature or a driver schema
         /// holds it, is one shorthand and one helper dict per registered
-        /// presenter, each dict exactly that presenter's declared settings —
-        /// a plugin registered after the one whose functions hold it
-        /// included.
+        /// presenter. Each dict has exactly that presenter's declared settings.
+        /// This includes the presenter of a plugin registered after the one
+        /// whose functions hold the `helper`.
         #[tokio::test]
         async fn the_helper_type_has_one_member_per_presenter_with_exactly_its_fields() {
             use hcore::htvalue::signature::ParamType;
@@ -2704,10 +2698,10 @@ mod tests {
             );
         }
 
-        /// D6: once the registry is sealed, registering a plugin is an error
-        /// naming the plugin — never a function that silently misses the
-        /// namespace every evaluated source file (e.g. a BUILD file) already
-        /// sees.
+        /// Once the registry is sealed, registering a plugin is an error that
+        /// names the plugin. Without the error, its functions would be missing
+        /// from the namespace that every evaluated source file (e.g. a BUILD
+        /// file) already sees, and nothing would say so.
         #[tokio::test]
         async fn plugin_registered_after_seal_is_refused() {
             let (_root, mut e) = engine();
@@ -2723,8 +2717,8 @@ mod tests {
             assert!(e.function_registry().get("late", "f").is_none());
         }
 
-        /// I2: a function-bearing plugin may have no provider; the two never
-        /// shared a namespace by accident.
+        /// A plugin that has functions may have no provider: the functions belong
+        /// to the plugin.
         #[tokio::test]
         async fn auth_is_functions_and_a_driver_without_a_provider() {
             let (_root, e) = engine();

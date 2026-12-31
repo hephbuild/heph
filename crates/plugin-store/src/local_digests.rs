@@ -1,11 +1,10 @@
-//! Digests of `local` asset files, cached against each file's stat so an
-//! unchanged file is not re-read (D14).
+//! Caches the digests of `local` asset files. Each digest is stored with the
+//! file's stat, so an unchanged file is not read again.
 //!
-//! The stat is `(dev, inode, size, mtime_ns, ctime_ns)`: `mtime` alone
-//! misses an edit within one timestamp tick and a copy that preserves
-//! mtimes, and `ctime` cannot be set back. A digest from here never reaches
-//! a def hash or a persisted cache key; it is for display (`heph tool plugin
-//! list`).
+//! The stat is `(dev, inode, size, mtime_ns, ctime_ns)`. `mtime` alone misses
+//! an edit within one timestamp tick, and a copy that preserves mtimes. `ctime`
+//! cannot be set back. A digest from here never reaches a def hash or a
+//! persisted cache key. It is only for display (`heph tool plugin list`).
 //!
 //! One record per file, named by the sha256 of its absolute path:
 //!
@@ -38,7 +37,7 @@ pub struct LocalDigests {
     dir: PathBuf,
 }
 
-/// What the cached digest is valid for.
+/// The stat of the file for which a cached digest is valid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stamp {
     dev: u64,
@@ -70,8 +69,9 @@ impl LocalDigests {
         self.dir.join(name)
     }
 
-    /// The sha256 of the regular file at `path` (absolute), from the cache
-    /// when its stat is unchanged, else read and recorded.
+    /// The sha256 of the regular file at `path`, which must be absolute. It
+    /// comes from the cache if the file's stat is unchanged. Otherwise this
+    /// reads the file and records the digest.
     pub fn digest(&self, path: &Path) -> anyhow::Result<LocalDigest> {
         let before = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
         if !before.is_file() {
@@ -102,8 +102,8 @@ impl LocalDigests {
             hasher.update(chunk);
         }
         let sha256: [u8; 32] = hasher.finalize().into();
-        // Record only what was read from an unchanging file: an edit during
-        // the read would cache a digest of neither version.
+        // Record the digest only if the file did not change during the read.
+        // Otherwise the digest may match neither version of the file.
         let after = f
             .metadata()
             .with_context(|| format!("stat {}", path.display()))?;
@@ -138,8 +138,8 @@ impl LocalDigests {
         )
         .into_bytes();
         body.extend_from_slice(path.as_os_str().as_bytes());
-        // Written beside the record, then renamed over it: a reader sees a
-        // whole record or the old one.
+        // Write beside the record, then rename over it. A reader then sees the
+        // old record or the whole new one.
         let tmp = record.with_extension(format!("tmp{}", std::process::id()));
         let mut f =
             std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
@@ -149,7 +149,8 @@ impl LocalDigests {
         std::fs::rename(&tmp, record).with_context(|| format!("write {}", record.display()))
     }
 
-    /// Drop the records of files that no longer exist; how many went.
+    /// Removes the records of files that do not exist, and returns how many it
+    /// removed.
     pub fn gc(&self) -> anyhow::Result<usize> {
         let rd = match std::fs::read_dir(&self.dir) {
             Ok(rd) => rd,
@@ -218,17 +219,17 @@ mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
 
-    /// A second resolve of an unchanged `local` file does not re-read it; an
-    /// edit with the same size and a restored mtime, and a replacement by
-    /// another inode, each re-read it; gc drops entries of files that no
-    /// longer exist.
+    /// A second call for an unchanged `local` file does not read it again. An
+    /// edit with the same size and a restored mtime causes a new read, and so
+    /// does a replacement by another inode. `gc` removes the records of files
+    /// that do not exist.
     #[test]
     fn local_digest_cached_by_stat() {
         let tmp = hcore::fsutil::tempdir().unwrap();
         let cache = LocalDigests::new(tmp.path().join("digests"));
         let file = tmp.path().join("lib.star");
         std::fs::write(&file, b"def f(): pass\n").unwrap();
-        // An mtime in the past, so restoring it is a real rewind.
+        // Use an mtime in the past, so that restoring it really sets it back.
         let past = SystemTime::now() - Duration::from_secs(3600);
         std::fs::File::options()
             .write(true)
@@ -252,7 +253,8 @@ mod tests {
             }
         );
 
-        // Same size, mtime put back: only ctime tells.
+        // The size is the same and the mtime is set back, so only the ctime
+        // shows the edit.
         std::fs::write(&file, b"def g(): pass\n").unwrap();
         let f = std::fs::File::options().write(true).open(&file).unwrap();
         f.set_modified(past).unwrap();
@@ -265,7 +267,7 @@ mod tests {
         assert_ne!(edited.sha256, first.sha256);
         assert!(!cache.digest(&file).unwrap().recomputed);
 
-        // Another inode in its place, same bytes.
+        // Replace the file by another inode with the same bytes.
         let other = tmp.path().join("other");
         std::fs::write(&other, b"def g(): pass\n").unwrap();
         std::fs::rename(&other, &file).unwrap();

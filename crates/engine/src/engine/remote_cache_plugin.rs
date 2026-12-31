@@ -1,11 +1,11 @@
-//! A remote cache served by a plugin's backend (D16): the
-//! [`CacheBackend`] core's cache code drives, over the backend a registered
+//! A remote cache served by a plugin's backend: the [`CacheBackend`] that core's
+//! cache code drives, over the backend that a registered
 //! [`CacheBackendFactory`](hplugin::cache_backend::CacheBackendFactory) opens.
 //!
-//! Construction stays synchronous and makes no call into the plugin: the
-//! backend is opened on the cache's first operation, inside that operation's
-//! own request budget and timeout. An open that fails is retried by the next
-//! operation; the cache's breaker counts each failure as any other.
+//! Construction is synchronous and makes no call into the plugin. The cache's
+//! first operation opens the backend, inside that operation's own request
+//! budget and timeout. When an open fails, the next operation tries again. The
+//! cache's breaker counts such a failure like any other.
 
 use super::cache_backend_registry::RegisteredBackend;
 use super::cache_credential::CacheCredentialCell;
@@ -21,8 +21,8 @@ pub(crate) struct PluginCacheBackend {
     req: OpenRequest,
     ctx: Arc<dyn BackendContext>,
     opened: tokio::sync::OnceCell<Arc<dyn CacheBackend>>,
-    /// Filled from the open's answer: the command that renews what the
-    /// backend signs with, shared with the cache's [`ConfiguredCache`].
+    /// The command that renews what the backend signs with, taken from the
+    /// open's answer and shared with the cache's [`ConfiguredCache`].
     ///
     /// [`ConfiguredCache`]: super::remote_cache
     remedy: Arc<OnceLock<String>>,
@@ -95,8 +95,8 @@ impl CacheBackend for PluginCacheBackend {
     }
 }
 
-/// What a plugin backend asks of the host: the cache credential's current
-/// material, read, and refreshed in place, through the cache's cell.
+/// What a plugin backend asks of the host: the current material of the cache's
+/// credential. The cache's cell reads it, and refreshes it in place.
 struct CellContext(Option<Arc<CacheCredentialCell>>);
 
 #[async_trait::async_trait]
@@ -106,8 +106,9 @@ impl BackendContext for CellContext {
             anyhow::bail!("this cache names no credential");
         };
         // Already checked against the kinds the backend declared it accepts.
-        // A skip crosses typed: its own type does not survive the seam, and
-        // the backend hands the kind back on the op's failure (D33).
+        // A skip is sent as a `BackendFailure`, because its own Rust type does
+        // not cross the plugin protocol. The backend returns the kind of that
+        // failure when the operation fails.
         let material = cell
             .material_for_op()
             .await

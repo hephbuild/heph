@@ -70,8 +70,8 @@ mod tests {
         Rename::from_spec_value(&v)
     }
 
-    /// A `rename` decides *which* emitted path goes where — a selector, not a
-    /// value — so it may never carry a deferred reference.
+    /// A `rename` decides *which* emitted path goes where. It is a selector and
+    /// not a value, so it may never carry a deferred reference.
     #[test]
     fn a_deferred_reference_is_refused_in_either_form() {
         let reference = Value::String("${read://a:b}".into());

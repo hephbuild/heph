@@ -85,9 +85,9 @@ pub fn full_def() -> Json {
     })
 }
 
-/// [`full_def`] with inputs as heph's own drivers write them: each of its kinds has the flags and the
-/// annotations of that kind, one is staged in each way, and none is a link, which nothing makes
-/// outside this fixture and which the interface does not have.
+/// [`full_def`] with inputs as heph's own drivers write them. Each kind of input has the flags and the
+/// annotations of that kind, and each way to stage an input is there once. No input is a link: only
+/// this fixture makes links, and the interface does not have them.
 pub fn full_def_of_heph() -> Json {
     let origins = [
         ("Unspecified", false, false, json!({})),
@@ -105,7 +105,7 @@ pub fn full_def_of_heph() -> Json {
     let mut inputs: Vec<Json> = origins
         .iter()
         .map(|(origin, hashed, runtime, notes)| {
-            // An output that is named, by no name: the group without one.
+            // The empty name selects the output group that has no name.
             let output = (*origin == "Deps").then_some("");
             json!({"ref": {"ref": "//p:dep", "output": output}, "mode": "Standard", "origin": origin,
                    "origin_id": origin, "hashed": hashed, "runtime": runtime, "annotations": notes})
@@ -120,8 +120,8 @@ pub fn full_def_of_heph() -> Json {
     with(&full_def(), &json!({"inputs": inputs}))
 }
 
-/// What every kind of dependency passes on, but for a link and a variable that is appended to:
-/// neither is made outside this fixture, nor does the interface have it.
+/// What every kind of dependency passes on, without a link and without a variable that is appended to.
+/// Only this fixture makes those two, and the interface does not have them.
 fn full_sandbox_of_heph() -> Json {
     json!({
         "tools": [{"ref": {"ref": "//p:tool", "output": "o", "filters": ["f"]}, "group": "g",
@@ -146,7 +146,7 @@ pub fn def(addr: &str, more: &Json) -> Json {
     with(&bare, more)
 }
 
-/// A def with each optional part there, and nothing in it.
+/// A def in which each optional part is present but empty.
 fn empty_def() -> Json {
     json!({
         "addr": "//p:empty", "raw_def": {}, "hash": "",
@@ -158,20 +158,20 @@ fn empty_def() -> Json {
     })
 }
 
-/// The defs whose entrypoint runs where no other def's here does.
+/// Defs whose entrypoint has a `workdir` that no other def in this file has.
 pub fn elsewhere() -> [(&'static str, Json); 2] {
     [("//p:sandbox", "Sandbox"), ("//p:tree_root", "TreeRoot")]
         .map(|(addr, dir)| (addr, def(addr, &json!({"entrypoint": {"workdir": dir}}))))
 }
 
-/// An input with the name its target gave the dependency.
+/// A def with an input that has the name its target gave the dependency.
 fn named_dep() -> Json {
     let input = json!({"ref": {"ref": "//p:dep"}, "mode": "Standard", "origin": "Deps",
                        "origin_id": "i", "dep_name": "d"});
     def("//p:named", &json!({"inputs": [input]}))
 }
 
-/// An input whose `origin_id` is empty.
+/// A def with an input whose `origin_id` is empty.
 fn no_origin_id() -> Json {
     let input = json!({"ref": {"ref": "//p:dep"}, "mode": "Standard", "origin": "Deps"});
     def("//p:unnamed", &json!({"inputs": [input]}))
@@ -275,7 +275,7 @@ pub async fn drivers(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// The target of [`drivers`] with everything that one of heph's own has.
+/// The target of [`drivers`], with everything that a target of heph's own drivers can have.
 pub async fn drivers_full(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("drivers_full")?;
     let parse_it = json!({"//p:t@a=1": [{"reply": full_def_of_heph()}]});
@@ -294,7 +294,7 @@ pub async fn drivers_full(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// `def` once `d` has applied to it what `sandbox` says its dependencies hand it.
+/// `def` after `d` has applied `sandbox` to it, which is what its dependencies pass on.
 pub async fn apply(d: &dyn ManagedDriver, def: &Json, sandbox: &Json) -> anyhow::Result<Json> {
     let req = ApplyTransitiveRequest {
         request_id: "r".to_owned(),
@@ -307,12 +307,12 @@ pub async fn apply(d: &dyn ManagedDriver, def: &Json, sandbox: &Json) -> anyhow:
     Ok(r.target_def.to_plain())
 }
 
-/// What a target's dependencies hand it, applied to its def.
+/// What a target's dependencies pass on, applied to its def.
 pub async fn transitive(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("transitive")?;
     let script = json!({"drivers": {"d": {"apply_transitive": with(
         &failures(),
-        // No reply: the plugin gives back the def as it reached it.
+        // A target without a reply gets its def back as the plugin received it.
         &json!({"//p:bare": [{"reply": empty_def()}]}),
     )}}});
     let loaded = s.load(link, &script, json!({}))?;
@@ -342,8 +342,8 @@ pub async fn transitive(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// The first of [`transitive`], with everything that a target of heph's own has. The plugin gives it
-/// back as it reached it.
+/// The first call of [`transitive`], with everything that a target of heph's own drivers can have.
+/// The plugin gives the def back as it received it.
 pub async fn transitive_full(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("transitive_full")?;
     let loaded = s.load(link, &json!({"drivers": {"d": {}}}), json!({}))?;

@@ -1,9 +1,9 @@
 //! The calls of a presenter: what heph asks it and what it answers.
 //!
 //! What a presenter does not read is left out of its request, and only its
-//! declaration says what it reads. So whoever sends such a request passes the
-//! declaration, and whoever receives one gets heph's empty value for it: a
-//! presenter knows its own declaration.
+//! declaration says what it reads. So the sender of such a request passes the
+//! declaration. The receiver gets heph's empty value for what was left out, and
+//! knows why, because the declaration is its own.
 
 use super::super::addr::{addr_from_pb, addr_to_pb};
 use super::super::runner::{loopback_from_pb, loopback_to_pb};
@@ -157,11 +157,13 @@ pub fn check_reply_from_pb(r: pb::CheckReply) -> anyhow::Result<Vec<Claim>> {
 
 // ---- present ----
 
-/// What a presentation is made from. heph's own type for it,
-/// [`PresentRequest`], has the values of the references by the address of
-/// each, which a plugin can't look up: only heph reads what a reference
-/// names. And it leaves the names of the credential's own executables to be
-/// made by the presenter.
+/// What a presentation is made from. heph's own type for it is
+/// [`PresentRequest`], which differs in two ways:
+///
+/// - It has the values of the references by the address of each. A plugin can't
+///   look them up, because only heph reads what a reference names.
+/// - It leaves it to the presenter to make the names of the credential's own
+///   executables.
 ///
 /// It has no `Debug`: the templates' values may be secrets.
 pub struct Present {
@@ -224,9 +226,9 @@ impl ResolvedPart {
 impl ResolvedTemplate {
     /// `text`, a run's option with references, as heph resolved it to `value`.
     ///
-    /// Refused if `value` isn't made of `text`'s own parts, as one of which
-    /// heph knows only the whole: a plugin would take a value for a part of
-    /// the option that the author wrote.
+    /// Refused if `value` isn't made of `text`'s own parts. That is so for a
+    /// value of which heph knows only the whole. A plugin would take such a
+    /// value for a part of the option that the author wrote.
     pub fn of(text: &str, value: &Substituted) -> anyhow::Result<Self> {
         let parts: Vec<ResolvedPart> = value
             .parts()
@@ -365,9 +367,8 @@ impl Present {
     }
 }
 
-/// `t` with the values that heph has by the full address of each producer. A
-/// reference has no other form of an address: heph splits none that is
-/// relative.
+/// `t` with the values that heph has by the full address of each producer. Every
+/// reference has a full address, because heph splits no relative one.
 fn resolve(t: &Template, deferred: &BTreeMap<String, String>) -> anyhow::Result<ResolvedTemplate> {
     let parts = t.parts().iter().map(|p| {
         let r = match p {
@@ -512,8 +513,8 @@ pub(in crate::convert) fn resolved_template_to_pb(t: ResolvedTemplate) -> pb::Re
     }
 }
 
-/// The parts are taken as they came: that they are those of the template is
-/// for whoever has both.
+/// The parts are taken as they came. Only a caller that also has the template can
+/// check that they are its parts.
 pub(in crate::convert) fn resolved_template_from_pb(
     t: pb::ResolvedTemplate,
 ) -> anyhow::Result<ResolvedTemplate> {
@@ -598,8 +599,8 @@ fn listener_handle_from_pb(l: pb::ListenerHandle) -> anyhow::Result<ListenerHand
 }
 
 /// `credential_shims` is [`Present::credential_shims`] of the call this
-/// answers. heph's type has the names of the executables, the message those
-/// the presenter declared.
+/// answers. heph's type has the names of the executables. The message has the
+/// names that the presenter declared.
 pub fn present_reply_to_pb(
     r: Rendered,
     credential_shims: &BTreeMap<String, String>,
@@ -766,8 +767,8 @@ pub fn merge_reply_from_pb(m: pb::MergeReply) -> Merged {
 
 // ---- respond ----
 
-/// `v`, unless `decl` says that the presenter does not read it: then heph
-/// never read it either, and has it empty.
+/// `v`, or `None` if the presenter does not read it. heph does not read it then
+/// either, so it must be empty.
 fn if_read<T>(v: T, reads: bool, is_empty: bool, what: &str) -> anyhow::Result<Option<T>> {
     match reads {
         true => Ok(Some(v)),

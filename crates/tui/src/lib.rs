@@ -1,6 +1,7 @@
-//! Terminal UI: progress rendering (interactive ratatui + CI line modes), log
-//! sink, and the paused-prompt machinery. Depends only on heph-core (events,
-//! shutdown trigger); the bin drives it. Isolates the ratatui/crossterm surface.
+//! Terminal UI: progress rendering (interactive ratatui and CI line modes), the
+//! log sink, and pausing the TUI for a prompt. The binary drives it. It does
+//! not depend on the engine: build events and the shutdown trigger come from
+//! the `core` crate. It keeps the use of ratatui and crossterm in one crate.
 #![cfg_attr(
     test,
     expect(

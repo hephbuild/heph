@@ -2,7 +2,7 @@
 //!
 //! A plugin is a `cdylib` that depends on this crate and on no other of heph's.
 //! [`export!`] makes the library one that heph loads, and [`Plugin`] is what it
-//! has. An author implements one trait for each thing in it:
+//! contains. An author implements one trait for each component in it:
 //!
 //! | What | Trait | Added with |
 //! |---|---|---|
@@ -16,8 +16,8 @@
 //! | hears of a build | [`Hook`](hook::Hook) | [`Plugin::hook`] |
 //! | runs other plugins | [`Adapter`](host::Adapter) | [`Plugin::adapter`] |
 //!
-//! For now only a plugin in heph's own tree can have a hook: the SDK doesn't
-//! name the events yet, because a new field in one would break an author's code.
+//! Only a plugin in heph's own tree can have a hook. The SDK does not export the
+//! types of the events, because a new field in one would break an author's code.
 //!
 //! `docs/PLUGINS.md`, "Authoring a native plugin", goes from an empty directory
 //! to a loaded plugin.
@@ -26,11 +26,11 @@
 //! promise: a new major version of this SDK may change what is here, and an author
 //! who chooses to upgrade may have to edit code.
 
-// The contract that an author writes against, and all that its signatures name: a plugin depends on
-// this crate and on no other of heph's.
+// This crate exports the traits that an author implements, and every type that their signatures name,
+// because a plugin depends on no other crate of heph's.
 //
-// Only a new major version takes a name away, so what only heph needs stays out. A name can be added
-// at any time, and what is named here can grow (`tests/root/author_types_gate.rs`).
+// Only a new major version may remove a name, so do not export what only heph needs. A name can be
+// added at any time, and an exported type can grow (`tests/root/author_types_gate.rs`).
 
 /// What a remote cache is.
 pub mod cache_backend {
@@ -54,7 +54,7 @@ pub mod host {
 pub mod relay {
     pub use crate::serve::relay::{encode_error, pass_guest_on, pass_heph_on};
     pub use host_api::{GuestEnd, HephEnd, Relay, RelayInfo};
-    // What the two ends are made of: an `Object` is served, a `Remote` is called.
+    // The types of the two ends: an `Object` is served, a `Remote` is called.
     pub use plugin_abi::link::{
         Cancel, Failure, Message, Object, Outcome, Payload, Peer, Ref, Refs, Refusal, Remote,
         ReplyFuture, Request, Start, Started,
@@ -66,7 +66,7 @@ pub mod config {
     pub use hplugin::config::{Options, decode_opt, deny_unknown};
 }
 
-/// What hears of a build.
+/// Hooks, which get the events of a build.
 pub mod hook {
     pub use hplugin::hook::Hook;
 }
@@ -117,7 +117,7 @@ pub mod credential {
     }
 }
 
-/// What a [`ManagedDriver`](crate::ManagedDriver) is asked and answers.
+/// The requests that a [`ManagedDriver`](crate::ManagedDriver) gets, and its answers.
 pub mod driver {
     pub use hplugin::driver::{
         Allotment, ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse,
@@ -127,7 +127,7 @@ pub mod driver {
         ScratchMount, Signal, SourceMap, TargetAddr, Timeout,
     };
 
-    /// What a target is, as its driver's `parse` answers it.
+    /// The definition of a target, which its driver's `parse` returns.
     pub mod targetdef {
         pub use hplugin::driver::input_facts::{READ_ONLY_ANNOTATION, STAGE_PER_FILE_ANNOTATION};
         pub use hplugin::driver::targetdef::{
@@ -135,18 +135,18 @@ pub mod driver {
             Output, SOURCE_MAP_ANNOTATION, TOOL_HINT_ANNOTATION, TargetDef, Workdir,
         };
 
-        /// Where an output lies.
+        /// The paths of an output.
         pub mod path {
             pub use hplugin::driver::targetdef::path::{CodegenMode, Content, Path};
         }
     }
 
-    /// What a run gets of the targets that it needs.
+    /// The artifacts that a run gets from the targets that it needs.
     pub mod inputartifact {
         pub use hplugin::driver::inputartifact::{InputArtifact, Type};
     }
 
-    /// What a run answers beside its declared outputs.
+    /// The artifacts that a run returns in addition to its declared outputs.
     pub mod outputartifact {
         pub use hplugin::driver::outputartifact::{
             Content, ContentFile, ContentPath, ContentRaw, OutputArtifact, Type,
@@ -159,7 +159,7 @@ pub mod driver {
     }
 }
 
-/// What a target's run made, as a provider gets it.
+/// The result of a target's run, as a provider gets it.
 pub mod eresult {
     pub use hplugin::eresult::{ArtifactMeta, EResult, MetaKind};
 }
@@ -198,7 +198,7 @@ pub use hdriver_support::driver_managed::{
     InputList, ManagedDriver, ManagedRunInput, ManagedRunRequest, ManagedRunResponse,
 };
 
-/// How each call is told that nobody waits for it any more.
+/// The token that tells a call to stop, because nobody waits for its answer.
 pub use hcore::hasync::Cancellable;
 
 /// Targets' addresses, and what selects targets.
@@ -221,24 +221,28 @@ pub mod exec_runner {
     pub use hexecrunner::registry::{ExecRunner, HostRoute, RunnerCtx};
 }
 
-/// Of other people's crates, what the signatures of an author's traits name, in the versions that they
-/// mean. `async_trait` goes on an `impl` of a trait here that has `async` methods.
+/// The third-party crates that the signatures of an author's traits name, in the versions that these
+/// signatures use. Put `async_trait` on an `impl` of a trait from here that has `async` methods.
 ///
-/// On purpose, and no more than these (`tests/root/author_types_gate.rs`): each keeps its major version
-/// here for as long as this crate keeps its own, whatever heph itself moves to.
+/// Export no others (`tests/root/author_types_gate.rs`). Each keeps its major version here for as long
+/// as this crate keeps its own, even if heph itself upgrades.
 pub use {anyhow, async_trait::async_trait, futures::future::BoxFuture, serde_json};
 
-/// Running a program in the caller's terminal, for a driver that honours
-/// `RunStdio::Inherit` (an entrypoint's run). The same spawn exec uses:
-/// inherited fds 0–2, the caller's dispositions, signal mask and open-file
-/// limit restored (they travel on the run's `Foreground`: pass them on with
-/// [`with_foreground`](foreground::ForegroundCommand::with_foreground), not
-/// field by field), the pid tracked with the host's supervisor, and the run's
-/// signals relayed by [`ForegroundChild::wait`](foreground::ForegroundChild::wait)
-/// without ever signalling a reaped pid. The wait also tells the host the tool
-/// has exited the moment it reaps it, so a signal heph receives from then on no
-/// longer reads as cancelling the tool. `with_foreground` carries that hook too;
-/// there is nothing else to call.
+/// Running a program in the caller's terminal, for a driver that supports
+/// `RunStdio::Inherit` (an entrypoint's run). The exec driver uses the same
+/// spawn:
+///
+/// - The program inherits fds 0–2.
+/// - It gets the caller's signal dispositions, signal mask and open-file limit.
+///   They are in the run's `Foreground`. Pass them on with
+///   [`with_foreground`](foreground::ForegroundCommand::with_foreground), not
+///   field by field.
+/// - The host's supervisor tracks its pid.
+/// - [`ForegroundChild::wait`](foreground::ForegroundChild::wait) relays the
+///   run's signals to it, and never signals a reaped pid.
+/// - The wait tells the host that the tool has exited as soon as it reaps it.
+///   heph then does not take a later signal as a cancel of the tool.
+///   `with_foreground` passes that hook on too, so there is nothing else to call.
 ///
 /// ```ignore
 /// let RunStdio::Inherit(fg) = std::mem::take(&mut req.options.stdio) else { … };
@@ -248,17 +252,17 @@ pub use {anyhow, async_trait::async_trait, futures::future::BoxFuture, serde_jso
 /// ```
 ///
 /// A driver that declares [`Entrypoint::with_pty`](driver::targetdef::Entrypoint::with_pty)
-/// also gets `RunStdio::Pty` on a default run: the same spawn with
+/// gets `RunStdio::Pty` on a default run. Use the same spawn with
 /// [`with_slave`](foreground::ForegroundCommand::with_slave), and
 /// [`wait_pty`](foreground::ForegroundChild::wait_pty) in place of `wait`. Without
-/// that bit the run stays `Inherit`.
+/// that declaration the run stays `Inherit`.
 pub mod foreground {
     pub use hexecrunner::foreground::{ForegroundChild, ForegroundCommand, spawn_foreground};
     pub use hexecrunner::{PathPolicy, RunnerRef, SpawnedAs};
 }
 
 /// A plugin's own files: their target addresses and in-process reads, and
-/// what a native plugin owes the cache for them (I7, I22).
+/// what a native plugin must do for the cache when it uses them.
 pub mod files;
 pub use files::{FileDigest, PluginTree, VerifiedFile, plugin_file, plugin_file_in, plugin_name};
 
@@ -268,7 +272,7 @@ mod log_filter;
 mod seam_panic;
 mod serve;
 
-/// What a library exports with [`export!`]: the plugin, and what heph gives it as it is made.
+/// What a library exports with [`export!`]: the plugin, and what heph gives to the code that builds it.
 pub use serve::{Assets, CreateCx, Has, Need, Plugin, PluginDef, WalkIgnore, heph, source_map};
 
 /// For [`export!`] and heph's own tests.

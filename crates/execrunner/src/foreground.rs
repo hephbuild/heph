@@ -1,38 +1,39 @@
 //! Running a program in the caller's terminal, the way `system(3)` does.
 //!
-//! The one kind of spawn in heph that is *not* captured: the program inherits
-//! heph's stdin, stdout and stderr (no pipe, no tee, no new session), runs in
-//! the cwd and with the env it is handed, and its exit status is reported as a
-//! structured [`Exit`]. A driver reaches it through [`spawn_foreground`] when a
-//! run asks for `RunStdio::Inherit` or `RunStdio::Pty`; exec's arm is the first caller,
-//! and the plugin SDK re-exports this module so a third-party driver gets the
-//! same terminal and signal behaviour.
+//! This is the only kind of spawn in heph that is *not* captured. The program
+//! inherits heph's stdin, stdout and stderr: no pipe, no tee, no new session. It
+//! runs in the cwd and with the env it is handed, and its exit status is reported
+//! as a structured [`Exit`].
 //!
-//! # A temporary process model (interim; the tool-shims spec's D2 replaces it)
+//! A driver calls [`spawn_foreground`] when a run asks for `RunStdio::Inherit` or
+//! `RunStdio::Pty`. The plugin SDK re-exports this module, so a third-party driver
+//! gets the same terminal and signal behaviour as the exec driver.
+//!
+//! Every subprocess heph spawns goes through this crate. This module is the part
+//! for the ones that run in the foreground.
+//!
+//! # The shared process group
 //!
 //! The child stays in heph's process group, exactly as under `system(3)`, so
 //! terminal-generated signals (Ctrl-C, Ctrl-\, Ctrl-Z, the SIGHUP when the
 //! terminal closes) reach it straight from the kernel. A signal addressed to
-//! heph's *pid* alone does not, so the caller hands [`ForegroundChild::wait`] a
-//! channel of signals to relay, and the wait delivers each with
-//! `kill(child.id(), signo)`, skipping the ones the terminal already delivered
-//! to the shared group ([`should_relay`]).
+//! heph's *pid* alone does not. For those, the caller hands
+//! [`ForegroundChild::wait`] a channel of signals to relay. The wait delivers each
+//! with `kill(child.id(), signo)`, and skips the ones the terminal already
+//! delivered to the shared group ([`should_relay`]).
 //!
-//! Every place that depends on the shared group says so with a `D2:` comment
-//! naming what changes when the tool moves to a group of its own.
-//!
-//! Every subprocess goes through this crate; this is where that holds for the
-//! ones heph runs in the foreground.
+//! This process model is temporary: the plan is to give the tool a group of its
+//! own. Every place that depends on the shared group has a comment that starts
+//! with `Shared group:` and says what changes then.
 //!
 //! # On a PTY the host owns
 //!
 //! A command given a slave ([`ForegroundCommand::with_slave`]) runs in a session
-//! of its own with that slave as its fds 0–2 and controlling terminal. The
-//! kernel's terminal signals come from the PTY then, so none of the shared-group
-//! limits above apply: every relayed signal goes to the tool's group with
-//! `killpg`, exactly once, and [`ForegroundChild::wait_pty`] reports the tool's
-//! stops, since nobody else can wake a tool that stopped itself in an orphaned
-//! group.
+//! of its own, with that slave as its fds 0–2 and its controlling terminal. The
+//! kernel's terminal signals come from the PTY then, so the limits of the shared
+//! group do not apply. Every relayed signal goes to the tool's group with
+//! `killpg`, exactly once. [`ForegroundChild::wait_pty`] reports the tool's stops,
+//! because nothing else can wake a tool that stopped itself in an orphaned group.
 
 use crate::{PathPolicy, RunnerRef, SpawnedAs};
 use hcore::hasync::Cancellable;
@@ -83,13 +84,15 @@ pub struct ForegroundCommand {
     /// Run on this PTY slave rather than heph's fds. [`spawn_foreground`]
     /// consumes it, closing heph's copy before it returns, however it returns.
     pub slave: Option<OwnedFd>,
-    /// Fired by [`ForegroundChild::wait`] right after it reaps the child,
-    /// unless the run's token was cancelled by then: the host's mark that the
-    /// tool has exited. Captured from the run's `Foreground` by
-    /// [`with_foreground`](Self::with_foreground). A driver that still reads
-    /// its token after the wait takes the hook out of the `Foreground` before
-    /// that call and fires it itself once its outcome is settled (exec does),
-    /// so a late signal cannot turn that outcome into a cancel.
+    /// Tells the host that the tool has exited. [`ForegroundChild::wait`] fires
+    /// it right after it reaps the child, unless the run's token was cancelled
+    /// by then. [`with_foreground`](Self::with_foreground) takes it from the
+    /// run's `Foreground`.
+    ///
+    /// A driver that still reads its token after the wait, as exec does, takes
+    /// the hook out of the `Foreground` before that call. It then fires the hook
+    /// itself once its outcome is settled, so a late signal cannot turn that
+    /// outcome into a cancel.
     pub on_exit: Option<ToolExited>,
 }
 
@@ -119,11 +122,10 @@ impl ForegroundCommand {
         self
     }
 
-    /// Everything of the caller's the run carries — dispositions, open-file
-    /// limit, signal mask, the exit hook — in one call:
-    /// `.with_foreground(&fg)` with the run's `Foreground`. The way a driver
-    /// should set them, so a field added later is not one it forgets to pass
-    /// on.
+    /// Set everything of the caller's that the run carries in one call,
+    /// `.with_foreground(&fg)` with the run's `Foreground`: dispositions,
+    /// open-file limit, signal mask and the exit hook. A driver should set them
+    /// this way, so that it also passes on a field added later.
     pub fn with_foreground(self, fg: &impl hcore::process::CallerState) -> Self {
         self.with_dispositions(fg.dispositions().to_vec())
             .with_nofile(fg.nofile())
@@ -155,18 +157,19 @@ impl ForegroundCommand {
 
 /// Signals reset to `SIG_DFL` in every foreground child before
 /// [`ForegroundCommand::dispositions`] apply. heph ignores SIGTTOU/SIGTTIN for
-/// its whole life, and an ignored disposition survives `exec`; SIGINT/SIGQUIT
-/// are listed so a handler-less ignore in heph can never leak either. A
-/// recorded `Ignore` for any of them (a `nohup`'d SIGINT) is re-applied after.
-// D2: with the tool in its own group and the terminal handed over with
-// `tcsetpgrp`, recheck SIGTTOU/SIGTTIN against the job-control setup.
+/// its whole life, and an ignored disposition survives `exec`. SIGINT/SIGQUIT
+/// are listed so that an ignore of them in heph cannot reach the child either.
+/// A recorded `Ignore` for any of them (a `nohup`'d SIGINT) is applied again
+/// after.
+// Shared group: with the tool in its own group and the terminal handed over
+// with `tcsetpgrp`, recheck SIGTTOU/SIGTTIN against the job-control setup.
 const RESET_TO_DEFAULT: [libc::c_int; 4] =
     [libc::SIGINT, libc::SIGQUIT, libc::SIGTTOU, libc::SIGTTIN];
 
 /// The `rlimit` to set in the child, computed in the parent so `pre_exec` only
-/// makes the syscall: `recorded` is the soft limit the caller gave heph (the
-/// host records it at the top of `main` and sends it with the run, R8), not
-/// the one heph raised. `None` when none was sent or nothing would change.
+/// makes the syscall. `recorded` is the soft limit the caller gave heph, not the
+/// one heph raised: the host records it at the top of `main` and sends it with
+/// the run. `None` when none was sent or nothing would change.
 fn nofile_to_restore(recorded: Option<u64>) -> Option<libc::rlimit> {
     let recorded: libc::rlim_t = recorded?;
     let mut now = libc::rlimit {
@@ -187,34 +190,36 @@ fn nofile_to_restore(recorded: Option<u64>) -> Option<libc::rlimit> {
 /// Spawn `cmd` in the caller's terminal under `runner`, composing `PATH` by
 /// `path` exactly as a captured spawn would (`prefix ++ env's PATH ++ suffix`).
 ///
-/// Two error channels, as [`crate::spawn_io_with_path`]: resolving the runner
-/// is an `anyhow` error, and the `execve` (or `chdir`) failing stays a typed
-/// [`std::io::Error`] so the caller can branch on `NotFound` or `E2BIG` and
-/// name what it configured.
+/// There are two error channels, as in [`crate::spawn_io_with_path`]. A failure to
+/// resolve the runner is an `anyhow` error. A failure of the `execve` (or `chdir`)
+/// stays a typed [`std::io::Error`], so the caller can branch on `NotFound` or
+/// `E2BIG` and name what it configured.
 ///
 /// The child inherits fds 0–2 as heph has them (a closed one stays closed),
 /// does not `setsid`, and stays in heph's process group. In the child, before
 /// exec, it resets [`RESET_TO_DEFAULT`] to `SIG_DFL`, applies `cmd`'s
 /// dispositions, installs its signal mask and sets its `RLIMIT_NOFILE` soft
-/// limit — the caller's, as the host recorded them
-/// ([`hcore::process::record_inherited`]) and sent them with the run. A cancel
-/// seen after the runner's prepare spawns nothing. The pid is tracked with the process
-/// supervisor (by pid, not pgid: the child leads no group), so a SIGKILLed heph
-/// does not orphan it.
+/// limit. Those are the caller's: the host recorded them
+/// ([`hcore::process::record_inherited`]) and sent them with the run.
+///
+/// A cancel seen after the runner's prepare spawns nothing. The process
+/// supervisor tracks the pid, so a SIGKILLed heph does not orphan the child. It
+/// tracks the pid and not a pgid, because the child leads no group.
 ///
 /// With a slave ([`ForegroundCommand::with_slave`]) the child's fds 0–2 are that
-/// slave instead, it `setsid`s and takes the slave as its controlling terminal,
-/// and it is tracked by the group it now leads. Everything else above holds. A
-/// failure of those two calls surfaces as the spawn's own error.
+/// slave instead. The child calls `setsid`, takes the slave as its controlling
+/// terminal, and is tracked by the group it then leads. A failure of the `setsid`
+/// or of taking the terminal is the spawn's own error. Everything else above
+/// holds.
 pub async fn spawn_foreground(
     runner: RunnerRef<'_>,
     mut cmd: ForegroundCommand,
     path: &PathPolicy,
     ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<(std::io::Result<ForegroundChild>, SpawnedAs)> {
-    // The runner seam rewrites a `proc_exec::Spec`; the stdio and group flags
-    // here are never spawned through `proc_exec`, they only satisfy the type.
-    // What the runner rewrites moves into it; what the child restores stays.
+    // The runner rewrites a `proc_exec::Spec`, so what it can rewrite moves into
+    // one. What the child restores stays in `cmd`. Nothing spawns this spec
+    // through `proc_exec`: its stdio and group flags only satisfy the type.
     let mut spec = proc_exec::Spec {
         program: std::mem::take(&mut cmd.program),
         args: std::mem::take(&mut cmd.args),
@@ -227,11 +232,13 @@ pub async fn spawn_foreground(
         ctty: false,
     };
     // On a slave the three fds are the PTY. Inherited, they are heph's own, and
-    // a terminal only when all three are one. Each matters to a runner that
-    // allocates one (`docker exec -it`): a non-tty stdin fails the run ("the
-    // input device is not a TTY"), a redirected stdout would get a tty's `\r\n`
-    // instead of the bytes, and a redirected stderr would be merged into the
-    // terminal's output, since a tty has only one.
+    // count as a terminal only when all three are one. Each matters to a runner
+    // that allocates a terminal (`docker exec -it`):
+    // - a stdin that is not a tty fails the run ("the input device is not a
+    //   TTY");
+    // - a redirected stdout would get a tty's `\r\n` instead of the bytes;
+    // - a redirected stderr would be merged into the terminal's output, since a
+    //   tty has only one output.
     let tty = cmd.slave.is_some() || stdio_is_a_terminal();
     crate::prepare(runner, &mut spec, path, tty, ctoken).await?;
     // The last point a cancel can still mean "the tool never ran": the runner's
@@ -287,9 +294,9 @@ fn spawn_inherited(
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(cwd);
-    // Moved out of `restore`, so this function is what closes heph's copy. `cmd`
-    // holds the three clones until it drops, on return: past that the tool's
-    // are the only ones, and the master sees EOF when it exits.
+    // The slave is moved out of `restore`, so this function closes heph's copy.
+    // `cmd` holds the three clones until it drops, on return. After that only the
+    // tool has the slave open, so the master sees EOF when the tool exits.
     let on_pty = slave.is_some();
     match slave {
         Some(slave) => {
@@ -308,7 +315,7 @@ fn spawn_inherited(
     hproc::descriptors::pass_only_stdio(&mut cmd);
 
     // Everything the child needs is computed here, in the parent: the closure
-    // below runs between fork and exec and must not allocate (R8).
+    // below runs between fork and exec and must not allocate.
     let handlers: Vec<(libc::c_int, libc::sighandler_t)> = RESET_TO_DEFAULT
         .iter()
         .map(|&sig| (sig, libc::SIG_DFL))
@@ -326,10 +333,10 @@ fn spawn_inherited(
     let mask = hcore::process::mask_of(&restore.blocked);
     let pre_exec = move || {
         if on_pty {
-            // std has already dup'd the slave onto fds 0–2. A controlling
-            // terminal is only ever acquired by a session leader, so `setsid`
-            // comes first, and the slave's `O_NOCTTY` makes the ioctl explicit
-            // on both OSes.
+            // std has already duplicated the slave onto fds 0–2. Only a session
+            // leader can acquire a controlling terminal, so `setsid` comes first.
+            // The slave was opened with `O_NOCTTY`, so the ioctl is needed on both
+            // OSes.
             // SAFETY: `setsid` and `ioctl` are async-signal-safe.
             if unsafe { libc::setsid() } < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -359,10 +366,10 @@ fn spawn_inherited(
     // allocates nothing.
     unsafe { cmd.pre_exec(pre_exec) };
 
-    // D2: with its own group the child would `setpgid(0, 0)` here and heph
-    // would hand it the terminal with `tcsetpgrp`, taking it back on exit.
+    // Shared group: with its own group the child would `setpgid(0, 0)` here and
+    // heph would hand it the terminal with `tcsetpgrp`, taking it back on exit.
     let child = cmd.spawn()?;
-    // D2: report and track the pgid instead (`track(pgid)`), as every
+    // Shared group: report and track the pgid instead (`track(pgid)`), as every
     // captured spawn does.
     let track = i32::try_from(child.id())
         .ok()
@@ -407,18 +414,17 @@ impl ForegroundChild {
 
     /// Wait for the program to end, relaying `signals` to it meanwhile.
     ///
-    /// One task selects over the signals and the child's exit, so it never
-    /// signals a reaped pid (R10): the exit is *observed* without reaping
+    /// It never signals a reaped pid, because one task selects over the signals
+    /// and the child's exit. The exit is *observed* without reaping
     /// (`waitid(WNOWAIT)`, the same on Linux and macOS), then relaying stops,
     /// the pid is untracked, and only then is the child reaped. A signal sent
     /// before the spawn waits in the channel and is delivered on the first
-    /// turn; one still queued when the exit is observed is dropped.
+    /// turn. One still queued when the exit is observed is dropped.
     ///
     /// Cancellation kills the child with `kill(pid, SIGKILL)` (not `killpg`:
     /// it leads no group) and still waits for it, so the result is the status
-    /// it died with. A run in the caller's terminal is not cancelled once it
-    /// has started (heph is transparent while it runs); this is the hard
-    /// stop for a host going down.
+    /// it died with. heph does not cancel a run in the caller's terminal once
+    /// it has started. This is the hard stop for a host going down.
     pub async fn wait(
         self,
         signals: SignalReceiver,
@@ -427,10 +433,10 @@ impl ForegroundChild {
         self.wait_observing(signals, None, ctoken).await
     }
 
-    /// [`wait`](Self::wait) for a child spawned on a PTY. Also reports each
-    /// stop of the tool on `stops`, and continues the tool's group for each
-    /// message on `continues`, right here so it can never hit a reaped group.
-    /// Its signals and SIGKILL go to the group.
+    /// [`wait`](Self::wait) for a child spawned on a PTY. Its signals and
+    /// SIGKILL go to the tool's group. It also reports each stop of the tool on
+    /// `stops`, and continues the tool's group for each message on `continues`.
+    /// The wait does this itself so that it can never signal a reaped group.
     pub async fn wait_pty(
         self,
         signals: SignalReceiver,
@@ -513,9 +519,9 @@ impl ForegroundChild {
         }
         // A zombie by now, so this returns at once.
         let status = self.child.wait()?;
-        // Reaped: the host's mark, before anything else the driver does. Not
-        // after a cancel, whose run is the host's to call cancelled; the host
-        // then marks the exit when the run returns.
+        // The child is reaped, so tell the host before the driver does anything
+        // else. Not after a cancel: the host decides that such a run is
+        // cancelled, and marks the exit itself when the run returns.
         if let Some(on_exit) = self.on_exit.take()
             && !ctoken.is_cancelled()
         {
@@ -537,10 +543,10 @@ impl ForegroundChild {
     fn relay(&self, sig: Signal) {
         let Ok(pid) = self.pid() else { return };
         if self.on_pty {
-            // A resize is the kernel's to deliver, once the host copied the new
-            // size to the PTY: relaying it too would make two, one possibly
-            // before the size changed. Nothing else is skipped: the terminal
-            // cannot have delivered what it generates to another session.
+            // The kernel delivers a resize once the host has copied the new size
+            // to the PTY. Relaying it too would deliver two, one possibly before
+            // the size changed. Nothing else is skipped: the caller's terminal
+            // cannot deliver the signals it generates to another session.
             if sig.as_raw() == libc::SIGWINCH {
                 return;
             }
@@ -566,7 +572,7 @@ impl ForegroundChild {
         }
         // SAFETY: the child is not reaped yet (see `wait`), so `pid` is still
         // this child's; signalling it is the point.
-        // D2: `killpg(pgid, sig)` once the tool leads its own group.
+        // Shared group: `killpg(pgid, sig)` once the tool leads its own group.
         if unsafe { libc::kill(pid, sig.as_raw()) } != 0 {
             tracing::debug!(
                 signo = sig.as_raw(),
@@ -588,11 +594,11 @@ impl ForegroundChild {
 
 impl Drop for ForegroundChild {
     fn drop(&mut self) {
-        // Reached unwaited only when `wait`'s future was dropped, or the child
-        // was never waited. Nothing has reaped it (only `wait` does), so its
-        // pid is still its own — a zombie at worst — and killing it is safe.
-        // Then untrack, then reap, as in `wait`: once reaped the pid can be
-        // reused, and the supervisor must never hold a pid that is not ours.
+        // The child is unwaited here only when `wait`'s future was dropped, or
+        // `wait` was never called. Only `wait` reaps the child, so its pid is
+        // still its own (a zombie at worst) and killing it is safe. Then
+        // untrack, then reap, as in `wait`: once reaped the pid can be reused,
+        // and the supervisor must never hold a pid that is not ours.
         if self.track.is_some() || matches!(self.child.try_wait(), Ok(None)) {
             if self.on_pty
                 && let Ok(pid) = self.pid()
@@ -610,10 +616,10 @@ impl Drop for ForegroundChild {
 /// Report what becomes of `pid` until it exits, without reaping it. Stops only
 /// when `report_stops`.
 ///
-/// `WNOWAIT` leaves a stop to be reported again, which would spin, so a stop is
-/// consumed with a second `waitid(WSTOPPED | WNOHANG)`. That one cannot reap:
-/// `WEXITED` is not in its flags, so a tool that died in between stays a zombie
-/// for the next turn to see.
+/// `WNOWAIT` leaves a stop to be reported again, which would make this loop spin.
+/// So a second `waitid(WSTOPPED | WNOHANG)` consumes the stop. That call cannot
+/// reap, because `WEXITED` is not in its flags: a tool that died in between stays
+/// a zombie for the next turn to see.
 fn observe(
     pid: libc::pid_t,
     report_stops: bool,
@@ -666,7 +672,7 @@ fn observe(
     drop(out.send(Observed::Exited(result)));
 }
 
-/// The signals a relay forwards to a foreground child (E17).
+/// The signals a relay forwards to a foreground child.
 pub const RELAYED_SIGNALS: [libc::c_int; 7] = [
     libc::SIGTERM,
     libc::SIGUSR1,
@@ -725,16 +731,16 @@ fn controlling_terminal_pgrp() -> Option<libc::pid_t> {
 }
 
 /// Whether a signal addressed to heph should be forwarded to its foreground
-/// tool (R2). TERM, USR1 and USR2 always are. INT, QUIT, HUP and WINCH are
+/// tool. TERM, USR1 and USR2 always are. INT, QUIT, HUP and WINCH are
 /// skipped only when a terminal exists, heph's group is its foreground group,
-/// and the tool is in heph's group: then the kernel already delivered it to the
-/// tool, and forwarding would make two. Anything outside [`RELAYED_SIGNALS`] is
-/// never forwarded.
+/// and the tool is in heph's group. The kernel already delivered the signal to
+/// the tool then, and forwarding it would deliver it twice. Anything outside
+/// [`RELAYED_SIGNALS`] is never forwarded.
 ///
-/// Accepted limit (X5): a `kill -INT/-QUIT/-HUP <heph pid>` from elsewhere
-/// while heph is the interactive foreground is dropped, because it cannot be
-/// told apart from the terminal's own.
-// D2: with the tool in a group of its own the terminal never signals it
+/// Known limit: a `kill -INT/-QUIT/-HUP <heph pid>` from elsewhere while heph is
+/// the interactive foreground is dropped, because it cannot be told apart from
+/// the terminal's own.
+// Shared group: with the tool in a group of its own the terminal never signals it
 // directly, so this skip goes and every relayed signal is forwarded.
 pub fn should_relay(sig: Signal, ctx: &RelayContext) -> bool {
     let raw = sig.as_raw();
@@ -749,11 +755,13 @@ pub fn should_relay(sig: Signal, ctx: &RelayContext) -> bool {
     !terminal_delivered
 }
 
-/// Die of `sig`, as the program did (`heph run --raw` of an entrypoint, whose
-/// exit is the tool's): restore its default disposition, make sure no core is
-/// dumped whatever the caller's limit (the program already dumped its own, if
-/// any), unblock it and raise it. Falls back to exiting `128 + sig` if the
-/// signal does not kill (it always should).
+/// Die of `sig`, as the program did. This is for `heph run --raw` of an
+/// entrypoint, whose exit is the tool's.
+///
+/// It restores the signal's default disposition, unblocks it and raises it. heph
+/// dumps no core, whatever the caller's limit: the program already dumped its
+/// own, if any. If the signal does not kill, which it always should, this exits
+/// with `128 + sig`.
 pub fn reraise(sig: i32) -> ! {
     let no_core = libc::rlimit {
         rlim_cur: 0,
@@ -761,17 +769,19 @@ pub fn reraise(sig: i32) -> ! {
     };
     // SAFETY: a valid resource and a pointer to a live `rlimit`.
     unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) };
-    // Not enough on Linux: when `core_pattern` pipes to a collector (apport,
-    // systemd-coredump — every stock Ubuntu, CI runners included) the kernel
-    // does not apply RLIMIT_CORE and dumps anyway. A non-dumpable process is
-    // never dumped, whatever the pattern. macOS has no such pipe; the limit
-    // covers it. Same outcome on both for core files: heph dumps none. Not for
-    // crash reports: on macOS ReportCrash still writes an `EXC_CRASH` report
-    // (`~/Library/Logs/DiagnosticReports/`) for a signal whose default action
-    // dumps core (SEGV, ABRT, QUIT, BUS, ILL, FPE, TRAP, SYS), since the limit
-    // does not reach it; on Linux the non-dumpable process leaves nothing. An
-    // accepted divergence: stopping it would mean exiting `128 + sig` instead
-    // of dying of the signal, or owning the task's Mach exception port.
+    // The limit is not enough on Linux. When `core_pattern` pipes to a collector
+    // (apport, systemd-coredump: every stock Ubuntu, CI runners included), the
+    // kernel does not apply RLIMIT_CORE and dumps anyway. A non-dumpable process
+    // is never dumped, whatever the pattern. macOS has no such pipe, so the limit
+    // is enough there. heph writes no core file on either OS.
+    //
+    // Crash reports differ. On macOS, ReportCrash still writes an `EXC_CRASH`
+    // report (`~/Library/Logs/DiagnosticReports/`) for a signal whose default
+    // action dumps core (SEGV, ABRT, QUIT, BUS, ILL, FPE, TRAP, SYS), because the
+    // limit does not apply to it. On Linux the non-dumpable process leaves
+    // nothing. This difference is deliberate: to stop the report, heph would have
+    // to exit `128 + sig` instead of dying of the signal, or own the task's Mach
+    // exception port.
     #[cfg(target_os = "linux")]
     // SAFETY: a plain prctl on this process, which is about to die.
     unsafe {
@@ -832,11 +842,11 @@ mod tests {
         (libc::SIGCHLD, "CHLD"),
     ];
 
-    /// R2's rows. `fg` is "a tty exists and heph's group is its foreground
-    /// group, with the tool in heph's group"; only then are the four
-    /// terminal-generated signals skipped. `kill 0` and `kill -<pgid>` from a
-    /// shell reach heph and the tool alike, and are seen here exactly as the
-    /// terminal's own (the fg row): the X5 limit.
+    /// The four terminal-generated signals are skipped only when a tty exists,
+    /// heph's group is its foreground group, and the tool is in heph's group.
+    /// `kill 0` and `kill -<pgid>` from a shell reach heph and the tool alike, and
+    /// look here exactly like the terminal's own signals, so that row covers them
+    /// too.
     #[test]
     fn relay_skip_table() {
         const HEPH: libc::pid_t = 100;
@@ -921,8 +931,8 @@ mod tests {
     #[tokio::test]
     async fn foreground_spawn_signal_after_exit() {
         // USR1 is ignored in the child (a recorded disposition), so a delivery
-        // while it lives is harmless; the wait must report the child's own
-        // status, and once it returns nothing can be relayed any more: the
+        // while it lives is harmless. The wait must report the child's own
+        // status. Once it returns nothing can be relayed any more, because the
         // receiver is gone with the child.
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let cmd = sh("exit 3")
@@ -948,10 +958,10 @@ mod tests {
         );
     }
 
-    /// R27: the hook `with_foreground` captured fires inside the wait, once,
+    /// The hook that `with_foreground` captured fires inside the wait, once,
     /// after the reap (the pid is gone, not a zombie) and before the wait
-    /// returns; a wait whose token was cancelled leaves it unfired, for the
-    /// host to mark at the run's return.
+    /// returns. A wait whose token was cancelled does not fire it: the host
+    /// marks the exit when the run returns.
     #[tokio::test]
     async fn foreground_wait_fires_the_exit_hook_after_the_reap() {
         use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
@@ -983,7 +993,7 @@ mod tests {
         hook.fire();
         assert_eq!(fires.load(Ordering::SeqCst), 1, "once across clones");
 
-        // Cancelled: the run is the host's to call cancelled; no mark here.
+        // Cancelled: the host marks the exit, so the wait does not fire the hook.
         let fired = std::sync::Arc::new(AtomicUsize::new(0));
         let hook = ToolExited::new({
             let fired = fired.clone();
@@ -1021,8 +1031,8 @@ mod tests {
         assert_eq!(exit, Exit::Signal(libc::SIGUSR1));
     }
 
-    /// R8/D5: the open-file soft limit the run carries is the child's, not the
-    /// one heph raised; without one the child keeps the process's.
+    /// The child gets the open-file soft limit that the run carries, not the one
+    /// heph raised. Without one it keeps the process's limit.
     #[tokio::test]
     async fn foreground_spawn_restores_nofile() {
         let mut now = libc::rlimit {
@@ -1087,9 +1097,9 @@ mod tests {
         let (master, slave) = hproc::pty::open_pty().expect("open_pty");
         let dir = tempfile::tempdir().expect("tempdir");
         let answers = dir.path().join("answers");
-        // `/dev/tty` opens only with a controlling tty, and `tty` names the fd's:
-        // both answers go to a file, since the size of the PTY's buffer is not
-        // what this tests. An ignored signal stays ignored through `sh`; USR1 is
+        // `/dev/tty` opens only with a controlling tty, and `tty` names the fd's.
+        // The answers go to a file, because the size of the PTY's buffer is not
+        // what this tests. An ignored signal stays ignored through `sh`. USR1 is
         // blocked, so it stays pending rather than killing the tool.
         let script = format!(
             r#"
@@ -1208,9 +1218,9 @@ mod tests {
     /// Set in the re-executed copy of this test binary that re-raises a signal.
     const RERAISE_CHILD: &str = "HEPH_EXECRUNNER_RERAISE_CHILD";
 
-    /// `reraise` dies of the signal and dumps no core, even with the core
-    /// limit at its maximum — and on Linux even when `core_pattern` pipes to
-    /// a collector, which ignores RLIMIT_CORE (CI's runners do).
+    /// `reraise` dies of the signal and dumps no core, even with the core limit at
+    /// its maximum. On Linux this holds even when `core_pattern` pipes to a
+    /// collector, as on CI's runners, where the kernel ignores RLIMIT_CORE.
     #[test]
     fn reraise_dies_of_the_signal_without_a_core() {
         use std::os::unix::process::ExitStatusExt as _;
@@ -1272,14 +1282,15 @@ mod tests {
     /// foreground spawns (see below).
     const FIRST_FORKS_CHILD: &str = "HEPH_EXECRUNNER_FIRST_FORKS_CHILD";
 
-    /// Two foreground spawns racing in a fresh process — one of a program that
-    /// does not exist, one of a short `sh` — must both reach `exec`. On macOS
-    /// a child forked while the process's libnotify globals were still being
-    /// initialized died in libSystem's `atfork` handler with SIGKILL, and std
-    /// reported the missing program as spawned (`hproc::fork_safety`). The race
-    /// only exists before the first initialization, so each attempt is a
-    /// fresh process; this was `foreground_spawn_missing_program_is_not_found`
-    /// failing in ~1 of 3 runs of the whole test binary.
+    /// Two foreground spawns that race in a fresh process must both reach `exec`:
+    /// one of a program that does not exist, one of a short `sh`.
+    ///
+    /// Without `hproc::fork_safety`, on macOS, a child forked while the process's
+    /// libnotify globals are still being initialized dies in libSystem's `atfork`
+    /// handler with SIGKILL, and std reports the missing program as spawned. That
+    /// makes `foreground_spawn_missing_program_is_not_found` fail in about 1 of 3
+    /// runs of the whole test binary. The race exists only before the first
+    /// initialization, so each attempt is a fresh process.
     #[test]
     fn first_concurrent_foreground_spawns_reach_exec() {
         if std::env::var_os(FIRST_FORKS_CHILD).is_some() {
@@ -1405,9 +1416,9 @@ mod tests {
             .expect("runtime");
         let exit = rt.block_on(async {
             let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            // Duplicating fd 0 fails with EBADF when it stayed closed;
-            // anything heph opened in its place (a pipe, /dev/null) would
-            // succeed. (`<&0` alone is a no-op in sh, so it dups to fd 3.)
+            // Duplicating fd 0 fails with EBADF when it stayed closed. It would
+            // succeed for anything heph opened in its place (a pipe, /dev/null).
+            // `<&0` alone does nothing in sh, so the script duplicates to fd 3.
             spawn(sh(
                 "if { true 3<&0; } 2>/dev/null; then exit 1; else exit 0; fi",
             ))

@@ -167,9 +167,9 @@ impl Report for GitignoreReport {
 }
 
 /// Rewrite (or, with `check`, diff) the managed section. Resolves every def
-/// before taking any codegen lock (J9), then holds the section lock for one
-/// read, change and write of `.gitignore`, then marks `seen_in_section` on
-/// the rows the new section covers, each target under its own lock.
+/// before taking any codegen lock, then holds the section lock for one read,
+/// change and write of `.gitignore`. Last, it marks `seen_in_section` on the
+/// rows the new section covers, each target under its own lock.
 pub async fn gitignore(
     engine: &Arc<Engine>,
     rs: &Arc<RequestState>,

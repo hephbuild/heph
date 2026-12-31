@@ -1,6 +1,5 @@
-//! The kit's own unit tests, moved with the code from the engine's
-//! `remote_cache_objstore` module. The tests of what each scheme's builder
-//! does with its environment stay beside that builder.
+//! The unit tests of this crate. The tests of what the builder of each scheme
+//! does with its environment are beside that builder.
 
 use crate::auth::*;
 use crate::backend::*;
@@ -15,21 +14,20 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf};
 
-/// What the host reads off a failure: typed as a refused credential.
+/// Whether the host reads `e` as a refused credential.
 fn is_auth_failure(e: &anyhow::Error) -> bool {
     BackendFailure::kind_of(e) == FailureKind::Auth
 }
 
-/// One heph blob slot must mean one store request.
+/// One blob slot of the host must mean one store request.
 ///
-/// `split_request_budget` divides a cache's `concurrency` into a metadata
-/// reserve and a bulk pool on exactly that basis, so the store's own
-/// `LimitStore` is never the binding constraint. `BufWriter` at its default
-/// concurrency breaks it: it spawns up to eight `put_part` tasks per writer,
-/// each taking its own store permit, and the metadata reserve's real store
-/// headroom collapses. A manifest read then starts its `METADATA_TIMEOUT`
-/// clock while queued behind blob parts bounded at ten minutes, and three of
-/// those trip the breaker on a cache that is perfectly healthy.
+/// The host's `split_request_budget` depends on that when it divides a cache's
+/// `concurrency` into a metadata reserve and a bulk pool: no request then waits
+/// on the store's own `LimitStore`. `BufWriter` at its default concurrency breaks
+/// it: it spawns up to eight `put_part` tasks per writer, and each takes its own
+/// store permit. A manifest read then starts its `METADATA_TIMEOUT` clock while
+/// it waits behind blob parts, whose bound is ten minutes. Three such timeouts
+/// open the breaker on a healthy cache.
 #[tokio::test]
 async fn a_multipart_upload_takes_one_store_request_at_a_time() {
     use object_store::{
@@ -147,13 +145,12 @@ async fn a_multipart_upload_takes_one_store_request_at_a_time() {
         ObjPath::from("repo"),
     );
 
-    // Several parts' worth: `BufWriter`'s default part size is 10 MiB, and
-    // at its default concurrency of 8 these would overlap.
+    // Several parts: `BufWriter`'s default part size is 10 MiB, and at its
+    // default concurrency of 8 these would overlap.
     //
-    // Through the upload path, which writes in chunks rather than one
-    // 45 MiB call: the bound applies *between* writes, and a single
-    // `write` of several parts' worth splits them internally with no
-    // capacity check.
+    // The upload path writes in chunks, which this test needs. The bound applies
+    // *between* writes: one `write` of several parts splits them inside
+    // `BufWriter` with no check of the bound.
     let blob = vec![0u8; 45 * 1024 * 1024];
     let src = tempfile::NamedTempFile::new().expect("temp");
     std::fs::write(src.path(), &blob).expect("write src");
@@ -182,9 +179,9 @@ async fn a_multipart_upload_takes_one_store_request_at_a_time() {
     );
 }
 
-/// Every shape an auth failure reaches the classifier in, and the near
-/// misses that must still go through the ordinary backoff; and what the
-/// classifier finds is what the host reads, typed.
+/// The classifier finds an auth failure in every shape that reaches it, and
+/// [`mark`] types it for the host. Similar errors that are not auth failures must
+/// still go through the ordinary backoff.
 #[test]
 fn auth_failure_is_recognized_through_wrappers() {
     let unauth = || object_store::Error::Unauthenticated {
@@ -205,7 +202,7 @@ fn auth_failure_is_recognized_through_wrappers() {
     assert!(is_auth_chain(
         &anyhow::Error::new(io).context("upload blob")
     ));
-    // Behind a store error, as `AuthClassifying` reports a credential.
+    // Behind a store error, as `MaterialCredential` reports a credential.
     let tagged = object_store::Error::Generic {
         store: "STORE",
         source: Box::new(AuthError::new("invalid_rapt".into())),
@@ -214,8 +211,8 @@ fn auth_failure_is_recognized_through_wrappers() {
     assert!(is_auth_chain(&tagged));
     assert!(is_auth_failure(&mark(tagged)));
 
-    // Not auth: a generic store error, a missing object, a bare io error
-    // whose kind merely reads like one.
+    // Not auth: a generic store error, a missing object, and a bare io error
+    // whose kind only looks like one.
     let generic = object_store::Error::Generic {
         store: "STORE",
         source: "503 Service Unavailable".into(),
@@ -233,10 +230,10 @@ fn auth_failure_is_recognized_through_wrappers() {
     assert!(!is_auth_chain(&anyhow::anyhow!("auth failed")));
 }
 
-/// D33 across the seam: the host's skip, as a backend's credential provider
-/// reports it (a store `Generic` around the context's failure), is not made
-/// a refusal by [`mark`], under any wrapper an op puts around it: the host
-/// reads it back as a skip.
+/// The host reads its own skip back as a skip, not as a refused credential. A
+/// backend's credential provider reports it as a store `Generic` around the
+/// context's failure. [`mark`] keeps its kind, whatever an operation wraps around
+/// it.
 #[test]
 fn a_host_skip_stays_a_skip_through_the_classifiers() {
     // The SDK's shape: the marker under a link of its own, so it survives
@@ -292,17 +289,16 @@ fn stream_read_err_names_object_path_and_keeps_cause() {
         source: "connection reset".into(),
     };
     let msg = stream_read_err(&path, e).to_string();
-    // Path identifies the artifact; original error text is folded in so a
-    // mid-stream body failure stays diagnosable.
+    // The path says which artifact failed, and the original text says why.
     assert!(msg.contains("repo-a/cas/deadbeef"), "msg: {msg}");
     assert!(msg.contains("connection reset"), "msg: {msg}");
 }
 
 #[test]
 fn transfer_opts_sets_finite_timeout_on_networked_schemes_only() {
-    // A networked scheme (a cloud store's, http) lifts the total timeout
-    // above object_store's 30s default while keeping it finite. A store
-    // built over the connector does not take this path.
+    // A networked scheme (a cloud store's, http) gets a finite total timeout
+    // above object_store's 30s default. A store built over the connector does
+    // not take this path.
     for scheme in ["objstore", "blob", "http", "https"] {
         let opts = transfer_opts(scheme);
         assert_eq!(
@@ -318,13 +314,10 @@ fn transfer_opts_sets_finite_timeout_on_networked_schemes_only() {
     assert!(transfer_opts("memory").is_empty());
 }
 
-/// object_store's retry clock runs for the whole GET, including
-/// mid-stream `Range`-resume attempts — it does not reset per attempt.
-/// If `retry_timeout` were <= `REQUEST_TIMEOUT`, the first attempt on a
-/// large/slow blob would exhaust the retry clock the instant it hit the
-/// per-request timeout, leaving zero budget for any resume retry despite
-/// `max_retries` promising 20. Guards against the regression where both
-/// were narrowed to the same 5 minutes.
+/// object_store's retry clock runs for the whole GET, across the attempts that
+/// resume it with a `Range` request. If `retry_timeout` were <=
+/// `REQUEST_TIMEOUT`, the first attempt on a large or slow blob would use up the
+/// clock when it hits its own timeout. None of the 20 retries would then run.
 #[test]
 fn retry_timeout_stays_well_above_request_timeout() {
     let retry_timeout = retry_config().retry_timeout;
@@ -514,8 +507,8 @@ async fn inactivity_reader_passes_data_through() {
 async fn inactivity_reader_times_out_on_stall() {
     use tokio::io::AsyncReadExt;
 
-    // A reader that never yields bytes and never wakes — only the inactivity
-    // deadline can make progress.
+    // A reader that never yields bytes and never wakes the task, so only the
+    // inactivity deadline can end the read.
     struct Never;
     impl AsyncRead for Never {
         fn poll_read(
@@ -536,11 +529,11 @@ async fn inactivity_reader_times_out_on_stall() {
 #[test]
 fn retry_config_widens_budget_within_token_lifetime() {
     let r = retry_config();
-    // Bigger than the 10-retry / 180s default so resume-via-Range survives a
-    // reset deep into a long transfer...
+    // More than the default of 10 retries and 180s, so a transfer can resume
+    // after a reset late in a long download.
     assert!(r.max_retries > 10);
     assert!(r.retry_timeout > Duration::from_secs(180));
-    // ...but under the ~1h lifetime of a cloud bearer token.
+    // Under the ~1h lifetime of a cloud bearer token.
     assert!(r.retry_timeout < Duration::from_secs(60 * 60));
 }
 
@@ -548,8 +541,8 @@ fn retry_config_widens_budget_within_token_lifetime() {
 #[derive(Debug, Clone)]
 enum Hook {
     /// A read's body arrives `chunk` bytes at a time, and each chunk only
-    /// once the one before it is in `dest`: the reader the host's stall
-    /// watchdog needs, which sees nothing but `dest` growing.
+    /// once the one before it is in `dest`. The host's stall watchdog sees
+    /// only `dest` grow, so a download must pass this.
     Trickle {
         chunk: usize,
         dest: std::path::PathBuf,
@@ -689,11 +682,10 @@ fn hooked(hook: Hook) -> ObjStoreBackend {
     )
 }
 
-/// A slow but steady download reaches `dest` chunk by chunk, so the host's
-/// stall watchdog, which sees only the file grow, never takes it for a
-/// stalled one. Each chunk is held back until the one before it is on disk:
-/// a download that kept its chunks in a buffer until the buffer filled
-/// would never get the next one.
+/// A slow but steady download reaches `dest` chunk by chunk. The host's stall
+/// watchdog sees only the file grow, and would otherwise take the download for a
+/// stalled one. The store holds each chunk back until the one before it is on
+/// disk, so a download that waits for a full buffer never gets the next chunk.
 #[tokio::test]
 async fn a_slow_download_reaches_the_file_chunk_by_chunk() {
     const CHUNK: usize = 1024;
@@ -715,8 +707,8 @@ async fn a_slow_download_reaches_the_file_chunk_by_chunk() {
     assert_eq!(std::fs::read(&dest).expect("read dest"), blob);
 }
 
-/// The host creates `dest` and removes it when it abandons a call; a call
-/// that runs on after that must not bring the file back.
+/// The host creates `dest`, and removes it when it abandons a call. A call that
+/// still runs after that must not create the file again.
 #[tokio::test]
 async fn a_download_never_creates_its_destination() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -736,8 +728,8 @@ async fn a_download_never_creates_its_destination() {
 }
 
 /// An upload whose store request never answers fails after
-/// [`BLOB_WRITE_STALL_TIMEOUT`], whichever step wedged: the final put of a
-/// small blob, or the multipart upload a large one goes through.
+/// [`BLOB_WRITE_STALL_TIMEOUT`], whichever step is stuck: the final put of a
+/// small blob, or the multipart upload of a large one.
 #[tokio::test(start_paused = true)]
 async fn a_wedged_upload_fails_after_the_stall_bound() {
     let dir = tempfile::tempdir().expect("tempdir");

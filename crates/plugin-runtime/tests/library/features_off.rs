@@ -1,5 +1,5 @@
-//! A feature that is no kind of component, and that heph and a plugin do not both have: a build gives
-//! the same bytes under the same keys without it. The kinds are in the engine's
+//! Features that heph and a plugin do not both have. Without such a feature a build gives the same bytes
+//! under the same keys. The features that are a kind of component are tested in the engine's
 //! `protocol_library/protocol_kinds_off.rs`.
 
 use super::engine::{engine_with, engine_without, made, target};
@@ -38,7 +38,7 @@ pub(super) async fn built(engine: Arc<Engine>, addr: &str) -> Built {
     }
 }
 
-/// What was noted in `ran` since this was asked last: the runs, and how artifacts were read.
+/// What the plugins wrote to `ran` since the last call: the runs, and how artifacts were read.
 pub(super) fn noted(ran: &Path) -> (String, Vec<String>) {
     let notes = std::fs::read_to_string(ran).expect("a file");
     std::fs::write(ran, "").expect("a file");
@@ -49,12 +49,12 @@ pub(super) fn noted(ran: &Path) -> (String, Vec<String>) {
     (runs.join(" "), reads)
 }
 
-/// Builds the target `addr` over one cache with the feature and then without it, and over another the
-/// other way round. Each time the second finds what the first has built, under the same key. Gives what
-/// is made with the feature and without it, each by a run of its own.
+/// Builds the target `addr` over one cache with the feature and then without it, and over another cache in
+/// the other order. Each time the second build must find the result of the first under the same key.
+/// Returns the output with the feature and the output without it, each from its own run.
 ///
-/// `engine` is given its root, the file of the runs, and whether the feature is on; `reads` are the
-/// ways in which artifacts are to be read, on and off.
+/// `engine` gets its root, the file of the runs, and whether the feature is on. `reads` gives the
+/// expected ways to read artifacts, with the feature on or off.
 async fn same_key_either_way(
     addr: &str,
     engine: impl Fn(&Path, &Path, bool) -> Arc<Engine>,
@@ -95,8 +95,9 @@ async fn without_artifact_local_path_the_build_is_the_same() {
     let at = at.join(" ");
     let engine = |root: &Path, ran: &Path, on: bool| {
         let file = ran.to_str().expect("a path");
-        // heph's cache has an archive as a file of its own if it is larger than 8 MiB, and as it is if
-        // what is in it is compressed already, for which this has the first bytes of a zip file.
+        // heph's cache keeps an archive as a separate file only if it is larger than 8 MiB, and stores it
+        // unchanged only if its content is already compressed. The first bytes of a zip file make this
+        // text look compressed.
         let says = format!("PK\x03\x04{}", "text ".repeat(100_000));
         let asked = [("says", &*says), ("at", &*at), ("file", file)];
         let without = if on { "" } else { "artifact.local_path" };
@@ -110,8 +111,8 @@ async fn without_artifact_local_path_the_build_is_the_same() {
     assert!(at.split(' ').all(|file| on.contains(file)), "{on}");
 }
 
-/// Nothing of a number is in a key: what a plugin of number 1 has built is there for one of today, and
-/// the other way round.
+/// The protocol number is in no key. A plugin of the newest number finds what a plugin of number 1 has
+/// built, and the other way round.
 #[tokio::test(flavor = "multi_thread")]
 async fn with_an_older_plugin_the_build_is_the_same() {
     let engine = |root: &Path, ran: &Path, newest: bool| {
@@ -128,8 +129,8 @@ async fn with_an_older_plugin_the_build_is_the_same() {
     assert_eq!(texts, ["user: from dep"; 2]);
 }
 
-/// Only a target with a credential that it gets by a connection to heph asks the runner for a route.
-/// Without the feature there is none, and every other target runs as with it.
+/// heph asks the runner for a route only for a target that gets a credential over a connection to heph.
+/// Without the feature there is no route, and every other target runs in the same way.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_runner_host_route_the_build_is_the_same() {
     const OFF: &str = "-runner.host_route";
@@ -148,7 +149,7 @@ async fn without_runner_host_route_the_build_is_the_same() {
         saying(if on { "" } else { OFF }, engine).expect("a library")
     };
     let texts = same_key_either_way("//a:user", engine, "runner.json user", |_| &[]).await;
-    // All but the runner's note of what it was asked, which has the run's id.
+    // `ASKED` is left out: it holds the id of the run, which differs each time.
     let [on, off] = texts.map(|text| {
         let lines = text.lines().filter(|line| !line.starts_with("ASKED="));
         lines.map(str::to_owned).collect::<Vec<_>>()
@@ -189,17 +190,17 @@ async fn without_runner_host_route_the_build_is_the_same() {
     }
 }
 
-/// The features whose use is refused where they are off, each with a sentence that whoever uses it reads:
-/// what lacks it, and what helps.
+/// The features whose use is refused where they are off. Each has the two parts of the sentence that the
+/// user reads: what lacks the feature, and what helps.
 pub(super) const REFUSED: [(&Feature, &str, &str); 7] = [
-    // A plugin leaves out what heph lacks, so to this one it is heph that has none.
+    // A plugin leaves out what heph lacks, so this plugin reports that heph does not have the feature.
     (&f::PROVIDER, "this heph does not have", "upgrade heph"),
     (&f::CREDENTIAL_PRESENTER_MERGE, OLD_PLUGIN, NEWER_PLUGIN),
     (&f::CREDENTIAL_PRESENTER_HELPER, OLD_PLUGIN, NEWER_PLUGIN),
     (&f::CREDENTIAL_PRESENTER_LISTENER, OLD_PLUGIN, NEWER_PLUGIN),
     (&f::CREDENTIAL_SOURCE_SIGN_IN, OLD_PLUGIN, NEWER_PLUGIN),
-    // The plugin says this one: every heph has it, since it is of number 1, so to a plugin it is what is
-    // in between that has no way for it, and then no upgrade helps.
+    // This sentence comes from the plugin. The feature is of protocol number 1, so every heph has it. The
+    // plugin therefore blames the connection between the two, and then no upgrade helps.
     (
         &f::PLUGIN_ASSETS,
         "the plugin's connection cannot carry",
@@ -207,21 +208,21 @@ pub(super) const REFUSED: [(&Feature, &str, &str); 7] = [
     ),
     (&f::RUN_ATTACHED, HELD_BACK, "unset it"),
 ];
-/// The features without which a build is the same, each with a test of its own here. That of
-/// `failure.log_id` is in `hooks.rs`.
+/// The features without which a build is the same. Each has its own test in this file, except
+/// `failure.log_id`, whose test is in `hooks.rs`.
 const SAME: [&Feature; 3] = [
     &f::ARTIFACT_LOCAL_PATH,
     &f::FAILURE_LOG_ID,
     &f::RUNNER_HOST_ROUTE,
 ];
-/// The features of a later number than the first that have a test in which heph speaks only up to the
-/// number before.
+/// The features of protocol number 2 or later that have a test in which heph speaks only up to the number
+/// before.
 const WITH_AN_OLDER_HEPH: [&Feature; 1] = [&f::FAILURE_LOG_ID];
 
-/// A new feature is not in these tests until somebody says what a build is without it.
+/// Fails for a new feature until somebody writes down what a build does without it.
 #[test]
 fn every_feature_has_a_row() {
-    // The engine's test goes through every kind, and stops at one that it does not know.
+    // The engine's test covers every kind, and fails on a kind that it does not know.
     let kinds = f::ALL.iter().copied();
     let kinds = kinds.filter(|f| f.class == Class::Kind && f.fallback == Fallback::Drop);
     let refused = REFUSED.iter().map(|(feature, ..)| *feature);
@@ -254,12 +255,12 @@ fn every_feature_has_a_row() {
 const NO_UPGRADE: &str = "an upgrade of heph or of the plugin does not help";
 /// How these tests take a feature from heph.
 const HELD_BACK: &str = "the environment variable HEPH_PROTOCOL_WITHOUT turns off";
-/// It is of today's number and says that it does not have the feature.
+/// The plugin speaks the newest protocol number, and says that it does not have the feature.
 const OLD_PLUGIN: &str = "the plugin was built without";
 const NEWER_PLUGIN: &str = "install a newer release of the plugin";
 
-/// `f`, with the plugins that it loads. Without each of `off` a plugin does not say that it has it, or
-/// this heph holds it back, whose names `f` is given: whichever provides it.
+/// Runs `f`, which loads plugins, without the features `off`. The side that provides a feature lacks it: the
+/// plugin leaves it out of its hello, or heph holds it back. `f` gets the names that heph has to hold back.
 pub(super) fn lacking<T>(off: &[&Feature], f: impl FnOnce(&str) -> T) -> T {
     let names = |side: Side, before: &str| {
         let names = off.iter().filter(|off| off.side == side);
@@ -270,7 +271,7 @@ pub(super) fn lacking<T>(off: &[&Feature], f: impl FnOnce(&str) -> T) -> T {
     saying(&names(Side::Plugin, "-"), || f(&held_back)).expect("a library")
 }
 
-/// Every use of `feature`, by what a user would call it, without `off`.
+/// Every use of `feature` and how it ended, with the features `off` missing.
 pub(super) async fn uses(
     feature: &Feature,
     off: &[&Feature],
@@ -317,23 +318,24 @@ pub(super) async fn uses(
         "run.attached" => {
             let loaded = lacking(off, |without| loaded_without("drives", without));
             let ran = attached_by(loaded.expect("a plugin")).await;
-            // The same target, whose def has an entrypoint, is still built.
+            // The same driver still builds a target, in a run whose output heph captures.
             let loaded = lacking(off, |without| loaded_without("drives", without));
             let loaded = loaded.expect("a plugin");
             let (_, driver) = loaded.drivers.first().expect("one driver");
             ran_by(&**driver).await.expect("a run that is captured");
             vec![("a run in heph's place", ran)]
         }
-        // Red in either way in which this is asked.
+        // Fails the test both with the feature and without it.
         _ => vec![("?", Err(anyhow::anyhow!("say here how it is used")))],
     }
 }
 
-/// Only what needs the feature is refused, before anything crosses: with a text that names it, and that
-/// says who has to upgrade, if that helps. A plugin that does not need it is loaded, and its targets have the same keys.
+/// Only what needs the feature is refused, before anything crosses. The text names the feature, and says who
+/// has to upgrade if that helps. A plugin that does not need the feature is loaded, and its targets have the
+/// same keys.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_feature_that_is_refused_only_its_use_is() {
-    // Of every row, so that one which is wrong hides no other.
+    // Collected over all rows, so that one wrong row does not hide another.
     let mut wrong = Vec::new();
     for (feature, lacks, upgrade) in REFUSED {
         let name = feature.name;
@@ -341,8 +343,8 @@ async fn without_a_feature_that_is_refused_only_its_use_is() {
         for (used, end) in uses(feature, &[feature]).await {
             let why = end.err().map(|why| format!("{why:#}"));
             let says = |text: &str| why.as_ref().is_some_and(|why| why.contains(text));
-            // The use that is a target's is said of the target, once. What a failed run is wrapped in
-            // has no text.
+            // `run.attached` is used by a target, so its error names the target, once. The type that
+            // wraps a failed run adds no text.
             let of_a_target = format!(": //a:script_attached: {sentence}.");
             let is_said =
                 |why: &String| without_name("drives", "plugin \"drives\": ", why) == of_a_target;
@@ -352,7 +354,7 @@ async fn without_a_feature_that_is_refused_only_its_use_is() {
             }
         }
         for (used, end) in uses(feature, &[]).await {
-            // The engine that hands out assets is not here.
+            // `plugin.assets` fails even with the feature, because this test has no engine to give assets.
             let why = end.err().map(|why| format!("{why:#}"));
             let refused = why.as_ref().is_some_and(|why| why.contains(name));
             assert!(!refused, "{name}, {used}: {why:?}");
@@ -386,8 +388,8 @@ async fn without_a_feature_that_is_refused_only_its_use_is() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Already as the driver gives the def: no target is taken for one that is no entrypoint. A driver whose
-/// defs have none does not need the feature.
+/// heph refuses the def as soon as the driver returns it. Otherwise heph would take the target for one that
+/// is no entrypoint. A driver whose defs have no entrypoint does not need the feature.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_run_attached_only_a_def_with_an_entrypoint_is_refused() {
     let off = &f::RUN_ATTACHED;
@@ -421,7 +423,7 @@ async fn without_run_attached_only_a_def_with_an_entrypoint_is_refused() {
     }
 }
 
-/// What a component can do besides is still there: a presenter answers every other op, and a source gives
+/// Without an ability, a presenter still answers every op that does not need it, and a source still gives
 /// what it has.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_an_ability_every_other_op_answers() {
@@ -446,7 +448,7 @@ async fn without_an_ability_every_other_op_answers() {
     let mut said = Vec::new();
     for off in [&[], off] {
         let source = lacking(off, |_| source_of("signs_in"));
-        // A credential is declared and used without a sign-in, so nobody has to upgrade for that.
+        // A credential can be declared and used without a sign-in, so this is no reason to upgrade.
         let decl = source.sign_in_decl(&told).await;
         assert_eq!(decl.expect("an answer"), None, "{off:?}");
         let probed = source.probe(&heph, &told).await.expect("an answer");
@@ -459,9 +461,9 @@ async fn without_an_ability_every_other_op_answers() {
     assert_eq!(said.first(), said.last());
 }
 
-/// Without an ability the plugin is loaded, and only the use of the ability is gone: its presenter
-/// declares what it can still do. What it merges stays: else its config keys would be refused as ones
-/// that it does not declare, and nobody would be told to upgrade.
+/// Without an ability the plugin is loaded, and its presenter declares what it can still do. The files that
+/// it merges stay in the declaration. Without them heph would refuse the presenter's config keys as
+/// undeclared, and would not tell the user to upgrade.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_presenter_without_an_ability_is_still_there() {
     let declares = |edits: &str| {

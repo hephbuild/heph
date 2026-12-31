@@ -36,9 +36,9 @@ fn open_debug_file(target: &str) -> Option<std::io::BufWriter<std::fs::File>> {
     }
 }
 
-/// Wraps any `Hasher` and, when `HEPH_DEBUG_HASH` is set, logs every write call
-/// as a line to `/tmp/debughash/<run_ts>/<target>/<seq>`. Zero overhead when the
-/// env var is absent (single OnceLock check at construction, no file I/O).
+/// Wraps any `Hasher`. If `HEPH_DEBUG_HASH` is set, it logs every write call as a
+/// line in `/tmp/debughash/<run_ts>/<target>/<seq>.txt`. Without the variable, it
+/// opens no file and costs one `OnceLock` check when it is created.
 pub struct DebugHasher<H: Hasher> {
     inner: H,
     file: Option<RefCell<std::io::BufWriter<std::fs::File>>>,
@@ -54,9 +54,9 @@ impl<H: Hasher> DebugHasher<H> {
         Self { inner, file }
     }
 
-    /// Write `line()` into the trace as `#:<line>`, hashing nothing: a name for
-    /// the bytes that follow, so a diff of two traces says what moved rather
-    /// than which hex did. `line` runs only while tracing.
+    /// Write `line()` into the log as `#:<line>`, and hash nothing. It names the
+    /// bytes that follow, so a diff of two logs shows what changed and not only
+    /// different hex. `line` runs only when the log is on.
     pub fn note(&mut self, line: impl FnOnce() -> String) {
         if self.file.is_some() {
             self.log_val("#", line());
@@ -175,8 +175,8 @@ mod tests {
     use std::hash::Hash;
     use xxhash_rust::xxh3::{Xxh3Default, xxh3_64};
 
-    /// Keeps what it is given. Like `Xxh3Default` it has `write` alone, so all
-    /// else arrives as std's defaults spell it.
+    /// Records the bytes it gets. Like `Xxh3Default`, it implements only `write`,
+    /// so std's default methods encode everything else.
     #[derive(Default)]
     struct Recorder(Vec<u8>);
 
@@ -230,21 +230,21 @@ mod tests {
         Only,
     }
 
-    /// The bytes that Rust's `Hash` gives the types a def is made of. The
-    /// drivers' def hashes are made of them, so they are in every cache key,
-    /// and Rust does not promise that a release keeps them.
+    /// The bytes that Rust's `Hash` makes of the types in a def. The def hashes of
+    /// the drivers use them, so they are part of every cache key. Rust does not
+    /// promise to keep them between releases.
     ///
-    /// Red after a toolchain update means that every def hash has moved. Never
-    /// record the new bytes here: write an encoding of our own that yields
-    /// these, and hash defs with that.
+    /// If this fails after a toolchain update, every def hash has changed. Never
+    /// record the new bytes here. Write our own encoding that gives the old bytes,
+    /// and hash defs with it.
     #[test]
     fn rust_hashes_what_a_def_is_made_of_to_these_bytes() {
-        // A text ends in a byte that no UTF-8 has, and has no length.
+        // A text has no length, but ends with a byte that is never in UTF-8.
         check("ab", &[b"ab\xff"]);
         check(String::from("ab"), &[b"ab\xff"]);
         check("", &[b"\xff"]);
 
-        // An integer is its own width, the lowest byte first.
+        // An integer is its bytes at its own width, the lowest byte first.
         check(0x12_u8, &[&[0x12]]);
         check(0x1234_u16, &[&[0x34, 0x12]]);
         check(0x1234_5678_u32, &[&[0x78, 0x56, 0x34, 0x12]]);
@@ -281,10 +281,10 @@ mod tests {
         check(Fields::Tuple("a".to_owned(), 7), &[&num(1), b"a\xff", &[7]]);
         let list = vec!["a".to_owned()];
         check(Fields::Named { list }, &[&num(2), &num(1), b"a\xff"]);
-        // One of a single variant has no number.
+        // An enum with a single variant has no number.
         check(Single::Only, &[]);
 
-        // A struct and a tuple are their fields, a reference what it is of.
+        // A struct and a tuple are their fields. A reference is its value.
         let text = "a".to_owned();
         check(Struct { text, flag: true }, &[b"a\xff", &[1]]);
         check(("a", 5_u8, false), &[b"a\xff", &[5], &[0]]);

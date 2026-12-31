@@ -10,13 +10,13 @@ use hcore::events::CacheOutcomeKind;
 use plugin_go::plugingo;
 
 // These lint with heph-govet built from this tree: they test the driver and the
-// tool together. A pinned release is a different tool: it was against the
-// release that `_lint-analyze` stayed green while every package importing the
-// standard library failed with the shipped heph-govet ("no package vetx file for
-// \"fmt\""), from the x/tools bump until the fix in #530.
+// tool together. A pinned release is a different tool. Tests that lint with it
+// pass even when this tree's heph-govet fails on every package that imports the
+// standard library ("no package vetx file for \"fmt\"").
+// https://github.com/hephbuild/heph/pull/530
 
-/// A leaf package importing only the standard library, which heph never lints and
-/// so has no facts for: unitchecker still needs a vetx file for `fmt` to type-check.
+/// A leaf package that imports only the standard library: unitchecker needs a
+/// vetx file for `fmt` to type-check the package.
 #[tokio::test]
 async fn test_lint_package_importing_stdlib() -> anyhow::Result<()> {
     require_go!();
@@ -32,9 +32,9 @@ async fn test_lint_package_importing_stdlib() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A dependent package: its dep's facts feed the analysis. A package that exports
-/// no facts writes a **zero-byte** `lint.facts` (x/tools `Set.Encode` returns nil),
-/// and consuming that must be a no-op, not a decode failure.
+/// The facts of a package's dep feed its analysis. A package that exports no facts
+/// writes a **zero-byte** `lint.facts` (x/tools `Set.Encode` returns nil). Reading
+/// that must do nothing, not fail to decode.
 #[tokio::test]
 async fn test_lint_consumes_a_deps_empty_facts() -> anyhow::Result<()> {
     require_go!();
@@ -51,9 +51,9 @@ async fn test_lint_consumes_a_deps_empty_facts() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `unsafe` is a pseudo-package: no archive, so `go list` never reports it as a lib
-/// and it gets no `lib_*` dep group. unitchecker nonetheless resolves every import
-/// through the cfg's ImportMap, so a package importing `unsafe` fails with
+/// `unsafe` has no archive, so `go list` never reports it as a lib and it gets no
+/// `lib_*` dep group. But unitchecker resolves every import through the cfg's
+/// ImportMap. A package importing `unsafe` fails with
 /// `could not import unsafe (can't resolve import "")` unless the driver maps it.
 #[tokio::test]
 async fn test_lint_package_importing_unsafe() -> anyhow::Result<()> {
@@ -135,7 +135,7 @@ async fn lint_exclusion_paths_are_relative_to_the_config() -> anyhow::Result<()>
         findings.get("staticcheck").is_some() && report.contains("SA5009: "),
         "the rule is scoped to govet, so staticcheck's finding stays: {report}"
     );
-    // The excluded finding is a suppression record naming the rule (A17).
+    // The excluded finding is a suppression record naming the rule.
     let record = &json["heph:meta"]["suppressed"]["exclusion_rule"]["sample"][0];
     assert_eq!(record["linter"], "govet", "{report}");
     assert_eq!(record["by"], "linters.exclusions.rules[0]", "{report}");
@@ -143,11 +143,10 @@ async fn lint_exclusion_paths_are_relative_to_the_config() -> anyhow::Result<()>
     Ok(())
 }
 
-/// heph-govet's stdout is `lint-report.json`, an output the gate keys on — not
-/// its log. Under the engine's `log_capture` the report is still the analyze's
-/// output and never in its log; `lint-check` still fails on its findings; and a
-/// fix moves the report, so the gate re-runs and passes rather than replaying
-/// the failure.
+/// heph-govet's stdout is `lint-report.json`, an output that is in the gate's key,
+/// and not its log. Under the engine's `log_capture` the report is still an output
+/// of the analyze target and never in its log. `lint-check` still fails on the
+/// findings. A fix changes the report, so the gate runs again and passes.
 #[tokio::test]
 async fn lint_gate_keeps_its_report() -> anyhow::Result<()> {
     require_go!();
@@ -175,7 +174,7 @@ async fn lint_gate_keeps_its_report() -> anyhow::Result<()> {
         panic!("the gate fails on the report's finding");
     };
     let msg = format!("{err:#}");
-    // govet's printf and staticcheck's SA5009 share a line, and golangci's
+    // govet's printf and staticcheck's `SA5009` share a line, and golangci's
     // `uniq-by-line` keeps the first issue of a line: govet's, as golangci reports.
     assert!(msg.contains("lint found 1 issue(s)"), "{msg}");
     assert!(
@@ -196,24 +195,24 @@ async fn lint_gate_keeps_its_report() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The bug report's reproducer (spec T10): a struct field holding a credential
-/// path and a `fmt.Println`, which golangci-lint reports under `default: all`.
+/// A struct field holding a credential path, and a `fmt.Println`. golangci-lint
+/// reports both under `default: all`.
 const T10_MAIN: &str = "package main\n\nimport \"fmt\"\n\ntype dialer struct {\n\
      \tTokenPath string\n}\n\nfunc main() {\n\td := dialer{\n\
      \t\tTokenPath: \"/var/run/secrets/token\", // gosec G101\n\t}\n\n\
      \tfmt.Println(d.TokenPath) // forbidigo\n}\n";
 
-/// T10: under `default: all`, `lint-check` fails with gosec's G101 and
-/// forbidigo, as `golangci-lint run` does on the same module.
+/// Under `default: all`, `lint-check` fails with gosec's `G101` and forbidigo,
+/// as `golangci-lint run` does on the same module.
 #[tokio::test]
 async fn lint_default_all_reports_gosec_and_forbidigo() -> anyhow::Result<()> {
     require_go!();
     let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
     ws.write_file("cmd/main.go", T10_MAIN);
-    // `all`, minus contextcheck: heph-govet refuses it until its findings
-    // are known to match golangci's, which analyzes every loaded package at
-    // once (O18, D24). The toolchain and go.mod linters run on what the
-    // provider stages (D15).
+    // `all`, minus contextcheck. heph-govet refuses contextcheck because its
+    // findings are not known to match golangci's, which analyzes every loaded
+    // package at once. The toolchain and go.mod linters run on what the
+    // provider stages.
     ws.write_file(
         ".golangci.yml",
         "version: \"2\"\nlinters:\n  default: all\n  disable:\n    - contextcheck\n",
@@ -243,7 +242,7 @@ async fn gate_message_whole(ws: &htestkit::Workspace, pkg: &str) -> Option<Strin
 
 /// `pkg`'s `lint-check` error message without its suppressed line, or `None`
 /// when the gate passes. That line, `N finding(s) suppressed; run …`, ends a
-/// failing gate's message when something was suppressed (A18).
+/// failing gate's message when something was suppressed.
 async fn gate_message(ws: &htestkit::Workspace, pkg: &str) -> Option<String> {
     Some(findings_part(&gate_message_whole(ws, pkg).await?, pkg))
 }
@@ -281,10 +280,10 @@ fn only_linters(linters: &str, tests: bool) -> String {
     )
 }
 
-/// A3: an unexported helper used only from a `_test.go` file is not `unused`,
-/// because golangci-lint lints the package's test variant in place of its
-/// plain one. With `run.tests: false` only the plain variant is linted, as
-/// heph linted every package before A3, and the helper is `unused`.
+/// An unexported helper used only from a `_test.go` file is not `unused`,
+/// because the package's test variant is linted in place of its plain one, as
+/// in golangci-lint. With `run.tests: false` only the plain variant is linted,
+/// and the helper is `unused`.
 #[tokio::test]
 async fn lint_helper_used_only_by_tests_is_not_unused() -> anyhow::Result<()> {
     require_go!();
@@ -312,9 +311,9 @@ async fn lint_helper_used_only_by_tests_is_not_unused() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A3: a `//nolint` directive in a `_test.go` file is seen by the test
-/// variant that lints that file, so nolintlint finds it used; one that
-/// suppresses nothing is still reported.
+/// The test variant that lints a `_test.go` file sees its `//nolint`
+/// directives, so nolintlint finds them used. A directive that suppresses
+/// nothing is still reported.
 #[tokio::test]
 async fn lint_nolint_directive_in_a_test_file_is_used() -> anyhow::Result<()> {
     require_go!();
@@ -379,13 +378,13 @@ fn output_files(result: &heph::engine::EResult) -> Vec<(String, Vec<u8>)> {
     files
 }
 
-/// A18: after a passing `lint-check`, `lint-inspect` reads the reports the
-/// gate cached and executes nothing upstream. It has two outputs, read with
-/// the generic output flags: `text` (`--cat-out --output text`, what a
-/// failing gate names) and `json`, the document, which carries the same
-/// text. The document names the config line that enabled each linter and
-/// the `//nolint` directive that suppressed a finding, with its position. A
-/// failing gate then names the suppressed count and the command.
+/// After a passing `lint-check`, `lint-inspect` reads the reports the gate
+/// cached and executes nothing upstream. It has two outputs, read with the
+/// generic output flags: `text` (`--cat-out --output text`, what a failing
+/// gate names) and `json`, the document, which carries the same text. The
+/// document names the config line that enabled each linter, and the
+/// `//nolint` directive that suppressed a finding, with its position. A
+/// failing gate names the suppressed count and the command.
 #[tokio::test]
 async fn lint_inspect_explains_a_passing_gate_from_its_cache() -> anyhow::Result<()> {
     require_go!();
@@ -501,8 +500,8 @@ async fn lint_inspect_explains_a_passing_gate_from_its_cache() -> anyhow::Result
     Ok(())
 }
 
-/// A3: an external test package (`package lib_test`) is linted as its own
-/// package, and its findings fail the gate; `run.tests: false` drops it.
+/// An external test package (`package lib_test`) is linted as its own package,
+/// and its findings fail the gate. `run.tests: false` drops it.
 #[tokio::test]
 async fn lint_reports_an_external_test_package() -> anyhow::Result<()> {
     require_go!();
@@ -548,7 +547,8 @@ async fn lint_external_test_package_sees_export_test() -> anyhow::Result<()> {
         "// Package libtest helps lib's tests.\npackage libtest\n\n\
          import \"example.com/xtest/lib\"\n\n// Six is six.\nfunc Six() int { return lib.Double(3) }\n",
     );
-    // `printf`: a `%d` verb fed a string, so the unit is seen to analyze.
+    // `printf`: a `%d` verb fed a string. The finding shows that the unit is
+    // analyzed.
     ws.write_file(
         "lib/lib_ext_test.go",
         "package lib_test\n\nimport (\n\t\"testing\"\n\n\t\"example.com/xtest/lib\"\n\
@@ -567,12 +567,12 @@ async fn lint_external_test_package_sees_export_test() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A10: a config naming no linters runs golangci-lint's `standard` set, so
-/// errcheck, ineffassign and unused report beside govet and staticcheck.
+/// A config naming no linters runs golangci-lint's `standard` set, so errcheck,
+/// ineffassign and unused report beside govet and staticcheck.
 ///
-/// The one gate that lints every variant: the other workspaces declare `host`
-/// only, so this is what covers linting std imports in a cross-compiled and a
-/// pie build. A variant that fails to analyze fails the gate without findings.
+/// Only this gate lints every variant, because the other workspaces declare
+/// `host` only. So it alone covers linting std imports in a cross-compiled and
+/// a pie build. A variant that fails to analyze fails the gate without findings.
 #[tokio::test]
 async fn lint_empty_config_runs_standard() -> anyhow::Result<()> {
     require_go!();
@@ -612,9 +612,9 @@ async fn lint_empty_config_runs_standard() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D13: the gate applies golangci-lint's issue caps to its message only, after
-/// a deterministic sort, and says how many each cap hid. Pass/fail and the
-/// issue count never depend on them.
+/// The gate applies golangci-lint's issue caps to its message only, after a
+/// deterministic sort, and says how many each cap hid. Pass/fail and the issue
+/// count never depend on them.
 #[tokio::test]
 async fn lint_gate_caps_shorten_the_message_only() -> anyhow::Result<()> {
     require_go!();
@@ -671,9 +671,9 @@ async fn lint_gate_caps_shorten_the_message_only() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A test that usetesting reports (`t.Chdir`, on by default) once the module's
-/// Go version is 1.24 or later, or whatever it is when
-/// `USETESTING_SKIP_GO_VERSION_CHECK` is set.
+/// A test that usetesting reports (`t.Chdir`, on by default) when the module's
+/// Go version is 1.24 or later. With `USETESTING_SKIP_GO_VERSION_CHECK` set, it
+/// reports it at any version.
 const A13_TEST: &str = "package lib\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n\
      func TestDir(t *testing.T) {\n\t_ = os.Chdir(\".\")\n\t_ = t\n}\n";
 
@@ -707,11 +707,11 @@ async fn a13_findings(ws: &htestkit::Workspace) -> anyhow::Result<(String, Optio
     Ok((report, gate_message(ws, "lib").await))
 }
 
-/// A13: heph-govet runs in an environment it resets, so a runner's `PATH`
-/// (a `go` on it) and golangci-lint's environment knobs change no finding.
-/// [`lint_usetesting_reports_at_go_1_24`] shows the knob would: usetesting's
-/// `t.Chdir` check, which `USETESTING_SKIP_GO_VERSION_CHECK` turns on below
-/// Go 1.24.
+/// heph-govet runs in an environment it resets, so a runner's `PATH` (a `go` on
+/// it) and golangci-lint's environment variables change no finding. The variable
+/// here is `USETESTING_SKIP_GO_VERSION_CHECK`, which turns on usetesting's
+/// `t.Chdir` check below Go 1.24. [`lint_usetesting_reports_at_go_1_24`] shows
+/// that this check does report on the test file.
 #[tokio::test]
 async fn lint_runner_environment_changes_no_finding() -> anyhow::Result<()> {
     require_go!();
@@ -768,10 +768,10 @@ async fn lint_runner_environment_changes_no_finding() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A13's control, apart from [`lint_runner_environment_changes_no_finding`]:
-/// the check the knob turns on below Go 1.24 does report at Go 1.24. A test
-/// of its own: that one's workspace under a runner compiles its own std, and
-/// a third workspace beside it once put it over CI's 10-minute limit.
+/// The control for [`lint_runner_environment_changes_no_finding`]: the check that
+/// the variable turns on below Go 1.24 does report at Go 1.24. It is a separate
+/// test because the workspace under a runner compiles its own std. A third
+/// workspace in that test can exceed CI's 10-minute limit.
 #[tokio::test]
 async fn lint_usetesting_reports_at_go_1_24() -> anyhow::Result<()> {
     require_go!();
@@ -784,8 +784,8 @@ async fn lint_usetesting_reports_at_go_1_24() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A9: musttag checks only the main module's structs, and takes the module
-/// from the analysis pass. Without the module path heph writes into the
+/// musttag checks only the main module's structs, and takes the module from the
+/// analysis pass. Without the module path heph writes into the
 /// unitchecker cfg it falls back to `go list -m`, which the sandbox cannot run.
 #[tokio::test]
 async fn lint_musttag_gets_the_module_path() -> anyhow::Result<()> {
@@ -810,9 +810,9 @@ async fn lint_musttag_gets_the_module_path() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A9: gci's `localmodule` section is the module heph writes into the
-/// unitchecker cfg. gci would ask `go env GOMOD`, which the sandbox cannot run,
-/// and without a module a `localmodule` section fails the analysis.
+/// gci's `localmodule` section is the module heph writes into the unitchecker
+/// cfg. By itself gci asks `go env GOMOD`, which the sandbox cannot run, and
+/// without a module a `localmodule` section fails the analysis.
 #[tokio::test]
 async fn lint_gci_localmodule_gets_the_module_path() -> anyhow::Result<()> {
     require_go!();
@@ -851,9 +851,9 @@ async fn lint_gci_localmodule_gets_the_module_path() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A9: each declared variant lints with its own GOOS, so a `//go:build darwin`
-/// file is linted in the darwin variant and not in the linux one, whatever the
-/// host is.
+/// Each declared variant lints with its own GOOS. So a `//go:build darwin` file
+/// is linted in the darwin variant and not in the linux one, whatever the host
+/// is.
 #[tokio::test]
 async fn lint_build_constrained_file_is_linted_in_its_variant_only() -> anyhow::Result<()> {
     require_go!();
@@ -872,8 +872,9 @@ provider_state(
 "#,
     );
     // No imports anywhere in `lib`: each variant then has no standard package
-    // to compile or take facts from. Two cross variants of `fmt`'s closure,
-    // each a cold `_lint-facts` per package, took this row past CI's 600s.
+    // to compile or take facts from. With `fmt`, two cross variants would each
+    // run a cold `_lint-facts` for every package it imports, which takes longer
+    // than CI's 600s limit.
     ws.write_file(
         "lib/lib.go",
         "package lib\n\n// Greet greets name.\nfunc Greet(name string) string { return \"hello, \" + name }\n",
@@ -903,14 +904,14 @@ provider_state(
 }
 
 // ---------------------------------------------------------------------------
-// Facts everywhere (D12): every package a linted unit imports, std and
-// third-party included, contributes its facts through a `_lint-facts` target;
-// the whole standard library through one, `@heph/go/std:_lint-facts`.
+// Facts: every package a linted unit imports contributes its facts through a
+// `_lint-facts` target, third-party packages included. The whole standard
+// library has one such target, `@heph/go/std:_lint-facts`.
 // ---------------------------------------------------------------------------
 
-/// The shared std (`common::shared_std`) is what keeps this suite cheap. Were
-/// it to stop matching, every test would still pass, each building std again:
-/// a lint must find both std targets in it.
+/// A lint must find both std targets in the shared std (`common::shared_std`),
+/// which keeps this suite cheap. If the shared std stopped matching, every other
+/// test would still pass, but each would build std again.
 #[tokio::test]
 async fn lint_takes_std_from_the_shared_cache() -> anyhow::Result<()> {
     require_go!();
@@ -943,11 +944,10 @@ fn lint_facts_outcomes(outcomes: &[(String, CacheOutcomeKind)]) -> Vec<(String, 
     facts
 }
 
-/// D12: SA1019 on a deprecated standard function needs `io/ioutil`'s
-/// `deprecated` facts, which only the std facts target
-/// (`@heph/go/std:_lint-facts`) provides: with the
-/// types-only stub the finding is silently missing. golangci reports it
-/// (`go 1.21` is past the deprecation in 1.16).
+/// `SA1019` on a deprecated standard function needs `io/ioutil`'s `deprecated`
+/// facts, which only the std facts target (`@heph/go/std:_lint-facts`) provides.
+/// With the package's types alone, the finding is silently missing. golangci
+/// reports it (`go 1.21` is past the deprecation in 1.16).
 #[tokio::test]
 async fn lint_reports_a_deprecated_std_function_through_std_facts() -> anyhow::Result<()> {
     require_go!();
@@ -1008,9 +1008,9 @@ async fn lint_compiles_only_the_standard_library() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D12: a printf wrapper in a third-party module. `errors.Errorf` forwards its
-/// format to `fmt.Sprintf`, which `printf` records as a fact on the module's
-/// `_lint-facts`; the caller's `%d` fed a string is then a finding, as in
+/// A printf wrapper in a third-party module. `errors.Errorf` forwards its format
+/// to `fmt.Sprintf`, which `printf` records as a fact in the module's
+/// `_lint-facts`. The caller's `%d` fed a string is then a finding, as in
 /// golangci-lint.
 #[tokio::test]
 async fn lint_reports_a_third_party_printf_wrapper_through_its_facts() -> anyhow::Result<()> {
@@ -1030,9 +1030,9 @@ async fn lint_reports_a_third_party_printf_wrapper_through_its_facts() -> anyhow
     Ok(())
 }
 
-/// A15: no `_lint-facts` key holds the config. A warm second run runs nothing;
-/// after a `.golangci.yml` edit the analyses re-run and every `_lint-facts`
-/// is still a cache hit.
+/// No `_lint-facts` key holds the config. A warm second run runs nothing. After
+/// a `.golangci.yml` edit the analyses run again and every `_lint-facts` is
+/// still a cache hit.
 #[tokio::test]
 async fn lint_facts_are_cache_hits_across_a_config_edit() -> anyhow::Result<()> {
     require_go!();
@@ -1080,9 +1080,9 @@ async fn lint_facts_are_cache_hits_across_a_config_edit() -> anyhow::Result<()> 
 }
 
 /// Facts are an input of every importer's key, so the same package must give
-/// the same `lint.facts` bytes wherever its sandbox is: two workspaces, each
-/// cold, agree on every std, third-party and first-party facts file. Neither
-/// the sandbox path, the GOROOT nor any map's iteration order may reach them.
+/// the same `lint.facts` bytes wherever its sandbox is. Two cold workspaces
+/// agree on every std, third-party and first-party facts file. The sandbox
+/// path, the GOROOT and the iteration order of a map must not reach them.
 #[tokio::test]
 async fn lint_facts_bytes_do_not_depend_on_the_sandbox() -> anyhow::Result<()> {
     require_go!();
@@ -1186,9 +1186,9 @@ fn facts_bytes(result: &heph::engine::EResult) -> Vec<(String, Vec<u8>)> {
 }
 
 /// The std facts target lists std with the staged toolchain's `go list` and
-/// reads `<goroot>/src/<import_path>/<file>`: under the pinned SDK that GOROOT
+/// reads `<goroot>/src/<import_path>/<file>`. Under the pinned SDK that GOROOT
 /// is the staged toolchain tool, so its `src/` must be staged with it
-/// (`support_files`). It builds no std archive.
+/// (`support_files`). The target builds no std archive.
 #[tokio::test]
 async fn lint_facts_of_std_read_the_pinned_sdks_sources() -> anyhow::Result<()> {
     require_go!();
@@ -1216,8 +1216,8 @@ async fn lint_facts_of_std_read_the_pinned_sdks_sources() -> anyhow::Result<()> 
 
 /// One std facts target per variant: an importer of `net/http` (about 180 std
 /// packages deep) gets exactly one `@heph/go/std:_lint-facts`, no per-package
-/// std `_lint-facts`, and no std `build_lib` beyond its own direct import. The
-/// per-package wiring built ~560 more targets for this.
+/// std `_lint-facts`, and no std `build_lib` beyond its own direct import. With
+/// facts targets per std package, this lint builds about 560 more targets.
 #[tokio::test]
 async fn lint_creates_one_std_facts_target() -> anyhow::Result<()> {
     require_go!();
@@ -1261,8 +1261,8 @@ async fn lint_creates_one_std_facts_target() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Toolchain and named files (D15, D16, D18, A14): what the config makes an
-// analyze target stage, and what heph refuses to lint.
+// Toolchain and named files: what the config makes an analyze target stage, and
+// what heph refuses to lint.
 // ---------------------------------------------------------------------------
 
 /// The analyze target `cache_outcomes` reports for `target`.
@@ -1284,10 +1284,10 @@ const RULE_FILE: &str = "//go:build ruleguard\n\npackage gorules\n\n\
      import \"github.com/quasilyte/go-ruleguard/dsl\"\n\n\
      func noPrintln(m dsl.Matcher) {\n\tm.Match(`fmt.Println($*_)`).Report(`no Println`)\n}\n";
 
-/// `with_dep` with a local `replace` and a config naming a file of each D18
-/// kind: ruleguard rules, goheader's template, and (gomodguard_v2) the
-/// replaced module's go.mod. gomodguard_v2 is a D15 trigger, so the toolchain
-/// and go.mod are staged too.
+/// `with_dep` with a local `replace` and a config that makes the analysis read a
+/// file of each kind: ruleguard rules, goheader's template, and (gomodguard_v2)
+/// the replaced module's go.mod. gomodguard_v2 also needs the toolchain and
+/// go.mod, so both are staged too.
 fn staged_files_workspace() -> anyhow::Result<htestkit::Workspace> {
     let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
     ws.write_file(
@@ -1306,9 +1306,9 @@ fn staged_files_workspace() -> anyhow::Result<htestkit::Workspace> {
     Ok(ws)
 }
 
-/// D15, D18: each file the config makes the analysis read is a hashed input:
-/// editing go.mod, a ruleguard rule file, goheader's template or a replaced
-/// module's go.mod re-runs it. A warm run before each edit runs nothing.
+/// Each file the config makes the analysis read is a hashed input. An edit of
+/// go.mod, a ruleguard rule file, goheader's template or a replaced module's
+/// go.mod runs the analysis again. A warm run before each edit runs nothing.
 #[tokio::test]
 async fn lint_each_staged_file_kind_moves_the_analyze_key() -> anyhow::Result<()> {
     require_go!();
@@ -1345,9 +1345,10 @@ async fn lint_each_staged_file_kind_moves_the_analyze_key() -> anyhow::Result<()
     Ok(())
 }
 
-/// D15: a config that enables no toolchain linter stages neither the
-/// toolchain nor go.mod, so a go.mod edit that changes nothing else keeps the
-/// analysis cached; once a trigger linter is enabled, the same edit re-runs it.
+/// A trigger linter is one that reads the toolchain or go.mod. A config that
+/// enables none stages neither, so a go.mod edit that changes nothing else keeps
+/// the analysis cached. With a trigger linter enabled, the same edit runs the
+/// analysis again.
 #[tokio::test]
 async fn lint_config_without_a_trigger_linter_keeps_its_key() -> anyhow::Result<()> {
     require_go!();
@@ -1374,10 +1375,10 @@ async fn lint_config_without_a_trigger_linter_keeps_its_key() -> anyhow::Result<
     Ok(())
 }
 
-/// D15 (the provider's trigger match): each linter that reads the toolchain or
-/// go.mod, and `default: fast`, runs. heph-govet refuses (exit 2) a trigger
-/// linter the provider did not stage the toolchain for, so a run that
-/// succeeds is a match. `default: all` is T10.
+/// The provider recognizes each linter that reads the toolchain or go.mod, and
+/// `default: fast`. heph-govet refuses (exit 2) such a linter when the provider
+/// did not stage the toolchain, so a run that succeeds proves the match.
+/// [`lint_default_all_reports_gosec_and_forbidigo`] covers `default: all`.
 #[tokio::test]
 async fn lint_provider_stages_the_toolchain_for_each_trigger() -> anyhow::Result<()> {
     require_go!();
@@ -1403,9 +1404,9 @@ async fn lint_provider_stages_the_toolchain_for_each_trigger() -> anyhow::Result
     Ok(())
 }
 
-/// D16, D18, A14 end to end. A config-named file outside the workspace is
-/// refused by the provider, before anything runs; a goheader year token and a
-/// rule bundle import by heph-govet, failing the analysis with the reason.
+/// The provider refuses a config that names a file outside the workspace, before
+/// anything runs. heph-govet refuses a goheader year token and the import of a
+/// rule bundle, and the analysis fails with the reason.
 #[tokio::test]
 async fn lint_refusals_end_to_end() -> anyhow::Result<()> {
     require_go!();
@@ -1429,13 +1430,13 @@ async fn lint_refusals_end_to_end() -> anyhow::Result<()> {
         )
     };
 
-    // D18: by `..`, and by an absolute path.
+    // A file outside the workspace, by `..` and by an absolute path.
     let msg = refusal(gocritic("../outside/*.go")).await;
     assert!(msg.contains("is outside the workspace"), "{msg}");
     let msg = refusal(gocritic("/etc/*.go")).await;
     assert!(msg.contains("is an absolute path"), "{msg}");
 
-    // D16: a year go-header fills in from the clock.
+    // A year that go-header fills in from the clock.
     let msg = refusal(
         "version: \"2\"\nlinters:\n  default: none\n  enable: [goheader]\n  settings:\n\
          \x20   goheader:\n      template: 'Copyright {{ YEAR }} Acme'\n"
@@ -1447,7 +1448,7 @@ async fn lint_refusals_end_to_end() -> anyhow::Result<()> {
         "{msg}"
     );
 
-    // A14: a rule bundle, which ruleguard would load from the module cache.
+    // A rule bundle, which ruleguard would load from the module cache.
     let bundle = RULE_FILE.replace(
         "import \"github.com/quasilyte/go-ruleguard/dsl\"",
         "import (\n\t\"github.com/quasilyte/go-ruleguard/dsl\"\n\tbundle \"github.com/quasilyte/ruleguard-rules-test\"\n)",
@@ -1463,8 +1464,8 @@ async fn lint_refusals_end_to_end() -> anyhow::Result<()> {
 
 // ---------------------------------------------------------------------------
 // `format` reads its sources through an fs glob (`format_sources_pattern`).
-// These run the tree's heph-govet: no download, and the driver and the tool
-// they test are the ones that ship together.
+// These run the tree's heph-govet, so they download nothing and test the driver
+// and the tool that ship together.
 // ---------------------------------------------------------------------------
 
 /// Not gofmt-clean: `format` rewrites it.
@@ -1535,11 +1536,10 @@ async fn go_format_stages_sources_through_fs_glob() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The sources glob reaches the driver as one input per matched file, all sharing
-/// one origin whose list names every file. Reading that list once per *input*
-/// handed heph-govet each file once per `.go` file in the package, so with
-/// `lib.go` and `two.go` staged, `two.go` was reported twice. Read once per
-/// origin, it is reported once.
+/// The sources glob reaches the driver as one input per matched file. All of them
+/// share one origin, whose list names every file. The driver must read that list
+/// once per origin. Read once per *input*, it gives heph-govet each file once per
+/// `.go` file in the package, and `two.go` is reported twice here.
 #[tokio::test]
 async fn go_format_check_reports_each_unformatted_file_once() -> anyhow::Result<()> {
     require_go!();
@@ -1635,9 +1635,9 @@ async fn outcomes(
     Ok(v)
 }
 
-/// The `in_place` output is the very glob the sources are staged through, so
-/// the engine pairs them: the output is that glob, and after a run that
-/// rewrote a file the fixpoint is stored, so the next run is a hit.
+/// The `in_place` output is the same glob that stages the sources, so the engine
+/// pairs them. After a run that rewrote a file, the engine stores the fixpoint,
+/// so the next run is a hit.
 #[tokio::test]
 async fn go_format_fixpoint_pairs_glob_input_with_glob_output() -> anyhow::Result<()> {
     require_go!();
@@ -1675,12 +1675,12 @@ async fn go_format_fixpoint_pairs_glob_input_with_glob_output() -> anyhow::Resul
     Ok(())
 }
 
-/// `<pkg>`'s glob metacharacters are escaped: the fs glob `format` stages its
-/// sources through, built for a directory named with `[ ] { } < >`, survives
-/// the addr round trip and the fs walker and stages that directory's `.go`
-/// files only. Through the fs target rather than `//<pkg>:format`, because the
-/// Go provider serves no target for such a directory (no Go import path can
-/// hold those characters). `\` has no wax 0.7 spelling; see
+/// The glob metacharacters of `<pkg>` are escaped. The fs glob that stages the
+/// sources of `format`, built for a directory named with `[ ] { } < >`, survives
+/// the addr round trip and the fs walker. It stages that directory's `.go` files
+/// only. The test uses the fs target and not `//<pkg>:format`, because the Go
+/// provider serves no target for such a directory: no Go import path can hold
+/// those characters. wax 0.7 has no way to write `\`; see
 /// `format_sources_pattern_escapes_the_package`.
 #[tokio::test]
 async fn go_format_escapes_glob_metachars_in_pkg() -> anyhow::Result<()> {
@@ -1701,10 +1701,10 @@ async fn go_format_escapes_glob_metachars_in_pkg() -> anyhow::Result<()> {
 }
 
 /// Valid code that asserts an interface with an unexported method to its
-/// concrete type lints clean, though a package between the two defines a type
-/// on that interface. x/tools v0.50.0 writes `expr`'s types with `isType`
-/// belonging to `expr`, and `app` then failed with "impossible type assertion"
-/// (tools/heph-govet/internal/iexport).
+/// concrete type lints clean, even when a package between the two defines a type
+/// on that interface. The exporter of x/tools v0.50.0 writes `expr`'s types with
+/// `isType` belonging to `expr`, and `app` then fails with "impossible type
+/// assertion". `tools/heph-govet/internal/iexport` prevents this.
 #[tokio::test]
 async fn lint_accepts_an_assertion_past_a_type_defined_on_the_interface() -> anyhow::Result<()> {
     require_go!();

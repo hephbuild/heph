@@ -1,7 +1,7 @@
 //! `core.native`: the engine's own host. It loads a plugin's library through
-//! `plugin-runtime`, and is the one caller of that in heph (I3;
-//! `tests/root/load_stable_gate.rs`), with the library held by its
-//! [`TreeHold`](super::TreeHold) for the plugin's life.
+//! `plugin-runtime`, and is its only caller in heph, so there is no second way
+//! to load a plugin (`tests/root/load_stable_gate.rs`). A
+//! [`TreeHold`](super::TreeHold) holds the library for the plugin's life.
 
 use std::path::Path;
 
@@ -17,7 +17,7 @@ pub use protocol_load::linked_parts;
 pub(crate) use protocol_load::{LibraryRequires, library_requires, protocol_switches};
 
 /// The engine's `core.native` host. What a load needs is in the [`PluginInit`]
-/// it is handed, but for what the user holds back of this heph.
+/// it is given, except for what the user holds back of this heph.
 #[derive(Debug, Default)]
 pub(crate) struct NativeHost {
     switches: Switches,
@@ -36,9 +36,9 @@ impl PluginHost for NativeHost {
         if requires.is_null() {
             return Ok(());
         }
-        // A later heph may add another form here, and this one is what reads
-        // that manifest first: the message says so. The form before this one,
-        // a version string, is refused where a manifest is parsed.
+        // A later heph may add another form here, and this heph may read such a
+        // manifest: the message says so. The older form, a version string, is
+        // refused where a manifest is parsed.
         let shape = || {
             RequiresError::Misshapen(format!(
                 "host.requires for {} must be an object like {{\"protocol\": [1, 1], \"needs\": \
@@ -65,8 +65,8 @@ impl PluginHost for NativeHost {
     }
 
     fn instantiate(&self, init: &PluginInit, source: HostedSource) -> anyhow::Result<PluginParts> {
-        // Every entry on core.native names the same library (checked at parse,
-        // D25): one library is one plugin.
+        // Every entry on core.native names the same library, which the manifest
+        // parser checks: one library is one plugin.
         let entry = source
             .entries
             .first()
@@ -98,9 +98,9 @@ impl crate::engine::Engine {
     /// probe-native` (hidden) prints this for a plugin's author.
     ///
     /// The options exist for a library whose `create` refuses to run without
-    /// one (the go plugin's required `gotool`). A library whose kinds depend
-    /// on its options cannot have a manifest (I14 holds a plugin to exactly
-    /// its `entries`), so they never change the answer.
+    /// one (the go plugin's required `gotool`). They never change the answer: a
+    /// library whose kinds depend on its options cannot have a manifest,
+    /// because a plugin must return exactly the kinds of its `entries`.
     pub fn probe_native_library(
         &self,
         library: &Path,
@@ -118,8 +118,8 @@ impl crate::engine::Engine {
         let (requires, parts) = protocol_load::probe(&init, library, options)?;
         let kinds = parts.kinds().into_iter().map(ComponentKind::key);
         let kinds: Vec<&'static str> = kinds.collect();
-        // A manifest needs at least one entry, and a credential declaration
-        // is no entries kind: it rides with a component.
+        // A manifest needs at least one entry. A credential declaration is not
+        // an entry kind: it only comes with a component.
         if kinds.is_empty() {
             anyhow::bail!(
                 "plugin library {} returned no component{}; a manifest needs at least one entry",
@@ -147,8 +147,8 @@ mod tests {
     }
 
     /// A `requires` that is not the object is a shape error, typed so the engine
-    /// words it as a manifest error. It may be a form a later heph introduced,
-    /// so the message names the upgrade.
+    /// words it as a manifest error. It may be a form that only a later heph
+    /// reads, so the message names the upgrade.
     #[test]
     fn native_requires_wrong_type() {
         for (value, shown) in [

@@ -144,7 +144,7 @@ impl FakeGitHub {
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                // A client that went away is its own test's business.
+                // The client may be gone. Its own test checks what it got.
                 drop(sock.write_all(head.as_bytes()));
                 drop(sock.write_all(&body));
             }

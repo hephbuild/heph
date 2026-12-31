@@ -2,9 +2,10 @@
 //!
 //! All transfers are streamed: a read copies the object's byte stream into the
 //! host's file, and a write goes through object_store's multipart [`BufWriter`],
-//! so a blob is never held whole in memory. The backend bounds both directions'
-//! stalls itself (an [`InactivityReader`] on a read, [`BLOB_WRITE_STALL_TIMEOUT`]
-//! per write), and types a refused credential with [`BackendFailure::auth`].
+//! so a blob is never held whole in memory. The backend itself bounds a stall in
+//! either direction: an [`InactivityReader`] on a read, and
+//! [`BLOB_WRITE_STALL_TIMEOUT`] on each write. It types a refused credential with
+//! [`BackendFailure::auth`].
 
 use crate::auth::mark;
 use crate::client::{INACTIVITY_TIMEOUT, last_status};
@@ -29,19 +30,19 @@ use tokio::io::{AsyncRead, AsyncWriteExt as _, ReadBuf};
 use tokio::time::{Instant, Sleep, sleep};
 use tokio_util::io::StreamReader;
 
-/// Told how many bytes a read moved, in batches of about [`BYTES_FLUSH`]: how
-/// the host's diagnostics see a transfer that is slow from one that is stalled.
+/// Receives how many bytes a read moved, in batches of about [`BYTES_FLUSH`].
+/// With it, the host's diagnostics tell a slow transfer from a stalled one.
 pub type ReadCounter = Arc<dyn Fn(u64) + Send + Sync>;
 
-/// Rewrites a store error before it is reported, so a backend can mark as an
-/// [`AuthError`](crate::AuthError) a refusal its store reports untyped (a
-/// store that answers an expired session token with a 400).
+/// Rewrites a store error before it is reported. With it, a backend marks a
+/// refusal that its store reports untyped as an [`AuthError`](crate::AuthError).
+/// For example, a store may answer an expired session token with a 400.
 pub type StoreErrorClassifier = fn(object_store::Error) -> object_store::Error;
 
-/// One remote object store plus the path prefix carved out of its URI. Object
-/// keys handed to [`CacheBackend`] are joined under `prefix`, so two
-/// repos can share a bucket by pointing at distinct prefixes
-/// (`objstore://b/repo-a`, `objstore://b/repo-b`).
+/// One remote object store, and the path prefix taken from its URI. The object
+/// keys given to [`CacheBackend`] are joined under `prefix`, so two repos can
+/// share a bucket with different prefixes (`objstore://b/repo-a`,
+/// `objstore://b/repo-b`).
 pub struct ObjStoreBackend {
     store: Arc<dyn ObjectStore>,
     prefix: ObjPath,
@@ -56,7 +57,7 @@ pub struct ObjStoreBackend {
 impl ObjStoreBackend {
     /// A backend over `store`, its keys under `prefix`. `max_concurrency` caps
     /// in-flight requests to the store via [`LimitStore`], so a wide build
-    /// fan-out can't open thousands of simultaneous connections.
+    /// cannot open thousands of connections at once.
     pub fn new(store: Box<dyn ObjectStore>, prefix: ObjPath, max_concurrency: usize) -> Self {
         Self::over(Arc::new(LimitStore::new(store, max_concurrency)), prefix)
     }
@@ -98,14 +99,14 @@ impl ObjStoreBackend {
         self
     }
 
-    /// The store, behind its request bound, to print and nothing else: what
-    /// it prints of an endpoint is hidden as in an error.
+    /// The store, behind its request bound, for printing only. The query of an
+    /// endpoint is hidden in it, as in an error.
     pub fn store(&self) -> impl std::fmt::Debug + '_ {
         std::fmt::from_fn(|f| f.write_str(&self.hidden.text(format!("{:?}", self.store))))
     }
 
-    /// A failed operation's error as the host may have it: a refused
-    /// credential typed ([`mark`]), and nothing in it that is hidden.
+    /// The error of a failed operation, as the host receives it: a refused
+    /// credential is typed ([`mark`]), and every hidden text is removed.
     fn told(&self, e: anyhow::Error) -> anyhow::Error {
         self.hidden.error(mark(e))
     }
@@ -123,20 +124,20 @@ impl ObjStoreBackend {
     }
 }
 
-/// Flush interval for the diag byte counter.
+/// How many bytes a read moves between two reports to its [`ReadCounter`].
 ///
-/// Bumping a shared atomic per 8 KiB chunk would put ~100k contended RMWs on one
-/// cache line during a cold multi-GB pull. Accumulating locally and flushing per
-/// MiB keeps the counter useful — the reporting window is 60s, far longer than
-/// the time to move a MiB on any link worth diagnosing — at a fraction of the
-/// traffic.
+/// An update of a shared atomic for each 8 KiB chunk would put ~100k contended
+/// writes on one cache line during a cold multi-GB pull. One update per MiB is
+/// precise enough: the diagnostics report over a 60s window, and a link moves a
+/// MiB in far less.
 const BYTES_FLUSH: u64 = 1 << 20;
 
-/// `AsyncRead` adapter that fails a transfer stalled for `timeout` — no bytes
-/// delivered within the window. An object_store client on HTTP/1.1 has no
-/// keep-alive ping, so without this a dead-but-not-closed connection would hang
-/// until the (generous) per-request timeout; this bounds a stall tightly. The
-/// deadline is extended on every read that yields bytes.
+/// `AsyncRead` adapter that fails a transfer when no bytes arrive for `timeout`.
+/// Every read that yields bytes moves the deadline.
+///
+/// No client here sends a keep-alive ping. Without this adapter, a connection
+/// that is dead but not closed would hang until the per-request timeout, which is
+/// minutes long.
 pub struct InactivityReader<R> {
     inner: R,
     timeout: Duration,
@@ -182,15 +183,15 @@ impl<R: AsyncRead + Unpin> AsyncRead for InactivityReader<R> {
         let before = buf.filled().len();
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
-                // Any forward progress (bytes read) resets the inactivity clock.
-                // EOF (a ready read with no new bytes) passes through untouched.
+                // Only a read that yields bytes moves the deadline. A ready read
+                // with no new bytes is the end of the stream.
                 let read = buf.filled().len().saturating_sub(before);
                 if read != 0 {
                     let next = Instant::now() + this.timeout;
                     this.deadline.as_mut().reset(next);
-                    // Bytes moving is what separates "stalled" from "slow" — with
-                    // only counts and ages, a wedged socket and a slow link look
-                    // identical.
+                    // The diagnostics need the bytes: from the count and age of
+                    // the transfers alone, a stuck socket and a slow link look
+                    // the same.
                     this.pending += read as u64;
                     if this.pending >= BYTES_FLUSH {
                         this.flush();
@@ -212,8 +213,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for InactivityReader<R> {
 
 impl<R> Drop for InactivityReader<R> {
     fn drop(&mut self) {
-        // Flush the tail, including on a cancelled transfer — otherwise the last
-        // partial MiB of every pull is lost and a run that moved real bytes can
+        // Report the rest, also for a cancelled transfer. Otherwise the last
+        // partial MiB of every pull is lost, and a run that moved bytes can
         // report zero.
         if self.pending != 0 {
             self.flush();
@@ -222,34 +223,35 @@ impl<R> Drop for InactivityReader<R> {
 }
 
 /// Convert a mid-stream object_store error into the `io::Error` that
-/// [`StreamReader`] requires, folding the object path into the message so a
-/// body-read failure names the artifact instead of a bare HTTP error.
+/// [`StreamReader`] requires. The message holds the object path, so a failure to
+/// read a body names the artifact and not only the HTTP error.
 pub(crate) fn stream_read_err(path: &ObjPath, e: object_store::Error) -> std::io::Error {
     std::io::Error::other(format!("remote object {path} stream error: {e}"))
 }
 
-/// Bound on opening an object for a read: a request/response round trip with
-/// no body yet, while the body that follows is bounded by the
-/// [`InactivityReader`]. Without it a wedged GET rides `object_store`'s full
-/// retry budget while the host holds a bulk slot for it.
+/// Bound on opening an object for a read: one round trip, before any body. The
+/// [`InactivityReader`] bounds the body that follows. Without this bound, a stuck
+/// GET uses `object_store`'s full retry budget while the host holds a bulk slot
+/// for it.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Hard cap on a single write call of a blob upload, queue-free (the host
-/// already holds the slot) but generous enough to cover a full multipart part
-/// plus object_store's retries of it.
+/// Hard cap on a single write call of a blob upload. It covers no queueing,
+/// since the host already holds the slot. It is long enough for a full multipart
+/// part and object_store's retries of it.
 ///
-/// The download side has [`InactivityReader`] bounding a stalled stream; without
-/// this the *upload* side had no stall bound at all short of the host's whole-push
-/// deadline, so a wedged push held one of the cache's bulk slots for half an hour.
+/// Without it, only the host's deadline for the whole push bounds a stalled
+/// upload, so a stuck push holds one of the cache's bulk slots for half an hour.
+/// On a download, [`InactivityReader`] does this work.
 pub(crate) const BLOB_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// Chunk a file is uploaded in. One part of object_store's `BufWriter` (10 MiB)
-/// is flushed per full buffer, so the part is the granularity a stall is
-/// detected at.
+/// The size of the chunks a file is uploaded in. object_store's `BufWriter`
+/// sends one part (10 MiB) each time its buffer is full, so a stall is detected
+/// per part, not per chunk.
 const UPLOAD_CHUNK: usize = 256 * 1024;
 
-/// Write buffer in front of a downloading blob's file. Bounded memory: one per
-/// in-flight download, and downloads are capped by the host's bulk slots.
+/// The largest write buffer in front of the file of a blob being downloaded. Each
+/// download in flight has one, and the host's bulk slots cap the downloads, so
+/// the memory is bounded.
 pub(crate) const BLOB_TEMP_WRITE_BUFFER: usize = 1 << 20;
 
 /// The smallest such buffer: `tokio::io::copy`'s own chunk, below which a
@@ -265,8 +267,8 @@ pub(crate) fn blob_temp_write_buffer(size: u64) -> usize {
         .clamp(BLOB_TEMP_WRITE_BUFFER_MIN, BLOB_TEMP_WRITE_BUFFER)
 }
 
-/// Await one step of an upload under [`BLOB_WRITE_STALL_TIMEOUT`], naming the step
-/// and the object so a stall says which write wedged.
+/// Await one step of an upload under [`BLOB_WRITE_STALL_TIMEOUT`]. The error names
+/// the step and the object, so it says which write stalled.
 async fn bounded<T, E, F>(fut: F, what: &str, path: &ObjPath) -> anyhow::Result<T>
 where
     F: Future<Output = Result<T, E>>,
@@ -327,18 +329,18 @@ impl ObjStoreBackend {
         };
         // Buffered because `tokio::io::copy` writes in 8 KiB chunks and every
         // `poll_write` on a bare `tokio::fs::File` is a `spawn_blocking` round
-        // trip: ~131k blocking-pool dispatches per GiB pulled. The buffer turns
-        // that into one per MiB, or one per reader stall (`copy` flushes when
-        // the reader is pending). `shutdown` below flushes the tail.
+        // trip: ~131k of them per GiB pulled. With the buffer there is one per
+        // MiB, plus one each time the reader is pending, because `copy` flushes
+        // then. `shutdown` below flushes the rest.
         //
-        // That flush is also what the host's stall watchdog sees: it watches
-        // `dest` grow, so a slow but steady download must reach the file chunk
-        // by chunk, never only once a whole buffer fills.
+        // The host's stall watchdog depends on that flush: it watches `dest`
+        // grow. So a slow but steady download must reach the file chunk by
+        // chunk, not only when a whole buffer is full.
         //
-        // Opened, never created: the host created `dest` before asking. A
-        // call the host abandoned (a cancel, a stall) can still run its open
-        // after the host removed the file, and a create there would leave an
-        // empty file behind in the host's temp directory.
+        // Opened, never created: the host created `dest` before the call. A
+        // call that the host abandoned (a cancel, a stall) can still run its
+        // open after the host removed the file. A create there would leave an
+        // empty file in the host's temp directory.
         let file = tokio::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
@@ -357,10 +359,10 @@ impl ObjStoreBackend {
 
     /// Stream the file at `src` to `key` through the multipart writer.
     ///
-    /// Copied by hand rather than with `tokio::io::copy` so every write can
-    /// carry a [`BLOB_WRITE_STALL_TIMEOUT`]: the host cannot see an upload's
-    /// progress, so without a per-write bound a wedged push holds one of the
-    /// cache's bulk slots until the host's whole-push deadline.
+    /// Not `tokio::io::copy`, so that each write has its own
+    /// [`BLOB_WRITE_STALL_TIMEOUT`]. The host cannot see the progress of an
+    /// upload: without a bound per write, a stuck push holds one of the cache's
+    /// bulk slots until the host's deadline for the whole push.
     async fn put_from_file_inner(&self, key: &str, src: &Path) -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -395,25 +397,28 @@ impl ObjStoreBackend {
 
     /// A multipart writer for `path`.
     fn writer(&self, path: ObjPath) -> BufWriter {
-        // `BufWriter` performs a multipart upload under the hood, finalized on
-        // `poll_shutdown`.
+        // `BufWriter` does a multipart upload, which `poll_shutdown` finishes.
         //
-        // `with_max_concurrency(1)` is load-bearing, not tuning. At its default
-        // of 8 the writer spawns up to eight `put_part` tasks, and **each one
-        // takes its own permit from the store-wide `LimitStore`** — so one heph
-        // blob slot expands to eight store requests. That breaks the 1:1
-        // slot-to-request invariant `split_request_budget` is built on: the
-        // metadata reserve's real store headroom is only the metadata share, so
-        // a few dozen concurrent uploads exhaust the whole store budget, a
-        // manifest read then starts its `METADATA_TIMEOUT` clock while queued
-        // behind blob parts whose own stall bound is ten minutes, and three such
-        // timeouts trip the breaker — dropping a *healthy* cache for the rest of
-        // the run. That is the failure PR #178 fixed one layer out.
+        // `with_max_concurrency(1)` is required for correctness, not a tuning
+        // choice. At the default of 8, the writer spawns up to eight `put_part`
+        // tasks, and **each one takes its own permit from the store-wide
+        // `LimitStore`**. One blob slot of the host then becomes eight store
+        // requests, but the host's `split_request_budget` needs one slot to be
+        // one request. Without that:
+        // - a few dozen concurrent uploads use the whole budget of the store;
+        // - a manifest read starts its `METADATA_TIMEOUT` clock while it waits
+        //   behind blob parts, whose own stall bound is ten minutes;
+        // - three such timeouts open the breaker, and heph skips a *healthy*
+        //   cache.
         //
-        // Raising the `LimitStore` ceiling instead would defeat the connection
-        // bound it exists to impose. The cost is losing part pipelining on a
-        // high-latency link for multi-GiB blobs; `REVISION_BLOB_CONCURRENCY`
-        // still fans out across blobs, and can be raised if throughput regresses.
+        // A higher `LimitStore` limit is no fix, since that limit bounds the
+        // connections. The cost of 1 is that the parts of a multi-GiB blob go
+        // one at a time, which is slower on a high-latency link. Blobs still go
+        // in parallel, up to `REVISION_BLOB_CONCURRENCY`, which can be raised if
+        // the throughput is too low.
+        //
+        // The same starvation, caused by the host's own slots:
+        // https://github.com/hephbuild/heph/pull/178
         BufWriter::new(self.store.clone(), path).with_max_concurrency(1)
     }
 
@@ -442,9 +447,9 @@ impl ObjStoreBackend {
     }
 }
 
-/// `e` as object_store reports a refused read, when the store answered with
-/// `status` and object_store dropped it: a listing's failure is a `Generic`
-/// whatever its status was.
+/// `e` with the type object_store gives a refused read, when `status` is a 401 or
+/// a 403. object_store drops the status of a failed listing and reports every
+/// one as a `Generic`.
 fn typed_refusal(
     e: object_store::Error,
     status: Option<u16>,
@@ -464,9 +469,9 @@ fn typed_refusal(
     }
 }
 
-/// Every method's failure goes through [`ObjStoreBackend::told`], so a refused
-/// credential reaches the host typed, and no endpoint's query reaches it,
-/// whichever call failed.
+/// The failure of every method goes through [`ObjStoreBackend::told`]. So
+/// whichever call failed, a refused credential reaches the host typed, and the
+/// query of an endpoint never reaches it.
 #[async_trait]
 impl CacheBackend for ObjStoreBackend {
     async fn get_to_file(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {

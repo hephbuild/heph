@@ -1,67 +1,65 @@
-//! `devenv_runner` — a target that describes a [devenv](https://devenv.sh)
+//! `devenv_runner`: a target that describes a [devenv](https://devenv.sh)
 //! environment, so other targets can run inside it.
 //!
-//! The output is a `runner.json`; that is the entire contract. Targets name
-//! this target with `runner = "//tools/devenv:runner"`, or a whole workspace
-//! does it once with the `exec`/`bash` driver's `runner:` option.
+//! The only output is a `runner.json`. Targets name this target with
+//! `runner = "//tools/devenv:runner"`, or a whole workspace does it once with
+//! the `exec`/`bash` driver's `runner:` option.
 //!
-//! # The plugin has no runner code, and that is deliberate
+//! # The plugin has no runner code
 //!
 //! Both modes reuse a builtin runner:
 //!
-//! - `wrap` captures the environment once, at *runner build time*, and emits it
-//!   as a literal env map. Targets then spawn locally with that environment —
-//!   no `devenv` process per target, no shell evaluation on the hot path.
-//! - `session` emits a `launch` argv and lets the builtin `session` runner hold
-//!   one `devenv shell` open for the whole build, running targets inside it via
-//!   the agent protocol.
+//! - `wrap` captures the environment once, when the runner target is built, and
+//!   writes it as a literal env map. Targets then spawn locally with that
+//!   environment. No target starts a `devenv` process or evaluates a shell.
+//! - `session` writes a `launch` argv. The builtin `session` runner holds one
+//!   `devenv shell` open for the whole build and runs targets inside it over the
+//!   agent protocol.
 //!
-//! What this driver contributes is the *fingerprint*, and getting that right is
-//! the whole job (see [`fingerprint`](self#fingerprinting)).
+//! This driver contributes the *fingerprint* (see
+//! [`fingerprint`](self#fingerprinting)).
 //!
 //! # Which mode
 //!
-//! `wrap` is the one most workspaces want: it is faster, it needs no agent, and
-//! its fingerprint is the strongest available because it *is* the environment.
-//! `session` earns its cost when the environment is not a set of variables —
-//! shell activation with side effects, services devenv starts, state under
-//! `.devenv/` — i.e. when what matters is process ancestry rather than
-//! `environ`.
+//! Most workspaces want `wrap`. It is faster, it needs no agent, and its
+//! fingerprint is the strongest available because it *is* the environment.
+//! `session` is for an environment that is more than a set of variables: shell
+//! activation with side effects, services devenv starts, state under `.devenv/`.
+//! There, a target must be a child process of the shell.
 //!
 //! # Fingerprinting
 //!
-//! A consumer's cache key comes from this target's *hashout* — the bytes of the
+//! A consumer's cache key comes from this target's *hashout*, the bytes of the
 //! `runner.json`. If those bytes did not move when the environment did, every
 //! consumer would keep serving artifacts built in the old one. So both modes
-//! resolve the environment and fold a digest of it into the file, rather than
-//! hashing `devenv.nix` and hoping: `devenv.nix` is Nix source and can `import
-//! ./nix/rust.nix` or read `devenv.local.nix`, none of which the declared inputs
-//! see.
+//! resolve the environment and fold a digest of it into the file. A hash of
+//! `devenv.nix` is not enough: it is Nix source and can `import ./nix/rust.nix`
+//! or read `devenv.local.nix`, which the declared inputs do not see.
 //!
-//! The capture must also be a *pure function of declared inputs*, or the runner
-//! target's own hashout drifts per machine and every consumer full-misses
-//! forever. So `devenv` runs under a cleared environment populated only from
+//! The capture must also be a *pure function of declared inputs*. Otherwise the
+//! runner target's own hashout differs per machine and every consumer always
+//! misses. So `devenv` runs under a cleared environment that holds only
 //! [`TargetSpec::pass_env`], whose values are snapshotted and hashed at parse.
-//! Given a pinned input environment the output is deterministic, which is what
-//! makes taking the captured environment wholesale (minus per-process noise)
-//! sound rather than a denylist gamble.
+//! With a pinned input environment the output is deterministic. That is why it
+//! is sound to take the whole captured environment, minus per-process noise.
 //!
 //! # Keeping what `runner.json` names alive
 //!
 //! A `wrap` runner's `runner.json` names this host's nix store paths, and it is
-//! cached. Nothing roots them: devenv's own root, `.devenv/gc/shell`, lives in
-//! the runner target's sandbox and dangles once the sandbox is deleted, so any
-//! `nix-collect-garbage` can delete what a cached `runner.json` hands every
-//! consumer, and they fail with exit 127 while the cache keeps serving it.
+//! cached. devenv's own root, `.devenv/gc/shell`, does not keep them: it is in
+//! the runner target's sandbox and dangles once the sandbox is deleted. Without
+//! another root, any `nix-collect-garbage` can delete those paths. Consumers
+//! then fail with exit 127 while the cache keeps serving the `runner.json`.
 //!
 //! So each run roots **one** store path whose closure covers every store path
-//! `runner.json` names, under `<state_dir>/gcroots/<addr hash>` in the plugin's
-//! own directory, and declares that one path in `host_paths`. The engine checks it on every local
-//! hit and re-runs the runner when it is gone (see
-//! [`root_store_paths`](Driver::root_store_paths) for which path, and why none
-//! of devenv's own outputs would do). None of it reaches a hash: the root, its
-//! store path and the `nix` that made it are outside the def hash, and
-//! `runner.json` does not change.
+//! `runner.json` names, and declares that one path in `host_paths`. The root is
+//! `<state_dir>/gcroots/<addr hash>`, in the plugin's own directory. The engine
+//! checks the path on every local hit and re-runs the runner when it is gone.
+//! [`root_store_paths`](Driver::root_store_paths) says which path it is, and why
+//! none of devenv's own outputs would do.
+//!
+//! None of it reaches a hash: the root, its store path and the `nix` that made
+//! it are outside the def hash, and `runner.json` does not change.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -84,26 +82,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3;
 
-/// Bump to re-derive every runner this driver produced, when the shape of what
-/// it writes changes.
+/// Bump it when what this driver writes changes shape, to re-derive every runner
+/// it produced. What an entry cached under an older version lacks:
 ///
-/// 2: a `session` target's environment now reaches it. The shape of this file
-/// did not change — the agent did (it composes a target's environment from its
-/// own, which is the shell the launch put it in, instead of starting from an
-/// empty one) — but every result produced under a session runner before that
-/// was built without the environment, so they have to re-derive rather than be
-/// served from the cache.
-///
-/// 3: a `session` config carries `launch_env` (the `pass_env` snapshot).
-/// The session runner now starts the launch from an empty environment, so a
-/// runner cached without it would launch `devenv` with no `PATH` (#580).
-///
-/// 4: a run roots one store path covering every store path `runner.json` names
-/// and declares it in `host_paths`. An entry cached before that declares
-/// nothing, so a garbage-collected path under it would never be noticed; the
-/// bump re-runs each runner once. The `runner.json` bytes are unchanged (this
-/// reaches the def hash only, not the fingerprint), so consumers keep their
-/// keys.
+/// - Before 2: results built under a `session` runner did not get its
+///   environment, because the agent started a target from an empty one. The file
+///   has the same shape, but those results must not be served.
+/// - Before 3: a `session` config has no `launch_env` (the `pass_env` snapshot).
+///   The session runner starts the launch from an empty environment, so such a
+///   runner would launch `devenv` with no `PATH`.
+///   <https://github.com/hephbuild/heph/issues/580>
+/// - Before 4: an entry declares no `host_paths`, so nothing would notice that a
+///   store path it names was garbage-collected. The `runner.json` bytes are the
+///   same in 4. This version reaches the def hash only, not the fingerprint, so
+///   consumers keep their keys.
 const FORMAT_VERSION: u32 = 4;
 
 /// The file a runner target must produce.
@@ -115,8 +107,7 @@ const OUT_FILE: &str = "runner.json";
 ///
 /// These are the *default* `pass_env`. They are snapshotted and hashed at parse
 /// like any other `pass_env`, so the capture stays a pure function of declared
-/// inputs — and so switching nixpkgs channels re-derives rather than serving a
-/// runner built against the old one.
+/// inputs. A switch of nixpkgs channel therefore re-derives the runner.
 const DEFAULT_PASS_ENV: &[&str] = &[
     "HOME",
     "USER",
@@ -139,20 +130,19 @@ const DEFAULT_PASS_ENV: &[&str] = &[
 /// Variables dropped from the *captured* environment.
 ///
 /// Everything here varies per invocation or per directory, and the runner's
-/// output is a cache key: one of these surviving makes the hashout move on
-/// every build and full-misses every consumer in the workspace, forever, with
-/// nothing erroring and nothing pointing at the cause.
+/// output is a cache key. If one of these stays in, the hashout moves on every
+/// build and every consumer in the workspace always misses. No error points at
+/// the cause.
 ///
-/// The `DEVENV_*` entries are not just noise, they are actively wrong to pass
-/// on. They point at the runner target's **sandbox**, which is deleted as soon
-/// as the target is cached — so a consumer receiving them would get paths that
-/// no longer exist. `DEVENV_PROFILE` is deliberately absent from this list: it
-/// is a content-addressed store path, it is stable, and it is what the
-/// fingerprint is derived from.
+/// The `DEVENV_*` entries are also wrong to pass on. They point at the runner
+/// target's **sandbox**, which is deleted as soon as the target is cached, so a
+/// consumer would get paths that do not exist. `DEVENV_PROFILE` is not in this
+/// list on purpose: it is a stable, content-addressed store path, and the
+/// fingerprint is derived from it.
 ///
-/// This is a denylist, which is only sound because the *input* environment is a
-/// strict hashed allowlist: with the input pinned, what devenv adds is a
-/// function of the declared inputs plus these known-volatile few.
+/// A denylist is sound here only because the *input* environment is a strict
+/// hashed allowlist. With the input pinned, what devenv adds is a function of
+/// the declared inputs plus these few volatile variables.
 const CAPTURE_DENY: &[&str] = &[
     "PWD",
     "OLDPWD",
@@ -170,7 +160,7 @@ const CAPTURE_DENY: &[&str] = &[
     "DEVENV_TASK_FILE",
 ];
 
-/// The variable carrying devenv's resolved profile — a content-addressed nix
+/// The variable that holds devenv's resolved profile: a content-addressed nix
 /// store path, and the strongest fingerprint available.
 const DEVENV_PROFILE: &str = "DEVENV_PROFILE";
 
@@ -209,8 +199,8 @@ fn is_store_name_byte(b: u8) -> bool {
 ///
 /// A store path ends where its name does, and the name runs as far as the bytes
 /// nix allows in one. A path followed by a byte nix also allows in a name is
-/// therefore read too long — `-fmacro-prefix-map=<path>=<other>` reads as
-/// `<path>=`, and a path ending a sentence as `<path>.` — and
+/// therefore read too long: `-fmacro-prefix-map=<path>=<other>` reads as
+/// `<path>=`, and a path that ends a sentence as `<path>.`.
 /// [`resolve_store_paths`] trims it against the store.
 fn store_path_tokens<'a>(text: &'a str, store_dir: &str) -> BTreeSet<&'a str> {
     let prefix = format!("{store_dir}/");
@@ -239,24 +229,23 @@ fn store_path_tokens<'a>(text: &'a str, store_dir: &str) -> BTreeSet<&'a str> {
 /// The store paths among `tokens` that exist, each trimmed to the path it names.
 ///
 /// A token that does not exist is retried one byte shorter at a time, down to a
-/// one-byte name, which undoes [`store_path_tokens`]'s over-long read whatever
-/// name byte followed the path (`=`, `.`, `-`, `+`, `_`, `?`). The longest
-/// prefix that exists is the path: its hash part covers its name, so no other
-/// store path shares that hash. A path that exists costs one `stat`; only a
-/// miss walks back through the name.
+/// one-byte name. This undoes the over-long read of [`store_path_tokens`],
+/// whatever name byte followed the path (`=`, `.`, `-`, `+`, `_`, `?`). The
+/// longest prefix that exists is the path: its hash part covers its name, so no
+/// other store path shares that hash. A path that exists costs one `stat`; only
+/// a miss walks back through the name.
 ///
 /// One that still does not exist is left out: a path that is not in the store
-/// now cannot go missing from it, and nix refuses to root it.
+/// cannot go missing from it, and nix refuses to root it.
 ///
-/// Accepted exemption: a `nix-collect-garbage` between devenv's capture and
-/// this check can delete a path the capture named. It is then left out like a
-/// path that was never built, and the root does not cover it: the declared
-/// closure under-reports what `runner.json` names, which the engine trusts
-/// (I2), so the cached entry stays a hit and a consumer that runs the missing
-/// path fails. Nothing here can tell the two apart or bring the path back, and
-/// failing the run instead would fail every runner whose environment names an
-/// unbuilt path. It is logged at warn, naming the path, so the failure a
-/// consumer hits later can be traced to it; re-running the runner rebuilds it.
+/// Known limit: a `nix-collect-garbage` between devenv's capture and this check
+/// can delete a path the capture named. It is then left out like a path that was
+/// never built, and the root does not cover it. The engine trusts the declared
+/// paths, so the cached entry stays a hit and a consumer that runs the missing
+/// path fails. Nothing here can tell the two cases apart or bring the path back.
+/// To fail the run instead would fail every runner whose environment names an
+/// unbuilt path. A warning in the log names the path, so a consumer's later
+/// failure can be traced to it. Re-running the runner rebuilds the path.
 fn resolve_store_paths(tokens: Vec<String>, store_dir_len: usize) -> BTreeSet<String> {
     // `<store_dir>/<hash>-` and one byte of name.
     let min_len = store_dir_len + 1 + STORE_HASH_LEN + 2;
@@ -311,11 +300,10 @@ fn root_expr(paths: &BTreeSet<String>) -> String {
 /// Strip per-invocation noise from *inside* a value.
 ///
 /// `NIX_CFLAGS_COMPILE` carries `-frandom-seed=<token>`, which nix regenerates
-/// on every invocation. A name-based denylist cannot see it — the variable is
-/// wanted, only that fragment is volatile — and leaving it in was enough on its
-/// own to make the capture differ between two evaluations of an identical
-/// environment. The seed only feeds symbol-name generation, so dropping it
-/// costs nothing.
+/// on every invocation. If it stays in, two evaluations of an identical
+/// environment give different captures. A denylist of names cannot remove it,
+/// because the rest of the variable is wanted. The seed only feeds symbol-name
+/// generation, so dropping it costs nothing.
 fn normalize_value(value: &str) -> String {
     if !value.contains("-frandom-seed=") {
         return value.to_string();
@@ -338,12 +326,11 @@ pub(crate) struct TargetSpec {
     /// devenv profile to enter, if any.
     pub profile: String,
     /// The environment's own files (`devenv.nix`, `devenv.lock`, `devenv.yaml`,
-    /// anything they import), as target addresses — typically a `glob`.
+    /// anything they import), as target addresses, typically a `glob`.
     ///
     /// These make the runner rebuild when the environment's definition changes.
-    /// They are not what the fingerprint is derived from: a `devenv.nix` can
-    /// import files nobody declared, so the fingerprint comes from the
-    /// *resolved* environment instead.
+    /// The fingerprint is not derived from them: a `devenv.nix` can import files
+    /// nobody declared, so it comes from the *resolved* environment instead.
     pub deps: Vec<String>,
     /// Host environment variables `devenv` may see, hashed at parse.
     /// Defaults to the set devenv needs to reach the nix store and the network.
@@ -359,8 +346,8 @@ pub struct DevenvDef {
     pub mode: Mode,
     pub root: String,
     pub profile: String,
-    /// Snapshotted at parse and hashed — this is what keeps the capture a pure
-    /// function of declared inputs.
+    /// Snapshotted at parse and hashed, which keeps the capture a pure function
+    /// of declared inputs.
     pub pass_env: BTreeMap<String, String>,
 }
 
@@ -420,10 +407,10 @@ impl Mode {
 /// `config()` reports. The cdylib exports exactly this list, and in-process
 /// tests that stand the plugin up take it from here rather than from a copy.
 ///
-/// The gcroots are in `state_dir`, the plugin's own directory. Those that an
-/// older heph's plugin made in `<home>/devenv-runner` are left as they are:
-/// they go on keeping what a cached `runner.json` names, and only the user
-/// deletes them.
+/// The gcroots are in `state_dir`, the plugin's own directory. The plugin of an
+/// older heph made them in `<home>/devenv-runner`. Those are left as they are:
+/// they still keep what a cached `runner.json` names, and only the user deletes
+/// them.
 pub fn managed_drivers(
     opts: &hplugin::config::Options,
     state_dir: &Path,
@@ -557,10 +544,9 @@ impl ManagedDriver for Driver {
                         collect: true,
                     }],
                 }],
-                // Local yes, remote never. The captured environment names this
-                // machine's nix store paths; publishing it would let one host's
-                // answer key another's builds, which is the cross-machine
-                // mix-up the fingerprint exists to prevent.
+                // Cached locally, never remotely. The captured environment names
+                // this machine's nix store paths. If it were published, one
+                // host's environment would key another host's builds.
                 cache: CacheConfig::on(false),
                 hash,
                 resources: spec.resources,
@@ -586,7 +572,7 @@ impl ManagedDriver for Driver {
     ) -> anyhow::Result<ManagedRunResponse> {
         let def = req.request.target.def_de::<DevenvDef>().clone();
         // Under `log_capture` the request's writers are the run's log. An older
-        // host gets no log from this driver, as before.
+        // host gets no log from this driver.
         let mut log = req
             .request
             .log_capture
@@ -654,12 +640,11 @@ impl ManagedDriver for Driver {
 impl Driver {
     /// The runner-specific half of `runner.json`.
     ///
-    /// Extracted from `run` so both shapes are assertable without a sandbox, a
-    /// nix store, or a `devenv` on PATH — the capture is the slow, impure part,
-    /// and what it is turned *into* is the part that decides whether a target
-    /// gets an environment.
-    /// `wrap` hands the environment over as data; `session` hands over the argv
-    /// that enters it and lets the agent's own `environ` be the environment (see
+    /// Separate from `run` so that a test can check both shapes without a
+    /// sandbox, a nix store, or a `devenv` on PATH.
+    ///
+    /// `wrap` hands the environment over as data. `session` hands over the argv
+    /// that enters it, and the agent's own `environ` is the environment (see
     /// `hexecrunner::agent`). Both fingerprint the same capture.
     fn runner_config(
         &self,
@@ -683,12 +668,12 @@ impl Driver {
                     "launch": launch,
                     // The same hashed snapshot the capture ran under, so the
                     // session is launched the way the fingerprinted capture
-                    // was — and nothing else of heph's environment reaches it
-                    // (the session runner clears the rest).
+                    // was. Nothing else of heph's environment reaches it: the
+                    // session runner clears the rest.
                     "launch_env": def.pass_env,
                     // The launch resolves its environment relative to where it
-                    // runs, and the runner target's sandbox is gone by then —
-                    // so point it at the real tree, not the sandbox copy.
+                    // runs. The runner target's sandbox is gone by then, so
+                    // this is the real tree, not the sandbox copy.
                     "cwd": cwd,
                 })
             }
@@ -697,15 +682,14 @@ impl Driver {
 
     /// Ask devenv what environment it provides.
     ///
-    /// `env -0`, not `env`: a value may legitimately contain a newline, and a
-    /// line-split capture would tear it in half and hand targets a truncated
-    /// variable.
+    /// `env -0`, not `env`: a value may contain a newline, and a capture split by
+    /// line would hand targets a truncated variable.
     ///
-    /// Under `log_capture` (`log` is `Some`) devenv's stderr — building the
-    /// shell — reaches the run's log as it is written, and a failure is the exit
-    /// status with no log path. Its stdout is the environment: data, never the
-    /// log on either host (it can hold any `pass_env` value). An older host
-    /// keeps no log, as before.
+    /// Under `log_capture` (`log` is `Some`) devenv's stderr, the output of
+    /// building the shell, reaches the run's log as it is written. A failure is
+    /// then the exit status with no log path. An older host keeps no log. The
+    /// stdout is the environment, which can hold any `pass_env` value, so it
+    /// never goes to the log on either host.
     async fn capture_env(
         &self,
         root: &std::path::Path,
@@ -726,9 +710,8 @@ impl Driver {
         let spec = proc_exec::Spec {
             program: PathBuf::from(&self.devenv_bin),
             args,
-            // Cleared, populated only from the hashed snapshot. This is what
-            // makes the capture reproducible rather than a photograph of
-            // whoever's shell happened to run the build.
+            // Only the hashed snapshot. This makes the capture reproducible:
+            // the shell that ran the build does not reach it.
             env: def
                 .pass_env
                 .iter()
@@ -763,9 +746,9 @@ impl Driver {
     ///
     /// A path this run builds itself: `builtins.toFile` over
     /// `builtins.storePath` of every store path `doc` names, so its references
-    /// are exactly those paths and its closure covers them by construction.
-    /// `nix build --out-link` writes and roots it in one step, so it is never
-    /// unrooted for a garbage collection to take.
+    /// are exactly those paths and its closure covers them. `nix build
+    /// --out-link` writes and roots it in one step, so a garbage collection
+    /// never finds it without a root.
     ///
     /// None of devenv's own outputs covers what a captured environment names
     /// (measured on devenv 2.4):
@@ -780,12 +763,12 @@ impl Driver {
     /// - None covers a store path that reaches the capture through `pass_env`,
     ///   such as a `PATH` inherited from an outer nix shell.
     ///
-    /// Each is also a devenv implementation detail that has moved between
-    /// versions; the root depends only on what `runner.json` says.
+    /// Each is also a devenv implementation detail that differs between versions.
+    /// The root depends only on what `runner.json` says.
     ///
     /// # What is scanned
     ///
-    /// The output, not the capture: a `session` runner's file names its launch
+    /// The output, not the capture. A `session` runner's file names its launch
     /// argv and the real tree, not the environment, so it roots only a `bin:`
     /// that is a store path. A file that names no store path roots nothing,
     /// declares nothing, and runs no `nix`.
@@ -820,10 +803,10 @@ impl Driver {
         let gcroot = self.gcroots_dir.join(addr_hash);
         // `nix build --out-link` replaces a link into the store in place
         // (`LocalFSStore::addPermRoot`), so the last run's root holds until
-        // this one lands, and a failed build leaves it rooted. Removing it
-        // first would open a window with nothing rooted. Nix refuses anything
-        // else at that path — a file, a link out of the store — which heph never
-        // writes there; only that is cleared.
+        // the new one is written, and a failed build leaves it in place. If it
+        // were removed first, nothing would be rooted for a while. Nix refuses
+        // anything else at that path, such as a file or a link out of the
+        // store. heph never writes those there; only they are cleared.
         let replaceable = match tokio::fs::read_link(&gcroot).await {
             Ok(target) => target.starts_with(&self.store_dir),
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
@@ -938,11 +921,12 @@ impl Driver {
 /// `cwd` of a session's launch.
 ///
 /// A session outlives the runner target's sandbox, which is deleted as soon as
-/// the target is cached, so the launch has to point at the workspace, not at a
-/// directory that will be gone. Relative, because it is in `runner.json`, whose
-/// bytes are in the key of every target that runs there: the session runner
-/// joins it to the workspace it runs in. `.` for the workspace's root itself,
-/// since a session without a `cwd` starts in `/`.
+/// the target is cached, so the launch points at the workspace.
+///
+/// The path is relative because the bytes of `runner.json` are in the key of
+/// every target that runs there. The session runner joins it to the workspace it
+/// runs in. The workspace's root itself is `.`, since a session without a `cwd`
+/// starts in `/`.
 fn launch_cwd(package: &str, root: &str) -> String {
     match (package, root) {
         ("", "") => ".".to_owned(),
@@ -954,12 +938,10 @@ fn launch_cwd(package: &str, root: &str) -> String {
 /// Reject a `root` that would escape the sandbox.
 ///
 /// `run` resolves the devenv root as `sandbox_pkg_dir.join(root)`, and
-/// `PathBuf::join` *discards the base* when handed an absolute path — so a bare
-/// `root = "/etc"` would evaluate a devenv outside the sandbox entirely, and
-/// `..` would climb out of it. Both would make the capture depend on tree state
-/// the target never declared, which is the whole thing the declared deps exist
-/// to prevent. Caught at parse so the error names the field rather than
-/// surfacing as a confusing evaluation somewhere else on the disk.
+/// `PathBuf::join` *discards the base* when it gets an absolute path. So
+/// `root = "/etc"` would evaluate a devenv outside the sandbox, and `..` would
+/// climb out of it. Both would make the capture depend on files the target never
+/// declared. The check is at parse so that the error names the field.
 fn check_root(root: &str) -> anyhow::Result<()> {
     let path = std::path::Path::new(root);
     if path.is_absolute() {
@@ -999,17 +981,15 @@ fn parse_env0(bytes: &[u8]) -> BTreeMap<String, String> {
 
 /// A fingerprint for the resolved environment.
 ///
-/// Derived, never authored, and derived from what devenv actually produced
-/// rather than from the files it was asked to read — `devenv.nix` can import
-/// files nobody declared, so a source-file hash would miss exactly the change
-/// that matters.
+/// Derived from what devenv produced, not from the files it read: `devenv.nix`
+/// can import files nobody declared, and a hash of the source files would miss a
+/// change in those.
 ///
 /// Prefers `DEVENV_PROFILE`, the nix store path devenv resolved the environment
-/// to. It is content-addressed, so it changes when and only when the
-/// environment changes, and it is identical across machines and directories —
-/// which a digest of the whole environment is not, however carefully the
-/// volatile parts are filtered. The digest is the fallback for a devenv that
-/// does not export it.
+/// to. It is content-addressed, so it changes when and only when the environment
+/// changes, and it is identical across machines and directories. A digest of the
+/// whole environment is not, however carefully the volatile parts are filtered.
+/// The digest is the fallback for a devenv that does not export the profile.
 fn fingerprint_of(env: &BTreeMap<String, String>) -> String {
     if let Some(profile) = env.get(DEVENV_PROFILE)
         && let Some(hash) = profile.rsplit('/').next()
@@ -1035,9 +1015,8 @@ mod tests {
         assert_eq!(Mode::parse("session").expect("session"), Mode::Session);
     }
 
-    /// The schema lists exactly what `Mode::parse` takes — `""` included, since
-    /// the parser takes it — so the LSP never flags a valid mode; an absent
-    /// `mode` is the default.
+    /// The schema lists exactly what `Mode::parse` takes, `""` included, so the
+    /// LSP never flags a valid mode. An absent `mode` is the default.
     #[test]
     fn mode_schema_is_the_literals_parse_takes() {
         let absent = TargetSpec::from(&Default::default()).expect("absent mode");
@@ -1074,9 +1053,8 @@ mod tests {
     ///
     /// `wrap` spawns targets here, so the environment has to be data. `session`
     /// puts an agent inside the environment, so the agent's own `environ` is the
-    /// environment — declaring a copy would be a second thing to keep in sync
-    /// with the first, and the fingerprint (which both modes derive from the
-    /// same capture) is what the consumer's cache key rests on either way.
+    /// environment, and a declared copy could differ from it. In both modes the
+    /// consumer's cache key rests on the fingerprint of the same capture.
     ///
     /// What `session` does carry is the launch's own environment: the
     /// `pass_env` snapshot the capture ran under, never the captured result.
@@ -1110,8 +1088,8 @@ mod tests {
         assert!(msg.contains("session"), "{msg}");
     }
 
-    /// `env -0`, because a value may contain a newline and a line-split capture
-    /// would hand the target half of it.
+    /// `env -0`, because a value may contain a newline and a capture split by
+    /// line would hand the target half of it.
     #[test]
     fn env0_survives_a_newline_in_a_value() {
         let raw = b"A=1\nstill-a\0B=2\0";
@@ -1121,8 +1099,8 @@ mod tests {
     }
 
     /// Per-process noise must not reach the capture: it would move the runner's
-    /// hashout on every invocation, and every consumer would full-miss forever
-    /// with nothing pointing at why.
+    /// hashout on every invocation, and every consumer would always miss, with
+    /// no error.
     #[test]
     fn per_process_noise_is_dropped() {
         let raw = b"PWD=/a\0SHLVL=3\0_=/usr/bin/env\0OLDPWD=/b\0KEEP=yes\0";
@@ -1130,9 +1108,8 @@ mod tests {
         assert_eq!(env.keys().collect::<Vec<_>>(), vec!["KEEP"]);
     }
 
-    /// The three ways a real capture was non-deterministic, before an e2e test
-    /// against a real devenv caught them. Any one of them makes every consumer
-    /// in the workspace full-miss forever, silently.
+    /// The parts of a real devenv capture that are not deterministic. Any one of
+    /// them makes every consumer in the workspace always miss, with no error.
     #[test]
     fn the_volatile_parts_of_a_real_capture_are_dropped() {
         let raw = b"DEVENV_ROOT=/tmp/a\0DEVENV_DOTFILE=/tmp/a/.devenv\0DEVENV_STATE=/tmp/a/.devenv/state\0DEVENV_RUNTIME=/tmp/devenv-c555f66\0DEVENV_TASK_FILE=/nix/store/zzz-tasks.json\0DEVENV_CMDLINE=shell -- env -0\0DEVENV_PROFILE=/nix/store/qb2i0-devenv-profile\0KEEP=yes\0";
@@ -1144,9 +1121,9 @@ mod tests {
         );
     }
 
-    /// `-frandom-seed` lives *inside* `NIX_CFLAGS_COMPILE`, so no name-based
-    /// filter can see it — and on its own it was enough to make two evaluations
-    /// of an identical environment differ.
+    /// `-frandom-seed` is *inside* `NIX_CFLAGS_COMPILE`, so no filter on names can
+    /// see it. If it stays in, two evaluations of an identical environment
+    /// differ.
     #[test]
     fn the_random_seed_is_stripped_from_inside_a_value() {
         let a = normalize_value("-frandom-seed=35f61pidv5 -isystem /nix/store/x/include");
@@ -1161,9 +1138,9 @@ mod tests {
         assert_eq!(normalize_value(v), v);
     }
 
-    /// The profile is a content-addressed store path, so it is the same on
-    /// every machine and in every directory for a given environment — which a
-    /// digest of the whole environment is not, however carefully filtered.
+    /// The profile is a content-addressed store path, so it is the same on every
+    /// machine and in every directory for a given environment. A digest of the
+    /// whole environment is not, however carefully filtered.
     #[test]
     fn the_fingerprint_prefers_the_profile_store_path() {
         let env = BTreeMap::from([
@@ -1189,8 +1166,8 @@ mod tests {
         assert!(fingerprint_of(&BTreeMap::new()).starts_with("devenv:"));
     }
 
-    /// The fingerprint must move when the environment does — that is the whole
-    /// reason it exists, and the property a consumer's cache key rests on.
+    /// The fingerprint must move when the environment does: a consumer's cache key
+    /// rests on it.
     #[test]
     fn the_fingerprint_tracks_the_environment() {
         let a = BTreeMap::from([("PATH".to_string(), "/nix/store/aaa/bin".to_string())]);
@@ -1424,7 +1401,8 @@ mod log_tests {
         let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
         let mut request = RunRequest::new(&id, def, &sandbox);
         request.tree_root_path = dir.join("ws");
-        // As the engine says it of each run; a loaded plugin gets none without.
+        // The engine sets it for each run. Without it, the run of a loaded
+        // plugin's driver is refused.
         request.hashin = Some("k");
         request.log_capture = log_capture;
         request.stdout = Some(&mut out);
@@ -1542,8 +1520,8 @@ mod log_tests {
 
     /// A failed shell under `log_capture`: devenv's stderr is in the log, and
     /// the error is the exit status, naming no log path and not repeating it.
-    /// An older host keeps today's error, with stderr in the message, and its
-    /// writers see nothing.
+    /// Under an older host the error has stderr in its message, and the writers
+    /// see nothing.
     #[tokio::test]
     async fn a_failed_shell_is_logged_under_log_capture_and_unchanged_without() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1831,7 +1809,7 @@ echo '{root}'"#,
         assert_eq!(references(root.as_str()), BTreeSet::from([devenv]));
     }
 
-    /// I1: rooting reaches no hash. The def hash and the `runner.json` bytes are
+    /// Rooting reaches no hash. The def hash and the `runner.json` bytes are
     /// the same whether a run roots or not, whichever home it roots under and
     /// whichever `nix` does it.
     #[tokio::test]
@@ -1844,7 +1822,8 @@ echo '{root}'"#,
         let other = tempfile::tempdir().expect("tempdir");
         let mut elsewhere = fake(other.path(), &body);
         // The same `devenv` and store, through another `nix` under another home.
-        // (`bin:` is hashed, rightly: it decides what the capture is.)
+        // `bin:` stays the same because it is hashed: it decides what the
+        // capture is.
         elsewhere.devenv_bin = rooting.devenv_bin.clone();
         elsewhere.store_dir = rooting.store_dir.clone();
         fake_nix_rooting_in(other.path(), dir.path());
@@ -1907,8 +1886,8 @@ echo '{root}'"#,
         );
     }
 
-    /// Something at the gcroot that nix would refuse to replace — a file, a link
-    /// out of the store — is cleared, so the run roots rather than fails.
+    /// Something at the gcroot that nix would refuse to replace (a file, a link
+    /// out of the store) is cleared, so the run roots rather than fails.
     #[tokio::test]
     async fn what_nix_would_refuse_at_the_gcroot_is_cleared() {
         for plant in ["file", "link out of the store"] {

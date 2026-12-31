@@ -751,8 +751,8 @@ async fn commands_run_against_any_source() {
     );
 }
 
-/// Item 12: outside a workspace `list` widens to every workspace on its own,
-/// and says so on stderr; `--all`, or a workspace to narrow to, says nothing.
+/// Outside a workspace `list` widens to every workspace on its own, and says so
+/// on stderr. With `--all`, or a workspace to narrow to, it says nothing.
 #[test]
 fn list_notes_when_it_widens_outside_a_workspace() {
     assert_eq!(
@@ -763,7 +763,7 @@ fn list_notes_when_it_widens_outside_a_workspace() {
     assert_eq!(list::scope_note(false, Some("/w/pacu")), None);
 }
 
-/// Item 9: every state's next step, as `show --json`'s `next` and as the
+/// Every state's next step, as `show --json`'s `next` and as the
 /// human `Next:` line (the bare command, the reason on its own line).
 #[tokio::test]
 async fn next_is_structured_for_every_state() {
@@ -949,7 +949,7 @@ async fn next_is_structured_for_every_state() {
         let out = run_show(&sources, &id.encode(), false).await.expect("show");
         let want = format!("\nNext: {}\n  {reason}\n", command.unwrap_or("nothing"));
         assert!(out.ends_with(&want), "case {n}: {out}");
-        // Item 11: a quiet session says how long, and what is still open.
+        // A quiet session says how long, and what is still open.
         if kind == "inflight" {
             assert_eq!(json["state"], "quiet");
             assert!(
@@ -960,10 +960,10 @@ async fn next_is_structured_for_every_state() {
     }
 }
 
-/// CLI-16/18: a failed session's `next` names `heph inspect failure` for a
-/// culprit only. A target a dependency took down has no record of its own, so
-/// it is never the one named, even when it ended first; with no culprit
-/// recorded at all, the hint is a rerun.
+/// A failed session's `next` names `heph inspect failure` for a culprit only. A
+/// target that failed because of a dependency has no record of its own, so it
+/// is never the one named, even when it ended first. With no culprit recorded
+/// at all, the hint is a rerun.
 #[tokio::test]
 async fn session_show_next_hint_only_for_culprits() {
     let end = |at: u64, addr: &str, upstream_of: Option<&str>| {
@@ -1241,9 +1241,9 @@ async fn empty_events_say_no_events_recorded() {
     assert!(out.contains("\nno events recorded\n"), "{out}");
 }
 
-/// The `heph session show` clause of `standing_yes_covers_later_requests`:
-/// a Y (or N) the run's terminal set is printed, and in `--json`, for as
-/// long as it acts; a build with none, and a build that is over, print none.
+/// `heph session show` prints a Y (or N) set in the run's terminal, also in
+/// `--json`, for as long as it acts. A build with none, and a build that is
+/// over, print none.
 #[tokio::test]
 async fn show_prints_the_standing_decision() {
     use crate::tui::session::ApprovalStanding;
@@ -1300,7 +1300,7 @@ async fn show_prints_the_standing_decision() {
             }
         }
 
-        // The build ended: the decision acts on nothing any more.
+        // The build ended, so the decision acts on nothing.
         records.push(SessionRecord::session(
             T0 + 50,
             SessionRecordKind::Finished { stopped: false },
@@ -1474,7 +1474,7 @@ async fn download_wait_is_named_as_a_wait() {
     assert_eq!(listed[0]["now"], "//a:x waits for go sdk");
 }
 
-/// U3: `status.json` keeps the first entries of each list, with the full count;
+/// `status.json` keeps the first entries of each list, with the full count.
 /// `show` folds the event log and has them all.
 #[tokio::test]
 async fn status_lists_are_capped_and_show_has_them_all() {
@@ -1612,9 +1612,8 @@ async fn older_viewer_warns_on_newer_heph() {
     );
 }
 
-/// `attach` mirrors a session's end as heph's own codes, 0, 1 or 130 (U15);
-/// its own failures are ordinary errors (exit 1 in `main`), never a
-/// [`SessionExit`].
+/// `attach` mirrors a session's end as heph's own codes, 0, 1 or 130. Its own
+/// failures are ordinary errors (exit 1 in `main`), never a [`SessionExit`].
 #[test]
 fn exit_code_mapping() {
     assert_eq!(exit_code(&SessionExit::mirrored(1).into()), Some(1));
@@ -1639,7 +1638,7 @@ fn exit_code_mapping() {
     assert_eq!(code(Outcome::Ended(None)), Err(None));
     assert_eq!(code(Outcome::Lost), Err(None));
 
-    // U1: a code that does not mirror as itself is named on stderr.
+    // A code that does not mirror as itself is named on stderr.
     let note = |o| attach::exit_note(id, o);
     for other in [2, 125, 255, -1, 256, i32::MIN] {
         assert_eq!(
@@ -1709,7 +1708,7 @@ async fn attach_mirrors_the_session_exit() {
     };
     let new_sink = || crate::tui::LogSink::new_direct_with(std::sync::Arc::clone(&slot));
     // The line backend leaves the sink's mode alone, so a buffered sink holds
-    // everything `attach` wrote to stderr (D-3).
+    // everything `attach` wrote to stderr.
     let sink = new_sink();
     let mut stderr = sink.switch_to_buffered();
     let err = run(done, sink).await.expect_err("exit 3");
@@ -1774,10 +1773,10 @@ fn attach_is_the_dashboard() {
     assert!(!view.full_screen(), "an ended gc session lost its line");
 }
 
-/// The end the follow saw goes into the feed, so the interactive view holds
-/// it, with the exit code attach mirrors unchanged; a lost session is shown
-/// at its last record. A `q` or Ctrl-C that raced the end is a request to
-/// leave, so nothing holds.
+/// The end that the follow saw goes into the feed, so the interactive view
+/// stays up and shows it. The exit code that `attach` mirrors is unchanged. A
+/// lost session is shown at its last record. A `q` or Ctrl-C that raced the end
+/// is a request to leave, so the view does not stay up.
 #[test]
 fn an_ended_session_is_held_unless_the_user_already_left() {
     use crate::tui::session::{EndKind, SessionEnd};
@@ -1830,12 +1829,14 @@ fn an_ended_session_is_held_unless_the_user_already_left() {
 }
 
 /// The detach listener is armed when `trigger_on` returns, not when its task
-/// is first polled: the signal is raised on this current-thread runtime
-/// before it yields, so the task cannot have run yet. With the listener
-/// created inside the task (what `ctrl_c()` amounts to), the signal keeps its
-/// default action and kills the test binary. SIGALRM stands in for SIGINT
-/// because nothing else in this binary listens for it, and a SIGINT would
-/// detach every `attach` running in parallel in this process.
+/// is first polled. The test raises the signal on this current-thread runtime
+/// before it yields, so the task cannot have run yet. If the task created the
+/// listener, as with `ctrl_c()`, the signal would keep its default action and
+/// kill the test binary.
+///
+/// The test uses SIGALRM instead of SIGINT because nothing else in this binary
+/// listens for it. A SIGINT would detach every `attach` running in parallel in
+/// this process.
 #[tokio::test]
 async fn detach_listener_is_armed_before_its_task_runs() {
     let (trigger, mut rx) = hcore::shutdown::ShutdownTrigger::new();
@@ -1852,13 +1853,14 @@ async fn detach_listener_is_armed_before_its_task_runs() {
     task.abort();
 }
 
-/// Attach's own wiring of the approval view: a recorded session with a
-/// pending request, followed from its directory into the viewer's feed, and
-/// the viewer built as `attach` builds it. With the run's home recorded, the
-/// view reads the notice from the run's store (here a workspace source file)
-/// by the sources the session recorded, through the engine's reader; with
-/// another home recorded, the readers are unavailable and the notice reads
-/// "notice unavailable", never its text.
+/// How `attach` wires the approval view: a recorded session with a pending
+/// request is followed from its directory into the viewer's feed, and the
+/// viewer is built as `attach` builds it.
+///
+/// With the run's home recorded, the view reads the notice from the run's store
+/// (here a workspace source file), by the sources the session recorded, through
+/// the engine's reader. With another home recorded, the readers are unavailable
+/// and the notice reads "notice unavailable", never its text.
 #[tokio::test(flavor = "multi_thread")]
 async fn attach_reads_a_pending_notice_from_the_run_home() {
     use crate::tui::session::{ApprovalPrompt, ApprovalPromptNotice, ApprovalQueued, FileSource};
@@ -2101,7 +2103,7 @@ fn replayed_text_keeps_only_sgr() {
             "a\\u{61c}b",
             "a\\u{61c}b",
         ),
-        // U36: the set log tails and messages escape.
+        // The set that log tails and messages escape too.
         ("line separator", "a\u{2028}b", "a\\u{2028}b", "a\\u{2028}b"),
         (
             "paragraph separator",
@@ -2143,7 +2145,7 @@ fn replayed_text_keeps_only_sgr() {
             );
         }
     }
-    // A no-colour sink gets exactly what `escape_text` gave before.
+    // A no-colour sink gets exactly what `escape_text` gives.
     for &(name, input, _, plain) in table {
         assert_eq!(escape_text(input), plain, "{name}");
     }
@@ -2634,7 +2636,7 @@ fn lsp_read_phase(
 }
 
 /// Across a session's lifecycle (live, then its owner writes its end and
-/// lets the lock go), the LSP's reads write nothing (I10).
+/// lets the lock go), the LSP's reads write nothing.
 #[test]
 fn lsp_sessions_never_write() {
     let tmp = hcore::fsutil::tempdir().expect("tempdir");

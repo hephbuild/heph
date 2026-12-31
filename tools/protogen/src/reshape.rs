@@ -2,7 +2,7 @@
 //!
 //! - One trait per number that changed something, `ReshapeNNNN`, with an `up` and a `down` for each
 //!   message that it changed. None has a default, not even where there is nothing to do: a `down`
-//!   that a developer forgot would otherwise lose something without a word. The converter file's
+//!   that a developer forgot would otherwise lose data silently. The converter file's
 //!   `revs::RNNNN` implements it.
 //! - The walk to those messages, `Reshaped`, for each one that is one or holds one.
 //! - One `Way` per payload of an op that a reshape reaches, which `ops.rs` names.
@@ -246,8 +246,9 @@ fn walks(out: &mut String, protocol: &Protocol, message: &Message) {
     out.push_str("}\n");
 }
 
-/// The step of every message inside, which is in a field that the older number has: on both sides of
-/// the outer message's own converter that is where they are when their turn comes.
+/// The step of every message inside. It looks only in fields that the older number has. On the way up
+/// it runs before the outer message's own converter, and on the way down after it, so the messages
+/// are in those fields both times.
 fn inside(g: &Gen, number: u32, way: &str) -> String {
     let holds = |ty: &Type| {
         let message = ty.message();

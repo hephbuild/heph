@@ -1,21 +1,21 @@
 //! `heph session`: what a second terminal sees of a running heph.
 //!
-//! Process-level by nature: a session is how one heph *process* is watched
-//! from another, a lock wait names the holder's pid (one per process), and
-//! the guarantees are about how a process ends — its exit code, a signal, a
-//! `SIGKILL` no in-process test can survive. The recording's own logic is
-//! unit-tested in `crates/tui` and `src/commands/session`.
+//! These tests need real processes. With a session, one heph *process* watches
+//! another, and a lock wait names the holder's pid, one per process. The tests
+//! also check how a process ends: its exit code, a signal, or a `SIGKILL`, which
+//! no in-process test can survive. `crates/tui` and `src/commands/session` have
+//! the unit tests of the recording itself.
 
 mod common;
 
 use common::session::{Bg, SHORT, id_in, last_end, list_entry, lock_free, sessions_dir};
 use common::{Dist, Workspace, describe, signal, wait_until};
 
-/// `exit3` is an entrypoint whose tool exits 3; heph exits 1 for it (U15).
-/// `slowok` and `slowfail` last long enough to attach to. `long` is killed
-/// or interrupted before it ends; `held` is built by two
-/// runs at once, the second waiting on the first's result lock, which it
-/// announces only past the engine's 5s notice.
+/// `exit3` is an entrypoint whose tool exits 3, and heph exits 1 for any failed
+/// target. `slowok` and `slowfail` last long enough to attach to. `long` is
+/// killed or interrupted before it ends. Two runs build `held` at once, and the
+/// second waits on the first's result lock. The engine reports that wait only
+/// after 5s, so `held` lasts longer.
 const BUILD: &str = r#"
 target(name = "ok", driver = "bash", run = "true", cache = False)
 target(name = "fail", driver = "bash", run = "exit 1", cache = False)
@@ -40,9 +40,9 @@ fn session_of(ws: &Workspace, out: &std::process::Output) -> std::path::PathBuf 
     sessions_dir(ws.home()).join(id.unwrap_or_default())
 }
 
-/// However the process ends — success, a failed target, Ctrl-C, an error
-/// before anything builds — the last record is `End` with its exit code and
-/// the lock is free; a `SIGKILL` leaves no `End`, and `list` says `lost`.
+/// The last record is `End` with the exit code, and the lock is free, however the
+/// process ends: success, a failed target, Ctrl-C, or an error before anything
+/// builds. Only a `SIGKILL` leaves no `End`, and then `list` says `lost`.
 #[test]
 fn end_written_on_every_exit() {
     let dist = Dist::locate();
@@ -71,7 +71,8 @@ fn end_written_on_every_exit() {
     let entry = list_entry(&ws, &dist, &run.id);
     assert_eq!(entry["state"], "failed", "{entry}");
 
-    // SIGKILL: nothing runs at exit, so no End — and the lock went with it.
+    // SIGKILL: nothing runs at exit, so there is no End. The lock is free,
+    // because it ends with the process.
     let mut run = Bg::spawn(&ws, &dist, &["run", "//pkg:long"]);
     run.wait_executing("//pkg:long");
     signal(run.pid(), libc::SIGKILL);
@@ -141,9 +142,9 @@ fn session_attach_mirrors_0() {
     assert_eq!(run.wait().code(), Some(0), "{}", run.stderr());
 }
 
-/// `attach` without a terminal follows in line form and exits as the session
-/// did: a failed run, 1. An entrypoint whose tool exited 3 exits 1 as well
-/// (U15), so attach mirrors 1 with nothing more to say.
+/// `attach` without a terminal prints lines and exits as the session did: 1 for a
+/// failed run. heph also exits 1 for an entrypoint whose tool exits 3, so `attach`
+/// exits 1 there too, and prints nothing more about the code.
 #[test]
 fn session_attach_mirrors_1() {
     let dist = Dist::locate();
@@ -183,8 +184,8 @@ fn session_attach_mirrors_130() {
     assert_eq!(out.status.code(), Some(130), "{}", describe(&out));
 }
 
-/// `heph session`'s own errors exit 1 (U15): an unknown id, a lost session
-/// on `attach`, an `inflight` of an ended session (in `inflight_round_trip`).
+/// The errors of `heph session` itself exit 1: an unknown id, and an `attach` to
+/// a lost session. `inflight_round_trip` covers an `inflight` of an ended session.
 #[test]
 fn session_error_exits_1() {
     let dist = Dist::locate();
@@ -210,9 +211,9 @@ fn session_error_exits_1() {
     );
 }
 
-/// `inflight` gets the live run's in-flight report through the session
-/// directory — no signal — and the run goes on to exit with its own code; an
-/// ended session cannot answer, exit 1.
+/// `inflight` gets the in-flight report of a live run through the session
+/// directory, without a signal. The run continues and exits with its own code. An
+/// ended session cannot answer, so `inflight` exits 1.
 #[test]
 fn inflight_round_trip() {
     let dist = Dist::locate();
@@ -267,16 +268,16 @@ fn no_session_env() {
         sessions.display()
     );
 
-    // The same run without it records one: the check above can see one.
+    // The control: the same run without the variable does record a session.
     let out = ws.run(&dist, &["run", "//pkg:ok"]).expect("run");
     assert!(out.status.success(), "{}", describe(&out));
     assert!(last_end(&session_of(&ws, &out)).is_some());
 }
 
-/// The shipped binary records where it ran: `meta.json` carries the
-/// workspace root and the directory heph was started in. `list` uses them:
-/// inside a workspace it shows that workspace's sessions, `--all` every one
-/// under the same `HOME`.
+/// The shipped binary records where it ran: `meta.json` holds the workspace root
+/// and the directory heph was started in. Inside a workspace, `list` shows the
+/// sessions of that workspace. `list --all` shows every session under the same
+/// `HOME`.
 #[test]
 fn list_filters_by_workspace() {
     let dist = Dist::locate();
@@ -347,9 +348,9 @@ fn list_filters_by_workspace() {
     both.sort();
     assert_eq!(listed(true), both, "--all lists every workspace's");
 
-    // Outside a workspace (the temp `HOME` has no `.hephconfig` above it),
-    // `list` widens on its own and says so — on stderr only, so `--json`
-    // stdout still parses as one document.
+    // The temp `HOME` has no `.hephconfig` above it, so it is outside a
+    // workspace. There `list` shows every session and says so. It says it on
+    // stderr only, so the stdout of `--json` still parses as one document.
     let out = run_in(&a, home, &["session", "list", "--json"]);
     assert!(out.status.success(), "{}", describe(&out));
     const NOTE: &str = "heph: not in a workspace; listing the sessions of every workspace";
@@ -376,8 +377,8 @@ fn list_filters_by_workspace() {
     assert_eq!(widened, both, "outside a workspace lists every workspace's");
 }
 
-/// `run --raw` sets up no session: no directory, and nothing on stderr — no
-/// start line, no "records no session" warning — beside the tool's bytes.
+/// `run --raw` sets up no session: there is no directory, and stderr holds only
+/// the tool's bytes. It has no start line and no "records no session" warning.
 #[test]
 fn raw_records_no_session() {
     let dist = Dist::locate();

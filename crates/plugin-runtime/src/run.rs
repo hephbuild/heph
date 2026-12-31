@@ -46,10 +46,10 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 
-/// How many pieces of output wait for heph's sinks before the plugin has to.
+/// How many pieces of output may wait for heph's sinks. Past that, the plugin has to wait.
 const WAITING: usize = 16;
 
-/// How much of the standard input goes to the plugin at once.
+/// How many bytes of the standard input go to the plugin at once.
 const PIECE: usize = 64 * 1024;
 
 /// Runs the target as the driver behind `handle`, which heph knows as `name`.
@@ -93,7 +93,7 @@ pub(crate) async fn run(
         let event = arrived.is::<run::op::Event>();
         let answer = run::route(&served, arrived);
         if event && answer.is_refused() {
-            // It did not decode, so `Ours::event` has not heard of it.
+            // It did not decode, so `Ours::event` was not called for it.
             let _known = served.unknown_event.set(());
         }
         answer
@@ -120,8 +120,9 @@ pub(crate) async fn run(
     let pending = handle.run(sent, refs);
     let answered =
         caller.answered_asking(pending, token, Some(&asked_heph), Stage::Run, Some(addr));
-    // Here while they write nothing, and in `writing` while they do: that may take for ever, and what
-    // else goes on, a stop above all, does not wait for it. What comes meanwhile stays in the channel.
+    // The sinks are in `idle` while they write nothing, and in `writing` while they do. A write may
+    // never end, so the rest of the loop, and above all a cancel, must not wait for it. Output that
+    // arrives during a write stays in the channel.
     let mut idle = Some(Sinks {
         stdout: request.stdout.take(),
         stderr: request.stderr.take(),
@@ -150,7 +151,7 @@ pub(crate) async fn run(
             never = &mut feed => match never {},
         }
     };
-    // What was sent and not waited for still arrives; what comes after this is refused.
+    // Output that the plugin sent without waiting for it is still written. Later output is refused.
     to_sinks.close();
     let mut sinks = match idle {
         Some(sinks) => sinks,
@@ -163,12 +164,12 @@ pub(crate) async fn run(
     while let Some(heard) = to_caller.recv().await {
         listener.hears(heard);
     }
-    // The program is gone, and what is left to do is heph's own.
+    // The program has ended. Only heph's own work is left.
     drop(listener);
     sinks.warn(name, request.run_id);
 
     let unknown_event = ours.unknown_event.get().is_some();
-    // Nothing but the plugin can be at fault for it.
+    // Only the plugin can cause this error, so the message names it.
     let refused = || {
         let who = caller.who();
         format!("{who}: driver `{name}` answered `run` with what heph does not take")
@@ -180,7 +181,8 @@ pub(crate) async fn run(
         Ok(Ended::Passed(done)) => match ours.runners.failed.get() {
             _ if unknown_event => bail!(UNKNOWN_EVENT),
             None => done,
-            // It was not run where its key says that it was.
+            // The target's key says that the command ran in the runner, and it did not. So the run
+            // may not pass.
             Some(_) if stopped => return Err(CancelledError.into()),
             Some(why) => {
                 let why = why.clone().rebuild().context(format!(
@@ -194,7 +196,7 @@ pub(crate) async fn run(
             failed.artifacts = taken_of_failure(failed.artifacts, target).await;
             return Err(failure(failed, unknown_event));
         }
-        // Only a run that says that it failed names an exit of its target's.
+        // Only an answer that reports a failed run gives the exit of the target's process.
         Err(error) => {
             let failed = Failed {
                 error,
@@ -210,7 +212,7 @@ pub(crate) async fn run(
     })
 }
 
-/// An option with references, and what each stands for.
+/// An option that has references, and the value of each reference.
 fn resolved((text, value): (&String, &DeferredValue)) -> anyhow::Result<ResolvedTemplate> {
     match value {
         DeferredValue::Ready(value) => ResolvedTemplate::of(text, value),
@@ -220,10 +222,11 @@ fn resolved((text, value): (&String, &DeferredValue)) -> anyhow::Result<Resolved
     }
 }
 
-/// The error of a run that failed. The exit that the plugin gave beside it goes on the outside, where it
-/// decides over each that the error itself has.
+/// The error of a run that failed. The exit that the plugin gave with it becomes the outermost context,
+/// so that it takes precedence over any exit in the error itself.
 ///
-/// After an `unknown_event` that is why, and how the process ended then says nothing about the target.
+/// After an `unknown_event`, the run fails because of that event. The exit of the process then says
+/// nothing about the target, so it is left out.
 fn failure(failed: Failed, unknown_event: bool) -> anyhow::Error {
     let why = with_failure_artifacts(failed.error, failed.artifacts);
     match unknown_event {
@@ -232,42 +235,45 @@ fn failure(failed: Failed, unknown_event: bool) -> anyhow::Error {
     }
 }
 
-/// Why a run fails that said something that heph can't read: it may have been the clock's.
+/// The error of a run that sent an event that heph cannot read. The run must fail, because the event may
+/// have been one that starts or stops the clock of the timeout.
 const UNKNOWN_EVENT: &str = "the driver told of an event in the run that this heph does not know";
 
 // ---- Output and input ----
 
-/// Bytes for one of the sinks. `taken` is told once they are there.
+/// Bytes for one of the sinks. `taken` is signalled once they are written, or once the write failed.
 struct Piece {
     stderr: bool,
     bytes: Vec<u8>,
     taken: oneshot::Sender<()>,
 }
 
-/// What the plugin has of a run. The sinks are lent to the run's own future, so it writes them.
+/// The object that the plugin calls during a run. The sinks are borrowed by the future of [`run`], so
+/// that future writes them, not this object.
 struct Ours {
     output: mpsc::Sender<Piece>,
     asks: mpsc::Sender<Ask>,
-    /// What the caller hears of. The run's own future tells it, so nothing of the caller's outlives that.
+    /// What the caller is told of. The future of [`run`] tells it, so nothing that the caller lent
+    /// outlives that future.
     events: mpsc::UnboundedSender<Heard>,
-    /// Does nothing where the target has no timeout, or the driver doesn't say that it arms the clock.
+    /// Does nothing if the target has no timeout, or if the driver does not say that it arms the clock.
     clock: RunClock,
     runners: Runners,
-    /// Set once the plugin has told of one.
+    /// Set once the plugin has sent an event that heph does not know.
     unknown_event: OnceLock<()>,
 }
 
 /// The exec runners that a run may ask for.
 struct Runners {
-    /// Where heph works for the plugin.
+    /// The runtime on which heph works for the plugin.
     on: Handle,
     run_id: String,
     target: Addr,
     driver: String,
-    /// `origin_id` and ref of each input that stands for one, as the def has them.
+    /// `origin_id` and ref of each runner input of the def.
     declared: Vec<(String, TargetAddr)>,
     stops: Stops,
-    /// Why the first ask failed. The run may not pass then, whatever the plugin says.
+    /// Why the first failed ask failed. If this is set, the run may not pass, whatever the plugin says.
     failed: OnceLock<ChainFrames>,
 }
 
@@ -286,7 +292,8 @@ impl Runners {
         }
     }
 
-    /// The one that the plugin means. The engine then sees to it that the target's key covers it.
+    /// The runner that the plugin asks for. It must be an input of the target, because the engine then
+    /// makes sure that the target's key covers it.
     fn named(&self, id: &str) -> anyhow::Result<&TargetAddr> {
         let mut with_id = self.declared.iter().filter(|(has, _)| has == id);
         if let (Some((_, runner)), None) = (with_id.next(), with_id.next()) {
@@ -319,7 +326,7 @@ impl Runners {
             path_fallback,
         } = prepare_exec_from_pb(request)?;
         let path = PathPolicy {
-            // The plugin has put it into the command.
+            // The plugin has already put the prefix into the command.
             prefix: Vec::new(),
             suffix: path_suffix,
             fallback: path_fallback,
@@ -367,7 +374,7 @@ impl run::Run for Ours {
         let answer = self.runners.prepare(request, cx.clone()).await;
         let answer = self.runners.stops.told(answer, &cx);
         if let Err(why) = &answer {
-            // The first says enough.
+            // Only the first failure is kept.
             let _known = self.runners.failed.set(chain_frames(why, None));
         }
         answer
@@ -393,7 +400,7 @@ impl run::Run for Ours {
 
     fn event(&self, request: pb::EventRequest, _: Cx) {
         let Ok(event) = event_from_pb(request) else {
-            // One says enough.
+            // One is enough to fail the run, so it may be set already.
             let _known = self.unknown_event.set(());
             return;
         };
@@ -402,7 +409,7 @@ impl run::Run for Ours {
             Event::ClockStopped => self.clock.stop(),
             Event::Stopped | Event::Exited => {}
         }
-        // Nobody hears it once the run is over.
+        // Nobody receives it once the run is over.
         let _told = self.events.send(Heard::Event(event));
     }
 
@@ -421,14 +428,14 @@ type Sink<'io> = Option<&'io mut (dyn AsyncWrite + Send + Sync + Unpin)>;
 struct Sinks<'io> {
     stdout: Sink<'io>,
     stderr: Sink<'io>,
-    /// The first failure. A sink that failed is still written: it can be two in one, of which the
-    /// other works.
+    /// The first failure. A sink that failed is still written, because one sink can write to two
+    /// places, and the other place may still work.
     failed: Option<(&'static str, io::Error)>,
     unwritten: usize,
 }
 
 impl Sinks<'_> {
-    /// Gives them back once `piece` is written.
+    /// Writes `piece` and gives the sinks back.
     async fn take(mut self, piece: Piece) -> Self {
         let (stream, sink) = match piece.stderr {
             false => ("stdout", &mut self.stdout),
@@ -444,7 +451,7 @@ impl Sinks<'_> {
                 self.failed.get_or_insert((stream, why));
             }
         }
-        // Nobody may wait for it any more.
+        // The send fails if nobody waits for it any more.
         let _told = piece.taken.send(());
         self
     }
@@ -463,8 +470,8 @@ impl Sinks<'_> {
     }
 }
 
-/// Answers each ask with the next piece of `stdin`, then once with its end. After that a captured run
-/// has nothing more for its process, so an ask waits for as long as the run lasts.
+/// Answers each ask with the next piece of `stdin`, then once with its end. After that, heph has nothing
+/// more for the process of a captured run, so an ask waits for as long as the run lasts.
 async fn feed(
     mut stdin: Option<&mut (dyn AsyncRead + Send + Sync + Unpin)>,
     asked: &mut mpsc::Receiver<Ask>,
@@ -491,7 +498,7 @@ async fn feed(
             }
         };
         if tell.is_closed() {
-            // Whoever asked has gone: the bytes are for the next.
+            // Nobody waits for this answer any more. Keep the bytes for the next ask.
             left = Some(next);
             continue;
         }
@@ -506,16 +513,19 @@ async fn feed(
 
 // ---- Inputs ----
 
-/// The most bytes that the paths in the list of one input may have for the list to go in the message.
-/// To make, write and close a file is about 40 µs, whatever is in it.
+/// The list of an input goes in the message if its paths have at most this many bytes. A longer list
+/// goes in a file. To create, write and close a file takes about 40 µs, whatever is in it.
 const INLINE: usize = 64 * 1024;
 
-/// The same of all inputs of a run together: a message has a limit, and the plugin reads all of it.
+/// The same limit for all inputs of a run together. The size of a message is limited, and the plugin
+/// reads all of it.
 const INLINE_ALL: usize = 4 * 1024 * 1024;
 
-/// `inputs` as the plugin is told of them, each with a list of what it has in the sandbox. Every input
-/// is staged by now, so what is listed is where it stays. Beside them the source map, if an input asked
-/// for it: also where nothing is in it, as one that asked may have no files in the workspace.
+/// `inputs` as the plugin gets them, each with a list of what it has in the sandbox. Every input is
+/// staged before this call, so the listed files stay where they are.
+///
+/// The second value is the file of the source map, if an input asked for the map. The file is written
+/// even if the map is empty, because an input that asked may have no files in the workspace.
 async fn files(
     inputs: Vec<ManagedRunInput>,
     target: &TargetDef,
@@ -554,16 +564,16 @@ async fn files(
     run_blocking(token, list).await
 }
 
-/// The lists of a run. Most have an entry or two, and a run can have a thousand of them.
+/// The lists of a run. Most lists have one or two entries, and a run can have a thousand lists.
 struct Lists {
-    /// Where the files are, if there is one.
+    /// The directory of the files. It is created with the first file.
     dir: PathBuf,
     /// How many bytes may still go in the message.
     left: usize,
 }
 
 impl Lists {
-    /// The list of the input `at`: in the message if it is short, else in a file.
+    /// The list of the input with the index `at`: in the message if it is short, else in a file.
     fn list(
         &mut self,
         at: usize,
@@ -612,7 +622,7 @@ impl Lists {
     }
 }
 
-/// Lists each file by itself, but for the directories that heph linked whole.
+/// Lists each file by itself. A directory that heph linked whole is one entry.
 fn entries(
     input: &ManagedRunInput,
     at: usize,
@@ -634,13 +644,14 @@ fn entries(
     lists.list(at, entries.map(|path| entry(root, path, stage, dirs)))
 }
 
-/// The order of every list, however heph came by it: to a `Path`, `a/b` is before `a.b`.
+/// The order of every list, whichever way heph made it. The `Ord` of `Path` is not used, because it
+/// compares by component and so puts `a/b` before `a.b`.
 fn by_bytes(a: &Path, b: &Path) -> Ordering {
     a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes())
 }
 
-/// Where the directory `below` `root` lies: what heph's links on the way to it lead to. `dirs` has those
-/// that were looked at for any input of the run.
+/// Where the directory `below`, relative to `root`, really lies, with heph's links on the way to it
+/// followed. `dirs` caches the answers for all inputs of the run.
 fn dir_source(
     root: &Path,
     below: &Path,
@@ -659,8 +670,8 @@ fn dir_source(
     Ok(source)
 }
 
-/// The file or link `path` of an input below `root`, and where it lies. `stage` is that of the input, if it
-/// was linked from one.
+/// The file or link `path` of an input below `root`, and where it lies. `stage` is the input's stage, if
+/// the input was linked from one.
 fn entry(
     root: &Path,
     path: &Path,
@@ -671,7 +682,8 @@ fn entry(
     let name = path.file_name().context("an entry without a name")?;
     let (mut source, mut is) = through(source.join(name))?;
     let at = root.join(path);
-    // Another input can have the same file there, or files below what is a link in this one.
+    // Another input can have the same file at this path. Or `path` is a link in this input, and another
+    // input has files below it.
     if let Some(stage) = stage
         && source.strip_prefix(stage) != Ok(path)
     {
@@ -700,8 +712,9 @@ fn file_or_link(is: FileType) -> pb::EntryKind {
     }
 }
 
-/// What heph's own link at `path` leads to, or `path` where there is none, and what is there. An input's own
-/// links are relative, and heph's absolute. What heph's link leads to is looked at too: it may be gone.
+/// What heph's own link at `path` leads to, or `path` if there is no such link, and the type of what is
+/// there. heph's links are absolute, and an input's own links are relative. This fails if what heph's
+/// link leads to is gone.
 fn through(path: PathBuf) -> anyhow::Result<(PathBuf, FileType)> {
     let is = kind(&path)?;
     if !is.is_symlink() {
@@ -715,7 +728,7 @@ fn through(path: PathBuf) -> anyhow::Result<(PathBuf, FileType)> {
     Ok((to, is))
 }
 
-/// What is at `path` itself, be it a link.
+/// The type of what is at `path`. A link is not followed.
 fn kind(path: &Path) -> anyhow::Result<FileType> {
     let found = fs::symlink_metadata(path);
     let found = found.with_context(|| format!("looking at {}", path.display()))?;
@@ -729,7 +742,7 @@ mod tests {
     use plugin_abi::records::Records;
     use std::os::unix::ffi::OsStringExt as _;
 
-    /// `count` entries whose paths have `bytes` bytes together, one of them no UTF-8.
+    /// `count` entries whose paths have `bytes` bytes together. The `path` of each is not valid UTF-8.
     fn made(count: usize, bytes: usize) -> Vec<InputEntry> {
         let kinds = [
             pb::EntryKind::File,
@@ -753,8 +766,8 @@ mod tests {
         entries.collect()
     }
 
-    /// Whatever its length, the plugin gets the whole list. Nothing is written for short ones, and what
-    /// all of a run have together has a limit too.
+    /// The plugin gets the whole list, whatever its length. No file is written for a short list. The
+    /// lists of a run together have a limit too.
     #[test]
     fn a_list_goes_in_the_message_up_to_the_limit_and_in_a_file_over_it() {
         for (count, bytes, left, in_file) in [
@@ -795,7 +808,8 @@ mod tests {
         }
     }
 
-    /// A plugin has no sandbox path to fill in: the option would go into the run as it was written.
+    /// A plugin cannot fill in a sandbox path. Without this check, the run would get the option with the
+    /// reference still in it.
     #[test]
     fn an_option_that_heph_has_not_finished_is_refused() {
         let text = "${src://a:b}".to_owned();
@@ -810,8 +824,8 @@ mod tests {
         );
     }
 
-    /// It is said also where the run failed by itself. Its exit is none of the target's then, and a
-    /// cancel stays one.
+    /// The error names the unknown event even if the run failed for another reason. The exit is then not
+    /// reported as the target's, and a cancel stays a cancel.
     #[test]
     fn an_event_that_heph_does_not_know_fails_a_run_that_failed() {
         let failed = |error| Failed {

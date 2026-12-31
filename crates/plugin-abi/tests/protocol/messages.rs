@@ -1,5 +1,5 @@
-//! Every message of the protocol with everything in it: the same bytes come back from each type
-//! that reads them, and no debug output shows a secret.
+//! Every message of the protocol with every field set. Each type that reads the bytes writes the
+//! same bytes back, and no debug output shows a secret.
 
 use super::everything;
 use super::full::{Full, LEAK, LEAKED_NUMBER, Maker};
@@ -100,8 +100,8 @@ struct Unknown {
 }
 
 impl Unknown {
-    /// A message of `name` that is right, and what is unknown in it, and where, once the bytes beside
-    /// it are put behind.
+    /// A valid message `name`, and the unknown things to append to it. Each has the place and the
+    /// error that the reader must report, and the bytes to append.
     fn cases(&mut self, name: &str) -> (Full, Vec<(String, What, Vec<u8>)>) {
         let full = self.maker.all(name).into_iter().next().expect("a message");
         (full, self.maker.unknown(name))
@@ -148,9 +148,9 @@ impl Each for Unknown {
     }
 }
 
-/// Two sides that agreed on a number send each other nothing that it does not have, so whoever gets
-/// that found a bug and says so, with the name of the message or of the enum field that it is in. Three
-/// messages are read before or without an agreement, and what is unknown in those is left out.
+/// Two sides that agreed on a number send each other only what that number has. Anything unknown is
+/// therefore a bug, and the reader refuses it with the name of the message or of the enum field. Three
+/// messages are read before or without an agreement, and their reader ignores what is unknown.
 #[test]
 fn nothing_unknown_is_taken() {
     let mut unknown = Unknown {
@@ -162,7 +162,8 @@ fn nothing_unknown_is_taken() {
     let names = unknown.maker.names().into_iter().map(str::to_owned);
     assert_eq!(unknown.messages, names.collect());
     assert_eq!(unknown.enums, unknown.maker.enum_fields());
-    // Both sides of that come from the same model, which has to find them.
+    // Both sides of that comparison come from the same model. This checks that the model finds enum
+    // fields at all.
     for at in ["Entrypoint.workdir", "Input.mode", "RunInput.type"] {
         assert!(unknown.enums.contains(at), "{at}");
     }
@@ -178,24 +179,25 @@ fn nothing_unknown_is_taken() {
         assert_eq!(texts(&error), ["one"]);
     }
     let stops = more("Cancel", (SCHEMA.write_stop)(Reason::Timeout));
-    // A field changes nothing, and a reason that is not known is the plain one.
+    // An unknown field changes nothing, and an unknown reason is read as `Request`.
     let read = stops.iter().map(|bytes| (SCHEMA.read_stop)(bytes));
     assert_eq!(read.collect::<Vec<_>>(), [Reason::Timeout, Reason::Request]);
-    // The hello is of no number, and so not in the schema. An unknown field is the same there.
+    // The hello belongs to no number, so it is not in the schema. The bytes of an unknown field are
+    // the same for every message, so those for `Error` serve here.
     let hello = heph_hello("heph").expect("a hello");
     let field = more("Error", hello.encode()).swap_remove(0);
     assert_eq!(Hello::decode(&field), Ok(hello));
 }
 
-/// An `Error` of one text.
+/// The bytes of an `Error` with one text.
 const ONE: &[u8] = b"\x0a\x03one";
 
 fn texts(error: &anyhow::Error) -> Vec<String> {
     error.chain().map(ToString::to_string).collect()
 }
 
-/// Whoever fails a call without knowing the number, such as a link, can still say why: the texts are
-/// where they always were.
+/// Code that fails a call without knowing the agreed number, such as a link, can still say why. The
+/// texts are in the same field at every number.
 #[test]
 fn an_error_of_texts_is_read_at_every_number() {
     assert_eq!(encode_error::<PluginProtocol>("one"), ONE);
@@ -211,14 +213,14 @@ fn an_error_of_texts_is_read_at_every_number() {
 
 struct Secrets {
     maker: Maker,
-    /// How often one was in a message, and was not shown.
+    /// How many secrets the debug output replaced with `[secret`.
     kept: usize,
     leaks: Vec<String>,
 }
 
 impl Secrets {
     fn look(&mut self, at: &str, shown: &str, secrets: usize) {
-        // `104, 117, …` is how a `Vec<u8>` prints it.
+        // A `Vec<u8>` prints it as `104, 117, …`.
         let bytes = format!("{:?}", LEAK.as_bytes());
         let bytes = bytes.trim_matches(['[', ']']);
         let leaked = [LEAK, bytes, &LEAKED_NUMBER.to_string()].map(|leak| shown.contains(leak));
@@ -263,8 +265,8 @@ impl Each for Secrets {
     }
 }
 
-/// The paths in `assets` are of this machine, so they are neither in debug output nor in the error for
-/// a request that breaks a rule. A guest's options are not in the message at all.
+/// The paths in `assets` belong to this machine. They are neither in the debug output nor in the error
+/// for a request that breaks a rule. A guest's options are not in the message at all.
 #[test]
 fn an_open_request_shows_no_secret() {
     use plugin_abi::codec::Message as _;
@@ -288,14 +290,14 @@ fn an_open_request_shows_no_secret() {
     assert!(shown.contains("fmt"), "{shown}");
     assert!(!shown.contains("somebody"), "{shown}");
 
-    // It names a reference that did not come with it.
+    // The request names a reference that did not come with it.
     let wrong = request.incoming_with(0, &everything());
     let wrong = wrong.expect_err("no such reference").to_string();
     assert!(!wrong.contains("somebody"), "{wrong}");
 }
 
-/// What is asked is the schema's model, not the generated code: a mark that the generator lost
-/// shows here, at whatever depth.
+/// The schema's model says what is secret, not the generated code. So this test fails if the generator
+/// loses a secret mark, at any depth.
 #[test]
 fn no_secret_is_printed() {
     let mut secrets = Secrets {

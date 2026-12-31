@@ -9,7 +9,7 @@ use tracing_subscriber::fmt::MakeWriter;
 
 use crate::tui::session::{RecordReader, SessionRecordKind, SessionSlot};
 
-/// One write to the sink — a formatted log line or a diagnostic — and its
+/// One write to the sink (a formatted log line or a diagnostic) and its
 /// number, from 1, in the order the sink took them. The session's `Log`
 /// record for it carries the same number.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +23,7 @@ enum Out {
     Buffered { tx: mpsc::UnboundedSender<SinkLine> },
 }
 
-/// Everything behind the sink's one lock: numbering a line, recording it and
+/// Everything behind the sink's one lock. Numbering a line, recording it and
 /// handing it to the printer are one critical section, so the numbers reach
 /// the recorder and the printer in the same order, with no gap and no reuse.
 struct State {
@@ -41,9 +41,9 @@ struct State {
 #[derive(Clone)]
 pub struct LogSink {
     inner: Arc<Mutex<State>>,
-    /// The process's session (design amendment A11). Outside the swapped
-    /// output because pausing and resuming the TUI replaces it, and a paused
-    /// run must keep recording.
+    /// The process's session. It is outside `Out` because pausing and
+    /// resuming the TUI replaces that output, and a paused run must keep
+    /// recording.
     session: Arc<SessionSlot>,
 }
 
@@ -96,10 +96,10 @@ impl LogSink {
     }
 
     /// Number `buf`, record it in the session and print it (or queue it for
-    /// the printer), all under the sink's lock. Every write to the sink is a
-    /// line the terminal shows, at the terminal's filter (the subscriber
-    /// calls the writer only for events that passed it), so each is recorded:
-    /// `level` is `None` for a diagnostic.
+    /// the printer), all under the sink's lock. Every write is recorded,
+    /// because each is a line the terminal shows: the subscriber calls the
+    /// writer only for events that passed the terminal's filter. `level` is
+    /// `None` for a diagnostic.
     fn emit(&self, level: Option<Level>, buf: &[u8]) -> io::Result<()> {
         let (written, stopped) = {
             let mut state = self.lock();
@@ -120,7 +120,7 @@ impl LogSink {
             };
             (written, stopped)
         };
-        // Its `warn!` comes back through this sink: only once the lock is free.
+        // Its `warn!` comes back through this sink, so the lock must be free.
         if let Some(stopped) = stopped {
             stopped.report();
         }
@@ -133,10 +133,10 @@ impl LogSink {
     /// when the screen closes. While the screen is up the caller keeps only
     /// the numbers of the lines it drops, never their text.
     ///
-    /// The offset is read **before** the lock is taken: every line numbered
-    /// past the mark is numbered after it, so its record lands after every
-    /// byte already on disk. Read after, a record flushed in between would be
-    /// behind it and never replayed.
+    /// The offset is read **before** the lock is taken. Every line numbered
+    /// past the mark is numbered after that read, so its record lands after
+    /// every byte already on disk. If the offset were read after, a record
+    /// flushed in between would be behind it and never replayed.
     pub fn replay_mark(
         &self,
         rx: &mut mpsc::UnboundedReceiver<SinkLine>,
@@ -163,14 +163,16 @@ impl LogSink {
     /// session's `events.ndjson` and handed to `print` in order, each once,
     /// with its newline: what a closed full screen kept off the terminal.
     ///
-    /// It first takes the latest number, then flushes the recorder through it
-    /// (every record numbered up to it was sent before the flush asked, the
-    /// numbering and the send being one critical section), then reads from
+    /// It first takes the latest number, then flushes the recorder through it.
+    /// Numbering and sending are one critical section, so every record
+    /// numbered up to it was sent before the flush asked. It then reads from
     /// `mark`'s offset, so it reads only what was written meanwhile. The range
-    /// is exactly `(mark.last_printed, through]`. A line in the range not on
-    /// disk — past the log ceiling, dropped by a stopped recorder, or no
-    /// session — is counted, and one `WARN` says how many were skipped; a
-    /// stopped recorder fails the flush at once rather than being waited for.
+    /// is exactly `(mark.last_printed, through]`.
+    ///
+    /// A line in the range can be missing from disk: it was past the log
+    /// ceiling, a stopped recorder dropped it, or there is no session. Such
+    /// lines are counted, and one `WARN` says how many were skipped. A stopped
+    /// recorder fails the flush at once, so nothing waits for it.
     ///
     /// Blocking (a flush wait of at most `flush_timeout`, and file IO): call
     /// it off the render task. It must not be called while `print` holds
@@ -229,10 +231,9 @@ impl LogSink {
         }
     }
 
-    /// Whether ANSI color should be emitted on this sink. The sink owns the
-    /// stderr destination, so it is the single source of truth for color
-    /// capability — callers configuring a formatter ask the sink rather than
-    /// re-deriving the predicate.
+    /// Whether to emit ANSI color on this sink. The sink owns the stderr
+    /// destination, so a caller that configures a formatter asks the sink and
+    /// does not work it out again.
     pub fn color_enabled(&self) -> bool {
         crate::tui::color::stderr_color_enabled()
     }
@@ -249,11 +250,10 @@ impl LogSink {
 
     /// Write a diagnostic straight to the sink.
     ///
-    /// The sink owns the stderr destination and, while the TUI holds the
-    /// terminal, buffers into the renderer — so an out-of-band notice from a
-    /// plain OS thread lands as a proper line instead of interleaving mid-frame
-    /// and corrupting the display. Best-effort: a diagnostic must never take the
-    /// run down over a broken pipe.
+    /// While the TUI holds the terminal, the sink buffers into the renderer. So
+    /// a notice from a plain OS thread becomes a line of its own, and does not
+    /// corrupt a frame that is being drawn. A write error is ignored: a
+    /// diagnostic must never fail the run over a broken pipe.
     pub fn write_diagnostic(&self, text: &str) {
         drop(self.emit(None, text.as_bytes()));
     }
@@ -265,9 +265,9 @@ const LOG_RECORD: &[u8] = br#""type":"Log""#;
 
 /// Hand `print` each `Log` record of `events` numbered in
 /// `(mark.last_printed, through]`, from `mark`'s offset, in order and once
-/// each, with its newline back on. Only lines holding [`LOG_RECORD`] are
-/// decoded: the build events between them, the bulk of a busy file, are
-/// passed over.
+/// each, with its newline back on. Only lines that hold [`LOG_RECORD`] are
+/// decoded. The build events between them, which are most of a busy file, are
+/// skipped.
 fn read_lines(
     events: &Path,
     mark: ReplayMark,

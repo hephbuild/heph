@@ -15,23 +15,23 @@ use std::sync::Arc;
 /// Puts each run of adjacent inputs linked as subtrees in an order that is a
 /// function of the target's cache key. `declared` are the target's inputs.
 ///
-/// Such an input is listed by the directories it could link whole, and that
-/// depends on what was linked before it: of two inputs sharing a directory, the
-/// first lists the directory and the second its own files. So, in this order:
+/// The list of such an input names the directories it could link whole. That
+/// depends on what was linked before it: of two inputs that share a directory,
+/// the first lists the directory and the second its own files. So the order is:
 ///
-/// - the hashed inputs, by content: their declared order would reach `$SRC`
-///   while no key holds it, and their hashouts and filters are in it;
-/// - the unhashed ones, by content too: what they link must not change what a
-///   hashed one lists.
+/// - First the hashed inputs, by content. Their declared order is in no key, so
+///   it must not reach `$SRC`. Their hashouts and filters are in the key.
+/// - Then the unhashed inputs, also by content. What they link must not change
+///   what a hashed input lists.
 ///
-/// "By content" is by its hash, except of a hashed input whose target has
-/// `cache.key_on = "inputs"`: by what the key holds in its place
-/// ([`InputHash::KeyedOnInputs`]).
+/// "By content" means by the hash of the content. The exception is a hashed
+/// input whose target has `cache.key_on = "inputs"`: it is ordered by what the
+/// key holds in its place ([`InputHash::KeyedOnInputs`]).
 ///
-/// An input is taken for unhashed when an unhashed one is declared under its
-/// id. The inputs an introspect dep under `runtime_deps` expands to are hashed
-/// and share an id with unhashed ones, so they are linked among those. Only
-/// the order of the links is affected, never what is keyed or staged.
+/// An input counts as unhashed when an unhashed one is declared under its id.
+/// An introspect dep under `runtime_deps` expands to hashed inputs that share
+/// an id with unhashed ones, so they are linked among the unhashed ones. This
+/// affects only the order of the links, never what is keyed or staged.
 fn order_subtree_links(inputs: &mut [RunInput], declared: &[Input]) {
     let subtree = |i: &RunInput| {
         crate::stage::is_read_only(&i.annotations)
@@ -56,9 +56,10 @@ fn order_subtree_links(inputs: &mut [RunInput], declared: &[Input]) {
                 filters.sort_unstable();
                 let in_key = match &i.hash {
                     InputHash::KeyedOnInputs(text) => text.to_string(),
-                    // No key covers the content of an unhashed one. It decides
-                    // the order all the same: another would change `$SRC`, and
-                    // so what targets make, under the keys they have.
+                    // No key covers the content of an unhashed input, but the
+                    // content still decides the order. Another order would
+                    // change `$SRC`, and so what targets make, under the keys
+                    // they already have.
                     // An input whose hashout cannot be read fails its own staging.
                     InputHash::OfContent | InputHash::Unhashed | InputHash::NotSent => {
                         i.artifact.content.hashout().unwrap_or_default()
@@ -72,18 +73,18 @@ fn order_subtree_links(inputs: &mut [RunInput], declared: &[Input]) {
     }
 }
 
-/// OS-backed managed driver: materializes every input artifact to disk via
-/// `hartifactcontent::unpack`. No FUSE involvement.
+/// OS-backed managed driver: writes every input artifact to disk with
+/// `hartifactcontent::unpack`. It does not use FUSE.
 ///
 /// Inputs flagged read-only (see [`crate::stage::READ_ONLY_ANNOTATION`]) are
-/// staged once into the shared `stage_dir` and symlinked in, rather than copied
-/// fresh into every consuming sandbox.
+/// staged once into the shared `stage_dir` and symlinked into each sandbox that
+/// uses them, not copied into it.
 pub struct ManagedDriverOs {
     pub driver: Arc<Box<dyn ManagedDriver>>,
     pub shell_fallback: Arc<ShellFallback>,
     /// Shared `<home>/stage` root for read-only input staging. `None` disables
-    /// staging (read-only inputs fall back to the plain copy path) — used by
-    /// the standalone [`ManagedDriverOs::new`] constructor.
+    /// staging, so read-only inputs are copied like the others.
+    /// [`ManagedDriverOs::new`] sets `None`.
     pub stage_dir: Option<PathBuf>,
 }
 
@@ -118,11 +119,11 @@ impl ManagedDriverOs {
             groups,
         } = group_inputs(std::mem::take(&mut req.inputs), &sandbox_dir)?;
 
-        // Reject two distinct targets producing the same sandbox file before we
-        // materialize anything — the copy path would otherwise silently
-        // last-write-wins. Off the worker: the check enumerates every input's
-        // entry paths, which for a cache-backed input is a header scan over a
-        // sqlite blob and can park on that key's queued write.
+        // Reject two distinct targets that produce the same sandbox file before
+        // anything is written. Otherwise the last copy silently replaces the
+        // others. This runs off the worker because it lists the entry paths of
+        // every input. For a cache-backed input that is a header scan over a
+        // sqlite blob, which can wait for the queued write of that key.
         let target = req.target.whole()?;
         let outputs = DeclaredOutputs::new(target, &ws_dir);
         let (groups, staged) = detect_output_collisions_blocking(groups, outputs, ctoken)
@@ -175,7 +176,7 @@ impl ManagedDriverOs {
                             )
                         })?;
                         // Held until the run's guards drop, so `gc` cannot
-                        // clear the entry under its links (N3). On an error
+                        // clear the entry while links point to it. On an error
                         // anywhere below, `holds` drops with this frame.
                         stage = hold.as_ref().map(|hold| hold.path().to_path_buf());
                         holds.extend(hold);
@@ -218,8 +219,9 @@ impl ManagedDriverOs {
         .await;
         let res = match invoked {
             Ok(res) => res,
-            // Here, while the sandbox is live and before the stage holds drop:
-            // a staged input the target listed is still linked.
+            // This must run while the sandbox is live and before the stage
+            // holds drop, so that a staged input the target listed is still
+            // linked.
             Err(err) => {
                 let err = crate::failure_out::keep_failure_write_back(
                     err,
@@ -246,8 +248,8 @@ impl ManagedDriverOs {
             }
         };
 
-        // The stage holds ride out with the response: the engine drops them
-        // with the rest of the run's guards, after it has read the sandbox.
+        // The response carries the stage holds. The engine drops them with the
+        // rest of the run's guards, after it has read the sandbox.
         let sandbox_guards = holds
             .into_iter()
             .map(|h| Box::new(h) as hplugin::driver::SandboxGuard)
@@ -379,9 +381,9 @@ mod tests {
         }
     }
 
-    /// A token that reads cancelled once `0` exists: a cancellation that
-    /// lands while the run is running, after it wrote that file. `.1` is its
-    /// reason: the run's `timeout`, or (false) its request's cancellation.
+    /// A token that reads cancelled once the file `.0` exists, so the
+    /// cancellation arrives during the run, after it wrote that file. `.1` is
+    /// the reason: true for the run's `timeout`, false for a cancelled request.
     struct CancelledOnceExists(std::path::PathBuf, bool);
 
     impl Cancellable for CancelledOnceExists {
@@ -406,8 +408,8 @@ mod tests {
     }
 
     /// A run cancelled by its own `timeout` (its token says so) keeps its
-    /// `failure_out` with no process exit behind it, and writes nothing back;
-    /// one cancelled by its request keeps nothing.
+    /// `failure_out` even without a process exit, and writes nothing back. A
+    /// run cancelled by its request keeps nothing.
     #[tokio::test]
     async fn timeout_keeps_failure_out_and_writes_nothing_back() -> anyhow::Result<()> {
         use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as DefPath};
@@ -443,7 +445,7 @@ mod tests {
             }
         };
 
-        // Cancelled as timed out, however far from its limit the clock says.
+        // Cancelled as timed out. Only the token's reason counts, not the clock.
         let (err, _sandbox) = run("timed-out", true).await?;
         let kept = hplugin::error::failure_out_tar(&err).expect("kept on a timeout");
         assert_eq!(
@@ -479,10 +481,10 @@ mod tests {
         }
     }
 
-    /// A failure no process exit is behind — a driver's or heph's own, before
-    /// or around the run — keeps nothing, and neither does a cancelled run or a
-    /// `--shell`; a process exit keeps the report, packed into a tar under
-    /// the sandbox (Surface table, I8).
+    /// A failure without a process exit keeps nothing: it comes from the driver
+    /// or from heph itself, before or around the run. A cancelled run and a
+    /// `--shell` keep nothing either. A process exit keeps the report, packed
+    /// into a tar under the sandbox.
     #[tokio::test]
     async fn failure_without_exit_collects_nothing() -> anyhow::Result<()> {
         use hplugin::error::{Exit, ProcessFailed};
@@ -574,9 +576,9 @@ mod tests {
         }
     }
 
-    /// A successful run hands its stage holds out as `sandbox_guards`, which
-    /// keep `gc` off the entry until they drop; a failing run drops them with
-    /// its frame, so nothing stays held (R16).
+    /// A successful run returns its stage holds as `sandbox_guards`, and `gc`
+    /// cannot clear the entry until they drop. A failing run drops them when it
+    /// returns, so nothing stays held.
     #[tokio::test]
     async fn stage_holds_ride_the_guards_and_drop_on_failure() -> anyhow::Result<()> {
         let tmp = hcore::fsutil::tempdir()?;
@@ -764,9 +766,9 @@ mod tests {
         Ok(())
     }
 
-    /// Of two read-only inputs sharing a directory, the first linked lists the
-    /// directory and the second its own file. Which is which follows their
-    /// content, so the declared order, which no key holds, does not reach
+    /// Of two read-only inputs that share a directory, the first linked lists
+    /// the directory and the second its own file. Their content decides which
+    /// is first, so the declared order, which no key holds, does not reach
     /// `$SRC`.
     #[tokio::test]
     async fn read_only_inputs_sharing_a_directory_list_the_same_in_any_order() -> anyhow::Result<()>
@@ -823,8 +825,8 @@ mod tests {
         run.into_iter().map(|i| i.origin_id).collect()
     }
 
-    /// Inputs are linked by content, an order the key holds, never as they are
-    /// declared; the unhashed ones come after the hashed ones.
+    /// Inputs are linked by content, an order the key holds, never in the order
+    /// they are declared. The unhashed ones come after the hashed ones.
     #[test]
     fn inputs_are_linked_by_content_and_the_unhashed_last() {
         for declared in [["h0.", "h2.", "h1."], ["h1.", "h2.", "h0."]] {
@@ -833,8 +835,8 @@ mod tests {
         }
     }
 
-    /// An input keyed on what its target is built from has the same place
-    /// whatever its content is: that of the text its consumer's key holds.
+    /// The place of an input keyed on what its target is built from does not
+    /// depend on its content. The text that its consumer's key holds decides it.
     #[test]
     fn an_input_keyed_on_its_inputs_is_linked_by_what_the_key_holds() {
         let input = |id: &str, hashout: &str, hash: InputHash| {
@@ -858,8 +860,8 @@ mod tests {
         }
     }
 
-    /// The unhashed ones are linked by content too, also those whose hash their
-    /// driver isn't told: `$SRC` stays as it is.
+    /// Unhashed inputs are linked by content too, also those whose hash the
+    /// driver is not told. Another order would change `$SRC`.
     #[test]
     fn unhashed_inputs_are_linked_by_content() {
         let input = |id: &str, hashout: &str| {
@@ -877,8 +879,9 @@ mod tests {
         }
     }
 
-    /// Two inputs of one content are told apart by their filters, sorted as
-    /// the key sorts them: respelling a filter list must not change the order.
+    /// Two inputs with the same content are ordered by their filters, sorted as
+    /// the key sorts them. A filter list written in another order must not
+    /// change the order of the links.
     #[test]
     fn equal_content_is_ordered_by_sorted_filters() {
         for respelled in [["a", "z"], ["z", "a"]] {
@@ -889,8 +892,8 @@ mod tests {
         }
     }
 
-    /// R29, for every driver: an entrypoint's read-only input is linked from
-    /// the stage as a build's is, and held for as long as the run's guards.
+    /// With every driver, a read-only input of an entrypoint is linked from the
+    /// stage, as in a build, and held for as long as the run's guards.
     #[tokio::test]
     async fn entrypoint_read_only_input_is_linked_like_a_build() -> anyhow::Result<()> {
         let tmp = hcore::fsutil::tempdir()?;

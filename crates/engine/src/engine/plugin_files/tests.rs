@@ -123,10 +123,10 @@ fn plugin_path_refusals() {
     assert!(files.resolve("other", "tool").is_none());
 }
 
-/// A plugin file target advertises 0 CPU, like `fs`: its run is a view (a
-/// url asset is fetched before admission, a local one reads one file), so it
-/// never queues behind a cpu request. Nothing can declare otherwise: the
-/// target is synthetic.
+/// A plugin file target advertises 0 CPU, like `fs`, so it never queues behind
+/// a cpu request. Its run costs almost nothing: a url asset is fetched before
+/// admission, and a local one reads one file. Nothing can declare otherwise,
+/// because the target is synthetic.
 #[tokio::test]
 async fn plugin_file_target_advertises_view_cpu() {
     let driver = Driver::new(Arc::new(files()));

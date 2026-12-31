@@ -1,11 +1,12 @@
-//! A presentation's `helper` is typed from the registered presenters: each
-//! presenter declares the settings a helper naming it takes
-//! (`PresenterDecl::helper_fields`), and the engine builds the type every
-//! signature and driver schema holding a `helper` reads. So a BUILD file
-//! naming a key the presenter does not take, or giving one a value of the
-//! wrong type, fails evaluation naming the key, before the presenter is
-//! asked. The presenters here are a test plugin's, as a third party's would
-//! be.
+//! The type of a presentation's `helper` comes from the registered presenters.
+//! Each presenter declares the settings of a helper that names it
+//! (`PresenterDecl::helper_fields`). From these the engine builds the type that
+//! every signature and driver schema with a `helper` reads.
+//!
+//! So evaluation fails when a BUILD file names a key that the presenter does
+//! not take, or gives a key a value of the wrong type. The error names the key,
+//! and the presenter is not asked. The presenters here belong to a test plugin,
+//! as those of a third party would.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -85,11 +86,13 @@ async fn spec(present: &str) -> anyhow::Result<Result<(), String>> {
         .map_err(|e| format!("{e:#}")))
 }
 
-/// Each helper a presenter's declared settings allow evaluates: the
-/// shorthand, a dict with every setting, one with none. So does a helper
-/// naming a component no registered plugin has, in either shape: its plugin
-/// may not be configured, which resolving the credential refuses naming the
-/// plugin (`credential_presenter`), so the type does not refuse it first.
+/// Each helper that the declared settings of its presenter allow evaluates: the
+/// shorthand, a dict with every setting, and a dict with none.
+///
+/// A helper that names a component of no registered plugin evaluates too, in
+/// either shape. Its plugin may not be configured. Resolving the credential
+/// refuses that and names the plugin (`credential_presenter`), so the type does
+/// not refuse it first.
 #[tokio::test]
 async fn a_helper_within_its_presenters_declared_settings_evaluates() -> anyhow::Result<()> {
     for present in [
@@ -107,9 +110,9 @@ async fn a_helper_within_its_presenters_declared_settings_evaluates() -> anyhow:
     Ok(())
 }
 
-/// A key the named presenter does not take — another presenter's included —
-/// a value of the wrong type, and a component no plugin registered each fail
-/// evaluation, naming the argument and where in it the mistake is.
+/// Evaluation fails for a key that the named presenter does not take, even if
+/// another presenter takes it, and for a value of the wrong type. The error
+/// names the argument and the place of the mistake in it.
 #[tokio::test]
 async fn a_helper_outside_its_presenters_declared_settings_is_refused_naming_the_key()
 -> anyhow::Result<()> {

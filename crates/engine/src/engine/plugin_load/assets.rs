@@ -1,16 +1,16 @@
 //! Fetching a manifest plugin's manifest and start-up assets into the
-//! plugin store, synchronously: loading runs before any request, on rayon
-//! workers with no tokio runtime (the store's sync path, never
-//! `stage_and_link`).
+//! plugin store. It is synchronous, because loading runs before any request,
+//! on rayon workers with no tokio runtime. So it uses the store's sync path,
+//! never `stage_and_link`.
 //!
 //! - A `url:` manifest is stored keyed by its `.hephconfig` checksum, so a
-//!   re-published URL never serves a stale manifest; a warm run reads it
+//!   re-published URL never serves a stale manifest. A warm run reads it
 //!   from the store with no request.
 //! - An asset with a `url` (absolute, or relative against the `url:` as
 //!   written) is downloaded, checksummed before decoding, and stored.
 //! - An asset with a relative url in a `path:` manifest is read beside the
-//!   manifest, checksummed and stored exactly like a download; never used in
-//!   place.
+//!   manifest, checksummed and stored exactly like a download. It is never used
+//!   in place.
 //! - A `local` asset (`path:` manifests only) is used in place.
 //!
 //! A stored asset is held for the plugin's life through its [`TreeHold`].
@@ -60,9 +60,9 @@ impl Source for ProgressSource<'_> {
     }
 }
 
-/// Reads a `url:` manifest from the store, fetching it first unless it is
-/// there: stored as an `identity` file keyed by the `.hephconfig` checksum.
-/// The hold is dropped once the bytes are read; nothing keeps a manifest.
+/// Reads a `url:` manifest from the store, and fetches it first unless it is
+/// there. [`url_manifest_variant`] says how it is stored. The hold is dropped
+/// once the bytes are read, because nothing uses the stored manifest after that.
 pub(super) fn read_url_manifest(
     store: &Store,
     downloads: &DownloadUi,
@@ -188,10 +188,10 @@ fn fetch_selected(
     )?))
 }
 
-/// Once fetched, each entry names a regular file of the tree: a stored asset
-/// answers from its recorded file list; a `local` asset is stat'd, its kind
-/// (file or directory) checked against the entry's path, then the file
-/// itself. Nothing in a tree may be a symlink.
+/// Checks that each entry names a regular file of the fetched tree. For a
+/// stored asset, its recorded file list answers. A `local` asset is stat'd:
+/// first its kind (file or directory) is checked against the entry's path, then
+/// the file itself. Nothing in a tree may be a symlink.
 fn check_entries(m: &Manifest, tree: &PluginAssets) -> anyhow::Result<()> {
     let refuse = |detail: String| -> anyhow::Error {
         anyhow::anyhow!("plugin {:?} (manifest {}): {detail}", m.name, m.src)

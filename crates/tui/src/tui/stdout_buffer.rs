@@ -13,11 +13,11 @@ const DEFAULT_INTERVAL: Duration = Duration::from_millis(100);
 ///
 /// The TUI renders to stderr. When stdout is the *same* tty, a raw stdout write
 /// would interleave with spinner redraws, so we pause the TUI around each flush.
-/// When stdout is redirected to a file, there is nothing to interleave with —
-/// pausing would only churn the TUI (each resume re-anchors the inline viewport,
-/// scrolling blank lines onto stderr), so we write directly without pausing. A
-/// pipe never gets here with the TUI up: its reader may print to the TUI's
-/// terminal at any time, so `should_use_tui` refuses the TUI for it.
+/// When stdout is redirected to a file, nothing can interleave, so we write
+/// without a pause. A pause has a cost: each resume re-anchors the inline
+/// viewport, which scrolls blank lines onto stderr. A pipe never gets here with
+/// the TUI up: its reader may print to the TUI's terminal at any time, so
+/// `should_use_tui` refuses the TUI for it.
 pub struct BufferedStdout {
     buf: Arc<Mutex<Vec<u8>>>,
     task: Option<JoinHandle<()>>,
@@ -65,7 +65,7 @@ impl BufferedStdout {
         if let Some(tx) = self.shutdown.take()
             && tx.send(()).is_err()
         {
-            // receiver dropped — task already exited
+            // The receiver is dropped: the task already exited.
         }
         if let Some(task) = self.task.take() {
             drop(task.await);
@@ -78,7 +78,7 @@ impl Drop for BufferedStdout {
         if let Some(tx) = self.shutdown.take()
             && tx.send(()).is_err()
         {
-            // receiver dropped — task already exited
+            // The receiver is dropped: the task already exited.
         }
     }
 }

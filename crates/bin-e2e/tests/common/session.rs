@@ -1,6 +1,6 @@
-//! Reading a heph session from the outside, as a second terminal would: the
+//! Reads a heph session from the outside, as a second terminal would: the
 //! session directory under the run's `HOME` (`~/.heph/sessions/<id>/`), its
-//! records, and its lock — with nothing linked from the workspace.
+//! records, and its lock. Nothing here links a workspace crate.
 
 use super::{Dist, Workspace, describe};
 use std::os::fd::AsRawFd as _;
@@ -21,7 +21,7 @@ pub fn id_in(stderr: &str) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
-/// Where sessions of runs with `home` as `HOME` land.
+/// Where runs with `home` as `HOME` write their sessions.
 pub fn sessions_dir(home: &Path) -> PathBuf {
     home.join(".heph").join("sessions")
 }
@@ -51,7 +51,7 @@ pub fn recorded(dir: &Path, kind: &str, addr: &str) -> bool {
 }
 
 /// Whether the session's lock is free: the owner is gone, or released it.
-/// The probe is what `FLock::is_path_held` does — take it, and let go.
+/// Like `FLock::is_path_held`, this takes the lock and releases it again.
 pub fn lock_free(dir: &Path) -> bool {
     let file = std::fs::File::open(dir.join("lock")).expect("open the session's lock");
     // SAFETY: a live fd for the duration of both calls.
@@ -63,7 +63,7 @@ pub fn lock_free(dir: &Path) -> bool {
     taken
 }
 
-/// `heph session list --json`'s entry for `id`, which must be listed.
+/// The entry of `heph session list --json` for `id`. It must be listed.
 pub fn list_entry(ws: &Workspace, dist: &Dist, id: &str) -> serde_json::Value {
     let out = ws
         .run(dist, &["session", "list", "--json"])
@@ -77,8 +77,8 @@ pub fn list_entry(ws: &Workspace, dist: &Dist, id: &str) -> serde_json::Value {
     entry.cloned().unwrap_or_default()
 }
 
-/// A heph run in the background, with no terminal (the line backend), its
-/// output going to files the test reads while it runs.
+/// A heph run in the background. It has no terminal, so it uses the line
+/// backend. Its output goes to files that the test reads while it runs.
 pub struct Bg {
     child: Child,
     stderr: PathBuf,
@@ -157,8 +157,8 @@ impl Bg {
         });
     }
 
-    /// Wait for the run to exit, and return its status; past
-    /// [`super::RUN_DEADLINE`] it is killed and the test fails.
+    /// Wait for the run to exit, and return its status. After
+    /// [`super::RUN_DEADLINE`] the run is killed and the test fails.
     pub fn wait(&mut self) -> std::process::ExitStatus {
         let started = Instant::now();
         loop {

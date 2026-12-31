@@ -8,11 +8,11 @@
 //! `test-entrypoint-plugin.<ext>`, never published), loaded by the shipped
 //! binary through a manifest and run in a terminal.
 //!
-//! The rows are the in-process seam test's (`cdylib_entrypoint_runs` in
-//! `crates/e2e/tests/entrypoint.rs`); what only this one crosses is the
-//! `dlopen` itself — the ABI and layout checks, the cdylib's own SDK statics
+//! The cases are those of the in-process test (`cdylib_entrypoint_runs` in
+//! `crates/e2e/tests/entrypoint.rs`). Only this one goes through a real tty and
+//! the `dlopen` itself: the ABI and layout checks, the cdylib's own SDK statics
 //! (its record of the host's entrypoint capability), its own `proc` and
-//! supervisor sink, its own runtime — and a real tty.
+//! supervisor sink, and its own runtime.
 
 mod common;
 
@@ -147,7 +147,7 @@ fn tool_terminal(
     Ok((read(&out)?, device.trim_end().into(), callers))
 }
 
-/// The default run: the cdylib driver receives the PTY slave across the seam,
+/// The default run: heph passes the PTY slave to the driver in the cdylib,
 /// so the tool has a terminal on all three fds and it is not the caller's.
 #[test]
 fn cdylib_entrypoint_default_run_gets_slave() -> anyhow::Result<()> {
@@ -177,7 +177,7 @@ fn cdylib_raw_inherits_fds() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The stop and continue frames over the seam: a cdylib's tool that stops itself
+/// Stop and continue frames reach the plugin: a cdylib's tool that stops itself
 /// stops heph, which gives the shell its prompt back, and `fg` resumes both.
 #[test]
 fn cdylib_tool_stopped_resumes_on_fg() -> anyhow::Result<()> {

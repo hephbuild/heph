@@ -2,20 +2,20 @@
 //!
 //! A stalled build and a starved runtime look alike from the engine's own
 //! counters: both show work open and nothing finishing. Two readings point at
-//! the runtime. Tasks ready to run but waiting for a worker (`queued`), and how
-//! long a ready task waited before it was polled (`poll_delay`), are only high
-//! when the runtime itself cannot keep up. Low ones prove nothing: a deadlock
-//! has no ready task either.
+//! the runtime. `queued` counts the tasks ready to run but waiting for a
+//! worker. `poll_delay` is how long a ready task waited before it was polled.
+//! They are high only when the runtime itself cannot keep up. Low ones prove
+//! nothing, because a deadlock has no ready task either.
 //!
-//! The first costs nothing until read. The second makes tokio read the clock
+//! `queued` costs nothing until read. `poll_delay` makes tokio read the clock
 //! at every wake and every poll, so it is off unless [`POLL_DELAY_VAR`] asks.
 //!
-//! This sees one runtime: the host's. A plugin cdylib runs its own, and
-//! nothing carries that one's numbers over the ABI.
+//! This sees only the host's runtime. A loaded plugin's library runs its own,
+//! and nothing carries the numbers of that one to heph.
 //!
 //! Most of tokio's metrics need `--cfg tokio_unstable`. `.cargo/config.toml`
 //! sets it, but a `RUSTFLAGS` in the environment replaces that file's flags and
-//! must still build heph (`build.rs`): such a build has the stable readings only.
+//! must still build heph (`build.rs`). Such a build has the stable readings only.
 
 use std::ops::Range;
 use std::time::Duration;
@@ -48,8 +48,8 @@ pub struct RuntimeLoad {
     /// Tasks spawned and not finished, most of them waiting on something.
     pub tasks: usize,
     /// Ready tasks no worker has taken: the global queue and every worker's
-    /// own. A lower bound: tokio does not count the one task a worker woke last
-    /// and keeps for itself, even while that worker is stuck.
+    /// own. This is a lower bound. Tokio does not count the one task a worker
+    /// woke last and keeps for itself, even while that worker is stuck.
     pub queued: usize,
     /// `None` in a build without `tokio_unstable`.
     pub blocking: Option<BlockingLoad>,
@@ -167,10 +167,11 @@ impl std::fmt::Display for PollDelay {
     }
 }
 
-/// A bucket as the one bound worth reading: its end, or its start for the last
-/// bucket, which has no real end.
+/// Print one bound of a bucket: its end, or its start for the last bucket,
+/// which has no real end.
 fn bound(range: &Range<Duration>) -> String {
-    /// Past any delay a histogram tells apart: only the last bucket ends here.
+    /// Longer than any delay a histogram distinguishes, so only the last
+    /// bucket ends past it.
     const OPEN: Duration = Duration::from_secs(24 * 60 * 60);
     if range.end >= OPEN {
         format!(">{:.1?}", range.start)
@@ -187,8 +188,9 @@ mod tests {
         Duration::from_millis(n)
     }
 
-    /// A delay is reported as the bucket it fell in, a rare long one reaches
-    /// only `max`, and the last bucket is not printed as a 584-year delay.
+    /// A delay is reported as the bucket it fell in, and a rare long one
+    /// changes only `max`. The last bucket ends at `u64::MAX` nanoseconds,
+    /// which must not be printed as a 584-year delay.
     #[test]
     fn percentiles_name_the_bucket_they_fall_in() {
         let open = ms(100)..Duration::from_nanos(u64::MAX);
@@ -218,9 +220,9 @@ mod tests {
         assert_eq!(PollDelay::from_buckets(&[(ms(0)..ms(1), 0)]), None);
     }
 
-    /// The case the report exists for: a worker held by blocking code, and a
-    /// ready task waiting behind it. The queue shows it while it lasts, the
-    /// poll delay after.
+    /// The report must show a worker held by blocking code, with a ready task
+    /// waiting behind it. `queued` shows it while it lasts, and the poll delay
+    /// shows it afterwards.
     #[cfg(tokio_unstable)]
     #[test]
     fn a_blocked_worker_shows_as_queued_tasks_and_a_long_poll_delay() {

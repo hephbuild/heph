@@ -1,4 +1,4 @@
-//! The "not on this target's PATH" hint (error-reporting D8, RUN-07).
+//! The "not on this target's PATH" hint.
 //!
 //! The hint is given only where heph itself knows a program is missing: its
 //! own spawn of the target's program failed with `ENOENT`
@@ -81,11 +81,11 @@ pub(crate) struct SpawnFailed<'a> {
     pub cwd: &'a std::path::Path,
 }
 
-/// The message of a spawn `ENOENT` (RUN-07), and its hint. The hint is the
-/// [`declare_tool_hint`] for the program, when the program is a word looked
-/// up on PATH (no `/`) and the target is not under a runner, whose wrapper is
-/// what failed to spawn. The working directory is named only when it is missing:
-/// a missing cwd fails the spawn with the same error.
+/// The message of a spawn `ENOENT`, and its hint. The hint is the
+/// [`declare_tool_hint`] for the program, when the program is a word looked up on
+/// PATH (no `/`) and the target is not under a runner. Under a runner, its
+/// wrapper is what failed to spawn. The working directory is named only when it
+/// is missing: a missing cwd fails the spawn with the same error.
 pub(crate) fn spawn_not_found(s: &SpawnFailed<'_>, env: &PathEnv) -> (String, Option<Hint>) {
     let SpawnFailed {
         program,
@@ -98,8 +98,8 @@ pub(crate) fn spawn_not_found(s: &SpawnFailed<'_>, env: &PathEnv) -> (String, Op
          builtin utilities). Call it by absolute path, or put it on your PATH."
             .to_owned()
     } else {
-        // PV-5: the sources by name, as the hint says them: the PATH string
-        // alone hid the declared tools and the builtins.
+        // The sources by name, as the hint says them: the PATH string alone
+        // would not show the declared tools and the builtins.
         let (sees, never) = target_path(env);
         format!(
             "not found on the target's PATH, which holds only {sees}, {never}. Call it by \
@@ -236,7 +236,7 @@ mod tests {
                 "not found on the target's PATH, which holds only its declared `tools` and \
                  heph's builtin coreutils, never the host PATH."
             ),
-            "PV-5: the message names the PATH's sources: {message}"
+            "the message names the PATH's sources: {message}"
         );
         let hint = hint.expect("a hint");
         assert_eq!(hint.kind, HintKind::DeclareTool);

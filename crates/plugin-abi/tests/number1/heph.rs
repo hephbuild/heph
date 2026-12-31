@@ -1,5 +1,5 @@
-//! heph's side, and the tests: the same for every link. Whoever includes this file has a `side()`
-//! beside it, which says how to reach the plugin in `plugin.rs`.
+//! heph's side, and the tests: the same for every link. The module that includes this file has a
+//! `side()` beside it, which says how to reach the plugin in `plugin.rs`.
 
 use super::side;
 use anyhow::Context as _;
@@ -147,7 +147,8 @@ impl executor::Executor for Executor {
     }
 
     async fn query(&self, _: pb::QueryRequest, _: Cx) -> anyhow::Result<pb::QueryReply> {
-        // Typed, the diagnostic would go before the exit.
+        // The diagnostic crosses as text only. If it were typed, it would take precedence over the
+        // exit.
         let failed = ProcessFailed::new("exit status: 7", Some(Exit::Code(7)));
         let shared = nest(anyhow::Error::new(failed));
         Err(shared.context(Diagnostic::new(Stage::Run, "heph's own")))
@@ -174,7 +175,7 @@ pub fn shake(side: &Side, heard: &Arc<Heard>) -> Result<Handshake, Refused> {
     shake_as(side, heard, &full())
 }
 
-/// By a heph that says `full` of itself.
+/// The handshake of a heph whose hello is `full`.
 fn shake_as(side: &Side, heard: &Arc<Heard>, full: &Hello) -> Result<Handshake, Refused> {
     let root = Arc::new(Root {
         heard: heard.clone(),
@@ -272,7 +273,7 @@ impl Ready {
         self.provider.get(request, refs)
     }
 
-    /// One that waits to be cancelled, and is known to have begun.
+    /// A call that has begun and waits to be cancelled.
     fn waits(&self) -> session::Pending<provider::op::Get> {
         let mut waits = self.get("waits");
         assert!(poll(&mut waits).is_pending());
@@ -289,7 +290,8 @@ impl Ready {
     }
 }
 
-/// Waits until it `is_so`, or for far longer than that takes. What the caller then finds is its result.
+/// Waits until `is_so` holds, or until a limit that is far longer than that takes. It does not say
+/// which: the caller checks the state itself.
 fn in_time(is_so: impl Fn() -> bool) {
     let start = Instant::now();
     while !is_so() && start.elapsed() < Duration::from_secs(60) {
@@ -297,8 +299,9 @@ fn in_time(is_so: impl Fn() -> bool) {
     }
 }
 
-/// What is there at the plugin and at heph. Within one process that is so at once; over a pipe the other
-/// side hears of an end when it reads of it.
+/// Checks how many objects and calls the plugin has, and how many heph has. Within one process the
+/// counts are right at once. Over a pipe, a side learns that something ended only when it reads the
+/// message that says so.
 #[track_caller]
 fn assert_alive(side: &Side, heard: &Heard, wanted: (u32, usize)) {
     let alive = || ((side.alive)(), heard.alive());
@@ -352,8 +355,9 @@ fn a_failure_keeps_its_texts() {
     ready.rests(&side);
 }
 
-/// What heph asks an error of its own it can ask one of a plugin, and the other way round. But heph's
-/// diagnostic is only a text to a plugin, which would hand it back as its own.
+/// heph finds the exit, the cancellation and the diagnostic in an error of a plugin, as in an error
+/// of its own. A plugin finds the same in heph's errors, except the diagnostic: that one crosses only
+/// as text, because the plugin would hand it back as its own.
 #[test]
 fn a_typed_error_crosses_each_way() {
     let side = side();
@@ -398,7 +402,7 @@ fn a_dropped_call_leaves_nothing() {
     ready.rests(&side);
 }
 
-/// Calls from several threads, of which each knows its own answer.
+/// Several threads call at once, and each call gets its own answer.
 #[test]
 fn calls_at_the_same_time() {
     let side = side();
@@ -419,7 +423,7 @@ fn calls_at_the_same_time() {
     ready.rests(&side);
 }
 
-/// The objects of both sides go with the connection, and not with what heph still has of it.
+/// The objects of both sides end with the connection, even while heph still holds a handle to one.
 #[test]
 fn the_end_leaves_nothing() {
     let side = side();
@@ -435,7 +439,7 @@ fn the_end_leaves_nothing() {
     late.expect_err("the connection is closed");
 }
 
-/// It ends once the last call has.
+/// The connection ends when its last call has ended.
 #[test]
 fn the_end_waits_for_a_call() {
     let side = side();
@@ -464,8 +468,8 @@ fn a_plugin_that_is_turned_down_leaves_nothing() {
     assert_alive(&side, &heard, (0, 0));
 }
 
-/// It speaks a number that the plugin does not, and has a thing that the plugin has never heard of.
-/// They agree on what they would without either.
+/// The newer heph speaks a number that the plugin does not, and provides something that the plugin
+/// does not know. Both sides agree on the same as without these two.
 #[test]
 fn a_newer_heph_agrees_on_what_both_have() {
     let side = side();
@@ -487,9 +491,10 @@ fn a_newer_heph_agrees_on_what_both_have() {
     assert_eq!(take(&heard.logs), ["created the fixture"]);
 }
 
-/// Both sides know every feature, so what is off is off for the link: over a pipe the three that need a
-/// file system or a process in common, and natively nothing. Each has its use here, which either works or
-/// ends in what the schema says of the feature's absence, and never in "too old".
+/// Both sides know every feature, so a feature is off only because of the link. Over a pipe, the three
+/// that need a shared file system or process are off. Over the native link, none is. The test uses each
+/// of the three. The use works, or it ends as the schema says for a missing feature, and never in "too
+/// old".
 #[test]
 fn what_the_link_does_not_carry_falls_back() {
     let side = side();

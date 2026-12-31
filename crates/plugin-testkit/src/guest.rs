@@ -1,4 +1,4 @@
-//! A plugin on a host under test, without the engine.
+//! Runs a plugin on a host under test, without the engine.
 
 use crate::{Load, Loaded};
 use anyhow::Context as _;
@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::runtime::Handle;
 
-/// The plugin that `load` says, on `host`, one of [`Loaded::hosts`] of the plugin under test: heph asks
-/// the host whether it can run it, has it open one, and starts that.
+/// Loads the plugin that `load` describes on `host`, which is one of [`Loaded::hosts`] of the plugin
+/// under test. As in a real load, heph first asks the host whether it can run the plugin.
 ///
-/// `requires` and `entries` are what the plugin's manifest would say. Each file or directory right in
-/// `dir` is an asset of the plugin, by its name, so an entry's path starts at `dir`. They are read as
-/// `local` assets are: one that is edited later fails to read.
+/// `requires` and `entries` are what the plugin's manifest would say. Each file or directory directly in
+/// `dir` is an asset of the plugin with that name, so the path of an entry is relative to `dir`. The
+/// files are read as `local` assets are: a file that is edited after the load fails to read.
 pub fn guest(
     host: &RemoteHost,
     load: Load,

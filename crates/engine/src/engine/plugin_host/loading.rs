@@ -1,9 +1,10 @@
 //! The order in which manifest plugins are loaded: each as soon as the hosts it
 //! runs on are there, and all that wait for nothing at once.
 //!
-//! No thread waits for a host. Whoever loaded a plugin starts those that waited
-//! for the last of its hosts, so a pool of one thread is enough. What never got
-//! its hosts is left over, and [`missing_host`](super::missing_host) says why.
+//! No thread waits for a host. The task that loaded a plugin starts the plugins
+//! that waited only for its hosts, so a pool of one thread is enough. A plugin
+//! that never got its hosts is left over, and
+//! [`missing_host`](super::missing_host) says why.
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -56,8 +57,8 @@ struct Loading<'a> {
     state: Mutex<State>,
 }
 
-/// Never locked while a plugin's code may run: not over a load, and not over the
-/// drop of what one returned.
+/// Never locked while a plugin's code may run: not during a load, and not during
+/// the drop of what a load returned.
 struct State {
     hosts: HostRegistry,
     /// Those that are not started, as indexes into the candidates.
@@ -82,7 +83,7 @@ pub(super) fn load_all(
             done: BTreeMap::new(),
         }),
     };
-    // Returns once every task has, also those that a task spawned.
+    // Returns once every task has ended, also those that a task spawned.
     rayon::in_place_scope_fifo(|scope| loading.start_ready(scope));
     loading.state.into_inner().done
 }

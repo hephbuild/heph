@@ -1,9 +1,9 @@
 //! What heph refuses of the references in a target's spec, and the check of
 //! `transitive`.
 //!
-//! The walk over a target's own options is `deferred`'s: it resolves what it
-//! finds there. In `transitive` heph resolves nothing, so a reference is
-//! refused when the spec is taken, for every provider and driver.
+//! The `deferred` module walks a target's own options, and resolves what it
+//! finds there. In `transitive` heph resolves nothing. So it refuses a reference
+//! there when it takes the spec, for every provider and driver.
 
 use crate::engine::deferred::path_key;
 use hcore::htvalue::Value;
@@ -16,7 +16,7 @@ use hplugin::driver::sandbox::{Env, EnvValue, Sandbox, SandboxParts};
 use std::collections::HashMap;
 
 /// A string of a target's spec that heph refuses for the reference in it.
-/// `at` is where: a path into the options, or into `transitive`.
+/// `at` says where it is: a path into the options, or into `transitive`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReferenceRefused {
     #[error(
@@ -47,7 +47,7 @@ pub enum ReferenceRefused {
     Unknown { at: String, text: String },
 }
 
-/// The forms of the references heph resolves, to list.
+/// The forms of the references heph resolves, as a list for a message.
 fn known() -> String {
     let forms: Vec<String> = ReferenceKind::ALL
         .into_iter()
@@ -63,8 +63,8 @@ fn known() -> String {
     forms.join(", ")
 }
 
-/// `text`, which begins with `${`, as a shell puts it together from two quoted
-/// strings: heph finds no `${` in it, and the shell expands nothing.
+/// `text`, which begins with `${`, written as two quoted strings that a shell
+/// joins. heph finds no `${` in it, and the shell expands nothing.
 fn joined(text: &str) -> String {
     let body = text.strip_prefix('$').unwrap_or(text);
     let end = if text.ends_with('}') { "" } else { "…" };
@@ -72,7 +72,8 @@ fn joined(text: &str) -> String {
 }
 
 impl ReferenceRefused {
-    /// The refusal as `addr`'s, with the diagnostic every renderer shows.
+    /// The refusal as an error of `addr`, with the diagnostic every renderer
+    /// shows.
     pub(crate) fn of(self, addr: &Addr) -> anyhow::Error {
         let mut d = Diagnostic::new(
             hcore::diagnostic::Stage::Spec,
@@ -92,8 +93,9 @@ fn first_text(t: &Template) -> String {
         .unwrap_or_default()
 }
 
-/// Refuse a map key of a target's options that holds a reference; `at` is the
-/// map. An unclosed `${` in which none begins is the key's own text.
+/// Refuse a map key of a target's options that holds a reference. `at` is the
+/// path of the map. An unclosed `${` in which no reference begins is the key's
+/// own text.
 pub(crate) fn check_key(key: &str, at: &str) -> Result<(), ReferenceRefused> {
     let at = || at.to_owned();
     match read(key) {
@@ -110,10 +112,11 @@ pub(crate) fn check_key(key: &str, at: &str) -> Result<(), ReferenceRefused> {
 }
 
 /// Refuse a `${word://…}` with a word heph does not know, in any key and any
-/// value of a target's options, for a target whose driver said that it is a
-/// mistake ([`TargetDef::strict_references`]).
+/// value of a target's options. It is for a target whose driver said that such
+/// a word is a mistake ([`TargetDef::strict_references`]).
 ///
-/// Runs for every def of such a driver. Allocates nothing where there is none.
+/// Runs for every def of such a driver. Allocates nothing when the options hold
+/// no such word.
 ///
 /// [`TargetDef::strict_references`]: hplugin::driver::targetdef::TargetDef::strict_references
 pub fn check_unknown(options: &HashMap<String, Value>) -> Result<(), ReferenceRefused> {
@@ -124,8 +127,9 @@ pub fn check_unknown(options: &HashMap<String, Value>) -> Result<(), ReferenceRe
     Err(ReferenceRefused::Unknown { at, text })
 }
 
-/// The first in `map` by the order of its keys, and where: at its value, or at
-/// the map for one in a key. `at` is the path of the map, empty for the options.
+/// The first unknown word in `map`, by the order of its keys, and where it is:
+/// the path of its value, or of the map when it is in a key. `at` is the path of
+/// the map, empty for the options.
 fn unknown_in<'a>(map: &'a HashMap<String, Value>, at: &str) -> Option<(String, &'a str)> {
     let (key, value) = map
         .iter()
@@ -169,15 +173,15 @@ fn holds_unknown(value: &Value) -> bool {
     }
 }
 
-/// Refuse a reference anywhere in what a target hands its consumers, and with
-/// `params` (the target declares some) a `${param:<name>}`: nothing fills
-/// either, so the text would reach every consumer as it stands and be cached.
+/// Refuse a reference anywhere in what a target hands its consumers. With
+/// `params` (the target declares some), refuse a `${param:<name>}` too. Nothing
+/// fills either, so the text would reach every consumer unchanged and be cached.
 ///
 /// Runs for every spec. Allocates nothing for one without a `${` in it.
 pub fn check_transitive(sandbox: &Sandbox, params: bool) -> Result<(), ReferenceRefused> {
     let SandboxParts { tools, deps, env } = sandbox.parts();
-    // An entry's `id` is not looked at: a provider makes it up to correlate
-    // the entry, and no run reads it.
+    // An entry's `id` is not checked: a provider invents it to correlate the
+    // entry, and no run reads it.
     for t in tools {
         check_target(&t.r#ref, "tools", &t.group, params)?;
     }
@@ -185,7 +189,7 @@ pub fn check_transitive(sandbox: &Sandbox, params: bool) -> Result<(), Reference
         check_target(&d.r#ref, "deps", &d.group, params)?;
     }
     let mut hit: Vec<(&String, &Env)> = env.iter().filter(|(k, v)| env_has_ref(k, v)).collect();
-    // Which of two is reported must not depend on hash order.
+    // The one that is reported must not depend on hash order.
     hit.sort_unstable_by_key(|(k, _)| *k);
     for (name, v) in hit {
         check_str(name, params, || "env".to_owned())?;
@@ -339,7 +343,8 @@ mod tests {
         assert!(refused(&sb).contains("reference in `tools`"));
     }
 
-    /// Where an unknown word is in the options, and which of several is said.
+    /// The error says where an unknown word is in the options, and names the
+    /// first of several.
     #[test]
     fn unknown_is_found_everywhere() {
         let text = |s: &str| Value::String(s.to_owned());
@@ -409,7 +414,8 @@ mod tests {
              `'$''{raed://a:b}'`. No other option, such as `env`, can hold it: build the text \
              inside the script instead."
         );
-        // Of one that isn't quoted whole, the rest is the author's to fill in.
+        // When the message cannot quote the whole reference, it ends in `…` and
+        // the author fills in the rest.
         assert!(refused("${raed://a\n}").contains("`'$''{raed://…'`"));
     }
 

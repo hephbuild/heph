@@ -40,8 +40,7 @@ pub struct OutputsView<'a> {
     support_paths: Vec<PathBuf>,
 }
 
-/// Every path in `arts`, sorted bytewise (the order the text output always
-/// had) and deduplicated.
+/// Every path in `arts`, sorted bytewise and deduplicated.
 fn collect_paths(
     arts: &[Arc<dyn hcore::hartifactcontent::Content>],
 ) -> anyhow::Result<Vec<PathBuf>> {
