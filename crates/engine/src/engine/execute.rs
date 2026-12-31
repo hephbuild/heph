@@ -1108,6 +1108,7 @@ impl Engine {
                         }
                         res => res,
                     };
+                    let res = res.map_err(|e| registered.with_runner_hint(e));
                     // What the wrapper may print about a failed process while
                     // it still holds the terminal. A stop is not a failure.
                     let end = crate::engine::RunEnd {

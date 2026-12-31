@@ -644,6 +644,7 @@ mod tests {
             fingerprint: "fp".to_string(),
             runner: runner.to_string(),
             config,
+            failure_hint: String::new(),
         }
     }
 

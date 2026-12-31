@@ -154,6 +154,7 @@ fn the_fingerprint_crosses_to_the_byte_and_nothing_else_changes_it() {
             fingerprint: e.fingerprint.clone(),
             runner: "container".to_owned(),
             config: e.config.clone(),
+            failure_hint: String::new(),
         })
         .expect("writes")
     };

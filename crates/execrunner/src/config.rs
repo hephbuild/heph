@@ -6,6 +6,7 @@
 //! driver can produce the file. A hand-written `text_file` target is a valid
 //! runner, so a runner does not need a plugin.
 
+use hcore::diagnostic::HINT_CAP;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -54,6 +55,15 @@ pub struct RunnerConfig {
     /// can omit it.
     #[serde(default)]
     pub config: serde_json::Value,
+
+    /// What a user can do when a command fails in this runner. heph shows it on
+    /// each target whose command failed there. It has at most [`HINT_CAP`] bytes,
+    /// because the record of a failure keeps no more.
+    ///
+    /// It is in the key of every consumer, as all of this file is. An empty hint
+    /// is not written, so a file without one keeps its bytes.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub failure_hint: String,
 }
 
 impl RunnerConfig {
@@ -79,6 +89,13 @@ impl RunnerConfig {
         }
         if cfg.runner.is_empty() {
             anyhow::bail!("runner {addr}: {RUNNER_JSON} has an empty `runner` name");
+        }
+        let hint = cfg.failure_hint.len();
+        if hint > HINT_CAP {
+            anyhow::bail!(
+                "runner {addr}: the `failure_hint` in {RUNNER_JSON} has {hint} bytes. The most is \
+                 {HINT_CAP}"
+            );
         }
         Ok(cfg)
     }
@@ -186,6 +203,34 @@ mod tests {
         )
         .expect_err("unknown key must be rejected");
         assert!(format!("{err:#}").contains("bogus"), "{err:#}");
+    }
+
+    #[test]
+    fn a_hint_has_at_most_as_many_bytes_as_a_record_keeps() {
+        let parse = |hint: &str| {
+            let file = serde_json::json!({
+                "version": 1, "fingerprint": "a", "runner": "local", "failure_hint": hint,
+            });
+            RunnerConfig::parse(file.to_string().as_bytes(), "//x:r")
+        };
+        // Two bytes per character: the limit counts bytes.
+        let most = "é".repeat(HINT_CAP / 2);
+        assert_eq!(parse(&most).expect("parse").failure_hint, most);
+        let err = parse(&format!("{most}x")).expect_err("one byte too many");
+        let err = format!("{err:#}");
+        for part in ["//x:r", "`failure_hint`", "257 bytes", "256"] {
+            assert!(err.contains(part), "{part}: {err}");
+        }
+    }
+
+    /// These bytes are in the key of every consumer, so a field that a runner does
+    /// not use must not appear in them.
+    #[test]
+    fn a_file_without_a_hint_keeps_its_bytes() {
+        let file = r#"{"version":1,"fingerprint":"a","runner":"wrap","config":{"env":{}}}"#;
+        let cfg = RunnerConfig::parse(&json(file), "//x:r").expect("parse");
+        assert_eq!(cfg.failure_hint, "");
+        assert_eq!(serde_json::to_string(&cfg).expect("json"), file);
     }
 
     /// The wrap config has no `pass_env`, because it would mean the opposite of

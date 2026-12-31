@@ -76,6 +76,9 @@ pub(crate) struct LiveRun {
     /// forbids. The first resolution of the run is on `rs` too, so it already
     /// made the edge that shows a cycle.
     resolved: Mutex<HashMap<TargetAddr, RunnerConfig>>,
+    /// The `failure_hint` of the runner that prepared the run's last command.
+    /// Empty if no runner did, or if the runner supplies none.
+    hint: Mutex<String>,
 }
 
 /// The CAs of a runner that is on this machine's network
@@ -95,6 +98,24 @@ pub(crate) struct RunRegistration {
 impl RunRegistration {
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    /// `e`, the failure of this run, with the hint that the runner of its command
+    /// supplies. Only a command that failed gets it: the hint does not explain a
+    /// stop, a timeout or a failure of heph.
+    pub(crate) fn with_runner_hint(&self, e: anyhow::Error) -> anyhow::Error {
+        if hplugin::error::is_cancelled(&e) || !crate::engine::failure_record::command_failed(&e) {
+            return e;
+        }
+        let run = self.engine.live_runs.lock().get(&self.id).cloned();
+        let hint = run.map(|run| {
+            let mut hint = run.hint.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *hint)
+        });
+        match hint {
+            Some(hint) if !hint.is_empty() => e.context(hplugin::diagnostic::RunnerHintFrame(hint)),
+            _ => e,
+        }
     }
 }
 
@@ -649,6 +670,7 @@ impl Engine {
             target: Arc::clone(target),
             driver: Arc::clone(driver),
             resolved: Mutex::default(),
+            hint: Mutex::default(),
         });
         self.live_runs.lock().insert(id.clone(), run);
         RunRegistration {
@@ -914,9 +936,12 @@ impl RunnerHost for EngineRunnerHost {
     ) -> anyhow::Result<PrepareOutcome> {
         let (cfg, run) = self.resolve(run_id, addr).await?;
         let request_id = Some(run.rs.request_id().as_str());
-        self.registry
+        let prepared = self
+            .registry
             .prepare(request_id, &addr.r#ref.format(), &cfg, rewrite, tty, ctoken)
-            .await
+            .await?;
+        *run.hint.lock().unwrap_or_else(PoisonError::into_inner) = cfg.failure_hint;
+        Ok(prepared)
     }
 }
 

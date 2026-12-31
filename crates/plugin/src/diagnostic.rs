@@ -243,14 +243,32 @@ impl fmt::Display for RefreshEventsFrame {
 
 impl std::error::Error for RefreshEventsFrame {}
 
+/// The hint that the exec runner of a failed command supplies, as the runner
+/// wrote it. The failure's record appends it to the other hints, and a rendered
+/// message leaves the frame out.
+///
+/// It is not a [`HintFrame`], because a chain can have both, and a reader takes
+/// only the first of one type.
+#[derive(Debug, Clone)]
+pub struct RunnerHintFrame(pub String);
+
+impl fmt::Display for RunnerHintFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RunnerHintFrame {}
+
 /// Whether `f` is an engine frame a rendered message leaves out: a
-/// [`StageFrame`], a [`DriverCall`], a [`HintFrame`] or a
-/// [`RefreshEventsFrame`].
+/// [`StageFrame`], a [`DriverCall`], a [`HintFrame`], a
+/// [`RefreshEventsFrame`] or a [`RunnerHintFrame`].
 pub fn is_internal_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
     f.downcast_ref::<StageFrame>().is_some()
         || f.downcast_ref::<DriverCall>().is_some()
         || f.downcast_ref::<HintFrame>().is_some()
         || f.downcast_ref::<RefreshEventsFrame>().is_some()
+        || f.downcast_ref::<RunnerHintFrame>().is_some()
 }
 
 /// `e` under a [`StageFrame`] for `boundary` and `addr`.

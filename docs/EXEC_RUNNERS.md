@@ -89,6 +89,34 @@ valid runner.
 heph checks `version` by exact match. `fingerprint` is required. The cache is
 correct only if this field is correct (see "The fingerprint, and why it exists").
 
+### A hint for failed targets
+
+A runner knows why commands fail in it, for example because targets get no `HOME`.
+The optional field `failure_hint` tells the user:
+
+```json
+{ "version": 1, "fingerprint": "…", "runner": "wrap", "config": {},
+  "failure_hint": "for a missing tool, add it to packages in tools.nix" }
+```
+
+heph shows it on a target whose command failed in this runner: the command exited
+with an error, a signal ended it, or its program was not found. It is a hint row in
+the text, and an entry of `hints` with the kind `other` in `--json`.
+
+heph does not show it for any other failure:
+
+- The target was cancelled, or ran out of time.
+- The runner did not start.
+- The command passed, but an output is missing.
+
+The rules for the text:
+
+- It has at most 256 bytes. heph refuses a longer one.
+- heph shows it on one line, and escapes control characters.
+- It is in the key of each target that uses the runner, as the whole file is. A new
+  text builds all of them again.
+- An older heph refuses a file that has this field.
+
 ### The builtin runners
 
 | name | what it does | needs |
@@ -859,6 +887,9 @@ to have its `environ`.
 Both modes resolve the environment to fingerprint it. `session` does not need that
 evaluation to run targets. It pays for it to get a fingerprint that describes the
 environment and not only its source files.
+
+A target whose command fails in a devenv runner shows how to add a missing tool or
+variable (see [A hint for failed targets](#a-hint-for-failed-targets)).
 
 heph caches a devenv runner locally, never remotely, because the captured
 environment names the nix store paths of this machine.

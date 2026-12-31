@@ -149,6 +149,7 @@ mod result_outputs;
 mod run_json;
 mod run_log;
 mod run_timeout;
+mod runner_failure_hint;
 mod runtime_read;
 mod sandbox_pool;
 mod scratch;
