@@ -33,14 +33,14 @@ pub(crate) enum Heard {
 pub(crate) struct Listener {
     on_exit: Option<ToolExited>,
     stops: Option<StopSender>,
-    /// The process's end of its terminal, held until the plugin has opened its own: a terminal that
-    /// nobody has open is gone, and another could get its name. After that heph would never see the
-    /// terminal's end while it holds this.
+    /// The process's end of its terminal. heph holds it until the plugin has opened the terminal: a
+    /// terminal that nobody has open is gone, and another could get its name. heph then drops it,
+    /// because it would never see the terminal close while it holds this end.
     slave: Option<OwnedFd>,
 }
 
-/// Takes the streams out of `options`: what is said of them, and the two ends that heph keeps, of which
-/// a captured run has no relay.
+/// Takes the streams out of `options`. Returns what the plugin is told of them, and the two ends that
+/// heph keeps. A captured run has no relay.
 pub(crate) fn attach(
     options: &mut RunOptions,
 ) -> anyhow::Result<(Option<Options>, Option<Relay>, Listener)> {
@@ -62,7 +62,7 @@ pub(crate) fn attach(
             Some(pty.stops),
             Some(pty.slave),
         ),
-        // `Options::of` knows no other.
+        // `Options::of` accepts only one other kind, a captured run.
         _ => return Ok((data, None, Listener::default())),
     };
     let relay = Relay {
@@ -105,8 +105,8 @@ impl Listener {
 }
 
 impl Relay {
-    /// Answers each ask with the next signal or continue, for as long as the run lasts. One that comes
-    /// before anybody asks is kept.
+    /// Answers each ask with the next signal or continue, for as long as the run lasts. A signal or
+    /// continue that comes before anybody asks is kept.
     pub(crate) async fn feed(
         mut self,
         asked: &mut mpsc::Receiver<Ask>,
@@ -118,14 +118,14 @@ impl Relay {
                 None => self.next().await,
             };
             if let Err(Ok(next)) = tell.send(Ok(next)) {
-                // Whoever asked has gone: it is for the next.
+                // Whoever asked has gone, so the next one to ask gets it.
                 left = Some(next);
             }
         }
         std::future::pending().await
     }
 
-    /// Waits forever once the caller has nothing more: that is no end of the run.
+    /// Waits forever once the caller has nothing more, because that does not end the run.
     async fn next(&mut self) -> NextInput {
         let Self { signals, continues } = self;
         let resumed = async {
@@ -153,8 +153,9 @@ pub(crate) async fn ask(asks: &mpsc::Sender<Ask>) -> anyhow::Result<NextInput> {
 mod tests {
     use super::*;
 
-    /// A plugin made by hand may say it as often as it likes, and of a program that is gone that it has
-    /// stopped: whoever has the terminal back then would suspend heph for it.
+    /// A plugin that does not use the SDK may report the exit several times, and may report a stop after
+    /// it. If heph passed that stop on, whoever has the terminal back would suspend heph for a program
+    /// that is gone.
     #[test]
     fn the_end_of_the_process_is_told_once_and_nothing_after_it() {
         let (exits, exited) = std::sync::mpsc::channel();

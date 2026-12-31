@@ -1,7 +1,7 @@
-//! The `https://` hosts a backend's store answers on (G9). A cache URI on one
-//! of them, read as a plain HTTP cache, would reach the store unsigned, so
-//! the host refuses it and names the URI on the backend's own scheme. The
-//! knowledge of which host belongs to which store is the backend's: it
+//! The `https://` hosts a backend's store answers on. A cache URI on one
+//! of them, read as a plain HTTP cache, would reach the store unsigned. So
+//! the host refuses it and names the URI on the backend's own scheme. Only the
+//! backend knows which host belongs to which store: it
 //! declares the hosts as data ([`HttpsHost`]) and the host only matches them.
 //!
 //! The matching lives here, beside the declaration, so a backend's unit tests

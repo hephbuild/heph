@@ -1,7 +1,8 @@
 //! A plugin's cache backend, as heph's own [`CacheBackendFactory`], and heph's half of the
 //! [`BackendContext`] that each open cache is given.
 //!
-//! No call here takes a token: heph drops one that it no longer wants, and the plugin hears of that.
+//! No call here takes a cancellation token. heph drops a call whose answer it does not want, and the
+//! plugin is told of that.
 
 use crate::call::{Asked, Caller, Stops, work};
 use crate::errors::blanked;
@@ -59,8 +60,8 @@ struct Backend {
     decl: BackendDecl,
 }
 
-/// What `read` makes of a plugin's `reply`. The call has failed in one way or the other: not at all
-/// answered, or with a failure as its answer.
+/// What `read` makes of a plugin's `reply`. A call can fail in two ways: it gets no answer, or its
+/// answer holds a failure. Both become the same kind of error here.
 fn read<R, T>(
     caller: &Caller,
     asked: &Asked,
@@ -86,7 +87,7 @@ impl CacheBackendFactory for Backend {
     }
 
     async fn open(&self, ctx: Arc<dyn BackendContext>, req: OpenRequest) -> anyhow::Result<Opened> {
-        // Of the address only the scheme: the rest may hold a password.
+        // Only the scheme of the address is shown, because the rest may hold a password.
         let opening = format!(
             "cache backend `{}` opening a `{}://` cache",
             self.component,
@@ -95,7 +96,7 @@ impl CacheBackendFactory for Backend {
         let stops = Stops::default();
         let asked = stops.begin();
         let slot = Arc::new(Slot(Mutex::new(Some(ctx))));
-        // From here on: an opening that fails or is dropped closes it too.
+        // Made before the call, so that an opening that fails or is dropped empties the slot too.
         let closes = Closes(slot.clone());
         let lent = Arc::new(Lent {
             context: slot,
@@ -135,21 +136,21 @@ impl Slot {
     }
 }
 
-/// Empties the slot when it is dropped: nobody else who holds the context decides how long a plugin
-/// has it.
+/// Empties the slot when it is dropped, so that heph alone decides how long a plugin has the context.
 struct Closes(Arc<Slot>);
 
 impl Drop for Closes {
     fn drop(&mut self) {
         let slot = &self.0.0;
         let context = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-        // Not under the lock: it may be the last of it.
+        // Dropped after the lock is released: this may be the last reference, and then the drop runs
+        // the context's own code.
         drop(context);
     }
 }
 
-/// What a cache may ask of heph. A plugin that holds on to this gets nothing once heph has closed the
-/// cache, or has given up its opening.
+/// What a cache may ask of heph. A plugin that keeps this gets nothing from it once heph has closed the
+/// cache or has stopped opening it.
 struct Lent {
     context: Arc<Slot>,
     runtime: Handle,
@@ -170,18 +171,18 @@ impl backend_cx::BackendCx for Lent {
     }
 }
 
-/// An open cache. The plugin closes it when this lets go of it.
+/// An open cache. The plugin closes it when this is dropped.
 struct Cache {
-    // Before `handle`: what the plugin does as it hears of the close has no credential any more.
+    // Before `handle`, so that the plugin can get no credential while it closes the cache.
     _closes: Closes,
     handle: backend_instance::Handle,
     caller: Caller,
-    /// Of what its calls ask heph, all through one object.
+    /// Covers what all of its calls ask heph, because they ask through one object.
     stops: Stops,
 }
 
-/// The file that an object is written to. It goes unless the whole object is in it, whatever ended
-/// the call.
+/// The file that an object is written to. It is deleted unless the whole object is in it, whatever
+/// ended the call.
 struct Dest<'a>(Option<&'a Path>);
 
 impl Drop for Dest<'_> {

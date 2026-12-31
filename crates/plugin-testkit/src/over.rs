@@ -1,18 +1,17 @@
-//! A plugin that is linked in, moved behind the plugin interface.
+//! Moves a plugin that is linked in behind the plugin interface.
 
 use crate::{Load, Plugin, load, parts_with};
 use anyhow::{Context as _, ensure};
 use hengine::engine::{PluginDriver, PluginInit, PluginParts};
 use std::sync::Arc;
 
-/// The plugin of `parts` as heph has it once it is loaded: whatever heph and the plugin say to each
-/// other from here on is encoded, checked and decoded, as it is for a library. So a test that is
-/// green with `parts` themselves and red with this shows a value that the interface refuses or
-/// changes.
+/// Returns the plugin of `parts` as if heph had loaded it from a library. Each message between heph and
+/// the plugin is then encoded, checked and decoded. If a test passes with `parts` itself and fails with
+/// the result of this function, the interface refuses or changes a value.
 ///
-/// Fails for a plugin with a component that no library has: a plain driver, or a host.
+/// Fails for a plugin that has a plain driver or a host.
 pub fn over(init: &PluginInit, parts: PluginParts) -> anyhow::Result<PluginParts> {
-    // Every field by its name, so that a new kind is not lost here.
+    // This names every field, so that a new kind of component is a compile error and not lost.
     let PluginParts {
         provider,
         drivers,

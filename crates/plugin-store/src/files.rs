@@ -1,6 +1,6 @@
-//! `<key>.files`: a stored asset's regular files with their digests and exec
-//! bits, recorded while it was decoded, so nothing re-reads the tree to
-//! answer for it.
+//! `<key>.files` lists the regular files of a stored asset, with their digests
+//! and executable bits. The store records it while it decodes the asset, so
+//! nothing has to read the tree again to get them.
 //!
 //! ```text
 //! heph-plugin-store-files 1
@@ -9,9 +9,9 @@
 //!
 //! One line per file, sorted by the relpath's raw bytes. A relpath holds no
 //! tab, newline or other control character (the tree rules refuse them), so
-//! the line format needs no escaping. A file asset's one file is
-//! [`FILE_TOKEN`]: the entry stays name-free, and the host maps the token to
-//! the asset's name.
+//! the line format needs no escaping. The one file of a file asset is listed as
+//! [`FILE_TOKEN`], so the entry does not hold the asset's name. The host maps
+//! the token to that name.
 
 use archive::DecodedFile;
 
@@ -19,7 +19,8 @@ use archive::DecodedFile;
 /// first line means the entry is not ready, and it is rebuilt.
 pub const FILES_HEADER: &str = "heph-plugin-store-files 1";
 
-/// A file asset's one file, in `<key>.files` and on disk inside its entry.
+/// The name of the one file of a file asset, in `<key>.files` and on disk
+/// inside its entry.
 pub const FILE_TOKEN: &str = "@file";
 
 /// Render `files`, which must be sorted by relpath bytes.

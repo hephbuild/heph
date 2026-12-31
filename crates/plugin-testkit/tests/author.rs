@@ -19,7 +19,7 @@ use plugin_testkit::{Plugin, loaded, parts};
 use std::path::Path;
 use std::sync::Arc;
 
-/// Says this name, or why it has none.
+/// A provider and a driver that reports this name, or fails with this error.
 struct Named(Result<&'static str, &'static str>);
 
 #[async_trait::async_trait]
@@ -113,7 +113,7 @@ async fn a_provider_has_the_name_that_it_says_and_no_other() -> anyhow::Result<(
         let toy = plugins.find(|it| it.name == "toy").context("the plugin")?;
         anyhow::Ok(toy.provider.clone())
     };
-    // An empty name is the plugin's own.
+    // A provider with an empty name gets the name of the plugin.
     for (says, name) in [("", "toy"), ("toy", "toy"), ("targets", "toy.targets")] {
         assert_eq!(engine_has(Ok(says))?.as_deref(), Some(name), "{says:?}");
     }

@@ -1,5 +1,5 @@
-//! A driver that is newer than this heph tells of an event that heph can't decode. The SDK has none to
-//! send, so the plugin is made of the protocol's own functions, and linked in.
+//! A driver that is newer than this heph sends an event that heph cannot decode. The SDK has no such event
+//! to send, so the plugin here uses the functions of the protocol directly. It is linked into the test.
 
 use super::engine::{made, provides, target};
 use super::hosted::{Gone, entries, known_as};
@@ -24,7 +24,8 @@ use plugin_abi::session::{self, Cx, Limits, Own, Refs, Session};
 use plugin_runtime::load::linked;
 use serde_json::json;
 
-/// It has the driver, or as the plugin `adapts` or `relays` the host, whose guests have the driver.
+/// The newer plugin. It has the driver [`Tells`]. When it is loaded under the name `adapts` or `relays`, it
+/// has a host instead, and the guests of the host have the driver.
 #[derive(Debug)]
 enum Newer {}
 
@@ -98,7 +99,7 @@ fn tells(cx: &Cx, refs: &mut Refs) -> anyhow::Result<pb::Component> {
     Ok(driver)
 }
 
-/// Each of its runs passes, and tells of one event. Only the target `known` has one that heph knows.
+/// A driver whose runs all pass, and send one event each. heph knows only the event of the target `known`.
 struct Tells;
 
 impl driver::Driver for Tells {
@@ -132,22 +133,22 @@ impl driver::Driver for Tells {
         mut refs: Refs,
         _: Cx,
     ) -> anyhow::Result<pb::RunReply> {
-        // Out of heph's call, inside which a plugin may not call heph.
+        // Leave heph's call first. A plugin may not call heph from inside it.
         tokio::task::yield_now().await;
         let asked = run_from_pb(request)?;
         let heph = refs.take(Some(asked.run))?;
         if asked.target.addr.name == "known" {
             run::Handle::new(heph).event(event_to_pb(RunEvent::ClockStarted))?;
         } else {
-            // As the SDK, which only logs that heph did not take one.
+            // Ignore the refusal, as the SDK does: it only logs that heph did not take an event.
             let _refused = heph.notify::<Unknown>(pb::event_request::Stopped::default());
         }
         run_output_to_pb(&RunResponse::default())
     }
 }
 
-/// `run.event`, whose request is none of the events that the protocol has: it has no byte, as this one
-/// that is no `EventRequest` at all.
+/// `run.event` with a request that holds none of the protocol's events. The request type is not
+/// `EventRequest`, but its default value has no bytes, so heph reads an `EventRequest` without an event.
 enum Unknown {}
 
 impl Op<Session> for Unknown {
@@ -157,7 +158,8 @@ impl Op<Session> for Unknown {
     type Reply = Nothing;
 }
 
-/// A host by hand, as the SDK's are: it is as new as the guest.
+/// A host that implements the protocol itself and works like the hosts of the SDK. It is as new as its
+/// guest.
 #[derive(Clone, Copy, PartialEq)]
 enum Hosts {
     /// It makes the guest's components itself.
@@ -241,7 +243,7 @@ impl host::Host for Hosts {
     }
 }
 
-/// The run did something of which heph doesn't know what it means, so heph doesn't say that it passed.
+/// heph does not know what the event means for the run, so it must not report that the run passed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_that_passed_after_an_event_that_heph_does_not_know_fails() {
     let home = tempfile::tempdir().expect("a home");
@@ -249,7 +251,7 @@ async fn a_run_that_passed_after_an_event_that_heph_does_not_know_fails() {
     fails_and_stores_nothing(loaded.expect("a plugin")).await;
 }
 
-/// Nor where the plugin runs on a host, which knows the event: it is heph that doesn't.
+/// The run also fails when the plugin runs on a host. The host knows the event, but heph does not.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guests_run_fails_after_such_an_event_too() {
     for name in ["adapts", "relays"] {

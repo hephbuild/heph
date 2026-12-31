@@ -1,7 +1,7 @@
-//! The plugin's log events, on their way to heph.
+//! Sends the plugin's log events to heph.
 //!
-//! The library has its own copy of `tracing`, whose subscriber nobody has set: without this one,
-//! every event is lost. heph's own subscriber shows them, under their own targets.
+//! The library has its own copy of `tracing`, which has no subscriber by default. Without the one set
+//! here, every event is lost. heph's own subscriber shows the events, under their own targets.
 
 use super::connection;
 use crate::log_filter::{self, HOST_FILTER, HostFilter};
@@ -22,10 +22,10 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
-/// The most fields that an event is sent with.
+/// An event is sent with at most this many fields.
 const MOST_FIELDS: usize = 128;
 
-/// A field, as it is sent.
+/// A field in the form in which it is sent.
 #[derive(Debug)]
 struct Written {
     name: String,
@@ -36,10 +36,10 @@ struct Written {
 /// The fields of an event, or of a span.
 #[derive(Default)]
 struct Fields {
-    /// The event is a bridged `log` record: its `log.*` fields say where it is from, which its target
-    /// says already.
+    /// The event is a bridged `log` record. Its `log.*` fields are left out: they say where it is
+    /// from, and its target already says that.
     bridged: bool,
-    /// Of a span: its name.
+    /// The name of the span, if these are the fields of a span.
     span: Option<&'static str>,
     message: Option<String>,
     written: Vec<Written>,
@@ -55,7 +55,7 @@ impl Fields {
 
     fn write(&mut self, field: &Field, value: String, rendered: bool) {
         let name = match self.span {
-            // Recorded a second time, it has a new value.
+            // A span can record a field again. The new value replaces the old one.
             Some(span) => {
                 let name = format!("{span}.{}", field.name());
                 self.written.retain(|written| written.name != name);
@@ -77,7 +77,8 @@ impl Fields {
 }
 
 impl Visit for Fields {
-    /// Also what is logged with `%`, which arrives here as what `Debug` writes and is not told apart.
+    /// Also gets the values that are logged with `%`. They cannot be told apart from those logged with
+    /// `?`.
     fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
         self.write(field, format!("{value:?}"), true);
     }
@@ -111,7 +112,8 @@ where
     }
 
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, cx: Context<'_, S>) {
-        // Tokio's own, around each task and thread of the plugin's: they say nothing of what it does.
+        // Skip the spans that tokio puts around each task and thread of the plugin. They say nothing
+        // about what the plugin does.
         if attrs.metadata().name().starts_with("runtime.") {
             return;
         }
@@ -131,7 +133,7 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, cx: Context<'_, S>) {
-        // What came by `log` has the target `log`, and its own one in a field.
+        // An event from the `log` crate has the target `log`, and its real target in a field.
         let normalized = event.normalized_metadata();
         let meta = normalized.as_ref().unwrap_or_else(|| event.metadata());
         let mut own = Fields {
@@ -140,7 +142,7 @@ where
         };
         event.record(&mut own);
         let mut fields = own.written;
-        // From the innermost to the outermost.
+        // From the innermost span to the outermost.
         for span in cx.event_scope(event).into_iter().flatten() {
             if let Some(of_span) = span.extensions().get::<Fields>() {
                 fields.extend(of_span.written.iter().map(|field| Written {
@@ -177,14 +179,14 @@ fn level(level: Level) -> LogLevel {
     }
 }
 
-/// Without an open connection, nobody is left to hear it.
+/// Sends `event` to heph. Without an open connection the event is lost.
 fn send(event: pb::LogRequestView<'_>) {
     let Some(connection) = connection::current() else {
         return;
     };
     let (level, target) = (event.level, event.target);
     if let Err(why) = connection.heph.log(event) {
-        // Such as one that is too long for the interface.
+        // For example, the event is too long for the interface.
         let message = format!("a log line of the plugin did not reach heph: {why:#}");
         let _told = connection.heph.log(pb::LogRequestView {
             level,
@@ -195,10 +197,11 @@ fn send(event: pb::LogRequestView<'_>) {
     }
 }
 
-/// From now on heph gets the library's events. Every connection may ask for it; the first one does it.
+/// Starts to send the library's events to heph. Every connection may call this. Only the first call
+/// sets the subscriber.
 pub(super) fn install() {
     if link::one_copy() {
-        // The subscriber is heph's, which hears them as it is.
+        // heph and the plugin share one `tracing`, so heph's subscriber gets the events directly.
         return;
     }
     static MISSING: OnceLock<Option<String>> = OnceLock::new();
@@ -221,7 +224,7 @@ pub(super) fn install() {
     }
 }
 
-/// Which events are sent from now on.
+/// Sets which events are sent to heph.
 pub(super) fn set_filter(filter: &pb::LogFilter) -> anyhow::Result<()> {
     if link::one_copy() {
         return targets(filter).map(drop);
@@ -229,7 +232,7 @@ pub(super) fn set_filter(filter: &pb::LogFilter) -> anyhow::Result<()> {
     replace(&HOST_FILTER, filter)
 }
 
-/// `filter` in place of the one in `slot`, which stays if `filter` is refused.
+/// Puts `filter` into `slot`. If `filter` is refused, `slot` keeps the filter that it has.
 fn replace(slot: &HostFilter, filter: &pb::LogFilter) -> anyhow::Result<()> {
     log_filter::set_filter(slot, targets(filter)?);
     Ok(())
@@ -237,7 +240,7 @@ fn replace(slot: &HostFilter, filter: &pb::LogFilter) -> anyhow::Result<()> {
 
 fn targets(filter: &pb::LogFilter) -> anyhow::Result<Targets> {
     let directives = filter.directives.iter().map(|directive| {
-        // To read a missing one as "every target" could drop what heph shows.
+        // Refuse a missing prefix. Read as "every target", it could drop events that heph shows.
         let prefix = directive.target_prefix.as_deref();
         let prefix = prefix.context("LogFilter.Directive.target_prefix")?;
         anyhow::Ok((prefix, level_filter(directive.level)))
@@ -247,7 +250,7 @@ fn targets(filter: &pb::LogFilter) -> anyhow::Result<Targets> {
     Ok(log_filter::merged(default, directives))
 }
 
-/// A level that this build does not know admits everything: heph filters again.
+/// A level that this build does not know admits everything, because heph filters the events again.
 fn level_filter(level: Option<buffa::EnumValue<LogLevel>>) -> LevelFilter {
     match level.and_then(|level| level.as_known()) {
         Some(LogLevel::Off) => LevelFilter::OFF,
@@ -272,7 +275,7 @@ mod tests {
         Vec<(String, String, bool)>,
     );
 
-    /// What is sent while `f` runs, without a filter.
+    /// The events that are sent while `f` runs, without a filter.
     fn sent(f: impl FnOnce()) -> Vec<Line> {
         sent_through(own_slot(), f)
     }
@@ -306,7 +309,8 @@ mod tests {
         (name.to_owned(), value.to_owned(), rendered)
     }
 
-    /// A text goes as it is, so that heph finds a secret with a line break in it.
+    /// A string value is sent unescaped. Otherwise heph could not find a secret that has a line break
+    /// in it.
     #[test]
     fn an_event_goes_with_its_fields_and_those_of_its_spans() {
         let lines = sent(|| {
@@ -348,7 +352,7 @@ mod tests {
         );
     }
 
-    /// What a dependency logs through `log` has its own target, and no field that says so again.
+    /// An event that a dependency logs through `log` has its own target, and no field that repeats it.
     #[test]
     fn a_record_of_log_keeps_its_target() {
         let lines = sent(|| {
@@ -371,7 +375,7 @@ mod tests {
 
     type Directive<'a> = (Option<&'a str>, Option<buffa::EnumValue<LogLevel>>);
 
-    /// As heph sends one, this one or a later one.
+    /// A filter as this heph, or a later one, may send it.
     fn filter(
         default: Option<buffa::EnumValue<LogLevel>>,
         directives: &[Directive<'_>],
@@ -389,7 +393,7 @@ mod tests {
         }
     }
 
-    /// The targets of what is sent while `f` runs, if heph's filter is `filter`.
+    /// The targets of the events that are sent while `f` runs, if heph's filter is `filter`.
     fn passed(filter: &pb::LogFilter, f: impl FnOnce()) -> Vec<String> {
         let slot = own_slot();
         log_filter::set_filter(slot, targets(filter).expect("a filter"));
@@ -397,7 +401,7 @@ mod tests {
         lines.map(|(_, target, _, _)| target).collect()
     }
 
-    /// In whatever order they were sent.
+    /// The order in which heph sends the directives does not matter.
     #[test]
     fn the_longest_target_prefix_wins() {
         let (long, short) = (
@@ -433,7 +437,8 @@ mod tests {
         }
     }
 
-    /// Of a later heph, or none at all: heph filters again, and what is not sent is lost.
+    /// The level comes from a later heph, or is missing. An event that is not sent is lost, and heph
+    /// filters the events again. So the event is sent.
     #[test]
     fn a_level_that_nobody_knows_here_forwards() {
         let off = Some(LogLevel::Off.into());
@@ -451,7 +456,7 @@ mod tests {
         }
     }
 
-    /// It would be read as "every target", and could drop what heph shows.
+    /// Read as "every target", such a directive could drop events that heph shows.
     #[test]
     fn a_directive_without_a_prefix_is_refused() {
         let filter = filter(None, &[(None, Some(LogLevel::Off.into()))]);
@@ -474,10 +479,11 @@ mod tests {
         assert_eq!(targets, ["goes"]);
     }
 
-    /// `tracing` asks once per line of code whether it is wanted, and remembers it.
+    /// `tracing` asks once for each log statement whether its events are wanted, and keeps the answer.
+    /// Without a refresh, a new filter would have no effect on a statement that has already run.
     #[test]
     fn a_filter_that_comes_late_holds_for_lines_that_were_sent_before() {
-        // One subscriber for both: a new one alone makes `tracing` ask again.
+        // Both filters use one subscriber, because a new subscriber already makes `tracing` ask again.
         let slot = own_slot();
         let log = |message: &'static str| tracing::debug!(target: "late_filter", "{message}");
         let lines = sent_through(slot, || {
@@ -494,7 +500,8 @@ mod tests {
         assert_eq!(messages, ["before", "after another"]);
     }
 
-    /// What a dependency logs through `log` is asked for by its own target, not by `log`.
+    /// The filter sees the own target of an event that a dependency logs through `log`, not the target
+    /// `log`.
     #[test]
     fn a_record_of_log_is_filtered_by_its_own_target() {
         use tracing_log::log::Log as _;
@@ -527,7 +534,7 @@ mod tests {
                 .map(|depth| tracing::info_span!("s", depth, x = 1).entered())
                 .collect();
             tracing::info!("deep");
-            // In the order that a span is left in.
+            // Leave the innermost span first.
             spans.into_iter().rev().for_each(drop);
         });
         let (_, _, _, fields) = lines.first().expect("a line");

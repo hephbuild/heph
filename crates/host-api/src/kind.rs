@@ -52,7 +52,7 @@ impl ComponentKind {
         }
     }
 
-    /// The feature of heph's plugin protocol that a component of this kind is. For heph's own crates.
+    /// The feature of heph's plugin protocol that stands for this kind. For heph's own crates.
     #[doc(hidden)]
     pub fn feature(self) -> &'static Feature {
         match self {

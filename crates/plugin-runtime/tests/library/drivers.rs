@@ -106,7 +106,7 @@ impl Op {
         }
     }
 
-    /// How it fails, where nobody stops it.
+    /// The error of a call that nothing cancels.
     async fn failure(self, driver: &dyn ManagedDriver, name: &str) -> anyhow::Error {
         let token = StdCancellationToken::new();
         let asked = self.ask(driver, name, Path::new("unused"), &token);
@@ -115,7 +115,7 @@ impl Op {
     }
 }
 
-/// An empty file, which goes with its directory.
+/// An empty file, which is deleted with the returned directory.
 fn empty_file() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("a directory");
     let file = dir.path().join("file");
@@ -136,7 +136,7 @@ pub(super) async fn until(file: &Path, text: &str) {
     tokio::time::timeout(LONG, waits).await.expect(text);
 }
 
-/// heph asks an error what it is, and says itself at which stage it was made, and by whom.
+/// heph can downcast a driver's error to its type. heph itself adds the stage and the plugin's name.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drivers_failure_keeps_its_type() {
     let driver = driver();
@@ -163,8 +163,8 @@ async fn a_drivers_failure_keeps_its_type() {
     }
 }
 
-/// heph takes no def that would lead it out of the workspace, or that has two meanings. The error names
-/// the plugin and the driver, what heph had asked, and the field.
+/// heph takes no def with a path out of the workspace, or with two meanings. The error names the plugin,
+/// the driver, the call and the field.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_def_that_heph_does_not_take_is_refused() {
     let driver = driver();
@@ -231,8 +231,8 @@ async fn a_def_that_heph_does_not_take_is_refused() {
     }
 }
 
-/// The engine sees that a plugin's def runs in another target, and what the other is keyed on: a runner
-/// keyed on its inputs is refused before anything runs, also through a group.
+/// The engine sees which runner target a plugin's def runs in, and what that target is keyed on. It refuses
+/// a runner that is keyed on its inputs before anything runs, also when the runner is behind a group.
 #[tokio::test(flavor = "multi_thread")]
 async fn hashin_runner_is_refused() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -285,15 +285,15 @@ async fn hashin_runner_is_refused() {
 #[derive(Clone, Copy, Debug)]
 enum When {
     Before,
-    /// On another thread, this many turns after the call began: before the plugin has it, while it is
-    /// on its way, or after.
+    /// From another task, which yields this many times first. The call may then be before the plugin, on
+    /// its way there, or in it.
     During(u32),
-    /// Once the driver waits for it.
+    /// Once the driver waits for the cancel.
     Waiting,
 }
 
-/// Whenever heph cancels a call, the driver hears of it, and of whether the time was up. heph has the
-/// driver's own answer.
+/// Whenever heph cancels a call, the driver hears of the cancel, and whether a timeout caused it. heph gets
+/// the driver's own answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_reaches_a_driver() {
     let driver = driver();
@@ -345,7 +345,7 @@ async fn a_cancel_reaches_a_driver() {
     }
 }
 
-/// A call that heph lets go of ends in the plugin, wherever it is.
+/// When heph drops a call, the driver's future for it is dropped in the plugin.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_call_ends_in_the_driver() {
     let driver = driver();
@@ -362,8 +362,8 @@ async fn a_dropped_call_ends_in_the_driver() {
     }
 }
 
-/// The token of a call that heph drops is cancelled, for what the call has started beside itself. The
-/// call does not go on by that: it ends at its next await, also if it waits for just this token.
+/// When heph drops a call, the call's token is cancelled, so that tasks which the call has spawned hear of
+/// it. The call itself does not go on: it ends at its next await, even if it awaits this same token.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_call_is_not_told_so_itself() {
     let driver = driver();
@@ -386,7 +386,7 @@ async fn a_dropped_call_is_not_told_so_itself() {
     }
 }
 
-/// The error has the panic's text, and says whose it is. The next call is answered as ever.
+/// The error has the panic's text, and names the plugin and the driver. The next call works.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drivers_panic_is_an_error() {
     let driver = driver();
@@ -455,8 +455,8 @@ async fn a_def_takes_what_dependencies_pass_on() {
     assert_eq!(saw, expected);
 }
 
-/// The driver leaves it to its trait what it says of itself, as most do. The user then sees the log of its
-/// targets as they run.
+/// This driver keeps the trait's defaults, as most drivers do. The user then sees the log of its targets
+/// as they run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_driver_that_says_nothing_streams_its_log() {
     let loaded = loaded("makes").expect("a plugin");
@@ -467,8 +467,8 @@ async fn a_driver_that_says_nothing_streams_its_log() {
     assert!(!takes.forwards_transitive());
 }
 
-/// What the plugin says of the driver arrives with it, and a def out of a spec, made on a thread of the
-/// plugin's own. The driver does not hear where the target was declared.
+/// heph gets what the plugin says of the driver, and the def that the driver makes of a spec. The driver
+/// runs on one of the plugin's own threads, and does not hear where the target was declared.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_def_comes_out_of_a_library() {
     let driver = driver();
@@ -476,7 +476,7 @@ async fn a_def_comes_out_of_a_library() {
         driver.config(ConfigRequest {}).expect("its name").name,
         "reads"
     );
-    // Else heph would give it the `--shell` of its targets, which it can't do.
+    // Otherwise heph would ask the driver for the `--shell` of its targets, which it cannot run.
     assert!(!driver.supports_shell());
     assert!(!driver.streams_log());
     assert!(driver.arms_run_clock());

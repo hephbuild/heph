@@ -9,7 +9,7 @@ use anyhow::Context as _;
 use sha2::{Digest as _, Sha256};
 
 /// One file of a [`PluginTree`]: its relpath, sha256 (64 lowercase hex) and
-/// exec bit. What a component folds into a def hash for a file it read.
+/// exec bit. A component puts these into a def hash for a file that it read.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct FileDigest {
@@ -33,7 +33,7 @@ pub struct PluginTree {
     root: PathBuf,
     is_file: bool,
     files: Vec<TreeFile>,
-    /// Of its `local` files.
+    /// The pinned digests of its `local` files.
     pins: SharedPins,
     /// Whether an error may say where a file is on disk.
     says_root: bool,
@@ -47,7 +47,8 @@ struct TreeFile {
 }
 
 /// A `local` file's digest and exec bit, by absolute path, pinned on first
-/// request. Those of a plugin's own trees are the process's.
+/// request. A plugin's own trees share these for the whole process. Each guest
+/// of a host has pins of its own.
 static LOCAL_PINS: LazyLock<SharedPins> = LazyLock::new(SharedPins::default);
 pub(crate) type SharedPins = Arc<Mutex<Pins>>;
 
@@ -56,8 +57,8 @@ type Pinned = ([u8; 32], bool);
 type Pins = HashMap<PathBuf, Pinned>;
 
 impl PluginTree {
-    /// The tree the host answered for asset `name`: a file without a digest is
-    /// a `local` asset's. For heph's own crates.
+    /// The tree of `asset`, which heph returned for the name `name`. A file
+    /// without a digest belongs to a `local` asset. For heph's own crates.
     #[doc(hidden)]
     pub fn from_asset(
         name: &str,
@@ -96,7 +97,8 @@ impl PluginTree {
         })
     }
 
-    /// No error of a file says where it is on disk. For heph's own crates.
+    /// The same tree, but no error says where a file is on disk. For heph's own
+    /// crates.
     #[doc(hidden)]
     #[must_use]
     pub fn without_root_in_errors(mut self) -> Self {
@@ -104,7 +106,7 @@ impl PluginTree {
         self
     }
 
-    /// These `files` of the `local` directory `root`.
+    /// A tree with these `files` of the `local` directory `root`.
     pub(crate) fn local(
         name: &str,
         root: PathBuf,
@@ -129,7 +131,7 @@ impl PluginTree {
         }
     }
 
-    /// Pins its `local` files in `pins` instead of for the process.
+    /// Pins its `local` files in `pins` instead of in [`LOCAL_PINS`].
     pub(crate) fn pin_with(&mut self, pins: &SharedPins) {
         self.pins = SharedPins::clone(pins);
     }
@@ -152,8 +154,8 @@ impl PluginTree {
     }
 
     /// The asset's root on disk: its directory, or the file itself.
-    /// **Unverified**: a read through it is checked by nothing, and its path
-    /// is absolute and per-machine (keep it out of every hash and output).
+    /// **Unverified**: nothing checks a read through it. The path is absolute
+    /// and differs per machine, so keep it out of every hash and output.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -190,7 +192,8 @@ impl PluginTree {
         }
     }
 
-    /// Opens `file`. The error names it by its path on disk, where that is said.
+    /// Opens `file`. The error names its path on disk if `says_root` is set, and
+    /// its relpath otherwise.
     fn open_regular(&self, file: &TreeFile) -> anyhow::Result<(std::fs::Metadata, std::fs::File)> {
         let path = self.path_of(file);
         match self.says_root {
@@ -199,8 +202,8 @@ impl PluginTree {
         }
     }
 
-    /// The digest and exec bit `file` is held to: the store's, or for a
-    /// `local` file the one pinned on first request.
+    /// The digest and exec bit that `file` must have: the store's, or for a
+    /// `local` file the ones pinned on first request.
     fn expected(&self, file: &TreeFile) -> anyhow::Result<([u8; 32], bool)> {
         if let Some(recorded) = file.recorded {
             return Ok(recorded);
@@ -238,11 +241,11 @@ impl PluginTree {
         })
     }
 
-    /// One digest (64 lowercase hex) over every file under `prefix` (a
-    /// directory relpath, or `""` for the whole tree): each file's relpath,
-    /// sha256 and exec bit, in byte order, so it moves when a file is added,
-    /// removed, edited or its exec bit flips. For a component that lists a
-    /// directory. A `prefix` holding no file is an error.
+    /// One digest (64 lowercase hex) over every file under `prefix`, which is a
+    /// directory relpath, or `""` for the whole tree. It covers each file's
+    /// relpath, sha256 and exec bit, in byte order. So it changes when a file is
+    /// added, removed or edited, or when its exec bit changes. For a component
+    /// that lists a directory. A `prefix` holding no file is an error.
     pub fn digest_of(&self, prefix: &str) -> anyhow::Result<String> {
         let prefix = prefix.trim_end_matches('/');
         let mut hasher = Sha256::new();
@@ -298,7 +301,8 @@ impl PluginTree {
         let file = self.file(relpath)?;
         let path = self.path_of(file);
         if file.recorded.is_none() && !self.pins().contains_key(&path) {
-            // Read once and pinned as read: an edit between two reads would fail it.
+            // Read the file once, and pin what was read. With one read to pin and another to
+            // return the content, an edit between the two would fail the call.
             let label = || format!("asset {} file {relpath:?}", self.name);
             let (meta, mut from) = self.open_regular(file).with_context(label)?;
             from.read_to_end(&mut out).with_context(label)?;
@@ -306,7 +310,7 @@ impl PluginTree {
             if *self.pins().entry(path).or_insert(got) == got {
                 return Ok(out);
             }
-            // Somebody else has pinned another content meanwhile.
+            // Another caller has pinned different content since the check above.
             out.clear();
         }
         self.open(relpath)?
@@ -321,8 +325,8 @@ fn executable(meta: &std::fs::Metadata) -> bool {
     meta.permissions().mode() & 0o111 != 0
 }
 
-/// `path`, opened, if it is a regular file (never through a symlink). An error
-/// calls it `said`.
+/// Opens `path` if it is a regular file, and never through a symlink. An error
+/// names the file as `said`.
 fn open_regular(path: &Path, said: &Path) -> anyhow::Result<(std::fs::Metadata, std::fs::File)> {
     let meta =
         std::fs::symlink_metadata(path).with_context(|| format!("stat {}", said.display()))?;
@@ -333,9 +337,9 @@ fn open_regular(path: &Path, said: &Path) -> anyhow::Result<(std::fs::Metadata, 
     Ok((meta, file))
 }
 
-/// Why there is nothing to read: a file is not there, rather than unreadable or
-/// against the rules. A failed read has it where this is the reason
-/// (`error.downcast_ref::<NoSuchFile>()`).
+/// The error of a read when the file is not there. A file that is unreadable or
+/// breaks the rules has another error. Find it with
+/// `error.downcast_ref::<NoSuchFile>()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum NoSuchFile {
@@ -453,11 +457,12 @@ mod tests {
         }
     }
 
-    /// `open` checks the bytes it streams against the recorded digest;
-    /// `digest_of` moves with every file added, removed, edited or whose exec
-    /// bit flips, and covers only its prefix; a `local` file is pinned on its
-    /// first digest, so an edit after it fails the read; a file asset is a
-    /// one-file tree named by the asset.
+    /// - `open` checks the bytes it streams against the recorded digest.
+    /// - `digest_of` changes when a file is added, removed or edited, or when its
+    ///   exec bit changes. It covers only its prefix.
+    /// - A `local` file is pinned on its first digest, so an edit after it fails
+    ///   the read.
+    /// - A file asset is a one-file tree named by the asset.
     #[test]
     fn plugin_tree_verified_reads() {
         let dir = tempfile::tempdir().expect("tempdir");

@@ -4,20 +4,20 @@ use plugin_abi::agree::{Connection, OffReason, OnHost};
 use plugin_abi::feature::{Class, Feature, NO_UPGRADE, Side};
 use plugin_abi::protocol::features;
 
-/// Why nobody can use a component of `kind` that this plugin may have, for whoever names one. It says
-/// which side lacks the kind, and what to do about it: the plugin says the same of heph in the log, and
-/// only where it has one.
+/// Why heph can use no component of `kind` from this plugin, for the error when a user names one. It says
+/// which side lacks the kind and what to do about it. If the plugin has such a component, it also
+/// reports the missing kind in the log.
 #[must_use]
 pub fn why_off(kind: &Feature, why: OffReason) -> String {
     why_off_on(None, kind, why)
 }
 
-/// [`why_off`], of a guest on this host if there is one.
+/// [`why_off`] for a plugin that may be a guest. `on` is its host then.
 #[must_use]
 pub fn why_off_on(on: Option<&OnHost>, kind: &Feature, why: OffReason) -> String {
     let Feature { name, effect, .. } = kind;
     let host = on.map(OnHost::full);
-    // Who has the plugin's side of it.
+    // The plugin that implements the plugin's side: the host if it answers for its guests.
     let answers = OnHost::answering(on);
     let theirs = match (&host, answers) {
         (Some(host), Some(_)) => host.as_str(),
@@ -54,8 +54,8 @@ pub fn why_off_on(on: Option<&OnHost>, kind: &Feature, why: OffReason) -> String
     format!("{why}: {effect}; {help}")
 }
 
-/// The kinds of which heph has no component on this connection, and why. A plugin leaves out what it
-/// has of them, so heph does not know whether there was one.
+/// The kinds that are off on this connection, and why. A plugin leaves out its components of these
+/// kinds, so heph does not know whether it has any.
 pub(crate) fn off(agreement: &Connection) -> Vec<(&'static Feature, OffReason)> {
     let kinds = features::ALL.iter().filter(|f| f.class == Class::Kind);
     let why = |kind: &&'static Feature| {
@@ -70,7 +70,7 @@ mod tests {
     use super::*;
     use plugin_abi::agree::Switch;
 
-    /// A guest lacks what the host that answers for it lacks, and only a newer host helps.
+    /// A guest lacks every feature that the host that answers for it lacks. Only a newer host adds it.
     #[test]
     fn a_guest_that_lacks_a_kind_names_its_host() {
         let on = |answers| OnHost {

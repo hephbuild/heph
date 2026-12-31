@@ -1,8 +1,8 @@
-//! The hosts that a plugin has, and what heph does with one: it asks whether the host can run a plugin,
-//! and has it open one, a guest.
+//! The hosts that a plugin has. heph asks a host whether it can run a plugin, and asks it to open that
+//! plugin, which is then called a guest.
 //!
-//! A guest is a plugin like any other from there on. It has a session of its own over the connection of
-//! its host ([`plugin_abi::session::Connected::guest`]), which it keeps open.
+//! Once it is open, a guest is a plugin like any other. It has a session of its own over the connection
+//! of its host ([`plugin_abi::session::Connected::guest`]), and keeps that connection open.
 
 use crate::assets;
 use crate::call::{Caller, STILL_STARTING, Starting, never_stopped, wait_for};
@@ -23,9 +23,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
-/// A host of a plugin that runs: other plugins name it in their manifests.
+/// A host of a plugin that runs. Other plugins name it in their manifests.
 ///
-/// It keeps its plugin running. A guest does that too, and does not need this.
+/// It keeps its plugin running. A guest also keeps that plugin running, so a guest can outlive this.
 pub struct RemoteHost {
     name: String,
     /// As a manifest has it: `<plugin>.<name>`.
@@ -34,14 +34,16 @@ pub struct RemoteHost {
     // Before `caller`, whose drop can close the connection.
     handle: host::Handle,
     caller: Caller,
-    /// What the host's plugin has started may run its guests, so each of them keeps it. The host itself
-    /// does not: heph has it until the engine is gone, and closing the engine ends the processes.
+    /// The processes that the host's plugin has started may run its guests, so each guest keeps them
+    /// alive. The host itself does not: heph keeps the host until the engine is gone, and closing the
+    /// engine must end the processes.
     hold: WeakHold,
-    /// What heph holds back of its plugin, and so of the guests that the engine starts.
+    /// The protocol features that heph turns off for its plugin, and so for the guests that the engine
+    /// starts.
     switches: Switches,
 }
 
-/// What it says of itself, once that has been judged.
+/// What a host declares about itself, after heph has checked it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Says {
     kinds: Vec<ComponentKind>,
@@ -93,7 +95,7 @@ fn says(decl: pb::HostDecl) -> anyhow::Result<Says> {
         answers_for_guests,
         __buffa_unknown_fields: _,
     } = decl;
-    // Of any length only here: from here on they are in messages.
+    // The names are limited here, because messages show them later.
     let names = |list: &str, names: &[String]| {
         let (count, longest) = (names.len(), names.iter().map(String::len).max());
         let longest = longest.unwrap_or_default();
@@ -116,7 +118,7 @@ fn says(decl: pb::HostDecl) -> anyhow::Result<Says> {
             );
             known.collect()
         }
-        // It may name later ones, of which this heph has no use.
+        // The host may name kinds that only a later heph knows. They are ignored.
         Runs::Kinds(list) => {
             names("kinds", &list.names)?;
             known
@@ -154,22 +156,22 @@ impl RemoteHost {
         &self.says.requires_summary
     }
 
-    /// Whether it makes the guests' components itself. Then a guest lacks what the host lacks, and only
-    /// a newer host helps.
+    /// Whether it makes the guests' components itself. A guest then lacks every feature that the host
+    /// lacks, and only a newer host adds it.
     pub fn answers_for_guests(&self) -> bool {
         self.says.answers_for_guests
     }
 
     /// Whether it can run `plugin`, whose manifest says `requires` of its host.
     ///
-    /// In the error is a [`RequiresError`] if it cannot, or a [`Refused`] of the host's own plugin if it
-    /// gave no answer. It waits as [`load`](crate::load::load) does.
+    /// The error holds a [`RequiresError`] if the host cannot run the plugin, or a [`Refused`] that names
+    /// the host's own plugin if the host gave no answer. This waits as [`load`](crate::load::load) does.
     pub fn check_requires(&self, plugin: &str, requires: &serde_json::Value) -> anyhow::Result<()> {
         self.asked(plugin, requires, STILL_STARTING)
     }
 
-    /// For tests: [`check_requires`](Self::check_requires), and what it logs of a slow answer comes
-    /// `after` that long.
+    /// For tests: [`check_requires`](Self::check_requires), which logs that the answer is slow once
+    /// `after` has passed.
     #[cfg(feature = "test-support")]
     pub fn check_requires_slow_after(
         &self,
@@ -203,7 +205,7 @@ impl RemoteHost {
         }
     }
 
-    /// The start of the guest `plugin`, whose timer `on` has.
+    /// The start of the guest `plugin`. Its timer runs on `on`.
     fn starting(&self, plugin: &str, on: &Handle, after: Duration) -> Starting {
         Starting {
             plugin: plugin.to_owned(),
@@ -213,18 +215,19 @@ impl RemoteHost {
         }
     }
 
-    /// The host was asked `what`, and `why` is what is wrong with its answer.
+    /// The error for a bad answer of the host. `what` is what heph asked, and `why` is what is wrong
+    /// with the answer.
     fn broken(&self, what: &str, why: anyhow::Error) -> Refused {
         let (id, name) = (&self.caller.id, &self.name);
         id.broken(&format!("its host {name:?} did not say {what}: {why:#}"))
     }
 
-    /// Loads the plugin that `load` says on this host. `requires` is what its manifest says of the host,
-    /// and `entries` are those of the manifest that run on it, one at least. Their assets are read
-    /// through `load.assets`.
+    /// Loads the plugin that `load` describes on this host. `requires` is what its manifest requires of
+    /// the host. `entries` are the entries of the manifest that run on the host, at least one. Their
+    /// assets are read through `load.assets`.
     ///
-    /// Each call makes a guest of its own, also several at once. Errors and the wait are as
-    /// [`load`](crate::load::load) has them. An error of the host's own is in the error too.
+    /// Each call makes a guest of its own, even when several calls run at once. This waits and fails as
+    /// [`load`](crate::load::load) does. The error also holds the host's own error, if there is one.
     pub fn guest(
         &self,
         load: &Load,
@@ -235,8 +238,7 @@ impl RemoteHost {
         self.opened(load, requires, entries, runtime, STILL_STARTING)
     }
 
-    /// For tests: [`guest`](Self::guest), and what it logs of a start that is slow comes `after` that
-    /// long.
+    /// For tests: [`guest`](Self::guest), which logs that the start is slow once `after` has passed.
     #[cfg(feature = "test-support")]
     pub fn guest_slow_after(
         &self,
@@ -279,7 +281,7 @@ impl RemoteHost {
             carries: &self.says.carries,
             own: self.caller.open.agreement(),
         });
-        // Whether heph finds a reason of its own in the guest's hello.
+        // Whether heph itself refuses the guest because of what the guest's hello says.
         let unfit = |guest: &Hello| {
             let offer = |full: &Hello| {
                 let offer = Offer {
@@ -334,7 +336,8 @@ impl RemoteHost {
         // The host passed it on, so it is to blame.
         let guest = Hello::decode(&hello).map_err(|why| broken(anyhow!("{why}")))?;
         if reply.root.is_none() {
-            // Only a guest that refuses heph has none, and then one of the two hellos says why.
+            // The root may be missing only if the guest and heph don't fit. The reason is then in the
+            // guest's refusal, or in the comparison of the two hellos.
             if guest.refusal.trim().is_empty() && !unfit(&guest) {
                 return Err(broken(anyhow!(
                     "OpenReply.root is missing, and the plugin's hello refuses nothing"
@@ -349,7 +352,7 @@ impl RemoteHost {
 }
 
 impl RemoteHost {
-    /// As the messages of its guests name it.
+    /// The host, in the form in which messages about its guests name it.
     fn on(&self) -> OnHost {
         OnHost {
             host: self.full_name.clone(),
@@ -367,8 +370,8 @@ impl RemoteHost {
     }
 }
 
-/// Every error of `instantiate` is a whole message: a [`Refused`], which names whoever is to blame, or
-/// a [`GuestFailed`].
+/// Every error of `instantiate` is a complete message: a [`Refused`], which names the plugin at fault,
+/// or a [`GuestFailed`].
 impl PluginHost for RemoteHost {
     fn check_requires(&self, plugin: &str, requires: &serde_json::Value) -> anyhow::Result<()> {
         Self::check_requires(self, plugin, requires)
@@ -401,11 +404,11 @@ impl PluginHost for RemoteHost {
     }
 }
 
-/// `why` as the whole message for the user.
+/// `why` as the complete message for the user.
 fn failed(guest: &PluginId, why: anyhow::Error) -> anyhow::Error {
     let why = match why.downcast::<Refused>() {
-        // Of the guest, or of the host's plugin if that is what is wrong. Without what stands before it:
-        // the first plugin that is named is the one to blame.
+        // The refusal names the guest, or the host's plugin if that is at fault. The context in front
+        // of it is dropped, so that the first plugin that the message names is the one at fault.
         Ok(refused) => return refused.into(),
         Err(why) => why,
     };
@@ -471,7 +474,7 @@ mod tests {
         }
     }
 
-    /// Names that only a later heph knows say nothing, and a list of nothing else is no kind.
+    /// Names that only a later heph knows are ignored. A list of only such names gives no kinds.
     #[test]
     fn a_host_has_the_kinds_that_heph_knows() {
         let kinds = |decl| says(decl).expect("a host").kinds;
@@ -486,7 +489,7 @@ mod tests {
         assert_eq!(kinds(relay), ComponentKind::ALL);
     }
 
-    /// Each at its limit, and one over it.
+    /// Checks each value at its limit, and one over it.
     #[test]
     fn a_host_that_says_too_much_is_refused() {
         type Decl = fn(usize) -> pb::HostDecl;

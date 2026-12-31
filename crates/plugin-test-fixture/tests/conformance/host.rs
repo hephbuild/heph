@@ -1,5 +1,5 @@
-//! heph's side of a scenario: what answers a provider that calls back, and the
-//! artifacts it is answered with.
+//! heph's side of a scenario: the executor that answers a provider's callbacks,
+//! and the artifacts in its answers.
 
 use crate::harness::Record;
 use anyhow::Context as _;
@@ -19,9 +19,9 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// An executor that records what it is asked and answers from data: `says` is
+/// An executor that records each request and answers from data. `says` is
 /// `{"note_dep" | "result": {address: null | {"error": …}}, "query" |
-/// "states_under" | "states_at": reply | {"error": …}}`, and `results` has the
+/// "states_under" | "states_at": reply | {"error": …}}`. `results` holds the
 /// builds that succeed.
 pub struct Answers {
     pub record: Record,
@@ -78,13 +78,13 @@ impl ProviderExecutor for Answers {
     }
 }
 
-/// An artifact held in memory, or in the file at `at` as in heph's cache.
+/// An artifact in memory. With `at`, it is also in that file, as in heph's cache.
 pub struct Tar {
     pub bytes: Vec<u8>,
     pub at: Option<PathBuf>,
-    /// Reading fails once the bytes are out, instead of ending.
+    /// A read past the last byte fails, instead of reporting the end.
     pub breaks: bool,
-    /// Neither its hash nor its size can be told.
+    /// Its hash fails, and its size is unknown.
     pub vague: bool,
 }
 
@@ -101,7 +101,7 @@ impl Tar {
     }
 }
 
-/// Fails where the bytes before it end.
+/// A reader that always fails. [`Tar`] puts it after its bytes.
 struct Broken;
 
 impl Read for Broken {
@@ -140,7 +140,8 @@ impl Content for Tar {
         self.at.clone()
     }
 
-    /// heph's cache holds archives, and only of those the bytes go out as they are.
+    /// The origin must be heph's cache, which holds archives. heph sends the bytes
+    /// of an artifact unchanged only if it comes from there.
     fn origin(&self) -> Option<Origin> {
         Some(Origin::Cache {
             addr: "//p:built".to_owned(),

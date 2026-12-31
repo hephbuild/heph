@@ -97,7 +97,7 @@ impl Adapter for Joins {
     }
 }
 
-/// Its arguments, in the order of the parameters in the file.
+/// Joins its arguments, in the order of the parameters in the file.
 struct Join(Vec<String>);
 
 #[async_trait]
@@ -183,7 +183,7 @@ fn names_known_at_run_time() {
     let shown = join.signature.render(&join.name);
     assert_eq!(shown, "join(who: string, mark: string) -> string");
 
-    // As heph calls a function: what the signature takes, and then the call.
+    // heph calls a function like this: it binds the arguments to the signature, and then calls.
     let call = |named: &[(&str, &str)]| {
         let named = named
             .iter()

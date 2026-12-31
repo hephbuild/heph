@@ -9,27 +9,27 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// The process groups that every plugin tracks with heph's process supervisor,
 /// each by the number of its leader.
 ///
-/// One for all plugins: a library reports a process that it started outside of
-/// any call for each plugin that heph made of it, and the process then lives as
-/// long as the last of these.
+/// All plugins share one map. heph can make several plugins of one library, and
+/// a process that the library started outside of any call is reported for each
+/// of them. The process then lives as long as the last of these plugins.
 ///
-/// The lock is held while a report is forwarded, so the supervisor sees the
-/// reports about one number in the order this does.
+/// The lock is held while a report is forwarded, so that the supervisor gets the
+/// reports about one number in the same order as this map.
 static GROUPS: Mutex<BTreeMap<i32, Group>> = Mutex::new(BTreeMap::new());
 
 #[derive(Debug)]
 struct Group {
     /// As it was when the group was last reported.
     leader: Option<ChildId>,
-    /// The [`TrackedGroups`] that have it, never none.
+    /// The [`TrackedGroups`] that track it. Never empty.
     holders: Vec<u64>,
 }
 
 /// The process groups that one plugin tracks.
 ///
 /// Every report passes through here on its way to the supervisor's
-/// [`ProcessTracker`]. The supervisor kills what is left when heph dies, and
-/// [`Self::kill_all`] what is left when the plugin's engine ends.
+/// [`ProcessTracker`]. The supervisor kills what is left when heph dies.
+/// [`Self::kill_all`] kills what is left when the plugin's engine ends.
 #[derive(Debug)]
 pub struct TrackedGroups {
     holder: u64,
@@ -49,8 +49,8 @@ impl TrackedGroups {
         GROUPS.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Track the group `pgid` leads. One the supervisor did not take is not
-    /// remembered: the plugin is told, and reports no end of it.
+    /// Track the group that `pgid` leads. If the supervisor refuses it, it is not
+    /// remembered: the plugin gets the error, and does not report its end.
     pub fn track(&self, tracker: &ProcessTracker, pgid: i32) -> anyhow::Result<()> {
         let mut groups = Self::lock();
         let leader = ChildId::of(pgid);
@@ -68,10 +68,10 @@ impl TrackedGroups {
         Ok(())
     }
 
-    /// Stop tracking the group `pgid` leads, once no other plugin does. Nothing
-    /// for one that is not tracked: the plugin reports the end of a group
-    /// [`Self::kill_all`] killed too, and by then its number may be somebody
-    /// else's.
+    /// Stop tracking the group that `pgid` leads, once no other plugin tracks it.
+    /// This does nothing for a group that is not tracked. The plugin also reports
+    /// the end of a group that [`Self::kill_all`] killed, and by then its number
+    /// may belong to another process.
     pub fn untrack(&self, tracker: &ProcessTracker, pgid: i32) -> anyhow::Result<()> {
         let mut groups = Self::lock();
         let Some(group) = groups.get_mut(&pgid) else {
@@ -85,12 +85,12 @@ impl TrackedGroups {
         tracker.untrack(pgid)
     }
 
-    /// Kill every group that no other plugin tracks and whose leader is still
-    /// an unreaped child of heph ([`ChildId::kill`]), and stop tracking all of
-    /// them.
+    /// Stop tracking this plugin's groups. Kill each one that no other plugin
+    /// tracks and whose leader is still an unreaped child of heph
+    /// ([`ChildId::kill`]).
     ///
-    /// One whose leader could not be identified when it was reported is left
-    /// alone, and to the supervisor.
+    /// A group whose leader could not be identified when it was reported is not
+    /// killed and stays tracked. The supervisor kills it when heph dies.
     pub fn kill_all(&self, tracker: &ProcessTracker) {
         Self::lock().retain(|&pgid, group| {
             if !group.holders.contains(&self.holder) {
@@ -123,9 +123,9 @@ mod tests {
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
     use std::sync::Arc;
 
-    /// A child leading a group of its own, and a `cat` at its pipes: the child
-    /// itself, or one it started. The child is killed and reaped when this is
-    /// dropped, and a `cat` ends with its input.
+    /// A child that leads a group of its own, with a `cat` at its pipes. The
+    /// `cat` is the child itself, or a process the child started. The child is
+    /// killed and reaped when this is dropped, and a `cat` ends with its input.
     struct Cat {
         child: Child,
         stdin: ChildStdin,
@@ -137,7 +137,7 @@ mod tests {
             Self::from(&mut Command::new("/bin/cat"))
         }
 
-        /// The `cat` as a grandchild of this process, and its number.
+        /// The `cat` as a grandchild of this process, and its pid.
         fn grandchild() -> (Self, i32) {
             let mut cat = Self::from(
                 // `&` would give the `cat` /dev/null to read.
@@ -166,7 +166,7 @@ mod tests {
             i32::try_from(self.child.id()).expect("pid")
         }
 
-        /// Whether it lives: it answers, however late a signal lands.
+        /// Whether the `cat` is alive, asked by sending it a line to echo.
         fn answers(&mut self) -> bool {
             let mut line = String::new();
             self.stdin.write_all(b"ping\n").is_ok()
@@ -181,7 +181,7 @@ mod tests {
 
     impl Drop for Cat {
         fn drop(&mut self) {
-            // Nothing once it was waited for.
+            // Both do nothing if the child was already waited for.
             drop(self.child.kill());
             drop(self.child.wait());
         }
@@ -232,8 +232,8 @@ mod tests {
         (supervisor, tracker)
     }
 
-    /// The end kills what is still tracked and nothing else, and the plugin's
-    /// late report of a killed one does not reach the supervisor again.
+    /// The end of the engine kills what is still tracked and nothing else. The
+    /// plugin's late report about a killed group does not reach the supervisor.
     #[test]
     fn what_is_still_tracked_is_killed() {
         let (supervisor, tracker) = supervisor(false);
@@ -260,9 +260,9 @@ mod tests {
         );
     }
 
-    /// The last of two plugins that track one group kills it, whichever that is,
-    /// and the supervisor hears of the group once. Neither the end nor a report
-    /// of the other does anything to it.
+    /// When two plugins track one group, the last one to end kills it, whichever
+    /// that is, and the supervisor is told of the group once. Neither the end of
+    /// the other plugin nor its report changes the group.
     #[test]
     fn a_group_of_two_plugins_ends_with_the_last() {
         for ends_by_report in [false, true] {
@@ -276,7 +276,7 @@ mod tests {
                 true => first.untrack(&tracker, cat.pgid()).expect("untrack"),
                 false => first.kill_all(&tracker),
             }
-            // It has none left, so this changes nothing.
+            // It tracks no group any more, so this changes nothing.
             first.kill_all(&tracker);
             assert!(cat.answers(), "the last one has it");
             assert_eq!(*supervisor.seen(), [("track", cat.pgid())]);
@@ -288,9 +288,9 @@ mod tests {
         }
     }
 
-    /// A process that is no child of heph's is never signalled, whatever the
-    /// plugin reported, as one that has a tracked child's number now is not
-    /// (`ChildId`'s own tests).
+    /// A process that is not a child of heph is never signalled, whatever the
+    /// plugin reported. The tests of `ChildId` cover a process that got the
+    /// number of a tracked child.
     #[test]
     fn somebody_elses_process_is_not_signalled() {
         let (_supervisor, tracker) = supervisor(false);
@@ -301,8 +301,8 @@ mod tests {
         assert!(cat.answers());
     }
 
-    /// A report the supervisor refuses is the plugin's to deal with: it gets
-    /// the error, and the process is not killed behind its back.
+    /// When the supervisor refuses a report, the plugin gets the error and must
+    /// handle the process itself. heph does not kill it.
     #[test]
     fn a_group_the_supervisor_did_not_take_is_not_tracked() {
         let (_supervisor, tracker) = supervisor(true);
@@ -315,13 +315,13 @@ mod tests {
         assert!(cat.answers());
     }
 
-    /// One that nobody can identify stays the supervisor's to kill, and its
-    /// end is still forwarded.
+    /// Only the supervisor may kill a group whose leader could not be
+    /// identified, and the plugin's report of its end is still forwarded.
     #[test]
     fn an_unidentified_group_is_left_to_the_supervisor() {
         let (supervisor, tracker) = supervisor(false);
         let groups = TrackedGroups::default();
-        // No process has it.
+        // No process has this number.
         groups.track(&tracker, i32::MAX).expect("track");
         groups.kill_all(&tracker);
         groups.untrack(&tracker, i32::MAX).expect("untrack");

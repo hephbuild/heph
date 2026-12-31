@@ -1,11 +1,13 @@
 //! `${param:<name>}` in a target's driver config: which text is heph's, and
 //! what a field that takes no deferred value refuses.
 //!
-//! One rule for both checks of I4: the engine's after `get`, for every
-//! provider, and plugin-buildfile's at evaluation, which gives a BUILD file
-//! the error with its location. A field may hold a reference only when its
-//! [`DriverField::deferred`](crate::driver::DriverField::deferred) says so;
-//! anywhere else a value could choose an edge, an output or a runner.
+//! A field may hold a reference only when its
+//! [`DriverField::deferred`](crate::driver::DriverField::deferred) says so.
+//! Anywhere else a value could choose an edge, an output or a runner.
+//!
+//! Two checks share this rule. The engine checks after `get`, for every
+//! provider. plugin-buildfile checks at evaluation, which gives a BUILD file
+//! the error with its location.
 
 use hcore::htvalue::Value;
 use hcore::template::{self, Piece, Ref};

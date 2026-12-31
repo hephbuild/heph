@@ -1,5 +1,5 @@
-//! An input is the same to a driver however heph has laid it out: heph's own runners put the same
-//! artifacts into the sandbox in each way that they have, and the plugin walks what it is told of them.
+//! An input is the same to a driver however heph has laid it out. Here heph's own runners put the same
+//! artifacts into the sandbox in each way that they have, and the plugin walks what heph tells it of them.
 
 use super::*;
 use hcore::hartifactcontent::tar::{TarWalker, pack_entries};
@@ -20,9 +20,9 @@ enum Way {
     Linked,
     /// By a link or a clone of each file of the stage.
     ByFile,
-    /// The same, of the files that a filter leaves: here of all.
+    /// Like [`Way::ByFile`], for the files that a filter keeps. The filter here keeps all files.
     Filtered,
-    /// Into the sandbox, though it asked for the stage: nothing names it there.
+    /// Into the sandbox, although the input asked for the stage. Without a hash it has no name there.
     Unhashed,
     /// Into the sandbox.
     Copied,
@@ -182,13 +182,13 @@ async fn walked(inputs: &[(&str, &[(&str, &str)])], way: Way) -> Option<Result<S
     })
 }
 
-/// How heph links an input depends on what is in it and in the others. A driver that packs its inputs
-/// would have two outputs for one key if it could see that. Where two inputs cannot both be there, the run
-/// does not start, and that is not told as another input.
+/// How heph links an input depends on the content of that input and of the others. If a driver that packs its
+/// inputs could see the difference, it would have two outputs for one key. Where two inputs cannot both be in
+/// the sandbox, the run does not start, so the driver never sees a changed input.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_input_is_the_same_in_every_way_that_heph_lays_it_out() {
     type Files<'a> = &'a [(&'a str, &'a str)];
-    // At the root, which heph always makes: it looks at each entry there by itself.
+    // These are at the root. heph always creates the root, so it handles each entry there by itself.
     let one_directory: Files<'_> = &[("real/deep/f", "F"), ("to", "-> real"), ("z", "Z")];
     // heph chooses the order of the inputs.
     let sorted = |text: &str| {

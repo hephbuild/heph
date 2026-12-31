@@ -38,7 +38,7 @@ impl LoginContext for Heph {
     }
 }
 
-/// The questions that only a login has, as [`questions`] has the others.
+/// The questions that only a login can ask. [`questions`] has the others.
 fn login_questions() -> [(Json, String, &'static str); 6] {
     let q = |asks: Json, heph: String, answer| (asks, heph, answer);
     let shows = |tool, runner| format!(r#"shows ["{tool}", "--now"] [("K", "v")] {runner} 1.5s"#);
@@ -101,7 +101,7 @@ fn sign_in(source: &dyn CredentialSource) -> &dyn SignIn {
     source.sign_in().expect("a sign-in")
 }
 
-/// Its config decides whether it signs in, and what it keeps for that.
+/// The config of a source decides whether it signs in, and what it keeps for that.
 #[tokio::test]
 async fn a_source_says_what_its_sign_in_keeps() {
     let source = source_of("signs_in");
@@ -150,7 +150,7 @@ async fn a_source_signs_in_and_says_so() {
             subject: "Some(\"/state/x\")\nNone".to_owned(),
             selections: vec![
                 chosen("reauth", reauth, ChoiceFrom::Declared),
-                // It is told of, although heph has no word for it.
+                // The report has this choice, although heph does not know where it comes from.
                 chosen("rechoose", rechoose, ChoiceFrom::Other),
             ],
             session_expires: Some(ends.to_owned()),
@@ -178,7 +178,7 @@ async fn a_source_signs_in_and_says_so() {
     assert_eq!(status.expect("a status"), expected);
 }
 
-/// A login has every question of a source's, and two of its own: the terminal and a choice.
+/// A login can ask every question that a source can, and two more: for the terminal and for a choice.
 #[tokio::test]
 async fn a_login_asks_heph_and_has_its_answer() {
     let (source, heph) = (source_of("signs_in"), Heph::new(Answers::Well));
@@ -190,7 +190,7 @@ async fn a_login_asks_heph_and_has_its_answer() {
     }
 }
 
-/// With heph's own error, whatever the source makes of it, as in the other calls.
+/// The login fails with heph's own error, whatever the source does with it. The other calls do the same.
 #[tokio::test]
 async fn a_refusal_ends_a_login() {
     let (source, heph) = (source_of("signs_in"), Heph::new(Answers::Refuses));
@@ -210,7 +210,7 @@ async fn a_refusal_ends_a_login() {
     }
 }
 
-/// The user's Ctrl-C in a sign-in command is a login that was cancelled, and no failure.
+/// When the user presses Ctrl-C in a sign-in command, the login is cancelled. It is not a failure.
 #[tokio::test]
 async fn a_login_that_the_user_stops_is_cancelled() {
     let (source, heph) = (source_of("signs_in"), Heph::new(Answers::Stops));
@@ -221,7 +221,7 @@ async fn a_login_that_the_user_stops_is_cancelled() {
     }
 }
 
-/// The terminal is the user's again when nobody waits for the login any more.
+/// The user gets the terminal back when nobody waits for the login.
 #[tokio::test]
 async fn a_login_that_is_dropped_ends_what_it_asked_for() {
     let (source, heph) = (source_of("signs_in"), Heph::new(Answers::Never));

@@ -12,33 +12,34 @@ use plugin_abi::protocol::pb;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// A plugin to load, but for its library.
+/// A plugin to load: everything except its library.
 #[derive(Clone)]
 pub struct Load {
     /// The name it is loaded under, `[a-z_][a-z0-9_]*`.
     pub name: String,
-    /// Its version and where its manifest is from, for heph's messages. The plugin does not hear of
-    /// them. `None`: it was named by its path, without a manifest.
+    /// Its version, and below it where its manifest is from. Both are for heph's messages, and the plugin
+    /// does not get them. `None`: it was named by its path, without a manifest.
     pub version: Option<String>,
     pub manifest: Option<String>,
     /// Its `options:`, as written. A user may have written a secret there.
     pub options: Options,
     pub workspace_root: PathBuf,
-    /// heph's home. The plugin gets a directory in it and does not hear of the rest.
+    /// heph's home. The plugin gets the path of one directory in it, and not the path of the home.
     pub home: PathBuf,
     /// The directories that a walk of the workspace leaves out.
     pub skip_dirs: Vec<PathBuf>,
-    /// The patterns of what it leaves out besides, as the engine has them.
+    /// The patterns of what else a walk leaves out, as the engine has them.
     pub skip_globs: Vec<String>,
     /// Every plugin's functions, for the plugin to call once all are loaded.
     pub functions: Arc<FunctionSlot>,
     /// The files that its manifest lists. `None`: it was named by its path, without a manifest.
     pub assets: Option<Arc<dyn HostAssets>>,
-    /// What heph holds back, for the plugin to see an older one. The default is nothing.
+    /// The protocol features that heph turns off, so that the plugin sees an older heph. The default
+    /// turns nothing off.
     pub switches: Switches,
 }
 
-/// `.heph`, wherever in the workspace, and what is named after it.
+/// Walks leave out every directory whose name starts with `.heph`, wherever it is in the workspace.
 pub(crate) const SKIP_DIR_PREFIXES: &[&str] = &[".heph"];
 
 impl std::fmt::Debug for Load {
@@ -61,7 +62,7 @@ impl std::fmt::Debug for Load {
 }
 
 impl Load {
-    /// The plugin that `init` is for, of which nothing is known from a manifest.
+    /// The plugin that `init` is for, without anything from a manifest.
     pub fn of(init: &PluginInit, options: Options, switches: Switches) -> Self {
         Self {
             switches,
@@ -78,7 +79,7 @@ impl Load {
         }
     }
 
-    /// The same, with what the manifest of `source` says of it.
+    /// The plugin that `init` is for, with what the manifest of `source` says of it.
     pub fn hosted(init: &PluginInit, source: &HostedSource, switches: Switches) -> Self {
         Self {
             version: Some(source.version.clone()),
@@ -88,7 +89,7 @@ impl Load {
         }
     }
 
-    /// Makes the plugin's own directory too.
+    /// Also creates the plugin's own directory on disk.
     pub(crate) fn to_pb(
         &self,
         log_filter: Option<pb::LogFilter>,
@@ -105,7 +106,7 @@ impl Load {
             // The plugin asks for each of them.
             functions: _,
             assets: _,
-            // It is in heph's hello.
+            // The switches take effect in heph's hello.
             switches: _,
         } = self;
         let state_dir = utf8(&state_dir(home, name)?, "the plugin's directory")?;
@@ -127,9 +128,10 @@ impl Load {
     }
 }
 
-/// The directory of the plugin `name` in heph's `home`. Whoever gives it to the plugin makes it.
+/// The directory of the plugin `name` in heph's `home`. The caller that gives it to the plugin must
+/// create it.
 pub(crate) fn state_dir(home: &Path, name: &str) -> anyhow::Result<PathBuf> {
-    // It is part of the path.
+    // The name becomes part of the path.
     ensure!(is_valid_name_segment(name), "its name is not {NAME_RULE}");
     Ok(home.join("plugin-state").join(name))
 }

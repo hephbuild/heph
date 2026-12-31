@@ -1,6 +1,6 @@
-//! Exec runners, both ways: the ones a plugin has, which heph asks to rewrite a
-//! command, and heph's own, which a plugin's driver asks the same of. How a
-//! question to a plugin's runner ends early is in [`crate::ending`].
+//! Exec runners, in both directions. heph asks a plugin's runner to rewrite a
+//! command, and a plugin's driver asks heph's own runners to do the same.
+//! [`crate::ending`] covers a question to a plugin's runner that ends early.
 
 use crate::driver::{def, of, with};
 use crate::harness::{PATIENCE, Record, Scenario, alone, apart, tell};
@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-/// A command that says as little as it can: it has a program and a directory.
+/// The smallest command: only a program and a directory.
 pub fn least() -> Json {
     let (program, cwd) = LEAST;
     json!({"program": program, "args": [], "env": [], "cwd": cwd})
@@ -34,10 +34,10 @@ pub fn runner<'a>(loaded: &'a Loaded, name: &str) -> anyhow::Result<&'a dyn Exec
     Ok(&**found.with_context(missing)?)
 }
 
-/// The directories a command sees beside its own.
+/// The directories that a command sees in addition to its own.
 static DIRS: LazyLock<[PathBuf; 2]> = LazyLock::new(|| ["/tree".into(), "/tree é".into()]);
 
-/// What a runner is asked for the target at `addr`: every part of it is there.
+/// What a runner is asked for the target at `addr`, with every field set.
 pub fn ctx<'a>(addr: &'a str, config: &'a Json, ctoken: &'a StdCancellationToken) -> RunnerCtx<'a> {
     RunnerCtx {
         addr,
@@ -58,8 +58,9 @@ pub fn route_to_plain(route: &ClientRoute) -> Json {
     }
 }
 
-/// Every kind of failure an error can say of itself, and all that a failed run
-/// leaves with one: whatever the call, since any error can be handed on.
+/// Every kind of failure that an error can carry, and everything that a failed
+/// run attaches to its error. Any call can return any of them, because a plugin
+/// can pass on an error that it got from another call.
 pub fn failures() -> Json {
     let raw = |name: &str| json!({"name": name, "type": "Log", "content": {"Raw": {"data": name, "path": name}}});
     json!({
@@ -139,7 +140,7 @@ pub async fn runners(link: &dyn Link) -> anyhow::Result<()> {
     };
     let got = r.prepare(&no_terminal, SpecRewrite::from_plain(&empty)?);
     s.got("no terminal", got.await.map(|r| r.to_plain()));
-    // Nothing in it, and no terminal.
+    // Every field is empty, and there is no terminal.
     let bare = RunnerCtx {
         addr: "",
         fingerprint: "",
@@ -174,15 +175,16 @@ pub async fn runners(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// heph's own runners, as a plugin's driver reaches them: for one request,
-/// `says` has what each address answers, `{"rewrite": …, "supplies": bool}` or
-/// `{"error": …}`.
+/// Stands in for heph's own runners, which a plugin's driver asks. It serves one
+/// request. `says` has the answer of each address: `{"rewrite": …, "supplies":
+/// bool}` or `{"error": …}`. With `"held": true`, the answer waits for `held`.
 struct Runners {
     record: Record,
     request: &'static str,
     says: Json,
-    /// Says that a `prepare` waits, and hears that it may go on.
+    /// A `prepare` that waits goes on when this gets a permit.
     held: tokio::sync::Semaphore,
+    /// Notified when a `prepare` starts to wait.
     waiting: tokio::sync::Notify,
 }
 
@@ -192,7 +194,7 @@ impl RunnerHost for Runners {
         request_id == self.request
     }
 
-    /// Never pruned: this process makes one of them.
+    /// Always `true`: the process installs only one host, so none is ever removed.
     fn alive(&self) -> bool {
         true
     }
@@ -230,7 +232,8 @@ impl RunnerHost for Runners {
     }
 }
 
-/// The def at `addr`, whose driver asks for a runner, which it can only for one that is declared.
+/// The def at `addr`, whose driver asks for a runner. The def declares that runner as an input, because
+/// a driver can ask only for a declared one.
 fn runs_in(addr: &str) -> Json {
     def(addr, &json!({"inputs": [declared(addr)]}))
 }
@@ -250,16 +253,16 @@ pub fn declared(addr: &str) -> Json {
     })
 }
 
-/// Set where a scenario has its process to itself.
+/// Set in a process that plays only one scenario.
 pub const ALONE: &str = "HEPH_FIXTURE_ALONE";
 
 /// What heph is asked when a plugin's driver runs a command in the environment
 /// of a runner target, and what the driver then runs or fails with. The command
 /// is `env`, which prints the environment it was given and nothing else.
 ///
-/// In a process of its own: [`Runners`] is installed for the whole process and
-/// found by the request alone, so beside this scenario over another link, one
-/// would answer for the other.
+/// It runs in its own process. [`Runners`] is installed for the whole process,
+/// and heph finds it by the request alone. If the same scenario ran over another
+/// link in this process, one would answer for the other.
 pub async fn prepare_exec(link: &dyn Link) -> anyhow::Result<()> {
     if std::env::var_os(ALONE).is_none() {
         let mut test = alone(link, "prepare_exec")?;
@@ -309,8 +312,9 @@ pub async fn prepare_exec(link: &dyn Link) -> anyhow::Result<()> {
     let fails = || json!({"fail_with_last": null});
     let tool = json!({"program": "tool", "args": ["", "a b"], "env": [["OWN", "1"]]});
     let bare = json!({"program": "/usr/bin/env"});
-    // In a terminal: with the rest of a runner's address, and without. Both fail
-    // before anything is started, since there is no terminal to start it in.
+    // Two commands in a terminal: one whose runner has an output and filters, and
+    // one whose runner has only an address. This test has no terminal to start a
+    // command in, so both must fail before anything starts.
     let in_terminal = json!([
         {"prepare_exec": {"runner": {"ref": "//r:fails", "output": "", "filters": ["f"]},
                           "program": "/usr/bin/env", "ctty": true}},
@@ -353,7 +357,8 @@ pub async fn prepare_exec(link: &dyn Link) -> anyhow::Result<()> {
     let cancel = async {
         heph.waiting.notified().await;
         token.cancel();
-        // Time for heph's side to hear of it, which it does not.
+        // Gives the cancellation time to reach heph's side, which records whether
+        // it did.
         tokio::time::sleep(Duration::from_millis(200)).await;
         heph.held.add_permits(1);
         Ok(())
@@ -363,10 +368,10 @@ pub async fn prepare_exec(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// The `PATH` of a command in a runner, for all that a driver says of it. The
-/// target declares its runner here, as heph asks for.
+/// The `PATH` of a command in a runner, for everything that a driver can say
+/// about `PATH`. Each target declares its runner, because heph requires it.
 ///
-/// In a process of its own, as [`prepare_exec`].
+/// It runs in its own process, for the same reason as [`prepare_exec`].
 pub async fn prepare_exec_path(link: &dyn Link) -> anyhow::Result<()> {
     if std::env::var_os(ALONE).is_none() {
         let mut test = alone(link, "prepare_exec_path")?;
@@ -393,18 +398,18 @@ pub async fn prepare_exec_path(link: &dyn Link) -> anyhow::Result<()> {
         held: tokio::sync::Semaphore::new(0),
         waiting: tokio::sync::Notify::new(),
     }));
-    // The first says nothing of `PATH`, and a fallback can be there and empty.
+    // The first says nothing about `PATH`. The second has a fallback that is empty.
     let says = [
         json!({}),
         json!({"fallback": ""}),
         json!({"fallback": "hex:2fff"}),
-        // The last is `/\xff:/last`.
+        // The last suffix is `/\xff:/last`.
         json!({"suffix": ["/last", "", "hex:2fff3a2f6c617374"]}),
         json!({"prefix": ["/tools"], "suffix": ["/last:/tools"], "fallback": "/fallback"}),
     ];
     let (mut run, mut defs) = (json!({}), Vec::new());
     for (n, path) in says.iter().enumerate() {
-        // The one that has none gives the command back as it came.
+        // `has_none` returns the command unchanged.
         for runner in ["has_none", "has_one", "supplies"] {
             let (addr, runner) = (format!("//p:{runner}_{n}"), format!("//r:{runner}"));
             let asks = json!({"runner": {"ref": runner}, "program": "/usr/bin/env", "path": path});
@@ -423,8 +428,9 @@ pub async fn prepare_exec_path(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// A runner that panics in each of its calls, and heph's own that panics as a
-/// plugin's driver asks for it. Each may end heph: see [`Scenario::apart`].
+/// A plugin's runner panics in each of its calls, and heph's own runner panics
+/// when a plugin's driver asks for it. Each call may end heph, so each has its
+/// own process: see [`Scenario::apart`].
 pub async fn runner_panics(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("runner_panics")?;
     let panics = json!([{"panic": "the script says so"}]);

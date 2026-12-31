@@ -1,4 +1,4 @@
-//! A credential presenter, as heph asks it.
+//! Serves heph's calls to a credential presenter.
 
 use super::components::Components;
 use super::drops::Held;
@@ -17,7 +17,7 @@ use plugin_abi::protocol::pb;
 use plugin_abi::session::Cx;
 use std::sync::Arc;
 
-/// It has the abilities that its declaration has the details of, and no other.
+/// Adds a presenter. It gets only the abilities whose details are in its declaration.
 pub(super) fn serve(
     presenter: Arc<dyn CredentialPresenter>,
     to: &mut Components<'_>,
@@ -46,23 +46,24 @@ pub(super) fn serve(
     to.add(decl, &presenter::ABILITIES, entry.serve(to.features()))
 }
 
-/// What the plugin says about credentials beside its components. `None`: nothing.
+/// What the plugin declares about credentials, apart from its components. `None` if it declares
+/// nothing.
 pub(super) fn declared(decl: &PluginCredentialDecl) -> anyhow::Result<Option<pb::CredentialDecl>> {
     let says = *decl != PluginCredentialDecl::default();
     Ok(says.then(|| credential_decl_to_pb(decl.clone())))
 }
 
-/// A presenter, served.
 struct Served {
     presenter: Held<Arc<dyn CredentialPresenter>>,
     of: Component,
     name: String,
-    /// The settings that it declares.
+    /// The settings that the presenter declares.
     settings: Vec<HelperField>,
 }
 
 impl Served {
-    /// heph holds only what a function declares to the settings, and no author has to think of that.
+    /// Checks `config` against the declared settings. heph does this check only for a presenter config
+    /// that a function declares, so the SDK does it here and the author does not have to.
     fn holds_to_settings(&self, config: &serde_json::Value) -> anyhow::Result<()> {
         let config = value_of_json(config, Templates::Allowed)?;
         check_helper_config(&self.name, &self.settings, &config)
@@ -92,7 +93,7 @@ impl presenter::Presenter for Served {
         _: Cx,
     ) -> anyhow::Result<pb::AcceptsReply> {
         let config = convert::accepts_request_from_pb(request)?;
-        // heph may ask this before `check`.
+        // Check the settings here too, because heph may call this before `check`.
         self.holds_to_settings(&config)?;
         let presenter = self.presenter.clone();
         let body = async move { convert::accepts_reply_to_pb(presenter.requires(&config).await?) };

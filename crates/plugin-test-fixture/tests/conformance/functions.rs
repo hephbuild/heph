@@ -1,5 +1,5 @@
-//! Functions: the plugin's own as heph calls them, and those of any plugin as
-//! the plugin calls them through heph.
+//! Functions: heph calls the plugin's own, and the plugin calls those of any
+//! plugin through heph.
 
 use crate::ending::until;
 use crate::harness::{PATIENCE, Record, Scenario};
@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
-/// Every value type, and absent beside empty.
+/// Every value type, with both an absent value and empty ones.
 pub fn values() -> Json {
     json!({
         "text": "é", "empty": "", "absent": null, "yes": true,
@@ -26,8 +26,8 @@ pub fn values() -> Json {
     })
 }
 
-/// An outcome with everything in it: a target with every part full, and one with
-/// every part there and empty.
+/// An outcome with everything in it. In one target every part has a value, and
+/// in another every part is present but empty.
 fn full_outcome() -> Json {
     json!({
         "value": {"map": values()},
@@ -100,9 +100,9 @@ pub async fn functions(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// A function on heph's side, of the plugin `x`: it records what it is asked and
-/// does what `says` says, `{"reply": …}`, `{"error": …}`, `"never"`, or
-/// `"waits"` until `goes_on` before it answers.
+/// A function on heph's side, of the plugin `x`. It records what it is asked,
+/// then acts on `says`: `{"reply": …}` and `{"error": …}` are its result,
+/// `"never"` never answers, and `"waits"` answers after `goes_on`.
 struct Hephs {
     record: Record,
     name: String,
@@ -110,7 +110,8 @@ struct Hephs {
     goes_on: Arc<Notify>,
 }
 
-/// Records that a call of heph's function was let go before it ended.
+/// Records that a call of heph's function was dropped before it ended. The flag
+/// is true once the call has ended.
 struct Asked<'a>(&'a Hephs, bool);
 
 impl Drop for Asked<'_> {
@@ -145,8 +146,8 @@ impl PluginFn for Hephs {
     }
 }
 
-/// Every function there is, as an engine has them once every plugin is loaded:
-/// those of the `plugins`, and heph's own as `says` has them, by name.
+/// The registry that an engine has once every plugin is loaded. It holds the
+/// functions in `plugins`, and one [`Hephs`] for each name in `says`.
 fn every_function(
     s: &Scenario,
     plugins: Vec<PluginFnDef>,
@@ -156,7 +157,7 @@ fn every_function(
     let hephs = says.as_object().into_iter().flatten().map(|(name, says)| {
         Ok(PluginFnDef {
             name: name.clone(),
-            // Which no call below keeps to.
+            // No call below follows this signature.
             signature: Plain::from_plain(&json!({
                 "positional": [{"name": "a", "ty": "Bool"}], "returns": "Bool",
             }))?,
@@ -193,7 +194,7 @@ async fn asks(s: &Scenario, all: &FunctionRegistry, name: &str) -> anyhow::Resul
     Ok(())
 }
 
-/// The body of a step that calls `plugin`'s function `name` with nothing.
+/// The body of a step that calls `plugin`'s function `name` without arguments.
 fn of(plugin: &str, name: &str) -> Json {
     json!({"plugin": plugin, "name": name, "pkg": "p"})
 }
@@ -203,8 +204,9 @@ fn plays(steps: Json) -> Json {
     json!({"signature": {"returns": "Null"}, "call": steps})
 }
 
-/// What the plugin asks of heph's functions and hears from them, whether its own
-/// call then fails with it or takes it over, and when there is nobody to ask.
+/// What the plugin asks of heph's functions, and what it gets from them. Its own
+/// call then fails with the error, ignores it, or takes over the outcome. The
+/// plugin also asks before the functions are there, and after the engine is gone.
 pub async fn function_calls(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("function_calls")?;
     let own = |name: &str| {
@@ -273,9 +275,9 @@ pub async fn function_calls(link: &dyn Link) -> anyhow::Result<()> {
     s.check((loaded, late, kept)).await
 }
 
-/// An outcome with everything in it, by every way the plugin has to ask for one:
-/// while it is created, from a function that answers something else, and from one
-/// that takes over what was declared.
+/// An outcome with everything in it, in every way that the plugin can ask for
+/// one: while it is created, from a function that answers something else, and
+/// from a function that takes over what was declared.
 pub async fn function_calls_outcomes(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("function_calls_outcomes")?;
     let says = json!({"all": {"reply": full_outcome()}});
@@ -297,8 +299,8 @@ pub async fn function_calls_outcomes(link: &dyn Link) -> anyhow::Result<()> {
     s.check((loaded, hephs)).await
 }
 
-/// Calls that wait for heph's functions: one that heph drops, two at once of
-/// which the first ends last, and one of a function that panics.
+/// Calls that wait for heph's functions. heph drops one call. Two run at the same
+/// time, and the first of them ends last. One calls a function that panics.
 pub async fn function_calls_let_go(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("function_calls_let_go")?;
     let says = json!({"never": "never", "waits": "waits", "answers": null,

@@ -15,8 +15,8 @@ use std::sync::Arc;
 pub use host_api::ComponentKind;
 
 /// Context the engine injects when constructing any plugin (provider, driver, or
-/// managed driver — whether registered directly or through a factory): the
-/// workspace root plus the filesystem-skip config every tree walk must honor.
+/// managed driver, whether registered directly or through a factory). It holds
+/// the workspace root and the filesystem-skip config every tree walk must honor.
 /// `fs.skip` entries are split by the engine into literal directories ([`skip_dirs`])
 /// and glob patterns ([`skip_globs`]).
 ///
@@ -24,11 +24,11 @@ pub use host_api::ComponentKind;
 /// [`skip_globs`]: PluginInit::skip_globs
 pub struct PluginInit {
     /// The plugin's name: its registration key (a builtin) or its manifest's
-    /// `name` (a cdylib). Its `heph.<name>` namespace and the prefix of every
-    /// component's name — handed over for a plugin that wants it in messages.
+    /// `name` (a cdylib). It names the plugin's `heph.<name>` namespace and
+    /// prefixes every component's name. The plugin may use it in messages.
     pub name: String,
     pub root: PathBuf,
-    /// The resolved heph home — the in-process counterpart of the cdylib
+    /// The resolved heph home. It is the in-process counterpart of the cdylib
     /// `CreateConfig.home`.
     pub home: hconfig::HomeDir,
     /// Absolute directories to prune by exact path: the heph home plus the
@@ -40,28 +40,27 @@ pub struct PluginInit {
     /// Shared cross-run filesystem-walk cache for tree-walking plugins.
     pub walker: Arc<hwalk::CachedWalker>,
     /// This checkout's codegen file index, the engine's one strong `Arc`.
-    /// Built before any plugin (nothing opened, no disk access); the engine
-    /// opens its db, if one exists, in the opening step at the start of the
-    /// first request that can reach a reader, before any provider evaluates a
-    /// source file and before any target runs, so a lookup finds it open. A lookup that somehow ran first
-    /// would open it itself (`CodegenIndex::snapshot` opens a db that
-    /// appeared), so the order is a cost, never a correctness, matter.
+    /// It is built before any plugin, without disk access. The engine opens its
+    /// db, if one exists, at the start of the first request that can reach a
+    /// reader. That is before any provider evaluates a source file and before
+    /// any target runs, so a lookup finds it open. A lookup that ran first would
+    /// open it itself (`CodegenIndex::snapshot` opens a db that appeared), so
+    /// the order affects the cost, never the answer.
     pub codegen_index: Arc<hwalk::codegen_index::CodegenIndex>,
-    /// The engine's runtime — what an in-process plugin's memoizers spawn
-    /// their computations on. Handed to the plugin, never discovered by it
-    /// (a cdylib plugin uses its own runtime instead; this field serves the
-    /// in-process construction path).
+    /// The engine's runtime. An in-process plugin's memoizers spawn their
+    /// computations on it. A plugin must use this one and not look for one
+    /// itself. A cdylib plugin uses its own runtime instead.
     pub runtime: tokio::runtime::Handle,
     /// This engine's function registry, for a plugin whose functions call
-    /// another plugin's (`heph.<plugin>.<fn>` by `(plugin, fn)`). Unsealed while
-    /// plugins register — reading it then is an error — and sealed before any
-    /// provider evaluates a source file. Per engine: never share it across
+    /// another plugin's (`heph.<plugin>.<fn>` by `(plugin, fn)`). It is sealed
+    /// after the plugins have registered and before any provider evaluates a
+    /// source file. Reading it earlier is an error. Never share it across
     /// engines.
     pub functions: Arc<FunctionSlot>,
-    /// Every registered driver's schema, sealed with [`Self::functions`]: an
-    /// error to read before. A provider may expose it to its source files;
-    /// the buildfile plugin, for example, builds `heph.types.<driver>.Kwargs`
-    /// from it.
+    /// Every registered driver's schema, sealed with [`Self::functions`].
+    /// Reading it earlier is an error. A provider may expose it to its source
+    /// files; the buildfile plugin, for example, builds
+    /// `heph.types.<driver>.Kwargs` from it.
     ///
     /// **A plugin must never fold it into a def hash**, nor into anything an
     /// ordinary target's def is built from: every def would then move when any
@@ -80,16 +79,16 @@ pub enum PluginDriver {
 
 /// Everything one plugin contributes. It carries no name: the engine supplies
 /// it from the registration key (a builtin) or the manifest (a cdylib), and
-/// names each component after it — `<plugin>` for a component that reports no
-/// local name (or one equal to the plugin's), `<plugin>.<local>` otherwise.
+/// names each component after it. The name is `<plugin>` for a component that
+/// reports no local name (or one equal to the plugin's), and
+/// `<plugin>.<local>` otherwise.
 #[derive(Default)]
 pub struct PluginParts {
     pub provider: Option<Box<dyn SDKProvider>>,
     pub drivers: Vec<PluginDriver>,
     /// The functions providers expose to the source files they evaluate,
     /// `heph.<plugin>.<fn>` (e.g. in the buildfile provider's BUILD file). A
-    /// plugin may have
-    /// functions and no provider at all.
+    /// plugin may have functions and no provider at all.
     pub functions: Vec<PluginFnDef>,
     pub hooks: Vec<Arc<dyn SDKHook>>,
     pub runners: Vec<Arc<dyn hexecrunner::registry::ExecRunner>>,
@@ -106,17 +105,18 @@ pub struct PluginParts {
     /// `<plugin>.<local>`. All hosts of one plugin come from one host of its
     /// own, so that there is one chain of hosts below each.
     pub hosts: Vec<HostDef>,
-    /// What has to live for as long as the engine may use the plugin, opaque
-    /// to it. Dropped once the engine has ended, after its runners' shutdowns:
-    /// a native library's ends the processes the library started. They are
-    /// dropped in no order, so what a guest needs its host for, to end itself,
-    /// is in the guest's own.
+    /// What has to live for as long as the engine may use the plugin. The
+    /// engine does not look into it. It is dropped once the engine has ended,
+    /// after its runners' shutdowns. Dropping the one of a native library ends
+    /// the processes the library started. The order of the drops is not
+    /// defined, so a guest's own entry must hold what the guest needs of its
+    /// host in order to end.
     pub holds: Vec<Arc<dyn std::any::Any + Send + Sync>>,
-    /// The kinds of which this heph and the plugin cannot share components,
-    /// each once, and why: whoever names such a component is told.
+    /// The kinds of component that this heph and the plugin cannot share, each
+    /// once, with the reason. A user who names such a component is told why.
     pub left_out: Vec<(ComponentKind, String)>,
-    /// What a manifest plugin and this heph have between them, each with the
-    /// host that made it, by its full name. A host that has nothing to agree
+    /// What a manifest plugin and this heph agreed on, for each host that made
+    /// a connection, by the host's full name. A host that has nothing to agree
     /// on with a plugin gives none.
     pub connections: Vec<(String, PluginConnection)>,
 }

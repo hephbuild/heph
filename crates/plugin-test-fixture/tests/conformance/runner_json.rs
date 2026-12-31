@@ -1,11 +1,11 @@
 //! The `runner.json` that the drivers of the devenv and OCI plugins write. Its
-//! bytes, and so the runner's fingerprint, are in the key of every target that
-//! runs there: a difference would build all of them again, or not build them
-//! when it has to.
+//! bytes include the runner's fingerprint, and they are in the key of every
+//! target that runs there. A wrong change of the bytes builds all those targets
+//! again. A missing change does not build them when it must.
 //!
-//! The drivers are the real ones, in the fixture's library. A script stands in
-//! for the tool that they ask, as in `recorded_hashes` of `crates/e2e`, which
-//! holds the bytes themselves.
+//! The drivers are the real ones, in the fixture's library. A script replaces
+//! the tool that they ask. `recorded_hashes` of `crates/e2e` does the same, and
+//! it pins the bytes themselves.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -33,13 +33,14 @@ const USER: &str = "//p:user";
 /// A runner target, and what its tool answers.
 struct Runner {
     name: &'static str,
-    /// The option of the fixture that says where the tool is, and with it whose driver it is.
+    /// The option of the fixture that gives the path of the tool. It also selects the plugin whose
+    /// driver runs.
     tool: &'static str,
     says: &'static [u8],
     config: Json,
 }
 
-/// What heph has of a runner target.
+/// What heph has after it built a runner target: the text of `runner.json`, and the keys.
 #[derive(Debug, PartialEq)]
 struct Made {
     text: String,
@@ -117,21 +118,23 @@ async fn made(dir: &Path, runner: &Runner, checkout: &str) -> anyhow::Result<Mad
     drop(engine);
 
     let asked = std::fs::read_to_string(&ran)?;
-    // An OCI runner is never cached, and the key of `USER` is of another request.
+    // An OCI runner is never cached. The key of `USER` is computed in another request, which asks the
+    // tool a second time.
     let wanted = if runner.tool == "docker" { "xx" } else { "x" };
     anyhow::ensure!(asked == wanted, "{tool:?} is asked {asked:?}");
-    // The next one finds nothing of it, under the same paths.
+    // The next runner uses the same paths, so it must not find this cache.
     std::fs::rename(root.join(".heph"), unused(dir)?)?;
     Ok(Made { text, keys })
 }
 
-/// A path in `dir` that nothing has.
+/// A path in `dir` that does not exist.
 fn unused(dir: &Path) -> anyhow::Result<PathBuf> {
     let mut paths = (0..).map(|n| dir.join(format!("done-{n}")));
     paths.find(|path| !path.exists()).context("a free name")
 }
 
-/// Answers with the file `says`, and `devenv` also with what it was asked.
+/// Writes the script that replaces the tool. It answers with the file `says`. As `devenv`, it first
+/// prints its arguments.
 fn stand_in(dir: &Path) -> anyhow::Result<()> {
     let at = |name: &str| dir.join(name).display().to_string();
     let script = format!(
@@ -155,8 +158,8 @@ fn oci() -> Runner {
     }
 }
 
-/// Each way that a fingerprint comes about: of the variables that devenv says, whatever is in them; of
-/// the profile that it says; and of the image that docker says.
+/// One runner for each source of a fingerprint: the variables that devenv prints, with any bytes in
+/// them; the profile that devenv prints; and the image that docker prints.
 fn runners() -> [Runner; 5] {
     let unset = json!(["HEPH_FIXTURE_UNSET"]);
     [
@@ -180,7 +183,7 @@ fn runners() -> [Runner; 5] {
             says: b"A=1\0DEVENV_PROFILE=/profiles/0a1b-devenv-profile\0",
             config: json!({"pass_env": unset}),
         },
-        // Has the package's path in it, and what this test's own environment says.
+        // Its `runner.json` has the package's path and the `PATH` of this test's own environment.
         Runner {
             name: "session",
             tool: "devenv",
@@ -191,8 +194,8 @@ fn runners() -> [Runner; 5] {
     ]
 }
 
-/// What the tool says of the environment is the runner's fingerprint, and that is in the key of each
-/// target that runs there.
+/// The runner's fingerprint comes from what the tool says about the environment. The fingerprint is in
+/// the key of each target that runs there.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_runner_has_a_fingerprint_and_its_targets_a_key_of_their_own() -> anyhow::Result<()> {
     let dir = hcore::fsutil::tempdir()?;
@@ -218,8 +221,8 @@ async fn each_runner_has_a_fingerprint_and_its_targets_a_key_of_their_own() -> a
     Ok(())
 }
 
-/// A `runner.json` names neither the workspace's root nor heph's home, so a runner and the targets that
-/// run there have one key in every checkout.
+/// A `runner.json` names neither the workspace's root nor heph's home. So a runner, and the targets that
+/// run there, have the same key in every checkout.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_checkouts_have_one_runner_json_and_one_key() -> anyhow::Result<()> {
     let dir = hcore::fsutil::tempdir()?;

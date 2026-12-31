@@ -1,4 +1,5 @@
-//! heph's remote cache over a plugin's backend: `fixture/cache.rs`, in an engine that runs a target.
+//! heph's remote cache over a plugin's backend, in an engine that runs a target. The backend is
+//! `fixture/cache.rs`.
 
 use super::*;
 use hbuiltins::pluginstatictarget::Target;
@@ -11,8 +12,8 @@ use std::io::Read as _;
 use std::sync::atomic::Ordering;
 use tokio::runtime::Runtime;
 
-/// An engine in `home` with the cache `name` at `uri`, whose backend says `remedy`, and a target that
-/// writes another text each time it runs.
+/// An engine in `home` with the cache `name` at `uri`. The backend of the cache gives `remedy` as its
+/// remedy. The engine has one target, which writes a different text each time it runs.
 fn engine(home: &Path, name: &str, uri: &str, remedy: Option<&str>) -> Arc<Engine> {
     let mut engine = Engine::new(Config {
         remote_caches: vec![RemoteCacheDef {
@@ -53,7 +54,7 @@ fn engine(home: &Path, name: &str, uri: &str, remedy: Option<&str>) -> Arc<Engin
     Arc::new(engine)
 }
 
-/// What the target wrote, out of the result that heph gives a caller.
+/// What the target wrote, read from the result that heph gives a caller.
 fn text(result: &EResult) -> String {
     let mut text = String::new();
     for artifact in &result.artifacts {
@@ -66,7 +67,7 @@ fn text(result: &EResult) -> String {
     text
 }
 
-/// The cache as its own user sees it, without heph's remote cache in between.
+/// The backend's cache, opened directly and not through heph's remote cache.
 async fn direct(uri: &str) -> Arc<dyn CacheBackend> {
     struct Nothing;
     #[async_trait::async_trait]
@@ -89,8 +90,8 @@ async fn direct(uri: &str) -> Arc<dyn CacheBackend> {
     opened.expect("a cache").backend
 }
 
-/// The target's text from a heph of its own, with nothing in its local cache. This heph is killed as
-/// soon as a write to the cache hangs, or ends once all of them have.
+/// The target's text from a new engine with an empty local cache. The engine ends when all its writes
+/// to the remote cache have ended, or as soon as one of them hangs.
 fn run(uri: &str) -> String {
     run_with("shared", uri, None)
 }
@@ -126,8 +127,8 @@ fn run_with(name: &str, uri: &str, remedy: Option<&str>) -> String {
     text
 }
 
-/// A cache that says `cancelled` by itself, to a read or to a write, is one that doesn't work. The build
-/// goes on without it.
+/// A cache that answers a read or a write with `cancelled`, although heph cancelled nothing, is a
+/// broken cache. The build goes on without it.
 #[test]
 fn a_cache_that_gives_up_ends_no_build() {
     listen();
@@ -140,18 +141,20 @@ fn a_cache_that_gives_up_ends_no_build() {
     assert!(shown.iter().any(warns), "{shown:?}");
 }
 
-/// The one warning that a person reads of a cache that is refused ends with the command that its backend
-/// says, made fit for a line: no secret that heph knows, no second line, no control character, and cut.
-/// A backend without one has no such words, and one that says an empty text has them around nothing.
+/// When a cache refuses heph's login, heph shows one warning, which ends with the remedy that the
+/// backend gives. heph redacts the secrets it knows, escapes newlines and control characters, and
+/// cuts a long remedy. Without a remedy the warning has no such sentence. An empty remedy leaves the
+/// sentence with nothing between its backticks.
 #[test]
 fn the_warning_of_a_refused_cache_has_its_backends_remedy() {
     const WORDS: &str = "To sign in again, run `";
     listen();
-    // The second is a secret that is written otherwise once it is escaped.
+    // Escaping changes the text of the second secret, so heph must redact before it escapes.
     let secrets = ["remedy-secret-0123", "remedy\x1bsecret-4567"];
     logs::add_log_redaction("//a:remedy", secrets);
     let [plain, control] = secrets;
-    // The secret lies across the place of the cut: cut first, 12 bytes of it would stay, unfound.
+    // The cut falls inside the secret. If heph cut before it redacted, 12 bytes of the secret would
+    // stay in the warning.
     let filler = "x".repeat(1021 - "toy  ".len() - 12);
     let split = format!("toy {filler} {plain} zzzzzzzz");
     let hidden = format!("toy login --key {plain} --pin {control} --now");
@@ -188,8 +191,8 @@ fn the_warning_of_a_refused_cache_has_its_backends_remedy() {
     }
 }
 
-/// What a write that fails, is cut off or lies has left in a store is nothing to heph, whichever
-/// object it was: the next heph runs the target again.
+/// A write that fails, never ends or falsely reports success can leave half an object in the store.
+/// heph never takes one as a hit, whichever object it is: the next engine runs the target again.
 #[test]
 fn a_half_object_is_never_a_hit() {
     let first = run("toy://whole-whole/");

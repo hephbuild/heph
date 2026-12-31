@@ -1,5 +1,5 @@
-//! A plugin's driver runs a target, through heph's own `ManagedDriver` trait. The run is
-//! `fixture/run.rs`.
+//! A plugin's driver runs a target, through heph's own `ManagedDriver` trait. The code of the driver's
+//! run is in `fixture/run.rs`.
 
 use super::*;
 use hcore::hartifactcontent::{Content, WalkEntry};
@@ -25,7 +25,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWrite};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
 
-/// What heph knows of an artifact that it has staged.
+/// What heph knows of an artifact that it has staged: the paths, but not the content.
 struct Staged(Vec<PathBuf>);
 
 impl Content for Staged {
@@ -46,15 +46,15 @@ impl Content for Staged {
     }
 }
 
-/// A sink that takes its time, and one that fails.
+/// A slow sink: it is pending once before each write. It can also fail each write, or block.
 #[derive(Default)]
 pub(super) struct Sink {
     pub(super) written: Vec<u8>,
     fails: bool,
     waited: bool,
-    /// Takes nothing, and tells of each time that it is asked to.
+    /// When set, the sink blocks: it takes nothing, and notifies this at each write.
     pub(super) stuck: Option<Arc<tokio::sync::Notify>>,
-    /// The end of that. Without it, it is for ever.
+    /// Ends the block. Without it, a blocked sink stays blocked for ever.
     pub(super) opens: Option<oneshot::Receiver<()>>,
 }
 
@@ -93,7 +93,7 @@ impl AsyncWrite for Sink {
     }
 }
 
-/// The one output of `//a:t`, whose file in the sandbox has `text`.
+/// Runs `//a:t` with `text` in its input file, and returns its one output.
 async fn ran(text: &str, stdout: &mut Sink, stderr: &mut Sink) -> anyhow::Result<OutputArtifact> {
     let token = StdCancellationToken::new();
     let done = run("//a:t", None, text, &token, stdout, stderr).await;
@@ -102,7 +102,7 @@ async fn ran(text: &str, stdout: &mut Sink, stderr: &mut Sink) -> anyhow::Result
     Ok(done.artifacts.remove(0))
 }
 
-/// How the run of `addr` fails.
+/// The error of the run of `addr`, which must fail.
 async fn failure(addr: &str) -> anyhow::Error {
     let (mut stdout, mut stderr) = (Sink::default(), Sink::default());
     let token = StdCancellationToken::new();
@@ -110,9 +110,9 @@ async fn failure(addr: &str) -> anyhow::Error {
     ended.map(drop).expect_err("a failure")
 }
 
-/// Runs the target `target`, which says what the driver does, with one input: a file that lies in the
-/// sandbox as `text`, and one below heph's link to a directory outside of it. The driver writes what it
-/// does to `file`.
+/// Runs `target`, whose name says what the driver does. The target has one input with two files. The first
+/// is in the sandbox and contains `text`. The second is below a link that heph made to a directory outside
+/// the sandbox. The driver writes what it does to `file`.
 async fn run(
     target: &str,
     file: Option<&Path>,
@@ -125,7 +125,7 @@ async fn run(
     run_with(options, target, file, text, token, stdout, stderr).await
 }
 
-/// [`run`] with what the caller has for it, for which the target is an entrypoint.
+/// [`run`] with the caller's `options`. If they are not the default, the target is an entrypoint.
 async fn run_with(
     options: RunOptions,
     target: &str,
@@ -144,7 +144,7 @@ fn driver() -> Held<Box<dyn ManagedDriver>> {
     Held(loaded.drivers.pop().expect("one driver").1, loaded.hold)
 }
 
-/// [`run_with`] by `driver`, whose plugin stays when the run is dropped.
+/// [`run_with`] by `driver`. The caller holds the plugin, so it stays when the run is dropped.
 pub(super) async fn run_by(
     driver: &dyn ManagedDriver,
     options: RunOptions,
@@ -158,7 +158,7 @@ pub(super) async fn run_by(
     run_on(driver, options, of, token, [stdout, stderr], |_| ()).await
 }
 
-/// A run by `driver`, which has nothing to tell apart.
+/// An ordinary run by `driver`, for a test that only needs to know whether a run works.
 pub(super) async fn ran_by(driver: &dyn ManagedDriver) -> anyhow::Result<ManagedRunResponse> {
     let (mut stdout, mut stderr) = (Sink::default(), Sink::default());
     let (options, token) = (RunOptions::default(), StdCancellationToken::new());
@@ -166,8 +166,8 @@ pub(super) async fn ran_by(driver: &dyn ManagedDriver) -> anyhow::Result<Managed
     run_by(driver, options, "//a:t", None, "x", &token, sinks).await
 }
 
-/// Starts the run `run_id` of `//a:asks_after_it`, which runs in `runner`, and lets go of it once its
-/// `file` says that it has begun.
+/// Starts the run `run_id` of `//a:asks_after_it`, which runs in `runner`, and drops it once its `file`
+/// says that it has begun.
 pub(super) async fn let_go(
     driver: &dyn ManagedDriver,
     run_id: &'static str,
@@ -206,7 +206,7 @@ pub(super) async fn let_go(
     assert!(stdout.written.is_empty() && stderr.written.is_empty());
 }
 
-/// The text of the one output of a run whose request heph has changed with `edit`.
+/// The text of the one output of a run whose request `edit` has changed.
 async fn text_of(
     target: &str,
     edit: impl FnOnce(&mut ManagedRunRequest<'_, '_>),
@@ -224,7 +224,7 @@ async fn text_of(
     Ok(String::from_utf8(raw.data.clone())?)
 }
 
-/// [`run_with`], with a request that heph has changed with `edit`.
+/// [`run_with`], with a request that `edit` has changed.
 async fn run_edited(
     options: RunOptions,
     target: &str,
@@ -245,8 +245,8 @@ async fn run_edited(
     .await
 }
 
-/// [`run_edited`] by `driver`.
-/// A run by the driver of `loaded` in heph's place, of a script that ends at once.
+/// The driver of `loaded` runs a script that ends at once. The script has the streams of heph's own
+/// process.
 pub(super) async fn attached_by(mut loaded: Loaded) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("script");
@@ -264,12 +264,13 @@ pub(super) async fn attached_by(mut loaded: Loaded) -> anyhow::Result<()> {
     let ran = run_by(&*driver, options, target, Some(&file), "x", &token, sinks);
     let ran = tokio::time::timeout(LONG, ran).await;
     match ran.expect("it ends") {
-        // The fixture gives the exit of its program as an error, whatever it is.
+        // The fixture returns every exit of its program as an error, also exit code 0.
         Err(why) if process_exit(&why) == Some(Exit::Code(0)) => Ok(()),
         ran => ran.map(drop),
     }
 }
 
+/// [`run_edited`] by `driver`.
 async fn run_on(
     driver: &dyn ManagedDriver,
     options: RunOptions,
@@ -345,8 +346,9 @@ async fn run_on(
     driver.run(request, token).await
 }
 
-/// A driver gets an option with references as heph resolved it, and a value is never looked through for
-/// a reference again. One of which heph doesn't know what is a value in it is refused, without the value.
+/// A driver gets an option with the references that heph resolved. The plugin never searches a resolved
+/// value for references again. heph refuses a resolved option that does not say which parts of it are
+/// values, and the error does not show the option.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_gets_its_options_with_every_reference_resolved() {
     let text = "k=${read://a:b} $$ ${HOME:-x} -j${resource:cpu}";
@@ -372,8 +374,8 @@ async fn a_run_gets_its_options_with_every_reference_resolved() {
     assert!(why.contains(text) && !why.contains("MARKER"), "{why}");
 }
 
-/// Each input that shares an id lists the files of all of them, as it does in heph's own drivers: a
-/// driver that looks at the first alone would lose a group's other members without a word.
+/// Inputs can share an id. Each of them then lists the files of all of them, as in heph's own drivers.
+/// Otherwise a driver that looks only at the first input would silently lose the other members of a group.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_input_lists_the_files_of_all_that_share_its_id() {
     let got = text_of("//a:lists", |request| {
@@ -418,7 +420,7 @@ async fn an_input_lists_the_files_of_all_that_share_its_id() {
     assert!(single.ends_with("other is of //a:other\n"), "{single}");
 }
 
-/// An input from `from` with the one file `file`, which it writes below `root`.
+/// Writes `file` below `root`, and returns an input from `from` that has only this file.
 fn one_file(from: &str, root: &Path, file: &str, annotations: &[&str]) -> ManagedRunInput {
     let at = root.join(file);
     std::fs::create_dir_all(at.parent().expect("a directory")).expect("a sandbox");
@@ -446,8 +448,9 @@ fn one_file(from: &str, root: &Path, file: &str, annotations: &[&str]) -> Manage
     }
 }
 
-/// A driver reads which target a file came from, of the inputs that asked for it alone. Where two have a
-/// file, it is the first address in order, whichever input comes first: the key doesn't hold the order.
+/// A driver can read which target a file came from, but only for the inputs that asked for it. If two
+/// targets have the same file, the answer is the address that sorts first, whatever the order of the
+/// inputs. The cache key does not hold that order, so the answer must not depend on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_gets_the_producer_of_each_file_of_an_input_that_asked() {
     const ASKS: &[&str] = &["source_map"];
@@ -481,7 +484,7 @@ async fn a_run_gets_the_producer_of_each_file_of_an_input_that_asked() {
     }
 }
 
-/// Nothing to say of an input that asked isn't the same as that none did.
+/// An empty source map, for an input that asked, is not the same as no source map, when no input asked.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_has_a_source_map_only_where_an_input_asked() {
     let silent = text_of("//a:maps", |_| ());
@@ -494,8 +497,8 @@ async fn a_run_has_a_source_map_only_where_an_input_asked() {
     assert_eq!(nothing.await.expect("a run"), "");
 }
 
-/// The exit that a run has said counts as the target's, also where its error has none by its type. That
-/// of another program, which the error tells of, does not.
+/// The exit that a run reports is the target's exit, even when the type of its error has no exit. The exit
+/// of another program, which the error only mentions, is not the target's.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_exit_that_a_run_says_is_the_targets() {
     for (addr, exit, says) in [
@@ -521,7 +524,7 @@ async fn only_the_exit_that_a_run_says_is_the_targets() {
         let why = failure(addr).await;
         assert_eq!(process_exit(&why), exit, "{addr}: {why:#}");
         let words = hcore::hmemoizer::chain_message(&why);
-        // The end of a process is no failure of the plugin's.
+        // The exit of a process is not a failure of the plugin, so its text does not name the plugin.
         let words = match why.is::<ProcessFailed>() {
             true => words,
             false => without_guest("drives", &words),
@@ -529,7 +532,7 @@ async fn only_the_exit_that_a_run_says_is_the_targets() {
         assert!(words.starts_with(says), "{addr}: {words}");
         assert!(!is_cancelled(&why), "{addr}");
     }
-    // Beside an exit too, heph shows a finding with all that it has, and not only its text.
+    // An error with an exit keeps its whole diagnostic, and not only its text.
     let found = failure("//a:finds").await;
     let found = find_diagnostic(&found).expect("a diagnostic");
     assert_eq!(
@@ -551,7 +554,7 @@ pub(super) async fn until(file: &Path, text: &str) {
     tokio::time::timeout(LONG, written).await.expect("in time");
 }
 
-/// What a failed run hands over is on its error, with its bytes.
+/// The error of a failed run holds the artifacts that the run left, with their bytes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_run_leaves_its_log_and_files() {
     let why = failure("//a:keeps").await;
@@ -583,8 +586,8 @@ async fn a_panic_in_a_run_is_its_failure() {
     assert!(!is_cancelled(&why));
 }
 
-/// A run that heph stops ends as a cancel, and never as a failure of the target. One that heph lets go
-/// of ends in the plugin.
+/// A run that heph stops ends as a cancel, and never as a failure of the target. A run that heph drops
+/// ends in the plugin too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_that_heph_stops_leaves_nothing() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -648,7 +651,7 @@ async fn a_run_that_heph_stops_leaves_nothing() {
     until(&ticks, "begun dropped").await;
 }
 
-/// A cancel that comes before the plugin has the run isn't lost: the run would never end.
+/// A cancel that comes before the plugin has the run is not lost. If it were, the run would never end.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_that_is_cancelled_early_ends() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -668,7 +671,8 @@ async fn a_run_that_is_cancelled_early_ends() {
     }
 }
 
-/// Two runs of one driver at a time, and heph cancels one: the other goes on, and hears of its own cancel.
+/// Two runs of one driver are active, and heph cancels one of them. The other goes on, and still hears of
+/// its own cancel.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_runs_are_cancelled_each_by_itself() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -702,7 +706,7 @@ async fn two_runs_are_cancelled_each_by_itself() {
         why = &mut first => panic!("nobody stops the first: {why:#}"),
     };
     assert!(is_cancelled(&why), "{why:#}");
-    // Whatever the plugin has told the first by now is there after this.
+    // After this full run, a cancel that wrongly reached the first run would have ended it.
     ran_by(&**driver).await.expect("a run");
     assert!((&mut first).now_or_never().is_none());
     first_token.cancel();
@@ -710,7 +714,7 @@ async fn two_runs_are_cancelled_each_by_itself() {
     assert!(is_cancelled(&why), "{why:#}");
 }
 
-/// Such as after a Ctrl-C with several targets of one plugin at work.
+/// This is what happens at a Ctrl-C while several targets of one plugin run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_of_a_request_ends_each_of_its_runs() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -745,12 +749,12 @@ async fn a_cancel_of_a_request_ends_each_of_its_runs() {
     assert_eq!(ended.len(), 2);
     for why in ended {
         assert!(is_cancelled(&why), "{why:#}");
-        // What the plugin's own token told each of them.
+        // Each run writes this from what its token in the plugin says.
         assert!(format!("{why:#}").contains("timed out: false"), "{why:#}");
     }
 }
 
-/// heph lets go of the run of `addr` in the middle of writing its output, and the driver ends.
+/// heph drops the run of `addr` while the run writes its output, and the driver ends.
 async fn ends_while_its_output_is_written(addr: &str) {
     let dir = tempfile::tempdir().expect("a directory");
     let file = dir.path().join("says");
@@ -761,7 +765,7 @@ async fn ends_while_its_output_is_written(addr: &str) {
         ..Default::default()
     };
     let (mut stderr, token) = (Sink::default(), StdCancellationToken::new());
-    // The plugin stays: the end of its connection would end every call.
+    // Keep the plugin: the end of its connection would end every call, and hide a run that stays.
     let driver = driver();
     let mut never = Box::pin(run_by(
         &**driver,
@@ -780,21 +784,22 @@ async fn ends_while_its_output_is_written(addr: &str) {
     until(&file, "ended").await;
 }
 
-/// The driver's future goes, whatever it does about output that heph refuses.
+/// The driver ignores that heph refuses its output, and never ends by itself. Its future is dropped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_ends_whose_output_heph_never_takes() {
     ends_while_its_output_is_written("//a:waits_for_its_output").await;
 }
 
-/// The driver's thread waits for heph, which refuses the output.
+/// The driver blocks a thread until heph takes its output, so a drop cannot end it. heph refuses the
+/// output, and the thread goes on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_goes_on_whose_output_heph_never_takes() {
     ends_while_its_output_is_written("//a:blocks_for_its_output").await;
 }
 
-/// heph stops a run while its sink takes nothing, as after a Ctrl-S: the plugin hears of it at once, and
-/// why. Until then it could write no more than heph has room for, and once the sink takes something again,
-/// all that was written is there, in its order.
+/// heph stops a run while its sink takes nothing, as after a Ctrl-S. The plugin hears of the stop and of
+/// its reason at once. Before the stop the plugin can write only as much as heph has room for. Once the
+/// sink takes output again, everything that the plugin wrote arrives in order.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_does_not_wait_for_the_output() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -831,13 +836,13 @@ async fn a_stop_does_not_wait_for_the_output() {
     }
 }
 
-/// Set in the process whose own streams a run gets.
+/// This variable is set in the test process whose own streams a run gets.
 const STREAMS: &str = "PLUGIN_RUNTIME_TEST_STREAMS";
 
-/// The process of a run in its caller's place reads and writes the streams of heph's own process, gets
-/// the signals that heph passes on, also one that came before there was a run. heph knows of its end while
-/// the driver still has things to do, and not before the process is gone.
-/// [`a_run_has_its_callers_own_streams`] starts this in a process of its own.
+/// A run in its caller's place starts a process that reads and writes the streams of heph's own process.
+/// The process gets the signals that heph passes on, also one that came before the run started. heph hears
+/// of the end of the process only once the process is gone, but does not wait for the driver to finish.
+/// [`a_run_has_its_callers_own_streams`] starts this test in a separate process.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_in_its_callers_place() {
     if std::env::var_os(STREAMS).is_none() {
@@ -866,10 +871,11 @@ async fn in_its_callers_place(early: bool) {
     let (exited, told) = channel();
     let (said, heard) = (dir.path().join("begins.pid"), file.with_extension("heard"));
     let hook = ToolExited::new(move || {
-        // An early signal can end it before it says its process.
+        // An early signal can end the program before it writes its process id.
         let pid = std::fs::read_to_string(&said).unwrap_or_default();
         let pid = pid.parse::<libc::pid_t>().ok();
-        // SAFETY: no signal, just whether the process is there: also one that nobody has waited for is.
+        // SAFETY: signal 0 only asks whether the process is there. A process that nobody has waited for
+        // still counts as there.
         let is_there = |pid| unsafe { libc::kill(pid, 0) } == 0;
         exited.send(pid.map(is_there)).expect("a listener");
         std::fs::write(&heard, "").expect("a file");
@@ -900,7 +906,7 @@ async fn in_its_callers_place(early: bool) {
     let (ended, ()) = futures::join!(ends, tells);
     let why = ended.map(drop).expect_err("an exit");
     let exit = process_exit(&why);
-    // The program does not know what to do with a signal at once.
+    // An early signal can come before the program has set its trap. The signal then kills the program.
     let died = early && exit == Some(Exit::Signal(libc::SIGTERM));
     assert!(died || exit == Some(Exit::Code(3)), "{why:#}");
     let gone = told.try_recv().expect("heph hears of its end");
@@ -945,8 +951,9 @@ async fn in_time<T>(end: &str, what: &str, comes: impl Future<Output = T>) -> T 
     came.expect("in time")
 }
 
-/// A program on a terminal of heph's has its size and hears of each change, stops and goes on with heph.
-/// However its run ends, the program is gone after it, and heph sees the end of the terminal.
+/// A program on a terminal that heph made sees the size of the terminal and each change of it. It stops and
+/// continues with heph. However its run ends, the program is then gone, and heph reads the end of the
+/// terminal.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_on_a_terminal_lets_go_of_it() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -1005,8 +1012,8 @@ async fn a_run_on_a_terminal_lets_go_of_it() {
             "is cancelled" => token.cancel(),
             _ => {}
         }
-        // Read beside the run, as heph does: macOS keeps a process that leads its terminal's session until
-        // all that is written to the terminal is read.
+        // Read the terminal while the run ends, as heph does. macOS keeps the process that leads the session
+        // of a terminal until everything written to the terminal is read.
         let mut rest = Vec::new();
         let run = async {
             match end {
@@ -1048,7 +1055,8 @@ async fn a_run_on_a_terminal_lets_go_of_it() {
     assert!(stdout.written.is_empty() && stderr.written.is_empty());
 }
 
-/// Where the program of a run is: heph reads its output, or it is in its caller's place.
+/// Where the program of a run is. heph reads the output of a captured program. The other two are in their
+/// caller's place.
 #[derive(Clone, Copy, Debug)]
 enum Place {
     Captured,
@@ -1061,7 +1069,7 @@ enum End {
     Exits,
     Cancelled,
     Dropped,
-    /// What heph does to the runs beside one that fails: nobody polls it after the cancel.
+    /// When one run fails, heph does this to the other runs: nothing polls them after the cancel.
     CancelledAndDropped,
 }
 
@@ -1069,25 +1077,25 @@ enum End {
 const LISTENS: &str = "echo told >&9; exit 4";
 const IGNORES: &str = "";
 
-/// How a script with a trap for the SIGINT passes its time: busy, as a bash that waits is not to be relied
-/// on, whoever sends the signal. It forgets one that comes just as the command it waits for ends by itself,
-/// as if that had dealt with it, and never runs its trap: one in some 2,000 with `sleep 0.01`. And at a
-/// `sleep 0.01 & wait $!` macOS's bash crashes, once in 80,000.
+/// How a script with a trap for SIGINT waits: in a busy loop, because a bash that waits for a command is
+/// not reliable. If the signal comes just as that command ends by itself, bash forgets the signal and never
+/// runs the trap. With `sleep 0.01` this happens about once in 2,000 times. With `sleep 0.01 & wait $!`
+/// the bash of macOS crashes about once in 80,000 times.
 pub(super) const LISTENING: &str = ":";
 
 /// How the program of a run ended.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Went {
     ByItself,
-    /// By its trap for the SIGINT.
+    /// Its trap for SIGINT ended it.
     Told,
     Killed,
-    /// Killed once the time after a SIGINT was over.
+    /// Killed after the time that a program has to end after a SIGINT.
     KilledLate,
 }
 
-/// Asks a pipe again and again. macOS now and then does not wake who waits in a `read` of a named pipe when
-/// its last writer goes: once in 40,000 on a busy machine.
+/// Polls a pipe instead of blocking in `read`. When the last writer of a named pipe goes, macOS sometimes
+/// does not wake a thread that waits in `read`: about once in 40,000 times on a busy machine.
 struct Asks(std::fs::File);
 
 impl Read for Asks {
@@ -1103,34 +1111,37 @@ impl Read for Asks {
     }
 }
 
-/// The lines written to the new pipe `at`. They end once every process that had it open is gone.
+/// Makes the named pipe `at`, and returns the lines written to it. The lines end once every process that
+/// had the pipe open is gone.
 pub(super) fn lines_of(at: PathBuf) -> UnboundedReceiver<String> {
     let made = Command::new("mkfifo").arg(&at).status();
     assert!(made.expect("running mkfifo").success());
     let (says, said) = unbounded_channel();
     std::thread::spawn(move || {
         let pipe = std::fs::File::open(at).expect("the pipe");
-        // SAFETY: the file is open. Once it is, somebody writes, so an end that is read is one.
+        // SAFETY: the file is open. The open returned, so a writer had the pipe open. An end of file that is
+        // read from here on is therefore a real one.
         let set = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
         assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
         for line in BufReader::new(Asks(pipe)).lines() {
-            // Whoever has stopped listening does not mind.
+            // The test may have stopped listening.
             let _unheard = says.send(line.expect("a line"));
         }
     });
     said
 }
 
-/// What becomes of the job that a run's program has started.
+/// What happens to the background job that the program of a run has started.
 #[derive(Clone, Copy, Debug)]
 enum Job {
     Stays,
     Killed,
 }
 
-/// Runs a program that does `trap` at a SIGINT, and has started a `&` job that only SIGKILL ends before it
-/// is told to go: the program waits until the job ignores the rest. Gives the run's exit and how the program went, once the job went as it is to. Both
-/// processes go by themselves when the test's directory does.
+/// Runs a program that does `trap` at a SIGINT and has started a background job. The job ignores SIGINT and
+/// SIGHUP, and ends when the test tells it to. The program says that it has begun only once the job ignores
+/// these signals. Returns the exit of the run and how the program ended, after a check that the job ended as
+/// `job_is` says. Both processes end by themselves when the test's directory is deleted.
 async fn left(place: Place, trap: &str, end: End, job_is: Job) -> (Option<Exit>, Went) {
     let next = async |lines: &mut UnboundedReceiver<String>| {
         let line = tokio::time::timeout(LONG, lines.recv()).await;
@@ -1230,13 +1241,14 @@ async fn left(place: Place, trap: &str, end: End, job_is: Job) -> (Option<Exit>,
         None if late => Went::KilledLate,
         None => Went::Killed,
     };
-    // A job that is to be killed is never told to go: heph kills it only after the program is gone, and
-    // nobody waits for a run that was dropped, so here it may not have done so yet.
+    // Do not tell a job to go that heph must kill. heph kills it only after the program is gone, and
+    // nothing waits for a dropped run, so the job may still be there at this point.
     if matches!(job_is, Job::Stays) {
         write("go", "");
         let there = next(&mut job).await;
-        // heph on macOS waits this long for the end of a captured program's output, and then kills what is
-        // left of the run. On a very busy machine that end comes later, whoever is left.
+        // On macOS heph waits `DRAIN_DEADLINE` for the end of a captured program's output, and then kills
+        // what is left of the run. On a very busy machine the end can come later than that, even if no
+        // process holds the output.
         let killed = matches!(place, Place::Captured) && cfg!(target_os = "macos") && given_up;
         if !(killed && there.is_none()) {
             assert_eq!(there.as_deref(), Some("there"), "{place:?}, {end:?}");
@@ -1247,8 +1259,8 @@ async fn left(place: Place, trap: &str, end: End, job_is: Job) -> (Option<Exit>,
     (exit, went)
 }
 
-/// What the end of a run ends: a captured program has two seconds after a SIGINT, and one in its caller's
-/// place none.
+/// Which processes the end of a run ends. When heph stops a run, a captured program gets a SIGINT and two
+/// seconds to end. A program in its caller's place is killed at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_programs_of_a_run_that_ends() {
     use End::{Cancelled, CancelledAndDropped, Dropped, Exits};
@@ -1257,8 +1269,8 @@ async fn the_programs_of_a_run_that_ends() {
     let exited = Some(Exit::Code(3));
     let killed = Some(Exit::Signal(9));
     let rows = [
-        // Nobody looks for what a program that has exited leaves behind. The job reads and writes
-        // /dev/null here: one that holds the run's output is killed on macOS (`drain_with_deadline`).
+        // heph does not look for processes that an exited program leaves behind. The job reads and writes
+        // /dev/null here, because macOS kills a job that holds the run's output (`drain_with_deadline`).
         (Captured, LISTENS, Exits, (exited, ByItself), Job::Stays),
         (Captured, LISTENS, Cancelled, (None, Told), Job::Killed),
         (
@@ -1277,7 +1289,7 @@ async fn the_programs_of_a_run_that_ends() {
             (None, Told),
             Job::Killed,
         ),
-        // In heph's own process group, so only the program itself can be killed.
+        // The program is in heph's own process group, so heph can kill only the program itself.
         (Inherits, LISTENS, Exits, (exited, ByItself), Job::Stays),
         (Inherits, LISTENS, Cancelled, (killed, Killed), Job::Stays),
         (Inherits, LISTENS, Dropped, (None, Killed), Job::Stays),
@@ -1299,15 +1311,15 @@ async fn the_programs_of_a_run_that_ends() {
     futures::future::join_all(rows).await;
 }
 
-/// The input of a run has a link of its own too, beside `deep`, which it leads to.
+/// Gives the input of a run a link of its own, `own`, which leads to `deep` beside it.
 fn with_own_link(request: &mut ManagedRunRequest<'_, '_>) {
     let paths = ["a/plain", "a/linked/deep", "a/linked/own"].map(PathBuf::from);
     let input = request.inputs.first_mut().expect("the input");
     input.input.artifact.content = Arc::new(Staged(paths.to_vec()));
 }
 
-/// The same tree as heph could lay it out another day: every directory is elsewhere, and what was heph's
-/// link is a directory, and the other way round. Nothing is left where it was.
+/// The same tree in a layout that a later heph could use. Every directory is elsewhere. What was a link of
+/// heph is a directory, and the files that were in place are links of heph. The old tree is deleted.
 fn laid_out_otherwise(request: &mut ManagedRunRequest<'_, '_>) {
     let root = request.request.tree_root_path.join("another");
     let (sandbox, store) = (root.join("deeper/box"), root.join("store"));
@@ -1333,8 +1345,8 @@ fn laid_out_otherwise(request: &mut ManagedRunRequest<'_, '_>) {
     request.sandbox_ws_dir = ws;
 }
 
-/// heph's own environment can have an entry `=x=v`, whose name `=x` nobody can be given. The program runs
-/// without it, and has the rest.
+/// heph's own environment can have an entry `=x=v`. Its name `=x` cannot be given to a program. The program
+/// runs without this entry, and gets the others.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_variable_without_a_usable_name_fails_no_entrypoint() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -1369,10 +1381,11 @@ async fn a_variable_without_a_usable_name_fails_no_entrypoint() {
     assert_eq!(process_exit(&why), Some(Exit::Code(3)), "{why:#}");
 }
 
-/// Every byte that the driver wrote is in heph's sinks when the run returns, also what it did not flush.
-/// It reads the same of an input wherever heph has put it: a plugin is told where, and a guess that is
-/// right today is in every plugin that was ever built. A link of the input's own is a link, and one of
-/// heph's isn't there.
+/// When the run returns, heph's sinks have every byte that the driver wrote, also what it did not flush.
+///
+/// The driver reads the same input wherever heph has put it, because heph tells the plugin where it is. A
+/// plugin that guessed the place would break with a later heph that uses another layout. The driver sees a
+/// link of the input as a link, and never sees a link that heph made.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_reads_its_input_and_writes_its_output() {
     type Edit = fn(&mut ManagedRunRequest<'_, '_>);
@@ -1400,14 +1413,14 @@ async fn a_run_reads_its_input_and_writes_its_output() {
             panic!("{what}: not the plugin's content");
         };
         let data = String::from_utf8_lossy(&raw.data);
-        // The first of them can be executed.
+        // The `*` marks the file that can be executed.
         let expected = "in:a/linked/deep*+a/linked/own->deep a/plainx";
         assert_eq!(data, expected, "{what}");
     }
 }
 
-/// heph's link into a stage that is gone fails the run, and says what is missing. Taken for the input's own
-/// link, the plugin would find nothing there and could not say why.
+/// If a link of heph leads into a stage that is gone, the run fails, and the error says what is missing. If
+/// heph took it for a link of the input, the plugin would find nothing there and could not say why.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_whose_stage_is_gone_does_not_start() {
     let (mut stdout, mut stderr) = (Sink::default(), Sink::default());
@@ -1434,7 +1447,7 @@ async fn a_run_whose_stage_is_gone_does_not_start() {
     assert!(stdout.written.is_empty(), "the plugin has run");
 }
 
-/// A sink of heph's that fails is heph's own trouble: the run passes, and the other stream is whole.
+/// When a sink of heph fails, the plugin is not at fault. The run passes, and the other stream is complete.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sink_that_fails_fails_nothing_else() {
     let mut stdout = Sink {
@@ -1446,7 +1459,7 @@ async fn a_sink_that_fails_fails_nothing_else() {
     assert_eq!(stderr.written, b"the last words");
 }
 
-/// A run that hands over an archive with these files.
+/// Runs `target`, whose output is an archive with `files`.
 async fn packs(target: &str, files: &[&str]) -> anyhow::Result<ManagedRunResponse> {
     let mut packer = hcore::hartifactcontent::tar::TarPacker::new();
     for file in files {
@@ -1463,8 +1476,9 @@ async fn packs(target: &str, files: &[&str]) -> anyhow::Result<ManagedRunRespons
     run_edited(Default::default(), target, None, "x", &token, sinks, put).await
 }
 
-/// An archive that breaks the rules fails its run, whether or not the plugin sent a hash. The error says
-/// who sent it, and which entry it is. The rules' own cases are in `hcore`'s `tar_check`.
+/// An archive that breaks heph's rules for archives fails its run, whether or not the plugin sent a hash.
+/// The error names the plugin and the bad entry. The tests of the rules themselves are in `tar_check` of
+/// `hcore`.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_archive_that_readers_could_disagree_on_is_refused() {
     for (target, hash) in [("//a:packs", None), ("//a:packs_with_hash", Some("h1"))] {
@@ -1490,7 +1504,7 @@ async fn an_archive_that_readers_could_disagree_on_is_refused() {
     }
 }
 
-/// What a failed run leaves is no reason to lose why it failed.
+/// A failed run can leave a bad archive. heph then drops the archive and keeps the error of the run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_run_keeps_its_error_and_not_a_bad_archive() {
     for (files, kept) in [(["a/f", "a/g"], 1), (["a/f", "a/f"], 0)] {
@@ -1502,7 +1516,7 @@ async fn a_failed_run_keeps_its_error_and_not_a_bad_archive() {
     }
 }
 
-/// The plugin sends no hash: heph makes one, of the content alone.
+/// When the plugin sends no hash, heph makes one from the content alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_output_without_a_hash_gets_that_of_its_content() {
     let mut hashes = Vec::new();

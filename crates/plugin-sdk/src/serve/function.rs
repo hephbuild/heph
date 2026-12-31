@@ -1,4 +1,5 @@
-//! A function, as heph asks it, and the functions of any plugin, as this one asks heph for them.
+//! Serves heph's calls to a function, and lets this plugin call the functions of any plugin through
+//! heph.
 
 use super::components::Components;
 use super::connection::Connection;
@@ -32,7 +33,6 @@ pub(super) fn serve(def: PluginFnDef, to: &mut Components<'_>) -> anyhow::Result
     to.add(decl, &function::ABILITIES, entry.serve(to.features()))
 }
 
-/// A function, served.
 struct Served {
     func: Held<Arc<dyn PluginFn>>,
     name: Arc<str>,
@@ -56,12 +56,12 @@ impl function::Function for Served {
             let reply = outcome.and_then(outcome_to_pb);
             reply.with_context(|| format!("plugin function {name:?}"))
         };
-        // The function's own name is in the panic's message already.
+        // The key is empty because the message of a panic already names the function.
         runtime::spawn(&self.of, "call_function", "", body).await
     }
 }
 
-/// Every function that heph has, called over one connection.
+/// Calls any function that heph has, over one connection.
 pub(super) struct Functions(pub(super) Arc<Connection>);
 
 #[async_trait::async_trait]
@@ -88,7 +88,8 @@ impl FunctionCaller for Functions {
         };
         let request = request().map_err(failed)?;
         let reply = self.0.heph.call_function(request).await;
-        // What the function declared is in the outcome: `FnOutcome::absorb` passes it on.
+        // The outcome holds what the function declared. The caller passes it on with
+        // `FnOutcome::absorb`.
         reply.and_then(outcome_of_other_from_pb).map_err(failed)
     }
 }

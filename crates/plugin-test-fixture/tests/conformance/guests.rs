@@ -23,8 +23,8 @@ impl Assets for Files {
     }
 }
 
-/// Each host answers `check_requires` in another way. A guest runs on one, and is refused by another as
-/// it starts.
+/// Hosts that answer `check_requires` and `start` in different ways. A guest runs on one host, and
+/// other hosts refuse it when it starts.
 pub async fn guests(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("guests")?;
     let says = |reply: Json| json!({"check_requires": [{"reply": reply}]});
@@ -59,7 +59,8 @@ pub async fn guests(link: &dyn Link) -> anyhow::Result<()> {
     for host in &loaded.hosts {
         let name = host.name();
         if let Err(why) = host.check_requires("guest", &requires) {
-            // That of a broken host names its library first, which is somewhere else for everybody.
+            // The error of a broken host begins with the path of its library, which differs between
+            // machines.
             let text = why.to_string();
             let why = match text.split_once(") ") {
                 Some((_, of_host)) => anyhow::anyhow!(of_host.to_owned()),

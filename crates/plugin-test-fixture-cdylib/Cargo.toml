@@ -2,13 +2,13 @@
 name = "plugin-test-fixture-cdylib"
 version = "0.1.0"
 edition = "2024"
-# Test fixture, never shipped: `plugin-test-fixture` as a real shared library. The
-# conformance tests of that crate load it with a real `dlopen`.
+# `plugin-test-fixture` as a real shared library. It is a test fixture and never
+# shipped. The conformance tests of that crate load it with a real `dlopen`.
 publish = false
 
 [lib]
-# `rlib` only so that cargo accepts it as a dev-dependency, which is what builds
-# the library for the ordinary test run. Nothing links it.
+# Nothing links the `rlib`. Without it, cargo does not accept this crate as a
+# dev-dependency, and the dev-dependency is what builds the library for a test run.
 crate-type = ["cdylib", "rlib"]
 test = false
 doctest = false
@@ -22,13 +22,13 @@ plugin-sdk = { path = "../plugin-sdk" }
 hcore = { package = "core", path = "../core" }
 hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 hplugin = { package = "plugin", path = "../plugin" }
-# The drivers of real plugins that write a `runner.json`.
+# Two real plugins whose drivers write a `runner.json`.
 hplugin-devenv = { package = "plugin-devenv", path = "../plugin-devenv" }
 hplugin-oci = { package = "plugin-oci", path = "../plugin-oci" }
 anyhow = "1.0.104"
 async-trait = "0.1"
 serde_json = "1"
 serde_yaml = "0.9"
-# Answers that wait (`late.rs`).
+# For the answers that `late.rs` holds back.
 futures = "0.3.34"
 plugin-abi = { path = "../plugin-abi", features = ["test-support"] }

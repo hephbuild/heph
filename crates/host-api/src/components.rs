@@ -16,13 +16,13 @@ use std::sync::Arc;
 #[derive(Default)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct Components {
-    /// As every driver, one has all that can change an output in the def hash of its targets: also its
-    /// own code, its options and the host's version, where they can.
+    /// Like every driver, each one must put all that can change an output into the def hash of its
+    /// targets. That includes its own code, its options and the host's version, where they can.
     pub drivers: Vec<Box<dyn ManagedDriver>>,
     pub functions: Vec<PluginFnDef>,
     pub provider: Option<Box<dyn Provider>>,
     pub hooks: Vec<Arc<dyn Hook>>,
-    /// A runner has the same in its `fingerprint`.
+    /// Each one must put all that can change an output into its `fingerprint`.
     pub runners: Vec<Arc<dyn ExecRunner>>,
     pub presenters: Vec<Arc<dyn CredentialPresenter>>,
     /// What the guest says about credentials beside its components.
@@ -59,7 +59,7 @@ impl Components {
 }
 
 impl std::fmt::Debug for Components {
-    /// How many there are of each.
+    /// Prints how many components there are of each kind.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Components")
             .field("drivers", &self.drivers.len())
@@ -74,8 +74,8 @@ impl std::fmt::Debug for Components {
     }
 }
 
-/// [`Components`], ready to be served. For heph and the SDK alone, which take it apart without a `..`:
-/// a new kind does not compile until both handle it.
+/// [`Components`], ready to be served. Only for heph and the SDK. Both destructure it without a `..`,
+/// so a new kind does not compile until both handle it.
 #[doc(hidden)]
 pub struct ComponentParts {
     pub drivers: Vec<Box<dyn ManagedDriver>>,

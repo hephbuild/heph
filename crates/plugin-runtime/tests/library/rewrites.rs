@@ -1,4 +1,4 @@
-//! A credential that runs out during a run: heph asks the plugin's presenter again, and rewrites the
+//! A credential that expires during a run: heph asks the plugin's presenter again, and rewrites the
 //! document that the presenter merged from several credentials.
 
 use super::*;
@@ -21,8 +21,8 @@ use serde_json::Value as Json;
 use std::collections::{BTreeMap, HashMap};
 use std::time::SystemTime;
 
-/// Yields the token `<of>-<n>` in its `n`th answer. The first one soon runs out, unless `of` is
-/// `lasting`.
+/// A source whose `n`th answer for `of` is the token `<of>-<n>`. The first token expires after a few
+/// seconds, unless `of` is `lasting`.
 #[derive(Default)]
 pub(super) struct Counts(Mutex<BTreeMap<String, u32>>);
 
@@ -59,20 +59,21 @@ impl CredentialSource for Counts {
     }
 }
 
-/// The driver `x.uses`: a run hands what its target's credentials are presented as to `run`.
+/// The driver `x.uses`. Its run passes the presented credentials of the target to `run`.
 pub(super) struct Uses {
-    /// Their addresses.
+    /// The addresses of the credentials.
     pub of: &'static [&'static str],
     pub run:
         Box<dyn Fn(Vec<CredentialMount>) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>,
 }
 
-/// Reads the merged document until both credentials in it are new ones, and tells each state of it.
+/// Reads the merged document until both credentials in it are renewed. Sends each state of the document
+/// to `tells`.
 async fn reads(tells: Sender<String>, credentials: Vec<CredentialMount>) -> anyhow::Result<()> {
     let [a, b] = &credentials[..] else {
         anyhow::bail!("it has {credentials:?}");
     };
-    // Both have the one document.
+    // Both credentials are in the same document.
     let merged = a.env.get("MERGED").context("no document")?;
     assert_eq!(b.env.get("MERGED"), Some(merged));
     let mut last = String::new();
@@ -152,7 +153,7 @@ pub(super) fn text(text: &str) -> Value {
     Value::String(text.to_owned())
 }
 
-/// A credential from [`Counts`], for the presenter that `helper` names.
+/// A credential that comes from [`Counts`] and is presented by the presenter that `helper` names.
 pub(super) fn credential(name: &str, helper: Value) -> Target {
     let config = map(&[("of", text(name))]);
     let source = map(&[("kind", text("x.counts")), ("config", config)]);
@@ -167,8 +168,8 @@ pub(super) fn credential(name: &str, helper: Value) -> Target {
     }
 }
 
-/// Both run out at once. Whichever is rewritten first, the other's line stays as it is, and a line
-/// never goes back to what it was.
+/// Both credentials expire at the same time. Whichever heph rewrites first, the line of the other stays
+/// as it is, and a line never goes back to an old token.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rewritten_document_keeps_what_the_other_credential_has_in_it() {
     let home = hcore::fsutil::tempdir().expect("heph's home");
@@ -220,7 +221,7 @@ async fn a_rewritten_document_keeps_what_the_other_credential_has_in_it() {
     if let Err(why) = run {
         panic!("{why:#}: {:?}", state.take_failures());
     }
-    // One after the other, or both at once.
+    // heph rewrites the lines one after the other, or both at once.
     let between = match &states[..] {
         [first, .., last] => {
             assert_eq!((&**first, &**last), ("a-1\nb-1", "a-2\nb-2"));

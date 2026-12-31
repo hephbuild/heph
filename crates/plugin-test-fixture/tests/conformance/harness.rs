@@ -1,5 +1,5 @@
 //! One scenario: a script for the fixture, what the plugin was sent, what heph
-//! ended up with, and the recorded file both are held against.
+//! got, and the recorded file that both are compared with.
 
 use crate::link::{Assets, Link, Load, Loaded};
 use crate::recordings::{Recordings, UPDATE, text};
@@ -21,8 +21,9 @@ pub const PATIENCE: Duration = Duration::from_secs(60);
 /// How often a wait looks again.
 const LOOKS_EVERY: Duration = Duration::from_millis(2);
 
-/// The test of `scenario` over `link` in a process of its own, for one that
-/// does not leave the process as it was, or needs it as nobody else does.
+/// The test of `scenario` over `link`, in its own process. A scenario needs this
+/// if it changes the state of the process, or needs a state that no other
+/// scenario needs.
 pub fn alone(link: &dyn Link, scenario: &str) -> anyhow::Result<tokio::process::Command> {
     let exe = std::env::current_exe().context("this test's own path")?;
     let mut test = tokio::process::Command::new(exe);
@@ -56,8 +57,9 @@ pub fn apart() -> Option<String> {
     std::env::var(CALL).ok()
 }
 
-/// Leaves what heph got of that call for [`Scenario::apart`]. The number tokio
-/// gave a task, which is in the error of one that panicked, reads `<n>`.
+/// Writes what heph got from the call of [`apart`] to a file, which
+/// [`Scenario::apart`] reads. The error of a task that panicked has the number
+/// that tokio gave the task. That number changes, so it is written as `<n>`.
 pub fn tell(got: anyhow::Result<Json>) -> anyhow::Result<()> {
     let got = got.unwrap_or_else(|e| json!({"error": errors::to_plain(&e)}));
     let mut got = got.to_string();
@@ -78,7 +80,7 @@ impl Record {
         lines.push(line);
     }
 
-    /// Records what heph ended up with after `what`.
+    /// Records the result that heph got from `what`.
     pub fn got(&self, what: &str, result: anyhow::Result<Json>) {
         self.push(match result {
             Ok(v) => json!({"of": what, "ok": v}),
@@ -86,9 +88,9 @@ impl Record {
         });
     }
 
-    /// The error `says` describes, for heph's answer to `op`; recorded with the
-    /// facts it carries, since not all of them reach the plugin.
-    /// With `{"panic": …}` heph's side panics instead.
+    /// The error that `says` describes, as heph's answer to `op`. This records it
+    /// with the facts it carries, because not all of them reach the plugin.
+    /// With `{"panic": …}`, heph's side panics instead.
     pub fn fails(&self, op: &str, says: &Json) -> anyhow::Error {
         let panics = says.get("panic").is_some();
         if panics {
@@ -120,30 +122,31 @@ impl Record {
     }
 }
 
-/// What an object is, and whether anything still holds it.
+/// The name of an object, and a check that tells whether anything still holds it.
 type Lent = (String, Box<dyn Fn() -> bool + Send>);
 
-/// A place in the journal: how long it was.
+/// A place in the journal, as the journal's length in bytes at that moment.
 #[derive(Clone, Copy)]
 pub struct Here(usize);
 
 pub struct Scenario {
     name: &'static str,
-    /// The protocol number of what it loaded.
+    /// The protocol number of the link that the scenario loaded the plugin over.
     number: OnceLock<u32>,
     dir: hcore::fsutil::TempDir,
-    /// Where the plugin finds every plugin's functions, once a scenario seals it
-    /// with a registry. That one is held by the scenario, as by an engine.
+    /// Where the plugin finds the functions of every plugin, once a scenario seals
+    /// it with a registry. The scenario holds the registry, as an engine does.
     pub functions: Arc<FunctionSlot>,
     /// What answers the plugin when it asks for its own files.
     pub assets: Option<Arc<dyn Assets>>,
     pub record: Record,
     lent: Vec<Lent>,
-    /// The parts of the journal that say again what an earlier round said.
+    /// The parts of the journal that repeat the first round.
     repeated: Vec<(Here, Here)>,
     /// See [`Scenario::may_say`].
     raced: Vec<Json>,
-    /// What heph has of a round that may end before anything crosses. Such a one is no round.
+    /// What heph records for a round that ends before anything is sent to the
+    /// plugin. [`Scenario::rounds`] ignores such a round.
     pub uncrossed: Option<Vec<Json>>,
     /// See [`Scenario::without_requests`].
     requests: bool,
@@ -170,8 +173,8 @@ impl Scenario {
         })
     }
 
-    /// A scenario whose recording leaves the requests out, as it varies something
-    /// else.
+    /// A scenario whose recording leaves the requests out, because the scenario
+    /// is about something else.
     pub fn without_requests(name: &'static str) -> anyhow::Result<Self> {
         let mut s = Self::new(name)?;
         s.requests = false;
@@ -182,8 +185,8 @@ impl Scenario {
         self.dir.path().join(rel)
     }
 
-    /// Loads the fixture with `script`, and `more` options of its own. If that fails, the plugin is
-    /// gone when this returns.
+    /// Loads the fixture with `script` and with the plugin options in `more`. If the load fails, the
+    /// plugin is gone when this returns.
     pub fn load(&self, link: &dyn Link, script: &Json, more: Json) -> anyhow::Result<Loaded> {
         let number = *self.number.get_or_init(|| link.number());
         anyhow::ensure!(number == link.number(), "a scenario is of one number");
@@ -214,8 +217,8 @@ impl Scenario {
         loaded
     }
 
-    /// How many plugins were created and are not gone, as the journal says it. The author's `Drop`s run
-    /// on threads of their own, and heph waits for none.
+    /// How many plugins were created and are not gone, by the journal. The `Drop`s of a plugin's own
+    /// types run on their own threads, and heph does not wait for them.
     fn alive(&self) -> anyhow::Result<usize> {
         let sent = self.sent_since(Here(0))?;
         let of = |at: &str| {
@@ -229,10 +232,11 @@ impl Scenario {
         self.record.got(what, result);
     }
 
-    /// Makes `call` of this scenario in a process of its own, since it may end
-    /// heph: the scenario again, where [`apart`] has the call and which
-    /// [`tell`]s what heph got. Records that, or what ended the process, and
-    /// whether heph's side of the call panicked.
+    /// Makes `call` of this scenario in its own process, because the call may end
+    /// heph. The process plays the same scenario: there, [`apart`] returns the
+    /// call, and [`tell`] reports what heph got. This records that result, or the
+    /// signal that ended the process, and whether heph's side of the call
+    /// panicked.
     pub async fn apart(&self, link: &dyn Link, call: &str) -> anyhow::Result<()> {
         let home = self.path(&format!("{call} apart"));
         std::fs::create_dir(&home).context("the process's directory")?;
@@ -259,7 +263,8 @@ impl Scenario {
         Ok(())
     }
 
-    /// Hands the plugin `object`, which nothing may hold once it is closed.
+    /// Notes that the plugin is given `object`. [`Self::check`] fails if anything
+    /// still holds it once the plugin is closed.
     pub fn lend<T: ?Sized + Send + Sync + 'static>(&mut self, what: &str, object: &Arc<T>) {
         let weak = Arc::downgrade(object);
         let held = Box::new(move || weak.strong_count() > 0);
@@ -275,7 +280,7 @@ impl Scenario {
     /// The journal from `here` on.
     fn sent_since(&self, Here(from): Here) -> anyhow::Result<Vec<Json>> {
         let journal = std::fs::read_to_string(self.path("journal")).unwrap_or_default();
-        // The plugin writes a line in one call, but this can read half of one.
+        // The plugin writes a line in one call, but this can read half a line.
         journal
             .get(from..)
             .context("the journal is shorter than it was")?
@@ -323,14 +328,14 @@ impl Scenario {
     }
 
     /// Waits until the plugin has written the line that waited for the open
-    /// `gate`, which heph has by then if it hears it at all.
+    /// `gate`. If heph receives that line at all, it has it by then.
     pub async fn written(&self, gate: &str) -> anyhow::Result<()> {
         let written = plugin_test_fixture::script::written(&self.path("root").join(gate));
         let missing = format!("the plugin never writes its line after {gate:?}");
         self.until(&missing, || Ok(written.exists())).await
     }
 
-    /// Closes a `gate` for the calls to come.
+    /// Closes a `gate` for later calls.
     pub fn shut(&self, gate: &str) -> anyhow::Result<()> {
         match std::fs::remove_file(self.path("root").join(gate)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).context("shutting a gate"),
@@ -339,8 +344,9 @@ impl Scenario {
     }
 
     /// Plays `round` once for each of `rounds`, which differ only in when
-    /// things happen. Fails unless each leaves the lines the first one did, and
-    /// records those once. A round ends with every call it made.
+    /// things happen. Fails unless each round leaves the same lines as the first
+    /// one, and records those lines once. Every call that a round makes must end
+    /// before the round does.
     pub async fn rounds<R: Copy + std::fmt::Debug>(
         &mut self,
         rounds: &[R],
@@ -371,9 +377,10 @@ impl Scenario {
         Ok(())
     }
 
-    /// The plugin says `line` in its journal or does not, as a race inside the
-    /// interface has it. The recording says that it may, once, and leaves the
-    /// line itself out.
+    /// Allows `line` in the plugin's journal, but does not require it: a race
+    /// inside the interface decides whether the plugin writes it. The recording
+    /// says once that the plugin may write the line, and leaves the line itself
+    /// out.
     pub fn may_say(&mut self, line: Json) {
         if !self.raced.contains(&line) {
             self.record.push(json!({"plugin_may_say": line}));
@@ -382,7 +389,7 @@ impl Scenario {
     }
 
     /// The whole journal, without the rounds that repeat another, and without
-    /// the lines only a race decides on.
+    /// the lines of [`Self::may_say`].
     fn sent(&self) -> anyhow::Result<Vec<Json>> {
         let mut sent = Vec::new();
         let mut from = Here(0);
@@ -412,15 +419,15 @@ impl Scenario {
         Ok(())
     }
 
-    /// Fails with `what` once it has waited since `waited` for [`PATIENCE`].
+    /// Fails with `what` if `waited` is [`PATIENCE`] or more ago.
     fn patient(&self, waited: Instant, what: &str) -> anyhow::Result<()> {
         anyhow::ensure!(waited.elapsed() < PATIENCE, "{}: {what}", self.name);
         Ok(())
     }
 
-    /// Closes the plugin and holds both sides against the scenario's [`Recordings`]
-    /// at this number. The scenario's directory reads `<dir>`.
-    /// Fails if either side still holds an object of the other's. `loaded` is
+    /// Closes the plugin and compares both sides with the scenario's [`Recordings`]
+    /// at this number. The path of the scenario's directory is written as `<dir>`.
+    /// Fails if either side still holds an object of the other side. `loaded` is
     /// what holds the plugin: a [`Loaded`], or an engine that was given one.
     pub async fn check<T>(mut self, loaded: T) -> anyhow::Result<()> {
         drop((loaded, self.assets.take()));

@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-/// What cargo built of `package`'s example `name`, a library, beside the test that asks.
+/// The library that cargo built from `package`'s example `name`, beside the test that asks.
 ///
-/// An error if there is none, and if a file that it was built from has changed since: with a test's
-/// name, `--test` or another package, cargo leaves the library that was there, and the test would be
-/// of the plugin as it was.
+/// It is an error if there is none, or if a file that it was built from has changed since. When cargo
+/// is given a test's name, `--test` or another package, it does not rebuild the library, and the test
+/// would run an outdated plugin.
 pub fn example(package: &str, name: &'static str) -> anyhow::Result<PathBuf> {
     use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
     static CHANGED: Mutex<BTreeMap<PathBuf, Option<PathBuf>>> = Mutex::new(BTreeMap::new());
@@ -20,7 +20,7 @@ pub fn example(package: &str, name: &'static str) -> anyhow::Result<PathBuf> {
     let mut found = exe.ancestors().map(|dir| dir.join(&file));
     let library = found.find(|library| library.exists());
     let library = library.with_context(|| format!("there is no {file}: {run}"))?;
-    // Once a process: some tests ask often.
+    // Checked once per process, because some tests ask often.
     let mut all = CHANGED.lock().unwrap_or_else(PoisonError::into_inner);
     let changed = match all.get(&library) {
         Some(changed) => changed.clone(),
@@ -36,8 +36,8 @@ pub fn example(package: &str, name: &'static str) -> anyhow::Result<PathBuf> {
     Ok(library)
 }
 
-/// A file that `library` was built from and that is newer, or is no more. Cargo has the list beside
-/// it, with the files of every crate of the workspace that is in it.
+/// A file that `library` was built from and that is newer than it, or that is gone. Cargo writes the
+/// list of these files beside the library, for every crate of the workspace that is in it.
 fn changed_since(library: &Path) -> anyhow::Result<Option<PathBuf>> {
     let list = library.with_extension("d");
     let list = std::fs::read_to_string(&list).with_context(|| list.display().to_string())?;

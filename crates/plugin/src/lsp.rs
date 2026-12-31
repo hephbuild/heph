@@ -79,11 +79,11 @@ pub trait LspEngine: Send + Sync {
             .map(|name| ListedTarget { name, meta: None })
             .collect())
     }
-    /// The targets attached to one file: `heph inspect file`'s resolver
-    /// (I8), so a lens and the CLI cannot disagree on the same bytes. Blocks
-    /// like [`Self::list_targets`], and can take as long as a cold listing
-    /// of the file's directory and every ancestor: the LSP calls it off its
-    /// loop.
+    /// The targets attached to one file. `heph inspect file` uses the same
+    /// resolver, so a lens and the CLI cannot disagree on the same bytes.
+    /// Blocks like [`Self::list_targets`], and can take as long as a cold
+    /// listing of the file's directory and every ancestor: the LSP calls it
+    /// off its loop.
     ///
     /// The default resolves nothing.
     fn file_targets(&self, query: FileTargetsQuery) -> Result<FileTargetsAnswer, FileTargetsError> {
@@ -118,7 +118,7 @@ pub trait LspEngine: Send + Sync {
 pub struct ListedTarget {
     pub name: String,
     /// `None` when the target declares no `doc`, `params`, `attach` or
-    /// `debug`.
+    /// `endpoints`.
     pub meta: Option<Arc<TargetMeta>>,
 }
 
@@ -129,7 +129,8 @@ pub struct FileTargetsQuery {
     pub file: String,
     /// The unsaved buffer, read instead of the file on disk.
     pub text: Option<Arc<[u8]>>,
-    /// 1-based: keep the rows this line selects (display only, I9).
+    /// 1-based: keep only the rows this line selects. It decides what is
+    /// shown, never what a row runs.
     pub line: Option<u32>,
     /// Say why each target did or did not attach.
     pub explain: bool,
@@ -167,8 +168,8 @@ impl std::fmt::Display for FileTargetsError {
 impl std::error::Error for FileTargetsError {}
 
 /// One row as `heph inspect file --json`, `heph/fileTargets` and a lens's
-/// `heph.run` argument carry it: the one rendering, so the three cannot
-/// differ (I8). Lines are 1-based; an optional field is always present, as
+/// `heph.run` argument carry it. All three use this one rendering, so they
+/// cannot differ. Lines are 1-based; an optional field is always present, as
 /// `null` when unset. Add fields; never change one (`inspect file`'s field
 /// snapshot pins them).
 #[derive(Debug, Clone, Serialize, output_derive::Shape)]
@@ -184,14 +185,14 @@ pub struct RowView {
     /// included.
     doc: Option<String>,
     /// Where in the file the row sits. Display only: the address alone
-    /// decides what runs (I9).
+    /// decides what runs.
     at: RowAt,
     /// The command to run, ready to exec: `argv[0]` is the heph that answered.
     argv: Vec<String>,
     /// The directory to run it in: the workspace root.
     cwd: String,
     /// Whether the target is an entrypoint: it runs in the caller's
-    /// environment, so its pass is not what CI runs (E3).
+    /// environment, so a pass here does not mean a pass in CI.
     entrypoint: bool,
     /// Whether a run can be a cache hit; `argv` carries `--force` when it can.
     cached: bool,
@@ -221,7 +222,7 @@ pub struct RowAt {
     symbol: Option<String>,
 }
 
-/// Where a row sits: closed set, additive only.
+/// Where a row sits. Variants may be added, never changed or removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, output_derive::Shape)]
 #[serde(rename_all = "snake_case")]
 pub enum AtKind {
@@ -236,7 +237,7 @@ pub enum AtKind {
 pub struct EndpointView {
     /// What `--endpoint <name>=<port>` and `${endpoint:<name>}` name.
     pub name: String,
-    /// Opaque to heph (EP3): the client maps it to an attach configuration.
+    /// Opaque to heph: the client maps it to an attach configuration.
     pub protocol: String,
     /// The port a run binds when the client names none; a client picks its
     /// own with `--endpoint <name>=<port>`.

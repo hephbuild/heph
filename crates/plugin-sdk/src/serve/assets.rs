@@ -1,4 +1,4 @@
-//! The files that a plugin's own manifest lists, as heph hands them over.
+//! The assets that a plugin's own manifest lists, which heph gives to the plugin.
 
 use super::connection::Connection;
 use crate::files::PluginTree;
@@ -14,9 +14,9 @@ use plugin_abi::session::cancel::Reason;
 use std::pin::pin;
 use std::sync::Arc;
 
-/// Reads the plugin's own assets, for a component to keep.
+/// Reads the plugin's own assets. A component can keep this and use it later.
 ///
-/// What the plugin then owes heph's cache is in [`crate::files`].
+/// [`crate::files`] says what the plugin must do for heph's cache when it uses an asset.
 #[derive(Clone)]
 pub struct Assets(pub(super) Arc<Connection>);
 
@@ -27,20 +27,21 @@ impl std::fmt::Debug for Assets {
 }
 
 impl Assets {
-    /// The asset `name`, as the manifest names it. heph fetches it first if nobody has yet, once for
-    /// all who ask at the same time, and checks it. A fetch that failed is tried again by the next call.
+    /// The asset that the manifest calls `name`. If heph does not have it yet, heph fetches it and
+    /// checks it. Calls at the same time share one fetch. After a fetch that failed, the next call
+    /// tries again.
     ///
-    /// It needs no runtime, so it can be waited for while the plugin is built too, with
+    /// The future needs no runtime. The function that builds the plugin can therefore wait for it with
     /// `futures::executor::block_on`.
     ///
-    /// Dropping this ends the wait, and the fetch if nobody else waits for it.
+    /// Dropping the future ends the wait. It also ends the fetch, if no other call waits for it.
     pub async fn asset(&self, name: &str) -> anyhow::Result<PluginTree> {
         let answer = self.ask(name)?.await?;
         tree(name, answer)
     }
 
-    /// [`asset`](Self::asset), until `ctoken` wants it to stop: it then fails with a
-    /// [`CancelledError`], and heph no longer works on it.
+    /// As [`asset`](Self::asset), but it stops when `ctoken` is cancelled. It then fails with a
+    /// [`CancelledError`], and heph has stopped work on the call.
     pub async fn asset_cancellable(
         &self,
         name: &str,
@@ -58,7 +59,7 @@ impl Assets {
             true => Reason::Timeout,
             false => Reason::Request,
         });
-        // Whatever it is, nobody wants it any more. It comes once heph has let go of the call.
+        // The answer arrives when heph has ended the call. Wait for that, and ignore what it says.
         drop(pending.await);
         Err(CancelledError.into())
     }

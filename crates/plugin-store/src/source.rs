@@ -8,15 +8,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 
-/// Where an asset variant's bytes are fetched from. The store verifies and
-/// caps what is written; a source only streams.
+/// Where an asset variant's bytes are fetched from. A source only streams the
+/// bytes. The store verifies them and limits their size.
 pub trait Source: Send + Sync {
-    /// What errors name the asset by: a url with any credentials redacted.
+    /// The name of the asset in errors: a url with any credentials redacted.
     fn describe(&self) -> String;
 
-    /// Stream the bytes into `out`. `cancelled` may be polled; `out` also
-    /// fails its writes once it is set, or once the cap is passed, and the
-    /// source returns that error rather than carrying on.
+    /// Streams the bytes into `out`. A source may poll `cancelled`. A write to
+    /// `out` fails once `cancelled` is set, or once the size limit is passed.
+    /// The source must then stop and return that error.
     fn fetch(
         &self,
         out: &mut (dyn Write + Send),
@@ -24,16 +24,16 @@ pub trait Source: Send + Sync {
     ) -> anyhow::Result<()>;
 }
 
-/// The wait before each retry of a download that failed transiently before
-/// any byte arrived (see [`hfetch::is_transient`]): four attempts over about
-/// 7s, enough to ride out a short burst of 5xx from a release host.
+/// The wait before each retry of a download that had a transient failure (see
+/// [`hfetch::is_transient`]) before any byte arrived. This gives four attempts
+/// over about 7s, enough for a short burst of 5xx from a release host.
 pub const DOWNLOAD_BACKOFF: &[Duration] = &[
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(4),
 ];
 
-/// Told how one [`download`] goes, on the thread that runs it.
+/// Gets the progress of one [`download`], on the thread that runs it.
 pub trait Watch: Sync {
     /// A try starts: nothing has arrived, and no size is known.
     fn trying(&self);
@@ -63,15 +63,15 @@ impl Watch for hfetch::progress::Download<'_> {
     }
 }
 
-/// GETs `url` into `out`: the one way heph downloads a plugin's files, at
-/// start-up and on demand. Through [`hfetch::Fetcher`]: connect and read
-/// bounds, no total one, on a runtime of its own, so it runs on a thread that
-/// has none.
+/// GETs `url` into `out`. heph downloads all files of plugins with this, at
+/// start-up and on demand. It uses [`hfetch::Fetcher`], which limits the connect
+/// and read times but not the total time. The fetcher has its own runtime, so
+/// call this on a thread that has none.
 ///
 /// A transient failure before any byte was written is retried after each wait
-/// in `backoff`; once bytes are in `out`, a failure is final (the store starts
-/// the next attempt over). `cancelled` ends a wait at once, and a transfer
-/// through `out`, whose next write fails.
+/// in `backoff`. Once bytes are in `out`, a failure is final, and the store
+/// starts its next attempt from the beginning. `cancelled` ends a wait within
+/// 50ms. It ends a transfer through `out`, whose next write fails.
 pub fn download(
     url: &str,
     backoff: &[Duration],
@@ -124,8 +124,8 @@ fn wait_unless(wait: Duration, cancelled: &(dyn Fn() -> bool + Sync)) -> anyhow:
     }
 }
 
-/// Tells `watch` what reaches the store's writer, and whether anything has:
-/// a retry is only tried while nothing did.
+/// Tells `watch` how many bytes reach the store's writer, and records whether
+/// any did. A download is retried only while none did.
 struct Watched<'a> {
     inner: &'a mut (dyn Write + Send),
     watch: &'a dyn Watch,
@@ -145,8 +145,8 @@ impl Write for Watched<'_> {
     }
 }
 
-/// A variant whose bytes are a file on this machine: a `file://` mirror, or
-/// a test's fixture. Verified and decoded as any download is.
+/// A source that reads a file on this machine: a `file://` mirror, or the
+/// fixture of a test. The store verifies and decodes it like any download.
 #[derive(Clone, Debug)]
 pub struct FileSource {
     path: PathBuf,
@@ -175,8 +175,8 @@ impl Source for FileSource {
     }
 }
 
-/// How many downloads may run at once across the whole process, start-up
-/// and lazy fetches together (D28).
+/// How many downloads may run at once in the whole process. Start-up fetches
+/// and lazy fetches count together.
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 8;
 
 /// A counting gate on downloads. [`DownloadGate::global`] is the one every
@@ -211,8 +211,8 @@ impl DownloadGate {
         self.capacity
     }
 
-    /// Wait for a slot, giving up with [`hplugin::error::CancelledError`] once
-    /// `cancelled` is set. The slot is freed when the permit drops.
+    /// Waits for a slot. Fails with [`hplugin::error::CancelledError`] once
+    /// `cancelled` is set. The slot is free again when the permit is dropped.
     pub(crate) fn acquire(
         &self,
         cancelled: &dyn Fn() -> bool,

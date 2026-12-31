@@ -1,5 +1,5 @@
-//! All ops of the protocol, by the list that the generator writes: a new op that no scenario uses is
-//! red here.
+//! Checks that the scenarios use every op of the protocol, by the list that the generator writes. A new
+//! op that no scenario uses fails the test here.
 
 use crate::all_over;
 use crate::link::Protocol;
@@ -13,25 +13,27 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use tokio::runtime::Runtime;
 
-/// What heph has no use for yet, so that only a test can send it: its log filter never changes once a
-/// plugin is loaded. `a_plugin_goes_by_the_newest_log_filter` of `plugin-runtime` sends it to a library.
+/// The ops that heph never sends, so only a test can send them. heph's log filter never changes once a
+/// plugin is loaded. `a_plugin_goes_by_the_newest_log_filter` of `plugin-runtime` sends this op to a
+/// library.
 const UNSENT: [&str; 1] = ["plugin.set_log_filter"];
 
-/// Set in a process that a scenario starts for itself: the directory where it leaves the names of the
-/// ops that crossed in it.
+/// An environment variable of a process that a scenario starts for itself. It names the directory where
+/// that process writes the names of the ops that crossed in it.
 const TELLS: &str = "HEPH_FIXTURE_CROSSED";
 
-/// That directory, once the test below runs in this process.
+/// The directory of [`TELLS`], set once [`every_op_is_exercised`] runs in this process.
 static TOLD: OnceLock<PathBuf> = OnceLock::new();
 
-/// `test` is such a process.
+/// Sets [`TELLS`] for `test`, if this process has the directory.
 pub fn is_to_tell(test: &mut tokio::process::Command) {
     if let Some(told) = TOLD.get() {
         test.env(TELLS, told);
     }
 }
 
-/// Leaves them, at the end of a scenario, if this is one.
+/// Writes the names of the ops that crossed in this process, if [`TELLS`] is set. Called at the end of
+/// a scenario.
 pub fn tell() -> anyhow::Result<()> {
     let Some(told) = std::env::var_os(TELLS) else {
         return Ok(());
@@ -39,7 +41,8 @@ pub fn tell() -> anyhow::Result<()> {
     let told = PathBuf::from(told).join(std::process::id().to_string());
     let crossed: Vec<_> = here().collect();
     match std::fs::write(told, crossed.join("\n")) {
-        // The test below has ended, and another one of its process has started this one.
+        // `every_op_is_exercised` has ended and its directory is gone. Another test of the same
+        // process started this one.
         Err(gone) if gone.kind() == ErrorKind::NotFound => Ok(()),
         written => written.context("the ops that crossed"),
     }
@@ -50,7 +53,7 @@ fn here() -> impl Iterator<Item = &'static str> {
     crossed.map(|op| op.name)
 }
 
-/// Each is sent, and its answer read, between heph and a plugin out of a library.
+/// Each op is sent, and its answer is read, between heph and a plugin that is loaded from a library.
 #[test]
 fn every_op_is_exercised() -> anyhow::Result<()> {
     let dir = hcore::fsutil::tempdir().context("a directory")?;

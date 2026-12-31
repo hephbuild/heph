@@ -1,4 +1,4 @@
-//! A hook, as heph asks it.
+//! Serves heph's calls to a hook.
 
 use super::components::Components;
 use super::drops::Held;
@@ -22,7 +22,7 @@ pub(super) fn serve(hook: Arc<dyn Hook>, to: &mut Components<'_>) -> anyhow::Res
     to.add(decl, &hook::ABILITIES, entry.serve(to.features()))
 }
 
-/// A hook, served. heph waits for each reply before the next call, and makes none after a panic.
+/// heph waits for each reply before it makes the next call, and makes no call after a panic.
 struct Served {
     hook: Held<Arc<dyn Hook>>,
     of: Component,
@@ -68,7 +68,7 @@ mod tests {
 
     #[test]
     fn too_many_events_at_once_are_refused() {
-        // None of them says what it is, so none is left.
+        // An event without a kind is left out, so the result is empty.
         let told = |count| {
             heard(pb::EventsRequest {
                 events: vec![pb::BuildEvent::default(); count],

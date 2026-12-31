@@ -19,8 +19,8 @@ impl fmt::Display for TargetNotFoundError {
 impl std::error::Error for TargetNotFoundError {}
 
 /// A target names a driver no plugin registered. Typed so a diagnostic can
-/// point at the target's `driver` option ([`DriverNotFound::FIELD`]), with
-/// the registered drivers nearest the name (D4) and, for a name that is a
+/// point at the target's `driver` option ([`DriverNotFound::FIELD`]). It
+/// carries the registered drivers nearest the name and, for a name that is a
 /// plugin's, that plugin's drivers.
 #[derive(Debug, Clone)]
 pub struct DriverNotFound {
@@ -128,10 +128,10 @@ impl fmt::Display for DriverNotFound {
 
 impl std::error::Error for DriverNotFound {}
 
-/// Returned the instant a request's cancellation token is observed set, so a
-/// cancelled build stops resolving and executing new targets immediately
-/// rather than draining the entire matched set. Callers match on this to
-/// suppress it from the "N targets failed" tally.
+/// Returned as soon as a request's cancellation token is seen set, so that a
+/// cancelled build stops resolving and executing new targets at once. Without
+/// it, the build would go through the whole matched set. Callers match on this
+/// to leave it out of the "N targets failed" count.
 #[derive(Debug, Clone)]
 pub struct CancelledError;
 
@@ -143,15 +143,17 @@ impl fmt::Display for CancelledError {
 
 impl std::error::Error for CancelledError {}
 
-/// Whether `e` is a cancel: every failure it carries is a `CancelledError`
-/// (U39). A `CancelledError` anywhere on its chain counts, a
-/// `.context(CancelledError)` over a stopped run's own error included, and
-/// so does an aggregate whose members all are; an aggregate holding a cancel
-/// beside a genuine failure (a sibling `--fail-fast` stopped) is not. The one
-/// rule for the recorded fate, the exit code and every walk that stops on a
-/// cancel ([`hcore::hmemoizer::only`]). A surfaced [`TargetFailure`] whose
-/// record says it was a stop is one too: the failure it stands for is no
-/// longer on the chain (D7b), only its record's facts.
+/// Whether `e` is a cancel: every failure it carries is a `CancelledError`.
+///
+/// - A `CancelledError` anywhere on its chain counts, also a
+///   `.context(CancelledError)` over a stopped run's own error.
+/// - An aggregate counts if all its members do. One that holds a cancel beside
+///   a real failure (a sibling that `--fail-fast` stopped) does not.
+/// - A surfaced [`TargetFailure`] counts if its record says it was a stop. The
+///   chain does not hold the failure it stands for, only its record's facts.
+///
+/// The recorded fate, the exit code and every walk that stops on a cancel use
+/// this one rule ([`hcore::hmemoizer::only`]).
 pub fn is_cancelled(e: &anyhow::Error) -> bool {
     hcore::hmemoizer::only::<CancelledError>(e)
         || hcore::hmemoizer::downcast_chain_ref::<TargetFailure>(e)
@@ -162,10 +164,9 @@ pub fn is_cancelled(e: &anyhow::Error) -> bool {
 ///
 /// Hash-only requests exist to re-read the tree from inside an in-flight
 /// resolution (the in_place write-back guard and the fixpoint recompute). They
-/// are forbidden from taking the exclusive per-addr result lock, because the
-/// request they are nested inside is already holding riding **read** guards that
-/// it will not release until the nested call returns — so a write acquire is a
-/// self-deadlock, not contention.
+/// must not take the exclusive per-addr result lock. The request they are
+/// nested inside holds **read** guards that it releases only when the nested
+/// call returns, so a write acquire would deadlock with itself.
 ///
 /// So a cache miss under such a request answers "unknown" instead of building.
 /// Callers decide what that means: the fixpoint recompute skips (it is an
@@ -191,13 +192,14 @@ impl std::error::Error for HashUnknownError {}
 /// nothing in the request was holding it.
 ///
 /// A request keeps a revision's read lock only while artifacts of it are alive.
-/// Between two uses the read can lapse, and another `heph` may then `clean` the
-/// revision or `--force` a rebuild of it. When the request needs the revision
-/// again it re-acquires the read and checks the on-disk manifest still carries
-/// the hashouts it already handed out (and that dependents may already have
-/// folded into their own keys). If it does not, handing the memoized artifacts
-/// out would mean dangling blobs or bytes that disagree with those hashouts, so
-/// the resolution fails with this instead. Re-running resolves afresh.
+/// Between two uses the lock can be free, and another `heph` may then `clean`
+/// the revision or `--force` a rebuild of it. When the request needs the
+/// revision again, it takes the read lock again and checks the on-disk
+/// manifest. The manifest must still carry the hashouts the request already
+/// handed out, which dependents may have folded into their own keys. If it does
+/// not, the memoized artifacts may name deleted blobs, or bytes that disagree
+/// with those hashouts, so the resolution fails with this error. A re-run
+/// resolves again from the start.
 #[derive(Debug, Clone)]
 pub struct RevisionChangedError {
     pub addr: Addr,
@@ -224,10 +226,9 @@ impl fmt::Display for RevisionChangedError {
 
 impl std::error::Error for RevisionChangedError {}
 
-/// A family requested without a value for each of its required params (I2):
-/// it has no def, so nothing of it resolves, builds or runs. Raised by the
-/// engine for `get_def`, and so for `result`, `invoke`, a dep and
-/// `${src://…}`.
+/// A family requested without a value for each of its required params. It has
+/// no def, so nothing of it resolves, builds or runs. The engine raises this
+/// for `get_def`, and so for `result`, `invoke`, a dep and `${src://…}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FamilyUnbound {
     /// The address as requested.
@@ -247,7 +248,7 @@ pub struct FamilyUnbound {
 /// How a [`FamilyUnbound`] hint tells its reader to bind a param.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindForm {
-    /// In the address, `//p:fam@test=<value>`: what any reader can use — a
+    /// In the address, `//p:fam@test=<value>`. Any reader can use it: a
     /// dependent's `deps`, `heph inspect`, a `--json` consumer.
     Address,
     /// With `heph run --param test=<value> //p:fam`: for the address a
@@ -326,9 +327,10 @@ impl std::error::Error for FamilyUnbound {}
 
 /// A driver's schema declares an option named like a target's metadata
 /// ([`META_KEYS`](crate::provider::META_KEYS): `doc`, `params`, `attach`,
-/// `debug`). A provider carries those beside the spec and never hands them to
-/// a driver (I1), so the option could never be set: the engine refuses the
-/// driver when its plugin registers, rather than drop the value silently.
+/// `endpoints`). A provider carries those beside the spec and never hands them
+/// to a driver, so the option could never be set. The engine refuses the driver
+/// when its plugin registers, because the value would otherwise be dropped
+/// silently.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReservedDriverOption {
     /// The driver's full name (`<plugin>` or `<plugin>.<local>`).
@@ -355,24 +357,24 @@ impl std::error::Error for ReservedDriverOption {}
 /// How many group members the `--shell` diagnostic lists before eliding.
 const SHELL_MEMBERS_SHOWN: usize = 5;
 
-/// `--shell` was refused: the request does not resolve to a single executing
-/// target (a multi-target selection, or a transparent group that is not an
-/// alias for one target — including a group named directly by
-/// `--shell=ADDR`, which never executes and so has no sandbox to enter), or
-/// it does, but there is no terminal to hand it to.
+/// `--shell` was refused, for one of two reasons:
 ///
-/// A property of the *request*, not a failure of any target: nothing ran, and
-/// nothing was going to. So `classify_failure` propagates it unchanged rather
-/// than recording it against whichever frame happened to raise it — a nested
-/// group would otherwise render the same user error as a failed-target box for
-/// a group that never executed.
+/// - The request does not resolve to a single executing target. It selects
+///   several, or it is a transparent group that is not an alias for one target.
+///   A group named directly by `--shell=ADDR` is refused too: it never
+///   executes, so it has no sandbox to enter.
+/// - It does, but there is no terminal to give to the target.
 ///
-/// The fields stay structured so a caller can render or serialize them; the
-/// `Display` is the human-facing form and always names the next command to run,
-/// so the message is recoverable on its own by a human or an agent. The action
-/// it names is `--shell=<addr>`, which is the form that actually resolves the
-/// ambiguity being reported: it keeps the run the user asked for and only says
-/// which of its targets gets the terminal.
+/// This is a property of the *request*, not a failure of any target: nothing
+/// ran. So `classify_failure` passes it on unchanged and does not record it
+/// against the frame that raised it. Otherwise a nested group would show this
+/// user error as the failed-target box of a group that never executed.
+///
+/// The fields stay structured so a caller can render or serialize them. The
+/// `Display` is for people and always names the next command to run, so a human
+/// or an agent can continue from the message alone. That command uses
+/// `--shell=<addr>`, which keeps the run the user asked for and only says which
+/// of its targets gets the terminal.
 #[derive(Debug, Clone)]
 pub enum ShellNeedsSingleTarget {
     /// A query or label/package matcher that selects more than one target.
@@ -387,9 +389,9 @@ pub enum ShellNeedsSingleTarget {
         /// The group's distinct members, in declaration order.
         members: Vec<Addr>,
     },
-    /// `addr` is a single target — the shape is fine — but this run has
-    /// nothing to attach a shell to: no tty (CI, a redirected stdin/stdout),
-    /// or a client that never offered one.
+    /// `addr` is a single target, but this run has nothing to attach a shell
+    /// to: no tty (CI, a redirected stdin/stdout), or a client that never
+    /// offered one.
     NotInteractive { addr: Addr },
 }
 
@@ -411,9 +413,9 @@ impl fmt::Display for ShellNeedsSingleTarget {
                     if n == 1 { "" } else { "s" }
                 )?;
                 let Some(first) = members.first() else {
-                    // No member to name, so the action has to be discovery. Every
-                    // `try:` line in this error is runnable verbatim — a template
-                    // there is a command an agent will execute for real.
+                    // There is no member to name, so the command lists targets.
+                    // Every `try:` line in this error must run as written: an
+                    // agent will execute it, even if it is only a template.
                     return write!(
                         f,
                         "\n  the group is empty — there is nothing to shell into\
@@ -459,8 +461,8 @@ impl std::error::Error for ShellNeedsSingleTarget {}
 /// `path` follows the dependency edges and ends on the member it starts
 /// from: `[w, x, y, z, w]`, or `[a, a]` for a target that depends on itself.
 /// A path of one member, [`CycleError::through`], is a cycle known only to
-/// pass through that member, the rest not known: a plugin's `get` whose cycle
-/// crossed the seam naming no path, for one.
+/// pass through that member. One example is a cycle in a plugin's `get` that
+/// crossed the plugin boundary without its path.
 #[derive(Debug, Clone)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct CycleError {
@@ -501,11 +503,11 @@ impl std::error::Error for CycleError {}
 /// Lives next to the error walker, which visits its members.
 pub use hcore::hmemoizer::MultiError;
 
-/// Lightweight propagation marker meaning "I failed only because a dependency
-/// failed." Propagates UP the graph and is **never** rendered. It NEVER wraps a
-/// cause — collateral hops replace their incoming error with a fresh
-/// `UpstreamFailed`, keeping chain depth O(1) on any graph. `root` identifies the
-/// culprit whose `TargetFailure` is recorded in the registry.
+/// A small marker that means "I failed only because a dependency failed". It
+/// goes up the graph and is **never** rendered. It never wraps a cause: each
+/// target on the way up replaces the error it gets with a new `UpstreamFailed`,
+/// so the chain depth stays O(1) on any graph. `root` is the culprit whose
+/// `TargetFailure` is recorded in the registry.
 #[derive(Debug, Clone)]
 pub struct UpstreamFailed {
     pub root: Culprit,
@@ -569,18 +571,18 @@ impl fmt::Display for Culprit {
 /// Context: `declarer` was resolving `input`'s def, named by its option
 /// `origin_id` (deps, tools, a runner, a group member, …), and the def failed.
 ///
-/// A context, holding no error: `downcast_chain_ref` looks through contexts
+/// A context that holds no error. `downcast_chain_ref` looks through contexts
 /// and the memoizer's shared wrapper, never into a struct's field, so a
 /// `source` field would hide a `CancelledError` or `CycleError` beneath it.
 /// The failure classifier blames the innermost such frame's `input` (or a
 /// deeper `get spec:`/`get_def:` [`StageFrame`]'s address), never the
 /// declarer.
 ///
-/// Data riding the chain, not text: its `Display` is empty, as
-/// [`FileEvalFailed`]'s is. `origin_id` is the input's, the declarer's
-/// driver's own value, never shown to a user, and the edge it records is the
-/// failure's path (`reached by:`), which the record carries typed. The
-/// classifier reads the fields.
+/// It is data on the chain, not text: its `Display` is empty, as
+/// [`FileEvalFailed`]'s is, and the classifier reads the fields. `origin_id`
+/// is a value of the declarer's driver and is never shown to a user. The edge
+/// it records is part of the failure's path (`reached by:`), which the record
+/// carries typed.
 ///
 /// [`StageFrame`]: crate::diagnostic::StageFrame
 #[derive(Debug, Clone)]
@@ -602,11 +604,11 @@ impl std::error::Error for InputDefFailed {}
 /// `option`, when that is known), and no provider defines a target `dep`
 /// (every one was asked). The declarer is the culprit.
 ///
-/// Raised at a site that resolves a declared ref only when the not-found
-/// names that very ref (output group aside): a not-found for a deeper
+/// A site that resolves a declared ref raises this only when the not-found
+/// names that ref (its output group is ignored). A not-found for a deeper
 /// address passes through and is blamed where *that* ref is declared. The
-/// `TargetNotFoundError` stays underneath, downcastable; its words are this
-/// frame's, so a rendered message leaves that frame out
+/// `TargetNotFoundError` stays underneath and can be downcast. This frame
+/// already says its words, so a rendered message leaves it out
 /// ([`MissingDep::says`]).
 #[derive(Debug, Clone)]
 pub struct MissingDep {
@@ -615,7 +617,7 @@ pub struct MissingDep {
     /// The declaring call's option, as its author spells it (`deps`,
     /// `tools`, `${read://}`, `transitive.deps`, …). `None` when the
     /// input's builder did not say: the message then names no option. An
-    /// input's origin id is internal correlation and is never shown here.
+    /// input's origin id is internal and is never shown here.
     pub option: Option<&'static str>,
     /// Where the declarer declares it: its [`SpecSource`]'s call, or finer
     /// when its provider can locate the declaration's field. `None` when the
@@ -643,9 +645,8 @@ impl fmt::Display for MissingDep {
         if let Some(at) = &self.at {
             return write!(f, "at {at})");
         }
-        // Without a source, the package is the closest the message can
-        // point to: whatever source its provider declared it from is that
-        // package's.
+        // Without a source, the package is the closest the message can point
+        // to: the source its provider declared it from belongs to that package.
         f.write_str("in ")?;
         let pkg = self.declarer.package.as_str();
         if pkg.is_empty() {
@@ -669,9 +670,9 @@ impl MissingDep {
     }
 
     /// Whether `f`, a frame of `e`, is the not-found a [`MissingDep`] on
-    /// `e` already says: a [`TargetNotFoundError`] of that very `dep`. A
-    /// renderer leaves such a frame out, by its type; it stays on the
-    /// chain, downcastable. A not-found of any other address is its own.
+    /// `e` already says: a [`TargetNotFoundError`] of that same `dep`. A
+    /// renderer leaves such a frame out, by its type; it stays on the chain
+    /// and can be downcast. A not-found of any other address is shown.
     ///
     /// The frames are `e`'s as [`hcore::hmemoizer::frames`] walks them (an
     /// aggregate's members are not entered), and a not-found holds no
@@ -717,15 +718,13 @@ impl MissingDep {
 /// buildfile provider's `d/BUILD`). `file` is workspace-relative, as the
 /// provider reported it.
 ///
-/// Data riding the chain, not text: its `Display` is empty, so the message
+/// It is data on the chain, not text: its `Display` is empty, so the message
 /// reads as the file's own [`Diagnostic`](crate::diagnostic::Diagnostic)
 /// does (which already names the file, workspace-relative).
 ///
-/// The provider attaches it once, for the file that is itself broken: a
-/// file that failed only through another (one it loads, say) adds none of
-/// its own, so the one
-/// `FileEvalFailed` on a chain is the innermost: the file that is actually
-/// broken.
+/// The provider attaches it once, for the file that is itself broken. A file
+/// that failed only through another (one it loads, for example) adds none of
+/// its own.
 #[derive(Debug, Clone)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct FileEvalFailed {
@@ -747,18 +746,18 @@ impl fmt::Display for FileEvalFailed {
 impl std::error::Error for FileEvalFailed {}
 
 /// A target's own process exited non-zero. Carries the exit status only: the
-/// process's log rides the same error as a [`FailureArtifacts`] context (see
+/// process's log is on the same error, as a [`FailureArtifacts`] context (see
 /// [`ProcessFailed::from_output`] and [`with_failure_artifacts`]), which the
 /// diagnostic reads the last N lines of on demand. Surfaced as the `source` of
 /// a [`TargetFailure`].
 ///
 /// `status` is the human text (std's `ExitStatus` display, which is not a
-/// contract and must never be parsed); `exit` is the same status as data, for
+/// contract and must never be parsed). `exit` is the same status as data, for
 /// a caller that reads it (an entrypoint's code or signal, which heph prints
-/// and which `--json` carries), and what the message is worded from. `None`
-/// when the driver did not report one — every driver before the field
-/// existed, and a failure that is not a child's exit — and then the message
-/// says `status`.
+/// and which `--json` carries), and the message is worded from it. It is
+/// `None` when the driver did not report one: the driver is older than the
+/// field, or the failure is not a child's exit. The message then says
+/// `status`.
 ///
 /// `#[non_exhaustive]` in a plugin author's build: built with
 /// [`ProcessFailed::new`] there, so a later field is not a source break.
@@ -770,9 +769,9 @@ pub struct ProcessFailed {
 }
 
 /// Said from `exit`, in the words `FailureRecord::process_end` uses
-/// (`exit status 3`, `killed by signal 9 (SIGKILL)`); never `status` after a
-/// `status:` prefix, since std's text already says `exit status: 1`. Without
-/// an `exit`, `status` is the driver's own text and is said once, as it is.
+/// (`exit status 3`, `killed by signal 9 (SIGKILL)`). Without an `exit`,
+/// `status` is the driver's own text and is said as it is. It gets no
+/// `status:` prefix, since std's text already says `exit status: 1`.
 impl fmt::Display for ProcessFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.exit {
@@ -791,20 +790,20 @@ impl std::error::Error for ProcessFailed {}
 
 pub use hcore::process::Exit;
 
-/// A run whose process exited zero, failing in a step past it: collecting
+/// A run whose process exited zero and that failed in a later step: collecting
 /// its declared outputs (one missing, or of the wrong kind). The host's
 /// record reads it as `FailedIn::AfterRun`, as it does a failure while
-/// hashing the artifacts: the process went fine, so a run that streamed its
-/// output still gets its box, and that box says so rather than repeating the
-/// log. Empty `Display`: it marks a chain, it adds no words to it.
+/// hashing the artifacts. The process succeeded, so a run that streamed its
+/// output still gets its box, and that box says so instead of repeating the
+/// log. Its `Display` is empty: it marks a chain and adds no words to it.
 ///
-/// In-process only: it does not cross the plugin seam, where the failure is
-/// a message, so a cdylib driver's collection failure stays `BeforeRun`.
+/// In-process only: it does not cross the plugin boundary, where the failure
+/// is a message, so a cdylib driver's collection failure stays `BeforeRun`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AfterProcess;
 
 impl AfterProcess {
-    /// `e`, marked as failing past a process that went fine.
+    /// `e`, marked as a failure after a process that succeeded.
     pub fn mark(e: anyhow::Error) -> anyhow::Error {
         e.context(Self)
     }
@@ -820,9 +819,9 @@ impl std::error::Error for AfterProcess {}
 
 /// A driver's run failure that says `message` and carries hints, without
 /// raising a [`Diagnostic`](hcore::diagnostic::Diagnostic) of its own: the
-/// record appends the hints, each scrubbed as the record is (I7).
+/// record appends the hints, each scrubbed as the record is.
 ///
-/// In-process only: it does not cross the plugin seam, so only a builtin
+/// In-process only: it does not cross the plugin boundary, so only a builtin
 /// driver's hints reach the record.
 #[derive(Debug, Clone, Default)]
 pub struct RunHints {
@@ -845,7 +844,7 @@ impl fmt::Display for RunHints {
 
 impl std::error::Error for RunHints {}
 
-/// A run failure that crossed the plugin seam with a structured exit status
+/// A run failure that crossed the plugin boundary with a structured exit status
 /// ([`ProcessFailed::exit`] on the plugin's side).
 ///
 /// The wire carries the failure (`RunFailure`) as its rendered message, the
@@ -921,9 +920,9 @@ impl ProcessFailed {
     }
 
     /// [`from_output`](Self::from_output) for a driver that has the run's
-    /// request: under [`RunRequest::log_capture`] the output goes to the run's
-    /// own log — stdout to `req.stdout`, stderr to `req.stderr`, where the
-    /// host scrubs and stores it — and the failure carries no `Log` artifact.
+    /// request. Under [`RunRequest::log_capture`] the output goes to the run's
+    /// own log, stdout to `req.stdout` and stderr to `req.stderr`. The host
+    /// scrubs and stores it there, and the failure carries no `Log` artifact.
     /// Otherwise it is `from_output(log_path, output)`, whose log (a file, or
     /// inline bytes when the file cannot be written) the host scrubs like any
     /// returned `Log` artifact.
@@ -1004,8 +1003,8 @@ pub fn log_file_artifact(path: &std::path::Path) -> Option<OutputArtifact> {
     })))
 }
 
-/// What a failed run left behind for the diagnostic — normally its `Log`
-/// artifact — riding the error as a context.
+/// What a failed run left behind for the diagnostic, normally its `Log`
+/// artifact, attached to the error as a context.
 ///
 /// Data, not a cause: its `Display` is empty, and every renderer of a chain
 /// (`hcore::hmemoizer::write_chain`, the CLI's cause chain) skips an empty
@@ -1036,9 +1035,9 @@ impl std::error::Error for FailureArtifacts {}
 
 /// Attach `artifacts` to `err` as a [`FailureArtifacts`] context.
 ///
-/// Merges with the artifacts already on the chain: one with the same path
-/// (`group` and `name`) as a new one is replaced — the outermost attachment is
-/// authoritative — and the rest are kept after the new ones.
+/// Merges with the artifacts already on the chain. One with the same path
+/// (`group` and `name`) as a new one is replaced: the outermost attachment is
+/// authoritative. The rest are kept after the new ones.
 pub fn with_failure_artifacts(err: anyhow::Error, artifacts: Vec<OutputArtifact>) -> anyhow::Error {
     if artifacts.is_empty() {
         return err;
@@ -1065,20 +1064,20 @@ fn merge_artifacts(
     new
 }
 
-/// The outermost [`FailureArtifacts`] on `err`'s chain, through memoizer
-/// wrappers too — which, by [`with_failure_artifacts`]'s merge, holds them all.
+/// The outermost [`FailureArtifacts`] on `err`'s chain, also behind memoizer
+/// wrappers. It holds them all, because [`with_failure_artifacts`] merges.
 pub fn failure_artifacts(err: &anyhow::Error) -> Option<&FailureArtifacts> {
     hcore::hmemoizer::downcast_chain_ref::<FailureArtifacts>(err)
 }
 
 /// The fixes a failed `in_place` run left behind, for the engine to write back
-/// over the tree while the target still fails — riding the error as a context
-/// beside, never inside, [`FailureArtifacts`].
+/// over the tree while the target still fails. Attached to the error as a
+/// context beside [`FailureArtifacts`], never inside it.
 ///
-/// Its own context rather than another artifact type, so nothing can mistake
-/// a fix for the diagnostics, and neither can reach a cache manifest: what a
-/// failed run produced is never cached. Data, not a cause: its `Display` is
-/// empty, like [`FailureArtifacts`]'s. Attach it with
+/// It is its own context and not another artifact type, so nothing can take a
+/// fix for the diagnostics. Neither can reach a cache manifest: what a failed
+/// run produced is never cached. Data, not a cause: its `Display` is empty,
+/// like [`FailureArtifacts`]'s. Attach it with
 /// [`with_failure_write_back`] and read it with [`failure_write_back`].
 pub struct FailureWriteBack(pub Vec<OutputArtifact>);
 
@@ -1117,8 +1116,8 @@ pub fn with_failure_write_back(
     err.context(FailureWriteBack(merged))
 }
 
-/// The outermost [`FailureWriteBack`] on `err`'s chain, through memoizer
-/// wrappers too — which, by [`with_failure_write_back`]'s merge, holds them all.
+/// The outermost [`FailureWriteBack`] on `err`'s chain, also behind memoizer
+/// wrappers. It holds them all, because [`with_failure_write_back`] merges.
 pub fn failure_write_back(err: &anyhow::Error) -> Option<&FailureWriteBack> {
     hcore::hmemoizer::downcast_chain_ref::<FailureWriteBack>(err)
 }
@@ -1138,9 +1137,9 @@ pub const FAILURE_OUT_NAME: &str = "failure_out";
 
 /// The [`FailureArtifacts`] entry for the `failure_out` tar at `tar_path`:
 /// an `Output` artifact named [`FAILURE_OUT_NAME`] whose content is the tar,
-/// owned (the engine unpacks it into the failure slot and removes it). No new
-/// artifact type and no new wire kind — an `OutputArtifact` with `TarPath`
-/// content already crosses the plugin ABI on a `RunFailure`, and only
+/// owned (the engine unpacks it into the failure slot and removes it). It
+/// needs no artifact type or wire kind of its own: an `OutputArtifact` with
+/// `TarPath` content crosses the plugin protocol on a `RunFailure`. Only
 /// [`failure_out_tar`] reads it back.
 pub fn failure_out_artifact(tar_path: String, hashout: String) -> OutputArtifact {
     OutputArtifact {
@@ -1162,15 +1161,15 @@ pub fn failure_out_tar(err: &anyhow::Error) -> Option<&OutputArtifact> {
     })
 }
 
-/// Keeping a failed run's `failure_out` matches failed (I7): the one
+/// Keeping a failed run's `failure_out` matches failed. This is the one
 /// context line its error gets, `failure_out not kept: <why>`, from the
 /// managed layer's pack or the engine's unpack into the slot. Typed so the
-/// failure's record carries why
+/// failure's record carries the reason
 /// ([`LeftBehindData::outputs_not_kept`](hcore::events::LeftBehindData::outputs_not_kept)),
-/// which a streamed run tells in a line of its own (U43). Never hashed.
+/// which a streamed run tells in a line of its own. Never hashed.
 ///
-/// Why is the failed keep's error chain, a frame per error, outermost first
-/// ([`error_frames`]): `Display` joins them only to print.
+/// The reason is the error chain of the failed keep, a frame per error,
+/// outermost first ([`error_frames`]). `Display` joins them only to print.
 #[derive(Debug, Clone)]
 pub struct FailureOutNotKept(pub Vec<String>);
 
@@ -1192,8 +1191,8 @@ pub fn failure_out_not_kept(err: &anyhow::Error) -> Option<&[String]> {
 
 /// `e`'s chain as frames, outermost first, each one error's own text
 /// ([`hcore::hmemoizer::frames`], which sees through shared memoizer
-/// errors): what an after-exit fact ([`FailureOutNotKept`],
-/// [`FixesNotWrittenWhy`]) carries, never `e` flattened to one string.
+/// errors). [`FailureOutNotKept`] and [`FixesNotWrittenWhy`] carry these
+/// frames, never `e` flattened to one string.
 pub fn error_frames(e: &anyhow::Error) -> Vec<String> {
     hcore::hmemoizer::frames(e)
         .iter()
@@ -1201,25 +1200,24 @@ pub fn error_frames(e: &anyhow::Error) -> Vec<String> {
         .collect()
 }
 
-/// The line an `in_place` write-back on failure joins to the run's error
-/// when it wrote nothing (I5, I7): the moved-source guard's refusal, or why
-/// the write failed. Typed so the failure's record carries it beside the
-/// reason ([`FixesData::NotWritten`](hcore::events::FixesData::NotWritten)'s
-/// `detail`), which a streamed run tells in a line of its own (U43). Never
-/// hashed.
+/// The line an `in_place` write-back on failure adds to the run's error
+/// when it wrote nothing: the moved-source guard's refusal, or why the write
+/// failed. Typed so the failure's record carries it beside the reason
+/// ([`FixesData::NotWritten`](hcore::events::FixesData::NotWritten)'s
+/// `detail`), which a streamed run tells in a line of its own. Never hashed.
 ///
 /// Each kind carries its error chain, a frame per error, outermost first
 /// ([`error_frames`]): `Display` joins them only to print.
 #[derive(Debug, Clone)]
 pub enum FixesNotWrittenWhy {
-    /// The moved-source guard's refusal (I5), its own sentence. `Display`
-    /// says it as it is.
+    /// The moved-source guard's refusal: an `in_place` source changed while the
+    /// run read it. A sentence of its own, which `Display` says as it is.
     Refused(Vec<String>),
-    /// Why the write, or the managed layer's collect of the fixes, failed
-    /// (I7). `Display` says it as `in_place fixes not written: <why>`, so
-    /// the box's message names what the error is about.
+    /// Why the write, or the managed layer's collect of the fixes, failed.
+    /// `Display` says it as `in_place fixes not written: <why>`, so the box's
+    /// message names what the error is about.
     WriteFailed(Vec<String>),
-    /// A kind this build does not know, from a newer plugin across the ABI
+    /// A kind this build does not know, from a newer plugin
     /// (`RunFailure.fixes_not_written`). Nothing was written; the record
     /// gets the generic row, its cause
     /// [`Unknown`](hcore::events::NotWrittenCause::Unknown). `Display` says
@@ -1228,9 +1226,9 @@ pub enum FixesNotWrittenWhy {
 }
 
 impl FixesNotWrittenWhy {
-    /// The frames under "fixes not written" a streamed run's line of its
-    /// own shows: the refusal, or the write's error, without the box's
-    /// prefix (the line above says the fixes were not written).
+    /// The frames that a streamed run shows under its "fixes not written"
+    /// line: the refusal, or the write's error. They have no prefix, because
+    /// the line above already says the fixes were not written.
     pub fn detail(&self) -> &[String] {
         match self {
             Self::Refused(why) | Self::WriteFailed(why) | Self::Unknown(why) => why,
@@ -1255,7 +1253,7 @@ impl std::error::Error for FailureOutNotKept {}
 
 /// A frame naming what failed after the process's exit
 /// ([`FailureOutNotKept`], [`FixesNotWrittenWhy`]), which the record tells
-/// in lines of its own (U43): so never a diagnostic's cause, never a frame
+/// in lines of its own. So it is never a diagnostic's cause, never a frame
 /// of a `RunFailure`'s error (which carries both in fields of their own),
 /// and never in a streamed line. A typed downcast, never a text match.
 pub fn is_after_exit_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
@@ -1271,9 +1269,9 @@ impl fmt::Display for RemoteProcessFailed {
 
 impl std::error::Error for RemoteProcessFailed {}
 
-/// Where frames of a chain that crossed the plugin seam were left out: the
-/// chain was over the count or byte cap its receiver keeps, so it kept the
-/// outermost and the innermost frames and this one in their place.
+/// Stands in for frames left out of a chain that crossed the plugin boundary.
+/// The chain was over its receiver's cap on count or bytes, so the receiver
+/// kept the outermost and the innermost frames, with this one between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FramesElided {
     /// How many frames were left out here.
@@ -1353,11 +1351,11 @@ pub fn process_exit(err: &anyhow::Error) -> Option<Exit> {
     .break_value()
 }
 
-/// The rich, human-facing diagnostic for a genuinely-failing target. Recorded
-/// once per addr in the per-request failure registry and rendered (custom, see
-/// `commands::errors`) at the end of execution.
+/// The full diagnostic, for people, of a target that itself failed. Recorded
+/// once per addr in the per-request failure registry and rendered by
+/// `commands::errors` at the end of execution.
 ///
-/// It holds no error chain (D7b): what a renderer, `is_cancelled` or
+/// It holds no error chain: what a renderer, `is_cancelled` or
 /// `process_exit` reads of the failure is its [`record`](Self::record). The
 /// outermost `result_addr` frame surfaces a clone of the recorded failure to
 /// its direct caller (in place of the lightweight `UpstreamFailed` marker that
@@ -1371,8 +1369,8 @@ pub struct TargetFailure {
     /// evaluating, when the culprit is that file rather than a target ([`Culprit::File`]).
     pub file: Option<std::sync::Arc<str>>,
     /// The shortest path from a requested target to [`addr`](Self::addr),
-    /// inclusive (`[addr]` when it was itself requested), read off the
-    /// request's dependency graph when the failure was recorded, and read
+    /// inclusive (`[addr]` when it was itself requested). It is read off the
+    /// request's dependency graph when the failure is recorded. It is read
     /// again off the complete graph when the request hands its failures out
     /// (`take_failures` / `failures`), so the reported path does not depend
     /// on scheduling. Empty when no requested target reaches it, or when
@@ -1391,37 +1389,37 @@ pub struct TargetFailure {
     /// it wrote, or why it wrote none. `None` for every other failure.
     pub fixes: Option<FailureFixes>,
     /// What became of the failed run's sandbox: the box's `sandbox:` line.
-    /// `None` when there is nothing to say — the run had no sandbox (a plain
+    /// `None` when there is nothing to say: the run had no sandbox (a plain
     /// driver, a failure before its tree existed), or its removal was not a
     /// choice (credential material without `--keep-failed-sandboxes`).
     pub sandbox: Option<SandboxFate>,
     /// Whether the engine can open a log for this target without fetching
-    /// (its log API over local sources), asked once when the run ends: what
+    /// (its log API over local sources), asked once when the run ends. It
     /// decides between `heph log <addr>` and "none kept". `None` when nobody
     /// asked; a renderer then falls back to whether `log` has a path.
     pub log_readable: Option<bool>,
     /// The run's output reached a terminal while it ran: heph wrote at least
-    /// one byte of it to a TTY. The log and its tail are kept regardless; a
-    /// renderer leaves the tail out of the box and points at the log instead
-    /// (D6.1). False for a target that printed nothing, and for output that
-    /// went to a file or a pipe.
+    /// one byte of it to a TTY. The log and its tail are kept regardless. A
+    /// renderer leaves the tail out of the box and points at the log instead,
+    /// because the user has already seen the output. False for a target that
+    /// printed nothing, and for output that went to a file or a pipe.
     pub streamed: bool,
-    /// The run wrote nothing: its log was 0 bytes long, so none was kept
-    /// (RUN-19). Nobody asks whether a log is readable for it
+    /// The run wrote nothing: its log was 0 bytes long, so none was kept.
+    /// Nobody asks whether a log is readable for it
     /// ([`log_readable`](Self::log_readable) stays `None`), so no row points
     /// at a log with nothing in it. In-process only: the record says it by
     /// having no log and no `log_readable`.
     pub wrote_nothing: bool,
-    /// The failure compacted (D7b): scrubbed, capped, with the typed facts a
+    /// The failure compacted: scrubbed, capped, with the typed facts a
     /// renderer reads. The engine sets it when it records the culprit
     /// (`engine::failure_record::compact`); one built here with
     /// [`TargetFailure::new`] and never set says only which target failed,
     /// so no unscrubbed text can reach it.
     pub record: std::sync::Arc<FailureRecord>,
-    /// The failure was a revision this request resolved changing under it
-    /// ([`RevisionChangedError`]): a re-run resolves afresh. Kept typed
-    /// because the chain it was read from is not (D7b); it holds an address
-    /// and a hash, no text a scrub would have to see.
+    /// Set when a revision this request had resolved changed during it
+    /// ([`RevisionChangedError`]): a re-run resolves again from the start.
+    /// Kept typed here because the chain it was read from is not kept. It
+    /// holds an address and a hash, so no text that needs scrubbing.
     pub revision_changed: Option<RevisionChangedError>,
     /// The typed refusal the failure was, when it was one a caller matches
     /// on (a [`FamilyUnbound`], a target's param refusal): kept beside the
@@ -1466,7 +1464,7 @@ impl fmt::Display for SandboxFate {
     }
 }
 
-/// What a failed `in_place` run's write-back did to the tree (D20, D21).
+/// What a failed `in_place` run's write-back did to the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailureFixes {
     /// The fixes written back over the tree while the target still failed.
@@ -1485,7 +1483,7 @@ pub enum FailureFixes {
     NotWritten(FixesNotWritten),
 }
 
-/// Why a failed `in_place` run wrote nothing back (D20).
+/// Why a failed `in_place` run wrote nothing back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixesNotWritten {
     /// The run was killed by a signal: a fixer cut off mid-write.
@@ -1493,23 +1491,22 @@ pub enum FixesNotWritten {
     /// The run exited 128 or above, a shell's report of a killed child
     /// (137 for an OOM kill, 143 for a timeout).
     HighExit(i32),
-    /// An `in_place` source moved while the run read it (I5): writing would
+    /// An `in_place` source changed while the run read it: writing would
     /// discard the newer bytes. A guard that could not run at all is not
     /// this; it is [`WriteFailed`](Self::WriteFailed).
     MovedSource,
     /// `--frozen`: the run verifies the tree, it never writes it.
     Frozen,
-    /// The write-back itself failed: a write error, or a guard that could
-    /// not run (I7), the managed layer's collect of the fixes among them.
-    /// Why is a context line on the tool's error ([`FixesNotWrittenWhy`]);
-    /// this says so in the box, and in the line a streamed run gets for it
-    /// (U43).
+    /// The write-back itself failed: a write error, a guard that could not
+    /// run, or the managed layer's collect of the fixes. The reason is a
+    /// context line on the tool's error ([`FixesNotWrittenWhy`]). This value
+    /// makes the box say so, and the line a streamed run gets for it.
     WriteFailed,
 }
 
-/// Why nothing was written, as the box and the report say it. A run cut
-/// off, or one whose source moved, says the tree was left as it was and
-/// that a re-run writes the fixes (PV).
+/// Why nothing was written, as the box and the report say it. For a run that
+/// was cut off, or whose source changed, it also says that nothing was written
+/// and to re-run.
 impl fmt::Display for FixesNotWritten {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const RERUN: &str = "; nothing was written, re-run";
@@ -1527,7 +1524,7 @@ impl fmt::Display for FixesNotWritten {
 
 impl FixesNotWritten {
     /// The record's typed cause ([`FixesData::NotWritten`]'s `cause`), what
-    /// a renderer matches on (U44).
+    /// a renderer matches on.
     ///
     /// [`FixesData::NotWritten`]: hcore::events::FixesData::NotWritten
     pub fn cause(self) -> hcore::events::NotWrittenCause {
@@ -1687,10 +1684,10 @@ impl TargetFailure {
     }
 }
 
-/// What a failed run left behind, in the event's terms: the one conversion
-/// both the recorded failure ([`TargetFailure::left_behind`]) and the
-/// engine's `ResultEnd` (from the failure slot) go through, so the box and a
-/// live printer say the same thing.
+/// What a failed run left behind, as the event data. Both the recorded failure
+/// ([`TargetFailure::left_behind`]) and the engine's `ResultEnd` (from the
+/// failure slot) use this one conversion, so the box and a live printer say
+/// the same thing.
 pub fn left_behind(
     log: Option<&FailureLog>,
     sandbox: Option<&SandboxFate>,
@@ -1743,10 +1740,10 @@ impl fmt::Display for TargetFailure {
     }
 }
 
-/// The chain the failure was recorded from is not kept (D7b): its source is
-/// the record's diagnostic, already scrubbed and bounded, so `{:#}` of a
-/// surfaced failure still says its cause. A failure never compacted has
-/// none (its diagnostic only repeats [`Display`](fmt::Display)).
+/// The chain the failure was recorded from is not kept. The source is the
+/// record's diagnostic, already scrubbed and bounded, so `{:#}` of a surfaced
+/// failure still says its cause. A failure that was never compacted has no
+/// source, because its diagnostic only repeats [`Display`](fmt::Display).
 impl std::error::Error for TargetFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.compacted
@@ -1793,20 +1790,23 @@ impl fmt::Display for ApprovalDeniedError {
 
 impl std::error::Error for ApprovalDeniedError {}
 
-/// The tail of a log, as [`hcore::failure_log`] reads it: the one reader of a
-/// failure slot's format, re-exported here for the drivers and renderers
-/// that always named it from this module.
+/// The tail of a log, as [`hcore::failure_log`] reads it, which is the one
+/// reader of a failure slot's format. Re-exported here because drivers and
+/// renderers name it from this module.
 pub use hcore::failure_log::{
     LogTail, TAIL_CUT_MARK, TAIL_LINES_CAP, TAIL_MAX_BYTES, last_n_lines, last_n_lines_with_start,
     read_tail_at, tail_window,
 };
 
-/// A failed run's log as the diagnostic holds it: the path of the engine's
-/// copy in the target's failure slot, never an open file (E2: a rerun
-/// replacing the slot is told apart by the record's fill id, not by holding
-/// the old inode); or, for a target whose log may not be kept on disk (its
-/// outputs are credential material) or whose copy could not be made, the
-/// tail already read into memory, within [`RECORD_CAP`](hcore::failure::RECORD_CAP).
+/// A failed run's log as the diagnostic holds it, in one of two forms:
+///
+/// - The path of the engine's copy in the target's failure slot, never an open
+///   file. When a rerun replaces the slot, the record's fill id tells the two
+///   logs apart, so nothing needs to hold the old inode.
+/// - The tail already read into memory, within
+///   [`RECORD_CAP`](hcore::failure::RECORD_CAP). This is for a target whose log
+///   may not be kept on disk (its outputs are credential material), or whose
+///   copy could not be made.
 #[derive(Debug, Clone, Default)]
 pub struct FailureLog {
     path: Option<std::path::PathBuf>,
@@ -1827,8 +1827,8 @@ impl FailureLog {
         }
     }
 
-    /// A tail with no file behind it; `cut` when it was cut to fit the
-    /// record cap, which the record then says (`truncated`, E2).
+    /// A tail with no file behind it. `cut` says it was cut to fit the record
+    /// cap, which the record then reports as `truncated`.
     pub fn in_memory(tail: LogTail, cut: bool) -> Self {
         Self {
             path: None,
@@ -1889,9 +1889,9 @@ impl FailureLog {
 mod tests {
     use super::*;
 
-    /// U43: what failed after the exit is never a diagnostic's cause, even
-    /// under it: the record tells it in a line of its own, and a `- ` cause
-    /// row would say it twice. The other frames under it stay causes.
+    /// What failed after the exit is never a diagnostic's cause, even when it
+    /// is under the diagnostic. The record tells it in a line of its own, so a
+    /// `- ` cause row would say it twice. The other frames stay causes.
     #[test]
     fn an_after_exit_fact_is_never_a_diagnostic_cause() {
         use hcore::diagnostic::{Diagnostic, Stage};
@@ -1938,9 +1938,9 @@ mod tests {
         );
     }
 
-    /// D4: an unknown driver names the nearest registered one, in its text
-    /// (what a `{:#}` log shows) and as a hint on its diagnostic; a name
-    /// nothing is near gets neither.
+    /// An unknown driver names the nearest registered one, in its text (what
+    /// a `{:#}` log shows) and as a hint on its diagnostic. A name that is
+    /// near no driver gets neither.
     #[test]
     fn driver_not_found_suggests_the_nearest_driver() {
         use hcore::diagnostic::{Hint, HintKind};
@@ -1980,8 +1980,8 @@ mod tests {
         );
     }
 
-    /// A captured child's failure lands in the log (appended, both streams),
-    /// and the error carries that log and the exit — not the output itself.
+    /// A captured child's output is appended to the log, both streams, and the
+    /// error carries that log and the exit, not the output itself.
     #[test]
     fn from_output_writes_the_log_and_carries_it() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2086,7 +2086,7 @@ mod tests {
         ));
     }
 
-    /// A writer that fails does not lose the output: it rides inline instead.
+    /// A writer that fails does not lose the output: it is attached inline.
     #[tokio::test]
     async fn from_run_output_falls_back_inline_when_a_writer_fails() {
         struct Broken;
@@ -2199,10 +2199,9 @@ mod tests {
         assert!(failure_artifacts(&untouched).is_none());
     }
 
-    /// D6: a `FailureWriteBack` frame renders as nothing, like
-    /// `FailureArtifacts`; it is found through contexts and a memoizer wrapper,
-    /// merges like `FailureArtifacts`, and never reaches `failure_artifacts` or
-    /// `failure_log` — a fix is not a diagnostic, and the log stays the log.
+    /// A `FailureWriteBack` frame renders as nothing, is found through contexts
+    /// and a memoizer wrapper, and merges, all like `FailureArtifacts`. It never
+    /// reaches `failure_artifacts` or `failure_log`: a fix is not a diagnostic.
     #[test]
     fn failure_write_back_is_its_own_silent_context() {
         let failed = with_failure_artifacts(
@@ -2245,10 +2244,10 @@ mod tests {
         assert!(failure_write_back(&untouched).is_none());
     }
 
-    /// The message says how the process ended once, from the typed exit, not
-    /// by prefixing std's `ExitStatus` text (which already reads `exit
-    /// status: 1`, so the old message said it twice). Worded as
-    /// `FailureRecord::process_end` words it.
+    /// The message says once how the process ended, from the typed exit, in the
+    /// words of `FailureRecord::process_end`. A prefix on std's `ExitStatus`
+    /// text would say it twice, because that text already reads
+    /// `exit status: 1`.
     #[test]
     fn process_failed_says_the_status_once() {
         for (status, exit, want) in [
@@ -2282,7 +2281,7 @@ mod tests {
         }
     }
 
-    /// E5: the status is data next to the message.
+    /// The status is data next to the message.
     #[test]
     fn process_failed_exit_is_structured() {
         for (status, exit) in [

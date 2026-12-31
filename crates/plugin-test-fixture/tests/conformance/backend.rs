@@ -1,7 +1,7 @@
 //! Cache backends: what each declares, how one is opened, the six calls on a
-//! cache, and the one thing a backend asks heph for, its credential's material.
-//! No call takes a cancellation token: heph drops the call. Every secret here
-//! is made up and says so.
+//! cache, and the one thing that a backend asks heph for, its credential's
+//! material. No call takes a cancellation token, because heph drops the call
+//! instead. Every secret here is made up, and its text says so.
 
 use crate::driver::with;
 use crate::ending::until;
@@ -20,8 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
-/// The backends of a script. Each says what its stores are called, or heph
-/// refuses it; one that does not get to say anything stays as it is.
+/// The backends of a script. Each gets a name for its stores (`kind_label`),
+/// because heph refuses a backend without one. A backend whose declaration is a
+/// list of steps, such as a panic, stays as it is.
 pub fn backends_of(mut backends: Json) -> Json {
     for (_, backend) in backends.as_object_mut().into_iter().flatten() {
         let says = backend.get("declaration").cloned().unwrap_or(json!({}));
@@ -33,11 +34,11 @@ pub fn backends_of(mut backends: Json) -> Json {
     json!({"backends": backends})
 }
 
-/// A key with every character that one can have.
+/// A key with every kind of character that a key can have.
 const KEY: &str = "a/K.e_y-@=,/0";
 
-/// A material in full. Where heph got it from is heph's own to know, and does
-/// not cross.
+/// A material with every field set. Where heph got it from is internal to heph
+/// and does not cross the interface.
 fn whole_material() -> Json {
     with(
         &material(),
@@ -45,8 +46,8 @@ fn whole_material() -> Json {
     )
 }
 
-/// What heph opens a cache with that has nothing to say: one call at a time is
-/// the least there can be.
+/// The smallest request to open a cache. Only the concurrency is set, to one call
+/// at a time, which is its minimum.
 pub fn nothing() -> Json {
     json!({"concurrency": 1})
 }
@@ -68,13 +69,13 @@ pub struct Keeper {
     record: Record,
     of: String,
     says: Json,
-    /// Told when a question that is never answered is asked.
+    /// Notified when the plugin asks a question that is never answered.
     asked: Notify,
-    /// Told when that question is let go.
+    /// Notified when that question is dropped.
     let_go: Notify,
 }
 
-/// Tells of the end of what holds it.
+/// Notifies when it is dropped, with whatever holds it.
 struct Tells<'a>(&'a Notify);
 
 impl Drop for Tells<'_> {
@@ -135,16 +136,16 @@ async fn opened(
     Ok(open(loaded, name, ctx, &nothing()).await?.backend)
 }
 
-/// heph lets go of a `cache` of the script's backend `name`, and this waits until the plugin has closed
-/// it, as heph does not: the journal has the close after what the cache was last asked, and before what
-/// comes next.
+/// Drops a `cache` of the script's backend `name` and waits until the plugin has
+/// closed it. heph itself does not wait. The wait puts the close in the journal
+/// after the last call on the cache and before what comes next.
 pub async fn closes(s: &Scenario, name: &str, cache: Arc<dyn CacheBackend>) -> anyhow::Result<()> {
     let from = s.here()?;
     drop(cache);
     s.says_at(&format!("backend.close {name}"), from).await
 }
 
-/// What heph has of a cache it opened.
+/// What heph knows about a cache that it opened.
 fn remedy(opened: &Opened) -> Json {
     json!({"remedy": opened.remedy.to_plain()})
 }
@@ -165,7 +166,8 @@ fn all(steps: impl Fn(&str) -> Json) -> Json {
     Json::Object(calls.into_iter().collect())
 }
 
-/// Makes call `op` with what it takes `of` a `key`, a `path` and `bytes`.
+/// Makes call `op`. `of` has a `key`, a `path` and `bytes`, and the call takes the
+/// ones it needs.
 pub async fn ask(cache: &dyn CacheBackend, op: &str, of: &Json) -> anyhow::Result<Json> {
     let o = object(of, op, &["key", "path", "bytes"])?;
     let (key, path): (String, PathBuf) = (field(o, "key")?, field(o, "path")?);
@@ -190,13 +192,14 @@ pub async fn ask(cache: &dyn CacheBackend, op: &str, of: &Json) -> anyhow::Resul
     })
 }
 
-/// A key, bytes, and a file: the object to put, or where one is to go.
+/// A key, bytes, and a file. The file is the object to put, or the place where an
+/// object is written.
 pub fn given(s: &Scenario, op: &str) -> Json {
     let file = if op == "put_from_file" { "src" } else { "dest" };
     json!({"key": KEY,"path": s.path(file), "bytes": "hex:ff00"})
 }
 
-/// The object heph finds where it wanted one, and takes away.
+/// Records the object that is at `dest`, where heph wanted it, and removes it.
 fn arrived(s: &Scenario, dest: &Path) {
     let holds = std::fs::read(dest).ok();
     s.record
@@ -214,7 +217,7 @@ async fn asks(s: &Scenario, cache: &dyn CacheBackend, name: &str, op: &str) {
     }
 }
 
-/// Every kind of failure, and the two a backend has of its own.
+/// Every kind of failure, and the two that only a backend has.
 fn failures() -> anyhow::Result<Vec<(String, Json)>> {
     let own = json!({
         "//p:auth": [{"error": {"frames": ["outer"], "typed": {"auth": {"frames": ["in", "ner"]}}}}],
@@ -229,12 +232,12 @@ fn failures() -> anyhow::Result<Vec<(String, Json)>> {
         .collect())
 }
 
-/// The error the only step of `steps` fails with.
+/// The error that the only step of `steps` fails with.
 fn error(steps: &Json) -> Json {
     steps[0].clone()
 }
 
-/// What a script answers call `op` with, every part of it there.
+/// What a script answers call `op` with, with every part present.
 fn full_answer(op: &str) -> Json {
     match op {
         "get_to_file" => json!([{"write": "hex:ff00"}, {"reply": 2}]),
@@ -246,7 +249,7 @@ fn full_answer(op: &str) -> Json {
     }
 }
 
-/// What a script answers call `op` with, where the object is there and empty.
+/// What a script answers call `op` with when the object exists and is empty.
 fn empty_answer(op: &str) -> Json {
     match op {
         "get_to_file" => json!([{"write": ""}, {"reply": 0}]),
@@ -257,8 +260,8 @@ fn empty_answer(op: &str) -> Json {
     }
 }
 
-/// Every part of a declaration there. `env_namespace` does not cross: heph reads
-/// nothing of it.
+/// A declaration with every part present. `env_namespace` stays empty because it
+/// does not cross the interface: heph never reads it.
 fn full_declaration() -> Json {
     json!({
         "schemes": ["blob", "blobs"], "accepts": ["token", "basic"], "env_namespace": "",
@@ -273,8 +276,9 @@ fn full_declaration() -> Json {
     })
 }
 
-/// Every part of opening a cache there. More than `u32::MAX` calls at once are
-/// not told apart, and of a name that is there twice the first counts.
+/// A request to open a cache with every part present. A concurrency above
+/// `u32::MAX` arrives as `u32::MAX`. When a name in `env` is there twice, the
+/// first one counts.
 fn full_request() -> Json {
     json!({
         "uri": "blob://bucket/p é?x=1", "concurrency": u64::MAX,
@@ -283,18 +287,20 @@ fn full_request() -> Json {
     })
 }
 
-/// The declaration, `open` and every call: in full, with each part empty, and
-/// with nothing; every kind of failure; a panic in each.
+/// The declaration, `open` and every call: with every part present, with each
+/// part empty, and with nothing. Also every kind of failure, and a panic in each.
 pub async fn backends(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("backends")?;
     let panics = json!([{"panic": "the script says so"}]);
-    // One that panics as it declares itself, which is while heph loads it.
+    // A backend that panics in its declaration, which heph asks for as it loads
+    // the plugin.
     let script = json!({"backends": {"b": {"declaration": panics}}});
     s.got("load", s.load(link, &script, json!({})).map(|_| Json::Null));
     let script = json!({"backends": {"b": {}}});
     let unnamed = s.load(link, &script, json!({})).map(|_| Json::Null);
     let unnamed = unnamed.map_err(|e| {
-        // Up to there it has the library's path.
+        // The part before this holds the library's path, which differs on each
+        // machine.
         let why = e.root_cause().to_string();
         let said = why.split_once(") is ").map(|(_, said)| said.to_owned());
         anyhow::anyhow!(said.unwrap_or(why))
@@ -314,7 +320,7 @@ pub async fn backends(link: &dyn Link) -> anyhow::Result<()> {
     add("empty", &all(empty_answer), empty);
     add("says_nothing", &json!({}), json!({}));
     let names: Vec<String> = (0..10_000).map(|n| format!("name {n}")).collect();
-    // What a file does is in `backend_files`.
+    // The scenario `backend_files` covers the files.
     let long = json!({
         "get_to_file": [{"reply": null}], "put_from_file": [], "write_small": [], "exists": [],
         "read_small": [{"reply": {"repeat": "é", "times": 2_500_000}}],
@@ -353,13 +359,13 @@ pub async fn backends(link: &dyn Link) -> anyhow::Result<()> {
 
     let cache = opened(&mut s, &loaded, "long").await?;
     let x = |times: usize| json!({"repeat": "x", "times": times});
-    // No part of a key is longer.
+    // 255 is the longest that one part of a key can be.
     let long = json!({"key": x(255), "path": s.path("dest"), "bytes": x(5_000_000)});
     for op in CALLS {
         let got = ask(&*cache, op, &long).await;
         s.got(&format!("{op} long"), got);
     }
-    // None of these is a key, and the plugin hears of none.
+    // None of these is a valid key, and none of them reaches the plugin.
     for (what, key) in [
         ("no key", json!("")),
         ("an odd key", json!("a/key é\n")),
@@ -378,7 +384,7 @@ pub async fn backends(link: &dyn Link) -> anyhow::Result<()> {
         let got = open(&loaded, &failing, ctx, &full_request()).await;
         s.got(&failing, got.map(|o| remedy(&o)));
         let cache = opened(&mut s, &loaded, name).await?;
-        // The others say the same whatever the call.
+        // The other failures are the same in every call, so one call is enough.
         let every = ["fails", "auth", "skip"].contains(&name.as_str());
         for op in CALLS.into_iter().filter(|op| every || *op == "exists") {
             asks(&s, &*cache, name, op).await;
@@ -394,7 +400,7 @@ pub async fn backends(link: &dyn Link) -> anyhow::Result<()> {
         asks(&s, &*cache, "panics", op).await;
     }
     closes(&s, "panics", cache).await?;
-    // heph is told of none of it: a close has no outcome.
+    // A panic in a close does not reach heph, because a close has no outcome.
     for _ in 0..2 {
         let cache = opened(&mut s, &loaded, "close_panics").await?;
         let from = s.here()?;
@@ -428,8 +434,8 @@ pub async fn backend_files(link: &dyn Link) -> anyhow::Result<()> {
     std::fs::write(s.path("long"), "x".repeat(5_000_000)).context("the object to put")?;
 
     let works = opened(&mut s, &loaded, "works").await?;
-    // The scenario's directory has a directory `root` and nothing `missing`. The
-    // last is a path that is not UTF-8.
+    // The scenario's directory contains a directory `root`, and nothing called
+    // `missing`. The last path is not UTF-8.
     let paths = [
         ("missing", s.path("missing/file")),
         ("a directory", s.path("root")),
@@ -464,9 +470,9 @@ pub async fn backend_files(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// A backend asks heph for its credential's material: as it opens and in every
-/// call, answered and refused in every way. Two caches of one backend ask each
-/// for its own, also while the other is at work.
+/// A backend asks heph for its credential's material, as it opens and in every
+/// call. heph answers, and refuses in every way. Two caches of one backend each
+/// ask for their own material, also while the other one is in a call.
 pub async fn backend_material(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("backend_material")?;
     let nothing = nothing();
@@ -497,7 +503,7 @@ pub async fn backend_material(link: &dyn Link) -> anyhow::Result<()> {
         }
         caches.push(cache.backend);
     }
-    // The first is held in a call while the second answers another, and ends.
+    // The first cache waits in a call while the second answers one and closes.
     let (Some(second), Some(first)) = (caches.pop(), caches.first()) else {
         anyhow::bail!("three caches are open");
     };
@@ -523,7 +529,7 @@ pub async fn backend_material(link: &dyn Link) -> anyhow::Result<()> {
         s.got(&format!("open {name}"), got.map(|o| remedy(&o)));
         let ctx = keeper(&mut s, name, answer);
         let cache = open(&loaded, "fails", ctx, &nothing).await?.backend;
-        // The others say the same whatever the call.
+        // The other failures are the same in every call, so one call is enough.
         let every = ["fails", "auth", "skip"].contains(&name.as_str());
         for op in CALLS.into_iter().filter(|op| every || *op == "exists") {
             asks(&s, &*cache, name, op).await;
@@ -533,8 +539,9 @@ pub async fn backend_material(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// A call that heph drops, at a gate and while heph is being asked: the plugin
-/// stops too, and answers the next. An open let go leaves no cache.
+/// heph drops a call, at a gate and while the plugin asks heph for something. The
+/// plugin stops the call too, and answers the next one. A dropped `open` leaves no
+/// cache.
 pub async fn backends_let_go(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("backends_let_go")?;
     let nothing = nothing();
@@ -591,18 +598,19 @@ pub async fn backends_let_go(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// Once heph is asked, and does not answer.
+/// Waits until the plugin has asked heph a question that heph does not answer.
 async fn asked_of(ctx: &Keeper) -> anyhow::Result<()> {
     ctx.asked.notified().await;
     Ok(())
 }
 
-/// Every call that carries a secret, answered, failing and panicking. heph
-/// itself quotes the address of a cache that does not open, with whatever is in
-/// it; the interface puts no other secret in an error or a log line of its own
-/// accord. Where the plugin or heph's answer writes one, it arrives.
+/// Every call that carries a secret: one that answers, one that fails and one that
+/// panics. heph itself quotes the address of a cache that does not open, with any
+/// secret in it. The interface adds no other secret to an error or a log line. A
+/// secret that the plugin or heph's answer writes there does arrive.
 ///
-/// In a process of its own, whose log and terminal nothing else writes to.
+/// The scenario runs in its own process, so that nothing else writes to its log
+/// and its terminal.
 pub async fn backend_secrets(link: &dyn Link) -> anyhow::Result<()> {
     let scenario = "backend_secrets";
     let Some(log) = apart(link, scenario).await? else {
@@ -680,7 +688,7 @@ pub async fn backend_secrets(link: &dyn Link) -> anyhow::Result<()> {
         let nothing = Ok(Json::Null);
         log.ended(&s.record, format!("close {way}"), nothing);
     }
-    // heph cannot say this one: the path is not UTF-8.
+    // heph cannot send this request, because the path is not UTF-8.
     let ctx = keeper(&mut s, "answers", Json::Null);
     let cache = open(&loaded, "answers", ctx, &holding).await?.backend;
     let odd = json!({"key": SECRET, "path": "hex:2fff"});

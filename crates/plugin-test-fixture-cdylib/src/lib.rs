@@ -1,7 +1,7 @@
-//! [`plugin_test_fixture`] as a shared library: a test fixture, never shipped.
-//! Everything it does is in that crate; this one only hands the parts to the
-//! SDK. A script that asks for a kind that cannot be served over the plugin
-//! interface yet fails the load. What the plugin may ask of heph is in [`Host`].
+//! [`plugin_test_fixture`] as a shared library. It is a test fixture and never
+//! shipped. Its behaviour is in that crate, and this one gives the components to
+//! the SDK. A script that asks for a kind of component that the plugin interface
+//! does not serve fails the load. [`Host`] has what the plugin may ask of heph.
 
 mod late;
 
@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Counts what the plugin allocates, for `tests/seam_cost.rs` of that crate.
+/// Counts what the plugin allocates, for `tests/seam_cost.rs` of `plugin-test-fixture`.
 #[global_allocator]
 static ALLOCATOR: plugin_test_fixture::cost::Counting = plugin_test_fixture::cost::Counting;
 
@@ -27,7 +27,7 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
     let created = plugin_test_fixture::Created {
         name: cx.name.to_string(),
         root: cx.workspace_root,
-        // A plugin does not hear of it.
+        // heph does not tell a loaded plugin where its home is.
         home: None,
         options,
     };
@@ -64,7 +64,7 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
     Ok(plugin)
 }
 
-/// The options as the scripts have them.
+/// The options as JSON values, the form that the fixture's scripts use.
 fn options(options: &Options) -> anyhow::Result<BTreeMap<String, serde_json::Value>> {
     let options = options.iter();
     let options = options.map(|(k, v)| Ok((k.clone(), serde_json::to_value(v)?)));
@@ -72,9 +72,9 @@ fn options(options: &Options) -> anyhow::Result<BTreeMap<String, serde_json::Val
     options.context("reading the options")
 }
 
-/// The driver `runner` of a real plugin that writes a `runner.json`, if the
-/// option `devenv` or `docker` says where that one finds its tool. `state_dir`
-/// is the plugin's own directory.
+/// The driver `runner` of a real plugin, which writes a `runner.json`. It is the oci
+/// plugin's if the option `docker` is set, or the devenv plugin's if `devenv` is
+/// set. The option says where the driver finds its tool. `state_dir` is the plugin's own directory.
 fn writes_a_runner(
     options: &mut BTreeMap<String, serde_json::Value>,
     state_dir: &Path,
@@ -95,7 +95,7 @@ fn writes_a_runner(
     Ok(Some(Box::new(driver)))
 }
 
-/// heph, as a plugin may keep it.
+/// What the plugin may ask of heph. It may keep this after its creation.
 struct Host {
     functions: Arc<dyn FunctionCaller>,
     assets: Assets,

@@ -1,49 +1,52 @@
 //! A plugin's own files: the address of one as a target ([`plugin_file`]),
 //! and an asset read in process ([`PluginTree`], what `ctx.asset` returns).
 //!
-//! # What a native plugin owes the cache (I7, I22)
+//! # What a native plugin must do for the cache
 //!
-//! The engine cannot see what a native plugin does with a file it reads in
-//! process, so these duties are the plugin's, and review checks them:
+//! The engine cannot see what a native plugin does with a file that it reads in
+//! process. So the plugin must keep these rules itself, and only a review checks
+//! them:
 //!
-//! - **A file a target's subprocess needs goes as a dep or a tool**, by its
-//!   [`plugin_file`] address, never as a path from a [`PluginTree`]. It is then
-//!   staged at a sandbox-relative path and keyed by its hashout; a store path
-//!   in argv or env would make keys per-machine or outputs irreproducible.
-//! - **An asset read in process that shapes what a target produces** is folded
-//!   into that target's def hash: for a stored asset, every file read's
-//!   [`FileDigest`] (or the [`PluginTree::digest_of`] of a directory listed);
-//!   for a `local` asset the same, which [`PluginTree`] pins for the process,
-//!   so an edit after the first digest fails the read instead of building
-//!   under the old key.
-//! - **A binary run from an asset goes through `crates/execrunner`**
-//!   ([`crate::foreground`] and the managed driver's spawn), and its store path
-//!   reaches no hash, no hashed argv and no output.
-//! - **No absolute path leaks (I7).** [`PluginTree::root`] and the paths under
-//!   it are absolute and per-machine: a native plugin holds them, so keeping
-//!   them out of every hash and output is its duty, not the engine's.
+//! - **Give a file that a target's subprocess needs as a dep or a tool**, by its
+//!   [`plugin_file`] address, never as a path from a [`PluginTree`]. The engine
+//!   then stages it at a sandbox-relative path and keys it by its hashout. A
+//!   store path in argv or env would make keys differ between machines, or
+//!   outputs irreproducible.
+//! - **Fold an asset that is read in process, and that changes what a target
+//!   produces, into that target's def hash.** Fold the [`FileDigest`] of every
+//!   file that is read, or the [`PluginTree::digest_of`] of a directory that is
+//!   listed. This holds for stored and for `local` assets. [`PluginTree`] pins
+//!   the digests of a `local` asset for the process: after an edit, a read fails
+//!   and does not build under the old key.
+//! - **Run a binary of an asset through `crates/execrunner`**
+//!   ([`crate::foreground`] and the managed driver's spawn). Its store path must
+//!   not reach a hash, a hashed argv or an output.
+//! - **Keep absolute paths out of every hash and output.** [`PluginTree::root`]
+//!   and the paths under it are absolute and differ between machines. The engine
+//!   does not check this.
 
 use anyhow::Context as _;
 use hmodel::htaddr::Addr;
 
 pub use host_api::{FileDigest, PluginTree, VerifiedFile};
 
-/// The name the host loaded the plugin under, recorded at create; `None`
-/// before create. One library can be several plugins: it is the one that the
-/// code running here works for.
+/// The name that the host loaded the plugin under. It is recorded at create, and
+/// is `None` before. One library can be several plugins: this is the name of the
+/// one that the calling code works for.
 pub fn plugin_name() -> Option<String> {
     crate::serve::plugin_name()
 }
 
 /// The address of this plugin's file `path` (`<asset>` or
 /// `<asset>/<relpath>`): `//@heph/plugin/<plugin>:file@path="<path>"`, the
-/// address `heph.plugin.file(path)` gives a Starlark plugin. Mark it as a
-/// dep or tool of the targets a driver produces; the engine fetches the asset
-/// when a consumer is staged. Nothing is fetched or asked of the host here.
+/// address `heph.plugin.file(path)` gives a Starlark plugin. Make it a dep or a
+/// tool of the targets that a driver produces. The engine fetches the asset when
+/// it stages a consumer. This function fetches nothing and does not call the
+/// host.
 ///
-/// The plugin's name is the one the host loaded it under, recorded at create:
-/// call it from create or later. The path is checked against the plugin-path
-/// grammar; whether the asset exists is checked when the address resolves.
+/// Call it from create or later, because the plugin's name is recorded at
+/// create. It checks the path against the plugin-path grammar. Whether the asset
+/// exists is checked when the address resolves.
 pub fn plugin_file(path: &str) -> anyhow::Result<Addr> {
     let plugin = plugin_name().with_context(|| {
         format!(
@@ -66,10 +69,10 @@ pub fn plugin_file_in(plugin: &str, path: &str) -> anyhow::Result<Addr> {
 mod tests {
     use super::*;
 
-    /// `plugin_file_in` builds the same address `heph.plugin.file` gives, with
-    /// no call into the host; a path outside the plugin-path grammar is refused
-    /// at the call. That `plugin_file` has the plugin's own name, `plugin-runtime`'s
-    /// tests hold over a library.
+    /// `plugin_file_in` builds the same address as `heph.plugin.file`, with no
+    /// call into the host. It refuses a path outside the plugin-path grammar.
+    /// The tests of `plugin-runtime` check, with a library, that `plugin_file`
+    /// uses the plugin's own name.
     #[test]
     fn heph_plugin_file_address() {
         let want =

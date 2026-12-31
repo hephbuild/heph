@@ -1,6 +1,6 @@
-//! Calls between plugins' functions, held to a depth: a function that calls
-//! another plugin's, which calls the first one's again, would otherwise end
-//! the process with its stack, or never end.
+//! Calls between plugins' functions, limited in depth. Two functions that call
+//! each other would otherwise overflow the stack, which ends the process, or
+//! never end.
 
 use crate::function::{FnArgs, FnCallContext, FnOutcome, PluginFn};
 use std::cell::RefCell;
@@ -12,15 +12,15 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 /// How many calls deep one function may be inside others on one stack: each
-/// level is polled by the one above. Far above any real chain, far below what
-/// a thread's stack holds.
+/// level is polled by the one above. This is far more than any real chain
+/// needs, and far less than a thread's stack holds.
 const MAX_DEPTH: usize = 64;
 
 /// How many calls between plugins one package's evaluation may have open.
-/// This is what ends a chain whose levels each run as a task of their own (a
-/// plugin library's functions do), where no stack says how deep it is. The
+/// This limit ends a chain whose levels each run as a task of their own (a
+/// plugin library's functions do), where no stack shows how deep it is. The
 /// evaluation itself makes one call at a time, so only a chain, or one
-/// function that calls that many at once, gets here.
+/// function that makes that many calls at once, reaches the limit.
 const MAX_OPEN: usize = 256;
 
 thread_local! {
@@ -31,8 +31,8 @@ thread_local! {
 /// The calls between plugins that have not ended, by root and package.
 static OPEN: LazyLock<Mutex<HashMap<(PathBuf, String), usize>>> = LazyLock::new(Default::default);
 
-/// `heph.<plugin>.<name>`, called by a plugin's function and not by a BUILD
-/// file: refused, naming it, when the calls are nested without end.
+/// Calls `heph.<plugin>.<name>` for a plugin's function, not for a BUILD file.
+/// When the calls nest without end, it refuses the call and names it.
 pub async fn call_between(
     plugin: &str,
     name: &str,
@@ -77,7 +77,7 @@ impl<F: Future + Unpin> Future for OnStack<F> {
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        /// Takes the call off again, a panic in it included.
+        /// Takes the call off [`STACK`] again, also when it panics.
         struct Off;
         impl Drop for Off {
             fn drop(&mut self) {
@@ -127,7 +127,7 @@ mod tests {
     use hcore::htvalue::signature::{FnSignature, ParamType};
     use std::sync::Arc;
 
-    /// Calls another function, `spawned` as a task of its own or not.
+    /// Calls the function `to`, in a task of its own if `spawned`.
     struct Calls {
         slot: Arc<FunctionSlot>,
         to: Option<(&'static str, &'static str)>,

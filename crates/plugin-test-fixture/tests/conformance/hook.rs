@@ -1,5 +1,5 @@
-//! The hooks: every kind of build event as a hook reads it, and what becomes of
-//! a hook that is slow, fails, or never hears anything.
+//! The hooks: every kind of build event as a hook reads it. Also what happens
+//! to a hook that is slow, panics, or never gets an event.
 
 use crate::harness::{PATIENCE, Scenario};
 use crate::link::{Link, Loaded};
@@ -10,7 +10,7 @@ use hplugin::hook::Hook;
 use plugin_test_fixture::script::GATE;
 use serde_json::{Value as Json, json};
 
-/// Lists the kinds of event, and fails to compile when there is a new one.
+/// Lists the kinds of event. A kind that is not in the list fails to compile.
 macro_rules! kinds {
     ($($kind:ident)*) => {
         const KINDS: &[&str] = &[$(stringify!($kind)),*];
@@ -33,7 +33,7 @@ kinds! {
     PluginAssetDownloadEnd PluginAssetWaitStart PluginAssetWaitEnd CredentialRefresh Unknown
 }
 
-/// What a target left behind, all of it.
+/// What a failed target left behind, with every field set.
 fn left_behind() -> Json {
     json!({
         "log_path": "l", "sandbox": "s", "outputs": "o", "outputs_not_kept": ["n"],
@@ -43,7 +43,7 @@ fn left_behind() -> Json {
     })
 }
 
-/// A failure with all that heph can know of one.
+/// A failure with every field set.
 fn failure() -> Json {
     json!({
         "addr": "//p:t", "file": "p/f", "entry": "//p:e",
@@ -82,13 +82,13 @@ fn refresh() -> Json {
     })
 }
 
-/// `json!` of each, for a list too long for one `json!`.
+/// Calls `json!` for each item, because the list is too long for one `json!`.
 macro_rules! jsons {
     ($($each:tt),* $(,)?) => { vec![$(json!($each)),*] };
 }
 
-/// One event of each kind with every field set, and three with as little as
-/// their kind allows.
+/// One event of each kind with every field set. `ResultEnd` and `ExecuteEnd`
+/// each have a second event, with as little as the kind allows.
 fn events() -> Vec<Json> {
     let left_behind = left_behind();
     let refresh = crate::driver::with(&refresh(), &json!({"type": "CredentialRefresh"}));
@@ -166,7 +166,7 @@ fn events() -> Vec<Json> {
         {"type": "RemoteCacheSkipped", "addr": "//p:t", "cache": "c", "credential": "//p:c",
          "reason": "r", "cause": "abandoned", "needed_by": "//p:u"},
         refresh,
-        // heph's own displays only: a hook hears none of the six.
+        // Only heph's own displays use the next six. A hook gets none of them.
         {"type": "PluginAssetDownloadStart", "id": 7, "plugin": "p", "asset": "a"},
         {"type": "PluginAssetDownloadProgress", "id": 7, "bytes": 1, "total_bytes": 2},
         {"type": "PluginAssetDownloadRetry", "id": 7, "attempt": 1, "wait_ms": 1, "reason": "r"},
@@ -177,8 +177,8 @@ fn events() -> Vec<Json> {
     ]
 }
 
-/// Event number `at` of a stream, from its plain form. Fails where the form
-/// and the event do not say the same, so that no field here is one heph drops.
+/// The event at time `at`, from its JSON form. Fails if the event does not give
+/// the same JSON back. Without this, heph could ignore a field of a sample.
 pub fn event(at: usize, kind: &Json, fetch: Option<&str>) -> anyhow::Result<BuildEvent> {
     let mut plain = json!({"at_unix_ms": at, "kind": kind});
     if let (Some(credential), Some(o)) = (fetch, plain.as_object_mut()) {
@@ -239,7 +239,7 @@ pub async fn hooks(link: &dyn Link) -> anyhow::Result<()> {
     // No event ever came.
     ends(of(&loaded, "silent")?).await?;
 
-    // heph goes on while the hook is busy, and waits for it at the end.
+    // heph continues while the hook is busy, and waits for it at the end.
     let (slow, from) = (of(&loaded, "slow")?, s.here()?);
     for kind in [&start, &hit] {
         slow.on_event(&event(0, kind, None)?);

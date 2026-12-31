@@ -1,4 +1,4 @@
-//! How a call of a plugin's credential source ends when it doesn't end well.
+//! How a call of a plugin's credential source ends when it fails, panics, or is cancelled or dropped.
 
 use super::logins::all_questions;
 use super::sources::{Answers, Heph, ends_in, gone, questions, source_of};
@@ -14,7 +14,8 @@ use hplugin_exec::pluginexec::Driver as Bash;
 use serde_json::{Value as Json, json};
 use std::collections::HashMap;
 
-/// Every op, and what heph calls it in an error. The first two have nothing to ask.
+/// Every operation of a source, with its name in heph's errors. In the first two, which have no such name,
+/// the source cannot ask heph anything.
 const OPS: [(&str, Option<&str>); 6] = [
     ("yields", None),
     ("sign_in", None),
@@ -24,7 +25,8 @@ const OPS: [(&str, Option<&str>); 6] = [
     ("sign_in_status", Some("sign-in status")),
 ];
 
-/// The answer of `op`, which does what `told` says, as its `Debug`.
+/// Calls `op` with the config `told`, which says what the source does. Returns the `Debug` text of the
+/// answer.
 async fn asked(
     source: &dyn CredentialSource,
     heph: &Heph,
@@ -48,7 +50,7 @@ async fn asked(
     answer.expect("it ends")
 }
 
-/// The questions that a source has during `op`.
+/// The questions that a source can ask during `op`.
 fn questions_of(op: &str) -> Vec<Json> {
     match op {
         "login" => all_questions().map(|(question, ..)| question).collect(),
@@ -56,8 +58,8 @@ fn questions_of(op: &str) -> Vec<Json> {
     }
 }
 
-/// heph asks an error what it is. That stays so when the text around it is more than an error may
-/// have, and is cut.
+/// heph recognizes an error by its type. The type survives even when the text around it is longer than an
+/// error may have, and is cut.
 #[tokio::test]
 async fn a_sources_failure_keeps_its_type_in_every_op() {
     let (source, heph) = (source_of("signs_in"), Heph::new(Answers::Well));
@@ -98,13 +100,14 @@ async fn a_sources_panic_says_whose_it_is_and_in_which_op() {
         assert!(why.contains(of), "{why}");
         assert!(why.contains(&format!("during {op}")), "{why}");
         assert!(why.contains("a panic in a source"), "{why}");
-        // It is asked again like any other.
+        // The source still works after the panic.
         let again = asked(&*source, &heph, op, &json!({})).await;
         again.expect(op);
     }
 }
 
-/// What no message can hold is the plugin's failure, which names the part, and not a wrong answer.
+/// A protocol message cannot hold every answer, for example a path that is not UTF-8. The call then fails
+/// with an error of the plugin that names the bad part. heph does not get a wrong answer.
 #[tokio::test]
 async fn an_answer_that_cannot_be_sent_is_a_failure() {
     let (source, heph) = (source_of("signs_in"), Heph::new(Answers::Well));
@@ -117,7 +120,8 @@ async fn an_answer_that_cannot_be_sent_is_a_failure() {
     again.expect("acquire");
 }
 
-/// Who has signed in is signed in. heph shows the end as not known, and the log says why.
+/// A source can report an end of the session that is not a time. The login still succeeds. heph then has no
+/// end for the session, and its log says why.
 #[tokio::test]
 async fn an_end_that_is_no_time_fails_no_login() {
     listen();
@@ -133,7 +137,8 @@ async fn an_end_that_is_no_time_fails_no_login() {
     assert!(warned, "{logged:?}");
 }
 
-/// A request that is cancelled in heph's work for a source is no failure of anybody's, in whichever op.
+/// When the request is cancelled while heph works on a question, the call ends as cancelled and not as
+/// failed, in every operation.
 #[tokio::test]
 async fn a_question_that_is_cancelled_cancels_its_call() {
     let (source, heph) = (source_of("signs_in"), Heph::new(Answers::Stops));
@@ -147,8 +152,9 @@ async fn a_question_that_is_cancelled_cancels_its_call() {
     }
 }
 
-/// Only heph's own cancel is one. Of a source that says so by itself, also after heph has answered it
-/// well or it has let go of a question, somebody has to read what is wrong.
+/// Only heph can cancel a call. A source that reports a cancel by itself has failed, so that the user sees
+/// the error. This also holds after heph has answered a question, after a question has failed, and after
+/// the source has dropped a question.
 #[tokio::test]
 async fn a_source_that_only_says_it_was_cancelled_has_failed() {
     for (answers, asks) in [
@@ -185,8 +191,9 @@ async fn a_source_that_is_dropped_ends_in_every_op() {
     }
 }
 
-/// A lookup is the only thing of a call that a source can keep, and heph's environment has secrets. As a
-/// lookup has no word for a refusal, a variable reads as unset.
+/// The lookup of variables is the only part of a call that a source can keep, and heph's environment has
+/// secrets. After the call a kept lookup must therefore answer nothing. A lookup cannot return a refusal, so
+/// the variable reads as unset.
 #[tokio::test]
 async fn a_variable_is_unset_once_the_call_has_ended() {
     let (source, heph) = (source_of("signs_in"), Heph::new(Answers::Well));
@@ -196,10 +203,11 @@ async fn a_variable_is_unset_once_the_call_has_ended() {
             let dir = tempfile::tempdir().expect("a directory");
             let ended = ends_in(&dir);
             let asks = json!([["keeps_env"], ["kept_env", "TOKEN"]]);
-            // `acquire` says what it heard in why it needs a login: a credential hides it.
+            // `acquire` returns what it heard as the reason for a login. The `Debug` text of a credential
+            // would hide it.
             let mut keeps = json!({"asks": asks, "file": ended, "needs_login": "tool"});
             if dropped {
-                // The last question says that it has kept the lookup.
+                // When heph gets the last question, the source has already kept the lookup.
                 keeps["asks"] = json!([["keeps_env"], ["run_command", "tool"]]);
                 let heph = Heph::new(Answers::Never);
                 tokio::select! {
@@ -208,14 +216,14 @@ async fn a_variable_is_unset_once_the_call_has_ended() {
                 }
             } else {
                 let answer = asked(&*source, &heph, op, &keeps).await.expect(op);
-                // Its answer is there as a `Debug`.
+                // The answer is a `Debug` text, so what the source heard is escaped in it.
                 assert!(
                     answer.contains(&there.escape_debug().to_string()),
                     "{op}: {answer}"
                 );
             }
             gone(&ended).await;
-            // This call has the variable, and what the other one kept does not get it.
+            // The lookup of this new call has the variable. The lookup kept from the earlier call does not.
             let asks = json!([["kept_env", "TOKEN"], ["env", "TOKEN"]]);
             let asks = json!({"asks": asks, "needs_login": "tool"});
             let answer = asked(&*source, &heph, op, &asks).await.expect(op);
@@ -228,7 +236,7 @@ async fn a_variable_is_unset_once_the_call_has_ended() {
     }
 }
 
-/// The questions of `op`, with a secret wherever one may have it.
+/// The questions of `op`, and more of them with a secret in each place that can have one.
 fn secret_questions(op: &str) -> Vec<Json> {
     let mut all = questions_of(op);
     all.extend([
@@ -245,8 +253,8 @@ fn secret_questions(op: &str) -> Vec<Json> {
     all
 }
 
-/// Every op and question, for every way in which it can end. What a source itself says of a secret is
-/// its own, so this one says nothing.
+/// Tries every operation and question, with every way in which it can end. heph cannot hide a secret that a
+/// source itself puts into its answer, so this source does not repeat what it heard.
 #[tokio::test]
 async fn a_sources_secrets_are_in_no_error_no_log_and_no_debug_output() {
     listen();
@@ -270,7 +278,7 @@ async fn a_sources_secrets_are_in_no_error_no_log_and_no_debug_output() {
             for question in secret_questions(op) {
                 let env = question[0] == "env" || question[0] == "env_elsewhere";
                 let answer = asked(&*source, &heph, op, &told(json!({"asks": [question]}))).await;
-                // Only a variable is there however heph answers the rest.
+                // Only the lookup of a variable succeeds however heph answers the other questions.
                 match answer {
                     Ok(answer) if well || env => hides(&answer),
                     Err(why) if !well && !env => error_hides(&why),
@@ -285,7 +293,8 @@ async fn a_sources_secrets_are_in_no_error_no_log_and_no_debug_output() {
         }
     }
 
-    // What a source has in its hand when heph asks it nothing more, and when no message can hold it.
+    // The source holds secrets when it reports that a login is needed, when no message can hold its answer,
+    // and when heph drops the call.
     let heph = Heph::new(Answers::Well);
     let reads = json!([["run_command", "tool"], ["state_read", "session"]]);
     let answer = json!({"asks": reads, "needs_login": "tool"});
@@ -293,7 +302,7 @@ async fn a_sources_secrets_are_in_no_error_no_log_and_no_debug_output() {
     hides(&answer.expect("nobody is signed in"));
     for (op, more) in [
         ("acquire", json!({"asks": reads, "path": "no text"})),
-        // The error of a text that is none has all of it.
+        // The error for output that is not UTF-8 contains all the bytes of the output.
         ("acquire", json!({"asks": [["run_command", "binary"]]})),
     ] {
         let why = asked(&*source, &heph, op, &told(more)).await;
@@ -322,11 +331,12 @@ async fn a_sources_secrets_are_in_no_error_no_log_and_no_debug_output() {
     log_hides();
 }
 
-/// The other way round: a source is told why heph has no answer, which can be another plugin's words. It
-/// goes on and says what it heard, in every op and for each question.
+/// heph tells a source why it has no answer, and that text can come from another plugin and hold its secret.
+/// The source goes on and repeats what it heard, so the test sees it in every operation and for each
+/// question.
 #[tokio::test]
 async fn a_source_does_not_hear_a_secret_in_why_heph_has_no_answer() {
-    // Not that of the other tests, which are of a source that has it.
+    // This is not the secret of the other tests, because their source may know that one.
     const OF_ANOTHER: &str = "sources-secret-0123456789";
     logs::add_log_redaction("sources", [OF_ANOTHER]);
     let quotes = Answers::Quotes("no access to /etc/x with sources-secret-0123456789!");
@@ -334,7 +344,8 @@ async fn a_source_does_not_hear_a_secret_in_why_heph_has_no_answer() {
     let mut leaks = Vec::new();
     for (op, _) in OPS.into_iter().filter(|(_, during)| during.is_some()) {
         for question in questions_of(op) {
-            // `acquire` says it in why it needs a login: a credential hides it.
+            // `acquire` returns what it heard as the reason for a login. The `Debug` text of a credential
+            // would hide it.
             let told = json!({"asks": [question], "ignores": true, "needs_login": "tool"});
             let heard = asked(&*source, &heph, op, &told).await.expect(op);
             assert_eq!(heph.was_asked().len(), 1, "{op} {question}");
@@ -349,8 +360,8 @@ async fn a_source_does_not_hear_a_secret_in_why_heph_has_no_answer() {
     assert!(leaks.is_empty(), "{} hear it: {leaks:?}", leaks.len());
 }
 
-/// Every question in every op, on heph's only thread and the plugin's only free one: first one after
-/// the other, then all of them at once.
+/// Asks every question in every operation, first one after the other, then all at once. heph has only one
+/// thread, and the plugin has only one free thread.
 #[tokio::test]
 async fn a_source_that_asks_heph_does_not_deadlock() {
     let (source, heph) = (source_of("signs_in"), Heph::new(Answers::Well));
@@ -358,7 +369,7 @@ async fn a_source_that_asks_heph_does_not_deadlock() {
     alone.expect("the plugin has one thread left");
     let asks = |op| {
         let mut asks = questions_of(op);
-        // The free thread waits for this one inside its poll.
+        // This question blocks the plugin's free thread inside a poll, until another thread has the answer.
         asks.push(json!(["env_elsewhere", "TOKEN"]));
         asks
     };
@@ -390,8 +401,8 @@ fn value(json: &Json) -> Value {
     }
 }
 
-/// heph itself, with one credential, `//auth:c`, that the fixture's source obtains as `told`, and a
-/// target that has it, `//x:uses`.
+/// An engine with the credential `//auth:c` and the target `//x:uses`, which uses it. The fixture's source
+/// obtains the credential, with the config `told`.
 fn engine(home: &Path, told: &Json) -> Arc<Engine> {
     let mut engine = Engine::new(Config::for_tests(home)).expect("an engine");
     let loaded = load(&library(), &given("signs_in", home), Handle::current());
@@ -438,7 +449,7 @@ fn engine(home: &Path, told: &Json) -> Arc<Engine> {
     Arc::new(engine)
 }
 
-/// `heph auth login` of `//auth:c`.
+/// Does what `heph auth login` does for `//auth:c`.
 async fn signs_in(engine: &Arc<Engine>, state: &Arc<RequestState>) -> anyhow::Result<SourceLogin> {
     let addr = parse_addr("//auth:c")?;
     let spec = engine.clone().get_spec(state.clone(), &addr).await?;
@@ -452,12 +463,13 @@ async fn signs_in(engine: &Arc<Engine>, state: &Arc<RequestState>) -> anyhow::Re
     login.await
 }
 
-/// A command prints the credential, also where it says what went wrong, and fails; or its source does.
-/// What heph tells of it, to the terminal, `--json` and a session, is an event or a failure.
+/// A command prints the credential to its output and in its error message. Then the command fails, or its
+/// source does. Everything that heph shows of this, in the terminal, in `--json` and in a session, comes
+/// from an event or a recorded failure, so neither may have the secret.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sources_secrets_are_in_no_event_and_no_recorded_failure() {
     listen();
-    // The config may be shown, so the script has the secret in two parts.
+    // heph may show the config, so the script in it has the secret in two parts.
     let (one, two) = SECRET.split_at(5);
     let says = format!("s={one}; s=${{s}}{two}; echo $s; echo refused: $s >&2");
     for (script, goes) in [
@@ -506,7 +518,7 @@ async fn a_sources_secrets_are_in_no_event_and_no_recorded_failure() {
             }
             assert!(count > 0 || op == "login", "{op}");
             hides(&shown);
-            // What the command said is there, but for the secret.
+            // If the command failed, its error message is shown without the secret.
             let said = shown.contains("refused:");
             assert!(said || !goes.is_null(), "{op}: {shown}");
         }
@@ -514,8 +526,8 @@ async fn a_sources_secrets_are_in_no_event_and_no_recorded_failure() {
     log_hides();
 }
 
-/// What a source runs is a process of heph's, which nobody else would end: it goes with the call that
-/// wanted it.
+/// heph runs the commands of a source, so only heph can end them. A command ends with the call that asked
+/// for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sources_process_ends_with_the_call() {
     let addr = parse_addr("//auth:c").expect("an address");
@@ -559,8 +571,8 @@ async fn a_sources_process_ends_with_the_call() {
             panic!("no process of {op}; it has ended: {}", call.is_finished());
         };
         if op == "login" {
-            // On macOS a login has its thread while a command of it runs, and can't be dropped
-            // meanwhile. It ends with its request, as at a Ctrl-C.
+            // On macOS a login occupies its thread while it runs a command, and cannot be dropped during
+            // that time. It ends when its request is cancelled, as with a Ctrl-C.
             state.ctoken().cancel();
             let ended = tokio::time::timeout(LONG, call).await;
             let ended = ended.expect("it ends").expect("no panic");

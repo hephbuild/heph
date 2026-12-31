@@ -1,4 +1,5 @@
-//! Whether this heph has what the manifest of a native plugin asks for, before its library is there.
+//! Checks that this heph has what the manifest of a native plugin asks for, before heph has the
+//! plugin's library.
 
 use crate::errors::HephProtocol;
 use plugin_abi::agree::{NoConnection, Offer, Switches};
@@ -18,7 +19,7 @@ impl std::fmt::Display for Unmet {
 
 impl std::error::Error for Unmet {}
 
-/// An [`Unmet`] says what heph lacks, with what `switches` hold back.
+/// Fails with an [`Unmet`] that says what heph lacks. What `switches` turn off counts as lacking.
 pub fn check(requires: &Requires, switches: &Switches) -> anyhow::Result<()> {
     let full = heph_hello("heph")?;
     let offer = Offer {

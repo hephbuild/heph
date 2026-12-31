@@ -1,5 +1,5 @@
-//! A host that passes on what heph and its guests say to each other. A guest's root is the author's, and
-//! nothing here reads what goes through it.
+//! Serves heph's calls to a host that passes on the messages between heph and its guests. The author
+//! provides the root of each guest, and nothing here reads the messages that go through it.
 
 use super::components::Components;
 use super::drops::Held;
@@ -16,21 +16,23 @@ use plugin_abi::session::{self, Cx, Own, Refs, Remote};
 use std::pin::pin;
 use std::sync::Arc;
 
-/// heph's root ([`HephEnd::root`]), to serve to a guest that the host reaches over a
-/// connection of its own. It passes everything on, and objects come back as whose they are.
+/// Wraps heph's root ([`HephEnd::root`]) for a guest that the host reaches over a connection of its
+/// own. The result passes everything on. An object that comes back to its owner is the original
+/// object again.
 pub fn pass_heph_on(root: Arc<link::Remote>) -> Arc<dyn Object> {
     link::relay::pass_on(root, encode_error)
 }
 
-/// The same for the root of such a guest, for [`GuestEnd::root`]. `open` is dropped as the guest ends:
-/// put the connection there, and whatever else goes with the guest. heph waits for that drop, so it may
-/// wait for nothing.
+/// Like [`pass_heph_on`], for the root of such a guest. The result goes into [`GuestEnd::root`]. `open`
+/// is dropped when the guest ends, so put the connection there, and everything else that must end with
+/// the guest. heph waits for that drop, so the drop must not wait for anything.
 pub fn pass_guest_on(root: Peer, open: impl Send + Sync + 'static) -> Arc<dyn Object> {
     link::relay::pass_on_to(root, open, encode_error)
 }
 
-/// An error as the protocol has it, for a [`link::Refusal::Error`] and to connect to a guest with. A guest
-/// that has died is one too: anything else that says so would mean the host.
+/// Encodes an error in the form that the protocol uses. Use it for a [`link::Refusal::Error`], and give
+/// it to the connection to a guest. Report the death of a guest with it too: any other refusal would
+/// say that the host has died.
 pub fn encode_error(text: &str) -> Vec<u8> {
     session::encode_error::<PluginProtocol>(text)
 }
@@ -53,7 +55,7 @@ pub(super) fn serve(relay: Arc<dyn Relay>, to: &mut Components<'_>) -> anyhow::R
 
 fn decl(info: RelayInfo) -> pb::HostDecl {
     pb::HostDecl {
-        // Later ones too: it reads nothing of them.
+        // The relay does not read the messages, so it also runs kinds that a later heph adds.
         runs: Some(pb::host_decl::EveryKind::default().into()),
         answers_for_guests: Some(false),
         requires_summary: Some(info.requires_summary),
@@ -68,7 +70,7 @@ struct Served {
 }
 
 impl Served {
-    /// One for each call, so that none drops the author's host on a thread of heph's.
+    /// Each call gets its own `Held`. Otherwise a call could drop the author's host on a thread of heph.
     fn relay(&self) -> Held<Arc<dyn Relay>> {
         Held::new(&self.of, "drop", self.relay.clone())
     }
@@ -106,7 +108,7 @@ impl host::Host for Served {
         let read = move || files(request);
         let files = runtime::waits(&self.of, "open", key.clone(), read).await?;
         let (relay, heph) = (self.relay(), HephEnd::new(hello, heph));
-        // Dropped, or cancelled, it ends the author's future.
+        // If heph drops or cancels this call, the author's future ends too.
         let opened = runtime::spawn(&self.of, "open", key, async move {
             let opened = relay.open(files, heph);
             match select(opened, pin!(cx.cancelled())).await {

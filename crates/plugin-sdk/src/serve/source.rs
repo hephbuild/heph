@@ -1,4 +1,4 @@
-//! A credential source, as heph asks it.
+//! Serves heph's calls to a credential source.
 
 use super::components::Components;
 use super::drops::Held;
@@ -23,7 +23,8 @@ pub(super) fn serve(
     to: &mut Components<'_>,
 ) -> anyhow::Result<()> {
     let (name, of) = to.named("credential source", || Ok(source.name().to_owned()))?;
-    // One that panics signs in, so that whoever asks for it sees that.
+    // A source that panics here is declared with a sign-in. The caller that asks for the sign-in then
+    // gets the panic as an error.
     let signs_in = of.says("sign_in", || source.sign_in().is_some());
     let signs_in = signs_in.unwrap_or(true);
     let root = to.workspace_root.to_owned();
@@ -39,7 +40,6 @@ pub(super) fn serve(
     )
 }
 
-/// A source, served.
 struct Served {
     source: Held<Arc<dyn CredentialSource>>,
     of: Component,
@@ -47,7 +47,7 @@ struct Served {
 }
 
 impl Served {
-    /// What the source may use for one call.
+    /// The context that the source may use during one call.
     fn heph(&self, context: convert::Context, mut refs: Refs) -> anyhow::Result<Heph> {
         let convert::Context {
             cx,
@@ -108,7 +108,8 @@ impl source::Source for Served {
     }
 }
 
-/// A source says once whether it signs in, and is asked for its [`SignIn`] again at each call.
+/// The error for a source that declared a sign-in and then returns none. The source declares this only
+/// once, but is asked for its [`SignIn`] again at each call.
 ///
 /// [`SignIn`]: hplugin::credential::source::SignIn
 const NO_SIGN_IN: &str = "the source has no sign-in any more";
@@ -162,7 +163,7 @@ impl source::SignIn for Served {
     }
 }
 
-/// heph, as a source asks it during one call.
+/// Lets a source ask heph for things during one call.
 struct Heph {
     cx: Arc<source_cx::Handle>,
     root: PathBuf,
@@ -185,7 +186,7 @@ impl SourceContext for Heph {
 
     fn env_lookup(&self) -> Arc<dyn EnvLookup> {
         let cx = self.cx.clone();
-        // One that heph can't answer reads as unset: a lookup has no word for a failure.
+        // A variable that heph cannot answer for looks unset, because a lookup cannot return an error.
         Arc::new(move |name: &str| {
             let reply = cx.env(convert::env_request_to_pb(name));
             reply.ok().and_then(convert::env_reply_from_pb)
@@ -244,7 +245,7 @@ impl SourceContext for Heph {
     }
 }
 
-/// Only a login gets heph as this: outside of one, heph refuses both.
+/// Only a login gets this context. Outside a login, heph refuses both calls.
 #[async_trait::async_trait]
 impl LoginContext for Heph {
     async fn run_interactive(&self, req: CommandRequest) -> anyhow::Result<CommandExit> {

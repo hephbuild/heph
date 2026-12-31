@@ -1,13 +1,13 @@
-//! A panic in plugin code at the seam: who it is named after, and where its
-//! text goes.
+//! A panic in plugin code during a call from the host: which component the error
+//! names, and where the panic's text goes.
 //!
-//! The SDK catches every panic of a call the host makes into the plugin and
-//! returns it as that call's error ([`SeamLabel::panicked`]). The message is
-//! the error's; std's panic hook would print it a second time, raw, on
-//! stderr, before the error was even rendered. So a panic inside a
-//! [`guarded`] call goes to `tracing` at `debug`, with its location, and only
-//! a panic outside one keeps the hook it had. The function that builds
-//! the plugin is guarded too ([`catch`]).
+//! The SDK catches every panic of a call that the host makes into the plugin,
+//! and returns it as that call's error ([`SeamLabel::panicked`]). The error
+//! holds the panic's message. std's panic hook would print the message a second
+//! time, unformatted, on stderr, before heph shows the error. So a panic inside
+//! a [`guarded`] call goes to `tracing` at `debug`, with its location. A panic
+//! outside such a call goes to the previous hook. The function that builds the
+//! plugin is guarded too ([`catch`]).
 
 use std::cell::Cell;
 use std::future::Future;
@@ -15,13 +15,13 @@ use std::pin::Pin;
 use std::sync::{Arc, Once};
 use std::task::{Context, Poll};
 
-/// What a plugin component is called in a seam diagnostic.
+/// The names of a plugin component in the error of a call to it.
 #[derive(Debug, Clone)]
 pub(crate) struct SeamLabel {
     /// The plugin's name, from its manifest. `None` for a component wrapped
     /// without one (an in-process test).
     plugin: Option<Arc<str>>,
-    /// The component's kind: `driver`, `provider` or `function`.
+    /// The word for the component's kind: `driver`, `provider`, `cache backend`.
     kind: &'static str,
     /// The component's name in the engine: `<plugin>.<local>`, `<plugin>`
     /// for one with no local name, or the local name alone with no plugin.
@@ -29,8 +29,8 @@ pub(crate) struct SeamLabel {
 }
 
 impl SeamLabel {
-    /// A component of `plugin`, `local` being the name its own `config()`
-    /// reports (empty for none).
+    /// A component of `plugin`. `local` is the component's local name, empty if
+    /// it has none.
     pub(crate) fn new(plugin: Option<&str>, kind: &'static str, local: &str) -> Self {
         let component: Arc<str> = match (plugin, local) {
             (Some(p), "") => p.into(),
@@ -50,30 +50,31 @@ impl SeamLabel {
         &self.component
     }
 
-    /// The error a panic in `method` turns into, `key` naming what it was
-    /// called on (empty for nothing), and how to see where it panicked:
+    /// The error for a panic in `method`. `key` names what the method was called
+    /// on, and is empty for nothing. The error also says how to see where the
+    /// panic was. It is one line:
     /// "plugin `fault` panicked in driver `fault.drv` during run(//f:l3): boom
-    /// (HEPH_LOG=info,plugin_sdk::seam_panic=debug logs where it panicked)",
-    /// on one line.
+    /// (HEPH_LOG=info,plugin_sdk::seam_panic=debug logs where it panicked)".
     pub(crate) fn panicked(&self, method: &str, key: &str, msg: &str) -> String {
         located(self.failed("panicked", method, key, msg))
     }
 
-    /// As [`panicked`](Self::panicked), for a component of `kind` that
-    /// panicked in the `method` that says its name, so that no label can have it.
+    /// As [`panicked`](Self::panicked), for a component of `kind` that panicked
+    /// in the `method` that returns its name. Its name is not known, so it has
+    /// no label.
     pub(crate) fn panicked_unnamed(plugin: &str, kind: &str, method: &str, msg: &str) -> String {
         located(format!(
             "plugin `{plugin}` panicked in a {kind} during {method}: {msg}"
         ))
     }
 
-    /// The error of `method`, whose answer the plugin cannot send for `why`.
+    /// The error of `method` when the plugin cannot send its answer, because of
+    /// `why`.
     pub(crate) fn unsent(&self, method: &str, why: &anyhow::Error) -> String {
         self.failed("failed", method, "", &format!("{why:#}"))
     }
 
-    /// The error a call the plugin's runtime dropped before it answered
-    /// turns into.
+    /// The error of a call that the plugin's runtime dropped before it answered.
     pub(crate) fn aborted(&self, method: &str, key: &str) -> String {
         self.failed("aborted", method, key, "plugin runtime shut down")
     }
@@ -97,18 +98,18 @@ impl SeamLabel {
     }
 }
 
-/// A panic's error, and how to see where it was.
+/// Adds to a panic's error how to see where the panic was.
 fn located(panicked: String) -> String {
     format!("{panicked} (HEPH_LOG={LOCATION_FILTER} logs where it panicked)")
 }
 
 thread_local! {
-    /// Whether this thread is inside a [`guarded`] call, whose panic is
-    /// caught and returned as its error.
+    /// Whether this thread is inside a [`guarded`] call or a [`catch`], whose
+    /// panic becomes an error.
     static GUARDED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Restores [`GUARDED`] on drop, an unwind included.
+/// Restores [`GUARDED`] on drop, also during an unwind.
 struct Restore(bool);
 
 impl Drop for Restore {
@@ -122,15 +123,15 @@ fn enter() -> Restore {
     Restore(GUARDED.with(|g| g.replace(true)))
 }
 
-/// The `HEPH_LOG` filter a panic's error names, to see the panic's location:
-/// [`install_hook`] logs it at `debug` under this module's target (a
-/// `debug!` here defaults to `module_path!()`), and `info` keeps heph's
-/// default level for everything else.
+/// The `HEPH_LOG` filter that a panic's error names, which shows the panic's
+/// location. [`install_hook`] logs the location at `debug` under this module's
+/// target, because the target of a `debug!` here is `module_path!()`. `info`
+/// keeps heph's default level for everything else.
 const LOCATION_FILTER: &str = concat!("info,", module_path!(), "=debug");
 
-/// Chain a hook in front of the one std has: a guarded panic is logged at
-/// `debug`, any other goes to the hook it replaced. Once per std instance,
-/// which for a cdylib is its own.
+/// Installs a panic hook in front of the current one. It logs a guarded panic
+/// at `debug`, and passes any other to the hook that it replaced. It runs once
+/// per std instance, and a cdylib has its own std.
 fn install_hook() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -153,7 +154,7 @@ fn install_hook() {
     });
 }
 
-/// What a panic said, as well as that can be known.
+/// The message of a panic, or a placeholder if its payload is not a string.
 pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
     if let Some(text) = panic.downcast_ref::<&'static str>() {
         text
@@ -164,15 +165,15 @@ pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
     }
 }
 
-/// `f`, with a panic caught and returned as its text.
+/// Calls `f`. A panic is caught, and its message is the error.
 pub(crate) fn catch<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     let _restore = enter();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .map_err(|p| panic_text(p.as_ref()).to_owned())
 }
 
-/// `fut`, each poll inside a guarded call. The caller still catches the
-/// panic: this only routes its hook output.
+/// Marks each poll of `fut` as guarded. The caller must still catch the panic:
+/// this only decides where the panic hook sends its output.
 pub(crate) fn guarded<F: Future>(fut: F) -> Guarded<F> {
     Guarded { fut }
 }
@@ -223,8 +224,8 @@ mod tests {
         );
     }
 
-    /// The filter the error names does show the location: the hook's event
-    /// passes it, under a subscriber filtered by exactly that string.
+    /// The filter that the error names shows the location: the hook's event
+    /// passes a subscriber with exactly that filter.
     #[test]
     fn the_named_filter_logs_the_panic_location() {
         use tracing_subscriber::layer::SubscriberExt as _;
@@ -254,9 +255,9 @@ mod tests {
             .with_max_level(tracing::Level::TRACE)
             .finish()
             .with(filter);
-        // A second live dispatcher, so the callsite's interest is not cached
-        // from another test's thread, which has none: see `crates/e2e`'s
-        // `capture_logs`.
+        // With one live dispatcher, `tracing` caches the callsite's interest
+        // from the current thread, which can be another test's thread without a
+        // subscriber. With a second one, it asks all dispatchers.
         let _second = hcore::blocking::set_default(&tracing_subscriber::registry().into());
         hcore::blocking::with_default(&subscriber.into(), || {
             catch::<()>(|| panic!("located")).expect_err("it panics");

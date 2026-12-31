@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-/// What every component shares, and what every object the plugin made holds:
-/// the journal's last line says that the last of them is gone.
+/// What every component shares. Every object that the plugin made holds it, so
+/// it is dropped when the last of them is. It then writes the journal's last
+/// line.
 pub struct Core {
     pub script: Json,
     pub host: Arc<dyn HostSide>,
@@ -23,7 +24,8 @@ pub struct Core {
     journal: Mutex<std::fs::File>,
 }
 
-/// Where the journal says that nothing of the plugin is left.
+/// The `at` of the journal's last line, which says that nothing of the plugin is
+/// left.
 pub const GONE: &str = "gone";
 
 /// What the journal says once a call waits for its cancellation.
@@ -32,17 +34,18 @@ pub const WAITING: &str = "waiting";
 /// What the journal says once a call is at a `gate`.
 pub const GATE: &str = "gate";
 
-/// The file that is there once a log line that waited for `gate`, by `after`, is
-/// written, whether anybody heard it or not.
+/// The file that shows that a log line which waited for `gate`, by `after`, is
+/// written. It is there even when nothing received the line.
 pub fn written(gate: &Path) -> PathBuf {
     gate.with_added_extension("written")
 }
 
-/// What the journal says of a call that was let go before its script ended.
+/// What the journal says of a call that was dropped before its script ended.
 pub const DROPPED: &str = "dropped";
 
 /// What the journal says of a call that is about to fail as its script says: the
-/// facts its error carries, or `"panic"`. What of them arrives is heph's side.
+/// facts that its error carries, or `"panic"`. Which of them arrive is recorded
+/// on heph's side.
 pub const FAILS: &str = "fails";
 
 /// What the journal says when a log line's `watched` field is formatted.
@@ -54,8 +57,9 @@ impl Drop for Core {
     }
 }
 
-/// One call at its script. Dropped while it plays, the call is no longer
-/// polled, and the journal says so. A panic is the script's own doing.
+/// One call that plays its script. If heph stops polling the call and drops it
+/// before the script ends, the journal says so. A panic is not noted here,
+/// because the script asked for it.
 struct Playing<'a> {
     core: &'a Core,
     at: &'a str,
@@ -85,8 +89,8 @@ impl Core {
         }
     }
 
-    /// Appends one line to the journal. A journal that cannot be written makes
-    /// the recording short, which the comparison reports.
+    /// Appends one line to the journal. When the journal cannot be written, the
+    /// recording misses lines, and the comparison of recordings reports that.
     pub fn note(&self, at: &str, what: &str, body: Json) {
         let mut line = json!({"at": at, what: body}).to_string();
         line.push('\n');
@@ -119,8 +123,8 @@ impl Core {
         path.iter().fold(&self.script, |j, k| &j[*k])
     }
 
-    /// The file the `gate` step in `body` waits for, once the journal says that
-    /// the call is there.
+    /// Notes in the journal that the call is at the `gate` step in `body`, and
+    /// returns the file that the step waits for.
     fn gate(&self, at: &str, body: &Json) -> anyhow::Result<PathBuf> {
         let gate = self.root.join(String::from_plain(body)?);
         self.note(at, GATE, body.clone());
@@ -139,7 +143,7 @@ impl Core {
     }
 
     /// `Some` when the step ends the script with a reply. `Err` for the error
-    /// the script asked for, and for a step nobody knows.
+    /// that the script asked for, and for an unknown step.
     fn basic(&self, at: &str, name: &str, body: &Json) -> anyhow::Result<Option<Json>> {
         match name {
             "reply" => return Ok(Some(body.clone())),
@@ -148,7 +152,8 @@ impl Core {
                 self.note(at, FAILS, json!(errors::facts(&error)));
                 return Err(error);
             }
-            // For two calls that fail at once, whose lines would race.
+            // An error that the journal does not note. It is for two calls that
+            // fail at the same time, whose lines would have no fixed order.
             "error_unsaid" => return Err(errors::from_plain(body)),
             "panic" => {
                 self.note(at, FAILS, json!("panic"));
@@ -158,7 +163,7 @@ impl Core {
                 let formatted = |text: &str| self.note(at, FORMATTED, json!(text));
                 crate::logs::log(body, |gate| self.root.join(gate), &formatted)?;
             }
-            // A call that cannot wait holds its thread.
+            // A call that cannot await blocks its thread.
             "gate" => {
                 let gate = self.gate(at, body)?;
                 while !gate.exists() {
@@ -170,11 +175,12 @@ impl Core {
         Ok(None)
     }
 
-    /// Plays `steps` and returns their `reply`, `null` without one. A callback's
-    /// outcome goes to the journal; its error ends the script only where the
-    /// step after it is `fail_with_last`, which returns that very error.
-    /// `gate` waits until there is a file of that name in the workspace's root,
-    /// which is how a test holds a call where it wants it.
+    /// Plays `steps` and returns their `reply`, or `null` without one.
+    ///
+    /// The outcome of a callback goes to the journal, and its error does not end
+    /// the script. A later `fail_with_last` step returns the last such error
+    /// itself. `gate` waits until a file of that name is in the workspace's
+    /// root. A test uses it to stop a call at a chosen step.
     pub async fn play(
         &self,
         at: &str,
@@ -192,7 +198,7 @@ impl Core {
         reply
     }
 
-    /// [`Self::play`], but for what the journal says of a call let go.
+    /// [`Self::play`], without the journal's line for a dropped call.
     async fn steps(
         &self,
         at: &str,
@@ -247,8 +253,8 @@ impl Core {
         Ok(Json::Null)
     }
 
-    /// Calls a function of any plugin's through heph. Its `root` is the
-    /// workspace's where the step says none.
+    /// Calls a function of any plugin through heph. Without a `root` in the
+    /// step, it is the root of the workspace.
     pub(crate) async fn call_function(&self, body: &Json) -> anyhow::Result<FnOutcome> {
         let o = object(
             body,
@@ -278,7 +284,7 @@ fn panics(text: &str) -> ! {
     panic!("{text}")
 }
 
-/// The callbacks one kind of call has beside those every call has.
+/// The callbacks that one kind of call has beside those that every call has.
 #[async_trait::async_trait]
 pub trait Port: Send {
     /// `None`: not a step of this port.

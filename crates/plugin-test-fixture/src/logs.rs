@@ -10,17 +10,18 @@ use std::time::Duration;
 use tracing::Level;
 
 /// What the step says. The names of a line's fields are constants in `tracing`,
-/// so these are all it can have, each left out where the script leaves it out.
+/// so a line can have only the fields here. A field that the script leaves out
+/// is not in the line.
 struct Line {
     level: String,
     message: String,
-    /// One of the names in [`Line::write`]; the fixture's own without one.
+    /// One of the names in [`Line::write`]. Without it, the fixture's own target.
     target: Option<String>,
     text: Option<String>,
     shown: Option<String>,
     debug: Option<String>,
     number: Option<u64>,
-    /// A field that tells the journal each time it is formatted.
+    /// A field that adds a line to the journal each time it is formatted.
     watched: Option<String>,
     /// The text of a field of the span the line is in.
     span: Option<String>,
@@ -40,7 +41,8 @@ impl fmt::Debug for Watched<'_> {
     }
 }
 
-/// Writes the line, whose target and level must be constants.
+/// Writes the line. A macro, because `tracing` needs the target and the level to
+/// be constants.
 macro_rules! event {
     ($line:ident, $formatted:ident, $target:expr) => {
         event!($line, $formatted, $target;
@@ -81,8 +83,8 @@ impl Line {
         Ok(())
     }
 
-    /// The line as a dependency writes it that logs through the `log` crate,
-    /// whose target can be anything.
+    /// Writes the line as a dependency does that logs through the `log` crate.
+    /// Its target can be any text.
     fn write_with_log(&self) -> anyhow::Result<()> {
         let level: log::Level = self.level.parse().ok().context("no such log level")?;
         let target = self.target.as_deref().unwrap_or(module_path!());
@@ -91,11 +93,13 @@ impl Line {
     }
 }
 
-/// Plays the step. `crate` is `"log"` for a line through that crate. With
-/// `thread` it is written on a thread of its own, and the step waits for it.
-/// With `after` nothing waits: that thread writes the line once the gate of that
-/// name is open, whatever has become of the call and of the plugin, and then makes
-/// the file [`written`].
+/// Plays the step.
+///
+/// - `crate`: `"log"` writes the line through that crate.
+/// - `thread`: a separate thread writes the line, and the step waits for it.
+/// - `after`: the name of a gate. A separate thread writes the line once the gate
+///   is open, even when the call or the plugin has ended, and then makes the file
+///   [`written`]. The step does not wait.
 pub fn log(
     body: &Json,
     gate: impl Fn(&str) -> PathBuf,

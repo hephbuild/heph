@@ -1,6 +1,7 @@
-//! Credential sources: what heph asks them, what they ask back while they
-//! answer, and signing in. No call takes a cancellation token: heph drops the
-//! call, or fails what the source asked. Every secret here is made up and says so.
+//! Credential sources: what heph asks them, what they ask heph while they
+//! answer, and signing in. No call takes a cancellation token. To end a call,
+//! heph drops it, or fails the question that the source asked. Every secret here
+//! is made up, and its text says so.
 
 use crate::driver::with;
 use crate::ending::until;
@@ -32,16 +33,16 @@ fn sign_in(source: &dyn CredentialSource) -> anyhow::Result<&dyn SignIn> {
     source.sign_in().context("a source that signs in")
 }
 
-/// heph's side of a source's call: it records what it is asked, and answers
-/// from `says`, `{question: {what it is about: reply | {"error": …} |
-/// "never"}}`.
+/// heph's side of a source's call. It records what the source asks, and answers
+/// from `says`, which has the form `{question: {what it is about: reply |
+/// {"error": …} | "never"}}`.
 pub struct Ctx {
     pub record: Record,
     pub root: PathBuf,
     pub state_dir: Option<PathBuf>,
     pub kinds: Vec<MaterialKindDecl>,
     pub says: Json,
-    /// Told when a question that is never answered is asked.
+    /// Notified when the source asks a question whose answer is `"never"`.
     pub asked: Notify,
 }
 
@@ -146,7 +147,8 @@ impl LoginContext for Ctx {
     }
 }
 
-/// heph's side where a source keeps no state: what a context does by default.
+/// heph's side for a source that keeps no state. It uses the default methods of
+/// [`SourceContext`].
 struct Stateless;
 
 #[async_trait::async_trait]
@@ -172,7 +174,7 @@ impl SourceContext for Stateless {
     }
 }
 
-/// The calls a source answers in its own time.
+/// The calls that give a source a context, so it can ask heph while it answers.
 #[derive(Clone, Copy, Debug)]
 pub enum Op {
     Probe,
@@ -184,7 +186,7 @@ pub enum Op {
 pub const OPS: [Op; 4] = [Op::Probe, Op::Acquire, Op::Login, Op::Status];
 
 impl Op {
-    /// Where the script has the steps of this call.
+    /// The key of this call's steps in the script.
     pub fn key(self) -> &'static str {
         match self {
             Self::Probe => "probe",
@@ -195,7 +197,7 @@ impl Op {
     }
 }
 
-/// Makes call `op`; a login asks for everything again.
+/// Makes the call `op`. A login sets both `reauth` and `rechoose`.
 pub async fn ask(
     source: &dyn CredentialSource,
     op: Op,
@@ -216,7 +218,7 @@ pub async fn ask(
     })
 }
 
-/// A source that plays `steps` in every call, and signs in.
+/// A source that supports sign-in and plays `steps` in every call.
 fn everywhere(steps: &Json) -> Json {
     let calls = OPS.map(|op| (op.key().to_owned(), steps.clone()));
     let more = json!({"yields": steps, "sign_in": steps});
@@ -231,13 +233,15 @@ fn failing() -> anyhow::Result<Vec<(String, Json)>> {
     Ok(failures.iter().map(named).collect())
 }
 
-/// What a call waits at once heph has refused what it asked. heph ends the call
-/// there. Whether the plugin first hears of an error, and goes on to its next
-/// step, is a race.
+/// The gate at which a call waits after heph refused its question. heph ends the
+/// call there. It is a race whether the plugin first gets an error and goes on
+/// to this step.
 pub const REFUSED: &str = "never";
 
-/// The call `at` asks `question`, which heph refuses, or never answers and drops
-/// the call; its next step is the gate [`REFUSED`].
+/// Allows, but does not require, the two lines that the race of [`REFUSED`] can
+/// add to the plugin's journal. The call `at` asks `question`. heph refuses it,
+/// or never answers it and drops the call. The next step of the call is the
+/// gate [`REFUSED`].
 pub fn refuses(s: &mut Scenario, at: &str, question: &str) {
     let failed = format!("plugin `fixture`: host callback `{question}` failed");
     let heard = "a credential source asked heph after its call had ended";
@@ -253,7 +257,7 @@ pub fn refuses(s: &mut Scenario, at: &str, question: &str) {
     s.may_say(json!({"at": at, GATE: REFUSED}));
 }
 
-/// Kinds of material as heph never has them: one has spellings of a field that it lacks.
+/// Kinds of material that heph itself never has. One has aliases for a field that it does not have.
 fn kinds() -> Json {
     json!([
         {"name": "kind", "fields": ["a"], "optional": ["b"], "aliases": {"a": ["x", "y"], "e": []}},
@@ -261,7 +265,7 @@ fn kinds() -> Json {
     ])
 }
 
-/// Kinds as heph has them.
+/// Kinds of material that heph can have.
 fn known_kinds() -> Json {
     json!([
         {"name": "kind", "fields": ["a"], "optional": ["b"], "aliases": {"a": ["x", "y"]}},
@@ -269,7 +273,7 @@ fn known_kinds() -> Json {
     ])
 }
 
-/// A source that does `calls` in full: what it yields, whether it applies, what it acquires.
+/// The full answers of a source: what it yields, whether it applies, and what it acquires.
 fn full_calls() -> [Json; 3] {
     [
         json!({"Fields": ["b", "a"]}),
@@ -278,8 +282,8 @@ fn full_calls() -> [Json; 3] {
     ]
 }
 
-/// What `sources` asks the source `full`, with what heph has: kinds that say nothing of a field
-/// they lack.
+/// What [`sources`] asks the source `full`, but with kinds that heph can have: no kind has aliases for
+/// a field that it does not have.
 pub async fn sources_full(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("sources_full")?;
     let [yields, probe, acquire] = full_calls().map(|reply| json!([{"reply": reply}]));
@@ -303,7 +307,7 @@ pub async fn sources(link: &dyn Link) -> anyhow::Result<()> {
     let login = |argv: Json, reason: Json| json!({"NeedsLogin": {"argv": argv, "reason": reason}});
     let mut says = Map::new();
     let mut add = |name: &str, what: Json| says.insert(name.to_owned(), what);
-    // By name: what it yields, whether it applies, what it acquires.
+    // Each source: its name, what it yields, whether it applies, and what it acquires.
     let [yields, probe, acquire] = full_calls();
     for (name, yields, probe, acquire) in [
         ("full", yields, probe, acquire),
@@ -371,7 +375,7 @@ pub async fn sources(link: &dyn Link) -> anyhow::Result<()> {
             s.got(&format!("{op:?} {name}"), got);
         }
     }
-    // A path need not be UTF-8, and may be there and be empty.
+    // A path can be something else than UTF-8, and a path that is set can be empty.
     let files = source(&loaded, "files")?;
     ctx.root = PathBuf::from_plain(&json!("hex:2fff"))?;
     for state_dir in ["hex:2fff", ""] {
@@ -388,7 +392,7 @@ pub async fn sources(link: &dyn Link) -> anyhow::Result<()> {
         let source = source(&loaded, name)?;
         let yields = source.yields(&Json::Null, &[]).await;
         s.got(&format!("yields {name}"), yields.map(|y| y.to_plain()));
-        // It is the same whatever the call, so one has every kind of failure.
+        // A failure crosses in the same way in each call, so only `acquire` plays every kind.
         let ops = if name == "fails" || name == "panics" {
             &OPS[..]
         } else {
@@ -399,12 +403,12 @@ pub async fn sources(link: &dyn Link) -> anyhow::Result<()> {
             s.got(&format!("{op:?} {name}"), got);
         }
     }
-    // The plugin goes on.
+    // The plugin still answers after the panics and failures.
     s.got("after", ask(files, Op::Probe, &ctx, &Json::Null).await);
     s.check(loaded).await
 }
 
-/// What a source asks heph as it answers, and what it hears.
+/// What a source asks heph while it answers, and what heph replies.
 pub async fn source_asks(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("source_asks")?;
     let skip = json!({"reply": {"Skip": {}}});
@@ -433,7 +437,7 @@ pub async fn source_asks(link: &dyn Link) -> anyhow::Result<()> {
             skip,
         ]),
     );
-    // Each question failing, with the source going on after it.
+    // Each question fails, and the source goes on after it.
     let failed = |name: &str| {
         json!([
             {"resolves": {"program": name, "runner": null}}, command(name), {"choice": [name, ""]},
@@ -448,7 +452,7 @@ pub async fn source_asks(link: &dyn Link) -> anyhow::Result<()> {
         let error = steps.get(0).context("the failure")?;
         answers.insert(name.clone(), error.clone());
     }
-    // Refused by heph itself, which ends the call.
+    // heph itself refuses the question, which ends the call.
     let refused = |r: Json| json!({"error": {"frames": ["outer"], "typed": {"refusal": r}}});
     let choice = json!({
         "addr": "//c:cred", "subject": "who", "id": "id", "options": ["a", ""], "var": "VAR",
@@ -494,7 +498,7 @@ pub async fn source_asks(link: &dyn Link) -> anyhow::Result<()> {
         s.got(name, ask(source, Op::Probe, &ctx, &Json::Null).await);
         s.says(DROPPED, from).await?;
     }
-    // A source that keeps no state, asked by a heph that has none for it.
+    // Here heph keeps no state for the source.
     for name in ["asks", "goes_on"] {
         let got = source(&loaded, name)?.probe(&Stateless, &Json::Null).await;
         let what = format!("{name}, without state");
@@ -503,7 +507,8 @@ pub async fn source_asks(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// Signing in: what a source declares, a login that asks a person, the status.
+/// Signing in: what a source declares, a login that asks a person, and the
+/// sign-in status.
 pub async fn source_sign_in(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("source_sign_in")?;
     let kinds = known_kinds();
@@ -536,7 +541,7 @@ pub async fn source_sign_in(link: &dyn Link) -> anyhow::Result<()> {
                 }},
                 {"choose": {"id": "empty", "options": [], "hint": ""}},
                 choose("fails"),
-                // What every other call can ask, too.
+                // A login can also ask what every other call can ask.
                 {"env": "SET"}, {"state_write": ["token", "made-up-secret"]},
                 {"run_command": {"argv": ["prints"]}},
                 reply(&report(json!(selections))),
@@ -620,8 +625,8 @@ pub async fn source_sign_in(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// A source's call that heph drops, at a gate and while heph is being asked: the
-/// plugin stops too, and answers the next.
+/// heph drops a source's call while the call waits at a gate, and while it waits
+/// for heph's answer. The plugin stops the call too, and answers the next call.
 pub async fn sources_let_go(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("sources_let_go")?;
     let answers = |op: Op| match op {

@@ -92,7 +92,7 @@ fn c_plugin_works_both_ways() {
     works(&loaded(&dir.plugin_c()), "c");
 }
 
-/// Its panic hook, its unwinder and its allocator are not heph's.
+/// The plugin's panic hook, unwinder and allocator are not heph's.
 #[test]
 fn panic_in_a_loaded_plugin_is_an_error() {
     let dir = Dir::new();
@@ -124,7 +124,7 @@ fn a_library_is_never_unloaded() {
     assert_eq!(count(connect(&loaded(&path)).connection.peer()), 2);
 }
 
-/// `dlopen` alone would look for it in the system's directories.
+/// `dlopen` alone would look for a bare name in the system's directories.
 #[test]
 fn relative_path_starts_at_the_current_directory() {
     let error = load(Path::new("no-such-plugin.so")).expect_err("there is none");

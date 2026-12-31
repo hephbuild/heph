@@ -37,20 +37,22 @@ pub struct Load {
 
 /// heph's side of the plugin's own files.
 pub trait Assets: Send + Sync {
-    /// The asset `name`. Dropping the answer stops waiting for it.
+    /// The asset `name`. To drop the future is to stop the wait.
     fn asset(&self, name: &str) -> BoxFuture<'static, anyhow::Result<AssetTree>>;
 }
 
-/// One asset as heph has it: a directory, or the file itself.
+/// One asset as heph holds it.
 #[derive(Clone)]
 pub struct AssetTree {
+    /// The asset's directory, or the file itself for a file asset.
     pub root: PathBuf,
-    /// Each file's path, SHA-256 (empty: the plugin works it out) and whether
-    /// it is executable. A file asset has one, by the asset's name.
+    /// Each file's path, its SHA-256 and whether it is executable. If the
+    /// SHA-256 is empty, the plugin computes it. A file asset has one entry,
+    /// whose path is the asset's name.
     pub files: Vec<(String, String, bool)>,
 }
 
-/// The plugin as the engine holds it, whatever the interface.
+/// The plugin as the engine holds it. It is the same for every [`Link`].
 pub struct Loaded {
     pub provider: Option<Box<dyn Provider>>,
     pub drivers: Vec<(String, Box<dyn ManagedDriver>)>,
@@ -62,31 +64,35 @@ pub struct Loaded {
     pub sources: Vec<Arc<dyn CredentialSource>>,
     pub cache_backends: Vec<Arc<dyn CacheBackendFactory>>,
     pub hosts: Vec<RemoteHost>,
-    /// What an engine holds until it ends. Without it, heph kills what the plugin starts.
+    /// An engine holds this until it ends. Without it, heph kills the processes
+    /// that the plugin starts.
     pub _hold: Box<dyn std::any::Any + Send + Sync>,
 }
 
-/// One way to the plugin.
+/// One way to reach the plugin.
 pub trait Link: Sync {
-    /// The module `main.rs` has its tests in.
+    /// The module of `main.rs` that holds the tests of this link.
     fn tests(&self) -> &'static str;
     /// The newest protocol number that heph speaks over it.
     fn number(&self) -> u32;
     fn load(&self, load: Load) -> anyhow::Result<Loaded>;
-    /// What works for a plugin while this thread waits for its start.
+    /// The runtime that works for a plugin while this thread waits for its start.
     fn works_on(&self) -> anyhow::Result<tokio::runtime::Handle> {
         Ok(tokio::runtime::Handle::current())
     }
-    /// What heph's log shows from now on, as `HEPH_LOG` says it, and the most
-    /// verbose level in it. The whole process has one, as it has all below.
+    /// Sets what heph's log shows. `directives` has the syntax of `HEPH_LOG`, and
+    /// `max` is the most verbose level in it. This setting is global to the
+    /// process, and so is the state that the methods below change.
     fn shows(&self, directives: &str, max: LevelFilter) {
         plugin_runtime::logs::set_plugin_log_filter(directives, Some(max));
     }
-    /// heph holds `secrets`, all of one material of `credential`.
+    /// Tells the log that heph holds `secrets`, all from one material of
+    /// `credential`.
     fn holds(&self, credential: &str, secrets: &[&str]) {
         plugin_runtime::logs::add_log_redaction(credential, secrets.iter().copied());
     }
-    /// heph refreshed `credential`: `new` is what it holds instead of `held`.
+    /// Tells the log that heph refreshed `credential`, and holds `new` instead of
+    /// `held`.
     fn refreshes(&self, credential: &str, held: &[&str], new: &[&str]) {
         let (held, new) = (held.iter().copied(), new.iter().copied());
         plugin_runtime::logs::rotate_log_redaction(credential, held, new);
@@ -99,17 +105,18 @@ pub struct Protocol {
     pub number: u32,
 }
 
-/// The newest protocol number there is.
+/// The newest protocol number that this heph speaks.
 pub fn newest() -> anyhow::Result<u32> {
     Ok(heph_hello("the conformance suite")?.max)
 }
 
 /// The fixture's shared library, which cargo built as a dev-dependency before
-/// this test. Cargo tells nobody where. Each set of features has a unit
-/// directory of its own, and the newest need not be this test's: cargo leaves
-/// one alone that is still fresh. So this goes by cargo's own records. A
-/// unit's has the fingerprint of each of its dependencies, and each unit has
-/// its own beside it.
+/// this test. Cargo does not tell the test where the library is.
+///
+/// Each set of features has its own unit directory. The newest directory may
+/// belong to another set, because cargo does not touch a unit that is still
+/// fresh. So this function reads cargo's own records: the record of a unit has
+/// the fingerprint of each dependency, and each unit stores its own fingerprint.
 fn library() -> anyhow::Result<PathBuf> {
     const CRATE: &str = "plugin_test_fixture_cdylib";
     let name = format!(
@@ -117,8 +124,8 @@ fn library() -> anyhow::Result<PathBuf> {
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     );
-    // `build/<package>/<unit>/out/<file>`, this test and the library alike, and
-    // the records in `fingerprint/` beside `out/`.
+    // This test and the library are both at `build/<package>/<unit>/out/<file>`.
+    // The records are in `fingerprint/`, beside `out/`.
     let exe = std::env::current_exe().context("this test's own path")?;
     let above = |n| exe.ancestors().nth(n);
     let (unit, packages) = above(2)
@@ -144,8 +151,8 @@ fn library() -> anyhow::Result<PathBuf> {
     )
 }
 
-/// The fingerprint that the unit with this `record` was built with of its
-/// dependency `name`, as cargo writes it beside that one.
+/// The fingerprint of the dependency `name` that the unit with this `record` was
+/// built with. It has the form that cargo writes in the dependency's own unit.
 fn fingerprint_of(name: &str, record: &Path) -> anyhow::Result<String> {
     let record: Json = serde_json::from_slice(&std::fs::read(record)?)?;
     // Each is `[package, name, public, fingerprint]`.
@@ -154,14 +161,16 @@ fn fingerprint_of(name: &str, record: &Path) -> anyhow::Result<String> {
     let dep = deps.find(|dep| dep.get(1).is_some_and(|it| it == name));
     let found = dep.and_then(|dep| dep.get(3)).and_then(Json::as_u64);
     let found = found.with_context(|| format!("it has no fingerprint of `{name}`"))?;
-    // Beside the unit it is in hex, the lowest byte first.
+    // The dependency's own unit stores it in hex, the lowest byte first.
     Ok(format!("{:016x}", found.swap_bytes()))
 }
 
-/// The library that the link named `link` opens in this process. A library has
-/// one log subscriber and one process tracker, the first that is set, so no two
-/// links may share one: the first to ask gets the library itself, and any other
-/// a copy of its own, which the system loads as another library.
+/// The library that the link named `link` opens in this process.
+///
+/// A library has one log subscriber and one process tracker, and keeps the first
+/// that is set. So two links must not share a library. The first link that asks
+/// gets the library itself. Each other link gets its own copy, which the system
+/// loads as a separate library.
 pub fn library_of(link: &'static str) -> anyhow::Result<PathBuf> {
     static FIRST: OnceLock<&str> = OnceLock::new();
     static COPIES: Mutex<()> = Mutex::new(());
@@ -177,7 +186,8 @@ pub fn library_of(link: &'static str) -> anyhow::Result<PathBuf> {
     if is(&copy).is_ok_and(|copy| copy == original) {
         return Ok(copy);
     }
-    // Another process may have the old one open, or make the same copy.
+    // Another process may have the old copy open, or may make the same copy now.
+    // So write to a name of this process, then rename.
     let new = copies.join(format!("{link}.{}", std::process::id()));
     let made = std::fs::create_dir_all(&copies)
         .and_then(|()| std::fs::copy(&library, &new))
@@ -233,7 +243,7 @@ pub fn guest(
     loaded(host.guest(&load, requires, entries, link.works_on()?)?)
 }
 
-/// What a heph that speaks up to `number` gives.
+/// `load` in the form that a heph that speaks up to `number` gives to the loader.
 fn given(load: Load, number: u32) -> anyhow::Result<plugin_runtime::load::Load> {
     let Load {
         name,
@@ -277,7 +287,7 @@ fn loaded(c: plugin_runtime::load::Loaded) -> anyhow::Result<Loaded> {
     })
 }
 
-/// The scenario's [`Assets`] as heph has them.
+/// The scenario's [`Assets`] as the [`HostAssets`] that heph's loader takes.
 struct OfScenario(Arc<dyn Assets>);
 
 impl HostAssets for OfScenario {

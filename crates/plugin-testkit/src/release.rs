@@ -10,15 +10,18 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use tokio::runtime::Handle;
 
-/// Whether the `plugin.json` of the plugin `E`, in `crate_dir`, is true of it.
+/// Checks that the `plugin.json` in `crate_dir` describes the plugin `E`. `heph tool plugin pack` makes
+/// the plugin's release from that file.
 ///
-/// `heph tool plugin pack` makes the plugin's release of that file. This holds it to the kinds of
-/// component that `E` creates with `options`, which are for a plugin that is not created without
-/// some, and to the crate: `plugin-<p>-cdylib` is the plugin `<p>`, with a library for each platform
-/// that heph supports. What the library requires, `pack` reads from the library.
+/// - The entries must be the kinds of component that `E` creates. `options` are for a plugin that needs
+///   some to be created.
+/// - The crate `plugin-<p>-cdylib` must be the plugin `<p>`, with a library for each platform that heph
+///   supports.
 ///
-/// Every plugin that heph releases has a test that calls this, and `tests/root/ci_gate.rs` fails for
-/// one without.
+/// This does not check what the library requires, because `pack` reads that from the library.
+///
+/// Every plugin that heph releases has a test that calls this. `tests/root/ci_gate.rs` fails for a
+/// plugin without one.
 pub fn release_manifest<E: Exported>(
     crate_dir: &str,
     options: &[(&str, &str)],
@@ -61,7 +64,7 @@ fn check(manifest: &[u8], path: &Path, creates: &BTreeSet<EntryKind>) -> anyhow:
         listed(creates)
     );
 
-    // All native entries of a manifest name one asset.
+    // All native entries of a manifest name the same asset, so the first one is enough.
     let library = manifest.entries.first().context("no entry")?.path.asset();
     let library = manifest.assets.get(library).context("no library")?;
     let variants = library.variants();
@@ -87,7 +90,8 @@ fn check(manifest: &[u8], path: &Path, creates: &BTreeSet<EntryKind>) -> anyhow:
 mod tests {
     use super::*;
 
-    /// What `pack` publishes all the same, and is not the plugin.
+    /// The check refuses a manifest that does not describe the plugin, even one that `pack` would
+    /// publish.
     #[test]
     fn what_is_not_true_is_refused() {
         let good = include_str!("../../plugin-k8s-cdylib/plugin.json");

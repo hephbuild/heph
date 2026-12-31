@@ -1,5 +1,5 @@
-//! What a driver, a provider and a function say of the types they take: every
-//! type there is, in each of the three.
+//! The types that a driver, a provider and a function declare. Each of the three
+//! declares every type that exists.
 
 use crate::functions::values;
 use crate::harness::Scenario;
@@ -8,7 +8,8 @@ use crate::{driver, provider};
 use plugin_test_fixture::plain::Plain as _;
 use serde_json::{Value as Json, json};
 
-/// Every type that crosses, one inside another where one can be. All but `Any`.
+/// Every type that crosses the interface, except `Any`. A type that can hold
+/// another type does.
 fn types() -> Json {
     json!([
         "String", "Bool", "Int", "Uint", "Float", "Null",
@@ -18,7 +19,7 @@ fn types() -> Json {
     ])
 }
 
-/// A field for each of the `types`, every second one required.
+/// A field for each of the `types`. Every second field is required.
 fn fields(types: &Json) -> Json {
     let types = types.as_array().into_iter().flatten().enumerate();
     let field = |(n, ty): (usize, &Json)| {
@@ -42,8 +43,9 @@ fn says(s: &Scenario, loaded: &Loaded) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Every type and a default of every kind; nothing at all; and `Any`. There is no union of nothing, and
-/// each parameter has a name of its own: heph refuses the plugin that has either, as it loads.
+/// Declares every type and every kind of default, then nothing at all, then `Any`. An empty union and
+/// two parameters with the same name are left out, because heph refuses to load a plugin that has
+/// either.
 pub async fn schemas(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("schemas")?;
     let types = types();
@@ -56,7 +58,7 @@ pub async fn schemas(link: &dyn Link) -> anyhow::Result<()> {
         .enumerate()
         .map(|(n, ty)| json!({"name": named(n), "ty": ty}))
         .collect();
-    // `null` alone is no default; `some` is the default that is null.
+    // A plain `null` means that there is no default. `{"some": null}` is a default whose value is null.
     let with_defaults: Vec<Json> = [json!({"some": null})]
         .into_iter()
         .chain(

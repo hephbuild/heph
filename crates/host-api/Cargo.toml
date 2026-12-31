@@ -7,13 +7,13 @@ edition = "2024"
 workspace = true
 
 [features]
-# See `plugin`'s.
+# Only heph's own crates turn this on. `crates/plugin/Cargo.toml` explains it.
 in-tree = []
 # `Relay`, which no real relay has used yet. It can change in any release.
 unstable-relay = []
 
-# What ends up in every plugin through `plugin-sdk`: never heph's side of the
-# protocol (`plugin-runtime`), what opens libraries, or the store.
+# These end up in every plugin, through `plugin-sdk`. So never add heph's side of
+# the protocol (`plugin-runtime`), the code that opens libraries, or the store.
 [dependencies]
 # The components that a guest can have.
 hcore = { package = "core", path = "../core" }

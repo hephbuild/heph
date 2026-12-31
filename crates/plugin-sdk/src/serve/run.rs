@@ -1,4 +1,4 @@
-//! One run of a target, as the author's driver sees it.
+//! Runs a target with the author's driver.
 
 use super::attached;
 use super::call::Stop;
@@ -37,8 +37,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 
-/// `ours` is heph's end of the run, and `plugin` the plugin's name. `arms_run_clock` is what the driver
-/// said of that as the plugin was created.
+/// `ours` is the handle to heph's end of the run, and `plugin` is the plugin's name. `arms_run_clock`
+/// is the value that the driver declared in `create`.
 pub(super) async fn run(
     driver: &dyn ManagedDriver,
     arms_run_clock: bool,
@@ -91,12 +91,12 @@ async fn asked(
     request.tree_root_path = run.tree_root_path;
     request.inputs = inputs.iter().map(|input| input.input.clone()).collect();
     request.hashin = run.hashin.as_deref();
-    // Without them, the process has the caller's own.
+    // An attached run gets no streams here: its process uses the caller's own.
     if relay.is_none() {
         request.stdin = Some(&mut stdin);
         request.stdout = Some(&mut stdout);
         request.stderr = Some(&mut stderr);
-        // heph makes the log from the two.
+        // heph makes the log from stdout and stderr.
         request.log_capture = true;
     }
     request.options = options;
@@ -122,7 +122,7 @@ async fn asked(
         Some(relay) => relay.beside(done).await,
         None => done.await,
     };
-    // The reply may not be there before the output is, also that of a run that failed.
+    // All output must reach heph before the reply does, also when the run failed.
     for sink in [&mut stdout, &mut stderr] {
         if let Err(why) = sink.flush().await {
             tracing::debug!(error = %why, "the end of a run's output did not reach heph");
@@ -134,7 +134,8 @@ async fn asked(
         .with_host_paths(done.host_paths))
 }
 
-/// heph's clock of the run, which the driver may keep for longer than the run.
+/// The clock that tells heph when to time the run. It holds `ours` weakly, because the driver may keep
+/// the clock for longer than the run.
 fn clock(ours: &Arc<run::Handle>) -> RunClock {
     let ours = Arc::downgrade(ours);
     RunClock::telling(move |state| {
@@ -151,8 +152,8 @@ fn clock(ours: &Arc<run::Handle>) -> RunClock {
 
 // ---- Output and input ----
 
-/// A call under way in something that has to be [`Sync`], which a call is not. Nobody locks it: whoever
-/// polls has it alone.
+/// Holds a pending call in a type that must be [`Sync`], because a call is not. The mutex is never
+/// locked: a poll has exclusive access through `&mut`.
 struct Alone<T>(Mutex<Option<T>>);
 
 impl<T> Alone<T> {
@@ -170,7 +171,8 @@ enum Taken {
     Stderr(Pending<run::op::Stderr>),
 }
 
-/// Sends what is written, one piece at a time: the next goes once heph has the one before.
+/// Sends the written bytes to heph, one piece at a time. The next piece goes when heph has the one
+/// before it.
 struct Sink {
     ours: Arc<run::Handle>,
     plugin: Arc<str>,
@@ -202,7 +204,8 @@ where
     Pin::new(pending).poll(cx)
 }
 
-/// An [`io::Error`] does not show its own error's type, but those below it.
+/// The source of an [`io::Error`] skips the error that it wraps, and starts with the source of that
+/// error. The added context takes the skipped place, so a caller can still find the type of `why`.
 fn failed(op: &str, plugin: &str, why: anyhow::Error) -> io::Error {
     let why = callback_error(op, Some(plugin), why);
     io::Error::other(why.context("a run's streams"))
@@ -233,7 +236,7 @@ impl AsyncWrite for Sink {
     }
 }
 
-/// Asks heph for input when somebody reads.
+/// Asks heph for input only when the driver reads.
 struct Stdin {
     ours: Arc<run::Handle>,
     plugin: Arc<str>,
@@ -275,9 +278,10 @@ impl AsyncRead for Stdin {
 
 // ---- Inputs ----
 
-/// Which target each file came from, by its path below the sandbox's workspace, of the inputs with
-/// [`SOURCE_MAP_ANNOTATION`](hplugin::driver::targetdef::SOURCE_MAP_ANNOTATION). `None`: the driver is
-/// linked into heph, which hands the map over in another way.
+/// Maps each file to the target that it came from, by its path below the sandbox's workspace. It covers
+/// the inputs with [`SOURCE_MAP_ANNOTATION`](hplugin::driver::targetdef::SOURCE_MAP_ANNOTATION).
+///
+/// `None` if the driver is linked into heph: such a driver reads the `source_map.json` of the package.
 pub fn source_map(run: &RunRequest<'_, '_>) -> anyhow::Result<Option<BTreeMap<PathBuf, Addr>>> {
     let SourceMap::Sent(file) = &run.source_map else {
         return Ok(None);
@@ -285,7 +289,7 @@ pub fn source_map(run: &RunRequest<'_, '_>) -> anyhow::Result<Option<BTreeMap<Pa
     let Some(file) = file else {
         let of_def = run.target.inputs().map(|input| input.annotations);
         let of_run = run.inputs.iter().map(|input| &input.annotations);
-        // An empty map would pass for one of files that no target made.
+        // Fail if an input asked for the map: an empty map would say that no target made the files.
         ensure!(
             !of_def.chain(of_run).any(wants_source_map),
             "{} needs to know which target each of its files came from, and heph did not send it. \
@@ -308,8 +312,9 @@ pub fn source_map(run: &RunRequest<'_, '_>) -> anyhow::Result<Option<BTreeMap<Pa
     Ok(Some(map))
 }
 
-/// `inputs` as the driver sees them. The Dep inputs of one origin share a list of what all of them have:
-/// a group's members are inputs of one origin, and a driver that wants its files looks at the first.
+/// Converts `inputs` to the form that the driver gets. The `Dep` inputs of one origin share a list of
+/// the files of all of them. The members of a group are inputs of one origin, and a driver that wants
+/// the files of the group looks only at the first input.
 fn managed_all(inputs: Vec<StagedInput>) -> Vec<ManagedRunInput> {
     let mut inputs: Vec<_> = inputs.into_iter().map(managed).collect();
     let is_dep =
@@ -337,7 +342,7 @@ fn managed_all(inputs: Vec<StagedInput>) -> Vec<ManagedRunInput> {
     inputs
 }
 
-/// One input, still without its list.
+/// Converts one input. [`managed_all`] adds the shared list.
 fn managed(input: StagedInput) -> ManagedRunInput {
     let StagedInput {
         r#type,
@@ -367,17 +372,18 @@ fn managed(input: StagedInput) -> ManagedRunInput {
     ManagedRunInput::new(input, unpack_dir)
 }
 
-/// An input's content: the files that heph has put into the sandbox, by its list of them.
+/// The content of an input: the files that heph has put into the sandbox and listed.
 struct Staged {
-    /// For the errors, which don't name heph's own file: it says nothing to a user.
+    /// Error messages name this target. They do not name the file that holds heph's list, because it
+    /// means nothing to a user.
     from: Addr,
     root: PathBuf,
     listed: StagedEntries,
-    /// `None`: heph sent none ([`InputHash::NotSent`]).
+    /// `None` if heph sent no hash ([`InputHash::NotSent`]).
     hashout: Option<String>,
 }
 
-/// A file or a link by its path in the artifact, and where to read it.
+/// The path of a file or a link in the artifact, and the path to read it from.
 type Entry = (PathBuf, PathBuf);
 
 impl Staged {
@@ -402,7 +408,7 @@ impl Staged {
                 tree(path.to_owned(), entry.source, &mut entries).with_context(of)?;
                 continue;
             }
-            // Only a directory can be all that the input has.
+            // The root of the input can only be a directory, so a file or a link needs a name.
             let named = path.file_name().is_some();
             ensure!(named, "{:?} is no file of the input", entry.path);
             entries.push((path.to_owned(), entry.source));
@@ -415,8 +421,8 @@ impl Staged {
     }
 }
 
-/// Every file and link below the directory `source`, which is `path` in the artifact. A link is the
-/// input's own, so it is not followed.
+/// Adds every file and link below the directory `source`, which is `path` in the artifact. A link is
+/// part of the input, so it is not followed.
 fn tree(path: PathBuf, source: PathBuf, to: &mut Vec<Entry>) -> anyhow::Result<()> {
     let of = || format!("looking at the directory {}", source.display());
     let found = fs::symlink_metadata(&source).with_context(of)?.file_type();
@@ -441,7 +447,7 @@ fn tree(path: PathBuf, source: PathBuf, to: &mut Vec<Entry>) -> anyhow::Result<(
                 dirs.push(entry);
                 continue;
             }
-            // To open one of the others could wait forever.
+            // Refuse other kinds, such as a FIFO: opening one could block forever.
             let known = kind.is_file() || kind.is_symlink();
             ensure!(known, "{} is neither a file nor a link", entry.1.display());
             to.push(entry);
@@ -510,8 +516,8 @@ mod tests {
     const SYMLINK: pb::EntryKind = pb::EntryKind::Symlink;
     const TREE: pb::EntryKind = pb::EntryKind::Tree;
 
-    /// Without the map, a file that a target made looks like one that none made: an empty one is right
-    /// only where no input asked.
+    /// Without the map, a file that a target made looks like a file that no target made. So an empty map
+    /// is right only if no input asked for one.
     #[test]
     fn a_run_whose_input_asked_for_a_source_map_fails_without_one() {
         use hplugin::driver::targetdef::{
@@ -557,7 +563,7 @@ mod tests {
         assert_eq!(linked, None);
     }
 
-    /// Neither of two targets would be the right one.
+    /// With two targets for one path, there is no way to choose the right one.
     #[test]
     fn a_source_map_with_a_path_twice_is_refused() {
         use hplugin::driver::targetdef::TargetDef;
@@ -590,7 +596,7 @@ mod tests {
         assert_eq!(why.to_string(), "\"a/x\" is in the source map twice");
     }
 
-    /// A sandbox, `ws`, beside heph's stage of what it links there.
+    /// A sandbox, `ws`, and beside it `stage`, the directory of the files that heph links into it.
     fn sandbox() -> TempDir {
         let dir = tempfile::tempdir().expect("a directory");
         for made in ["ws", "stage/deep/er", "stage/empty"] {
@@ -606,8 +612,8 @@ mod tests {
         dir
     }
 
-    /// The input that `records` list, each with its path and its source below `dir`: by a list in the
-    /// message and by one in a file.
+    /// The input that `records` describe, listed in two ways: in the message, and in a file. Each record
+    /// has a path and a source below `dir`.
     fn staged(dir: &TempDir, records: &[(&str, &str, pb::EntryKind)]) -> [Staged; 2] {
         let entries = records.iter().map(|(path, source, kind)| InputEntry {
             path: dir.path().join(path),
@@ -629,7 +635,7 @@ mod tests {
         })
     }
 
-    /// Each entry as `<path>=<text>` or `<path>-><target>`, with ` x` after a file that can be executed.
+    /// Each entry as `<path>=<text>` or `<path>-><target>`, with ` x` after an executable file.
     fn told(entries: impl Iterator<Item = anyhow::Result<WalkEntry>>) -> Vec<String> {
         let told = |WalkEntry { path, kind }| match kind {
             WalkEntryKind::File { mut data, x, .. } => {
@@ -646,14 +652,14 @@ mod tests {
             .collect()
     }
 
-    /// What the input has, however heph listed it.
+    /// The entries of the input. Checks that both ways to list it give the same entries.
     fn has(dir: &TempDir, records: &[(&str, &str, pb::EntryKind)]) -> Vec<String> {
         let [inline, file] = staged(dir, records).map(|staged| read(&staged));
         assert_eq!(inline, file);
         inline
     }
 
-    /// What the input has, which every way to read it agrees on.
+    /// The entries of the input. Checks that `walk`, `reader` and `entry_paths` agree.
     fn read(staged: &Staged) -> Vec<String> {
         let walked = told(staged.walk().expect("a walk"));
         let packed = TarWalker::new(staged.reader().expect("an archive")).expect("an archive");
@@ -680,8 +686,8 @@ mod tests {
         inline
     }
 
-    /// heph sends one for a directory that it linked whole, such as that of a Go toolchain.
-    /// Without the bit of a file that can be executed, an archive made of the input would lose it.
+    /// heph sends a tree entry for a directory that it linked whole, such as a Go toolchain. The
+    /// executable bit must be read, or an archive that is made from the input would lose it.
     #[test]
     fn a_tree_is_all_that_its_directory_has() {
         let dir = sandbox();
@@ -694,7 +700,7 @@ mod tests {
                 .map(|entry| format!("{at}{entry}"))
                 .to_vec()
         };
-        // heph's link to a directory, and one that lies there itself.
+        // First a link that heph made to a directory, then a directory in the sandbox itself.
         assert_eq!(has(&dir, &[("ws/linked", "stage", TREE)]), below("linked/"));
         fs::rename(dir.path().join("stage"), dir.path().join("ws/moved")).expect("moved");
         assert_eq!(
@@ -703,8 +709,8 @@ mod tests {
         );
     }
 
-    /// Nothing outside of the input is read for it. An artifact can't have such a link, so nor can the
-    /// archive that is made of one.
+    /// A link that leads out of the input is not followed, so nothing outside the input is read. An
+    /// artifact cannot hold such a link, so packing the input into an archive fails.
     #[test]
     fn a_link_out_of_a_tree_is_a_link() {
         let dir = sandbox();
@@ -786,7 +792,7 @@ mod tests {
         }
     }
 
-    /// An empty one would get into a tag, or a key, of the driver's.
+    /// An empty hash instead of the error would get into a tag or a key that the driver makes.
     #[test]
     fn a_hash_that_was_not_sent_is_an_error() {
         let of = |hashout: Option<&str>| {
@@ -811,8 +817,8 @@ mod tests {
         assert_eq!(content.as_deref(), Ok("abc123"));
     }
 
-    /// A list that can't be read names the input that it is of, and not heph's own file. It names the
-    /// one that is broken, whichever of its origin was asked.
+    /// The error for a list that cannot be read names the input of that list, and not the file that
+    /// holds it. It names the broken input even if another input of the same origin was asked.
     #[test]
     fn a_broken_list_names_its_input() {
         let dir = tempfile::tempdir().expect("tempdir");

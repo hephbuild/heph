@@ -42,13 +42,13 @@ use std::sync::Arc;
 use tokio::runtime::Handle;
 use tracing::Level;
 
-/// heph's root object, for one plugin. It goes when the connection is closed.
+/// heph's root object, for one plugin. It is dropped when the connection is closed.
 struct Root {
     plugin: String,
     processes: Arc<Processes>,
     functions: Functions,
     assets: Option<Arc<dyn HostAssets>>,
-    /// Where heph reads them.
+    /// The runtime on which heph reads the assets.
     runtime: Handle,
 }
 
@@ -115,13 +115,13 @@ impl heph::Heph for Root {
     }
 }
 
-/// A plugin's components, by their names within the plugin, and what it says beside them.
+/// A plugin's components, by their names within the plugin, and what else the plugin declares.
 ///
 /// Dropping the last component ends the plugin, once its last call has ended. Its library stays
 /// loaded.
 ///
-/// `hold` has to be kept for as long as the components are used: without it, what the plugin starts is
-/// killed.
+/// Keep `hold` for as long as the components are used. Without it, the processes that the plugin starts
+/// are killed.
 #[derive(Default)]
 pub struct Loaded {
     /// `None`: a plugin does not need one. A plugin with two is refused.
@@ -136,10 +136,10 @@ pub struct Loaded {
     pub cache_backends: Vec<Arc<dyn CacheBackendFactory>>,
     /// Each runs other plugins.
     pub hosts: Vec<RemoteHost>,
-    /// The kinds that are off on this connection, and why: for the error when somebody names a
-    /// component of one ([`why_off`]). The plugin may have had some and left them out.
+    /// The kinds that are off on this connection, and why, for the error when somebody names a component
+    /// of such a kind ([`why_off`]). The plugin may have such components and leave them out.
     pub off: Vec<(&'static Feature, OffReason)>,
-    /// What it and heph have between them. `None` only for one that was never connected.
+    /// What the plugin and heph have agreed on. `None` only for a plugin that was never connected.
     pub connection: Option<PluginConnection>,
     pub hold: ProcessHold,
 }
@@ -165,7 +165,7 @@ fn opened(
         Reason::NotAPlugin | Reason::NotALibrary | Reason::Program => {
             id.broken(&why.reason.to_string())
         }
-        // It is not there, or not for this machine.
+        // The file is missing, or it is not for this machine.
         _ => id.load_failed(&why.to_string()),
     })
 }
@@ -175,11 +175,11 @@ struct Nobody;
 
 impl Object for Nobody {}
 
-/// What the library at `path` says that it requires, also if this heph does not have it.
+/// What the library at `path` says that it requires, even if this heph does not have it.
 ///
-/// The library is opened, which runs code of its, and nothing of the plugin is made. What the user
-/// holds back of heph has no part in it. That it cannot be opened, or is no plugin of heph's protocol,
-/// is a [`LoadError`].
+/// This opens the library, which runs some of its code, but creates no part of the plugin. The variables
+/// with which a user turns features of heph off have no effect here. The error is a [`LoadError`] if the
+/// library cannot be opened, or is no plugin of heph's protocol.
 pub fn required(path: &Path) -> anyhow::Result<Requires> {
     process_supervisor::ensure_started().context("starting the process supervisor for a plugin")?;
     let library = plugin_link_native::load(path)?;
@@ -195,7 +195,7 @@ pub fn required(path: &Path) -> anyhow::Result<Requires> {
     let error = session::encode_error::<HephProtocol>;
     let said = match library.connect(&ours, Arc::new(Nobody), error) {
         Ok(connected) => Hello::decode(&connected.hello),
-        // A plugin that wants another heph says who it is all the same.
+        // A plugin that refuses this heph still sends its hello.
         Err(ConnectError::Refused { hello }) => Hello::decode(&hello),
         Err(ConnectError::Broken(why)) => anyhow::bail!("{of}: {why}"),
     };
@@ -204,27 +204,28 @@ pub fn required(path: &Path) -> anyhow::Result<Requires> {
     Ok(Requires::of(&hello))
 }
 
-/// Loads the library at `path` as the plugin that `load` says.
+/// Loads the library at `path` as the plugin that `load` describes.
 ///
-/// A [`Refused`] in the error is the whole message for the user: it names the plugin. Of a library
-/// from before heph's plugin protocol nothing is called, but for what runs when it is opened.
+/// A [`Refused`] in the error is the complete message for the user, and names the plugin. heph calls
+/// nothing in a library that was built before heph's plugin protocol. Only the code that runs when the
+/// library is opened has run then.
 ///
-/// It waits for the plugin on this thread, which may be a worker of a runtime with several threads: the
-/// others take over its work. What the plugin asks heph for meanwhile is worked on by `runtime`, so the
-/// thread may not be the only one of that.
+/// This waits for the plugin on the current thread. That thread may be a worker of a runtime with
+/// several threads, and the other threads then take over its work. Meanwhile `runtime` does what the
+/// plugin asks heph for, so the current thread must not be the only thread of `runtime`.
 pub fn load(path: &Path, load: &Load, runtime: Handle) -> anyhow::Result<Loaded> {
     load_declared(path, load, None, runtime)
 }
 
-/// [`load`] of the library whose manifest says `declared` of it. It is refused if it says otherwise,
-/// before anything of the plugin is made.
+/// [`load`] for a library whose manifest says that it requires `declared`. If the library itself says
+/// something else, heph refuses it before any part of the plugin is created.
 pub fn load_declared(
     path: &Path,
     load: &Load,
     declared: Option<&Requires>,
     runtime: Handle,
 ) -> anyhow::Result<Loaded> {
-    // Before the library is opened, which runs code of its already.
+    // This comes before the library is opened, because opening it already runs some of its code.
     process_supervisor::ensure_started().context("starting the process supervisor for a plugin")?;
     let id = PluginId {
         library: Some(path.display().to_string()),
@@ -248,14 +249,14 @@ fn starting(load: &Load, runtime: &Handle) -> Starting {
 
 /// For tests: [`load`] of the plugin `P`, which is linked into this process.
 ///
-/// All goes the way of a library's from the first call on: the C layer, the hellos, the converters
-/// and heph's side of each component. What is not there:
-/// - the file, its checksum and `dlopen`, and that it has an entry of this interface;
-/// - what only the engine's `core.native` does: the manifest's `requires` and `entries`, and the
-///   store's hold;
-/// - statics of the plugin's own. It logs to heph's subscriber, without heph's filter for plugins and
-///   without the scrubber of secrets, and heph's tracker has its processes as heph's own: they
-///   outlive [`Loaded::hold`]. A test of any of these takes a library.
+/// From the first call on, everything works as for a library: the C layer, the hellos, the converters
+/// and heph's side of each component. A test of any of the following needs a real library:
+/// - The file, its checksum, `dlopen`, and the check that the library has an entry of this interface.
+/// - What only the engine's `core.native` does: the manifest's `requires` and `entries`, and the
+///   store's hold.
+/// - Statics of the plugin's own. The linked plugin logs to heph's subscriber, without heph's filter for
+///   plugins and without the removal of secrets. heph's tracker records its processes as heph's own, so
+///   they outlive [`Loaded::hold`].
 #[cfg(feature = "test-support")]
 pub fn linked<P: plugin_abi::link::Plugin>(load: &Load, runtime: Handle) -> anyhow::Result<Loaded> {
     process_supervisor::ensure_started().context("starting the process supervisor for a plugin")?;
@@ -267,7 +268,7 @@ pub fn linked<P: plugin_abi::link::Plugin>(load: &Load, runtime: Handle) -> anyh
     over(&id(load), way, connect, load, None, runtime)
 }
 
-/// Of a plugin that is in no library.
+/// The identity of a plugin that is not in a library.
 pub(crate) fn id(load: &Load) -> PluginId {
     PluginId {
         name: load.name.clone(),
@@ -281,7 +282,7 @@ pub(crate) fn id(load: &Load) -> PluginId {
 /// How heph reaches a plugin.
 pub(crate) struct Way<'a> {
     pub(crate) over: Over<'a>,
-    /// Of a guest: what keeps its host's processes.
+    /// For a guest, what keeps its host's processes alive.
     pub(crate) hold: Option<ProcessHold>,
     pub(crate) starting: &'a Starting,
 }
@@ -296,7 +297,7 @@ impl<'a> Way<'a> {
     }
 }
 
-/// The plugin that `connect` reaches by `way`, once it runs.
+/// Starts the plugin that `connect` reaches by `way`, and returns it once it runs.
 pub(crate) fn over<C: Into<session::Connected>, E: Into<session::OpenError>>(
     id: &PluginId,
     way: Way<'_>,
@@ -375,7 +376,7 @@ pub(crate) fn over<C: Into<session::Connected>, E: Into<session::OpenError>>(
     })
 }
 
-/// What stands before the error with which the plugin was not created.
+/// The context in front of the error with which the creation of the plugin failed.
 #[derive(Debug)]
 pub(crate) struct NotCreated(pub(crate) String);
 
@@ -390,7 +391,7 @@ fn wrong(id: &PluginId, why: anyhow::Error) -> Refused {
     id.broken(&format!("{why:#}"))
 }
 
-/// What a plugin's `create` answered, once it has been judged.
+/// What a plugin's `create` answered, after heph has checked it.
 #[derive(Default)]
 struct Answer {
     components: Vec<(String, Remote, Kind)>,
@@ -417,7 +418,8 @@ fn answered(
     };
     for component in reply.components {
         let name = component.name.unwrap_or_default();
-        // A plugin that is newer than this heph has left out what no heph had before.
+        // A plugin that is newer than this heph leaves out the kinds that this heph does not know. So a
+        // component without a kind is an error.
         let kind = component.kind.context("a component has no kind")?;
         let (word, feature, abilities) = known(&kind);
         ensure!(
@@ -446,8 +448,8 @@ struct Names<'a> {
 }
 
 impl Names<'_> {
-    /// Refuses what users could not reach, or not tell from another, and a second provider. An empty
-    /// `name` is none.
+    /// Refuses a component that users could not reach or could not tell from another, and a second
+    /// provider. An empty `name` means that the component has no name.
     fn add(&mut self, kind: &'static str, name: &str) -> anyhow::Result<()> {
         let nameless = name.is_empty() && [FUNCTION, HOST].contains(&kind);
         ensure!(!nameless, "a {kind} has no name");
@@ -476,8 +478,8 @@ const HOST: &str = "host";
 /// The one kind of which a plugin has at most one component.
 const PROVIDER: &str = "provider";
 
-/// What a kind of component is: what errors call one, the feature that it is, and the abilities that
-/// one can have.
+/// A kind of component: its name in errors, its feature, and the abilities that a component of the kind
+/// can have.
 type Known = (&'static str, &'static Feature, &'static [&'static Feature]);
 
 fn known(kind: &Kind) -> Known {
@@ -501,8 +503,8 @@ fn known(kind: &Kind) -> Known {
     }
 }
 
-/// A component of a running plugin. Each kind makes heph's own type of it, out of this and of what the
-/// plugin declares about it.
+/// A component of a running plugin. The code of each kind makes heph's own type from this and from what
+/// the plugin declares about the component.
 pub(crate) struct Created {
     /// Its name within the plugin.
     pub(crate) name: String,
@@ -533,7 +535,7 @@ fn loaded(
             caller: caller.clone(),
         };
         match kind {
-            // The only one: `Names` has refused a second.
+            // This overwrites nothing, because `Names` has refused a second provider.
             Kind::Provider(decl) => {
                 loaded.provider = Some(RemoteProvider::new(created, *decl)?);
             }
@@ -574,7 +576,7 @@ mod tests {
         }
     }
 
-    /// With a plugin that has all kinds but those `without`.
+    /// The agreement with a plugin that has every kind except those in `without`.
     fn agreement(without: &[&str]) -> Connection {
         let heph = heph_hello("heph").expect("heph's hello");
         let mut plugin = plugin_hello("toy", &[]).expect("the plugin's hello");
@@ -618,7 +620,8 @@ mod tests {
         ]
     }
 
-    /// These have no object, and heph asks for it. The name is looked at before that.
+    /// The components here have no object, so the error is that heph asks for one. heph checks the name
+    /// before that.
     #[test]
     fn a_component_of_a_kind_that_is_on_is_used() {
         let all = agreement(&[]);
@@ -634,8 +637,8 @@ mod tests {
         assert_eq!(kinds::off(&all), []);
     }
 
-    /// No kit that keeps to the protocol sends one, and a component that is lost with no word would hide
-    /// that this one does not.
+    /// An SDK that follows the protocol never sends such a component. If heph dropped it silently, nobody
+    /// would notice that the plugin's SDK breaks the protocol.
     #[test]
     fn a_component_of_a_kind_that_heph_cannot_read_refuses_the_plugin() {
         let refused = |agreement: &Connection, component| {
@@ -647,7 +650,7 @@ mod tests {
             refused(&all, component("later", None)),
             "a component has no kind"
         );
-        // It has said that it has none.
+        // The plugin's hello says that it has no component of the kind.
         for kind in kinds() {
             let (word, feature, _) = known(&kind);
             let without = agreement(&[feature.name]);
@@ -659,8 +662,9 @@ mod tests {
         }
     }
 
-    /// Only a plugin made without heph's SDK sends one. Were a default read for it, the error would be
-    /// in some BUILD file: an option that nobody knows, or a function that takes nothing.
+    /// Only a plugin made without heph's SDK sends such a declaration. If heph used a default for it, the
+    /// error would appear in some BUILD file instead: an unknown option, or a function that takes no
+    /// arguments.
     #[test]
     fn a_declaration_that_cannot_be_read_refuses_the_plugin() {
         let nameless = || {
@@ -699,7 +703,7 @@ mod tests {
             assert!(why.starts_with("plugin \"toy\""), "{why}");
             assert!(why.contains(&format!("{of}: {says}")), "{why}");
         }
-        // A provider need not say.
+        // A provider may leave out its state schema.
         let none = provider::state_schema_of("it", None);
         assert!(none.expect("no schema").is_none());
     }
@@ -720,7 +724,7 @@ mod tests {
             let why = format!("the name of the driver {odd:?} is not [a-z_][a-z0-9_]*");
             assert_eq!(add(&[("driver", odd)]), Err(why));
         }
-        // Of two kinds, one name may be the same.
+        // Two components of different kinds may have the same name.
         let fine = [
             ("driver", "a"),
             ("driver", "_1"),

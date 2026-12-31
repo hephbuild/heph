@@ -1,4 +1,4 @@
-//! Remote cache backends as a plugin component (D16): a plugin registers the
+//! Remote cache backends as a plugin component: a plugin registers the
 //! URI schemes it serves, the material kinds it accepts, its environment
 //! namespace and how it classifies an authentication failure. Core keeps the
 //! cache's keys, manifests, codec and breaker; a backend only moves objects.
@@ -31,8 +31,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// What a backend serves, reported once at load. Static: the same answer on
-/// every call. A field one end does not send reads as its default, so a field
-/// added in a patch release reaches neither end as a decode failure.
+/// every call. A field one end does not send reads as its default, so a new
+/// field is a decode failure on neither end.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
@@ -94,9 +94,9 @@ pub struct OpenRequest {
     pub options: BTreeMap<String, String>,
     /// This cache's own environment namespace (`HEPH_CACHE_<NAME>_`).
     pub cache_env_prefix: String,
-    /// The environment the backend reads, handed by the host: a plugin reads
-    /// no process environment of its own. The host's whole environment, its
-    /// non-UTF-8 pairs left out, so it may hold secrets of anything.
+    /// The environment the backend reads, given by the host: a plugin reads
+    /// no process environment of its own. This is the host's whole environment
+    /// without its non-UTF-8 pairs, so it may hold unrelated secrets.
     pub env: Vec<(String, String)>,
     /// Whether the cache names a credential. When it does, the backend gets
     /// its material from the context and nowhere else. When it does not, the
@@ -159,9 +159,9 @@ impl OpenRequest {
         self.options.get(key).map(String::as_str)
     }
 
-    /// Refuse an option outside `known`, naming it. Silently dropping one
-    /// would leave a cache pointed somewhere else than its config says, with
-    /// nothing in the output saying so.
+    /// Refuse an option outside `known`, naming it. If one were dropped
+    /// silently, the cache could use another store than its config says, and
+    /// nothing in the output would show it.
     pub fn take_only_options(&self, known: &[&str]) -> anyhow::Result<()> {
         let Some(key) = self.options.keys().find(|k| !known.contains(&k.as_str())) else {
             return Ok(());
@@ -270,17 +270,17 @@ pub enum FailureKind {
     /// The store refused the credential: the cache is turned off with the
     /// remedy, not retried.
     Auth,
-    /// The host's credential made this operation skip (it lapsed, or is
-    /// still being worked out): the host's own verdict, sent to the backend
-    /// as the context's `material()` failure and carried back on the op's
-    /// failure untouched. Says nothing about the cache, so it never counts
-    /// against its breaker.
+    /// The host's credential made this operation skip, because it lapsed or is
+    /// still being acquired. The host sends this to the backend as the
+    /// context's `material()` failure, and the backend returns it unchanged on
+    /// the operation's failure. It says nothing about the cache, so it never
+    /// counts against its breaker.
     Skip,
 }
 
-/// A backend failure typed with its [`FailureKind`]: a wrapper around the
-/// backend's own error ([`source`](std::error::Error::source) is that error),
-/// so it is a link of its own in any chain and survives any wrapping;
+/// A backend failure typed with its [`FailureKind`]. It wraps the backend's
+/// own error ([`source`](std::error::Error::source) is that error), so it is a
+/// separate link in any error chain and survives any wrapping.
 /// [`BackendFailure::kind_of`] finds it.
 ///
 /// Its Display is a fixed short marker. A renderer that wants only the

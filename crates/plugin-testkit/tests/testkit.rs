@@ -13,7 +13,7 @@ use plugin_testkit::{CreateCx, Load, Plugin, load, loaded_with, parts, parts_wit
 use std::path::Path;
 use std::sync::Arc;
 
-/// `says`, which answers with this text, or with what the plugin of this name says.
+/// The function `says`. It returns this text, or the result of `says` of the plugin with this name.
 enum Says {
     This(String),
     As(&'static str, Arc<dyn FunctionCaller>),
@@ -43,7 +43,7 @@ fn says(says: Says) -> anyhow::Result<Plugin> {
     }))
 }
 
-/// All that the plugin has been told.
+/// What the plugin got when it was created, as text.
 fn told(state: &str, cx: &CreateCx) -> String {
     let options: Vec<_> = cx.options.keys().collect();
     let (name, root) = (&cx.name, cx.workspace_root.display());
@@ -58,7 +58,7 @@ async fn said(functions: &FunctionRegistry, by: &str) -> anyhow::Result<Value> {
     Ok(said.value().clone())
 }
 
-/// On the only thread of the runtime, as most tests are.
+/// The runtime has one thread here, as in most tests.
 #[tokio::test]
 async fn an_engine_has_each_test_plugin_with_its_state() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -68,7 +68,7 @@ async fn an_engine_has_each_test_plugin_with_its_state() -> anyhow::Result<()> {
             let parts = parts(name, &init.root, &init.home, move |cx| {
                 says(Says::This(told(state, &cx)))
             })?;
-            // Without it heph would end what the plugin has started.
+            // Without this hold, heph would kill the processes that the plugin has started.
             assert_eq!(parts.holds.len(), 1);
             Ok(parts)
         })?;

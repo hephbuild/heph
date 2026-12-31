@@ -1,4 +1,4 @@
-//! What heph and a loaded plugin have between them, for whoever asks about the plugin.
+//! What heph and a loaded plugin have agreed on, for code that reports about the plugin.
 
 use plugin_abi::agree::{self, Hello, OffReason, OnHost, Spoken};
 use plugin_abi::feature::{Feature, NO_UPGRADE, Side};
@@ -11,13 +11,13 @@ pub struct PluginConnection {
     pub spoken: Spoken,
     /// The features of both sides that are on, sorted by name.
     pub on: Vec<String>,
-    /// Those that are off, sorted by side and name. While there is one, the plugin can do less with this
-    /// heph than it could.
+    /// The features that are off, sorted by side and name. If there is one, the plugin can do less with
+    /// this heph than it could with another.
     pub off: Vec<FeatureOff>,
-    /// The abilities that are on and that a component does without. An upgrade does not change that, so
-    /// the plugin is none the worse for it.
+    /// The abilities that are on and that a component does not implement. This is not a defect of the
+    /// connection, and an upgrade does not change it.
     pub not_implemented: Vec<NotImplemented>,
-    /// Of a guest: the host that runs it.
+    /// The host that runs the plugin, if the plugin is a guest.
     pub host: Option<OnHost>,
 }
 
@@ -28,7 +28,7 @@ pub struct FeatureOff {
     /// The side that provides it.
     pub side: Side,
     pub reason: OffReason,
-    /// What a user notices of it. `None`: this heph has never heard of the feature.
+    /// What a user notices of it. `None`: this heph does not know the feature.
     pub effect: Option<&'static str>,
 }
 
@@ -74,8 +74,9 @@ impl PluginConnection {
 }
 
 impl FeatureOff {
-    /// The side whose upgrade turns it on, `heph` or `plugin`, if that is what it takes. No upgrade of
-    /// a guest does if its host, which is `on`, answers for it.
+    /// The side whose upgrade turns the feature on, `heph` or `plugin`. `None` if no upgrade does.
+    /// `on` is the host of a guest. If that host answers for the guest, upgrading the guest does not
+    /// help.
     #[must_use]
     pub fn upgrade(&self, on: Option<&OnHost>) -> Option<&'static str> {
         let side = self.reason.upgrade();
@@ -83,7 +84,7 @@ impl FeatureOff {
         side.map(Side::word)
     }
 
-    /// The protocol number from which on the two sides are not the same.
+    /// The first protocol number at which the two sides differ, if that is why the feature is off.
     #[must_use]
     pub fn differs_at(&self) -> Option<u32> {
         match self.reason {
@@ -92,14 +93,15 @@ impl FeatureOff {
         }
     }
 
-    /// Why it is off, what comes of it and what to do, for a line that has its name already. `plugin`
-    /// is what the user reads of the plugin, `go 0.42.0`, and `on` the host of a guest.
+    /// Why the feature is off, what the effect is and what to do, for a line that already names the
+    /// feature. `plugin` is how the user sees the plugin, such as `go 0.42.0`. `on` is the host of a
+    /// guest.
     #[must_use]
     pub fn said(&self, plugin: &str, on: Option<&OnHost>) -> String {
         let answers = OnHost::answering(on);
         let host = answers.map(OnHost::full);
         let newer = answers.map(|on| format!("install {}", on.newer()));
-        // Who has the plugin's side of it.
+        // The plugin that implements the plugin's side: the host if it answers for its guests.
         let plugin = host.as_deref().unwrap_or(plugin);
         let (why, help) = match self.reason {
             OffReason::Predates(Side::Heph) => {
@@ -151,13 +153,13 @@ impl FeatureOff {
 pub(crate) struct Implements {
     /// Its full name.
     pub component: String,
-    /// What one of its kind can have.
+    /// The abilities that a component of its kind can have.
     pub abilities: &'static [&'static Feature],
-    /// The names of those that it has.
+    /// The names of the abilities that it has.
     pub implements: Vec<String>,
 }
 
-/// The abilities that are on and that one of `components` does without.
+/// The abilities that are on and that at least one of `components` does not implement.
 pub(crate) fn not_implemented(
     agreement: &agree::Connection,
     components: &[Implements],

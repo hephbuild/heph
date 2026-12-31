@@ -1,10 +1,11 @@
-//! A plugin written in a test, as heph has it once it is loaded: over the plugin interface that a
-//! library's crosses, without a library ([`linked`] says what is missing then).
+//! Loads a plugin that is written in a test. heph calls it over the plugin interface, as it calls a
+//! library, but there is no library. [`linked`] says what a test does not cover without one.
 //!
-//! For the plugins in heph's own tree only. It turns on `in-tree`, which makes heph's types
-//! exhaustive in the whole build: a struct literal compiles in the tests that breaks an author's code
-//! with the next field. The author of any other plugin uses `heph tool plugin check` and `heph run`
-//! in a small workspace (`docs/PLUGINS.md`, "Authoring a native plugin").
+//! This crate is only for the plugins in heph's own tree. It turns on the feature `in-tree`, which
+//! makes heph's types exhaustive in the whole build. A test can then use a struct literal that would
+//! break an author's code as soon as the struct gets another field. The author of any other plugin
+//! uses `heph tool plugin check` and `heph run` in a small workspace (`docs/PLUGINS.md`, "Authoring a
+//! native plugin").
 //!
 //! ```ignore
 //! .with_plugin("fake", move |init| {
@@ -12,10 +13,12 @@
 //! })
 //! ```
 //!
-//! All of it has to be called in a tokio runtime, where heph then works for the plugin. The thread
-//! waits until `make` is done. Under a plain `#[tokio::test]` it is the only one, so a `make` that
-//! calls a function (`cx.functions`) or reads an asset (`cx.assets`) waits for ever: such a test
-//! needs `#[tokio::test(flavor = "multi_thread")]`. What the components ask later is no matter.
+//! Call these functions in a tokio runtime. heph does its work for the plugin on that runtime.
+//!
+//! The calling thread is blocked until `make` returns. A plain `#[tokio::test]` has no other thread, so
+//! a `make` that calls a function (`cx.functions`) or reads an asset (`cx.assets`) never returns. Such a
+//! test needs `#[tokio::test(flavor = "multi_thread")]`. A component that asks heph for something after
+//! `make` has returned does not need it.
 
 #[expect(clippy::expect_used, clippy::panic, reason = "for tests")]
 pub mod same;
@@ -48,8 +51,8 @@ use tokio::runtime::Handle;
 
 type Make = Box<dyn FnOnce(CreateCx) -> anyhow::Result<Plugin> + Send>;
 
-/// What makes each plugin that is being loaded, by the option that names it: a [`PluginDef`] has a
-/// plain function, which holds nothing.
+/// The `make` closure of each plugin that is being loaded. The option [`KEY`] holds the number of the
+/// closure. A [`PluginDef`] takes a plain function, which cannot capture the closure itself.
 static MADE: Mutex<BTreeMap<u64, Make>> = Mutex::new(BTreeMap::new());
 const KEY: &str = "plugin-testkit";
 
@@ -68,10 +71,10 @@ impl Exported for Made {
     const SOFTWARE: &'static str = "plugin-testkit";
 }
 
-/// The plugin `name` of the workspace `root` with heph's home at `home`, without options, for
-/// [`loaded_with`] and [`parts_with`].
+/// The [`Load`] of the plugin `name`, for [`loaded_with`] and [`parts_with`]. The workspace is `root`,
+/// heph's home is `home`, and the plugin gets no options.
 ///
-/// It can call no plugin's function. One that does takes the engine's:
+/// The plugin cannot call the functions of plugins. To let it, use the engine's functions:
 /// `Load { functions: init.functions.clone(), ..load("fake", &init.root, &init.home) }`.
 pub fn load(name: &str, root: &Path, home: &Path) -> Load {
     Load {
@@ -89,7 +92,8 @@ pub fn load(name: &str, root: &Path, home: &Path) -> Load {
     }
 }
 
-/// `make`'s plugin, loaded. [`Loaded::hold`] says what has to be kept.
+/// Loads the plugin that `make` returns. Keep [`Loaded::hold`] for as long as the plugin's processes
+/// have to live.
 pub fn loaded(
     name: &str,
     root: &Path,
@@ -99,7 +103,7 @@ pub fn loaded(
     loaded_with(load(name, root, home), make)
 }
 
-/// [`loaded`], as `load` says.
+/// [`loaded`], with the settings in `load`.
 pub fn loaded_with(
     mut load: Load,
     make: impl FnOnce(CreateCx) -> anyhow::Result<Plugin> + Send + 'static,
@@ -115,8 +119,8 @@ pub fn loaded_with(
     linked::<Library<Made>>(&load, runtime)
 }
 
-/// [`loaded`] with a home that is gone again once the plugin is made: heph makes the plugin's
-/// directory in it.
+/// [`loaded`] with a temporary home, which is deleted once the plugin is made. heph needs a home at
+/// that time, because it creates the plugin's directory there.
 fn homeless(
     name: &str,
     make: impl FnOnce(CreateCx) -> anyhow::Result<Plugin> + Send + 'static,
@@ -125,7 +129,7 @@ fn homeless(
     loaded(name, Path::new("/nonexistent"), home.path(), make)
 }
 
-/// What a plugin has that keeps nothing in heph's home and reads no workspace.
+/// The components of a plugin that keeps nothing in heph's home and does not read the workspace.
 #[derive(Default)]
 pub struct Components {
     pub functions: Vec<PluginFnDef>,
@@ -135,7 +139,7 @@ pub struct Components {
 }
 
 impl Components {
-    /// The plugin that has these, loaded.
+    /// Loads a plugin with these components.
     pub fn loaded(self, name: &str) -> anyhow::Result<Loaded> {
         homeless(name, move |_| {
             let Self {
@@ -154,8 +158,9 @@ impl Components {
     }
 }
 
-/// The kind and the name of each function, presenter, source and cache backend that heph has of
-/// `make`'s plugin `name`, which has to have nothing that heph leaves out.
+/// Loads the plugin that `make` returns under the name `name`. Returns the kind and the name of each
+/// function, presenter, source and cache backend that heph got from it. Fails if any kind of component
+/// is off on the connection.
 pub fn names(
     name: &str,
     make: impl FnOnce(CreateCx) -> anyhow::Result<Plugin> + Send + 'static,
@@ -170,7 +175,8 @@ pub fn names(
     Ok(all.map(|(kind, name)| format!("{kind} {name}")).collect())
 }
 
-/// `make`'s plugin as the parts that an engine registers. They hold it.
+/// Loads the plugin that `make` returns, and returns the parts that an engine registers. The parts keep
+/// the plugin alive.
 pub fn parts(
     name: &str,
     root: &Path,
@@ -180,7 +186,7 @@ pub fn parts(
     parts_with(load(name, root, home), make)
 }
 
-/// [`parts`], as `load` says.
+/// [`parts`], with the settings in `load`.
 pub fn parts_with(
     load: Load,
     make: impl FnOnce(CreateCx) -> anyhow::Result<Plugin> + Send + 'static,

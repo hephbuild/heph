@@ -1,27 +1,28 @@
-//! The connections that this library has to heph: whatever a plugin says without being asked, a log
-//! line or a new process, goes over one of them.
+//! The connections that this library has to heph. What a plugin reports outside a reply, such as a
+//! log line or a new process, goes over one of them.
 
 use plugin_abi::protocol::ops::heph;
 use plugin_abi::session::Cx;
 use std::future::Future;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
-/// One plugin that heph made of this library, or a guest of one.
+/// The connection of one plugin that heph created from this library, or of a guest of that plugin.
 pub(super) struct Connection {
     pub(super) heph: heph::Handle,
-    /// What heph calls the plugin, from `create` on.
+    /// The name that heph gives the plugin. `create` sets it.
     pub(super) name: OnceLock<Arc<str>>,
 }
 
-/// Those that heph has not closed, the newest last.
+/// The connections that heph has not closed, the newest last. Guests are not in it.
 static OPEN: RwLock<Vec<Arc<Connection>>> = RwLock::new(Vec::new());
 
 tokio::task_local! {
-    /// The one whose call this task works for.
+    /// The connection whose call this task works for.
     static CALLED_BY: Arc<Connection>;
 }
 
-/// Keeps a connection among the open ones until heph closes it, which drops the plugin's root.
+/// Keeps a connection in [`OPEN`] until this is dropped. heph drops the plugin's root, and this with
+/// it, when it closes the connection.
 pub(super) struct Opened(pub(super) Arc<Connection>);
 
 impl Opened {
@@ -33,8 +34,8 @@ impl Opened {
         opened
     }
 
-    /// Of a guest. It is not among the open ones: what works for nobody in this library works for its
-    /// host.
+    /// The connection of a guest. It is not in [`OPEN`]: code that works for no known connection
+    /// counts as the host's.
     pub(super) fn guest(cx: &Cx) -> Self {
         let heph = heph::Handle::new(cx.peer());
         let name = OnceLock::new();
@@ -49,8 +50,9 @@ impl Drop for Opened {
     }
 }
 
-/// The connection that the code running here works for. A task that the plugin started itself does not
-/// say, and gets the newest, which is the only one unless two plugins were made of one library.
+/// The connection that the calling code works for. This is not known in a task that the plugin
+/// started itself. Such a task gets the newest open connection, which is the only one unless heph
+/// created two plugins from this library.
 pub(super) fn current() -> Option<Arc<Connection>> {
     called_by().or_else(|| {
         let open = OPEN.read().unwrap_or_else(PoisonError::into_inner);
@@ -58,17 +60,17 @@ pub(super) fn current() -> Option<Arc<Connection>> {
     })
 }
 
-/// The connection whose call the code running here works for, if it says.
+/// The connection whose call the calling code works for, if that is known.
 pub(super) fn called_by() -> Option<Arc<Connection>> {
     CALLED_BY.try_with(Arc::clone).ok()
 }
 
-/// Those that heph has not closed, the newest last.
+/// The connections that heph has not closed, the newest last.
 pub(super) fn open() -> Vec<Arc<Connection>> {
     OPEN.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// `body`, as work for `connection`.
+/// Runs `body` as work for `connection`.
 pub(super) fn working_for<F: Future>(
     connection: Arc<Connection>,
     body: F,
@@ -76,7 +78,7 @@ pub(super) fn working_for<F: Future>(
     CALLED_BY.scope(connection, body)
 }
 
-/// The same for what is no future.
+/// Like [`working_for`], for a plain function.
 pub(super) fn run_for<T>(connection: Arc<Connection>, f: impl FnOnce() -> T) -> T {
     CALLED_BY.sync_scope(connection, f)
 }

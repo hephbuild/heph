@@ -18,8 +18,8 @@ enum Files {
     Unlisted(Unlisted),
 }
 
-/// A directory of the author's own, which nobody has listed yet. heph knows the rules that a published
-/// plugin's files keep, and holds it to them. For heph's own crates.
+/// The author's directory behind a `local` asset. heph implements this, because heph knows the rules
+/// for the files of a published plugin and applies them here too. For heph's own crates.
 #[doc(hidden)]
 pub trait Directory: std::fmt::Debug + Send + Sync {
     /// Whether it has the file `relpath`. A file that breaks the rules is an error.
@@ -29,7 +29,8 @@ pub trait Directory: std::fmt::Debug + Send + Sync {
     fn list(&self) -> anyhow::Result<Vec<String>>;
 }
 
-/// It lists itself once, when somebody asks for all files. Until then each file is looked for alone.
+/// An asset whose directory is listed once, when a caller asks for all files. Until then each file is
+/// looked up on its own.
 #[derive(Debug)]
 struct Unlisted {
     name: String,
@@ -37,8 +38,8 @@ struct Unlisted {
     directory: Arc<dyn Directory>,
     pins: SharedPins,
     listed: OnceLock<PluginTree>,
-    /// Whether a file was there when it was first asked for. The list has to agree: a driver may hash
-    /// what is on it, and the guest has gone by these answers.
+    /// Whether each file was there when it was first asked for. The list must agree with these
+    /// answers: the guest has already used them, and a driver may hash the files on the list.
     answered: Mutex<BTreeMap<String, bool>>,
 }
 
@@ -49,7 +50,7 @@ impl From<PluginTree> for GuestAsset {
 }
 
 impl GuestAsset {
-    /// The directory `root`, which `directory` looks into. For heph's own crates.
+    /// The asset for the directory `root`, whose files `directory` finds. For heph's own crates.
     #[doc(hidden)]
     pub fn unlisted(name: impl Into<String>, root: PathBuf, directory: Arc<dyn Directory>) -> Self {
         Self(Files::Unlisted(Unlisted {
@@ -86,8 +87,8 @@ impl GuestAsset {
         }
     }
 
-    /// It with all its files. This lists the directory of a `local` asset, and fails if anything in it
-    /// could not be published ([`GuestFiles`](crate::GuestFiles)).
+    /// The asset with all its files. This lists the directory of a `local` asset, and fails if anything
+    /// in it could not be published ([`GuestFiles`](crate::GuestFiles)).
     pub fn tree(&self) -> anyhow::Result<&PluginTree> {
         match &self.0 {
             Files::Listed(tree) => Ok(tree),
@@ -113,7 +114,8 @@ impl GuestAsset {
 
 impl Unlisted {
     fn tree(&self) -> anyhow::Result<&PluginTree> {
-        // Held meanwhile, so that no answer is given that the list is not compared with.
+        // Hold the lock while listing. Otherwise a read could give an answer that the list is never
+        // compared with.
         let answered = self.answered.lock();
         let answered = answered.unwrap_or_else(PoisonError::into_inner);
         if let Some(tree) = self.listed.get() {
@@ -140,7 +142,7 @@ impl Unlisted {
             drop(answered);
             return tree.read(relpath);
         }
-        // A look that fails says nothing of the file.
+        // A failed lookup does not say whether the file is there, so it is not recorded.
         let has = self.directory.has(relpath)?;
         answered.entry(relpath.to_owned()).or_insert(has);
         drop(answered);
@@ -148,7 +150,7 @@ impl Unlisted {
         self.of(file).read(relpath)
     }
 
-    /// The tree of these `files` of it.
+    /// A tree with only these `files` of the asset.
     fn of(&self, files: impl IntoIterator<Item = String>) -> PluginTree {
         PluginTree::local(&self.name, self.root.clone(), files, &self.pins)
     }

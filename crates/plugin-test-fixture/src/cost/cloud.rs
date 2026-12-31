@@ -1,5 +1,5 @@
-//! What a build asks of a cloud's plugin for each target: the small files of a remote cache, and a
-//! credential in the shape that a command wants it.
+//! What a build asks of a cloud vendor's plugin for each target: the small files of a remote cache,
+//! and a credential in the shape that a command needs.
 
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, CacheBackend, CacheBackendFactory, OpenRequest, Opened,
@@ -11,10 +11,10 @@ use std::sync::Arc;
 /// The name of the presenter here, and the scheme and name of the cache backend.
 pub const NAME: &str = "cost";
 
-/// The one that the presenter puts the token of its credential into.
+/// The environment variable that the presenter puts the credential's token into.
 pub const TOKEN_ENV: &str = "COST_TOKEN";
 
-/// How large the small file is that the cache has under every key.
+/// The size in bytes of the small file that the cache has under every key.
 pub const SMALL: usize = 200;
 
 pub struct Cache;

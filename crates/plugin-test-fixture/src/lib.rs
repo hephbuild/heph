@@ -1,13 +1,14 @@
-//! The fixture plugin: driven by data, and it reports everything it receives.
+//! The fixture plugin. Data drives it, and it reports everything it receives.
 //!
 //! Two of the plugin's options drive it. `script` is the path of a JSON file
 //! that says, for every component and call, what to answer, fail with, log or
 //! call back into heph. `journal` is the path of a file to which it appends one
-//! JSON line for each request it receives and each callback's outcome. The
-//! forms are [`plain`]'s, and the steps are [`script`]'s. Every type here is
-//! `hplugin`'s: the shared library in `crates/plugin-test-fixture-cdylib` puts
-//! them behind an interface, so this crate outlives the interface it is tested
-//! over.
+//! JSON line for each request it receives and for each callback's outcome.
+//! [`plain`] defines the form of the data, and [`script`] defines the steps.
+//!
+//! Every type here comes from `hplugin`. The shared library in
+//! `crates/plugin-test-fixture-cdylib` puts them behind an interface, so this
+//! crate does not depend on the interface that it is tested over.
 //!
 //! The scenarios are in `tests/conformance`.
 
@@ -39,14 +40,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// One of the plugin's own assets, a file or a tree, read whole.
+/// One of the plugin's own assets, a file or a tree, with its whole content.
 pub struct Asset {
     pub root: PathBuf,
     pub is_file: bool,
     pub files: Vec<AssetFile>,
 }
 
-/// One file of an [`Asset`]: what the plugin knows of it, and what it reads.
+/// One file of an [`Asset`]: what the plugin is told about it, and what it reads.
 pub struct AssetFile {
     pub path: String,
     /// Its SHA-256, and whether it is executable.
@@ -77,7 +78,8 @@ impl Asset {
     }
 }
 
-/// What a plugin reaches through its create context, whatever the interface.
+/// What a plugin reaches through its create context, the same over every
+/// interface.
 #[async_trait::async_trait]
 pub trait HostSide: Send + Sync {
     fn functions(&self) -> Arc<dyn FunctionCaller>;
@@ -151,7 +153,7 @@ pub fn create(created: Created, host: Arc<dyn HostSide>) -> anyhow::Result<Fixtu
         "req",
         json!({"name": name, "root": root.to_plain(), "home": home.to_plain(), "options": options}),
     );
-    // A create call cannot wait: what it calls back for holds its thread.
+    // A create call cannot await, so its callbacks into heph block this thread.
     let steps = core.at(&["create"]);
     futures::executor::block_on(core.play("create", steps, &mut script::NoPort, None))?;
     let s = &core.script;

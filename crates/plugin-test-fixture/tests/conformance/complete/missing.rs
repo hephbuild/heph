@@ -1,5 +1,5 @@
-//! What no scenario records, and why it can't be recorded. Each entry must still
-//! be missing. `convert` is plugin-abi's.
+//! What no scenario records, and why it cannot be recorded. An entry that is
+//! recorded fails the test. `convert` is the module of `plugin-abi`.
 
 /// A place, what it lacks, and why.
 type Missing = (&'static str, &'static str, &'static str);
@@ -67,7 +67,8 @@ const ONLY_FROM_RUNS: &str = "`Error` has no field for it, and those of `RunFail
 const ENDS_THE_CALL: &str = "never reaches the plugin: it ends the source's call at heph \
     (plugin-runtime `source.rs`)";
 
-/// What an error at the plugin never says, and the types only those facts have.
+/// What an error at the plugin never holds, and the types that only those facts
+/// have.
 const NOT_AT_THE_PLUGIN: &[(&str, &[&str])] = &[
     (
         ONLY_FROM_RUNS,
@@ -100,7 +101,7 @@ const NOT_AT_THE_PLUGIN: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// What no material says that crosses, wherever it does.
+/// What a material that crosses the interface never holds, at any place.
 const NOT_IN_A_MATERIAL: &[&str] = &[
     "Material.env_digest empty",
     "Material.env_digest full",
@@ -356,7 +357,8 @@ pub const MEMBERS: &[Missing] = &[
     ("RunnerHost", "owns", ONLY_IN_PLUGIN),
 ];
 
-/// `runner_panics` has each as what heph gets, from a process of its own.
+/// The scenario `runner_panics` records what heph gets for each of these. It runs
+/// them in a separate process.
 const IN_A_CHILD: &str = "`runner_panics` records it, without a journal";
 
 pub const FAILURES: &[Missing] = &[

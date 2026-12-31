@@ -17,7 +17,7 @@ use plugin_abi::feature::Feature;
 use plugin_runtime::load::why_off;
 use std::io::Read as _;
 
-/// heph has asked for a target that is found broken, which one test does.
+/// Notified when heph asks for the target `is_broken`, which only one test does.
 static ASKED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// The targets of a workspace.
@@ -53,7 +53,7 @@ impl Provider for Specs {
         request: GetRequest,
         token: &'a (dyn Cancellable + Send + Sync),
     ) -> BoxFuture<'a, Result<GetResponse, GetError>> {
-        // It is found broken when the build is being stopped.
+        // This target turns out broken only once the build is being stopped.
         if request.addr.name == "is_broken" {
             return async {
                 ASKED.notify_one();
@@ -99,7 +99,7 @@ pub(super) fn provides(targets: Vec<TargetSpec>) -> PluginParts {
     }
 }
 
-/// An engine over the workspace in `root`, with what is in its cache already.
+/// An engine over the workspace in `root`. It keeps what an earlier engine left in the cache there.
 pub(super) fn engine(root: &Path, targets: Vec<TargetSpec>) -> Arc<Engine> {
     Arc::new(built(root, targets, &["makes"], Vec::new(), ""))
 }
@@ -150,7 +150,8 @@ fn kind_of(feature: &Feature) -> ComponentKind {
     ComponentKind::from_key(&kind).expect("a kind that the engine knows")
 }
 
-/// An engine with all that the plugins have. Their option `file` is `ran`, and `heard` for a hook.
+/// An engine with every component of the plugins. The option `file` of a plugin is `ran`, and `heard` for
+/// the plugin `hooks`.
 pub(super) fn built_in(
     config: Config,
     [ran, heard]: [&Path; 2],
@@ -169,7 +170,7 @@ pub(super) fn built_in(
         let file = if *name == "hooks" { heard } else { ran };
         let file = file.display().to_string();
         given.options.insert("file".to_owned(), file.into());
-        // Every field by its name, so that a new kind is not lost here.
+        // Every field by its name, so that a new kind of component does not compile until it is handled here.
         let Loaded {
             provider,
             drivers,
@@ -187,7 +188,7 @@ pub(super) fn built_in(
         } = load(&library(), &given, Handle::current()).expect("a plugin");
         let drivers = drivers.into_iter();
         let drivers = drivers.map(|(_, driver)| PluginDriver::Managed(driver));
-        // The engine has no kind for a plugin's hosts yet, so there is nothing to say of them.
+        // The engine has no `ComponentKind` for a plugin's hosts, so there is nothing to say of them.
         let off = off
             .into_iter()
             .filter(|(kind, _)| kind.name != plugin_abi::protocol::features::HOST.name);
@@ -224,8 +225,8 @@ pub(super) fn built_in(
     engine
 }
 
-/// A plugin leaves out of its walks what heph leaves out of its own: what the engine always does, and
-/// what the user has in `fs.skip`.
+/// A plugin skips the same paths in its walks as heph does: those that the engine always skips, and those
+/// that the user has in `fs.skip`.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_plugin_is_told_the_engines_skips() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -253,7 +254,7 @@ async fn protocol_a_plugin_is_told_the_engines_skips() {
     assert_eq!(found[6], yaml(&globs));
 }
 
-/// The text of what `addr` makes.
+/// The text of all files that `addr` outputs.
 pub(super) async fn made(engine: Arc<Engine>, addr: &str) -> anyhow::Result<String> {
     let addr = parse_addr(addr).expect("an address");
     let state = engine.new_state();
@@ -272,8 +273,8 @@ pub(super) async fn made(engine: Arc<Engine>, addr: &str) -> anyhow::Result<Stri
     Ok(text)
 }
 
-/// The plugin sends no hash with an output. A dependent runs again when that output has changed, and
-/// not when its target ran again and made the same.
+/// The plugin sends no hash with an output. A dependent runs again when that output has changed. It does
+/// not when the dep ran again and made the same output.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_an_output_without_a_hash_decides_a_dependents_key() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -297,7 +298,8 @@ async fn protocol_an_output_without_a_hash_decides_a_dependents_key() {
     }
 }
 
-/// Two paths in a plugin's archive that are one file on a Mac fail the target there. On Linux they are two.
+/// Two paths in a plugin's archive that differ only in case are one file on a Mac, and the target fails
+/// there. On Linux they are two files.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_an_archive_with_two_names_of_one_file_is_refused() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -331,8 +333,8 @@ async fn protocol_an_archive_with_two_names_of_one_file_is_refused() {
     assert_eq!(made, "x a/D/x;x a/D/y;");
 }
 
-/// Nor may a plugin's target on a Mac write what is one file there with one of its inputs: it is not run.
-/// On Linux it writes a second file.
+/// On a Mac, an output that differs from an input only in case would be the same file, so heph does not run
+/// the target. On Linux the target writes a second file.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_an_output_that_is_an_input_is_refused_on_a_mac() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -359,8 +361,8 @@ async fn protocol_an_output_that_is_an_input_is_refused_on_a_mac() {
     }
 }
 
-/// A driver with no option that takes a reference would read one as plain text or as nothing, and run
-/// with that. heph refuses the target instead, before anything runs.
+/// A driver with no option that takes a reference would read the reference as plain text or as nothing, and
+/// run with that. heph refuses the target instead, before anything runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_reference_is_for_a_driver_that_takes_one() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -381,8 +383,8 @@ async fn protocol_a_reference_is_for_a_driver_that_takes_one() {
     assert_eq!(std::fs::read_to_string(&ran).expect("a file"), "");
 }
 
-/// One with such options gets what the reference stands for, in a map as well. Its option that takes
-/// none refuses one itself.
+/// A driver whose option takes references gets the value that a reference stands for, in a map as well. An
+/// option of the same driver that takes none refuses a reference itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_an_option_that_takes_a_reference_gets_its_value() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -410,7 +412,7 @@ async fn protocol_an_option_that_takes_a_reference_gets_its_value() {
         takes("//a:role", vec![("role", text("<${read://a:dep}>"))]),
         takes("//a:vars", vec![("vars", Value::Map(vars.into()))]),
         takes("//a:plain", vec![("plain", text("${read://a:dep}"))]),
-        // What heph does not know, in every place an option has for it.
+        // References that heph does not know stay as text, in every place that an option has for them.
         takes(
             "//a:text",
             vec![
@@ -438,8 +440,8 @@ async fn protocol_an_option_that_takes_a_reference_gets_its_value() {
     assert!(why.contains("plain"), "{why}");
 }
 
-/// The driver says for each target whether an unknown reference is a mistake. heph refuses such a one
-/// before anything runs, a dep included, each time it is asked, and leaves the text to the others.
+/// The driver says for each target whether an unknown reference is a mistake. If it is, heph refuses the
+/// target each time, before anything runs, its deps included. Otherwise heph leaves the text as it is.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_driver_says_whether_an_unknown_reference_is_a_mistake() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -452,7 +454,7 @@ async fn protocol_a_driver_says_whether_an_unknown_reference_is_a_mistake() {
             &[("says", says), ("needs", "//a:dep"), ("file", file)],
         )
     };
-    // It has heph ask for the def once more, with what the dep hands on.
+    // The dep passes a variable on, so heph also asks the driver to apply that to the def.
     let mut dep = target("//a:dep", &[("says", "dep"), ("file", file)]);
     let env = Env {
         value: EnvValue::Literal("on".to_owned()),
@@ -494,8 +496,8 @@ async fn protocol_a_driver_says_whether_an_unknown_reference_is_a_mistake() {
     }
 }
 
-/// heph links a whole directory of an input, until another input has files in it too. Each lists its own
-/// files then, whichever was there first.
+/// heph links a whole directory of an input, until another input has files in the same directory. Each
+/// input then lists its own files, whichever was there first.
 #[tokio::test(flavor = "multi_thread")]
 async fn split_tree_is_listed() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -522,19 +524,20 @@ async fn split_tree_is_listed() {
     }
 }
 
-/// What is left of the run of a target that does not pass. Each writes a report, which its def keeps of a
-/// failure, and a log.
+/// What is left of the run of a target that does not pass. Each target writes a log, and a report that its
+/// def declares as a failure output.
 #[derive(Debug, PartialEq)]
 struct Left {
     /// The error is heph's cancel: the command ends as if its user had stopped it.
     cancelled: bool,
-    /// Its time was up, and whether heph had to let go of it.
+    /// `Some` if the run timed out: whether heph had to abandon it.
     timed_out: Option<bool>,
     /// The code that the failure's record says its process ended with.
     exit: Option<i32>,
     /// How many targets are reported as failed.
     failed: usize,
-    /// The slot's log, and what it keeps besides. `None`: there is no slot.
+    /// The log in the target's failure slot, and the other files that the slot keeps. `None`: there is no
+    /// slot.
     slot: Option<(String, Vec<PathBuf>)>,
 }
 
@@ -595,8 +598,8 @@ async fn left_by(driver: &str, name: &str) -> Left {
     }
 }
 
-/// Only a process of the target's own leaves a report, and heph's own timeout. A plugin that gives up by
-/// itself has failed, whatever it calls that.
+/// heph keeps the report only if the target's own process failed, or if heph's timeout ended the run. A
+/// plugin that gives up by itself has failed, even if it calls that a cancel.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_failed_run_leaves_what_its_end_allows() {
     let failed = |exit, kept: &[&str]| Left {
@@ -612,7 +615,7 @@ async fn protocol_a_failed_run_leaves_what_its_end_allows() {
     assert_eq!(left("exits").await, failed(Some(3), &["a/report"]));
     assert_eq!(left("asks_another").await, failed(None, &[]));
     assert_eq!(left("gives_up").await, failed(None, &[]));
-    // Over its whole run, and from the start of its process.
+    // The first driver is timed over its whole run, the second from the start of its process.
     for driver in ["makes", "makes.clocked"] {
         let timed_out = Left {
             timed_out: Some(false),
@@ -622,8 +625,8 @@ async fn protocol_a_failed_run_leaves_what_its_end_allows() {
     }
 }
 
-/// A formatter that found something exits with 1, and what it corrected goes over the sources although its
-/// target fails. After a code from 128 on nothing does, since a file may be half written.
+/// A formatter that found something exits with 1. heph copies its fixes over the sources although the target
+/// fails. After an exit code of 128 or more heph copies nothing, since a file may be half written.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_failed_runs_fixes_go_over_the_sources() {
     for (code, source) in [(1, "fixed"), (137, "as it was")] {
@@ -646,8 +649,8 @@ async fn protocol_a_failed_runs_fixes_go_over_the_sources() {
     }
 }
 
-/// `--shell` on a plugin's target: the user gets heph's own shell in the target's sandbox, with its deps
-/// there. The plugin's driver, which has no shell, is not asked to run anything.
+/// With `--shell` on a plugin's target, the user gets heph's own shell in the target's sandbox, with its
+/// deps there. heph does not ask the plugin's driver, which has no shell, to run anything.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_shell_on_a_plugins_target_is_hephs_own() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -691,8 +694,8 @@ async fn protocol_a_shell_on_a_plugins_target_is_hephs_own() {
     assert_eq!(ran, "dep ", "only its dep has run");
 }
 
-/// A timeout is a failure of the target, also of a run that does not stop when heph asks it to. Nothing
-/// of that one is read, as it could still be writing.
+/// A timeout is a failure of the target, even if the run does not stop when heph asks it to. heph then reads
+/// no file of the run, because the run could still be writing.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_run_that_heph_abandons_has_timed_out() {
     let abandoned = Left {
@@ -705,8 +708,8 @@ async fn protocol_a_run_that_heph_abandons_has_timed_out() {
     assert_eq!(left_by("makes.clocked", "holds_on").await, abandoned);
 }
 
-/// A run whose driver says when its process starts and ends may take as long as it likes before and
-/// after. If it never says that it starts, it has no timeout.
+/// If a driver says when its process starts and ends, the time before and after does not count. If the
+/// driver never says that the process starts, the run has no timeout.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_only_what_is_on_the_clock_is_timed() {
     for name in ["is_slow_around", "never_starts"] {
@@ -722,8 +725,8 @@ async fn protocol_only_what_is_on_the_clock_is_timed() {
     }
 }
 
-/// The first failure ends the build: heph cancels the run beside it and drops it at once. That one's
-/// program is told to stop, and nothing of it is left.
+/// The first failure ends the build: heph cancels the run beside it and drops it at once. The program of
+/// the dropped run is told to stop, and no process of it is left.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_failure_stops_the_program_beside_it() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -736,7 +739,7 @@ async fn protocol_a_failure_stops_the_program_beside_it() {
         let [file, ran] = [&file, &ran].map(|file| file.to_str().expect("a path"));
         target(&format!("//a:{name}"), &[("says", file), ("file", ran)])
     };
-    // It ends by itself when the test's directory goes.
+    // The script ends by itself when the test's directory is deleted.
     let beside = format!(
         "exec 9>program; trap 'sleep 0.3; echo told >&9; exit 4' INT; echo begun >&9; : >begun\n\
          while [ -e begun ]; do {LISTENING}; done; echo by itself >&9\n"
@@ -748,7 +751,8 @@ async fn protocol_a_failure_stops_the_program_beside_it() {
         script("script_that_fails", fails),
         target("//a:user", &[("says", "user: "), ("needs", needs)]),
     ];
-    // Kept until the program is gone: with the plugin, heph kills what is left of its processes at once.
+    // Kept until the program is gone. When the plugin goes, heph at once kills what is left of its
+    // processes.
     let engine = engine(dir.path(), targets);
     let made = made(engine.clone(), "//a:user").await;
     let why = made.expect_err("a failure");
@@ -760,7 +764,7 @@ async fn protocol_a_failure_stops_the_program_beside_it() {
     }
 }
 
-/// The user's own stop is no failure of the target, so nothing is reported and nothing is kept.
+/// A stop by the user is no failure of the target, so heph reports nothing and keeps nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_cancelled_run_leaves_nothing() {
     let nothing = Left {
@@ -773,8 +777,8 @@ async fn protocol_a_cancelled_run_leaves_nothing() {
     assert_eq!(left("stops").await, nothing);
 }
 
-/// A build is stopped while a target waits for another one. The end of the target names that one, whether
-/// its own run was stopped or it turns out broken only then, so a hook can tell the two targets apart.
+/// A build is stopped while a target waits for its dep. The end event of the target names the dep, so a hook
+/// can tell the two apart. This holds if the dep's run was stopped, and if the dep turns out broken then.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_hook_hears_what_a_target_was_stopped_for() {
     for (dep, of) in [("stops", "//a:stops"), ("is_broken", "//a:is_broken")] {
@@ -806,7 +810,7 @@ async fn protocol_a_hook_hears_what_a_target_was_stopped_for() {
         let ends = futures::future::join(result, stop);
         let (result, ()) = tokio::time::timeout(LONG, ends).await.expect("an end");
         result.map(drop).expect_err("it was stopped");
-        // The hook writes until it is gone.
+        // The hook writes its last line as it is dropped.
         drop(state);
         let text = || std::fs::read_to_string(&heard).expect("a file");
         let gone = async {
@@ -818,7 +822,7 @@ async fn protocol_a_hook_hears_what_a_target_was_stopped_for() {
         assert!(gone.is_ok(), "{}", text());
         let text = text();
         let stopped = text.lines().filter(|line| line.starts_with("stopped"));
-        // Behind it is the whole event.
+        // The rest of the line is the whole event.
         let stopped = stopped.filter_map(|line| Some(line.split_once(": ")?.0));
         let expected = [
             format!("stopped {needs} for itself"),

@@ -19,31 +19,32 @@ pub use host_api::WalkIgnore;
 pub struct CreateCx {
     /// The name the plugin was loaded under. Users reach its components by it.
     pub name: Arc<str>,
-    /// The plugin's `options:` in the workspace's configuration, to be read with
+    /// The plugin's `options:` in the workspace's configuration. Read them with
     /// [`decode_opt`](hplugin::config::decode_opt) and
-    /// [`deny_unknown`](hplugin::config::deny_unknown). A user may have written a secret there.
+    /// [`deny_unknown`](hplugin::config::deny_unknown). They may hold a secret that a user wrote.
     pub options: Options,
     pub workspace_root: PathBuf,
-    /// A directory of the plugin's own. heph has made it and never cleans it. Every version of the
-    /// plugin, and every heph process at work in the workspace, has the same one at the same time.
+    /// A directory that belongs to the plugin. heph creates it and never cleans it. All versions of
+    /// the plugin, and all heph processes in the workspace, share it at the same time.
     pub state_dir: PathBuf,
     pub walk_ignore: WalkIgnore,
-    /// Calls the functions of any plugin, for a component to keep: until heph has loaded every plugin
-    /// a call fails, and so while this one is built.
+    /// Calls the functions of any plugin. A component keeps it for later: a call fails until heph
+    /// has loaded every plugin, so it also fails while this plugin is built.
     pub functions: Arc<dyn FunctionCaller>,
     /// The files that the plugin's manifest lists.
     pub assets: Assets,
-    /// What this heph has of [`heph`](super::heph).
+    /// Which features of [`heph`](super::heph) this heph has.
     pub heph: Has,
 }
 
-/// What of [`heph`](super::heph) is there, to be asked before it is used. It stays as it is for as
-/// long as the plugin is loaded, so a component may keep a copy.
+/// Says which features of [`heph`](super::heph) are there. Ask before you use one. The answers do
+/// not change while the plugin is loaded, so a component may keep a copy.
 ///
-/// An answer may only choose another way to the same bytes. heph's cache has no part for what heph
-/// itself has: what one heph stored, another one takes. So a plugin whose output would be another
-/// without a feature needs the feature ([`PluginDef::needs`](super::PluginDef::needs)), or its driver
-/// puts the answer into the hash of the target's definition.
+/// Use an answer only to choose between two ways to the same bytes. heph's cache key does not hold
+/// the features of heph, so one heph reuses what another one stored. If a plugin's output would be
+/// different without a feature, the plugin must require the feature
+/// ([`PluginDef::needs`](super::PluginDef::needs)). Otherwise its driver must put the answer into the
+/// hash of the target's definition.
 ///
 /// ```ignore
 /// if cx.heph.has(heph::ARTIFACT_LOCAL_PATH) { /* name the file to a program */ }
@@ -57,14 +58,14 @@ impl Has {
         Self(features)
     }
 
-    /// Also false if this heph has it, and cannot give it over the way that it reaches the plugin.
+    /// Also false if this heph has the feature but cannot offer it over its link to the plugin.
     pub fn has(&self, what: Need) -> bool {
         self.0.has(what.0)
     }
 }
 
 impl std::fmt::Debug for Has {
-    /// The names of those that are there.
+    /// Prints the names of the features that are there.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let hephs = features::ALL.iter().filter(|it| it.side == Side::Heph);
         let there = hephs.filter(|it| self.0.has(it));
@@ -73,7 +74,7 @@ impl std::fmt::Debug for Has {
 }
 
 impl std::fmt::Debug for CreateCx {
-    /// Without the options' values, which may be secret.
+    /// Leaves out the values of the options, which may be secret.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CreateCx")
             .field("name", &self.name)
@@ -87,7 +88,7 @@ impl std::fmt::Debug for CreateCx {
 }
 
 impl CreateCx {
-    /// All but the log filter, which is not the author's.
+    /// Takes everything but the log filter, which is not for the plugin's author.
     pub(super) fn from_pb(
         config: pb::CreateConfig,
         functions: Arc<dyn FunctionCaller>,

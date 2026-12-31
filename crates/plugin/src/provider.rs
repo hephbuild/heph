@@ -36,10 +36,10 @@ pub struct ListRequest {
     pub request_id: String,
     pub package: PkgBuf,
     pub states: Vec<State>,
-    /// Engine callback surface, so `list` can gather config beyond the package's
-    /// ancestry `states` — e.g. the go plugin fetching a module's variant universe
-    /// via [`ProviderExecutor::states_under`] to enumerate library variants.
-    /// Providers that don't need it ignore it; non-engine call sites (LSP, tests)
+    /// Calls back into the engine, so `list` can gather config beyond the
+    /// package's ancestry `states`. For example, the go plugin fetches every
+    /// variant a module declares via [`ProviderExecutor::states_under`], to
+    /// enumerate library variants. Call sites outside the engine (LSP, tests)
     /// pass [`NoopExecutor`].
     pub executor: Arc<dyn ProviderExecutor>,
 }
@@ -61,8 +61,9 @@ impl ListRequest {
 }
 
 /// A target's `doc`, `params`, `attach` and `endpoints`, carried beside its spec
-/// in [`GetResponse::meta`] and never in a [`ParseRequest`](crate::driver::ParseRequest) (I1).
-/// [`TargetMeta::check`] is the one check every provider's meta goes through (I11).
+/// in [`GetResponse::meta`] and never in a [`ParseRequest`](crate::driver::ParseRequest), so
+/// that they reach no hash.
+/// [`TargetMeta::check`] is the one check every provider's meta goes through.
 pub use hattach::{
     AttachDecl, AttachEntry, Checked as CheckedMeta, DocWarning, EndpointDecl, EndpointName,
     EndpointSpec, EntryKind, META_KEYS, MetaDecl, MetaError, ParamDecl, TargetMeta,
@@ -75,14 +76,14 @@ pub use hmodel::htmatcher::ListedFacts;
 #[non_exhaustive]
 pub struct ListResponse {
     pub addr: Addr,
-    /// What `get` and `parse` will give this target, if it resolves — each
-    /// field unknown or exact. See [`Provider::list`] for the contract.
+    /// What `get` and `parse` will give this target, if it resolves. Each
+    /// field is unknown or exact. See [`Provider::list`] for the contract.
     pub facts: ListedFacts,
 }
 
 impl ListResponse {
     /// A listing that says nothing about the target: every fact unknown, so
-    /// any matcher that reads one resolves the spec, as it always did.
+    /// any matcher that reads one resolves the spec.
     pub fn addr_only(addr: Addr) -> Self {
         Self {
             addr,
@@ -199,7 +200,7 @@ pub struct TargetSpec {
     ///
     /// **Diagnostics only: never in a def, a run, an env, argv or outputs.**
     /// Moving a declaration down a line, or into a helper, must not change the
-    /// moved target's `hashin` (I1); targets that read the edited file rebuild,
+    /// moved target's `hashin`; targets that read the edited file rebuild,
     /// as for any edit. It is skipped by serde, and [`SpecSource`] has no `Hash`,
     /// so a driver that hashes its spec cannot pick it up by accident. A
     /// cdylib driver never receives it: the host leaves it out of the
@@ -250,7 +251,8 @@ impl TargetSpec {
 /// Only the file, the call and what the provider recorded of them at
 /// evaluation ([`Evaluated`]) are kept, one `Arc`, four `u32`s and 17 bytes
 /// per spec: a diagnostic that wants a finer span (one keyword argument) asks
-/// the provider for it on the error path. No `Hash` (I1).
+/// the provider for it on the error path. It has no `Hash`, so that where a
+/// target is declared cannot reach a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecSource {
     file: Arc<str>,
@@ -259,14 +261,14 @@ pub struct SpecSource {
 }
 
 /// What the declaring provider recorded of a [`SpecSource`]'s file and call
-/// when it evaluated them, for its own [`SourceIndex`] to check the file as
-/// it is now against. A fact of that evaluation, never re-derived from the
-/// text: with the content matching, the call at the source's span is the
+/// when it evaluated them. Its own [`SourceIndex`] checks the current file
+/// against it. It is a fact of that evaluation, never re-derived from the
+/// text: when the content matches, the call at the source's span is the
 /// call that declared the target.
 ///
 /// In-process only: it does not cross the plugin ABI (a cdylib provider has
 /// no [`SourceIndex`]), and like the rest of a `SpecSource` it reaches no
-/// def, hash or run (I1).
+/// def, hash or run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Evaluated {
     /// A digest of the whole file as it was evaluated. The provider picks
@@ -348,7 +350,7 @@ impl SpecSource {
 }
 
 /// The name of a resource pool a target reserves from (`cpu`, `memory`, or a
-/// custom pool such as `gpu`):`[a-z][a-z0-9_]{0,63}`.
+/// custom pool such as `gpu`): `[a-z][a-z0-9_]{0,63}`.
 ///
 /// The one check of that syntax, shared by the BUILD-file parser
 /// ([`Resources::from_config`](crate::driver::Resources::from_config)), the
@@ -446,36 +448,37 @@ pub trait ProviderExecutor: Send + Sync {
     ///
     /// Each call routes through `Engine::result_addr`, which adds a
     /// `parent → addr` edge to the request's `DepDag` before any await. That
-    /// edge is the engine's sole synchronous cycle check — `DepDag::add_dep`
-    /// returns `CycleError` the moment a closing edge is inserted.
+    /// edge is the engine's only synchronous cycle check: `DepDag::add_dep`
+    /// returns `CycleError` as soon as an edge that closes a cycle is
+    /// inserted.
     ///
     /// **Do not wrap this call in a provider-internal memoizer keyed on the
-    /// `addr`.** A waiter that hits the cache would skip this call, never
-    /// register its dep edge, and let a real target-dep cycle silently turn
-    /// into a memoizer deadlock instead of a typed `CycleError`. Cache the
+    /// `addr`.** A waiter that hits the cache would skip this call and never
+    /// register its dep edge. A real target-dep cycle would then be a
+    /// memoizer deadlock instead of a typed `CycleError`. Cache the
     /// parsed/derived output if needed; never the executor call itself.
     fn result<'a>(&'a self, addr: &'a Addr) -> BoxFuture<'a, anyhow::Result<Arc<EResult>>>;
     /// Resolve all targets matching `m`. `extra_skip` is unioned with the
-    /// request's `skip_providers` for this iteration only — used to keep a
+    /// request's `skip_providers` for this iteration only. It keeps a
     /// provider-emitted target from re-entering its own provider while
     /// resolving query inputs (see `rewrite_query_inputs`).
     ///
-    /// Same caveat as `result`: each call resolves matched addrs through
+    /// Same limit as `result`: each call resolves matched addrs through
     /// `Engine::get_spec`, which registers `parent → addr` in the `DepDag`.
-    /// Do not memoize this on the matcher in a provider — waiters would bypass
-    /// the dep registration and a target-dep cycle would hide as a deadlock.
+    /// Do not memoize this on the matcher in a provider: waiters would skip
+    /// the dep registration, and a target-dep cycle would be a deadlock.
     ///
-    /// **Do not call this from [`Provider::list`].** `ListRequest::executor`
-    /// hands `list()` this same `query()`, but `list()` itself runs inside one
-    /// of an already K-wide concurrent package fan-out; calling back into
-    /// `query()` from there nests another K-wide walk under it. The engine's
-    /// executor detects and rejects this reentrant call with an error rather
-    /// than nesting silently — use [`ProviderExecutor::states_under`] instead,
-    /// which is what `list()` implementations that need cross-package state
-    /// (e.g. a Go module's variant universe) are for. The refusal is a property
-    /// of the executor *instance*, for its entire lifetime — an executor
-    /// received via `ListRequest` rejects `query()` even from a spawned task or
-    /// after `list()` has returned, so do not retain it for later querying.
+    /// **Do not call this from [`Provider::list`].** `list()` already runs
+    /// inside a walk that lists K packages at once, and a `query()` from there
+    /// would nest another K-wide walk under it. The engine's executor refuses
+    /// the call with an error. Use [`ProviderExecutor::states_under`] when
+    /// `list()` needs cross-package state (e.g. every variant a Go module
+    /// declares).
+    ///
+    /// The refusal belongs to the executor *instance*, for its entire
+    /// lifetime. An executor received via `ListRequest` rejects `query()` even
+    /// from a spawned task or after `list()` has returned, so do not retain it
+    /// for later querying.
     fn query<'a>(
         &'a self,
         m: &'a Matcher,
@@ -483,9 +486,9 @@ pub trait ProviderExecutor: Send + Sync {
     ) -> BoxFuture<'a, anyhow::Result<Vec<Addr>>>;
 
     /// Register a `parent → addr` dependency edge without resolving `addr`'s
-    /// result. The cache-hit fast path: a provider that already has `addr`'s
-    /// derived data still must register the edge (the synchronous cycle check),
-    /// but needn't pay for a full `result`. Returns a [`crate::error::CycleError`]
+    /// result. For a cache hit: a provider that already has `addr`'s derived
+    /// data still must register the edge (the synchronous cycle check), but
+    /// needn't pay for a full `result`. Returns a [`crate::error::CycleError`]
     /// (in the error chain) when the edge closes a cycle.
     ///
     /// Default falls back to `result` (correct, just not cheap); the engine
@@ -495,19 +498,17 @@ pub trait ProviderExecutor: Send + Sync {
     }
 
     /// Fetch the provider states declared for every package **at or under**
-    /// `prefix` (each package's own `provider_state`s, all providers) — the
-    /// downward subtree, not the upward ancestry that `GetRequest.states`
-    /// carries.
+    /// `prefix` (each package's own `provider_state`s, all providers): the
+    /// subtree below, not the ancestry that `GetRequest.states` carries.
     ///
     /// Unlike `result`/`query`, this registers **no** `DepDag` edge: states are
     /// build *configuration*, not a build dependency, so reading them must not
-    /// couple the caller into a cycle. Used by a provider that needs config
-    /// declared across a whole subtree — e.g. the go plugin gathering a Go
-    /// module's variant *universe* (every `variants` declaration under the
-    /// `go.mod` root, siblings included) to resolve/enumerate library variants,
-    /// which `GetRequest.states` (ancestry-only) cannot supply.
+    /// make a cycle. It serves a provider that needs config declared across a
+    /// whole subtree. For example, the go plugin gathers every `variants`
+    /// declaration under the `go.mod` root, siblings included, to resolve and
+    /// enumerate library variants.
     ///
-    /// Default returns empty — real executors (engine, cdylib guest) override it;
+    /// Default returns empty. Real executors (engine, cdylib guest) override it;
     /// test mocks that never gather a subtree can keep the default.
     fn states_under<'a>(
         &'a self,
@@ -550,10 +551,10 @@ pub fn states_declared_at(mut states: Vec<State>, pkg: &PkgBuf) -> Vec<State> {
     states
 }
 
-/// A [`ProviderExecutor`] that resolves nothing — for call sites that build a
-/// [`ListRequest`] outside the engine (LSP, tests) where no real callback surface
-/// exists. `result`/`query` error if reached; `note_dep`/`states_under`/`states_at`
-/// are no-ops.
+/// A [`ProviderExecutor`] that resolves nothing, for call sites that build a
+/// [`ListRequest`] outside the engine (LSP, tests), where there is no engine to
+/// call back. `result`/`query` error if reached;
+/// `note_dep`/`states_under`/`states_at` are no-ops.
 #[derive(Debug, Default)]
 pub struct NoopExecutor;
 
@@ -570,14 +571,13 @@ impl ProviderExecutor for NoopExecutor {
     }
 }
 
-/// The [`ProviderExecutor`] callback surface, addressed by request scope id
-/// instead of carrying the executor inline. Used to route a plugin's callbacks
-/// back to the right per-request executor over a transport boundary where the
-/// executor itself cannot cross (out-of-process, or a dylib): the host registers
-/// each `get`'s executor under a scope id, the plugin's callbacks carry that id,
-/// and this trait dispatches them. In-process the implementation is a direct
-/// call into the engine executor (no serialization); across a cdylib it is the
-/// stable-ABI mirror.
+/// The calls of [`ProviderExecutor`], addressed by request scope id instead of
+/// carrying the executor inline. It routes a plugin's callbacks to the right
+/// per-request executor where the executor itself cannot cross (out-of-process,
+/// or a dylib). The host registers each `get`'s executor under a scope id, the
+/// plugin's callbacks carry that id, and this trait dispatches them. In-process
+/// the implementation is a direct call into the engine executor (no
+/// serialization); across a cdylib it is the stable-ABI mirror.
 pub trait ScopedExecutor: Send + Sync {
     fn result<'a>(
         &'a self,
@@ -624,9 +624,9 @@ impl GetRequest {
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct GetResponse {
     pub target_spec: TargetSpec,
-    /// The target's `doc`/`params`/`attach`/`debug`, beside the spec so no
-    /// driver ever receives it (I1). `None` for a target that declares none
-    /// of them, which costs no allocation.
+    /// The target's `doc`/`params`/`attach`/`endpoints`, beside the spec so no
+    /// driver ever receives it. `None` for a target that declares none of
+    /// them, which costs no allocation.
     pub meta: Option<Arc<TargetMeta>>,
 }
 
@@ -738,20 +738,19 @@ pub trait Provider: Send + Sync {
     /// the engine: `Engine::query` yields these addrs as it receives them, they
     /// become `pluginquery`'s `deps`, and they reach the sandbox as the line
     /// order of the staged `input_<n>.list` / `dep_<group>.list` files.
-    /// Returning `HashSet` iteration order — the natural shape when the addrs
-    /// come off a filesystem walk — therefore gives the same tree a different
-    /// build definition, and a different list-file order, on every run. Sort, or
-    /// preserve a stable walk order.
+    /// Returning `HashSet` iteration order therefore gives the same tree a
+    /// different build definition, and a different list-file order, on every
+    /// run. Sort, or preserve a stable walk order.
     ///
-    /// `req.executor` must not have [`ProviderExecutor::query`] called on it —
-    /// not from here, not from a task spawned here, and not later via a retained
-    /// copy: the refusal is for the executor instance's lifetime. See that
-    /// method's doc for why. Use [`ProviderExecutor::states_under`] for
-    /// cross-package state instead.
+    /// Never call [`ProviderExecutor::query`] on `req.executor`: not from here,
+    /// not from a task spawned here, and not later via a retained copy. The
+    /// refusal is for the executor instance's lifetime. See that method's doc
+    /// for why. Use [`ProviderExecutor::states_under`] for cross-package state
+    /// instead.
     ///
     /// Each entry may carry [`ListedFacts`], and the engine **trusts a listed
     /// No**: a candidate whose facts rule it out of a query is dropped without
-    /// `get` — on selection walks and in the dep set of a query target alike. A
+    /// `get`, on selection walks and in the dep set of a query target alike. A
     /// listed Yes is only a candidate; its existence is confirmed as for any
     /// other entry. Two obligations follow:
     ///
@@ -778,24 +777,22 @@ pub trait Provider: Send + Sync {
     ///
     /// The order returned here is **not** observable: `Engine::packages` sorts
     /// each provider's block before merging it, so a `HashSet`-order listing is
-    /// as good as a sorted one. That was not always true — this order reaches a
-    /// def hash (`query` → `pluginquery`'s `deps` → `plugingroup` folds them in
-    /// order) and the sandbox's list-file line order, so a per-process hash seed
-    /// used to leak straight into a build definition. The engine now canonicalizes
-    /// it centrally rather than trusting every provider, in-tree or third-party,
-    /// to get it right.
+    /// as good as a sorted one. The merged order reaches a def hash (`query` →
+    /// `pluginquery`'s `deps` → `plugingroup` folds them in order) and the
+    /// line order of the sandbox's list files. Without the engine's sort, one
+    /// provider that lists in hash order would change a build definition on
+    /// every run.
     ///
     /// Notes for plugin authors:
     ///
     /// - The guarantee covers *this return value* and nothing else. A provider
-    ///   that surfaces the same list through another channel that reaches a spec
-    ///   or def — as the buildfile provider does via the `heph.core.packages()`
-    ///   builtin, whose result lands in a target's config verbatim — still owns
-    ///   the order on that channel. Do not drop a sort that is feeding one.
+    ///   may surface the same list through another channel that reaches a spec
+    ///   or def, and it still owns the order there. The buildfile provider does
+    ///   so via the `heph.core.packages()` builtin, whose result lands in a
+    ///   target's config verbatim. Do not drop a sort that feeds such a channel.
     /// - The guarantee is a property of the *host*, and there is no version
-    ///   negotiation for it. A plugin that stops sorting because the host sorts
-    ///   will behave nondeterministically again under a host older than this
-    ///   change.
+    ///   negotiation for it. A plugin that does not sort behaves
+    ///   nondeterministically under an older host that does not sort either.
     fn list_packages<'a>(
         &'a self,
         req: ListPackagesRequest,
@@ -848,7 +845,7 @@ pub trait Provider: Send + Sync {
     /// while a diagnostic is being built, and other diagnostics about the
     /// same file wait for it.
     ///
-    /// A file that no longer reads, or whose content is not what was
+    /// A file that cannot be read, or whose content is not what was
     /// evaluated, still gets an index, one whose
     /// [`locate`](SourceIndex::locate) is [`Located::Changed`]: `None` says
     /// the provider cannot index the file, not that it changed.
@@ -861,15 +858,21 @@ pub trait Provider: Send + Sync {
 }
 
 /// What [`Provider::source_index`] returns: one source file, read as it is
-/// now. Diagnostics only (I1), like [`SpecSource`].
+/// now. Like [`SpecSource`], it is for diagnostics only and reaches no def,
+/// hash or run.
 pub trait SourceIndex: Send + Sync {
     /// Where option `field` (a driver config key, `driver`, …) is in
-    /// `source`, the call that declared the target: its span, or the call
-    /// alone (`field` `None`, or an option the call does not spell out); or
-    /// [`Located::Changed`] when the file is not the one evaluated, by the
-    /// [`Evaluated`] facts the provider recorded then (its content differs,
-    /// it is gone or no longer reads, or the source has no such record).
-    /// The text is never what decides that the file is unchanged.
+    /// `source`, the call that declared the target. The answer is:
+    ///
+    /// - the option's span;
+    /// - the call alone, when `field` is `None` or the call does not spell the
+    ///   option out;
+    /// - [`Located::Changed`], when the file is not the one evaluated: its
+    ///   content differs from the [`Evaluated`] facts the provider recorded,
+    ///   it is gone or cannot be read, or the source has no such record.
+    ///
+    /// Only that record decides that the file is unchanged, never how the
+    /// text looks.
     fn locate(&self, source: &SpecSource, field: Option<&str>) -> Located;
 }
 
@@ -954,9 +957,9 @@ mod tests {
         }
     }
 
-    /// I1: serde never carries where a target was declared, so a driver that
+    /// Serde never carries where a target was declared, so a driver that
     /// hashes its spec's serde form hashes the same bytes wherever the target
-    /// moves; and a payload written without the field decodes.
+    /// moves. A payload written without the field decodes.
     #[test]
     fn target_spec_serde_skips_source() {
         let mut spec = TargetSpec {

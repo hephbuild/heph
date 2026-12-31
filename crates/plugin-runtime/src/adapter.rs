@@ -1,6 +1,6 @@
-//! A host that is linked into heph, written against what the author of any host writes against
-//! ([`Adapter`]), as the engine uses one ([`PluginHost`]). A host in a plugin's library has
-//! [`behind`](crate::behind) instead.
+//! Turns a host that is linked into heph into the [`PluginHost`] that the engine uses. The host
+//! implements [`Adapter`], as every host does. For a host in a plugin's library,
+//! [`behind`](crate::behind) does this.
 
 use crate::config::{SKIP_DIR_PREFIXES, state_dir};
 use crate::host::{FileError, HostedEntry, HostedSource, PluginAssets, PluginHost, TreeHold};
@@ -18,8 +18,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 impl PluginParts {
-    /// `adapter`, reachable as `<plugin>.<name>` by the name it says. Fails if what it says of itself
-    /// cannot be, as the SDK does for a plugin's.
+    /// Adds `adapter`, reachable as `<plugin>.<name>` by the name it gives. Fails if what it says of
+    /// itself is not valid, as the SDK does for a plugin's adapter.
     pub fn with_adapter(self, adapter: Arc<dyn Adapter>) -> anyhow::Result<Self> {
         let host = AdapterHost::new(adapter)?;
         let name = host.info().name.clone();
@@ -55,7 +55,7 @@ fn guest(init: &PluginInit, source: HostedSource) -> anyhow::Result<Guest> {
         skip_dirs,
         skip_globs,
         functions,
-        // No host is given these: one in a library could not have them.
+        // No host gets these, because a host in a library cannot have them.
         walker: _,
         codegen_index: _,
         runtime: _,
@@ -86,9 +86,9 @@ fn guest(init: &PluginInit, source: HostedSource) -> anyhow::Result<Guest> {
     ))
 }
 
-/// What the plugin `name` consists of, for the host that runs its `entries`: the assets of `tree` that
-/// these name. Those of its entries on other hosts are no part of it, as for a host in a library
-/// ([`behind`](crate::behind)): the digest is in keys, and must not depend on where the host is.
+/// The files of the plugin `name` for the host that runs its `entries`: the assets of `tree` that these
+/// entries name. The assets of its entries on other hosts are left out, as they are for a host in a
+/// library ([`behind`](crate::behind)). The digest is in keys, so it must not depend on where the host is.
 pub fn guest_files(
     name: &str,
     version: &str,
@@ -210,7 +210,7 @@ fn parts(made: ComponentParts) -> PluginParts {
         hosts: Vec::new(),
         // Its components are heph's own objects: nothing has to outlive them.
         holds: Vec::new(),
-        // And both sides are one build.
+        // Both sides are one build, so each knows every kind.
         left_out: Vec::new(),
         connections: Vec::new(),
     }

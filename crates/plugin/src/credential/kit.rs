@@ -1,10 +1,10 @@
 //! What presenters share: the presentation template renderer and the small
-//! pieces every wire format reaches for (the callback argv, a material field
-//! under one of its spellings, a JSON answer line).
+//! pieces every wire format needs (the callback argv, a material field under
+//! one of its spellings, a JSON answer line).
 //!
-//! It lives in the SDK because presenters live in several plugins — the
-//! builtin auth plugin and the vendor plugins — and a plugin may not reach
-//! into another plugin's crate for them.
+//! It lives in the SDK because presenters live in several plugins (the builtin
+//! auth plugin and the vendor plugins), and a plugin may not reach into another
+//! plugin's crate for them.
 
 use super::{
     AcceptedField, EnvName, HelperCall, Material, PresentRequest, RespondRequest, UnknownPresentRef,
@@ -54,10 +54,10 @@ impl std::fmt::Display for NetrcTokenProblem {
     }
 }
 
-/// Everything a presentation template resolves against except the files, which
-/// are still being rendered while the templates naming them render — so they
-/// stay a separate argument rather than a borrow frozen into this. Its `Debug`
-/// is as [`PresentRequest`]'s.
+/// Everything a presentation template resolves against except the files. The
+/// files are still being rendered while the templates naming them render, so
+/// they are a separate argument rather than a borrow held here. Its `Debug` is
+/// as [`PresentRequest`]'s.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct RenderCtx<'a> {
@@ -113,8 +113,8 @@ impl std::fmt::Debug for RenderCtx<'_> {
 
 /// Substitute a presentation template.
 ///
-/// Single-pass by construction (see [`hcore::template`]): material containing
-/// `${` is never re-interpreted. A reference to something the presentation
+/// It makes a single pass (see [`hcore::template`]), so material containing
+/// `${` is never interpreted again. A reference to something the presentation
 /// does not hold fails with [`UnknownPresentRef`].
 pub fn render(
     tmpl: &str,
@@ -135,9 +135,9 @@ pub fn render(
         None => field(r.arg).cloned(),
         // A material field written as one netrc token. A netrc line is
         // whitespace-separated, so a value that is empty, holds whitespace or
-        // opens with a quote changes what the line means to whichever reader
-        // parses it — and that reader's error quotes its own copy of the file.
-        // Refused here instead, naming the field and never the value.
+        // opens with a quote changes what the line means to its reader. The
+        // reader's error would quote its own copy of the file. So the value is
+        // refused here, in an error that names the field and never the value.
         Some(NETRC_KIND) => {
             let value = field(r.arg)?;
             if let Some(problem) = NetrcTokenProblem::of(value) {
@@ -173,15 +173,15 @@ pub fn render(
                 other => Err(unknown(format!("unknown `${{helper:{other}}}`"))),
             }
         }
-        // A deferred value: an ARN, an audience — config whose owner is somewhere
-        // else. Resolved by the host before this runs, so the lookup cannot fail
-        // for a reference the walk found.
+        // A deferred value, such as an ARN or an audience: config that another
+        // target owns. The host resolves it before this runs, so the lookup
+        // cannot fail for a reference the walk found.
         //
         // The address is normalized against the *declaring* package, the same way
         // the walk normalized it when it keyed the map. Matching on the text
-        // instead would resolve `${read::v}` in package `zzz` to whichever key
-        // happened to end with `:v` — `//aaa:v`, in sort order — and hand the
-        // author a different producer's bytes with no diagnostic.
+        // instead would resolve `${read::v}` in package `zzz` to the first key in
+        // sort order that ends with `:v`, such as `//aaa:v`. The author would get
+        // a different producer's bytes with no diagnostic.
         Some(hcore::template::READ_KIND) => {
             let want = hmodel::htaddr::parse_addr_with_base(r.arg, ctx.pkg)?;
             ctx.deferred.get(&want.format()).cloned().ok_or_else(|| {
@@ -197,9 +197,9 @@ pub fn render(
     })
 }
 
-/// The material fields some templates read, for a presenter's `requires`
-/// (I14): every `${field}` and `${netrc:field}`, by its exact name, since a
-/// template is case-sensitive. Each is required under that one spelling.
+/// The material fields some templates read, for a presenter's `requires`:
+/// every `${field}` and `${netrc:field}`, by its exact name, since a template
+/// is case-sensitive. Each is required under that one spelling.
 pub fn template_requires<'a>(
     templates: impl IntoIterator<Item = &'a str>,
 ) -> anyhow::Result<Vec<AcceptedField>> {
@@ -291,12 +291,12 @@ pub fn no_deferred(
 }
 
 /// Check a presentation template at the declaration: its syntax, and that
-/// each reference is one a presentation renders — `${<field>}`,
+/// each reference is one a presentation renders. Those are `${<field>}`,
 /// `${netrc:<field>}`, `${file:<name>}`, `${helper:command}`,
 /// `${helper:args}` and `${read://…}`. `field` names it in the error.
 ///
-/// Done on the declaration so a typo is reported once, at the source, rather
-/// than once per consumer at acquisition time.
+/// The check runs on the declaration so that a typo is reported once, at the
+/// source, rather than once per consumer at acquisition time.
 pub fn check_template(field: &str, raw: &str) -> anyhow::Result<()> {
     use hcore::template::{Piece, RUNTIME_READ_KIND, SRC_KIND};
     let pieces = hcore::template::parse(raw).with_context(|| format!("in `{field}`"))?;
@@ -307,16 +307,16 @@ pub fn check_template(field: &str, raw: &str) -> anyhow::Result<()> {
         match r.kind {
             // A bare `${name}` is a material field. Which fields exist
             // depends on which source wins, so it can only be checked at
-            // acquisition — where the error names the credential, the field
-            // and the source that produced the material. `${netrc:…}` is one
-            // too, plus its token rule at render.
+            // acquisition. The error there names the credential, the field
+            // and the source that produced the material. `${netrc:…}` is a
+            // material field too, and render also checks its token rule.
             None | Some(NETRC_KIND) | Some("file") => {}
-            // A deferred value: an ARN, an audience, a registry —
-            // configuration whose owner is the producer that wrote it rather
-            // than this declaration. The host resolves it before the
-            // presentation is rendered, and folds the producer into the
-            // consumer's key. It is read from a cached artifact, so it must
-            // be something you would commit: a token is not.
+            // A deferred value, such as an ARN, an audience or a registry:
+            // configuration that its producer owns, not this declaration.
+            // The host resolves it before the presentation is rendered, and
+            // folds the producer into the consumer's key. It is read from a
+            // cached artifact, so it must be something you would commit. A
+            // token is not.
             Some("read") => {}
             Some("helper") => match r.arg {
                 "command" | "args" => {}
@@ -326,9 +326,8 @@ pub fn check_template(field: &str, raw: &str) -> anyhow::Result<()> {
                      tail that selects the presenter and this credential)"
                 ),
             },
-            // `${runtime_read:}` is kept out of the cache key, and what a
-            // credential presents selects what its consumer may reach: an
-            // identity is never a label.
+            // `${runtime_read:}` is kept out of the cache key, but what a
+            // credential presents selects what its consumer may reach.
             Some(RUNTIME_READ_KIND) => anyhow::bail!(
                 "`{}` in `{field}`: a credential refuses `${{runtime_read://…}}`, which is kept \
                  out of the cache key. What a credential presents selects what its consumer \
@@ -336,7 +335,7 @@ pub fn check_template(field: &str, raw: &str) -> anyhow::Result<()> {
                 r.raw
             ),
             // `${src:}` is the sandbox path of an artifact, and a credential
-            // has no sandbox: refused rather than left to resolve to nothing.
+            // has no sandbox. So it is refused rather than resolved to nothing.
             Some(SRC_KIND) => anyhow::bail!(
                 "`{}` in `{field}`: a credential has no sandbox, so there is no path for \
                  `${{src://…}}` to name. Use `${{read://…}}` for a producer's contents, or take \
@@ -403,10 +402,9 @@ pub fn path_string(p: &Path) -> String {
 }
 
 /// `store` and `erase` are the write half of the credential-helper protocols
-/// (git's among them).
-/// heph's credential store is not a place a tool may write to — the material
-/// comes from a declared chain, and accepting a write would let a tool
-/// silently substitute an identity — so they succeed and do nothing, which is
+/// (git's among them). A tool may not write to heph's credential store: the
+/// material comes from a declared chain, and accepting a write would let a tool
+/// silently substitute an identity. So both succeed and do nothing, which is
 /// what the protocols specify for a read-only helper.
 pub fn is_write(req: &RespondRequest) -> bool {
     matches!(req.operation.as_deref(), Some("store" | "erase"))
@@ -473,9 +471,9 @@ pub mod testing {
     }
 
     /// Assert that a presenter's declared `fields` are exactly the settings
-    /// its config type `C` decodes, each with the type it decodes: a config
-    /// setting every field to a value of its declared type decodes, and
-    /// `C::default()` serializes to exactly the declared names.
+    /// its config type `C` decodes, each with the type it decodes. A config
+    /// setting every field to a value of its declared type must decode, and
+    /// `C::default()` must serialize to exactly the declared names.
     pub fn assert_helper_fields_decode<C>(fields: &[HelperField])
     where
         C: serde::de::DeserializeOwned + serde::Serialize + Default,

@@ -90,7 +90,8 @@ fn a_replaced_library_keeps_its_old_code() {
     assert_eq!(says(&elsewhere), 2);
 }
 
-/// The first of them load it, and the others find it half loaded.
+/// Threads load the same libraries at the same time, so some find a library
+/// half loaded.
 #[test]
 fn many_threads() {
     const EACH: u32 = 8;

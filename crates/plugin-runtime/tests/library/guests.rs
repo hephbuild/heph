@@ -1,5 +1,5 @@
-//! Several guests of one host, how one is refused, and how one dies. Both libraries are real: the relay is
-//! `fixture/passes.rs`, and its guests are `fixture/plugin.rs`.
+//! Several guests of one host, how a guest is refused, and how a guest dies. Both libraries are real: the
+//! relay is `fixture/passes.rs`, and its guests are `fixture/plugin.rs`.
 
 use super::drivers::until as until_it_ends_with;
 use super::engine::{engine_with, made, target};
@@ -21,7 +21,7 @@ use serde_json::{Value as Json, json};
 /// What the relay says of a guest that has died.
 const DEAD: &str = "the plugin has ended by itself; run heph again to start it again";
 
-/// A host of the relay's plugin, and what has gone of its guests.
+/// A host of the relay's plugin, and the names of its guests that are gone.
 struct Host {
     host: Arc<RemoteHost>,
     _own: Loaded,
@@ -38,7 +38,7 @@ impl Host {
         }
     }
 
-    /// The library `library` as the plugin `name`, with a function of heph's that says so.
+    /// Runs `library` as the plugin `name`. A function of its heph returns that name.
     fn runs(&self, library: &Path, name: &str, requires: &Json) -> anyhow::Result<Known> {
         let (load, all) = known_as(name, "", &self.gone);
         let loaded = on(&self.host, library, &load, requires, Handle::current())?;
@@ -54,7 +54,7 @@ impl Host {
         mortal.expect("a guest")
     }
 
-    /// The guest `name` ends by itself, whatever it is doing.
+    /// Makes the guest `name` end by itself, whatever it is doing.
     fn dies(&self, name: &str) {
         let told = self.host.check_requires(name, &json!({"dies": true}));
         told.expect("it is there");
@@ -66,8 +66,8 @@ fn is_dead(why: &anyhow::Error) {
     assert!(!is_cancelled(why), "{why:#}");
 }
 
-/// The relay as a guest of itself, and an adapter as a guest of that. Each has its own heph, and those that
-/// others run on go after them.
+/// The relay runs as a guest of itself, and an adapter as a guest of that one. Each has its own heph. A
+/// host goes only after the guests that run on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_can_run_on_a_host() {
     let Host { host, _own, gone } = Host::of("passes");
@@ -96,8 +96,8 @@ async fn a_host_can_run_on_a_host() {
     until_gone(&gone, &["guest", "hosts", "middle"]).await;
 }
 
-/// Whatever goes wrong, whoever's fault it is comes first, heph's root for the guest goes, and so does what
-/// the guest has started. The host goes on.
+/// Whatever goes wrong, the error starts with the plugin whose fault it is. heph's root for the guest is
+/// dropped, and the processes that the guest has started end. The host goes on.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_that_fails_leaves_nothing() {
     init_with_sink(Box::new(Supervisor));
@@ -170,7 +170,7 @@ async fn an_open_that_fails_leaves_nothing() {
     }
     until(&left, "ended").await;
 
-    // One that runs, and that the engine then does not take: another plugin has its scheme.
+    // This guest runs, but the engine refuses it, because another plugin has its cache scheme.
     let root = hcore::fsutil::tempdir().expect("a directory");
     let mut engine = Engine::new(Config::for_tests(root.path())).expect("an engine");
     let mut insert = |name: &str| {
@@ -188,8 +188,9 @@ async fn an_open_that_fails_leaves_nothing() {
     assert_eq!(whose(&other).await, text("other"));
 }
 
-/// `create` carries what heph has agreed on, and the guest compares. So a guest that starts has had heph's
-/// hello as it was, and heph the guest's: where the relay takes one feature out of either, it is refused.
+/// `create` carries what heph has agreed on, and the guest compares that with its own result. So a guest
+/// starts only if both hellos arrived unchanged. If the relay takes one feature out of either hello, the
+/// guest refuses to start.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_changes_no_hello() {
     let host = Host::of("passes");
@@ -210,9 +211,9 @@ async fn a_relay_changes_no_hello() {
     }
 }
 
-/// Host and guest each agree with heph on a number of their own, and what a guest hears is as of its own:
-/// a host of number 1 withholds nothing of number 2 from it, and one of number 2 adds nothing. `true`:
-/// the id of a failed run's log, which is of number 2, is there.
+/// Host and guest each agree with heph on their own protocol number, and a guest hears what its own number
+/// has. A host of number 1 withholds nothing of number 2 from the guest, and a host of number 2 adds
+/// nothing. `true` means that the guest gets the id of a failed run's log, which is of number 2.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guests_number_is_not_its_hosts() {
     let heph = |max: Option<&str>| {
@@ -226,7 +227,8 @@ async fn a_guests_number_is_not_its_hosts() {
         (relays, "", "older", now, (2, 1), false),
         (relays, "older", "older", now, (1, 1), false),
         (relays, "", "", Some("1"), (1, 1), false),
-        // The guest's side is the adapter's own, so one of number 1 is made by hand: `tests/guests.rs`.
+        // The adapter itself is the guest's side, so this test cannot make a guest of number 1.
+        // `tests/guests.rs` makes one by hand.
         (adapts, "", "", now, (2, 2), true),
         (adapts, "older", "", now, (1, 2), true),
         (adapts, "", "", Some("1"), (1, 1), false),
@@ -268,7 +270,7 @@ async fn a_guests_number_is_not_its_hosts() {
         let (_, hook) = guest.hooks.remove(0);
         let told = told_of_my_log(&*hook, &file, &dir.path().join("log.txt")).await;
         assert_eq!(told.fill_id.as_deref(), id.then_some("mine"), "{at}");
-        // It writes to its file until then.
+        // The hook writes to its file until it is gone, so wait before the directory is deleted.
         drop((hook, guest, own));
         until_it_ends_with(&file, "gone\n").await;
     }
@@ -278,9 +280,9 @@ fn driver_of((loaded, _): &Known) -> &dyn ManagedDriver {
     &*loaded.drivers.first().expect("one driver").1
 }
 
-/// In the middle of a provider's call, between two pages of its list, in a run, and while heph takes the
-/// output of one. heph gets back what it had lent it, what the guest has started ends, and another guest
-/// of the same library notices nothing.
+/// A guest dies in the middle of a provider's call, between two pages of its list, in a run, and while heph
+/// takes the output of a run. heph gets back the objects that it lent to the guest, and the processes that
+/// the guest has started end. Another guest of the same library notices nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dead_guest_fails_alone() {
     init_with_sink(Box::new(Supervisor));
@@ -301,7 +303,7 @@ async fn a_dead_guest_fails_alone() {
     assert_eq!(heard.recv_timeout(LONG).as_deref(), Ok("//a:begun"));
     let dies = async {
         let begun = loop {
-            // This task asks for the pages too.
+            // A blocking receive would hang: the same task also asks for the pages.
             match listed.try_recv() {
                 Err(TryRecvError::Empty) => tokio::time::sleep(Duration::from_millis(1)).await,
                 begun => break begun,
@@ -312,7 +314,7 @@ async fn a_dead_guest_fails_alone() {
     };
     let all = futures::future::join3(list, call, dies);
     let (list, answer, ()) = tokio::time::timeout(LONG, all).await.expect("both end");
-    // What there was until then comes first.
+    // The items that arrived before the death come first.
     let mut list = list.expect("its first page");
     is_dead(&list.find_map(Result::err).expect("it has no end"));
     let Err(GetError::Other(why)) = answer else {
@@ -331,7 +333,7 @@ async fn a_dead_guest_fails_alone() {
     by_other.lives().await;
     assert_eq!(whose(&other).await, text("other"));
 
-    // Also where heph is taking what the run has written: all of that is kept.
+    // In the second case heph is taking the output of the run, and keeps all of it.
     for (target, stuck) in [("//a:stops", false), ("//a:waits_for_its_output", true)] {
         let runs = host.mortal("drives");
         let file = dir.path().join(format!("stuck {stuck}"));
@@ -363,7 +365,8 @@ async fn a_dead_guest_fails_alone() {
         .expect("a run");
 }
 
-/// Nothing of a run whose driver has died is kept: the next heph runs it again, on another guest.
+/// heph caches nothing of a run whose driver has died. The next heph runs the target again, on another
+/// guest.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_of_a_dead_guest_is_not_cached() {
     let host = Host::of("passes");
@@ -373,7 +376,7 @@ async fn a_run_of_a_dead_guest_is_not_cached() {
     let file = ran.to_str().expect("a path");
     let engine = |requires: Json| {
         let options = [("says", "the text"), ("needs", ""), ("file", file)];
-        // The first does not end by itself.
+        // The run of `//a:stops` does not end by itself.
         let targets = ["//a:stops", "//a:t", "//a:prints"].map(|addr| target(addr, &options));
         let engine = || engine_with(dir.path(), targets.into(), &["makes"], Vec::new());
         through(&host.host, &requires, engine)
@@ -393,7 +396,8 @@ async fn a_run_of_a_dead_guest_is_not_cached() {
     let notes = || std::fs::read_to_string(&ran).expect("a file");
     assert_eq!(notes(), "stops stops t ");
 
-    // Also one that dies while heph takes what it prints. The next run of the same target ends.
+    // The same holds for a driver that dies while heph takes its output. The next run of the same target
+    // ends.
     std::fs::write(&ran, "").expect("a file");
     let dying = engine(json!({"mortal": true}));
     let dies = async {
@@ -402,7 +406,7 @@ async fn a_run_of_a_dead_guest_is_not_cached() {
     };
     let (ended, ()) = futures::join!(made(dying, "//a:prints"), dies);
     is_dead(&ended.expect_err("it is dead"));
-    // The last one finds it in the cache.
+    // The second build finds the output in the cache.
     for _ in 0..2 {
         let built = made(engine(json!(null)), "//a:prints").await;
         assert_eq!(built.expect("a build"), "the text");
@@ -410,8 +414,8 @@ async fn a_run_of_a_dead_guest_is_not_cached() {
     }
 }
 
-/// Told from a thread of no runtime. The run stops itself, as heph's own token has told it, and a second
-/// guest's goes on.
+/// The cancel comes from a thread without a runtime. The run hears of it, and of whether a timeout caused
+/// it, and stops itself. The guest's next run works.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_reaches_a_relayed_run() {
     let host = Host::of("passes");
@@ -440,7 +444,7 @@ async fn a_cancel_reaches_a_relayed_run() {
                     true => token.cancel_timed_out(),
                     false => token.cancel(),
                 }
-                // Again, once it has been told.
+                // A second cancel changes nothing.
                 token.cancel();
             });
             told.join().expect("no panic");
@@ -455,7 +459,8 @@ async fn a_cancel_reaches_a_relayed_run() {
     ran_by(driver_of(&guest)).await.expect("the next run");
 }
 
-/// The guest's future goes, and heph gets back what it had lent it. Its connection is still open.
+/// The guest's future is dropped, and heph gets back the object that it lent to the guest. The connection
+/// stays open.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_call_ends_in_the_guest() {
     let host = Host::of("passes");
@@ -476,8 +481,8 @@ async fn a_dropped_call_ends_in_the_guest() {
     assert_eq!(whose(&guest).await, text("guest"));
 }
 
-/// Of two that run at once: their options, what they log, with the secrets cut out, and what they have
-/// started.
+/// Two guests that run at once each keep their own options, log lines and started processes. Secrets are
+/// cut out of the log lines.
 #[tokio::test(flavor = "multi_thread")]
 async fn guests_keep_their_own() {
     init_with_sink(Box::new(Supervisor));
@@ -528,7 +533,7 @@ async fn guests_keep_their_own() {
     left[1].ends().await;
 }
 
-/// On either kind of host. Each begins once all of them can.
+/// This works on both kinds of host. A barrier makes the ten opens start together.
 #[tokio::test(flavor = "multi_thread")]
 async fn ten_guests_open_at_once() {
     let relay = Host::of("passes");
@@ -561,11 +566,12 @@ async fn ten_guests_open_at_once() {
     }
 }
 
-/// Set in a process that [`two_hephs_have_the_same_guest`] starts: the home of both.
+/// The variable with the home that both processes share. [`two_hephs_have_the_same_guest`] sets it for the
+/// processes that it starts.
 const HOME: &str = "HEPH_LIBRARY_SHARED_HOME";
 
-/// Two processes, as two hephs in one workspace are, open the same guests at the same time, with one
-/// directory for what each plugin keeps. Both work while the other is there.
+/// Two processes open the same guests at the same time, as two hephs in one workspace do. They share the
+/// directory where each plugin keeps its state. Each works while the other is there.
 #[test]
 fn two_hephs_have_the_same_guest() {
     if let Some(home) = std::env::var_os(HOME) {
@@ -588,7 +594,7 @@ fn two_hephs_have_the_same_guest() {
             let mut says = says.map(|line| line.expect("a line"));
             assert!(says.any(|line| line.ends_with(step)), "{step}");
         }
-        // Each goes on only once both have come as far.
+        // Each process goes on only once both have reached this step.
         for (one, _) in &mut both {
             let mut goes_on = one.stdin.as_ref().expect("its input");
             goes_on.write_all(b"\n").expect("it is there");
@@ -636,8 +642,8 @@ async fn one_of_two(home: &Path) {
     step("WORKED");
 }
 
-/// The host `bare` carries nothing. A guest that can do without runs there, and is told; one that needs it
-/// is refused, and runs on another host.
+/// The host `bare` carries no feature. A guest that does not need the feature runs there, and hears that it
+/// is off. A guest that needs the feature is refused, and runs on another host.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_need_the_host_does_not_carry_refuses_the_guest() {
     let need = f::RUN_ATTACHED.name;
@@ -663,7 +669,7 @@ async fn a_need_the_host_does_not_carry_refuses_the_guest() {
     passes.runs(&library(), "guest", &needs).expect("a guest");
 }
 
-/// The plugin's other components are there, and none of its hosts is made.
+/// The plugin still has its other components, and none of its hosts is made.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_kind_host_can_be_off() {
     let left_out = saying(&format!("-{}", f::HOST.name), || loaded("hosts"));
@@ -673,7 +679,7 @@ async fn the_kind_host_can_be_off() {
     let found = get(&only(left_out), "//a:thread").await;
     found.expect("a target");
 
-    // The kind is the plugin's, and heph can hold back only what is its own.
+    // The plugin provides this kind, and heph can hold back only the features that heph provides.
     let why = loaded_without("hosts", f::HOST.name).map(drop);
     let why = format!("{:#}", why.expect_err("no such switch"));
     let says = "HEPH_PROTOCOL_WITHOUT names \"host\", which is not a feature this heph provides";

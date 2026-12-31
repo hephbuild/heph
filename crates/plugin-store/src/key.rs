@@ -1,16 +1,17 @@
-//! What names a stored asset: its [`Variant`]'s `(encoding, executable,
-//! checksum)` plus the unpack version of each decoder its encoding runs,
-//! hashed from a canonical, length-prefixed preimage into a [`StoreKey`].
+//! The [`StoreKey`] that names a stored asset. It is the hash of a canonical,
+//! length-prefixed preimage, which holds the `(encoding, executable, checksum)`
+//! of the asset's [`Variant`] and the unpack version of each decoder that the
+//! encoding runs.
 //!
-//! Neither the url nor the asset's name is in the key: the same bytes are
-//! stored once whatever names them, and a moved mirror fetches nothing new.
+//! Neither the url nor the asset's name is in the key. So the same bytes are
+//! stored once under any name, and a mirror that moves causes no new fetch.
 
 use archive::decode::{Decoder, Encoding};
 use sha2::Digest as _;
 
-/// The unpack version of the `zstd` decoder: moves whenever the decoder, a
-/// normalization or a limit changes the bytes a `zstd` or `tar+zstd` asset
-/// materializes to. Pinned by `unpack_version_golden`.
+/// The unpack version of the `zstd` decoder. Raise it when a change to the
+/// decoder, a normalization or a limit changes the bytes that a `zstd` or
+/// `tar+zstd` asset unpacks to. `unpack_version_golden` pins it.
 pub const ZSTD_UNPACK_VERSION: u32 = 1;
 /// The unpack version of the `gzip` decoder (`gzip`, `tar+gzip`).
 pub const GZIP_UNPACK_VERSION: u32 = 1;
@@ -19,7 +20,8 @@ pub const TAR_UNPACK_VERSION: u32 = 1;
 /// The unpack version of the `zip` decoder.
 pub const ZIP_UNPACK_VERSION: u32 = 1;
 
-/// The current unpack version of `decoder`'s family (D41).
+/// The current unpack version of `decoder`. Each decoder has its own version,
+/// so a change to one does not move the keys of assets that do not use it.
 pub fn unpack_version(decoder: Decoder) -> u32 {
     match decoder {
         Decoder::Zstd => ZSTD_UNPACK_VERSION,
@@ -29,8 +31,8 @@ pub fn unpack_version(decoder: Decoder) -> u32 {
     }
 }
 
-/// The preimage's leading bytes: what the digest is a key of, and which
-/// preimage format. A new format is a new tag.
+/// The first bytes of the preimage. They say what the digest is a key of, and
+/// the version of the preimage format. A new format needs a new value.
 const KEY_DOMAIN: &[u8] = b"heph-plugin-store-key/1";
 
 /// The preimage's field tags, in the order the fields are written.
@@ -39,8 +41,8 @@ const TAG_EXECUTABLE: u8 = 0x02;
 const TAG_CHECKSUM: u8 = 0x03;
 const TAG_DECODER: u8 = 0x04;
 
-/// A manifest's pinned digest of an asset variant's fetched bytes: only
-/// `sha256:` and 64 lowercase hex digits.
+/// The digest that a manifest pins for the fetched bytes of an asset variant.
+/// The only accepted form is `sha256:` and 64 lowercase hex digits.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Checksum([u8; 32]);
 
@@ -97,9 +99,9 @@ impl std::fmt::Debug for Checksum {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Variant {
     pub encoding: Encoding,
-    /// A file encoding's file is executable (0555 rather than 0444). An
-    /// archive's files carry their own normalized modes; the flag is still
-    /// in the key, as the manifest states it.
+    /// Whether the file of a file encoding is executable (0555 rather than
+    /// 0444). The files of an archive have their own normalized modes. The key
+    /// still holds the flag for an archive, as the manifest states it.
     pub executable: bool,
     pub checksum: Checksum,
 }
@@ -124,12 +126,12 @@ impl StoreKey {
     /// field as a tag byte, its length as a u64 big-endian and its bytes:
     /// `0x01` the encoding's spelling, `0x02` executable (one byte, 0 or 1),
     /// `0x03` the checksum as `sha256:<hex>`, then `0x04` once per decoder in
-    /// the order they run, as `<family>=<unpack version>`. The length prefix
-    /// keeps bytes moved from one field to the next from giving the same
+    /// the order they run, as `<family>=<unpack version>`. Without the length
+    /// prefix, bytes that move from one field to the next would give the same
     /// preimage.
     ///
-    /// Layer 4 folds a digest of this into a `@heph/plugin` file target's
-    /// hashout, so its bytes are frozen: a change is a new [`KEY_DOMAIN`].
+    /// The hashout of a `//@heph/plugin` file target includes a digest of these
+    /// bytes, so they are frozen. A change needs a new [`KEY_DOMAIN`].
     pub fn preimage(variant: &Variant) -> Vec<u8> {
         preimage_with(variant, unpack_version)
     }
@@ -148,7 +150,8 @@ impl StoreKey {
         format!("{}{}", Self::DIR_PREFIX, hex::encode(self.0))
     }
 
-    /// The key a directory name `sha256-<64 lowercase hex>` names, or `None`.
+    /// The key for a directory name of the form `sha256-<64 lowercase hex>`, or
+    /// `None` for any other name.
     pub(crate) fn from_dir_name(name: &str) -> Option<Self> {
         let hex_part = name.strip_prefix(Self::DIR_PREFIX)?;
         if hex_part.len() != 64 || hex_part.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -233,10 +236,10 @@ mod tests {
         }
     }
 
-    /// A changed checksum, encoding, `executable`, or unpack version of a
-    /// decoder the encoding uses gives another key; another family's unpack
-    /// version gives the same key. The name and url are not inputs at all:
-    /// a [`Variant`] has no field for them.
+    /// A change to the checksum, the encoding, `executable`, or the unpack
+    /// version of a decoder that the encoding uses gives another key. The
+    /// unpack version of any other decoder does not change the key. The name
+    /// and the url cannot change it: a [`Variant`] has no field for them.
     #[test]
     fn store_key_from_variant() {
         let base = variant(Encoding::TarZstd);
@@ -264,9 +267,9 @@ mod tests {
         assert_eq!(variant(Encoding::TarZstd).key(), k);
     }
 
-    /// The preimage bytes and the digest are frozen: the hashout of every
-    /// `@heph/plugin` file target folds them in. Fields re-split with the
-    /// same concatenation give another digest.
+    /// The preimage bytes and the digest are frozen, because the hashout of
+    /// every `//@heph/plugin` file target includes them. Fields that are split
+    /// at another place, with the same concatenation, give another digest.
     #[test]
     fn store_key_preimage_golden() {
         let v = variant(Encoding::TarZstd);
@@ -292,9 +295,9 @@ mod tests {
             KEY_DOMAIN.len() + (9 + 8) + (9 + 1) + (9 + 71)
         );
 
-        // A re-split: the same bytes, the boundary moved between fields,
-        // with the length prefixes rewritten to match. Without the prefixes
-        // the two would concatenate to the same string.
+        // The same bytes with the boundary between two fields moved, and with
+        // length prefixes to match. Without the prefixes, both preimages would
+        // be the same string.
         let mut resplit = b"heph-plugin-store-key/1".to_vec();
         resplit.extend_from_slice(b"\x01\x00\x00\x00\x00\x00\x00\x00\x07tar+zst");
         resplit.extend_from_slice(b"\x02\x00\x00\x00\x00\x00\x00\x00\x02d\x00");
@@ -319,9 +322,10 @@ mod tests {
         );
     }
 
-    /// Bumping `zip`'s version moves a `zip` consumer's key and leaves
-    /// `identity`, `zstd` and `tar+zstd` consumers'; bumping `zstd`'s moves
-    /// `zstd` and `tar+zstd` (D41).
+    /// A new unpack version moves only the keys of the encodings that run that
+    /// decoder. A new `zip` version moves the key of `zip`, but not those of
+    /// `identity`, `zstd` and `tar+zstd`. A new `zstd` version moves the keys of
+    /// `zstd` and `tar+zstd`.
     #[test]
     fn unpack_version_per_family() {
         let moved = |enc: Encoding, d: Decoder| {

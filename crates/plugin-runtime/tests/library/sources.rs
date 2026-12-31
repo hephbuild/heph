@@ -1,4 +1,4 @@
-//! A plugin's credential source: how it obtains a credential, and what it asks of heph meanwhile.
+//! A plugin's credential source: how it obtains a credential, and what it asks heph while it does.
 
 use super::*;
 use hplugin::credential::Material;
@@ -9,7 +9,7 @@ use hplugin::credential::source::{
 use serde_json::{Value as Json, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// What becomes of a question of the source's.
+/// What happens to a question that the source asks heph.
 pub(super) enum Answers {
     /// It is answered.
     Well,
@@ -23,11 +23,12 @@ pub(super) enum Answers {
     Refuses,
     /// Nobody answers it.
     Never,
-    /// It is answered once so many of them are open.
+    /// It is answered once as many questions are open as the barrier waits for.
     Together(tokio::sync::Barrier),
 }
 
-/// The questions, each with its arguments, and the answer that the source gets.
+/// The questions. Each has its arguments, the text that [`Heph`] records for it, and the answer that the
+/// source gets.
 pub(super) fn questions() -> [(Json, String, &'static str); 11] {
     let command = r#"runs ["tool", "--now"] [("K", "v")]"#;
     let runs = |rest| format!("{command} {rest}");
@@ -67,7 +68,7 @@ pub(super) fn questions() -> [(Json, String, &'static str); 11] {
     ]
 }
 
-/// A question that is open. Its drop is what ends a command.
+/// Counts a question as open until it is dropped. In heph, that drop ends a command.
 struct Open<'h>(&'h AtomicUsize);
 
 impl Drop for Open<'_> {
@@ -76,12 +77,12 @@ impl Drop for Open<'_> {
     }
 }
 
-/// heph, as a source asks it.
+/// Takes the place of heph for the questions of a source.
 pub(super) struct Heph {
     answers: Answers,
     state_dir: Option<PathBuf>,
     kinds: Vec<MaterialKindDecl>,
-    /// The questions, with what came with them.
+    /// The questions that were asked, with their arguments.
     asked: Mutex<Vec<String>>,
     open: AtomicUsize,
 }
@@ -116,7 +117,7 @@ impl Heph {
         self.asked.lock().expect("the questions").push(question);
         self.open.fetch_add(1, Ordering::SeqCst);
         let _open = Open(&self.open);
-        // As heph's own work does: it is not there at once.
+        // heph's own answers take time too.
         tokio::time::sleep(Duration::from_millis(1)).await;
         match &self.answers {
             Answers::Well => {}
@@ -208,7 +209,7 @@ impl SourceContext for Heph {
     }
 }
 
-/// The fixture's source, which does in each op what its config says.
+/// The fixture's source. In each operation it does what its config says.
 fn source() -> Arc<dyn CredentialSource> {
     source_of("obtains")
 }
@@ -220,7 +221,7 @@ pub(super) fn source_of(plugin: &str) -> Arc<dyn CredentialSource> {
     loaded.sources.pop().expect("a source")
 }
 
-/// What an `acquire` obtains, within [`LONG`].
+/// The credential that an `acquire` obtains. The call must end within [`LONG`].
 async fn acquired(source: &dyn CredentialSource, heph: &Heph, told: &Json) -> Material {
     let acquired = tokio::time::timeout(LONG, source.acquire(heph, told)).await;
     let material = match acquired.expect("it ends").expect("what it obtains") {
@@ -230,8 +231,9 @@ async fn acquired(source: &dyn CredentialSource, heph: &Heph, told: &Json) -> Ma
     material.expect("somebody is signed in")
 }
 
-/// A token and when it expires, on heph's only thread: it serves the call and the questions, and waits
-/// for both. A variable is there at once, also for a thread that the source waits for.
+/// A source obtains a token with an expiry time. heph has only one thread here, which serves the call and
+/// its questions. A source reads a variable without waiting for heph, also from another thread that the
+/// source waits for.
 #[tokio::test]
 async fn a_credential_is_obtained() {
     let (source, heph) = (source(), Heph::new(Answers::Well));
@@ -249,7 +251,7 @@ async fn a_credential_is_obtained() {
     let token = format!("Some({SECRET:?})\nSome({SECRET:?})\nNone");
     assert_eq!(material.fields, [("token".to_owned(), token)].into());
     assert_eq!(material.expires_at, Some(42));
-    // Without it heph would keep on disk what came out of a variable.
+    // Without the digest heph would keep on disk a credential that came from a variable.
     assert_eq!(material.env_digest.as_deref(), Some("d1"));
     assert_eq!(material.expiry_note, None);
     assert!(material.files.is_empty());
@@ -260,7 +262,7 @@ async fn a_credential_is_obtained() {
         panic!("nobody is signed in");
     };
     assert_eq!(argv, [["tool", "login"]]);
-    // The workspace that heph named once, for all calls.
+    // The plugin gets the workspace root once, when it is loaded, and not with each call.
     assert_eq!(reason.as_deref(), Some("/workspace"));
 }
 
@@ -290,10 +292,10 @@ async fn a_source_says_what_it_yields_and_whether_it_applies() {
     }
 }
 
-/// The thread that asks may be a plain one, with no runtime of heph's.
+/// heph may ask from a thread that is not in a tokio runtime.
 #[test]
 fn a_source_says_what_it_yields_to_a_thread_without_a_runtime() {
-    // It stays to the end: what the plugin asks heph is worked on by it.
+    // Keep the runtime to the end of the test. It works on the questions that the plugin asks heph.
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     let source = runtime.block_on(async { source() });
     Handle::try_current().expect_err("no runtime here");
@@ -309,7 +311,7 @@ fn a_source_says_what_it_yields_to_a_thread_without_a_runtime() {
     assert_eq!(yielded.expect("it"), Yield::Deferred);
 }
 
-/// Each question arrives as the source asked it, and its answer as heph gave it.
+/// Each question reaches heph as the source asked it, and each answer reaches the source as heph gave it.
 #[tokio::test]
 async fn a_source_asks_heph_and_has_its_answer() {
     let (source, heph) = (source(), Heph::new(Answers::Well));
@@ -318,7 +320,7 @@ async fn a_source_asks_heph_and_has_its_answer() {
         let material = acquired(&*source, &heph, &told).await;
         assert_eq!(material.fields["token"], answer, "{question}");
         assert_eq!(heph.was_asked(), [asked], "{question}");
-        // Not only while it obtains.
+        // A source can ask during `probe` too, and not only during `acquire`.
         let probed = source.probe(&heph, &told).await;
         assert_eq!(
             probed.expect("an outcome"),
@@ -329,7 +331,7 @@ async fn a_source_asks_heph_and_has_its_answer() {
     }
 }
 
-/// What a call has at hand, for which it needn't ask.
+/// The kinds and the state directory come with the call, so the source does not ask heph for them.
 #[tokio::test]
 async fn a_source_knows_the_kinds_and_its_directory() {
     let (source, mut heph) = (source(), Heph::new(Answers::Well));
@@ -344,7 +346,8 @@ async fn a_source_knows_the_kinds_and_its_directory() {
     assert_eq!(material.fields["token"], "[]\nNone");
 }
 
-/// heph works for all of them at the same time: each waits until the others are there too.
+/// heph works on all questions at the same time. Here each answer waits until all questions are open, so
+/// the call would never end if heph worked on them one by one.
 #[tokio::test]
 async fn a_source_asks_several_things_at_once() {
     let questions = questions().map(|(question, ..)| question);
@@ -355,8 +358,8 @@ async fn a_source_asks_several_things_at_once() {
     assert_eq!(heph.was_asked().len(), questions.len());
 }
 
-/// What goes wrong in a question is the source's to deal with. If it passes it on, heph sees both
-/// whose it was and what it was.
+/// The source decides what to do when a question fails. If the source returns the error, heph sees which
+/// plugin returned it and what went wrong.
 #[tokio::test]
 async fn a_question_that_fails_does_not_end_the_call() {
     let (source, heph) = (source(), Heph::new(Answers::Fails));
@@ -371,21 +374,22 @@ async fn a_question_that_fails_does_not_end_the_call() {
         let said = find_diagnostic(&why).expect("a diagnostic");
         assert_eq!(said.plugin.as_deref(), Some("obtains"));
         assert_eq!(said.stage, Stage::Run);
-        // An error has one type. That a command failed, heph has seen on its own side.
+        // An error crosses with only one type, here the diagnostic. The failed command is only in its text,
+        // which is enough, because heph ran the command itself.
         let causes = "failed: the tool said no: process exited with status 7";
         assert!(format!("{why:#}").ends_with(causes), "{why:#}");
         assert_eq!(heph.was_asked(), [asked.clone(), asked]);
     }
 }
 
-/// An empty file, to which the fixture writes when a call is over.
+/// Makes an empty file. The fixture writes to it when a call is over.
 pub(super) fn ends_in(dir: &tempfile::TempDir) -> PathBuf {
     let file = dir.path().join("ended");
     std::fs::write(&file, "").expect("a file");
     file
 }
 
-/// Waits until the plugin's side of a call is gone.
+/// Waits until the fixture has written to `file`.
 pub(super) async fn gone(file: &Path) {
     let ends = async {
         while std::fs::read(file).expect("the file").is_empty() {
@@ -395,8 +399,8 @@ pub(super) async fn gone(file: &Path) {
     tokio::time::timeout(LONG, ends).await.expect("it ends");
 }
 
-/// The source goes on after a refusal as if nothing had happened, and would wait or answer: the call
-/// ends all the same, with heph's own error, and the source's work with it.
+/// The source ignores a refusal, and then waits for ever or gives an answer. The call still ends with
+/// heph's own error, and the work of the source ends with it.
 #[tokio::test]
 async fn a_refusal_ends_the_call_whatever_the_source_does() {
     let (source, heph) = (source(), Heph::new(Answers::Refuses));
@@ -413,7 +417,7 @@ async fn a_refusal_ends_the_call_whatever_the_source_does() {
             let refusal = why.chain().find_map(|why| why.downcast_ref());
             let reason = "not this one".to_owned();
             assert_eq!(refusal, Some(&HostRefusal::State { reason }), "{why:#}");
-            // Whose it was; and it is no failure of the plugin's.
+            // The error names the source, but it is not a failure of the plugin.
             let said = "credential source `obtains.does` during acquire: not this one";
             assert_eq!(format!("{why:#}"), said);
             assert!(find_diagnostic(&why).is_none());
@@ -422,12 +426,12 @@ async fn a_refusal_ends_the_call_whatever_the_source_does() {
             assert_eq!(heph.was_asked(), std::slice::from_ref(&asked));
         }
     }
-    // The plugin goes on.
+    // The plugin still works after the refusals.
     let heph = Heph::new(Answers::Well);
     acquired(&*source, &heph, &json!({})).await;
 }
 
-/// The command ends with the call that wanted it, also the source's own work.
+/// When heph drops a call, the question that the call asked ends, and so does the work of the source.
 #[tokio::test]
 async fn a_call_that_is_dropped_ends_what_it_asked_for() {
     let (source, heph) = (source(), Heph::new(Answers::Never));
@@ -444,7 +448,8 @@ async fn a_call_that_is_dropped_ends_what_it_asked_for() {
     }
 }
 
-/// A source that has waited long enough: its command ends, and it goes on.
+/// A source can stop waiting for a command by dropping the question. The command ends, and the source goes
+/// on.
 #[tokio::test]
 async fn a_question_that_is_dropped_ends_alone() {
     let (source, heph) = (source(), Heph::new(Answers::Never));

@@ -1,11 +1,12 @@
-//! What crosses the plugin interface, recorded: for each scenario, the requests
-//! the fixture plugin received and the answers heph ended up with, compared
-//! with what is in `recorded/`. The library is opened with a real `dlopen`. A
-//! scenario ends by closing the plugin, and fails if an object is left.
+//! These tests record what crosses the plugin interface. For each scenario, they
+//! compare the requests that the fixture plugin received and the answers that
+//! heph got with the files in `recorded/`. The library is opened with a real
+//! `dlopen`. A scenario ends by closing the plugin, and fails if an object is
+//! left.
 //!
-//! Each is played at every protocol number, with a heph that speaks up to that
-//! one: see `recordings.rs`. To record a change that is meant, which only the
-//! newest number can have:
+//! Each scenario is played at every protocol number, with a heph that speaks up
+//! to that number: see `recordings.rs`. Only the recording of the newest number
+//! may change. To record an intended change, run
 //! `HEPH_FIXTURE_UPDATE=1 cargo test -p plugin-test-fixture --test conformance`,
 //! then read the diff of `recorded/`.
 
@@ -67,7 +68,8 @@ macro_rules! names {
     };
 }
 
-/// Each scenario over one link, in a module of its own, at every number.
+/// Makes a module for one link. Each scenario is a test in it, which plays the
+/// scenario at every number.
 macro_rules! over {
     ($link:ident as $over:ident: $($scenario:ident,)*) => {
         mod $over {
@@ -154,8 +156,8 @@ scenarios!(over! Protocol as protocol:);
 
 macro_rules! at_once {
     ($($scenario:ident,)*) => {
-        /// Every scenario over `link`, all at once in this process, each with a
-        /// thread and a `runtime` of its own; all that are played at its number.
+        /// Plays every scenario that has the number of `link`, all at once in
+        /// this process. Each has its own thread and its own `runtime`.
         fn all_at(link: &dyn Link, runtime: fn() -> std::io::Result<Runtime>) -> anyhow::Result<()> {
             std::thread::scope(|threads| {
                 let all = [$(
@@ -178,7 +180,7 @@ macro_rules! at_once {
 }
 scenarios!(at_once!);
 
-/// [`all_at`] every number, one after the other.
+/// Runs [`all_at`] for every number, one after the other.
 fn all_over<L: Link>(
     link: fn(u32) -> L,
     runtime: fn() -> std::io::Result<Runtime>,

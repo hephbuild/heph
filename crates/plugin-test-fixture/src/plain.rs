@@ -1,16 +1,17 @@
 //! Every type of the plugin interface as plain JSON, both ways.
 //!
-//! The scripts say what the fixture answers in this form, and the journal and
-//! the recorded files hold what arrived in it. It is this crate's own form, not
-//! the types' serde one: a field the interface drops because serde skips it
-//! would be just as invisible in the recording. A struct is taken apart without
-//! `..`, so a new field does not compile until it is recorded.
+//! The scripts say in this form what the fixture answers. The journal and the
+//! recorded files hold in this form what arrived. This crate defines the form
+//! itself and does not use the types' serde one. When serde skips a field, the
+//! interface drops it, and a recording made with serde would not show that. A
+//! struct is destructured without `..`, so a new field does not compile until it
+//! is recorded.
 //!
-//! Absent and empty stay apart: `null` against `""`, `[]` and `{}`, and against
-//! `{"some": null}` for a value that is there and is itself null. Bytes are text
-//! where they are printable UTF-8 and `hex:…` otherwise. Text and bytes over
-//! [`LONG`] are recorded as their length and a checksum, and a script writes
-//! them as `{"repeat": "x", "times": n}`.
+//! Absent and empty are different. `null` is absent; `""`, `[]` and `{}` are
+//! empty; `{"some": null}` is a value that is there and is itself null. Bytes
+//! are text where they are printable UTF-8, and `hex:…` otherwise. Text and
+//! bytes over [`LONG`] are recorded as their length and a checksum, and a script
+//! writes them as `{"repeat": "x", "times": n}`.
 
 use crate::shape::Shaped;
 use anyhow::{Context as _, bail};
@@ -34,7 +35,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The longest text or byte string recorded whole.
+/// The longest text or byte string that is recorded whole, in bytes.
 pub const LONG: usize = 2048;
 
 /// A type with a plain form. See the module's docs.
@@ -42,7 +43,7 @@ pub trait Plain: Shaped + Sized {
     fn to_plain(&self) -> Json;
     fn from_plain(j: &Json) -> anyhow::Result<Self>;
 
-    /// A list of these: an array, but for bytes.
+    /// A list of these. It is an array, except for a list of bytes.
     fn list_to_plain(list: &[Self]) -> Json {
         Json::Array(list.iter().map(Plain::to_plain).collect())
     }
@@ -56,7 +57,8 @@ pub trait Plain: Shaped + Sized {
     }
 }
 
-/// The fields of the object `j`, none of them unknown. `null` has none.
+/// The fields of the object `j`. An unknown field is an error. `null` has no
+/// fields.
 pub fn object<'a>(
     j: &'a Json,
     what: &str,
@@ -92,8 +94,8 @@ fn checksum(bytes: &[u8]) -> String {
     format!("{h:016x}")
 }
 
-/// A list as recorded. Of a long one: how many, both ends, and a checksum of the
-/// whole.
+/// A list as recorded. For a list of more than 8 items: how many, the first and
+/// the last, and the whole list as one text, which [`LONG`] can shorten.
 pub fn summed(items: Vec<Json>) -> Json {
     match items.as_slice() {
         [first, .., last] if items.len() > 8 => json!({
@@ -261,7 +263,7 @@ impl Plain for BTreeSet<String> {
     }
 }
 
-/// A path and an OS text are their bytes, which need not be UTF-8.
+/// A path and an OS string are recorded as bytes, because they need not be UTF-8.
 impl Plain for PathBuf {
     fn to_plain(&self) -> Json {
         u8::list_to_plain(self.as_os_str().as_bytes())
@@ -357,7 +359,8 @@ pub fn arm(j: &Json) -> anyhow::Result<(&str, &Json)> {
     }
 }
 
-/// An enum: its unit arms; its arms with one value; its arms with fields.
+/// An enum. The macro takes its unit arms, then its arms with one value, then its
+/// arms with fields.
 macro_rules! choice {
     ($t:ty { $($u:ident),*; $($n:ident),*; $($s:ident { $($f:ident),* }),* }) => {
         impl $crate::shape::Shaped for $t {
@@ -394,7 +397,7 @@ macro_rules! choice {
             }
             fn from_plain(j: &::serde_json::Value) -> ::anyhow::Result<Self> {
                 let (name, body) = $crate::plain::arm(j)?;
-                // An enum of units reads no body.
+                // Without this, `body` is unused in an enum with only unit arms.
                 let _ = body;
                 $(if name == stringify!($u) {
                     return Ok(Self::$u);
@@ -413,8 +416,8 @@ macro_rules! choice {
 }
 pub(crate) use choice;
 
-/// Text is itself, a bool and a null too; the rest says its type, so that `1`,
-/// `1u` and `1.0` stay apart.
+/// Text, a bool and a null are written as they are. Every other value has its
+/// type beside it, so that `1`, `1u` and `1.0` are different.
 impl Plain for Value {
     fn to_plain(&self) -> Json {
         match self {
@@ -426,8 +429,8 @@ impl Plain for Value {
             Self::Null() => Json::Null,
             Self::Map(m) => json!({"map": m.to_plain()}),
             Self::List(l) => l.to_plain(),
-            // Said apart from text. A script cannot ask for one: only heph splits
-            // a string into its references.
+            // Its own form, so that it differs from text. A script cannot ask for
+            // one, because only heph splits a string into its references.
             Self::Template(t) => json!({"template": t.text()}),
         }
     }
@@ -774,7 +777,7 @@ impl Plain for Demand {
     }
 }
 
-/// The driver's own def: JSON a script chose, opaque to heph.
+/// The driver's own def: JSON that the script chose and that heph never reads.
 impl Plain for Arc<dyn targetdef::RawDef> {
     fn to_plain(&self) -> Json {
         serde_json::to_value(&**self).unwrap_or_else(|e| json!({"unserializable": e.to_string()}))

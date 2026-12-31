@@ -1,23 +1,27 @@
-//! Whose fault it is when heph fails a call that a plugin made: the same words over every interface.
+//! The error that a plugin gets when heph fails a call that the plugin made. It says that the failure
+//! is heph's, in the same words for every call.
 
-/// What a host callback's error hint says, so a plugin's error that is really
-/// the host's reads as one.
+/// The hint on the error of a host callback. It tells the user that the plugin's
+/// error comes from the host.
 pub(crate) const CALLBACK_HINT: &str =
     "the failure is in heph, not in the plugin: fix the cause named above";
 
-/// The error a host callback named `callback` returns to plugin code, for the
-/// host's error `host`, `plugin` being the plugin whose call made it.
+/// The error that the host callback `callback` returns to plugin code. `host` is
+/// the host's error, and `plugin` is the plugin that made the call.
 ///
-/// A cancel or a cycle stays typed, so the plugin's reply carries it as
-/// itself. Anything else becomes a [`Diagnostic`] that names only the plugin
-/// and the callback (`plugin `go`: host callback `note_dep` failed`), with a
-/// hint that the failure is heph's, over the host's chain: the host's frames
-/// stay frames below it, so the plugin's reply sends them as the
-/// diagnostic's causes and the failure box shows them under it. A
-/// diagnostic the host sent (a host function's, through `call_registered`)
-/// becomes the guest's, its location, snippet and hints kept, and only its
-/// message stays among the causes, where it was on the chain. The host caps
-/// and escapes it all on decode, like any plugin diagnostic.
+/// - A cancel or a cycle keeps its type, so the plugin's reply carries it as
+///   such.
+/// - Any other error becomes a [`Diagnostic`] that names only the plugin and the
+///   callback (`plugin `go`: host callback `note_dep` failed`), with a hint that
+///   the failure is heph's. The host's frames stay below it on the chain, so the
+///   plugin's reply sends them as the diagnostic's causes and the failure box
+///   shows them under it.
+/// - A diagnostic that the host sent (a host function's, through
+///   `call_registered`) becomes the plugin's diagnostic and keeps its location,
+///   snippet and hints. Its message becomes one of the causes, at the place it
+///   had on the chain.
+///
+/// The host caps and escapes all of it on decode, as for any plugin diagnostic.
 ///
 /// [`Diagnostic`]: hplugin::diagnostic::Diagnostic
 pub(crate) fn callback_error(
@@ -35,20 +39,20 @@ pub(crate) fn callback_error(
     };
     let hint = Hint::new(HintKind::Other, CALLBACK_HINT);
     let Some(sent) = find_diagnostic(&host) else {
-        // The stage is the host's to give on decode; `Spec` is what a
-        // callback during `get` / `list` mostly is.
+        // The host sets the stage on decode. `Spec` fits most callbacks,
+        // which come from `get` and `list`.
         let d = Diagnostic::new(Stage::Spec, message).with_hint(hint);
         return host.context(d);
     };
-    // The host's diagnostic becomes the guest's, its location, snippet and
-    // hints kept, so its place in the causes is its message alone: they
-    // are the frames above it, its message, then the frames below it.
+    // The plugin's diagnostic keeps the location, snippet and hints of the
+    // host's, so only the host's message goes into the causes. These are, in
+    // order: the frames above it, its message, the frames below it.
     use plugin_abi::chain::{ChainFrames, Rebuild, Typed, TypedError, chain_frames, rebuild_chain};
     let mut d = sent.clone();
     let ChainFrames { frames, causes } = chain_frames(&host, Some(Typed::Diagnostic));
-    // The guest's message restates nothing: the host's is now a cause. A
-    // host diagnostic that restated its source says the frames under it
-    // already, so they are not causes of their own.
+    // A host diagnostic that restates its source already says the frames
+    // under it, so they are not causes of their own. The plugin's diagnostic
+    // restates nothing, because the host's message is one of its causes.
     let below = if sent.restates_source {
         Vec::new()
     } else {

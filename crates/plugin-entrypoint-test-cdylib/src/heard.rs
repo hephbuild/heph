@@ -1,7 +1,7 @@
-//! What a plugin has beside a presenter and a runner: a provider with a driver
-//! that keeps its output, a function and a hook. Only with the option
-//! `heard: <file>`, for `crates/bin-e2e`'s `old_hephs.rs`, so that no other
-//! workspace asks them.
+//! More components for `old_hephs.rs` in `crates/bin-e2e`: a provider with a
+//! driver whose output is cached, a function and a hook. The plugin has them
+//! only with the option `heard: <file>`, so that heph asks them in no other
+//! workspace.
 
 use hcore::events::{BuildEvent, BuildEventKind};
 use plugin_sdk::addr::{Addr, parse_addr};
@@ -41,7 +41,8 @@ pub fn add(plugin: Plugin, name: &str, heard: PathBuf) -> Plugin {
 
 const GREETING: &str = "hello";
 
-/// Writes the same each time, and keeps it: a second run is a cache hit.
+/// Writes the same file each time. Its output is cached, so a second run is a
+/// cache hit.
 struct Greet;
 
 #[async_trait]
@@ -161,8 +162,8 @@ impl PluginFn for Greeting {
 }
 
 /// Appends a line to `heard` for each target that failed: its address, the
-/// text of its log, and whether heph said which run wrote that log. The last
-/// is what protocol number 2 adds, and the log is what it reshapes.
+/// text of its log, and whether heph said which run wrote that log. Protocol
+/// number 2 changes the shape of the log and adds which run wrote it.
 struct Failures {
     heard: PathBuf,
 }

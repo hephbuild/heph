@@ -1,5 +1,5 @@
-//! An entrypoint's run through an engine: heph stores nothing of it, and it is in its caller's place.
-//! What the driver is given over the interface is what it is given without one.
+//! An entrypoint's run through an engine. heph stores nothing of it, and it takes the place of its caller.
+//! A driver in a plugin gets the same as a driver that is linked into heph.
 
 use super::engine::{engine, target};
 use super::*;
@@ -28,8 +28,8 @@ pub(super) fn meta(spec: &TargetSpec) -> Option<Arc<TargetMeta>> {
     })
 }
 
-/// How the run of `//a:<name>` by this driver ended, what its driver was given, and which files heph has
-/// kept of it.
+/// How the run of `//a:<name>` by this driver ended, what the driver was given, and which files heph kept
+/// of a failure.
 async fn entered(root: &Path, driver: &str, name: &str) -> (Exit, serde_json::Value, Vec<PathBuf>) {
     let [ran, given] = ["ran", "given"].map(|file| root.join(file));
     std::fs::write(&ran, "").expect("a file");
@@ -88,7 +88,7 @@ async fn entered(root: &Path, driver: &str, name: &str) -> (Exit, serde_json::Va
     (exit, given, kept.map(|file| file.path).collect())
 }
 
-/// The run has no key, and that alone may not keep it from the plugin.
+/// The run has no cache key, and a plugin's driver must run it all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_an_entrypoint_is_given_what_it_is_without_a_library() {
     for name in ["called", "fails"] {
@@ -98,7 +98,7 @@ async fn protocol_an_entrypoint_is_given_what_it_is_without_a_library() {
         let given = entered(dir.path(), "makes.enters", name).await;
         assert_eq!(given, without, "{name}");
 
-        // Nothing is the same by being left out twice.
+        // Two runs that both left something out would be equal too, so check the values as well.
         let (exit, given, kept) = given;
         let (code, reports): (_, &[&str]) = match name {
             "fails" => (3, &["a/report"]),

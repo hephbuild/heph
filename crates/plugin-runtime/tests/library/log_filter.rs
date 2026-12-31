@@ -1,16 +1,17 @@
-//! heph's log filter, in a plugin. Its rules' own cases are in `plugin-sdk`'s `next/logs.rs`.
+//! heph's log filter, in a plugin. The unit tests of its rules are in `plugin-sdk`'s `next/logs.rs`.
 
 use super::*;
 
-/// The plugin gets the filter as it is loaded, and sends only what heph asks for: by the longest prefix
-/// of a line's target, and by the own target of what comes through `log`. Nothing here filters again.
+/// The plugin gets the filter when it is loaded, and sends only what heph asks for. The longest prefix of
+/// a line's target decides. A line that comes through `log` is judged by its own target. This test does
+/// not filter again by level.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_sends_what_heph_asks_for() {
     listen();
     get(&provider(), "//a:logs_by_prefix")
         .await
         .expect("a target");
-    // Not held while this can fail: every other test logs.
+    // A clone, so that a failed assertion does not poison the lock: every other test logs.
     let lines = LINES.lock().expect("the lines").clone();
     let lines = lines
         .iter()

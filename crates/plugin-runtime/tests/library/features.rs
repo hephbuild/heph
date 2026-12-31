@@ -4,13 +4,13 @@ use super::*;
 use plugin_abi::agree::{OffReason, Switch, Switches};
 use plugin_abi::protocol::{features as f, heph_hello};
 
-/// What a heph holds back: names with one comma between them, or nothing.
+/// The switches of a heph that holds back the features `names`, which are separated by commas.
 pub(super) fn without(names: &str) -> anyhow::Result<Switches> {
     let names = (!names.is_empty()).then_some(names.as_ref());
     Ok(Switches::parse(None, names, &heph_hello("heph")?)?)
 }
 
-/// The plugin `name`, by a heph that holds back `names`.
+/// The plugin `name`, loaded by a heph that holds back `names`.
 pub(super) fn loaded_without(name: &str, names: &str) -> anyhow::Result<Loaded> {
     let home = tempfile::tempdir()?;
     let mut given = given(name, home.path());
@@ -18,13 +18,13 @@ pub(super) fn loaded_without(name: &str, names: &str) -> anyhow::Result<Loaded> 
     load(&library(), &given, Handle::current())
 }
 
-/// `f`, with every plugin that it loads on this thread saying a hello that is changed by `edits`, as
-/// `fixture/says.rs` reads them.
+/// Runs `f`. Every plugin that it loads on this thread says a hello that is changed by `edits`, in the
+/// syntax of `fixture/says.rs`.
 pub(super) fn saying<T>(edits: &str, f: impl FnOnce() -> T) -> anyhow::Result<T> {
     saying_in(&library(), edits, f)
 }
 
-/// [`saying`], for the plugins of `copy`, a copy of the library: it has statics of its own.
+/// [`saying`], for the plugins of `copy`, a copy of the library. A copy has its own statics.
 pub(super) fn saying_in<T>(copy: &Path, edits: &str, f: impl FnOnce() -> T) -> anyhow::Result<T> {
     type Says = unsafe extern "C" fn(*const u8, usize);
     // SAFETY: it is the library that `load` opens, which does nothing as it is opened.
@@ -38,7 +38,7 @@ pub(super) fn saying_in<T>(copy: &Path, edits: &str, f: impl FnOnce() -> T) -> a
     };
     say(edits);
     let done = f();
-    // This thread may load one again.
+    // This thread may load another plugin later, with a plain hello.
     say("");
     Ok(done)
 }
@@ -47,7 +47,7 @@ fn loaded_saying(name: &str, edits: &str) -> anyhow::Result<Loaded> {
     saying(edits, || loaded(name))?
 }
 
-/// Before it does anything with it, and each by itself.
+/// A plugin can ask for each feature by itself, already while it is built.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_asks_what_heph_has() {
     let asked = async |without: &str| {
@@ -72,8 +72,8 @@ async fn a_plugin_asks_what_heph_has() {
     }
 }
 
-/// By `open` where heph gives no path: a path that arrives after all leads nowhere there, and what
-/// `open` would give is of no use where there is one.
+/// Where heph gives no path, the plugin reads through `open`. The unused way is broken in each case: with
+/// `open` the path leads nowhere, and with a path `open` gives nothing useful.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_artifact_is_the_same_without_its_path() {
     use super::outputs::{built, in_a_file, one};
@@ -94,7 +94,7 @@ async fn an_artifact_is_the_same_without_its_path() {
     assert_eq!(by_path, format!("{by_open}, and seekable, {entries}"));
 }
 
-/// What the part `target` of the kit says of the plugin `name`.
+/// The log lines about the plugin `name` whose tracing target is `target`.
 pub(super) fn told(target: &str, name: &str) -> Vec<(Level, String)> {
     let of = format!(r#"plugin="{name}""#);
     let lines = lines(target).into_iter();
@@ -105,8 +105,8 @@ pub(super) fn told(target: &str, name: &str) -> Vec<(Level, String)> {
     lines.collect()
 }
 
-/// Whoever asks about a loaded plugin is told what is off and why, whichever side it is that lacks it.
-/// An ability that a component does without is not off: no upgrade helps there.
+/// The connection of a loaded plugin lists the features that are off and why, whichever side lacks them.
+/// An ability that a component does not implement is not off, because no upgrade helps there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_loaded_plugin_tells_what_its_connection_is_like() {
     let connection = |loaded: anyhow::Result<Loaded>| {
@@ -158,14 +158,14 @@ async fn a_loaded_plugin_tells_what_its_connection_is_like() {
     }
 }
 
-/// What the kit says of the plugin `name` as it leaves something out.
+/// The log lines of the SDK about components that the plugin `name` leaves out.
 fn left_out(name: &str) -> Vec<(Level, String)> {
     told("plugin_sdk::serve::components", name)
 }
 
-/// Its author's code is not asked what it is: each of these would panic, which stops the plugin or is
-/// an error in the log. The plugin takes the kind out of its own hello, which to it is the same as a
-/// heph that lacks it.
+/// The SDK does not ask the author's code to describe such a component. Each of these would panic, which
+/// stops the plugin or logs an error. The test takes the kind out of the plugin's own hello, which looks to
+/// the plugin like a heph that lacks the kind.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kind_that_heph_lacks_is_left_out_and_told() {
     listen();
@@ -229,7 +229,7 @@ async fn a_kind_that_heph_lacks_is_left_out_and_told() {
         assert_eq!(self::told("plugin_sdk::serve::runtime", name), []);
     }
 
-    // What heph can use of it stays, and each that it can't is told.
+    // The components that heph can use stay, and the log names each one that it cannot use.
     let loaded = loaded_saying("fixture", "-function").expect("a plugin");
     assert!(loaded.functions.is_empty());
     let functions = left_out("fixture").into_iter();
@@ -241,8 +241,8 @@ async fn a_kind_that_heph_lacks_is_left_out_and_told() {
     found.expect("a target");
 }
 
-/// It speaks a number that this heph does not, and has things that nobody here has heard of. That it
-/// has no hooks shows that heph read this hello and no other.
+/// The plugin speaks a protocol number that this heph does not, and has features that this heph does not
+/// know. It leaves out hooks only to show that heph read this hello and no other.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_newer_plugin_agrees_on_what_both_have() {
     let newer = "newer,+toaster,+kettle.whistle,-hook";
@@ -259,7 +259,7 @@ async fn a_newer_plugin_agrees_on_what_both_have() {
     assert_eq!(says(&found), Some("heph-plugin-worker"));
 }
 
-/// A plugin that cannot do without what number 2 has, and a heph that ends at 1.
+/// The plugin needs a feature of protocol number 2, and the heph speaks only number 1.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_that_needs_a_later_number_is_refused_by_an_older_heph() {
     let of_heph = |max: Option<&str>| {
@@ -276,7 +276,8 @@ async fn a_plugin_that_needs_a_later_number_is_refused_by_an_older_heph() {
     assert!(refused.contains(why), "{refused}");
 }
 
-/// Once heph's own lowest number has gone up, which it has not: it is told to say so here.
+/// heph refuses a plugin that speaks only numbers below heph's lowest one. That number is 1, so the test
+/// raises it with a switch.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_that_ends_below_what_heph_needs_is_refused() {
     let by_heph_from = |min: u32, edits: &str| {
@@ -291,14 +292,14 @@ async fn a_plugin_that_ends_below_what_heph_needs_is_refused() {
     by_heph_from(2, "").expect("a plugin at 2");
     let refused = by_heph_from(2, "older").expect_err("no plugin");
     let refused = format!("{refused:#}");
-    // Of one that runs on a host, the host is said in between.
+    // For a plugin that runs on a host, the text names the host in between.
     assert!(refused.starts_with("plugin \"fixture\" "), "{refused}");
     let why = " speaks up to protocol 1; this heph needs 2 or newer. Install a newer release of \
                \"fixture\".";
     assert!(refused.ends_with(why), "{refused}");
 }
 
-/// Unlike one that only has them.
+/// A plugin that only has an unknown feature, and does not need it, is loaded.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_that_needs_what_no_heph_has_is_refused() {
     let refused = loaded_saying("fixture", "newer,!toaster").expect_err("no plugin");

@@ -27,16 +27,16 @@ anyhow = "1.0.104"
 # heph's traits of a driver, a function, a presenter and a cache backend are written with it.
 async-trait = "0.1.92"
 futures = "0.3.34"
-# A secret as JSON writes it, which a plugin's log line may hold (`logs`).
+# Encodes a secret as JSON does, because a plugin's log line may hold it so (`logs`).
 serde_json = "1.0"
-# And as a header has it, which an error may quote.
+# Encodes a secret as an HTTP header does, because an error may quote it so.
 base64 = "0.22"
 # Re-emit a loaded plugin's forwarded tracing events on the host subscriber.
 tracing = "0.1"
-# Builds a callsite per plugin target at runtime (`logs`): tracing-core's
-# documented API for it, which tracing only re-exports as hidden.
+# Builds a callsite per plugin target at runtime (`logs`). `tracing-core` documents
+# the API for it, and `tracing` re-exports it only as hidden.
 tracing-core = "0.1"
-# What a plugin's runner is to heph.
+# The trait that heph uses a plugin's runner through.
 hexecrunner = { package = "execrunner", path = "../execrunner" }
 # The checksums of a plugin's assets.
 hex = "0.4"
@@ -45,8 +45,8 @@ plugin-link-native = { path = "../plugin-link-native" }
 tokio = { version = "1.54", features = ["rt-multi-thread", "io-util", "macros", "sync", "time"] }
 
 [features]
-# `load::linked`, for tests: a plugin that is linked in, over the interface that a
-# library's crosses.
+# `load::linked`, for tests: a plugin that is linked in, but used over the same
+# interface as a plugin in a library.
 test-support = ["plugin-abi/test-support"]
 
 [dev-dependencies]
@@ -61,8 +61,8 @@ hengine = { package = "engine", path = "../engine", features = ["test-support"] 
 hbuiltins = { package = "builtins", path = "../builtins" }
 # Lay out an input for the plugin in each way that heph has, a mount among them.
 hdriver-bridge = { package = "driver-bridge", path = "../driver-bridge" }
-# Without its default: `lint` checks that a workspace without its defaults has no FUSE. The whole
-# workspace's build has it, from `heph`.
+# Without its default features: `lint` checks that a workspace built without defaults has no FUSE.
+# The build of the whole workspace has FUSE, because `heph` turns it on.
 hsandboxfuse = { package = "sandboxfuse", path = "../sandboxfuse", default-features = false }
 hmodel = { package = "model", path = "../model" }
 # Also the target that has a credential of the plugin's.

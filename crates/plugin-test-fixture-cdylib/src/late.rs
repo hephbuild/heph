@@ -1,5 +1,5 @@
-//! Answers that wait until heph lets them go: `tests/conformance/late.rs` of `plugin-test-fixture` shows
-//! with them that heph does other work until then.
+//! Holds the plugin's answers back until the test releases them. With this,
+//! `tests/conformance/late.rs` of `plugin-test-fixture` shows that heph does other work while it waits.
 
 use futures::channel::oneshot;
 use plugin_abi::session::watch::hold_answers;
@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-/// Is told of each answer that is held, by the id of its op and a number of its own.
+/// Called for each answer that is held back, with the id of its op and a number that is unique to the
+/// answer.
 type Held = extern "C" fn(op: u32, answer: u64);
 
 static HELD: OnceLock<Held> = OnceLock::new();
@@ -20,7 +21,8 @@ fn answers() -> MutexGuard<'static, Answers> {
     answers.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// From now on no op that may wait is answered before `fixture_lets_go`. `held` may call that itself.
+/// After this call, each answer to a started op waits for `fixture_lets_go`. `held` may call
+/// `fixture_lets_go` itself.
 #[unsafe(no_mangle)]
 pub extern "C" fn fixture_holds_answers(held: Held) {
     if HELD.set(held).is_ok() {
@@ -40,7 +42,7 @@ async fn wait(op: u32) {
     let _it_goes = goes.await;
 }
 
-/// The answer with this number goes to heph. It may have been dropped since.
+/// Sends the answer with this number to heph. Does nothing if the answer was dropped in the meantime.
 #[unsafe(no_mangle)]
 pub extern "C" fn fixture_lets_go(answer: u64) {
     let answer = answers().remove(&answer);

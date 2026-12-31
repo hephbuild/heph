@@ -1,16 +1,19 @@
-//! The plugin asset store: every asset variant fetched by url, stored once,
-//! content-addressed by its [`Variant`] and immutable once ready.
+//! The plugin asset store. It holds each asset variant that is fetched by url
+//! once, under a key made from its [`Variant`]. An entry does not change once
+//! it is ready.
 //!
-//! - [`Variant::key`] names an entry: `(encoding, executable, checksum)`
-//!   plus the unpack version of each decoder the encoding runs, never the
-//!   url or the asset's name, so the same bytes are stored once (D7, D41).
+//! - [`Variant::key`] names an entry. The key holds `(encoding, executable,
+//!   checksum)` and the unpack version of each decoder that the encoding runs.
+//!   It never holds the url or the asset's name, so the same bytes are stored
+//!   once.
 //! - [`Store::ensure`] builds an entry from a [`Source`] under the key's
-//!   exclusive flock (download through the process-wide [`DownloadGate`],
-//!   checksum before any decoding, [`archive::decode`], read-only modes,
-//!   `<key>.files`, then `.ready`) and returns a [`HeldAsset`], whose shared
-//!   flock keeps [`Store::gc`] and [`Store::force`] off it (I4, I5, I21 d).
-//! - [`LocalDigests`] caches the digests of `local` asset files against
-//!   their stat (D14).
+//!   exclusive flock. The steps are, in this order: the download through the
+//!   process-wide [`DownloadGate`], the checksum before any decoding,
+//!   [`archive::decode`], read-only modes, `<key>.files`, then `.ready`. It
+//!   returns a [`HeldAsset`], whose shared flock keeps [`Store::gc`] and
+//!   [`Store::force`] from removing the entry.
+//! - [`LocalDigests`] caches the digests of `local` asset files, and checks
+//!   each against the file's stat.
 //!
 //! Everything is synchronous: start-up assets are fetched on rayon workers,
 //! which have no tokio runtime. The caller passes the store root; nothing

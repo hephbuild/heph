@@ -1,13 +1,15 @@
-//! What was recorded at each protocol number. `recorded/<scenario>.json` is what a plugin and heph
-//! say to each other at number 1. `recorded/<number>/<scenario>.json` is there only if they say
-//! something else than at the number before, and has only the lines that differ. In each of its two
-//! lists, a number `n` stands for the next `n` lines as they were, and `-n` for `n` lines that are not
-//! said any more. A scenario that came later has its first recording, all of it, at the number that
-//! was the newest then, and is not played below that.
+//! The recordings of each protocol number. `recorded/<scenario>.json` holds what a plugin and heph
+//! say to each other at number 1. `recorded/<number>/<scenario>.json` exists only if they say
+//! something else than at the number before, and holds only the lines that differ. In each of its two
+//! lists, a number `n` stands for the next `n` lines of the number before, unchanged. `-n` stands for
+//! `n` lines of the number before that are gone. The first recording of a scenario is always whole. It
+//! is at the number that was the newest when the scenario was added, and the scenario is not played
+//! below that number.
 //!
-//! Plugins that people have built speak the older numbers, so what is recorded there stays:
-//! [`UPDATE`] writes the newest number's folder and no other, and `scripts/protocol-frozen.sh` holds
-//! what is merged. A new number needs nothing here: they are counted from the ledger.
+//! Plugins that people have built speak the older numbers, so the recordings of those numbers must not
+//! change. [`UPDATE`] writes only the recordings of the newest number, and `scripts/protocol-frozen.sh`
+//! fails if a merged recording changes. A new number needs no edit here, because the numbers are
+//! counted from the ledger.
 
 use crate::link::newest;
 use anyhow::{Context as _, bail, ensure};
@@ -18,7 +20,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-/// Records what happens at the newest number instead of comparing with it.
+/// If this variable is set, a test records what happens at the newest number instead of comparing it
+/// with the recording.
 pub const UPDATE: &str = "HEPH_FIXTURE_UPDATE";
 
 const SIDES: [&str; 2] = ["got", "sent"];
@@ -29,7 +32,7 @@ pub struct Recordings {
 }
 
 impl Recordings {
-    /// Those of this checkout.
+    /// The recordings of this checkout.
     pub fn here() -> anyhow::Result<Self> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/conformance/recorded");
         Ok(Self {
@@ -92,7 +95,8 @@ impl Recordings {
         }
     }
 
-    /// The whole recording of `scenario` at `number`, as [`text`] has it. `None` below its first one.
+    /// The whole recording of `scenario` at `number`, in the format of [`text`]. `None` if `number` is
+    /// below the scenario's first recording.
     pub fn at(&self, scenario: &str, number: u32) -> anyhow::Result<Option<String>> {
         let mut whole = self.own(scenario, 1)?;
         for number in 2..=number {
@@ -105,8 +109,8 @@ impl Recordings {
         Ok(whole)
     }
 
-    /// Holds what happened in `scenario` at `number` against its recording, or records it if this is
-    /// to `update` and `number` is the newest.
+    /// Compares `now`, what happened in `scenario` at `number`, with its recording. Records it instead
+    /// if `update` is set and `number` is the newest.
     pub fn hold(&self, scenario: &str, number: u32, now: &str, update: bool) -> anyhow::Result<()> {
         let file = self.file(scenario, number);
         let before = match number {
@@ -158,16 +162,17 @@ impl Recordings {
         Ok(())
     }
 
-    /// Writes `file` at once: another test may read it, or write it too, since some scenarios are
-    /// played a second time in a process of their own.
+    /// Writes `file` with a rename, so that no reader sees half of it. Another test may read the file
+    /// at the same time. Another process may also write it, because some scenarios are played a second
+    /// time in their own process.
     fn write(&self, file: &Path, text: &str) -> anyhow::Result<()> {
-        // The name beside it is this process's, so one writes at a time.
+        // The whole process shares one temporary file name, so only one thread may write at a time.
         static ONE: Mutex<()> = Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let folder = file.parent().context("a recording's folder")?;
         std::fs::create_dir_all(folder)
             .with_context(|| format!("creating {}", folder.display()))?;
-        // Not in the directory, of which every file is read.
+        // The temporary file is not inside `self.dir`, because `scenarios` fails on an unknown file.
         let mut new = self.dir.clone().into_os_string();
         new.push(format!(".{}", std::process::id()));
         std::fs::write(&new, text)
@@ -176,8 +181,8 @@ impl Recordings {
     }
 }
 
-/// A recording, `{"got": …, "sent": …}`, as its file has it: one line for each thing that crossed, so
-/// that a call that changes is one line of a diff.
+/// The file text of a recording, `{"got": …, "sent": …}`. Each thing that crossed has one line, so a
+/// call that changes is one line of a diff.
 pub fn text(recording: &Json) -> String {
     let lines = |of: &str| {
         let of = recording[of].as_array().into_iter().flatten();
@@ -204,7 +209,7 @@ fn sides(text: Option<&str>) -> anyhow::Result<[Vec<Json>; 2]> {
     Ok(sides)
 }
 
-/// What the recording `before` is once `differences` are applied.
+/// The recording `before` with `differences` applied.
 fn later(before: Option<&str>, differences: &str) -> anyhow::Result<String> {
     let (before, differences) = (sides(before)?, sides(Some(differences))?);
     let mut whole = Map::new();
@@ -235,7 +240,7 @@ fn later(before: Option<&str>, differences: &str) -> anyhow::Result<String> {
     Ok(text(&Json::Object(whole)))
 }
 
-/// What turns the recording `before` into `now`, for [`later`].
+/// The differences that turn the recording `before` into `now` when [`later`] applies them.
 fn differences(before: Option<&str>, now: &str) -> anyhow::Result<String> {
     let (before, now) = (sides(before)?, sides(Some(now))?);
     let mut all = Map::new();
@@ -257,8 +262,8 @@ fn differences(before: Option<&str>, now: &str) -> anyhow::Result<String> {
     Ok(text(&Json::Object(all)))
 }
 
-/// The part of two lines around the first character that differs: a line may
-/// have thousands.
+/// The part of two lines around the first character that differs. A whole line
+/// can have thousands of characters, too many for an error message.
 fn where_they_differ(a: &str, b: &str) -> (String, String) {
     let same = a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count();
     let part = |line: &str| {
@@ -270,14 +275,15 @@ fn where_they_differ(a: &str, b: &str) -> (String, String) {
     (part(a), part(b))
 }
 
-/// A recording whose plugin was sent `sent`, and of which heph got one answer.
+/// A recording in which the plugin was sent `sent`, and heph got one answer.
 #[cfg(test)]
 fn sent(sent: &[&str]) -> String {
     let sent: Vec<_> = sent.iter().map(|at| json!({"at": at})).collect();
     text(&json!({"got": [{"of": "a"}], "sent": sent}))
 }
 
-/// Recordings of their own, up to number 3, where `a` has one at number 1.
+/// Recordings in a temporary directory, with 3 as the newest number. The scenario `a` has a recording
+/// at number 1.
 #[cfg(test)]
 fn three() -> anyhow::Result<(hcore::fsutil::TempDir, Recordings)> {
     let dir = hcore::fsutil::tempdir()?;
@@ -297,7 +303,7 @@ fn refused(held: anyhow::Result<()>, says: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Every file below `dir`, with what it has.
+/// Every recording of the scenarios `a` and `b`, with its text.
 #[cfg(test)]
 fn files(all: &Recordings) -> anyhow::Result<Vec<(PathBuf, String)>> {
     let numbers = 1..=all.newest;
@@ -307,7 +313,7 @@ fn files(all: &Recordings) -> anyhow::Result<Vec<(PathBuf, String)>> {
     read.collect()
 }
 
-/// Neither number 1's nor any other that is not the newest, also if it has a file of its own or none.
+/// An update must not write an older number, whether that number has its own file (1) or none (2).
 #[test]
 fn an_update_writes_the_newest_number_only() -> anyhow::Result<()> {
     let (_dir, all) = three()?;
@@ -326,7 +332,7 @@ fn an_update_writes_the_newest_number_only() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Number 1 as long as it is the only one: its recording is the whole one, and no folder is made.
+/// While number 1 is the only one, an update writes its whole recording and makes no folder.
 #[test]
 fn an_update_of_the_only_number_writes_its_recording() -> anyhow::Result<()> {
     let (_dir, mut all) = three()?;
@@ -349,7 +355,7 @@ fn a_number_has_only_what_differs_from_the_one_before() -> anyhow::Result<()> {
     all.hold("a", 2, &first, false)?;
     refused(all.hold("a", 2, &second, false), "is not what happens")?;
     all.hold("a", 2, &second, true)?;
-    // The next number says nothing, and then what number 1 said.
+    // Number 3 first has no recording of its own. Then it says again what number 1 said.
     all.newest = 3;
     all.hold("a", 1, &first, false)?;
     all.hold("a", 2, &second, false)?;
@@ -373,7 +379,8 @@ fn a_recording_without_a_difference_fails_and_an_update_removes_it() -> anyhow::
     all.hold("a", 3, &was, false)
 }
 
-/// A scenario for what a number brought has no recording below it, and is not played there.
+/// A scenario for something that a number added has no recording below that number, and is not played
+/// there.
 #[test]
 fn a_later_scenario_begins_at_the_newest_number() -> anyhow::Result<()> {
     let (_dir, all) = three()?;
@@ -388,7 +395,8 @@ fn a_later_scenario_begins_at_the_newest_number() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A folder for a number there is not, and differences that are not of the number before.
+/// Two things must fail: a folder for a number that does not exist, and differences that do not fit the
+/// recording of the number before.
 #[test]
 fn what_nothing_reads_fails() -> anyhow::Result<()> {
     let (_dir, all) = three()?;

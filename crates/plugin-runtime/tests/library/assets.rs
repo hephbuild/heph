@@ -13,9 +13,10 @@ const A: &str = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48b
 /// heph's reader, over a directory with a file and a tree.
 struct Shelf {
     dir: TempDir,
-    /// A permit for each call. A `Notify` has one for all that come before somebody waits.
+    /// Gets a permit for each call. A `Notify` would keep only one permit for all
+    /// the calls that come before somebody waits.
     asked: Semaphore,
-    /// How many calls it is at work on.
+    /// How many calls have not ended.
     open: Arc<AtomicUsize>,
 }
 
@@ -44,13 +45,13 @@ impl HostAssets for Shelf {
                 is_file: true,
                 files: vec![file("tool", A, true)],
             }),
-            // Its one file has the asset's name, and still it is a directory.
+            // A directory, although its one file has the same name as a file asset.
             "tree" => Ok(HostAssetTree {
                 root: root("tree"),
                 is_file: false,
                 files: vec![file("tool", "", true)],
             }),
-            // As the engine says it of one that the manifest does not have for this platform.
+            // The engine's error for an asset that the manifest does not have for this platform.
             "elsewhere" => Err(anyhow::anyhow!(
                 "asset elsewhere has nothing for this platform"
             )),
@@ -112,7 +113,8 @@ async fn asks(provider: &RemoteProvider, addr: &str) -> Result<String, String> {
 
 const TOOL: &str = "a file: true\ntool ca978112 true a";
 
-/// While the plugin is built, and later. heph says which is a file.
+/// A plugin can read its files while it is built, and later. heph says whether an asset is a file or a
+/// directory.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_reads_its_own_files() {
     let shelf = Shelf::new();
@@ -155,8 +157,8 @@ async fn a_plugin_without_a_manifest_has_no_files() {
     assert!(said.contains(why), "{said}");
 }
 
-/// The plugin is told of the cancel, stops the read, and by the time that it has answered heph's reader
-/// has let go. So the next call finds nothing half done.
+/// The plugin hears of the cancel and stops the read. heph's reader has ended before the plugin answers,
+/// so the next call finds nothing half done.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_read_has_ended_when_the_plugin_answers() {
     let shelf = Shelf::new();
@@ -178,7 +180,7 @@ async fn a_cancelled_read_has_ended_when_the_plugin_answers() {
     assert_eq!(tool, Ok(TOOL.to_owned()));
 }
 
-/// One of two that wait is dropped. Its own read ends, and the other's goes on.
+/// Two calls wait, and one is dropped. Its read ends, and the read of the other goes on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_read_ends_and_no_other() {
     let shelf = Shelf::new();

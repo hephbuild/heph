@@ -16,8 +16,8 @@ pub(super) const OPS: [&str; 7] = [
     "present", "requires", "check", "merge", "respond", "admit", "serve",
 ];
 
-/// `x.asked`, a function of heph's: tells the package, for which a presenter gives its op, and
-/// answers a little later.
+/// `x.asked`, a function on heph's side. It sends on the package of the call, which a presenter sets to the
+/// name of its op, and answers a little later.
 struct Asked(Sender<String>);
 
 #[async_trait::async_trait]
@@ -34,7 +34,7 @@ pub(super) struct Acts {
     presenter: Arc<dyn CredentialPresenter>,
     /// The ops that called `x.asked`.
     asked: Receiver<String>,
-    /// The plugin has it weakly.
+    /// The plugin holds only a weak reference to it, so this keeps it alive.
     _functions: Arc<FunctionRegistry>,
 }
 
@@ -71,8 +71,8 @@ impl Acts {
         }
     }
 
-    /// Asks `op`, which does what `told` says. The answer is its `Debug`. Every part of the question
-    /// that may have a secret has [`SECRET`] in it.
+    /// Asks `op`, which does what `told` says, and returns the `Debug` text of the answer. Every part of
+    /// the question that may have a secret has [`SECRET`] in it.
     pub(super) async fn ask(&self, op: &str, told: &Json) -> anyhow::Result<String> {
         let (of, config) = (&self.presenter, told.clone());
         Ok(match op {
@@ -203,7 +203,7 @@ fn request(material: Material) -> PresentRequest {
     }
 }
 
-/// One variable and one file, on heph's only thread: it serves the call and waits for it.
+/// Presents one variable and one file. heph has only one thread, which serves the call and waits for it.
 #[tokio::test]
 async fn a_credential_is_presented() {
     let presenter = presenter();
@@ -219,7 +219,7 @@ async fn a_credential_is_presented() {
     assert_eq!(rendered.files["token"], SECRET.as_bytes());
     hides(&format!("{rendered:?}"));
 
-    // One that doesn't say how it is asked and judged has heph's own answers.
+    // This presenter does not implement `requires`, so heph's default answers: the fields it accepts.
     let reads = presenter.requires(&serde_json::json!({})).await;
     assert_eq!(reads.expect("its fields"), decl.accepts);
 }
@@ -234,7 +234,7 @@ async fn a_presenters_failure_says_whose_it_is() {
     assert!(format!("{why:#}").contains("no token"), "{why:#}");
 }
 
-/// What a presenter doesn't say, it can't do: heph sees that before it asks, and an ask fails.
+/// A presenter cannot do what it does not declare. heph sees that before it asks, and a call fails.
 #[tokio::test]
 async fn a_presenter_without_an_ability_is_not_asked() {
     let presenter = presenter();
@@ -257,8 +257,8 @@ async fn a_presenter_without_an_ability_is_not_asked() {
     error_hides(&why);
 }
 
-/// Each op asks heph while heph waits for it, on heph's only thread and the plugin's only free one:
-/// first one after the other, then all of them at once.
+/// Each op asks heph while heph waits for the op. heph has only one thread, and the plugin has only one
+/// free thread. The ops run one after the other, then all at once.
 #[tokio::test]
 async fn a_presenter_that_asks_heph_does_not_deadlock() {
     let acts = Acts::new();
@@ -284,7 +284,7 @@ async fn a_presenter_that_asks_heph_does_not_deadlock() {
 #[tokio::test]
 async fn a_presenters_panic_says_whose_it_is_and_in_which_op() {
     let acts = Acts::new();
-    // At once, and after it has waited.
+    // The presenter panics at once, or after it has waited.
     let when = ["panics", "panics_later"];
     for (op, when) in OPS.iter().flat_map(|op| when.map(|when| (op, when))) {
         let asked = tokio::time::timeout(LONG, acts.ask(op, &json!({"do": when}))).await;
@@ -295,12 +295,12 @@ async fn a_presenters_panic_says_whose_it_is_and_in_which_op() {
         assert!(why.contains(&format!("during {op}")), "{why}");
         assert!(why.contains("a panic in a presenter"), "{why}");
     }
-    // It is asked again like any other.
+    // The presenter still answers after its panics.
     let asks = json!({"do": "asks"});
     acts.ask("present", &asks).await.expect("an answer");
 }
 
-/// Asks `op`, and ends the call when it holds all that it can.
+/// Asks `op`, and ends the call while it holds a port, a process, a file and a socket.
 async fn stopped(acts: &Acts, op: &str, cancelled: bool) {
     let dir = tempfile::tempdir().expect("a directory");
     let at = |name: &str| dir.path().join(name);
@@ -331,7 +331,7 @@ async fn stopped(acts: &Acts, op: &str, cancelled: bool) {
     assert!(connects() && runs() && at("file").exists() && at("socket").exists());
 
     if cancelled {
-        // As heph does it: whoever waits for the answer hears of the cancel and lets go.
+        // As in heph: the code that waits for the answer sees the cancel and drops the call.
         tokio::select! {
             biased;
             () = hcore::hasync::Cancellable::cancelled(&token) => {}
@@ -340,8 +340,8 @@ async fn stopped(acts: &Acts, op: &str, cancelled: bool) {
     } else {
         drop(call);
     }
-    // The port goes last: a process that another test starts at this moment has it too, until it runs its
-    // own program.
+    // The port can stay open for longest. A process that another test starts at this moment inherits it,
+    // until that process runs its own program.
     let ends = async {
         while read("ended").is_empty() || connects() {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -352,7 +352,7 @@ async fn stopped(acts: &Acts, op: &str, cancelled: bool) {
     assert!(!at("file").exists() && !at("socket").exists(), "{op}");
 }
 
-/// Every op with a secret wherever it may have one, for every way in which it can end.
+/// Runs every op with a secret in each place that may have one, for every way in which the op can end.
 #[tokio::test]
 async fn a_presenters_secrets_are_in_no_error_and_no_debug_output() {
     listen();
@@ -368,7 +368,7 @@ async fn a_presenters_secrets_are_in_no_error_and_no_debug_output() {
         stopped(&acts, op, false).await;
     }
 
-    // Refused on the way back in the plugin, then on the way there by heph.
+    // First the plugin refuses its own answer, then heph refuses a request before it sends it.
     let not_its_name = json!({"shims": ["own"]});
     let why = acts.ask("present", &not_its_name).await;
     let why = why.expect_err("no such shim");
@@ -392,7 +392,7 @@ async fn a_presenters_secrets_are_in_no_error_and_no_debug_output() {
     log_hides();
 }
 
-/// The port, the socket, the file and the process of a call go with it.
+/// The port, the socket, the file and the process of a call are gone when the call has ended.
 #[tokio::test]
 async fn nothing_of_a_stopped_presentation_is_left() {
     let acts = Acts::new();
@@ -400,7 +400,7 @@ async fn nothing_of_a_stopped_presentation_is_left() {
         for cancelled in [false, true] {
             stopped(&acts, op, cancelled).await;
         }
-        // The presenter goes on.
+        // The presenter still answers.
         acts.ask(op, &json!({})).await.expect(op);
     }
 }

@@ -1,4 +1,5 @@
-//! A plugin's exec runner: what it makes of a command, and how what it keeps for a target's runs ends.
+//! A plugin's exec runner: how it rewrites a command, and how the processes that it keeps for later
+//! runs end.
 
 use super::*;
 use hexecrunner::SpecRewrite;
@@ -8,7 +9,8 @@ use serde_json::{Value as Json, json};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt as _;
 
-/// The plugin's only runner, and what keeps its processes. No other component of the plugin is kept.
+/// The plugin's only runner, with the hold that keeps the plugin's processes alive. The other
+/// components of the plugin are dropped.
 fn runner() -> Held<Arc<dyn ExecRunner>> {
     let loaded = loaded("runs_elsewhere").expect("a plugin");
     let [runner] = <[_; 1]>::try_from(loaded.runners).ok().expect("one runner");
@@ -41,11 +43,12 @@ fn command() -> SpecRewrite {
     }
 }
 
-/// Everything crosses to the byte, but for the variables that no process can be given.
+/// Every byte of the command reaches the runner and comes back. Only a variable whose name no process
+/// can be given, such as `=a`, is left out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_runner_rewrites_a_command() {
     let (runner, token) = (runner(), StdCancellationToken::new());
-    // Not `runs_elsewhere.elsewhere`: a `runner.json` names it as the plugin does.
+    // Not `runs_elsewhere.elsewhere`: a `runner.json` uses the name that the plugin gives the runner.
     assert_eq!(runner.name(), "elsewhere");
     assert!(runner.supplies_environment());
     assert!(!runner.pins_presented_files());
@@ -76,7 +79,8 @@ async fn a_runner_rewrites_a_command() {
     );
 }
 
-/// Only a runner that says so has a way to heph. A failure of any kind is none.
+/// A target can reach heph only if its runner answers that the route is direct. Any failure to answer
+/// means that there is no route.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_direct_route_is_one() {
     let (runner, token) = (runner(), StdCancellationToken::new());
@@ -107,7 +111,7 @@ async fn only_a_direct_route_is_one() {
         let config = json!({"route": route});
         let ctx = ctx(&config, &token);
         let reason = match runner.route_to_client(&ctx, endpoint).await {
-            // The others are heph's own.
+            // Only the reason after a panic names the guest that the plugin may be.
             ClientRoute::Unreachable { reason } if route == "panics" => {
                 Some(without_guest("runs_elsewhere", &reason))
             }
@@ -118,7 +122,7 @@ async fn only_a_direct_route_is_one() {
     }
 }
 
-/// A file that the runner writes to, and what it wrote.
+/// The directory of the file `says`, to which the runner writes what it does.
 struct Says(tempfile::TempDir);
 
 impl Says {
@@ -146,8 +150,8 @@ impl Says {
     }
 }
 
-/// A runner hears that heph wants its call to stop, and has two seconds to end it. The target is then
-/// cancelled, and not failed, whatever the runner did.
+/// When heph stops a call, it tells the runner, which has two seconds to end the call. The target is
+/// then cancelled and not failed, whatever the runner did.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_prepare_ends() {
     let runner = runner();
@@ -167,8 +171,8 @@ async fn a_stopped_prepare_ends() {
     }
 }
 
-/// The same for the other thing that heph asks a runner in a run: a container engine that doesn't answer
-/// would hold a target that nobody wants any more. There is no route then.
+/// heph can also stop its question about the route. Otherwise a container engine that does not answer
+/// would hold a target that is already cancelled. The answer is then that there is no route.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_route_question_ends() {
     let runner = runner();
@@ -197,8 +201,9 @@ async fn a_stopped_route_question_ends() {
     }
 }
 
-/// The process that a call starts lives until the call's token is cancelled. After its answer nothing
-/// does that, not even heph's own cancel of the target that asked; a call dropped before is over.
+/// The fixture ends the process that a call started when the token of that call is cancelled. After the
+/// call has answered, nothing cancels its token, not even heph's cancel of the target that asked. A call
+/// that heph drops before its answer has its token cancelled.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_environment_outlives_the_call_that_started_it() {
     init_with_sink(Box::new(Supervisor));
@@ -210,7 +215,8 @@ async fn an_environment_outlives_the_call_that_started_it() {
     let lines = says.lines();
     assert_eq!(lines.len(), 1, "one process: {lines:?}");
 
-    // Long enough for the runner to hear of a cancel, which the dropped call beside it shows.
+    // Give the runner enough time to hear of the cancel above. The process of this second call, which is
+    // dropped, ends only once the runner has heard of a later cancel.
     let slow = Says::new();
     let (is_slow, live) = (slow.config("is_slow"), StdCancellationToken::new());
     let ctx_slow = ctx(&is_slow, &live);
@@ -233,18 +239,18 @@ async fn an_environment_outlives_the_call_that_started_it() {
     assert_eq!(says.lines(), lines);
 }
 
-/// How a target's environment ends. What a call did to the runner before is no reason for a process to
-/// go early, nor for one to stay.
+/// The processes that a runner keeps end with the runner. An earlier call that was dropped, was stopped or
+/// panicked neither ends them early nor keeps them alive.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_runner_keeps_is_gone_at_the_end() {
-    // Without one nothing is tracked, and heph kills nothing.
+    // Without a supervisor heph tracks no process, and kills none.
     init_with_sink(Box::new(Supervisor));
     for (before, shut_down) in [
         ("nothing", true),
         ("a dropped call", true),
         ("a stopped call", true),
         ("a panic", true),
-        // The panic is in `shutdown`, which then ends nothing: heph kills what was tracked.
+        // `shutdown` panics and ends no process, so heph kills the processes that it tracks.
         ("dies_at_the_end", true),
         ("nothing", false),
     ] {
@@ -341,7 +347,8 @@ async fn what_a_runner_keeps_is_gone_at_the_end() {
     }
 }
 
-/// What a command holds is in no error of the runner's, nor in a line of heph's log.
+/// Neither an error of the runner nor a line of heph's log shows the arguments or the environment of a
+/// command.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_secret_of_a_command_is_shown() {
     listen();

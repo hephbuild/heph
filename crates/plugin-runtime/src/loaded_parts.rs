@@ -1,4 +1,4 @@
-//! A plugin that was loaded ([`Loaded`]) as the engine takes it ([`PluginParts`]).
+//! Converts a loaded plugin ([`Loaded`]) into the form that the engine takes ([`PluginParts`]).
 
 use crate::host::{HostDef, HostedEntry, PluginHost};
 use crate::kinds::why_off_on;
@@ -12,12 +12,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 impl PluginParts {
-    /// The parts of `plugin`, which runs on the host of this full name, in the order in which the plugin
-    /// gives them. `on` is that host if the plugin is a guest.
+    /// The parts of `plugin`, in the order in which the plugin gives them. `host` is the full name of the
+    /// host that runs it, and `on` is that host if the plugin is a guest.
     ///
-    /// A kind that the manifest's `entries` list and this connection has not is left out, with a warning
-    /// if nobody has said so yet. Without its provider a plugin is not loaded: users don't name one, so
-    /// nobody would see that it is gone.
+    /// A kind that the manifest's `entries` list but that is off on this connection is left out. heph
+    /// warns about it unless the plugin does. A plugin whose provider is off is not loaded at all: users
+    /// don't name a provider, so nobody would notice that it is missing.
     pub fn of_loaded(
         plugin: &str,
         host: &str,
@@ -25,7 +25,7 @@ impl PluginParts {
         entries: &[HostedEntry],
         loaded: Loaded,
     ) -> anyhow::Result<Self> {
-        // Every field by its name, so that a new kind is not lost here.
+        // Every field is named, so that a new kind cannot be forgotten here.
         let Loaded {
             provider,
             drivers,
@@ -52,14 +52,14 @@ impl PluginParts {
                 off.fallback != Fallback::Refuse,
                 "its manifest lists {kind}: {why}"
             );
-            // One line for one thing. What heph holds back the plugin tells itself, each component by its
-            // name, as it does to a heph that lacks the kind.
+            // Each problem is reported once. If one of heph's variables turns the kind off, the plugin
+            // itself logs each component that it leaves out, as it does for a heph that lacks the kind.
             let told = matches!(reason, OffReason::Switch(_));
             if !told {
                 tracing::warn!(plugin, %kind, "the plugin is loaded without them: {why}");
             }
             if kind == ComponentKind::Functions {
-                // Its functions mint the tokens.
+                // The plugin's functions create the ID tokens, so without them it provides none.
                 credentials.id_token_providers.clear();
             }
             left_out.push((kind, why));
@@ -82,7 +82,7 @@ impl PluginParts {
             sources,
             cache_backends,
             hosts: hosts.collect(),
-            // Dropped any earlier, it kills what the plugin has started.
+            // Dropping it earlier would kill the processes that the plugin has started.
             holds: vec![Arc::new(hold)],
             left_out,
             connections: connection

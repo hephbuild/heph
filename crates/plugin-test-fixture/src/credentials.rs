@@ -226,9 +226,10 @@ record!(OpenRequest {
     credentialed
 });
 
-/// The declaration of the presenter or backend `name`: the script has it, or
-/// the steps that panic instead. A declaration cannot fail, so one the script
-/// gets wrong is empty, which the recording shows.
+/// The declaration of the presenter or backend `name`. The script holds either
+/// the declaration or the steps to play for it, for example a panic. A
+/// declaration cannot fail, so a wrong one in the script becomes an empty one,
+/// which the recording shows.
 fn declared<T: Plain + Default>(core: &Core, kind: &str, name: &str) -> T {
     let says = core.at(&[kind, name, "declaration"]);
     let decl = if says.is_array() {
@@ -295,7 +296,7 @@ impl CredentialPresenter for Presents {
     }
 }
 
-/// A source's callbacks; `login` has two more.
+/// The callbacks of a source. In a `login` there are two more.
 struct Asks<'a> {
     ctx: &'a dyn SourceContext,
     login: Option<&'a dyn LoginContext>,
@@ -527,7 +528,8 @@ fn text(key: &str) -> Json {
 
 #[async_trait::async_trait]
 impl CacheBackend for Store {
-    /// The reply is the size, whatever the script wrote; `null`: no object.
+    /// The script's reply is the size, whatever the script wrote to the file.
+    /// `null` means that there is no object.
     async fn get_to_file(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
         let req = json!({"key": text(key), "dest": dest.to_path_buf().to_plain()});
         self.answer("get_to_file", Some(dest), req).await

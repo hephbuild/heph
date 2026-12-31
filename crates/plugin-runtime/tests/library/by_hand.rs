@@ -1,5 +1,5 @@
-//! A host and its guests, opened by hand as `hello.rs` does it: what each heph hears of them, and what is
-//! left of one that nobody waits for. `RemoteHost` shows neither.
+//! A host and its guests, opened by hand as `hello.rs` does it. The tests check what each heph hears of
+//! them, and what is left of a guest that nobody waits for. `RemoteHost` shows neither.
 
 use super::features::{saying, without};
 use super::hello::{Hears, answers, config, open, opened_at};
@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::sync::Weak;
 use tempfile::TempDir;
 
-/// What `open` answers with, or does not.
+/// The pending answer of `open`, which may never come.
 type Opens = Pending<host::op::Open>;
 
 /// The fixture's host of `fixture/hosts.rs`.
@@ -30,7 +30,7 @@ struct Host {
 }
 
 impl Host {
-    /// Out of `library`. `heard` is the heph of the plugin that has it.
+    /// The host in `library`. `heard` is the heph that its plugin talks to.
     fn of(library: &Path, heard: &Arc<Hears>, config: pb::CreateConfig) -> Self {
         let (shaken, _) = opened_at(library, heard, &Switches::default());
         let taken = answers(shaken, config, |(reply, mut refs)| {
@@ -52,7 +52,8 @@ impl Host {
         }
     }
 
-    /// Has it open the plugin of `request`, whose heph is `heard` and has what `switches` leave of it.
+    /// Makes the host open the plugin of `request`. The plugin's heph is `heard`, with the features that
+    /// `switches` leave on.
     fn shaken(
         &self,
         heard: &Arc<Hears>,
@@ -88,7 +89,7 @@ impl Host {
         Ok(shaken?)
     }
 
-    /// A guest that is there and has not been made yet, and its hello.
+    /// A guest that is opened and not yet created, and its hello.
     fn guest(
         &self,
         heard: &Arc<Hears>,
@@ -107,7 +108,7 @@ impl Host {
         (shaken.expect("a handshake"), said.expect("its hello"))
     }
 
-    /// A guest that runs, and is told `config`.
+    /// A guest that runs `code`, created with `config`.
     fn runs(&self, heard: &Arc<Hears>, code: &str, config: pb::CreateConfig) -> Open {
         let code = coded(code);
         let (shaken, _) = self.guest(heard, request(&code), &Switches::default());
@@ -147,7 +148,7 @@ fn request(code: &TempDir) -> pb::OpenRequest {
     }
 }
 
-/// [`request`] to the relay, for the guest that is the fixture itself.
+/// Like [`request`], but for the relay. The guest is the fixture library itself.
 fn relayed(requires: &serde_json::Value) -> pb::OpenRequest {
     let facts = Facts {
         sha256: None,
@@ -169,14 +170,14 @@ fn relayed(requires: &serde_json::Value) -> pb::OpenRequest {
     }
 }
 
-/// A library that no other test's plugins are of.
+/// A copy of the library, which no other test loads.
 fn own_library(dir: &TempDir) -> PathBuf {
     let own = dir.path().join("own.so");
     std::fs::copy(library(), &own).expect("a library of its own");
     own
 }
 
-/// `name`, whose library is to send the lines of `level`.
+/// The config of plugin `name`, with a filter that lets log lines of `level` through.
 fn logging(name: &str, level: pb::LogLevel) -> pb::CreateConfig {
     let filter = pb::LogFilter::default().with_default_level(level);
     pb::CreateConfig {
@@ -185,7 +186,8 @@ fn logging(name: &str, level: pb::LogLevel) -> pb::CreateConfig {
     }
 }
 
-/// Nothing has a reference to it any more. The plugin's side ends its own on threads of its own.
+/// Waits until nothing holds a reference to `heph`. The plugin's side drops its references on its own
+/// threads, so they do not go at once.
 async fn goes(heph: &Weak<Hears>, of: &str) {
     let goes = async {
         while heph.strong_count() > 0 {
@@ -201,7 +203,7 @@ async fn goes(heph: &Weak<Hears>, of: &str) {
 async fn a_guest_has_no_need_of_the_hosts() {
     let needs = ["artifact.local_path", "plugin.assets", "run.attached"];
     let host = saying(&needs.map(|need| format!("!{need}")).join(","), || {
-        // Else this would say nothing of the guest's.
+        // The host's library must need them. Otherwise a guest without needs would prove nothing.
         let (_, said) = opened_at(&library(), &Arc::default(), &Switches::default());
         assert_eq!(Hello::decode(&said).expect("a hello").needs, needs);
         Host::of(&library(), &Arc::default(), config("hosts"))
@@ -214,8 +216,8 @@ async fn a_guest_has_no_need_of_the_hosts() {
     open(shaken, config("guest")).expect("a guest");
 }
 
-/// heph lets go of it while the relay has not begun with the guest, once the guest is there, and once the
-/// host has answered. The author's code runs in the first two, and hears of it.
+/// heph drops the open at three moments: before the relay begins with the guest, once the guest is there,
+/// and once the host has answered. In the first two the author's code still runs, and hears of the drop.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_open_leaves_nothing() {
     let relay = Host::of(&built("relay_fixture"), &Arc::default(), config("passes"));
@@ -262,8 +264,8 @@ async fn a_cancelled_open_leaves_nothing() {
     adapter.runs(&Arc::default(), "runs", config("guest"));
 }
 
-/// The author's `start` cannot be stopped, and is at its gate as heph lets go. heph's root goes without
-/// waiting for it, so nothing that `start` still does reaches heph, and what it makes goes too.
+/// The author's `start` cannot be stopped, and it waits as heph drops the create. heph's root goes without
+/// waiting for `start`. So nothing that `start` still does reaches heph, and what it makes is dropped too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_create_leaves_nothing() {
     let host = Host::of(&library(), &Arc::default(), config("hosts"));
@@ -289,9 +291,9 @@ async fn a_cancelled_create_leaves_nothing() {
     host.runs(&Arc::default(), "runs", config("guest"));
 }
 
-/// What a guest's `start` does is the guest's. What a thread does that it starts is the host's, also if
-/// there are newer guests, and none of them hears of a process that such a thread has left. A plugin of
-/// the same library that comes later does.
+/// The work of a guest's `start` belongs to the guest. The work of a thread that `start` spawns belongs to
+/// the host, also when there are newer guests. If such a thread leaves a process behind, no guest hears of
+/// the process, but a plugin that the same library makes later does.
 #[tokio::test(flavor = "multi_thread")]
 async fn untagged_work_is_the_hosts() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -309,7 +311,7 @@ async fn untagged_work_is_the_hosts() {
     assert_eq!(two.heard(), by_start);
     assert_eq!(hosts.heard(), by_thread);
 
-    // heph here only takes note of it.
+    // This process is safe to name: the heph of this test only records what it hears.
     let names = format!("names {}", std::process::id());
     let _three = host.runs(&three, &names, info("three"));
     assert_eq!(hosts.heard(), [&by_thread[..], &["tracks"]].concat());
@@ -324,8 +326,8 @@ async fn untagged_work_is_the_hosts() {
     }
 }
 
-/// It is one for the whole library, and what the host was told last. A guest is told one too, as it is
-/// created and whenever heph's changes.
+/// A library has one log filter: the last one that heph gave to the host. A guest gets a filter too, as it
+/// is created and whenever heph's filter changes, and must not replace the library's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guest_leaves_the_librarys_log_filter() {
     let dir = tempfile::tempdir().expect("a directory");

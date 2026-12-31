@@ -1,5 +1,6 @@
-//! A run in its caller's place, as the author's driver sees it: heph's own types, whose other ends are
-//! here and pass everything on.
+//! The plugin's end of a run whose program has the caller's streams or a terminal. The author's driver
+//! gets heph's own types. The other ends of their channels are here, and pass everything on between
+//! heph and the driver.
 
 use anyhow::Context as _;
 use hplugin::driver::{
@@ -14,18 +15,19 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
 
-/// Sends `event` at once: a one-way op, so whoever says it may hold a thread.
+/// Sends `event` at once. The op is one-way and this does not wait, so code that is not async can
+/// call it too.
 pub(super) fn tell(ours: &run::Handle, event: Event) {
     if let Err(why) = ours.event(event_to_pb(event)) {
         tracing::debug!(error = %why, ?event, "an event of a run did not reach heph");
     }
 }
 
-/// What passes between heph and the driver while the run lasts.
+/// Passes signals, stops and continues between heph and the driver while the run lasts.
 pub(super) struct Relay {
     ours: Arc<run::Handle>,
     signals: SignalSender,
-    /// Only for a run on a terminal, whose program can stop itself.
+    /// Only for a run on a terminal, because its program can stop itself.
     pauses: Option<Pauses>,
 }
 
@@ -34,10 +36,11 @@ struct Pauses {
     continues: ContinueSender,
 }
 
-/// The run's options, and the relay of a run that has not its output captured.
+/// Returns the run's options, and a relay unless the run's output is captured.
 ///
-/// It opens the terminal: heph keeps its own end open until the first that it hears of the run, which is
-/// not before this has returned.
+/// It also opens the run's terminal, and must do so before anything is sent to heph about the run. heph
+/// closes its own copy of the terminal when it gets the first message, and a terminal that nobody has
+/// open is gone.
 pub(super) fn attach(
     options: Options,
     ours: &Arc<run::Handle>,
@@ -77,7 +80,7 @@ pub(super) fn attach(
     Ok((to, Some(relay)))
 }
 
-/// The driver may keep the exit hook for longer than the run.
+/// The exit hook holds `ours` weakly, because the driver may keep the hook for longer than the run.
 fn foreground(
     caller: Caller,
     ours: &Arc<run::Handle>,
@@ -93,8 +96,8 @@ fn foreground(
 }
 
 impl Relay {
-    /// Waits for `run`, and passes on what comes meanwhile. It is one future with the run, so nothing of
-    /// it is left once the run ends or is dropped.
+    /// Waits for `run`, and passes messages on in the meantime. The relay and the run are one future, so
+    /// the relay ends when the run ends or is dropped.
     pub(super) async fn beside<T>(self, run: impl Future<Output = T>) -> T {
         let Self {
             ours,
@@ -111,7 +114,7 @@ impl Relay {
             never = tell_stops(&ours, &mut stops) => match never {},
             never = pass_on(&ours, &signals, continues.as_ref()) => match never {},
         };
-        // The run may have ended together with its program's last stop.
+        // The program's last stop may have come at the same time as the end of the run.
         while let Some(Ok(())) = stops.as_mut().map(StopReceiver::try_recv) {
             tell(&ours, Event::Stopped);
         }
@@ -129,7 +132,7 @@ async fn tell_stops(ours: &run::Handle, stops: &mut Option<StopReceiver>) -> Inf
     std::future::pending().await
 }
 
-/// Passes on what heph has for the program, as long as the run lasts.
+/// Passes heph's signals and continues on to the program, as long as the run lasts.
 async fn pass_on(
     ours: &run::Handle,
     signals: &SignalSender,
@@ -138,14 +141,14 @@ async fn pass_on(
     loop {
         let next = ours.next_input(Default::default()).await;
         match next.and_then(next_input_from_pb) {
-            // The driver may have dropped its end of either: its process is gone.
+            // A send fails when the driver has dropped its end, because its process is gone.
             Ok(NextInput::Signal(signal)) => {
                 let _relayed = signals.send(signal);
             }
             Ok(NextInput::Continue) => {
                 let _relayed = continues.map(|continues| continues.send(()));
             }
-            // heph sends such a run no input.
+            // heph sends no stdin to a run that has the caller's streams or a terminal.
             Ok(NextInput::Stdin(_) | NextInput::StdinEnd) => {}
             Err(why) => {
                 tracing::debug!(error = %why, "heph's signals no longer reach the run");

@@ -1,5 +1,5 @@
-//! What the names that a plugin's driver gives its deps are for: an approval's notice and a group's
-//! `|name` ask for them, and a key is the same whether the driver is in a library or linked in.
+//! The names that a plugin's driver gives its deps. An approval's notice and a group's `|name` select by
+//! them. A key is the same whether the driver is in a library or linked in.
 
 use super::engine::{engine, made, provides, target};
 use super::*;
@@ -9,7 +9,7 @@ use hengine::engine::{ApprovalHandler, ApprovalRequest};
 use hplugin::driver::sandbox::{Env, EnvValue};
 use hplugin::provider::{Approval, TargetSpec};
 
-/// `one`, `two` and `three`, a digit each, and `more`. Their runs are noted in `ran`.
+/// The targets `one`, `two` and `three`, with a digit each, and `more`. Each run is noted in `ran`.
 fn workspace(ran: &Path, more: &[(&str, &str)]) -> Vec<TargetSpec> {
     let file = ran.to_str().expect("a path");
     let letters = [("//a:one", "1"), ("//a:two", "2"), ("//a:three", "3")];
@@ -27,8 +27,8 @@ fn noted(dir: &Path) -> PathBuf {
     ran
 }
 
-/// Each name of a transparent target takes the inputs that have it. A name that none has is refused with
-/// those there are, and so is a target that names some of its inputs only.
+/// Each name of a transparent target selects the inputs that have it. heph refuses a name that no input
+/// has, and lists the names that exist. It also refuses a target that names only some of its inputs.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_plugins_group_is_selected_from_by_name() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -49,7 +49,7 @@ async fn protocol_a_plugins_group_is_selected_from_by_name() {
     let engine = engine(dir.path(), targets);
     for (addr, has) in [("//a:lib", "13"), ("//a:data", "2"), ("//a:all", "123")] {
         let made = made(engine.clone(), addr).await.expect("a build");
-        // In which order a run gets the files of its deps is not said.
+        // The order in which a run gets the files of its deps is not specified.
         let mut got: Vec<char> = made.chars().collect();
         got.sort_unstable();
         assert_eq!(String::from_iter(got), format!("{has}>"), "{addr}");
@@ -70,7 +70,7 @@ async fn protocol_a_plugins_group_is_selected_from_by_name() {
     }
 }
 
-/// Agrees to everything, and keeps what it was asked: a notice's name, and whose files it shows.
+/// Approves everything, and records each notice: its name, and the targets whose files it shows.
 #[derive(Default)]
 struct Agrees(Mutex<Vec<(String, Vec<String>)>>);
 
@@ -90,8 +90,8 @@ impl ApprovalHandler for Agrees {
     }
 }
 
-/// An approval shows the inputs by the names that the plugin's driver gives them, and those without one by
-/// their option. A name that no input has is refused before anybody is asked.
+/// An approval shows the inputs by the names that the plugin's driver gives them. It shows an input without
+/// a name by its option. heph refuses a name that no input has before it asks anybody.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_an_approval_shows_the_named_inputs_of_a_plugin() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -135,8 +135,9 @@ async fn protocol_an_approval_shows_the_named_inputs_of_a_plugin() {
     assert_eq!(asked, [shows("plan", "//a:one"), shows("deps", "//a:two")]);
 }
 
-/// What one of them has built is there for the other, so their keys are the same. The driver has the
-/// names in its hash, which it makes from the def that heph gives back to it.
+/// An engine with the loaded driver gets cache hits on what an engine with the linked driver built, and the
+/// reverse. So their keys are the same. The driver hashes the names, from the def that heph gives back to
+/// it.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_named_dep_keys_as_with_the_driver_linked_in() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -151,7 +152,7 @@ async fn protocol_a_named_dep_keys_as_with_the_driver_linked_in() {
                 ("//a:unnamed", "//a:one"),
             ],
         );
-        // Then heph asks the driver for the def once more.
+        // A transitive value makes heph ask the driver for the def once more.
         let env = Env {
             value: EnvValue::Literal("on".to_owned()),
             hash: true,
@@ -195,7 +196,7 @@ async fn protocol_a_named_dep_keys_as_with_the_driver_linked_in() {
     let (lib, src) = ("lib=//a:one", "src=//a:one");
     assert_eq!(runs(loaded(lib)).await, "named one selects unnamed");
     assert_eq!(runs(linked(lib)).await, "");
-    // And the other way round, with a name that no entry is of yet.
+    // The other way round, with a name that has no cache entry yet.
     assert_eq!(runs(linked(src)).await, "named");
     assert_eq!(runs(loaded(src)).await, "");
 }

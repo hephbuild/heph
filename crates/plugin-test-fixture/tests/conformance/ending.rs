@@ -1,8 +1,8 @@
-//! Calls that end early: heph cancels them, or lets them go.
+//! Calls that end early: heph cancels them, or stops waiting for them.
 //!
-//! No timer of the test decides anything: a call is held at a `gate`, or waits
-//! for its cancellation, and the journal says so before heph acts. Only where a
-//! cancellation never arrives does the plugin stop waiting for it by itself.
+//! No result depends on a timer in the test. A call waits at a `gate` or for its
+//! cancellation, and the journal says so before heph acts. The plugin stops
+//! waiting by itself only where a cancellation never arrives.
 
 use crate::driver::{def, of, with};
 use crate::harness::{PATIENCE, Scenario};
@@ -26,8 +26,8 @@ use serde_json::{Value as Json, json};
 use std::cell::Cell;
 use std::sync::Arc;
 
-/// Every call that takes a cancellation token. The next component's calls go
-/// here, and into the lists of the scenarios below.
+/// Every call that takes a cancellation token. Add the calls of a new component
+/// here and to the lists of the scenarios below.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
     Get,
@@ -44,12 +44,12 @@ enum Op {
 /// The calls whose cancellation reaches the plugin.
 const TOLD: [Op; 5] = [Op::Get, Op::Probe, Op::Parse, Op::ApplyTransitive, Op::Run];
 
-/// The calls heph lets go of as soon as it cancels them: the plugin hears of
-/// that, and heph does not wait for what it says.
+/// The calls that heph stops waiting for as soon as it cancels them. The plugin
+/// is told of the cancellation, and heph does not wait for its answer.
 const LET_GO: [Op; 2] = [Op::Prepare, Op::RouteToClient];
 
 /// Makes call `op` about `//{what}:t` or package `{what}`, as part of request
-/// `id`, and records what heph ends up with.
+/// `id`, and records what heph gets.
 async fn call(
     s: &Scenario,
     loaded: &Loaded,
@@ -67,7 +67,7 @@ async fn call(
     Ok(())
 }
 
-/// The calls that are one question and one answer.
+/// Makes one of the calls that have one question and one answer.
 async fn ask(
     loaded: &Loaded,
     op: Op,
@@ -159,8 +159,8 @@ async fn ask(
     })
 }
 
-/// The script in which every call plays `steps`, by what it is about, each
-/// where `op`'s are found.
+/// The script for every call: `steps(op)` goes where the fixture looks for the
+/// steps of `op`, and has them by what the call is about.
 fn script(steps: impl Fn(Op) -> Json) -> Json {
     json!({
         "provider": {
@@ -187,7 +187,7 @@ fn key(op: Op, what: &str) -> String {
     }
 }
 
-/// An answer to `op` as good as any.
+/// A valid answer to `op`. No scenario depends on which one it is.
 fn answer(op: Op, what: &str) -> Json {
     let addr = format!("//{what}:t");
     let reply = match op {
@@ -204,7 +204,7 @@ fn answer(op: Op, what: &str) -> Json {
     json!({"reply": reply})
 }
 
-/// What a plugin does that heeds its token.
+/// The steps of a plugin that stops when its token is cancelled.
 fn heeds() -> Json {
     json!([{"await_cancel": null}, stops()])
 }
@@ -222,10 +222,10 @@ fn not_told() -> Json {
 #[derive(Clone, Copy, Debug)]
 enum When {
     Before,
-    /// On another thread, this many turns after the call began: before the
-    /// plugin has it, while it is on its way, or after.
+    /// In another task, which first yields this many times. The cancellation can
+    /// come before the call reaches the plugin, on its way there, or after.
     During(u32),
-    /// Once the plugin waits for it.
+    /// Once the plugin waits for the cancellation.
     Waiting,
 }
 
@@ -254,13 +254,14 @@ pub fn stop(token: &StdCancellationToken, timed_out: bool) {
     }
 }
 
-/// Whenever heph cancels a call, the plugin hears of it, and what heph then has
-/// is the plugin's answer. Whether the time was up is what a run alone is told.
+/// Whenever heph cancels a call, the plugin is told, and also whether the
+/// cancellation is a timeout. What heph then gets is the plugin's answer.
 pub async fn cancel(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("cancel")?;
     let steps = script(|op| json!({key(op, "waits"): heeds()}));
     let loaded = s.load(link, &steps, json!({}))?;
-    // A run that heph cancels while it lists its inputs doesn't start: nobody wants it.
+    // A run that heph cancels while heph still lists its inputs never starts, so
+    // the plugin receives nothing.
     s.uncrossed = Some(vec![
         json!({"of": "//waits:t wrote", "ok": []}),
         json!({"of": "//waits:t", "err": {"frames": ["cancelled"], "cancelled": true}}),
@@ -270,7 +271,7 @@ pub async fn cancel(link: &dyn Link) -> anyhow::Result<()> {
         for timed_out in [false, true] {
             s.got("heph stops it", Ok(json!({"timed_out": timed_out})));
             s.rounds(&WHENS, async |s, when| {
-                // A request once cancelled stays so.
+                // A cancelled request stays cancelled, so each round needs a new one.
                 let id = format!("r{}", requests.replace(requests.get() + 1));
                 let (token, from) = (StdCancellationToken::new(), s.here()?);
                 let call = call(s, &loaded, op, "waits", (&id, &token));
@@ -311,8 +312,8 @@ pub async fn cancel(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// What a plugin does after it was told is up to it: it answers, or fails for
-/// a reason of its own, and heph has that. A list is never told.
+/// A plugin that is told of a cancellation can still answer, or fail for another
+/// reason, and heph gets that result. A list is never told of a cancellation.
 pub async fn cancel_answered(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("cancel_answered")?;
     let steps = script(|op| {
@@ -363,8 +364,8 @@ pub async fn cancel_answered(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// A cancelled run in a terminal: what heph still hears of the program, and
-/// that its side is closed.
+/// A cancelled run in a terminal: what heph still receives from the program, and
+/// that heph's side of the terminal is closed.
 pub async fn cancel_terminal(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("cancel_terminal")?;
     let told = json!({"await_cancel": null});
@@ -408,14 +409,14 @@ pub async fn cancel_terminal(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// How far a cancellation reaches: beside the call that is cancelled, to the
-/// others of its request, at once and later.
+/// Whether the cancellation of one call reaches the other calls of its request:
+/// those that run at the same time, and later ones.
 pub async fn cancel_scope(link: &dyn Link) -> anyhow::Result<()> {
     let s = Scenario::new("cancel_scope")?;
-    // Two `get`s end at once below: their failures go unsaid, or their order in
-    // the journal would be a race.
+    // Two `get`s below can end at the same time. Their failures are not written
+    // to the journal, because the order of the lines would be a race.
     let stops = json!({"frames": ["stopped"], "typed": {"cancelled": null}});
-    // The sibling is never told.
+    // The sibling is never told of the cancellation, so its wait needs a limit.
     let heeds = || json!([{"await_cancel": {"within_ms": 5000}}, {"error_unsaid": stops}]);
     let steps = script(|op| {
         json!({
@@ -448,8 +449,8 @@ pub async fn cancel_scope(link: &dyn Link) -> anyhow::Result<()> {
         call(&s, &loaded, op, "later", ("runs", &live)).await?;
     }
 
-    // Two other calls of one request, and heph cancels only the first. Both
-    // are `get`s: whichever hears of it first, the journal says the same.
+    // Two calls of another request, and heph cancels only the first. Both are
+    // `get`s, so the journal does not depend on which one is told first.
     let (token, from) = (StdCancellationToken::new(), s.here()?);
     let first = ask(
         &loaded,
@@ -490,8 +491,8 @@ pub async fn cancel_scope(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// heph stops waiting for a call without a cancellation: which calls end with
-/// that, and which go on unheard.
+/// heph stops waiting for a call without cancelling it. This shows which calls
+/// end then, and which go on with nobody waiting for them.
 pub async fn let_go(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("let_go")?;
     let ends = [
@@ -511,7 +512,8 @@ pub async fn let_go(link: &dyn Link) -> anyhow::Result<()> {
             "//p:in_terminal": runs(json!([{"gate": "in_terminal"}, {"signal": null},
                                            {"continue": null}])),
         }),
-        // heph has let go of it by the time it looks at its token, and still it is not told.
+        // When the call looks at its token, heph has already stopped waiting for
+        // it. The token is not cancelled even so.
         _ => json!({
             key(op, "waits"): [{"await_cancel": {"held_ms": 50}}, stops()],
             key(op, "after"): [answer(op, "after")],
@@ -545,10 +547,10 @@ pub async fn let_go(link: &dyn Link) -> anyhow::Result<()> {
     until(crate::functions::call(&*f.func), s.says(GATE, from)).await?;
     s.says(DROPPED, from).await?;
 
-    // A run goes on: heph is in the middle of writing its output, and drops
-    // what it was writing to. The run waits until heph has written it, so there
-    // is room here: `a_run_ends_whose_output_heph_never_takes` in plugin-runtime is
-    // that drop.
+    // A run goes on after heph drops it. The run waits until heph has written its
+    // output, so the pipe has room for all of it. The case in which heph drops a
+    // run while it writes the output is the test
+    // `a_run_ends_whose_output_heph_never_takes` in plugin-runtime.
     let room = 64;
     let d = of(&loaded, "d")?;
     let id = "r".to_owned();
@@ -562,7 +564,8 @@ pub async fn let_go(link: &dyn Link) -> anyhow::Result<()> {
     until(d.run(req, &live), s.says(GATE, from)).await?;
     s.says(DROPPED, from).await?;
 
-    // In a terminal it goes on too, and heph's side is closed at once.
+    // A run in a terminal goes on too, and heph's side of the terminal is closed
+    // at once.
     let (caller, stdio) = Caller::pty(&mut s, raw)?;
     let (from, target) = (
         s.here()?,
@@ -578,7 +581,7 @@ pub async fn let_go(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// The same call, made again.
+/// Makes call `op` again, to show that the plugin still answers it.
 async fn call_after(
     s: &Scenario,
     loaded: &Loaded,
@@ -588,7 +591,8 @@ async fn call_after(
     call(s, loaded, op, "after", ("r", live)).await
 }
 
-/// Waits for `call` until `here`, and drops it there.
+/// Drives `call` until `here` is ready, then drops it. Fails if `call` ends
+/// first.
 pub async fn until<T>(
     call: impl Future<Output = anyhow::Result<T>>,
     here: impl Future<Output = anyhow::Result<()>>,
@@ -603,8 +607,8 @@ pub async fn until<T>(
     }
 }
 
-/// A run that panics is a run that failed: what was written before is heph's,
-/// its terminal is closed, and the plugin goes on working.
+/// A run that panics is a failed run. heph gets the output from before the
+/// panic, the terminal is closed, and the plugin goes on working.
 pub async fn run_panics(link: &dyn Link) -> anyhow::Result<()> {
     let mut s = Scenario::new("run_panics")?;
     let panics = json!({"panic": "the script says so"});
@@ -630,7 +634,7 @@ pub async fn run_panics(link: &dyn Link) -> anyhow::Result<()> {
     s.check(loaded).await
 }
 
-/// Three runs of driver `d` that panic, each before one that works.
+/// Three runs of driver `d` that panic, each followed by a run that works.
 async fn captured_panics(
     s: &Scenario,
     d: &dyn ManagedDriver,

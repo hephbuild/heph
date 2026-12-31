@@ -1,4 +1,4 @@
-//! All files of a `local` asset, held to what a stored one would allow.
+//! Lists all files of a `local` asset, under the same rules as a stored asset.
 
 use crate::assets::{HostAssetFile, HostAssetTree};
 use anyhow::Context as _;
@@ -6,9 +6,9 @@ use hplugin_store::{NodeKind, check_tree};
 use std::path::Path;
 
 /// Every regular file under `root` (or `root` itself, for a file asset),
-/// sorted by relpath bytes, with its exec bit. The whole listing is held to
-/// the tree rules: no symlink or special file, UTF-8 names, no two paths one
-/// after normalization and case folding.
+/// sorted by relpath bytes, with its exec bit. The whole listing must follow
+/// the tree rules: no symlink or special file, UTF-8 names, and no two paths
+/// that become equal after normalization and case folding.
 pub fn walk_local(plugin: &str, name: &str, root: &Path) -> anyhow::Result<HostAssetTree> {
     use std::os::unix::fs::PermissionsExt as _;
     let meta = std::fs::symlink_metadata(root)
@@ -105,9 +105,9 @@ fn local_refusal(
 mod tests {
     use super::*;
 
-    /// A `local` directory walk: files sorted by bytes, exec bits read, the
-    /// tree rules held over the whole listing, and a file asset a one-file
-    /// tree named by the asset.
+    /// A walk of a `local` directory sorts the files by bytes, reads their exec
+    /// bits and applies the tree rules to the whole listing. A file asset gives
+    /// a tree of one file, named by the asset.
     #[test]
     fn local_walk() {
         use std::os::unix::fs::PermissionsExt as _;

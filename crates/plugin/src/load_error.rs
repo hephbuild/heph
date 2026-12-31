@@ -1,10 +1,10 @@
-//! Where a plugin that does not load is broken, typed for whoever shows it in
-//! place (an editor integration): the file and the range in it when the host
-//! knows them ([`PluginFileError`]), and the config entry of every plugin that
-//! failed ([`PluginsNotLoaded`]).
+//! Typed places of a plugin load failure, for code that shows the error in
+//! place (an editor integration). [`PluginFileError`] has the file and the range
+//! in it, when the host knows them. [`PluginsNotLoaded`] has the config entry of
+//! every plugin that failed.
 //!
-//! Both ride an error as a context with no text of its own: what the error
-//! says is the same with and without them.
+//! Both are attached to an error as a context with no text of its own: the
+//! error's message is the same with and without them.
 
 use hcore::hmemoizer;
 use std::path::PathBuf;
@@ -12,8 +12,8 @@ use std::path::PathBuf;
 /// The error is in one of the plugin's own files. The host that reads the
 /// file marks its error with it ([`Self::mark`]).
 ///
-/// `file` is a path on this machine, for an editor to open and nothing else:
-/// it is in no message and no hash.
+/// `file` is a path on this machine, only for an editor to open: it is in no
+/// message and no hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginFileError {
     pub plugin: String,
@@ -27,12 +27,14 @@ pub struct PluginFileError {
 }
 
 impl PluginFileError {
-    /// `e`, which reads as before and is found to be this one by type.
+    /// Attaches this to `e`. The message of `e` stays the same, and
+    /// [`Self::all`] finds this in it by type.
     pub fn mark(self, e: anyhow::Error) -> anyhow::Error {
         hmemoizer::nest(e.context(self))
     }
 
-    /// Every one that `e` carries, one per plugin that failed with a place.
+    /// Every one that `e` carries: one per plugin whose failure has a known
+    /// place.
     pub fn all(e: &anyhow::Error) -> Vec<&PluginFileError> {
         let mut found = Vec::new();
         let _end = hmemoizer::walk::<std::convert::Infallible>(e, &mut |f| {
@@ -56,8 +58,8 @@ impl std::error::Error for PluginFileError {}
 pub struct NotLoadedEntry {
     /// The entry, as the config writes it.
     pub entry: hconfig::PluginIdentifier,
-    /// Why, on its own; it names the plugin, or its manifest when that was
-    /// not read.
+    /// Why it did not load, complete without other text. It names the plugin,
+    /// or its manifest when the manifest was not read.
     pub message: String,
     /// Whether the error has a place in one of the plugin's files, and so
     /// carries a [`PluginFileError`] too.
@@ -68,14 +70,15 @@ pub struct NotLoadedEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginsNotLoaded {
     pub entries: Vec<NotLoadedEntry>,
-    /// The files and directories whose change can mend the load: what an
-    /// engine that did load names as
+    /// The files and directories whose change can fix the load. An engine that
+    /// did load reports the same as
     /// [`local_plugin_paths`](crate::lsp::LspEngine::local_plugin_paths).
     pub local_paths: Vec<PathBuf>,
 }
 
 impl PluginsNotLoaded {
-    /// `e`, which reads as before and is found to be this one by type.
+    /// Attaches this to `e`. The message of `e` stays the same, and
+    /// [`Self::of`] finds this in it by type.
     pub fn mark(self, e: anyhow::Error) -> anyhow::Error {
         hmemoizer::nest(e.context(self))
     }
@@ -108,8 +111,8 @@ mod tests {
         }
     }
 
-    /// A marked error reads as it did, and each plugin's place is found under
-    /// the contexts and aggregates a load puts over it.
+    /// A mark does not change the error's message, and each plugin's place is
+    /// found under the contexts and aggregates that a load adds.
     #[test]
     fn marks_add_no_text_and_are_all_found() {
         let one = |p: &str| {

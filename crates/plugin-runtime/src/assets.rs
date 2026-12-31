@@ -115,7 +115,8 @@ mod protocol {
     mod tests {
         use super::*;
 
-        /// The kind is what heph's reader says: a directory whose one file has the asset's name stays one.
+        /// The kind is what heph's reader says. A directory whose one file has the asset's name stays
+        /// a directory.
         #[test]
         fn heph_says_whether_an_asset_is_a_file() {
             let read = |is_file, files: &[(&str, &str)]| {
@@ -153,7 +154,8 @@ mod protocol {
             };
             let one = directory(&[("tool", Some([7; 32]))]);
             assert_eq!(read(false, &[("tool", &sum)]), Ok(one));
-            // By the bytes of the paths, and one of the user's own has no checksum.
+            // The files are sorted by the bytes of their paths. A file of the user's own has no
+            // checksum.
             let sorted = directory(&[("a-b", None), ("a/b", Some([7; 32]))]);
             assert_eq!(read(false, &[("a/b", &sum), ("a-b", "")]), Ok(sorted));
 
@@ -177,8 +179,8 @@ pub struct HostAssetTree {
     /// A directory for an archive or a `local` tree; the file itself for a
     /// file asset.
     pub root: std::path::PathBuf,
-    /// Whether it is a file asset. The files don't tell: a directory can have
-    /// one file of the asset's name.
+    /// Whether it is a file asset. `files` cannot tell this: a directory can
+    /// also hold one file with the asset's name.
     pub is_file: bool,
     /// Every regular file, sorted by relpath bytes; a file asset's one file
     /// is named by the asset's name.
