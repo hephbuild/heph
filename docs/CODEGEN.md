@@ -265,7 +265,11 @@ tree when one of these holds:
   pattern, even if no file matches it yet. Listing
   `//@heph/introspect:outputs` does this for every `in_place` output.
 - It matches a source file that a `glob()` or `file()` input gives the target,
-  however that input is written.
+  however that input is written, also through a `group` or a `relocate`.
+
+A file that a `relocate` gives the path it has in the tree is still that source
+file, and is written back. One that it gives another path counts as built: in
+the tree, it would be a second copy.
 
 An `in_place` output that the target does not read may copy a built file into
 the tree.

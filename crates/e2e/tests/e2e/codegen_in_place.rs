@@ -1166,7 +1166,7 @@ target(
 
 // ---------------------------------------------------------------------------
 // A file another target built never becomes a source: an `in_place` output that
-// the target also reads from the tree is refused when it collected one (D13).
+// the target also reads from the tree is refused when it collected one.
 // ---------------------------------------------------------------------------
 
 /// `//p:gen` builds `p/data/built.txt` with the codegen attribute `mode`, and
@@ -1246,6 +1246,53 @@ async fn in_place_refuses_a_file_another_target_built() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A source file that a `relocate` hands on at its own path is still the tree's:
+/// it is updated, and makes the output one that the target reads from the tree.
+/// One that it moved is not: the moved file would clash with it on the next run.
+#[tokio::test]
+async fn in_place_updates_a_source_relocated_to_its_own_path() -> anyhow::Result<()> {
+    let run = async |deps: &str| {
+        let ws = built_file_workspace("", &format!("deps = [{deps}],"), "true");
+        let build = std::fs::read_to_string(ws.dir.path().join("p/BUILD"))?;
+        ws.write_build_file(
+            "p",
+            &format!(
+                r#"{build}
+target(name = "kept", driver = "relocate", dep = glob("data/*.txt"), include = "p/data/s*")
+target(name = "again", driver = "relocate", dep = ":kept", exclude = "**/none")
+target(name = "in_group", driver = "group", deps = [":again"])
+target(name = "moved", driver = "relocate", dep = file("conf.txt"), rename = "p/data/conf.txt")
+"#
+            ),
+        );
+        ws.write_file("p/data/other.txt", "other");
+        ws.write_file("p/conf.txt", "conf");
+        let ran = ws.run("//p:upper").await.map(drop);
+        anyhow::Ok((ws, ran.map_err(|e| format!("{e:#}"))))
+    };
+
+    for relocated in [":kept", ":again", ":in_group"] {
+        let (ws, ran) = run(&format!(r#""{relocated}", file("data/other.txt")"#)).await?;
+        assert_eq!(ran, Ok(()), "{relocated}");
+        assert_eq!(read(&ws, "p/data/src.txt"), "HELLO", "{relocated}");
+        assert_eq!(read(&ws, "p/data/other.txt"), "OTHER", "{relocated}");
+    }
+
+    for (deps, refused) in [
+        (r#"":kept", ":gen""#, "p/data/built.txt is built by //p:gen"),
+        (
+            r#"":moved", file("data/src.txt")"#,
+            "p/data/conf.txt is built by //p:moved",
+        ),
+    ] {
+        let (ws, ran) = run(deps).await?;
+        let msg = ran.expect_err(deps);
+        assert!(msg.contains(refused), "{deps}: {msg}");
+        assert_eq!(read(&ws, "p/data/src.txt"), "hello", "{deps}");
+    }
+    Ok(())
+}
+
 /// The check holds for what a failed run leaves too: the target fails as its
 /// tool did, nothing is written, and the record says which file and whose.
 #[tokio::test]
@@ -1322,6 +1369,51 @@ async fn frozen_leaves_a_copy_targets_file_to_it_without_an_index() -> anyhow::R
         ..ResultOptions::default()
     };
     run_with(&ws.engine, "//p:upper", &opts).await
+}
+
+/// The gqlgen case. A target reads hand-edited resolvers through a glob, updates
+/// them, and adds one for each new schema: the new file comes from no input, and
+/// is written because it matches the output glob. A built file in the sandbox,
+/// which the output does not match, changes nothing. On the next run the new
+/// file is a source like any other, and an edit to it is kept.
+#[tokio::test]
+async fn in_place_writes_a_file_the_target_created() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"
+target(name = "generated", driver = "bash", run = "printf gen > $OUT", out = "generated.go")
+
+target(
+    name = "resolvers",
+    driver = "bash",
+    deps = [":generated", glob("*.graphqls"), glob("*.resolvers.go")],
+    out = "*.resolvers.go",
+    codegen = "in_place",
+    run = """
+test -e generated.go
+for s in *.graphqls; do
+  f="${s%.graphqls}.resolvers.go"
+  test -e "$f" || printf 'stub\n' > "$f"
+  grep -q '^// checked$' "$f" || printf '// checked\n' >> "$f"
+done
+""",
+)
+"#,
+    );
+    ws.write_file("p/user.graphqls", "type User");
+    ws.write_file("p/user.resolvers.go", "by hand\n");
+    ws.write_file("p/todo.graphqls", "type Todo");
+
+    ws.run("//p:resolvers").await?;
+    assert_eq!(read(&ws, "p/user.resolvers.go"), "by hand\n// checked\n");
+    assert_eq!(read(&ws, "p/todo.resolvers.go"), "stub\n// checked\n");
+    assert!(!ws.dir.path().join("p/generated.go").exists());
+
+    ws.write_file("p/todo.resolvers.go", "edited\n");
+    ws.run("//p:resolvers").await?;
+    assert_eq!(read(&ws, "p/todo.resolvers.go"), "edited\n// checked\n");
+    Ok(())
 }
 
 /// What an input's filter leaves out is not in the sandbox, so it is not what

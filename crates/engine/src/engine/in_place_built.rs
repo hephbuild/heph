@@ -11,6 +11,10 @@
 //! `in_place` output may bring a built file into the tree: some targets exist
 //! to do that.
 //!
+//! A source file that a target hands on at its own path, as a `relocate` that
+//! only leaves other files out, is no built file: it is the tree's
+//! ([`StagedInput::tree_files`]). One that it moved is a built file.
+//!
 //! A path that its builder declares as a `copy` output is not refused: it is
 //! left to its owner. The builder's def says so, never the codegen index: that
 //! is local to a checkout while the result is not, so one run would pass on one
@@ -30,12 +34,12 @@ use crate::engine::local_cache::ManifestArtifactType;
 use crate::engine::request_state::RequestState;
 use crate::engine::result::{OutputPaths, ResultArtifact, codegen_rel, has_in_place_output};
 use anyhow::Context as _;
-use hcore::hartifactcontent::{Content, PathFilter};
+use hcore::hartifactcontent::{Content, Origin, PathFilter};
 use hmodel::htaddr::Addr;
 use hplugin::driver::input_facts::UNPACK_ROOT_ANNOTATION;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// How many other builders a refusal names.
@@ -75,7 +79,7 @@ struct StagedInput {
 
 impl StagedInput {
     /// The root-relative path of each file it stages.
-    fn files(&self, root: &std::path::Path) -> anyhow::Result<Vec<Vec<u8>>> {
+    fn files(&self, root: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
         let filter = PathFilter::new(&self.filters);
         self.content
             .entry_paths()
@@ -84,6 +88,38 @@ impl StagedInput {
             .filter(|path| filter.matches(path))
             .map(|path| codegen_rel(root, path))
             .collect()
+    }
+
+    /// Those of [`files`](Self::files) that are read from the tree, at the very
+    /// path where they are staged.
+    fn tree_files(&self, root: &Path) -> anyhow::Result<FxHashSet<Vec<u8>>> {
+        let Some(origin) = self.content.origin() else {
+            return Ok(FxHashSet::default());
+        };
+        let in_tree = files_read(&origin)
+            .into_iter()
+            .filter(|(at, file)| root.join(at) == *file)
+            .map(|(at, _)| codegen_rel(root, at))
+            .collect::<anyhow::Result<FxHashSet<_>>>()?;
+        let mut files = self.files(root)?;
+        files.retain(|rel| in_tree.contains(rel));
+        Ok(files.into_iter().collect())
+    }
+}
+
+/// Each file that a content reads in place, never from a cache: the path it
+/// presents the file at, then the file.
+fn files_read(origin: &Origin) -> Vec<(&Path, &Path)> {
+    match origin {
+        Origin::Cache { .. } => Vec::new(),
+        Origin::File { path, out_path, .. } => vec![(Path::new(out_path), path)],
+        Origin::View { source, paths } => {
+            let source: FxHashMap<&Path, &Path> = files_read(source).into_iter().collect();
+            paths
+                .iter()
+                .filter_map(|(from, at)| Some((at.as_path(), *source.get(from.as_path())?)))
+                .collect()
+        }
     }
 }
 
@@ -189,11 +225,14 @@ impl BuiltInputs {
             return Ok(found);
         }
         for input in &self.built {
-            for rel in input.files(&self.root)? {
-                if collected.contains(&rel) {
-                    found.push((rel, &input.source));
-                }
+            let mut files = input.files(&self.root)?;
+            files.retain(|rel| collected.contains(rel));
+            if files.is_empty() {
+                continue;
             }
+            let own = input.tree_files(&self.root)?;
+            files.retain(|rel| !own.contains(rel));
+            found.extend(files.into_iter().map(|rel| (rel, &input.source)));
         }
         if found.is_empty() {
             return Ok(found);
@@ -222,6 +261,9 @@ impl BuiltInputs {
         for input in &self.from_tree {
             files.extend(input.files(&self.root)?);
         }
+        for input in &self.built {
+            files.extend(input.tree_files(&self.root)?);
+        }
         let mut read = OutputPaths::default();
         for (group, path) in self.in_place_paths() {
             if Self::is_read(&path.content, &declared, &files)? {
@@ -233,8 +275,8 @@ impl BuiltInputs {
 
     /// Whether the target reads the output path `content` from the tree: one of
     /// its inputs, `declared`, is that very path, even if no file is there yet,
-    /// or one of the source `files` it is given matches it, whichever glob or
-    /// file input brought that.
+    /// or one of the source `files` it is given matches it, whichever input
+    /// brought that.
     fn is_read(
         content: &path::Content,
         declared: &FxHashSet<&Addr>,
