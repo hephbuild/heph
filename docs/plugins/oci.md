@@ -1,18 +1,26 @@
 # The `oci` plugin
 
-The `oci` plugin builds, pulls and pushes container images. For credentials it
-provides the `oci.docker` presenter (the Docker credential helper protocol,
-through a generated `DOCKER_CONFIG`) and the BUILD function `heph.oci.docker`,
-and its registry drivers (`oci.pull`, `oci.push`, `oci.exists`, `oci.tag`) read
-that presentation to authenticate. The credential model is in
+The `oci` plugin builds, pulls and pushes container images. For credentials, it
+provides:
+
+- the `oci.docker` presenter, which uses the Docker credential helper protocol
+  through a generated `DOCKER_CONFIG`
+- the BUILD function `heph.oci.docker`
+
+Its registry drivers (`oci.pull`, `oci.push`, `oci.exists`, `oci.tag`) read that
+presentation to authenticate. The credential model is in
 [docs/CREDENTIALS.md](../CREDENTIALS.md).
 
 ## Setup
 
-The plugin ships as the `plugin-oci` cdylib, which carries `oci.docker`
-beside its drivers. A workspace that uses its drivers, calls
-`heph.oci.docker`, or presents through a `helper` naming `"oci.docker"`, adds
-its manifest to `plugins:` in `.hephconfig`:
+The plugin ships as the `plugin-oci` cdylib, which holds `oci.docker` and the
+drivers. A workspace needs it if it does one of these:
+
+- it uses the plugin's drivers
+- it calls `heph.oci.docker`
+- it presents through a `helper` that names `"oci.docker"`
+
+Such a workspace adds the plugin's manifest to `plugins:` in `.hephconfig`:
 
 ```yaml
 plugins:
@@ -20,17 +28,17 @@ plugins:
     checksum: sha256:…   # pins the manifest; the manifest pins the cdylib
 ```
 
-It is not built into heph. `<version>` is a heph release, and the
-`checksum` is the content of the `plugin-oci.json.sha256` asset that
-release publishes beside the manifest. A local build is named with `path:` to
-its manifest instead of `url:`.
+The plugin is not built into heph. `<version>` is a heph release. The `checksum`
+is the content of the `plugin-oci.json.sha256` asset, which that release
+publishes beside the manifest. For a local build, write `path:` to its manifest
+instead of `url:`.
 
-`heph tool plugin list` lists it once it loads, with `heph.oci.docker`, and
+`heph tool plugin list` lists the plugin once it loads, with `heph.oci.docker`.
 `heph inspect functions` prints the function's documentation.
 
-Without it, a consumer of a credential presenting through `oci.docker` is
-refused before anything is acquired, naming the plugin (see
-[What to list in `plugins:`](../CREDENTIALS.md#what-to-list-in-plugins)):
+Without the plugin, heph refuses a consumer of a credential that presents
+through `oci.docker`, before anything is acquired. The error names the plugin
+(see [What to list in `plugins:`](../CREDENTIALS.md#what-to-list-in-plugins)):
 
 ```
 credential //auth:ghcr presents through `oci.docker`, the `oci` plugin's presenter, and this
@@ -39,9 +47,9 @@ manifest) to `plugins:` in `.hephconfig`
 ```
 
 The registry drivers need no tool. A target that runs a registry CLI itself
-declares it as a tool target, never takes it from the host. The builtin `nix`
-driver gives the same pinned CLI on all three platforms (it needs `nix` on the
-host):
+must declare it as a tool target, because it never gets the CLI from the host.
+The builtin `nix` driver gives the same pinned CLI on all three platforms (it
+needs `nix` on the host):
 
 ```python
 # //tools/BUILD
@@ -57,85 +65,100 @@ target(name = "podman", driver = "nix", nixpkgs = NIXPKGS,
        packages = ["pkgs.podman"],        programs = ["podman"])
 ```
 
-A consumer names one in `tools` (`tools = ["//tools:crane"]`). The CLI already
-on heph's `PATH` (a devenv shell, Homebrew) is `//@heph/bin:<name>`, heph's
-host-binary target, with nothing pinned. crane and skopeo talk to the registry
-directly; `docker` and `podman` push and pull through a daemon or a local
-store, which the target reaches as described under
-[Recipes](#the-docker-cli-crane-skopeo-and-podman).
+A consumer names one in `tools` (`tools = ["//tools:crane"]`). For the CLI
+already on heph's `PATH` (a devenv shell, Homebrew), write `//@heph/bin:<name>`,
+which is heph's target for a program of the host. Nothing is pinned then.
+
+crane and skopeo connect to the registry directly. `docker` and `podman` push and
+pull through a daemon or a local store.
+[Recipes](#the-docker-cli-crane-skopeo-and-podman) says how the target reaches
+it.
 
 ## What the target sees
 
-| Presentation | Environment | Files (gone with the sandbox) | `PATH` |
+| Presentation | Environment | Files (deleted with the sandbox) | `PATH` |
 |---|---|---|---|
-| `heph.oci.docker([...])` | `DOCKER_CONFIG`, a generated directory | `config.json` in it: `{"credHelpers": {"<registry>": "heph-<id>", …}}`, one entry per listed registry, spelled as listed | the directory holding each credential's `docker-credential-heph-<id>` shim, right after the target's own tools |
+| `heph.oci.docker([...])` | `DOCKER_CONFIG`, a generated directory | `config.json` in it: `{"credHelpers": {"<registry>": "heph-<id>", …}}`. It has one entry per listed registry, spelled as in the list | the directory that holds each credential's `docker-credential-heph-<id>` shim, right after the target's own tools |
 
 `<id>` is 12 hex digits derived from the credential's address, so each
-credential has its own helper. Nothing secret is on disk. `config.json` names a
-helper and no password: each time a client needs a registry's password it runs
-`docker-credential-heph-<id> get`, which asks the running heph, and heph answers
-from that credential's chain (re-acquiring it if it has expired).
+credential has its own helper.
+
+Nothing secret is on disk. `config.json` names a helper and no password. Each
+time a client needs a registry's password, it runs
+`docker-credential-heph-<id> get`, which asks the running heph. heph answers from
+that credential's chain, and acquires the material again if it expired.
 `cat "$DOCKER_CONFIG/config.json"` inside the target shows the registries it
-covers and which helper answers each.
+covers, and which helper answers for each.
 
 <!-- tested: crates/e2e/tests/credential.rs::the_docker_helper_writes_a_shim_and_puts_it_on_path; nothing on disk, crates/bin-e2e/tests/auth_helper.rs::helper_material_never_touches_disk -->
 
 A target that names several `heph.oci.docker` credentials gets **one**
-`DOCKER_CONFIG`: Docker reads a single config, so heph merges every credential's
-registries into its `credHelpers`, each pointing at its own credential's shim.
-One registry listed by two of the target's credentials is refused, naming both
-credentials and the registry: Docker asks one helper per registry, and which
-identity should answer is not heph's to guess.
+`DOCKER_CONFIG`, because Docker reads a single config. heph merges every
+credential's registries into its `credHelpers`. Each registry names the shim of
+its own credential.
+
+heph refuses two credentials of one target that list the same registry. The error
+names both credentials and the registry. Docker asks one helper per registry, and
+heph does not guess which identity must answer.
 
 <!-- tested: crates/e2e/tests/credential.rs::two_docker_credentials_for_two_registries_share_one_config, crates/e2e/tests/credential.rs::two_docker_credentials_for_one_registry_are_refused -->
 
-`DOCKER_CONFIG` replaces `~/.docker` for the whole run, so the host's
-`auths`, `credsStore`, `currentContext` and CLI plugins are not there: a
-`docker login` on the host changes nothing, and the docker CLI talks to
-`DOCKER_HOST` or the default socket rather than to the host's current context.
+`DOCKER_CONFIG` replaces `~/.docker` for the whole run. So the host's `auths`,
+`credsStore`, `currentContext` and CLI plugins are not there. A `docker login` on
+the host changes nothing. The docker CLI uses `DOCKER_HOST` or the default
+socket, and not the host's current context.
 
 ## Credentials
 
 ### `heph.oci.docker` and the `oci.docker` presenter
 
-**`heph.oci.docker(registries, username = None)`** is a presentation: it
-presents the credential to every Docker-helper client (the docker CLI, and
-this plugin's registry drivers) for the registries listed.
+**`heph.oci.docker(registries, username = None)`** is a presentation. It presents
+the credential, for the listed registries, to every client that uses Docker
+credential helpers: the docker CLI, and this plugin's registry drivers.
 
 | Presenter | How it is presented | Wire shape |
 |---|---|---|
-| `oci.docker` | a generated `DOCKER_CONFIG` directory pointing per-registry at the credential's `docker-credential-heph-<id>` shim, merged across the target's `oci.docker` credentials | the bare registry URL on stdin; `{"ServerURL","Username","Secret"}` on stdout, `Username` = the material's own, else `username` |
+| `oci.docker` | a generated `DOCKER_CONFIG` directory, merged across the target's `oci.docker` credentials. For each registry, it names the credential's `docker-credential-heph-<id>` shim | the bare registry URL on stdin; `{"ServerURL","Username","Secret"}` on stdout. `Username` is the material's own, else `username` |
 
-`username` is the name a token-only credential is answered under. A registry
-takes a bearer token as the password of basic auth, under a username of its
-own convention, which no token source knows: `oauth2accesstoken` for
-Artifact Registry, `AWS` for ECR, any name for ghcr.io (`x-access-token`).
-The material's own `username` wins, since it is the identity's; `username`
-stands in for one the material lacks. **Without `username`, the presentation
-accepts only `basic` material** (a `username` and a password or token), so a
-token-only (`bearer`) source is refused at parse by the kind check, and the
-refusal ends with what to set. A source whose yield is known only at acquire
-is refused there, before anything is presented. The docker CLI's `<token>`
-marker (an OAuth refresh token to exchange) is never answered implicitly; ask
-for it with `username = "<token>"`.
+`username` is the name that the helper answers with for a credential that has
+only a token. A registry takes a bearer token as the password of basic auth. The
+username is a convention of the registry, and no token source knows it:
 
-`oci.docker` is the only presentation that touches `PATH`, because Docker
-resolves a helper by executable name — its shim directory comes right after
-the target's own tools, so a declared tool of the same name wins. It owns the
-name `docker` in a presentation directory, and claims each registry it lists,
-so two credentials of one target cannot both answer for one registry. Docker's `store` and `erase` reach
-it like any request, and it answers them with nothing and changes nothing,
-since the material is the chain's, not the tool's. Before presenters were
-named, this was the `"docker"` dialect; a helper now names `"oci.docker"`.
+- `oauth2accesstoken` for Artifact Registry
+- `AWS` for ECR
+- any name for ghcr.io (`x-access-token`)
 
-Amazon ECR's password comes from [`heph.aws.ecr_login`](aws.md#hephawsecr_login),
-presented with `heph.oci.docker`.
+The material's own `username` wins, because it belongs to the identity. heph uses
+the `username` argument only when the material has none.
+
+**Without `username`, the presentation accepts only `basic` material** (a
+`username` and a password or token). So the kind check refuses a source that has
+only a token (`bearer`) at parse, and the error ends with what to set. If heph
+learns what a source yields only at acquire, it refuses the source then, before
+anything is presented.
+
+The helper never answers with the docker CLI's `<token>` marker (an OAuth refresh
+token to exchange) unless you ask for it with `username = "<token>"`.
+
+`oci.docker` is the only presentation that changes `PATH`, because Docker finds a
+helper by the name of its executable. Its shim directory comes right after the
+target's own tools, so a declared tool of the same name wins.
+
+The presenter owns the name `docker` in a presentation directory. It also claims
+each registry it lists, so two credentials of one target cannot both answer for
+one registry. Docker also sends it `store` and `erase` requests. It answers them
+with nothing and changes nothing, because the material belongs to the chain, not
+to the tool. A helper names it `"oci.docker"`. Older heph versions called it the
+`"docker"` dialect.
+
+For Amazon ECR, [`heph.aws.ecr_login`](aws.md#hephawsecr_login) yields the
+password. Present it with `heph.oci.docker`.
 
 ### Registry drivers: `oci.pull`, `oci.push`, `oci.exists` and `oci.tag`
 
-These speak the registry protocol in-process rather than spawning a tool, so
-they cannot simply inherit a presented environment. Instead they read the one
-presentation a registry client already understands, the Docker helper:
+These drivers use the registry protocol in heph's own process and start no tool,
+so they inherit no presented environment. Instead, they read the one presentation
+that a registry client already understands, the Docker helper:
 
 ```python
 ghcr = target(
@@ -155,39 +178,46 @@ target(name = "exists", driver = "oci.exists", ref = "${read://app:push}", crede
 target(name = "release", driver = "oci.tag", ref = "${read://app:push}", tags = ["latest"], credentials = [ghcr])
 ```
 
-`oci.exists` and `oci.tag` act on the registry as it is when they run, so
-neither is cached: both run every time they are requested, and `oci.exists` is
-a check, not a cache gate. Each writes `<name>.ref` as the pinned
-`registry/repository@digest`, where `oci.push` writes the `registry/repository:tag`
-it pushed to.
+`oci.exists` and `oci.tag` act on the registry as it is when they run. So heph
+caches neither, and both run every time they are requested. `oci.exists` is a
+check, and does not decide whether another target runs from the cache. Each
+writes `<name>.ref` as the pinned `registry/repository@digest`. `oci.push` writes
+the `registry/repository:tag` it pushed to.
 
 `oci.exists` counts an image as missing only when the registry says it is
-unknown (a 404, `MANIFEST_UNKNOWN` or `NAME_UNKNOWN`), and its error quotes the
-registry's answer. A 401 or a 403 is an error of its own. The token exchange
-runs before any manifest request, so a credential the registry's token endpoint
-refuses is an error that names the registry, not an anonymous request that
-comes back as "missing". A registry that challenges with Basic has no exchange:
-it checks the credential on the manifest request, which then fails with a 401,
-also an error. One case no client can tell apart: a registry that hides private
-repositories behind a 404 answers an identity that may not read the image
-exactly as it answers for an image that is not there.
+unknown (a 404, `MANIFEST_UNKNOWN` or `NAME_UNKNOWN`). Its error quotes the
+registry's answer. A 401 or a 403 is a different error. The details:
 
-`oci.tag` needs push access. It pushes the manifest's own bytes back under each
-tag, so every tag resolves to the digest `ref` did, and a multi-platform list
-is retagged whole. A tag that already exists is moved, silently; one that
-already points at the image is checked with a `HEAD` and not written, so a
-re-run costs the registry reads, not writes. The tags are not moved atomically:
-each is its own request, so a failure partway leaves the earlier ones moved.
-The error names them, and a re-run moves the rest.
+- The token exchange runs before any manifest request. If the registry's token
+  endpoint refuses a credential, the error names the registry. heph does not send
+  an anonymous request, whose answer would be "missing".
+- A registry that challenges with Basic has no exchange. It checks the credential
+  on the manifest request, which then fails with a 401. That is an error too.
+- One case looks the same to every client. A registry can hide private
+  repositories behind a 404. To an identity that may not read the image, it gives
+  the same answer as for an image that is not there.
 
-`oci.push` and `oci.tag` retry a request the registry turns away for now
-(HTTP 429 or an envelope coded `TOOMANYREQUESTS`; 502, 503 or 504) up to six
-times, with jittered waits growing from 0.5s to 8s; a 500 is not retried. A
-retried blob upload starts over. A registry that meters writes tightly (ECR
-allows about 10 manifest writes a second per account and region, and every
-push and tag writes at least one) can still turn a large batch of them away.
-Cap how many run at once with a custom pool, on the push targets and the tag
-targets alike:
+`oci.tag` needs push access. It pushes the manifest's own bytes again under each
+tag. So every tag resolves to the same digest as `ref`, and a multi-platform list
+gets the tag as a whole.
+
+- It moves a tag that already exists, and gives no message.
+- For a tag that already points at the image, it sends a `HEAD` and writes
+  nothing. So another run costs the registry reads, not writes.
+- It does not move the tags atomically. Each tag is its own request, so after a
+  failure the earlier tags stay moved. The error names them, and another run moves
+  the rest.
+
+`oci.push` and `oci.tag` try a request again when the registry refuses it only
+for the moment: HTTP 429, an envelope coded `TOOMANYREQUESTS`, or a 502, 503 or
+504. They send it at most six times in all. The waits between have jitter and
+grow from 0.5s to 8s. They do not try again after a 500. A repeated blob upload
+starts from the beginning.
+
+A registry with a low limit on writes can still refuse part of a large batch. ECR
+allows about 10 manifest writes a second per account and region, and every push
+and tag writes at least one. To limit how many run at once, use a custom pool, on
+both the push targets and the tag targets:
 
 ```yaml
 # .hephconfig
@@ -202,24 +232,28 @@ target(name = "release", driver = "oci.tag", ref = "${read://app:push}", tags = 
        resources = {"registry_write": 1})
 ```
 
-The driver reads `credHelpers` from the mount's `DOCKER_CONFIG` and calls the
-`docker-credential-heph-<id>` shim it names the same way the docker CLI would. The pinned
-source and the refresh rules therefore apply exactly as they do for any other
-consumer.
+The driver reads `credHelpers` from the presented `DOCKER_CONFIG`. It calls the
+`docker-credential-heph-<id>` shim named there, as the docker CLI would. So the
+pinned source and the refresh rules apply as they do for any other consumer.
 
-The answer is sent as basic auth, which is how a registry takes a token: as the
-password, under a username the registry chooses. ghcr.io and GitLab accept any
-name, Google Artifact Registry wants `oauth2accesstoken`, ECR wants `AWS`, and
-Docker Hub wants your account name: `username` on `heph.oci.docker` supplies
-it for a token-only source (above). The driver refuses an answer whose
-`Username` is the docker CLI's `<token>` marker, which means an OAuth refresh
-token to exchange: sent as-is, it would be a raw bearer token that skips the
-registry's token exchange, which registries reject for a personal access
-token.
+The driver sends the answer as basic auth. A registry takes a token as the
+password, under a username that the registry chooses:
 
-The declared path always authenticates with basic auth. `ambient_credentials`
-turns a Docker `identitytoken` into a bearer token, as the ambient lookup always
-has.
+- ghcr.io and GitLab accept any name.
+- Google Artifact Registry needs `oauth2accesstoken`.
+- ECR needs `AWS`.
+- Docker Hub needs your account name.
+
+For a source that has only a token, give the name with `username` on
+`heph.oci.docker` (above).
+
+The driver refuses an answer whose `Username` is the docker CLI's `<token>`
+marker, which means an OAuth refresh token to exchange. If the driver sent it
+unchanged, it would be a raw bearer token that skips the registry's token
+exchange. Registries reject that for a personal access token.
+
+With declared `credentials`, the driver always authenticates with basic auth.
+`ambient_credentials` turns a Docker `identitytoken` into a bearer token.
 
 **Three modes, chosen in the BUILD file:**
 
@@ -227,59 +261,63 @@ has.
 |---|---|
 | nothing (the default) | anonymous |
 | `credentials = [...]` | those credentials only |
-| `ambient_credentials = True` | the host's own Docker config (`~/.docker/config.json`, its `credsStore`/`credHelpers`, podman's `auth.json`), and anonymous for a registry it has nothing for |
+| `ambient_credentials = True` | the host's own Docker config (`~/.docker/config.json`, its `credsStore`/`credHelpers`, podman's `auth.json`). It is anonymous for a registry that config has nothing for |
 
-The default is anonymous, not the host's login. An identity nobody declared is
-not one heph should pick up by itself, and the same BUILD file would otherwise
-make different requests on a laptop and on a runner. `ambient_credentials` is
-the opt-in for a developer who wants their own `docker login`. It is visible in
-the BUILD file, where a reviewer sees it. A failed anonymous request says it was
-anonymous, and names both attributes.
+The default is anonymous, not the host's login. heph does not use an identity
+that nobody declared. Otherwise, the same BUILD file would make different
+requests on a laptop and on a runner. A developer who wants their own
+`docker login` sets `ambient_credentials`. It is in the BUILD file, where a
+reviewer sees it. A failed anonymous request says that it was anonymous, and
+names both attributes.
 
-The two attributes are exclusive, and setting both is refused at parse. With
-`credentials`, a registry none of them covers is an error that names the
-registry. Two credentials covering one registry are also refused. Falling back
-would let a typo in a declaration run the request as someone else.
+heph refuses, at parse, a target that sets both attributes. With `credentials`,
+a registry that none of them covers is an error that names the registry. heph
+also refuses two credentials that cover one registry. If heph used another
+identity instead, a typo in a declaration could run the request as someone else.
 
-The registry must be listed in `heph.oci.docker([...])`. Scheme, path and the
-Docker Hub aliases (`docker.io`, `index.docker.io`, `registry-1.docker.io`) are
-normalized, so `["docker.io"]` covers `alpine`. A credential presented as plain
-`env` is not consulted, and the error names it.
+`heph.oci.docker([...])` must list the registry. heph normalizes the scheme, the
+path and the Docker Hub aliases (`docker.io`, `index.docker.io`,
+`registry-1.docker.io`), so `["docker.io"]` covers `alpine`. The driver does not
+use a credential presented as plain `env`, and the error names it.
 
 `oci.pull` is cacheable, so the rule under
-[Two more places the naive reading breaks](../CREDENTIALS.md#two-more-places-the-naive-reading-breaks)
-applies directly. Its default is cache on for both tiers, so an
-unpinned credential-gated pull meets all three conditions of the residual risk
-on its own. The tag resolves against the caller's identity, and a registry that
-filters a tag by permission, such as an Artifactory or Nexus virtual repository,
-can serve one identity's image to another through the shared remote. The driver
-warns at parse. Pin by `@sha256:`, or set `cache = False`.
+[Two more cases that need care](../CREDENTIALS.md#two-more-cases-that-need-care)
+applies directly. Both the local and the remote cache are on by default. So a
+pull that uses a credential and is not pinned meets all three conditions of the
+risk described on that page: a gated read of a mutable reference, a cacheable
+target, and a shared remote cache.
 
-A digest-pinned gated pull is remote-cached like any other. Anyone who can read
-the remote cache can read the image, so pinning restores reproducibility, not
-access control.
+The tag resolves against the caller's identity. Some registries filter a tag by
+permission, such as an Artifactory or Nexus virtual repository. With such a
+registry, the shared remote cache can serve one identity's image to another. The
+driver warns at parse. Pin by `@sha256:`, or set `cache = False`.
 
-`oci.docker_build` does not take `credentials` yet. Its `docker buildx` reads
+heph stores a pull that is pinned by digest in the remote cache like any other,
+also when it uses a credential. Anyone who can read the remote cache can read the
+image. So pinning restores reproducibility, not access control.
+
+`oci.docker_build` does not take `credentials`. Its `docker buildx` reads
 `DOCKER_CONFIG` for more than auth: contexts, builder instances, and on Docker
-Desktop the `cli-plugins` directory that buildx itself lives in. Pointing it at
-a generated directory would break the build rather than authenticate it. A
-private base image goes through `oci.pull(layout = True, credentials = [...])`
-and `bases`, which is also the hermetic way to take one.
+Desktop the `cli-plugins` directory that holds buildx itself. A generated
+directory would break the build and not authenticate it. For a private base image,
+use `oci.pull(layout = True, credentials = [...])` and `bases`. That is also the
+hermetic way to use one.
 
 ## Recipes
 
-Every recipe is two halves: a credential (`driver = "auth.credential"`)
-presented with `heph.oci.docker([...])`, and consumers that name it in
-`credentials`. Each material is looked up by field name: the secret under
-`token`, `password`, `secret` or `value`, the username under `username` or
-`user`. A token-only source takes the registry's username from
+Every recipe has two parts: a credential (`driver = "auth.credential"`) presented
+with `heph.oci.docker([...])`, and consumers that name it in `credentials`.
+
+The presenter finds each value of the material by its field name. The secret is
+under `token`, `password`, `secret` or `value`. The username is under `username`
+or `user`. A source that has only a token takes the registry's username from
 `heph.oci.docker(..., username = "…")`.
 
 ### ghcr.io: `gh auth token` on a laptop, the job's token on Actions
 
 `heph.gh.cli_token()` and `heph.gh.job_token()` yield a bearer token with no
-username. ghcr.io accepts any name under it; `x-access-token` is GitHub's
-convention:
+username. ghcr.io accepts the token with any username. `x-access-token` is
+GitHub's convention:
 
 ```python
 # //auth/BUILD
@@ -300,9 +338,9 @@ target(name = "push", driver = "oci.push", image = ":img",
        ref = "ghcr.io/acme/app:${image_hashout}", credentials = ["//auth:ghcr"])
 ```
 
-`//tools:gh` is declared on [the `gh` page](gh.md#setup). Pushing needs the
-`write:packages` scope, which `gh auth login` does not ask for by default:
-`gh auth refresh --scopes write:packages` adds it.
+[The `gh` page](gh.md#setup) declares `//tools:gh`. Pushing needs the
+`write:packages` scope, which `gh auth login` does not ask for by default. To add
+it, run `gh auth refresh --scopes write:packages`.
 
 ```sh
 heph auth status                  # one row per credential; non-zero unless all are ok
@@ -310,8 +348,8 @@ heph auth login //auth:ghcr       # runs `gh auth login` from //tools:gh
 heph auth explain //auth:ghcr     # which source applies here, and why
 ```
 
-On Actions, the job's `GITHUB_TOKEN` reaches the current repository's
-packages, and the job grants the permission:
+On Actions, the job's `GITHUB_TOKEN` reaches the packages of the current
+repository. The job grants the permission:
 
 ```yaml
 permissions:
@@ -327,16 +365,16 @@ steps:
 ### Amazon ECR
 
 `heph.aws.ecr_login` yields ECR's password with the username `AWS` already
-set; present it with `heph.oci.docker([<registry>])`.
+set. Present it with `heph.oci.docker([<registry>])`.
 [Pushing to Amazon ECR](aws.md#pushing-to-amazon-ecr) on the `aws` page has
-the credential, the AWS identity it runs as, and an `oci.push` and a
-`crane copy` consumer. Any recipe below takes `//auth:ecr` in place of
+the credential, the AWS identity it runs as, and two consumers: an `oci.push`
+and a `crane copy`. In any recipe below, you can use `//auth:ecr` in place of
 `//auth:ghcr`.
 
 ### Google Artifact Registry
 
 [`heph.gcp.access_token`](gcp.md#hephgcpaccess_token) yields gcloud's login
-as a bearer token with no username; Artifact Registry takes it under
+as a bearer token with no username. Artifact Registry takes it with the username
 `oauth2accesstoken`:
 
 ```python
@@ -355,7 +393,7 @@ gar = target(
 ### The registry drivers
 
 `oci.pull`, `oci.push`, `oci.exists` and `oci.tag` take `credentials`
-directly, and need no CLI and no daemon:
+directly. They need no CLI and no daemon:
 
 <!-- tested (an uncovered registry fails before the network, for all four): crates/e2e/tests/oci_credential.rs::a_pull_whose_credentials_do_not_cover_the_registry_fails_before_the_network, ::a_push_whose_credentials_do_not_cover_the_registry_fails_before_the_network, ::exists_and_tag_whose_credentials_do_not_cover_the_registry_fail_before_the_network -->
 ```python
@@ -372,26 +410,27 @@ target(name = "release", driver = "oci.tag", ref = "${read://app:push}",
 ```
 
 A credential **covers** a registry when its `heph.oci.docker([...])` lists it,
-after normalization (scheme, path, and the Docker Hub aliases). The driver
-works out the registry from `ref`, then:
+after normalization (scheme, path, and the Docker Hub aliases). The driver finds
+the registry in `ref`. Then:
 
-- exactly one of the target's credentials covers it: the request goes as that
-  credential;
-- none does: the target fails before any request, naming the registry;
-- more than one does: refused, since a request carries one identity.
+- If exactly one of the target's credentials covers it, the driver sends the
+  request with that credential.
+- If none does, the target fails before any request, and the error names the
+  registry.
+- If more than one does, the driver refuses, because a request has one identity.
 
 So a target that reads from one registry and writes to another lists one
-credential for each, and each credential lists only the registries its
-identity is for. A target naming no `credentials` is anonymous;
-`ambient_credentials = True` uses the host's own docker login instead (see
+credential for each. Each credential lists only the registries that its identity
+is for. A target that names no `credentials` is anonymous. With
+`ambient_credentials = True`, it uses the host's own docker login instead (see
 [the three modes](#registry-drivers-ocipull-ocipush-ociexists-and-ocitag)).
 
 ### Two registries: pull from GHCR, push to ECR
 
 A target that reads from one registry and writes to another names one
-credential per registry. A CLI sees them as one `DOCKER_CONFIG` whose
-`credHelpers` sends each registry to its own credential's helper, so
-`crane copy` (or `docker pull` then `docker push`) works across both:
+credential per registry. A CLI sees them as one `DOCKER_CONFIG`, whose
+`credHelpers` names the right helper for each registry. So `crane copy` (or
+`docker pull` then `docker push`) works across both:
 
 <!-- tested: crates/e2e/tests/credential.rs::two_docker_credentials_for_two_registries_share_one_config -->
 ```python
@@ -412,18 +451,18 @@ target(name = "mirror", driver = "bash", tools = ["//tools:crane"],
              + "111111111111.dkr.ecr.eu-west-1.amazonaws.com/base:1.2")
 ```
 
-The registry drivers take the same pair, and pick, per request, the one
-credential that covers its registry. Each credential lists only its own
-registry: if both listed `ghcr.io`, the target would be refused, naming both.
+The registry drivers take the same two credentials. For each request, they use
+the one that covers its registry. Each credential lists only its own registry. If
+both listed `ghcr.io`, heph would refuse the target and name both.
 
 ### The docker CLI, crane, skopeo and podman
 
-Each reads the same `DOCKER_CONFIG`. A CLI target may list several
-`heph.oci.docker` credentials: they merge into one `config.json`, each
-registry pointing at its own credential's helper, so `crane copy` between two
-registries works as the registry drivers do. One registry listed by two of
-them is refused at parse, naming both (see above). Registry targets act on
-live state, so they are `cache = False`.
+Each of these reads the same `DOCKER_CONFIG`. A CLI target may list several
+`heph.oci.docker` credentials. heph merges them into one `config.json`, in which
+each registry names the helper of its own credential. So `crane copy` between two
+registries works as the registry drivers do. If two credentials list one
+registry, heph refuses the target at parse and names both (see above). Registry
+targets act on live state, so they are `cache = False`.
 
 <!-- tested: crates/e2e/tests/credential.rs::two_docker_credentials_for_two_registries_share_one_config -->
 
@@ -454,31 +493,32 @@ target(name = "push_docker", driver = "bash", tools = ["//tools:docker"],
               "docker push ghcr.io/acme/app:1.2"])
 ```
 
-- **crane** reads `DOCKER_CONFIG` as the docker CLI does. `crane push
-  $SRC_IMG <ref>` pushes an archive; `crane pull <ref> out.tar` pulls one.
-- **skopeo** and **podman** read an `auth.json`, not `DOCKER_CONFIG`: pass
-  `--authfile "$DOCKER_CONFIG/config.json"`, which takes the same
-  `credHelpers`. skopeo's `--insecure-policy` skips the signature policy file
-  (`/etc/containers/policy.json`), which the sandbox does not have; give it
-  `--policy <file>` instead to check signatures. podman additionally needs its
-  own image store and, on macOS, its machine, both found through `HOME`
-  (`runtime_pass_env = ["HOME"]`): `podman push --authfile
-  "$DOCKER_CONFIG/config.json" <image> <ref>`.
-- **docker** needs a daemon. With `DOCKER_CONFIG` replaced, the host's docker
-  context is gone, so the CLI uses `DOCKER_HOST` (passed through, unhashed, by
-  `runtime_pass_env`) or else `/var/run/docker.sock`. On Docker Desktop for
-  macOS that symlink exists only when "Allow the default Docker socket" is on;
-  otherwise export `DOCKER_HOST=unix://$HOME/.docker/run/docker.sock` in the
-  shell that runs heph.
+- **crane** reads `DOCKER_CONFIG` as the docker CLI does.
+  `crane push $SRC_IMG <ref>` pushes an archive, and `crane pull <ref> out.tar`
+  pulls one.
+- **skopeo** and **podman** read an `auth.json`, not `DOCKER_CONFIG`. Pass
+  `--authfile "$DOCKER_CONFIG/config.json"`, which takes the same `credHelpers`.
+  - skopeo's `--insecure-policy` skips the signature policy file
+    (`/etc/containers/policy.json`), which the sandbox does not have. To check
+    signatures, give it `--policy <file>` instead.
+  - podman also needs its own image store and, on macOS, its machine. It finds
+    both through `HOME` (`runtime_pass_env = ["HOME"]`). The command is
+    `podman push --authfile "$DOCKER_CONFIG/config.json" <image> <ref>`.
+- **docker** needs a daemon. heph replaces `DOCKER_CONFIG`, so the CLI does not
+  see the host's docker context. It uses `DOCKER_HOST` or else
+  `/var/run/docker.sock`. `runtime_pass_env` passes `DOCKER_HOST` through,
+  unhashed. On Docker Desktop for macOS, that socket is a symlink, which exists
+  only when "Allow the default Docker socket" is on. Otherwise, export
+  `DOCKER_HOST=unix://$HOME/.docker/run/docker.sock` in the shell that runs heph.
 
 ### Docker Hub
 
 The registry drivers treat `docker.io`, `index.docker.io`,
-`registry-1.docker.io` and `https://index.docker.io/v1/` as one registry, so
-`heph.oci.docker(["docker.io"])` covers `alpine` and `acme/app`. The docker
-CLI and crane are stricter: they ask for Docker Hub under the key
-`https://index.docker.io/v1/` exactly, and skopeo and podman under
-`docker.io`. A credential every client uses lists both:
+`registry-1.docker.io` and `https://index.docker.io/v1/` as one registry. So
+`heph.oci.docker(["docker.io"])` covers `alpine` and `acme/app`. The CLIs need an
+exact key for Docker Hub. The docker CLI and crane ask for
+`https://index.docker.io/v1/`, and skopeo and podman ask for `docker.io`. A
+credential that every client uses lists both:
 
 ```python
 hub = target(
@@ -492,13 +532,14 @@ hub = target(
 
 ## Troubleshooting
 
-- `heph auth status` says which credentials apply here; `heph auth explain
-  //auth:ghcr` prints the whole chain: each source, why it was skipped, which
-  won, and what it yields against what `oci.docker` accepts.
-  `heph tool plugin list` shows whether `oci` (and `aws`, `gh` or `gcp`, for
+- `heph auth status` says which credentials apply here.
+- `heph auth explain //auth:ghcr` prints the whole chain: each source, why heph
+  skipped it, and which source heph chose. It also prints what that source yields
+  and what `oci.docker` accepts.
+- `heph tool plugin list` shows whether `oci` (and `aws`, `gh` or `gcp`, for
   the sources that use them) loaded.
-- The plugin is not configured. A consumer of an `oci.docker` presentation is
-  refused before anything is acquired:
+- The plugin is not configured. heph refuses a consumer of an `oci.docker`
+  presentation before anything is acquired:
 
   ```
   credential //auth:ghcr presents through `oci.docker`, the `oci` plugin's presenter, and this
@@ -507,37 +548,37 @@ hub = target(
   ```
   <!-- tested: crates/bin-e2e/tests/auth_helper.rs::a_dlopened_presenter_renders_a_helper_response -->
 
-  A BUILD file calling `heph.oci.docker` without it fails at evaluation with
-  `heph.oci.docker: no plugin named "oci"`.
+  Without the plugin, a BUILD file that calls `heph.oci.docker` fails at
+  evaluation with `heph.oci.docker: no plugin named "oci"`.
 - `` no declared credential covers registry "quay.io". A target that names `credentials` authenticates with those only — never with the host's own docker login — so list "quay.io" in a credential's `heph.oci.docker([...])` presentation, or add a credential that does ``:
-  the registry in `ref` is in no credential's list. A trailing `. Not a docker
-  presentation, so not consulted: //auth:x` names a credential presented some
-  other way (plain `env`, say).
+  the registry in `ref` is in no credential's list. The error may end with
+  `. Not a docker presentation, so not consulted: //auth:x`. That names a
+  credential presented in another way, such as plain `env`.
   <!-- tested: crates/e2e/tests/oci_credential.rs::a_pull_whose_credentials_do_not_cover_the_registry_fails_before_the_network -->
 - `` registry "ghcr.io" is covered by more than one declared credential (//auth:a, //auth:b); a request carries one identity, so drop it from all but one ``.
 - `` credential //auth:x: source 1 (…) yields bearer (fields: token), but `oci.docker` needs `username` (spelled username or user); it accepts basic. A registry takes a token as the password of basic auth, under a username of its own convention: pass it as `username = "…"` to `heph.oci.docker` … ``,
-  at parse (or at acquire, for a source whose yield is known only then): the
-  source yields a bare token (`heph.gh.cli_token`, `heph.gh.job_token`,
+  at parse, or at acquire if heph learns only then what the source yields. The
+  source yields only a token (`heph.gh.cli_token`, `heph.gh.job_token`,
   `heph.gcp.access_token`) and the presentation names no `username`. Pass the
-  registry's, as the ghcr.io and Artifact Registry recipes do.
+  registry's username, as the ghcr.io and Artifact Registry recipes do.
   <!-- tested: crates/e2e/tests/credential.rs::a_bearer_token_to_docker_without_a_username_is_refused_before_the_run -->
 - `` the credential's material has a token but no username. A registry takes a token as the password of basic auth, under a username it chooses — give the material a `username` field … ``,
   from a registry driver: the helper answered the docker CLI's `<token>`
   marker (`username = "<token>"`), which the drivers do not send.
 - `` … (the request was anonymous: this target names no `credentials` and does not set `ambient_credentials = True`. A private image needs one of them) ``:
-  the registry refused a request that carried no identity. Add `credentials`.
+  the registry refused a request that had no identity. Add `credentials`.
 - `` the request for "https://index.docker.io/v1/" matches none of the declared docker.io ``,
   from the helper inside a CLI target: the CLI asked for a key the
   presentation does not list. See [Docker Hub](#docker-hub).
   <!-- tested: crates/plugin-oci/src/pluginoci/credential_tests.rs::an_unmatched_helper_request_fails_naming_the_declared_ones -->
-- `` //app:t sets both `credentials` and `ambient_credentials` `` is refused
-  at parse: pick one.
+- `` //app:t sets both `credentials` and `ambient_credentials` ``, at parse:
+  choose one.
 - `` oci_pull: "ghcr.io/acme/base:1" is pulled with credentials, so the tag resolves against whichever identity ran it … ``
   (a warning): pin `ref` by `@sha256:`, or set `cache = False` (see
   [above](#registry-drivers-ocipull-ocipush-ociexists-and-ocitag)).
 - `` the docker credential helper needs at least one entry in `registries` … ``:
   `heph.oci.docker([])`.
-- A CLI that still says `unauthorized` with the helper in place: run
-  `cat "$DOCKER_CONFIG/config.json"` in the target and compare the keys with
-  the registry the CLI names. skopeo and podman without `--authfile` never look
-  at `DOCKER_CONFIG`.
+- A CLI still says `unauthorized`, although the helper is there. Run
+  `cat "$DOCKER_CONFIG/config.json"` in the target, and compare the keys with
+  the registry that the CLI names. Without `--authfile`, skopeo and podman never
+  read `DOCKER_CONFIG`.
