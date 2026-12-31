@@ -1,33 +1,33 @@
 # Deferred values: a driver option whose value is computed by another target.
 #
-# A driver option's value has to be a literal in the BUILD file. But the value's
-# owner is usually somewhere else — a role ARN in the Terraform that created the
-# role, a registry per environment, a version in a release process. Copying it in
-# makes a second source of truth that someone has to keep agreeing with the
-# first, purely to satisfy heph.
+# Without a reference, the value of a driver option is a literal in the BUILD file.
+# But the value often belongs somewhere else: a role ARN in the Terraform that created
+# the role, a registry per environment, a version in a release process. A copy in the
+# BUILD file is a second place that someone must keep in sync.
 #
-# Every other build system's answer passes the value as a bare string, so the
-# thing that produced it never becomes a node. Three things follow: the producer
-# has to re-run eagerly on every build (which is why they all document "only use
-# fast commands here"), the cache key can only hash the string or hide it, and
-# "why did this rebuild?" bottoms out at the string.
+# Bazel, Gradle, Buck2, Pants and Nix pass a computed value as a bare string, so its
+# producer never becomes a node of the graph. That has three results:
+#
+# - The producer must run again on every build. That is why each of them documents
+#   some version of "only use fast commands here".
+# - The cache key can only hash the string or leave it out.
+# - The answer to "why did this rebuild?" stops at the string.
 #
 # Here the producer is a node. Try:
 #
 #   heph run //deferred:image
-#   heph inspect hashin //deferred:image       # note it
-#   # edit deferred/version, re-run inspect    # it moved
-#   # edit deferred/notes,   re-run inspect    # it did not
+#   heph inspect hashin //deferred:image       # note the hash
+#   # edit deferred/version, inspect again     # the hash changed
+#   # edit deferred/notes,   inspect again     # the hash did not change
 
 # ── the value's owner ────────────────────────────────────────────────────────
 #
-# An ordinary target. It declares what defines the value, so it re-runs when that
-# changes and not otherwise — the option no other build system has, precisely
-# because the producer is a real node.
+# An ordinary target. It declares the files that define the value, so it runs again
+# only when one of them changes. That is possible because the producer is a node.
 #
-# `notes` is in `deps` too, and is deliberately irrelevant to the output: editing
-# it re-runs this target and invalidates nothing downstream. That is the
-# difference between an edge and a string.
+# `notes` is in `deps` too, but the output does not depend on it, on purpose. An edit
+# of `notes` runs this target again and invalidates nothing that depends on it. With
+# only a string and no edge, heph could not do that.
 target(
     name = "version",
     driver = "bash",
@@ -46,16 +46,14 @@ target(
 
 # ── the consumer ─────────────────────────────────────────────────────────────
 #
-# A template may mix literals and references, and may name more than one
-# producer. Writing a computed string into a file is a shell's job, so this one
-# is `bash` — which takes references too, because heph claims a `${...}` only
-# when its argument is an absolute address. `${src:0:3}` stays bash, and `$$`
-# stays a PID.
+# An option may mix literal text and references, and may name more than one producer.
+# This target uses `bash`, because a shell can write a string into a file. A `bash`
+# script takes references too: heph reads a `${...}` only when its argument is an
+# absolute address. `${src:0:3}` stays bash, and `$$` stays a PID.
 #
-# Worth knowing here: heph substitutes, it does not quote. This value is spliced
-# into a shell program, so a producer emitting `1.2.3; rm -rf /` would run it —
-# and those bytes may have come from the shared remote cache. See the `exec`
-# target below for the case where nothing is spliced into anything.
+# heph substitutes the value, and does not quote it. The value becomes part of a shell
+# program. If a producer writes `$(rm -rf /)`, bash runs it. Those bytes may also come
+# from the shared remote cache. In the `exec` target below, nothing parses the value.
 target(
     name = "image",
     driver = "bash",
@@ -65,18 +63,17 @@ target(
 
 # ── the other kind: a path, not the contents ─────────────────────────────────
 #
-# `${src://pkg:name}` is the sandbox path of a producer's artifact — `$SRC_<GROUP>`
-# finally available in an `exec` argv, and without a `deps` entry to keep in sync.
+# `${src://pkg:name}` is the path of a producer's artifact in the sandbox. It works in
+# the argv of an `exec` target, and it needs no `deps` entry.
 #
-# `exec`, and this time there is genuinely no shell: the path is one argv element
-# handed straight to `cp`. Nothing parses it, so nothing can be spliced into it.
-# That is the case `$SRC_<GROUP>` could never serve, because expanding it needs a
-# shell and there isn't one.
+# This target is `exec`, so there is no shell. heph gives the path to `cp` as one argv
+# element, and nothing parses it. `$SRC_<GROUP>` cannot do this, because only a shell
+# expands it.
 #
-# It is a `deps`-shaped edge (hashed, staged) with one deliberate difference: the
-# producer's `transitive` env and tools do NOT follow. Writing a path expression
-# asks for a path. Take the artifact as an ordinary `deps` entry when you do want
-# the environment.
+# The edge is like one from `deps`: heph hashes the artifact and stages it. There is
+# one difference, on purpose: the `transitive` env and tools of the producer do NOT
+# follow, because a path expression asks only for a path. To get the environment too,
+# use an ordinary `deps` entry.
 target(
     name = "version-copy",
     driver = "exec",
@@ -86,19 +83,17 @@ target(
 
 # ── what is refused, and why ─────────────────────────────────────────────────
 #
-# Uncomment either of these and heph will tell you where the value belongs.
+# A reference never changes which targets exist, only what a target does. So heph
+# refuses one in everything that decides the graph or a target's identity: `deps`,
+# `tools`, `runner`, `out`, `name`, a glob or an address filter. Otherwise heph
+# would have to build a target to evaluate a BUILD file or to answer `heph query`.
 #
-# A reference never changes which targets *exist* — only what one does. So it is
-# rejected in everything that decides graph shape or identity: `deps`, `tools`,
-# `runner`, `out`, `name`, a glob, an address filter. That is what keeps cycle
-# detection working at parse, keeps `heph query` from triggering a build, and
-# keeps evaluation from ever blocking on one — which is the whole of Nix's
-# import-from-derivation problem.
+# Uncomment this target, and heph tells you where the value belongs:
 #
 # target(name = "no", driver = "bash", out = "${read://deferred:version}", run = "true")
 #
-# `bash` mode takes references too — heph claims a `${...}` only when its argument
-# is an absolute address, so `${src:0:3}` stays bash and `$$` stays a PID:
+# This one works. A `bash` script takes references too. heph reads a `${...}` only
+# when its argument is an absolute address, so `${src:0:3}` and `$$` stay bash:
 #
 # target(name = "also-ok", driver = "bash", out = "v.txt", cache = False,
 #        run = 'printf "%s" "${read://deferred:version}" > $OUT')

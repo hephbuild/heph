@@ -1,27 +1,28 @@
-# In-place codegen — a formatter that rewrites its OWN, committed source files.
+# In-place codegen: a formatter that rewrites its OWN, committed source files.
 #
-# `codegen = "in_place"` tells heph to write the target's collected outputs back
-# onto the source tree. These files are tracked/committed (unlike `codegen =
-# "copy"` outputs, which are generated & meant to be gitignored — heph stamps
-# them so a later `glob()` excludes them).
+# With `codegen = "in_place"`, heph writes the target's collected outputs back to the
+# source tree. git tracks these files. The output of `codegen = "copy"` is different:
+# it is generated, and git should ignore it (see `generated` below).
 #
-# The magic `//@heph/introspect:outputs` dep is expanded by the engine, per
-# declared output path, into an input that reads that path. So the target's
-# inputs ARE its outputs: "format these files in place". The expanded inputs are
-# surfaced to the run script through `$SRC_<GROUP>` / `$LIST_SRC_<GROUP>`.
+# `//@heph/introspect:outputs` is a special dep that is built into the engine. For
+# each declared output path, it becomes an input that reads that path. So the
+# target's inputs ARE its outputs: "format these files". The run script reads them
+# through `$SRC_<GROUP>` / `$LIST_SRC_<GROUP>`.
 #
-# Because the transform is idempotent, re-running over the already-formatted tree
-# is a no-op CACHE HIT (fixed-point caching) — no re-execution. Idempotence is
-# the contract: `in_place` must change nothing when run over its own output. And:
+# The transform must be idempotent: when it runs over its own output, it must change
+# nothing. A second run over the formatted tree is then a CACHE HIT, and the formatter
+# does not run again.
 #
 #   heph run //fmt:fmt            # format the .txt files in place
-#   heph run //fmt:fmt --frozen   # CI check: fail (with a diff) if not formatted
+#   heph run //fmt:fmt --frozen   # CI check: fail with a diff if not formatted
 #
-# A run that exits 1–127 still writes back the files it fixed, and the target
-# still fails (a fixer like `eslint --fix` keeps the fixes it could make). The
-# failure box lists them with a `git checkout` restore hint.
-# `codegen = "in_place_on_success"` opts out: a failed run writes nothing back.
-# Use it for a tool that can leave a partial file behind when it fails. See
+# When a run exits with a code from 1 to 127, heph still writes back the files that the
+# run fixed, and the target still fails. A fixer like `eslint --fix` therefore keeps
+# the fixes that it made. The failure box lists the files, with a `git checkout`
+# command that restores them.
+#
+# With `codegen = "in_place_on_success"`, a failed run writes nothing back. Use it for
+# a tool that can leave a partial file behind when it fails. See
 # docs/FAILURE_OUTPUTS.md.
 #
 target(
@@ -31,17 +32,18 @@ target(
     deps = {"src": ["//@heph/introspect:outputs"]},
     out = "*.txt",
     run = [
-        # cwd = this package's sandbox workspace. Our "formatter" just uppercases
-        # every input file in place (an idempotent transform: f(f(x)) == f(x)).
+        # The command runs in this package's directory in the sandbox. This
+        # "formatter" makes every input file uppercase. That is idempotent: a second
+        # run changes nothing.
         'for f in $SRC_SRC; do tr a-z A-Z < "$f" > "$f.fmt" && mv "$f.fmt" "$f"; done',
     ],
 )
 
-# Copy codegen — emits a NEW, generated file into the source tree. Unlike
-# `in_place`, this file is NOT a tracked source: `codegen = "copy"` records it in
-# heph's codegen index, `heph tool codegen gitignore` adds it to the root
-# .gitignore, and globs exclude it (see docs/CODEGEN.md).
-# Consumers depend on the target (`//fmt:generated`), never on the raw file.
+# Copy codegen: writes a NEW, generated file to the source tree. This file is NOT a
+# tracked source. heph records it in its codegen index, and globs exclude it.
+# `heph tool codegen gitignore` adds it to the root .gitignore. See docs/CODEGEN.md.
+#
+# Consumers depend on the target (`//fmt:generated`), never on the file.
 target(
     name = "generated",
     driver = "bash",

@@ -72,12 +72,13 @@ pub enum PluginCommands {
     Add(add::Args),
     /// Check a plugin's manifest, then load it and evaluate every module
     ///
-    /// Runs everything `pack` checks on a plugin, the known `os`, `arch` and
-    /// `encoding` lists included, but refuses no unknown key. Lists the
-    /// platforms each asset covers. A bare name is a plugin of `plugins:`,
-    /// checked with its `options:`, or else a path (`./node` is always the
-    /// path). A plugin's directory, its manifest and a published manifest's
-    /// url work too.
+    /// Runs the checks of `pack`, the known `os`, `arch` and `encoding` lists
+    /// included. Unlike `pack`, it accepts unknown keys and relative urls,
+    /// only warns about an `http` url, and does not need the files of other
+    /// platforms. Lists the platforms each asset covers. A bare name is a
+    /// plugin of `plugins:`, checked with its `options:`, or else a path
+    /// (`./node` is always the path). A plugin's directory, its manifest and a
+    /// published manifest's url work too.
     ///
     /// Then loads the plugin into an empty workspace, and fetches a `url`
     /// manifest's start-up assets and no other. Evaluates every module of a

@@ -804,7 +804,7 @@ mod tests {
         assert_eq!(out, bare);
     }
 
-    /// Nothing of a target's `doc`, `params`, `attach` and `debug` is in its key, so no driver may
+    /// Nothing of a target's `doc`, `params`, `attach` and `endpoints` is in its key, so no driver may
     /// receive it: the driver's def could depend on it. Each field is named here, so that a new one
     /// does not compile until somebody has decided that it is none of those.
     #[test]

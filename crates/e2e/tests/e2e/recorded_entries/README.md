@@ -1,17 +1,20 @@
 # Cache entries of a released heph
 
-Written by `v1.0.0-alpha-build.675.4635+g0a5ff686` (`heph_darwin_arm64` of
+`v1.0.0-alpha-build.675.4635+g0a5ff686` wrote these entries on 2026-12-27. It is the
+newest release with the key format `k3` (`heph_darwin_arm64` of
 `hephbuild/heph-artifacts-v1`, sha256
-`dc8939d9a37bc61d04ecdc98bb5d47fc046961d2142f4e2e554159852a22af6d`), the newest
-release with the key format `k3`, on 2026-12-27. `recorded_entries.rs` reads them:
-no heph that writes `k4` keys may take one for its own.
+`dc8939d9a37bc61d04ecdc98bb5d47fc046961d2142f4e2e554159852a22af6d`).
+`recorded_entries.rs` reads them: no heph that writes `k4` keys may use one of them as
+its own.
 
 **Never write these files again with a newer heph, and never edit them.** They
-stand for what is in users' caches. A test that a new heph does not take an old
-heph's entries for its own proves nothing on entries that the new heph wrote. If
-a test here goes red, the engine changed: a moved key, or an entry that it no
-longer reads. If that is on purpose, change what the test expects, not the
-files. `workspace/` belongs to the recording: another `BUILD` has other keys.
+represent what is in users' caches. The test checks that a new heph does not use an
+old heph's entries as its own. With entries that the new heph wrote, it would prove
+nothing.
+
+If a test here fails, the engine changed: a key is different, or the engine no longer
+reads an entry. If that is on purpose, change what the test expects, not the files.
+`workspace/` belongs to the recording: another `BUILD` has other keys.
 
 ## What is here
 
@@ -58,10 +61,10 @@ for target in top pair top pair; do   # the second round: all hits
 done
 ```
 
-No key depends on the machine. The targets pass no variable of the host, `path`
-is in no key, and `coreutils: false` keeps the version of heph's own utilities
-out too, so raising it moves nothing here. A second run in another directory,
-with another `HOME`, `USER`, `PATH` and `LANG`, had the same keys, but for
+No key depends on the machine. The targets pass no variable of the host, and `path` is
+in no key. `coreutils: false` also keeps the version of heph's own utilities out of the
+keys, so a new version changes nothing here. A second run in another directory, with
+another `HOME`, `USER`, `PATH` and `LANG`, had the same keys. The only exception was
 `top`, whose dep `text` is random.
 
 The files hold no path, user or host name. They do hold when they were written:

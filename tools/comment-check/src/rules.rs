@@ -13,6 +13,10 @@ const STANDARDS: &[&str] = &["UTF-", "SHA-", "ISO-", "GPL-", "MPL-"];
 /// A spec ID: `I4`, `D6.1c`, `R-I5`, `RUN-19`.
 const ID: &str = r"(?:[A-Z]{1,5}-)?[A-Z]\d{1,3}(?:[a-z]|\.\d+[a-z]?|-\d+)?|[A-Z]{2,5}-\d{1,3}";
 
+const SPEC_ID: &str = "a spec ID";
+const PR_NUMBER: &str = "a bare PR number: link it or drop it";
+const DESIGN: &str = "a reference to a design doc or a PR";
+
 /// A rule of the gosec linter, which is a real name: `G101`.
 fn is_gosec_rule(text: &str) -> bool {
     text.len() == 4 && text.starts_with('G')
@@ -71,14 +75,40 @@ impl Rules {
         found
     }
 
+    /// Checks the prose of a doc. It may have dates, because a record of measurements keeps its
+    /// own, and an ID that starts a line of the same doc, because that line defines it.
+    pub fn check_doc(&self, prose: &[(usize, &str)]) -> Vec<Finding> {
+        let mut found = Vec::new();
+        for (at, line) in prose {
+            let line = self.not_prose.replace_all(line, " ~ ");
+            for captures in self.id.captures_iter(&line) {
+                let id = captures.get(1).map_or("", |m| m.as_str());
+                let defined = prose.iter().any(|(_, line)| {
+                    line.trim_start_matches(['|', '-', '*', '#', ' '])
+                        .strip_prefix(id)
+                        .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+                });
+                if !defined {
+                    push(&mut found, *at, SPEC_ID, &captures);
+                }
+            }
+            for (what, re) in [(PR_NUMBER, &self.pr), (DESIGN, &self.design)] {
+                for captures in re.captures_iter(&line) {
+                    push(&mut found, *at, what, &captures);
+                }
+            }
+        }
+        found
+    }
+
     fn comment(&self, at: usize, line: &str, found: &mut Vec<Finding>) {
         // A blank stays, so that what stood on both sides is not joined.
         let prose = self.not_prose.replace_all(line, " ~ ");
         for (what, re) in [
-            ("a spec ID", &self.id),
-            ("a bare PR number: link it or drop it", &self.pr),
+            (SPEC_ID, &self.id),
+            (PR_NUMBER, &self.pr),
             ("a date", &self.date),
-            ("a reference to a design doc or a PR", &self.design),
+            (DESIGN, &self.design),
         ] {
             for captures in re.captures_iter(&prose) {
                 push(found, at, what, &captures);
@@ -162,6 +192,25 @@ mod tests {
             found("assert!(ok, \"not remembered (D30, I2)\");"),
             ["a spec ID in a message: D30, I2"]
         );
+    }
+
+    #[test]
+    fn a_doc_may_have_a_date_and_an_id_that_it_defines() {
+        let rules = Rules::new().expect("rules");
+        let doc = |lines: &[&'static str]| -> Vec<String> {
+            let prose: Vec<_> = lines.iter().map(|line| (1, *line)).collect();
+            let found = rules.check_doc(&prose);
+            found.into_iter().map(|f| f.what).collect()
+        };
+        for lines in [
+            &["Measured on 2026-11-25."][..],
+            &["- **I7**: a lock.", "This holds (I7)."],
+            &["| K2 | a key |", "See K2."],
+        ] {
+            assert_eq!(doc(lines), Vec::<String>::new(), "{lines:?}");
+        }
+        assert_eq!(doc(&["- I70: a lock.", "So (I7)."]), ["a spec ID: I7"]);
+        assert_eq!(doc(&["Fixed in #180."]).len(), 1);
     }
 
     #[test]

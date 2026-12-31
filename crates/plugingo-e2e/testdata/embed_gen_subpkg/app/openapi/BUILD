@@ -1,7 +1,7 @@
-# Mirrors a real repo: the codegen root + the generator live in the *sub*-package
-# that holds the generated asset, while the Go package that embeds it is the
-# PARENT (`app`). The generated file lands at `app/openapi/openapi_gen.yaml`, i.e.
-# inside app's tree, so `tree_output(app)` matches it.
+# Real repositories have this layout. The codegen root and the generator are in the
+# *sub*-package that holds the generated asset. The Go package that embeds the asset
+# is the PARENT (`app`). The generated file is `app/openapi/openapi_gen.yaml`. That
+# path is inside the tree of `app`, so `tree_output(app)` matches it.
 provider_state(
     provider = "go",
     go_codegen_root = True,

@@ -1,15 +1,17 @@
 # In-place codegen (`codegen = "in_place"`, `"in_place_on_success"`)
 
-A formatter that rewrites its **own, committed** source files — and a contrasting
-`codegen = "copy"` target that emits a **generated, gitignored** file.
+This example has a formatter that rewrites its **own, committed** source files. For
+contrast, it also has a `codegen = "copy"` target that emits a **generated,
+gitignored** file.
 
-Run everything below from the `example/` workspace root (the dir with
-`.hephconfig2`). `heph` ≈ `cargo run -q --` with `HEPH_CWD` pointing here.
+Run everything below from the root of the `example/` workspace (the directory with
+`.hephconfig2`). For `heph`, you can use `cargo run -q --` with `HEPH_CWD` set to that
+directory.
 
 ## In-place: `//fmt:fmt`
 
-`greeting.txt` and `note.txt` are tracked, lowercase source. The `fmt` target
-"formats" them (here: uppercases) **in place**.
+`greeting.txt` and `note.txt` are tracked source files in lowercase. The `fmt` target
+"formats" them **in place**. Here, that means that it makes them uppercase.
 
 ```
 $ heph run //fmt:fmt
@@ -19,14 +21,15 @@ HELLO WORLD
 
 Three things make this work:
 
-- **`codegen = "in_place"`** — heph writes the collected outputs back onto the
-  source tree (write-if-changed, so an already-correct file's mtime is untouched).
-- **`//@heph/introspect:outputs`** — an engine-baked magic dep. It expands, per
-  declared output path, into an input that reads that path. So the target's
-  *inputs are its outputs* ("format these files"), surfaced to the run script via
+- **`codegen = "in_place"`**: heph writes the collected outputs back to the source
+  tree. It writes a file only if it changed, so the mtime of a file that is already
+  correct stays the same.
+- **`//@heph/introspect:outputs`**: a special dep that is built into the engine. For
+  each declared output path, it becomes an input that reads that path. So the target's
+  *inputs are its outputs* ("format these files"). The run script reads them through
   `$SRC_SRC` / `$LIST_SRC_SRC`.
-- **Fixed-point caching** — re-running over the already-formatted tree is a no-op
-  **cache hit**, not a re-run:
+- **Fixed-point caching**: a second run over the formatted tree is a **cache hit**. The
+  formatter does not run again:
 
   ```
   $ heph run //fmt:fmt        # second run
@@ -35,8 +38,8 @@ Three things make this work:
 
 ### CI check: `--frozen`
 
-Verify formatting without writing anything. Exits non-zero with a diff if a file
-is not formatted:
+`--frozen` checks the formatting and writes nothing. If a file is not formatted, heph
+exits non-zero and shows a diff:
 
 ```
 $ heph run //fmt:fmt --frozen          # clean tree → passes
@@ -55,9 +58,9 @@ $ heph run //fmt:fmt --frozen          # dirty tree → fails
 
 ### When the formatter fails
 
-A run that exits with a code from 1 to 127 still writes back the files it
-fixed, and the target still fails. A fixer like `eslint --fix` with unfixable
-errors left keeps the fixes it could make. The failure box names them:
+When a run exits with a code from 1 to 127, heph still writes back the files that the
+run fixed, and the target still fails. For example, `eslint --fix` can fix some errors
+and fail on others. The fixes that it made are kept. The failure box names the files:
 
 ```
   fixes written, target still failed (re-run to verify; codegen = "in_place_on_success" opts out):
@@ -65,22 +68,23 @@ errors left keeps the fixes it could make. The failure box names them:
   restore with: git checkout -- fmt/greeting.txt
 ```
 
-Nothing is written after a signal, an exit code of 128 or above, under
-`--frozen`, or in a `--shell`. `codegen = "in_place_on_success"` writes nothing
-back on any failure, which was `in_place`'s behaviour before.
+heph writes nothing back after a signal, after an exit code of 128 or above, under
+`--frozen`, or in a `--shell`. `codegen = "in_place_on_success"` writes nothing back on
+any failure. In older versions of heph, `in_place` behaves that way.
 
-Either way, the transform must be **idempotent**: running it over its own
-output must change nothing. The fixed-point cache hit above depends on it. See
+In both modes, the transform must be **idempotent**: when it runs over its own output,
+it must change nothing. The fixed-point cache hit above depends on that. See
 [`docs/FAILURE_OUTPUTS.md`](../../docs/FAILURE_OUTPUTS.md).
 
 ## Copy (generated): `//fmt:generated`
 
-`codegen = "copy"` writes a generated file to the tree and **records** it in
-heph's codegen index (`.heph/codegen/index.db`). It is a build output, meant to
-be gitignored: `heph tool codegen gitignore` writes one line per `copy` output
-into the managed section of the root `.gitignore`, and a later `glob()` excludes
-the file. Consumers depend on the target (`//fmt:generated`), not on the file:
-an fs `file("generated.txt")` input fails at run, naming the generator.
+`codegen = "copy"` writes a generated file to the tree and **records** it in heph's
+codegen index (`.heph/codegen/index.db`). The file is a build output, and git should
+ignore it. `heph tool codegen gitignore` writes one line per `copy` output into the
+managed section of the root `.gitignore`. A later `glob()` excludes the file.
+
+Consumers depend on the target (`//fmt:generated`), not on the file. An fs
+`file("generated.txt")` input fails at run, and the error names the generator.
 
 ```
 $ heph run //fmt:generated
@@ -90,9 +94,9 @@ $ heph tool codegen gitignore --check    # exits 1 if .gitignore is stale
 $ heph tool codegen why fmt/generated.txt
 ```
 
-When the file should become a checked-in source instead, remove the output
-and run `heph tool codegen keep fmt/generated.txt` (or `discard` to delete it).
-See `docs/CODEGEN.md` for the statuses, the lifecycle and every command.
+To make the file a checked-in source instead, remove the output from the target and run
+`heph tool codegen keep fmt/generated.txt`. To delete the file, use `discard` instead of
+`keep`. See `docs/CODEGEN.md` for the statuses, the lifecycle and every command.
 
 ## The distinction
 

@@ -20,18 +20,18 @@
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-PolyForm%20Shield%201.0.0-2d5bff" alt="License: PolyForm Shield 1.0.0"></a>
 </p>
 
-Your repo gets run in three places now: your laptop, CI and your agents. Each has
-its own tools at its own versions, and they drift apart.
+Your repo runs in three places: your laptop, CI and your agents. Each place has its
+own tools at its own versions, and over time the versions become different.
 
 **heph is the runtime for your repo.** The repo pins its toolchain, and heph brings
-those exact versions to every command, whatever the machine has installed. Switch
-branch and the tools switch too. It also caches results and shares them, so nothing
-runs twice for no reason.
+those exact versions to every command, whatever the machine has installed. When you
+switch branch, the tools switch too. heph also caches results and shares them, so
+nothing runs twice for no reason.
 
-It works for any command, so you can start with your one slowest check.
+It works for any command, so you can start with your slowest check.
 
 > [!WARNING]
-> heph is alpha: expect breaking changes. Signed results are still to come.
+> heph is alpha: expect breaking changes.
 
 ## Install
 
@@ -51,8 +51,8 @@ plugins:
   - builtin: bash
 ```
 
-Then declare two targets in `hello/BUILD`. The second one consumes the output of
-the first:
+Then declare two targets in `hello/BUILD`. The second target uses the output of the
+first:
 
 ```python
 greeting = target(
@@ -90,16 +90,17 @@ rebuilds only what depends on it.
   definition make up its cache key. If none of them changed, it doesn't run.
 - **One cache for everyone.** Share results between laptops, CI and agents through
   S3, Google Cloud Storage, Azure or plain HTTP.
-- **Sandboxed targets.** Each target runs in its own directory, holding only the
-  files it declared, so most forgotten dependencies fail right away. It isn't a
-  security boundary: a command can still read a file by its absolute path.
+- **Sandboxed targets.** Each target runs in its own directory, which holds only the
+  files it declared. Most forgotten dependencies therefore fail right away. The
+  sandbox isn't a security boundary: a command can still read a file by its absolute
+  path.
 - **The same commands on Linux and macOS.** heph ships 64 POSIX utilities, so `cp`
   or `install` in a target doesn't depend on the host's version.
-- **BUILD files you can program.** They are written in Starlark, a small
-  Python-like language, with functions, `load()` and a language server for your
+- **BUILD files you can program.** You write them in Starlark, a small language that
+  looks like Python. It has functions, `load()` and a language server for your
   editor.
 - **More than builds.** Tests, linters, code generation, container images and dev
-  servers live in the same graph.
+  servers are targets in the same graph.
 - **Made to be debugged.** Open a shell in any target's sandbox, follow its log,
   or ask what depends on it. Most commands have `--json` output for scripts and
   agents.
@@ -115,7 +116,7 @@ rebuilds only what depends on it.
 | `heph inspect deps //app:server` | Show what a target depends on |
 | `heph inspect revdeps //lib:core` | Show what depends on a target |
 | `heph log -f //app:server` | Follow a target's log |
-| `heph session list` | See the heph runs going on in other terminals |
+| `heph session list` | List the heph runs in other terminals |
 | `heph validate` | Check that every target in the workspace resolves |
 
 ## Plugins
@@ -146,9 +147,8 @@ Nearly everything heph does comes from a plugin.
 ## Telemetry
 
 heph reports anonymous usage data, such as which command ran and how often the
-cache hit. It never sends target names, file paths or flag values. It is on by
-default; to turn it off, set `HEPH_DISABLE_TELEMETRY=1` or add this to
-`.hephconfig`:
+cache hit. It never sends target names, file paths or flag values. Telemetry is on by
+default. To turn it off, set `HEPH_DISABLE_TELEMETRY=1` or add this to `.hephconfig`:
 
 ```yaml
 telemetry:
@@ -167,12 +167,12 @@ covers the development setup and the contributor agreement.
 heph is source-available under the [PolyForm Shield License 1.0.0](LICENSE.md).
 In short:
 
-- You can use and modify it for free, at work included, for any purpose except
-  providing a product that competes with heph. You can also share unchanged copies
-  for free, contribute to it, and write and sell plugins for it.
-- You need a commercial license to provide a product that competes with heph, such as
-  a rebranded fork or a hosted heph, even if it's free. If you're not sure, or want a
-  license, contact [@raphaelvigee](https://github.com/raphaelvigee).
+- You can use and modify it for free, also at work, for any purpose except providing a
+  product that competes with heph. You can also share unchanged copies for free,
+  contribute to it, and write and sell plugins for it.
+- You need a commercial license to provide a product that competes with heph, even if
+  the product is free. Examples are a rebranded fork and a hosted heph. If you're not
+  sure, or want a license, contact [@raphaelvigee](https://github.com/raphaelvigee).
 - It comes as is, without any warranty or liability.
 
 This summary is not the license; [LICENSE.md](LICENSE.md) is.

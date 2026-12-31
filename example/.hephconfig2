@@ -1,9 +1,8 @@
-# Every provider/driver is a `plugin`. A `builtin:` selects a compiled-in plugin
-# by name; `path:`/`url:` points at a `plugin-*.json` plugin manifest
-# (`manifest: 1`). Each one below has the `core.native` host: its `lib` asset is
-# a cdylib, loaded in-process behind the stable ABI — native speed, no IPC. A
-# `url:` entry also pins the manifest's `checksum:`. Each entry's `options:` map
-# is passed to the plugin's construction.
+# Every provider and driver comes from a plugin. `builtin:` names a plugin that is
+# compiled into heph. `path:` or `url:` gives the manifest (`plugin-<name>.json`) of
+# any other plugin, and a `url:` entry also pins the manifest's `checksum:`. The
+# plugins below are libraries, which heph loads into its own process. A plugin
+# receives its `options:` when heph loads it. See docs/PLUGINS.md.
 plugins:
   - builtin: buildfile
     options:
@@ -11,62 +10,53 @@ plugins:
         - BUILD
   - builtin: exec
   - builtin: bash
-  # The go plugin: one manifest names the cdylib for this host. The provider + its
-  # go_* drivers all come from that one library. Installed to the user-global
-  # ~/.heph by the `gen-example` script (which runs `install-go-plugin`).
+  # The go plugin, with its provider and its drivers. The `gen-example` script
+  # builds it from this tree and installs it in ~/.heph.
   #
-  # That builds the cdylib from this tree, which is what you want when the
-  # binary running the example was built from this tree too. To run the example
-  # with an *installed release* `heph` instead, run `install-release-plugins`:
-  # it installs the manifests published alongside that release, with the
-  # library this host selects beside each, so host and plugins come from one
-  # build. Mixing the two fails the ABI check at load.
+  # Use that with a heph that is built from this tree too. To run the example with
+  # an installed release of heph, run `install-release-plugins` instead. It
+  # installs the plugins of that same release. An older heph may refuse a plugin
+  # that is built from this tree (docs/PLUGIN_PROTOCOL.md).
   - path: ~/.heph/plugins/go/plugin-go.json
     options:
-      # Required. A pinned version → hermetic SDK download (reads nothing from
-      # the host); or "host" → use the host `go` from PATH.
+      # Required. With a version, heph downloads that Go SDK and uses nothing of the
+      # host. With "host", it uses the `go` on PATH.
       gotool: "1.27.0"
-      # SDK tarball SHA-256s, keyed "<version>/<goos>/<goarch>". Optional: an
-      # absent host-platform entry downloads the SDK unverified (logged warning);
-      # supply one to enforce verification (no built-in table — keeps the binary
-      # free of release-specific data). Add a version by adding its rows here
-      # (sha256 from https://go.dev/dl/?mode=json). Unused for gotool: "host".
+      # The SHA-256 of each SDK download, by "<version>/<goos>/<goarch>". Without
+      # the row for this host, heph logs a warning and does not verify the download.
+      # The sums are on https://go.dev/dl/?mode=json. `gotool: "host"` ignores them.
       checksums:
         "1.27.0/linux/amd64": "675c26c449cbb18fc24b74650de1eabbae6e16f64326fd85a283fb3b58280685"
         "1.27.0/linux/arm64": "51798d2c42d0e1c6ed7fd9f48728b4193abac9e8aad6dbac2fe96a81f5909bda"
         "1.27.0/darwin/amd64": "d3314e25496e4381d71a5c51d2907e7af655d199f6780b549f015bd85fef4986"
         "1.27.0/darwin/arm64": "90493b3bbd5e10f91d12153198bf1994fd756399b4fec93b49b0c6e2acdeeb3e"
-      # The `heph-govet` binary the `lint` / `format` targets exec, as an addr.
-      # Defaults to the plugin's own, which `install-go-plugin` builds and a
-      # release has. Only a workspace that builds another one sets it.
+      # The address of the `heph-govet` that the `lint` and `format` targets run. The
+      # plugin has its own, so set this only if the workspace builds another one.
       #govet: "//tools/heph-govet:build"
-  # Exec runners: a target can say *where* its command runs. See the
-  # `execrunner` package for a worked example, and docs/EXEC_RUNNERS.md for the
-  # contract. Neither plugin is compiled into the CLI; `gen-example` installs
-  # both into ~/.heph (built from this tree), and `install-release-plugins`
-  # installs them from the release an installed `heph` reports.
+  # A runner says where the command of a target runs. The `execrunner` package has
+  # an example, and docs/EXEC_RUNNERS.md explains runners. The next two plugins
+  # each have one. The scripts above install them too.
   #
-  # The devenv runner describes a build environment. A target enters it with
-  # `runner = "//execrunner:devenv_wrap"`, or a whole workspace does it once
-  # with `runner:` in the exec/bash driver options above.
+  # The devenv runner runs a command in a devenv shell. One target uses it with
+  # `runner = "//execrunner:devenv_wrap"`. A whole workspace uses it with `runner:`
+  # in the options of the `exec` and `bash` plugins.
   - path: ~/.heph/plugins/devenv/plugin-devenv.json
     options:
-      # Which `devenv` to resolve against. Defaults to `devenv` on PATH.
+      # The `devenv` to use. The default is the one on PATH.
       bin: "devenv"
-  # The oci plugin: `docker_build` / `oci_load` / `oci_pull` / `oci_push`, plus
-  # the `oci_runner` that runs targets inside a built image.
+  # The oci plugin builds, pulls and pushes container images. Its runner runs
+  # targets inside an image. See docs/plugins/oci.md.
   - path: ~/.heph/plugins/oci/plugin-oci.json
 #fuse:
 #  enabled: true
-# Remote (shared) caches. Each entry is keyed by a name and has a `uri` plus
-# `read`/`write` flags (both default true) and a `concurrency` request cap
-# (default 10). Supported schemes: s3://, gs://, az://, http(s):// (credentials
-# from the environment) and file:// / memory:// for local use. Blobs are
-# gzip-compressed and streamed (never held whole in memory). Writes fan out to
-# every writable cache in parallel (on a background task — the CLI stays open
-# until the upload drains); reads try caches in measured-latency order and pull
-# a whole revision from the first that has it. Measure/refresh the order with
-# `heph tool cache measure-latency`.
+# Remote caches, each under a name. `read` and `write` are true by default, and
+# `concurrency` is the most requests at a time (default 256). The `uri` can be
+# http(s)://, file:// or memory://. A cache on s3://, gs:// or az:// needs the
+# plugin of that vendor (docs/plugins/).
+#
+# heph writes to every writable cache in the background, and exits when the
+# uploads are done. It reads from the fastest cache that has the entry.
+# `heph tool cache measure-latency` measures again which one is the fastest.
 #caches:
 #  shared:
 #    uri: s3://my-bucket/heph-cache

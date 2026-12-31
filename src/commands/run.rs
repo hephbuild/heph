@@ -980,8 +980,8 @@ struct RunApp {
     shell: ShellFlag,
     fail_fast: bool,
     auto_approve: bool,
-    /// `--no-scratch`: run with every declared scratch cache absent. Implies a
-    /// forced rebuild, which the engine applies.
+    /// `--no-scratch`: run with a fresh, empty directory for every declared scratch
+    /// cache. Implies a forced rebuild, which the engine applies.
     scratch_off: bool,
     /// Shared approval queue: attached to the TUI view (so prompts render) and to
     /// the TUI approval handler (so keypresses resolve them). Unused in non-TUI

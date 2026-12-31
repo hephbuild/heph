@@ -1,6 +1,6 @@
-# Generated embed asset, produced by the in-tree go tool. `go_embed_src` keeps it
-# out of `_golist` (the decoupled lane), so the compile must resolve it through the
-# embed_src lane.
+# Generates an embedded asset with the Go tool of this workspace. The label
+# `go_embed_src` keeps the asset out of `_golist`, so the compile must resolve it
+# through its `embed_src` deps.
 target(
     name = "openapi_gen",
     driver = "bash",

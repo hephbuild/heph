@@ -903,7 +903,7 @@ pub async fn run<A: App + 'static>(
                 // and lost its runtime core. Its wakes then use tokio's
                 // cross-thread wake (`mio::Waker`, a kqueue `EVFILT_USER`),
                 // which macOS can drop (see `hproc::proc_exec` and
-                // `hcore::blocking`). With no ticker, one dropped wake for
+                // `docs/RCA_MACOS_WAKER.md`). With no ticker, one dropped wake for
                 // `Control::Resume` parks this loop forever: the frame is
                 // frozen, the engine is idle, and the process never exits.
                 //

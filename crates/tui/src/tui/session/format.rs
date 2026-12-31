@@ -7,8 +7,9 @@
 //! - [`META_FORMAT`] versions the *directory contract*: the file names, the
 //!   `lock` semantics, the id scheme, the cleanup rules. A viewer refuses a
 //!   newer one with an error that names both versions ([`MetaError::TooNew`]).
-//! - [`SNAPSHOT_VERSION`] versions [`SessionSnapshot`] (`status.json`, a
-//!   viewer's `--json`).
+//! - [`SNAPSHOT_VERSION`] versions [`SessionSnapshot`] as `status.json` holds it
+//!   on disk. `heph session show --json` prints the snapshot's fields without
+//!   this version.
 //! - `events.ndjson` has no version. Changes to it only add, under the same skew
 //!   rules as the plugin wire (`hcore::events` module docs).
 //!

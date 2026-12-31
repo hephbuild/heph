@@ -14,12 +14,17 @@ pub enum Lang {
 
 impl Lang {
     pub fn of(path: &str) -> Option<Self> {
-        let (_, extension) = path.rsplit_once('.')?;
+        let name = path.rsplit('/').next()?;
+        if name == "BUILD" {
+            return Some(Self::Hash);
+        }
+        let (_, extension) = name.rsplit_once('.')?;
         match extension {
             "rs" => Some(Self::Rust),
             "go" => Some(Self::Go),
             "c" | "h" | "proto" => Some(Self::C),
-            "nix" | "sh" | "toml" | "yml" | "yaml" => Some(Self::Hash),
+            "nix" | "sh" | "toml" | "yml" | "yaml" | "py" | "bzl" | "BUILD" | "hephconfig"
+            | "hephconfig2" => Some(Self::Hash),
             _ => None,
         }
     }
@@ -232,6 +237,22 @@ mod tests {
             .filter(|t| t.kind == Kind::Comment)
             .map(|t| (t.line, t.text))
             .collect()
+    }
+
+    #[test]
+    fn files_of_heph_are_read_by_name() {
+        for path in [
+            "BUILD",
+            "example/fmt/BUILD",
+            "a/go_variant.BUILD",
+            "a/rules.bzl",
+            "example/.hephconfig2",
+        ] {
+            assert_eq!(Lang::of(path), Some(Lang::Hash), "{path}");
+        }
+        for path in ["BUILD/data", "a.b/REBUILD", "a/BUILDER"] {
+            assert_eq!(Lang::of(path), None, "{path}");
+        }
     }
 
     #[test]

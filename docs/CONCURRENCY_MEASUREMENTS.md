@@ -1,26 +1,31 @@
 # Concurrency folklore re-measurements — 2026-07-31
 
-Two load-bearing claims in the tree cited evidence that was gitignored (and, for
-the first, since overwritten). Both were re-tested on 2026-07-31. Environment:
-macOS 26.5.2, arm64 (10-core M-series), tokio 1.52.3 (the version pinned in
-`Cargo.lock`), release builds, no other load on the machine, runs strictly
-serial.
+This page records measurements of concurrency claims that heph's design rested
+on. Sections 1 and 2 re-tested two claims on 2026-07-31. Their evidence was in
+gitignored files, and the evidence for the first had been overwritten.
 
-## 1. `block_in_place` "0.94 → 0.74 concurrency regression" (#180)
+The environment of sections 1 and 2 was macOS 26.5.2 on arm64 (10-core
+M-series), with tokio 1.52.3 (the version pinned in `Cargo.lock` at that time).
+The builds were release builds, nothing else ran on the machine, and the runs
+were strictly serial.
 
-**Claim** (`crates/core/src/blocking.rs` module doc, PR #180 body):
-`tokio::task::block_in_place` measured a concurrency regression 0.94 → 0.74 vs
-the dedicated `hcore::blocking` pool. The raw data lived in a gitignored
-`ai-docs/PERFORMANCE.md` that has since been rewritten; the workload, the host,
-and even the metric's definition are unrecoverable.
+## 1. `block_in_place` "0.94 → 0.74 concurrency regression"
 
-**Method.** Env-gated variant in `hcore::blocking::run`: with
-`HEPH_BENCH_BLOCK_IN_PLACE` set, every job runs via
-`tokio::task::block_in_place(catch_unwind(f))` instead of being queued to the
-pool. One binary serves both sides (no build-to-build variance); the candidate
-side is a wrapper script exporting the env var. `heph-bench` Tier A
-(`run inprocess`, interleaved reps), default corpus: 1000 bash targets across
-100 packages, seed 0.
+**Claim** (the body of
+[the PR that added the pool](https://github.com/hephbuild/heph/pull/180), and at
+that time the module doc of `crates/core/src/blocking.rs`): `tokio::task::block_in_place` measured a
+concurrency regression 0.94 → 0.74 against the dedicated thread pool that
+`hcore::blocking` had then. The raw data was in a gitignored
+`ai-docs/PERFORMANCE.md` that was later rewritten. The workload, the host, and
+the definition of the metric cannot be recovered.
+
+**Method.** `hcore::blocking::run` got a variant behind an environment variable.
+With `HEPH_BENCH_BLOCK_IN_PLACE` set, every job ran through
+`tokio::task::block_in_place(catch_unwind(f))` instead of going to the pool. Both
+sides used one binary, so no difference came from the build. The candidate side
+was a wrapper script that exported the variable. The benchmark was `heph-bench`
+Tier A (`run inprocess`, interleaved reps) on the default corpus: 1000 bash
+targets across 100 packages, seed 0.
 
 **Results** (candidate = `block_in_place`, baseline = dedicated pool):
 
@@ -30,46 +35,54 @@ side is a wrapper script exporting the env var. `heph-bench` Tier A
 | full-hit | 963.5 (n=8) | 990.4 (n=8) | +2.8% | 15.3% | ok |
 | incremental | 1015.0 (n=6) | 1036.1 (n=6) | +2.1% | 44.4% | ok |
 
-**Verdict: not reproduced.** Parity within noise on all three scenarios. The
-mild slowdowns on the short-job-dominated scenarios (full-hit, incremental) are
-directionally consistent with per-call handoff overhead but well under the
-noise thresholds.
+**Verdict: not reproduced.** The two sides were equal within noise in all three
+scenarios. Short jobs dominate the full-hit and incremental scenarios. Their small
+slowdowns fit the cost of a handoff per call, but are well under the noise
+thresholds.
 
 **What this does and does not change.**
 
-- The 0.94→0.74 figure should no longer be cited as the primary justification
-  for `hcore::blocking` — on the current code, on this host, at this corpus
-  size, it is not there.
-- The pool's other two justifications are untouched and remain sufficient:
-  inline-on-worker execution parks the runtime (reactor + timer wheel) — the
-  hang #180 actually fixed — and `block_in_place`/`spawn_blocking` require a
-  runtime context that does not exist when a cdylib plugin's future is polled
-  by a host worker.
-- Caveats: the original measurement's workload (a real monorepo with the go
-  plugin and remote cache), host (possibly Linux, possibly 2–4 core CI shape),
-  and era (#180-vintage code) are all different. Tier A exercises bash targets
-  with no plugin seam. A low-core-count re-run on Linux would strengthen the
-  verdict; this run refutes the number only for the macOS/many-core shape.
+- The 0.94→0.74 figure is not a reason for the design of `hcore::blocking`. It
+  did not appear with the code of that date, on this host, at this corpus size.
+  The module doc of `crates/core/src/blocking.rs` does not cite the figure.
+- One reason for `hcore::blocking` does not depend on the figure. A job that runs
+  inline on a worker blocks the runtime, with its reactor and its timers.
+  [The PR that added the pool](https://github.com/hephbuild/heph/pull/180) fixed
+  that hang.
+- The dedicated pool had one more reason at that time. `block_in_place` and
+  `spawn_blocking` need a runtime context, and there was none when a host worker
+  polled the future of a cdylib plugin. That reason is gone: calls between heph
+  and a plugin library run as tasks on a runtime, on both sides. So
+  `hcore::blocking` runs its jobs on tokio's blocking pool, with a semaphore as
+  the bound: https://github.com/hephbuild/heph/pull/313.
+- Limits of this result: the original measurement had another workload (a real
+  monorepo with the go plugin and remote cache), and older code (from the time the pool was added).
+  It also had another host, possibly Linux, possibly a CI runner with 2–4 cores.
+  Tier A runs bash targets and calls no plugin library. A run on Linux with few
+  cores would strengthen the verdict. This run refutes the number only for macOS
+  with many cores.
 
 ## 2. macOS dropped cross-thread wake (`docs/RCA_MACOS_WAKER.md`)
 
 **Claim.** Tokio's cross-thread waker (mio `EVFILT_USER` on kqueue) can drop
-wake-ups on macOS under heavy load, stranding any task awaiting an off-runtime
-wake — the RCA's confirmed-affected primitives were `spawn_blocking` JoinHandle
-awaits and `oneshot` with a `std::thread` sender. No isolated reproducer
-existed.
+wake-ups on macOS under heavy load. A task that awaits a wake from outside the
+runtime then waits forever. The RCA confirmed two affected primitives: awaits of
+a `spawn_blocking` JoinHandle, and `oneshot` with a `std::thread` sender. No
+isolated reproducer existed.
 
-**Method.** Standalone stress binary (source in the appendix), tokio pinned to
-1.52.3, exercising all RCA-affected primitives concurrently with per-slot
-progress watermarks and a pure-`std` watchdog (20 s stall threshold):
+**Method.** The test was a standalone stress binary (source in the appendix) with
+tokio pinned to 1.52.3. It used all the primitives that the RCA names, at the same
+time. It recorded the progress of each slot, and a watchdog written only with
+`std` reported a stall after 20 s:
 
-- `spawn_blocking` storm — 4×workers loops of 500 µs blocking jobs
-- cross-thread `oneshot` — senders fired from dedicated std threads
-- `tokio::process` child churn (`/usr/bin/true`) — SIGCHLD reaper path
-- task-spawn churn + `tokio::fs` traffic (routes through `spawn_blocking`)
+- many `spawn_blocking` jobs: 4×workers loops of 500 µs blocking jobs;
+- cross-thread `oneshot`: dedicated std threads sent the values;
+- many short `tokio::process` children (`/usr/bin/true`): the SIGCHLD reaper path;
+- many short tasks, and `tokio::fs` traffic (which goes through `spawn_blocking`).
 
-Two configurations, 9 minutes each: `workers = 10` (field shape) and
-`workers = 2` (CI shape — fewest rescuer polls if a wake is lost).
+There were two configurations, 9 minutes each. `workers = 10` is like the machine
+that showed the hang. `workers = 2` is like CI: it has the fewest other polls that
+could hide a lost wake.
 
 **Results.**
 
@@ -78,20 +91,25 @@ Two configurations, 9 minutes each: `workers = 10` (field shape) and
 | 10 workers | 540 s | 27,422,082 | 0 |
 | 2 workers | 540 s | 12,648,232 | 0 |
 
-**Verdict: not reproduced** — ~40M cross-thread wake deliveries with zero
-losses on the exact tokio version heph ships. This does not prove the field
-failure impossible (it had FUSE, memory pressure, hundreds of live processes,
-and hours of sustained load; the RCA itself never isolated a reproducer), but
-it is strong evidence that the *plain* primitives are not broken on current
-macOS + tokio 1.52.3, i.e. the hazard should be treated as a defense-in-depth
-concern, not a prohibition.
+**Verdict: not reproduced.** There were ~40M cross-thread wake deliveries with
+zero losses, on the tokio version that heph shipped at that time.
 
-**Consequences if a longer/harsher campaign also fails to reproduce:**
-`spawn_blocking` and off-runtime `oneshot` awaits become usable again on
-host-side paths, which unblocks simplification of `sandbox_cleaner`'s no-tokio
-stance, the macOS `proc_exec` condvar loops, and the TUI's
-tick-as-only-unlosable-wake reasoning. The `hcore::blocking` pool itself is
-justified independently (no-runtime-context at the plugin seam, see above).
+This does not prove that the failure seen in real use is impossible. That failure
+had FUSE, memory pressure, hundreds of live processes, and hours of sustained
+load. The RCA itself never isolated a reproducer. But the result is strong
+evidence that the *plain* primitives work on macOS 26.5.2 with tokio 1.52.3. So
+treat the hazard as a reason for an extra safeguard, not as a prohibition.
+
+**Consequences.** `hcore::blocking` awaits a `spawn_blocking` JoinHandle, so it
+relies on tokio's cross-thread wake. Three places still avoid that wake:
+
+- `sandbox_cleaner` runs its jobs on its own OS threads. It needs those threads
+  for another reason too: its jobs need a long-lived owner.
+- The macOS `proc_exec` loops wait on a condvar.
+- The TUI relies on its tick as the only wake that cannot be lost.
+
+If a longer and harder test also fails to reproduce the loss, these three can be
+simplified.
 
 ## 3. A plugin cdylib cannot use a default mimalloc build on macOS (2026-12-25)
 
@@ -101,13 +119,14 @@ mimalloc too?
 
 **On macOS it crashes.** mimalloc keeps its per-thread heap in *hard-coded*
 thread-local slots there (108 and 109 in v3, 89 in v2: `MI_TLS_MODEL_FIXED_SLOT`
-in its `prim.h`). Two copies in one process, the host's and the plugin's, read
-and write each other's heap pointer on every thread both run on.
+in its `prim.h`). The host and the plugin then have two copies in one process. On
+every thread that both run on, each copy reads and writes the heap pointer of the
+other.
 
-**Method.** A host binary and a cdylib, both release builds with `mimalloc`
-0.1.52 (libmimalloc-sys 0.1.49, v3.3.2), on macOS 27.2 arm64. Eight host threads call into the cdylib,
-which allocates, calls back into the host (which allocates and frees), and frees.
-The source is in the appendix.
+**Method.** The test had a host binary and a cdylib, both release builds with
+`mimalloc` 0.1.52 (libmimalloc-sys 0.1.49, v3.3.2), on macOS 27.2 arm64. Eight
+host threads called into the cdylib. The cdylib allocated, called back into the
+host (which allocated and freed), and freed. The source is in the appendix.
 
 | Plugin's allocator | Runs | Result |
 |---|---:|---|
@@ -118,23 +137,24 @@ The source is in the appendix.
 **A build setting fixes it.** `MI_HAS_TLS_SLOT=0` makes that copy ask macOS for a
 thread-local key of its own (`pthread_getspecific`) instead. mimalloc's source
 says this "also works but a bit slower". The `mimalloc` crate has no feature for
-it, so it has to come through `CFLAGS`. Not yet measured: whether a plugin gains
+it, so it has to come through `CFLAGS`. Nobody has measured whether a plugin gains
 anything from mimalloc, with or without that cost.
 
-From its source, not run here: on Linux mimalloc uses an ordinary thread-local,
-hidden in each library, so two copies do not share it. A dlopened copy needs the `local_dynamic_tls` feature: the
-default `initial-exec` model draws on a small reserve glibc keeps for libraries
-loaded after start.
+**Linux was not tested.** From its source, mimalloc uses an ordinary thread-local
+there, hidden in each library, so two copies do not share it. A dlopened copy
+needs the `local_dynamic_tls` feature. The default `initial-exec` model uses a
+small reserve that glibc keeps for libraries loaded after start.
 
 ## 4. Lower priority for child processes: no effect seen on macOS (2026-12-25)
 
 **Question.** heph fills every core with compilers. If its own runtime workers
 wait behind them for a core, running children at a lower priority would help.
 
-**Method.** A tokio 1.54.1 runtime with one worker per core drives a 1 ms
-heartbeat while 24 CPU-bound children run through it on 12 cores, at `nice 0` or
-`nice 10`. Six interleaved rounds after a warm-up, on macOS 27.2 arm64, while other
-builds kept the machine at a load of 28 to 40. Median of the six, with the range:
+**Method.** A tokio 1.54.1 runtime with one worker per core drove a 1 ms
+heartbeat. At the same time, 24 CPU-bound children ran through it on 12 cores, at
+`nice 0` or `nice 10`. There were six interleaved rounds after a warm-up, on macOS
+27.2 arm64. Other builds kept the machine at a load of 28 to 40. The table gives
+the median of the six, with the range:
 
 | | `nice 0` | `nice 10` |
 |---|---:|---:|
@@ -143,12 +163,13 @@ builds kept the machine at a load of 28 to 40. Median of the six, with the range
 | heartbeat p99 (ms) | 9.0 (7.8–11.2) | 8.8 (4.5–12.0) |
 | wakes over 10 ms, of about 520 | 5 (4–8) | 5 (3–9) |
 
-**Verdict: inconclusive**, so heph leaves children at its own priority. No
-difference showed, but the other builds ran at normal priority and competed with
-the runtime either way, which could hide one. An idle machine would settle it.
-The delays are real: about 1% of wakes come over 10 ms late. Linux schedules
-differently and was not measured. `HEPH_LT_BURN` and `HEPH_LT_NICE` on the
-`cache_load` harness run the same comparison through the real engine.
+**Verdict: inconclusive**, so heph leaves children at its own priority. The
+measurement showed no difference. But the other builds ran at normal priority and
+competed with the runtime in both cases, which could hide one. A run on an idle
+machine would answer the question. The delays are real: about 1% of wakes came
+over 10 ms late. Linux schedules differently and was not measured. `HEPH_LT_BURN`
+and `HEPH_LT_NICE` on the `cache_load` harness run the same comparison through the
+real engine.
 
 ## Appendix: waker stress reproducer
 
@@ -167,8 +188,8 @@ tokio = { version = "=1.52.3", features = ["full"] }
 debug = true
 ```
 
-`src/main.rs`: see `docs/waker_repro.rs` (checked in next to this file, exactly
-as run).
+`src/main.rs` is `docs/waker_repro.rs`, next to this file, exactly as it was
+run.
 
 ## Appendix: two mimallocs in one process
 

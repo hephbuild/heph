@@ -1,9 +1,9 @@
 # The `jq` plugin
 
-Takes a value out of a JSON file with [jq](https://jqlang.org). It is also the
-example of a plugin written in Starlark: a manifest, one function, and another
-project's released binary, pinned by checksum. jq itself comes from its own
-release, and is downloaded when a target first runs it.
+This plugin takes a value out of a JSON file with [jq](https://jqlang.org). It is also
+the example of a plugin written in Starlark. It has a manifest, one function, and the
+released binary of another project, pinned by checksum. jq itself comes from its own
+release, and heph downloads it when a target first runs it.
 
 ## Install
 

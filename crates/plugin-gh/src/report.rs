@@ -7,8 +7,8 @@
 //!   in Actions has all four properties, so they are the primary live channel.
 //! - **The JSON document** is what an agent reads to decide what to do next.
 //!   It is unbounded and written to a file.
-//! - **The embedded JSON** is a *different, hard-capped* document for an agent
-//!   that can only fetch the comment through the API. See [`EMBED_MAX`].
+//! - **The embedded JSON** is a *different, hard-capped* document in the job
+//!   summary, for an agent that has only that. See [`EMBED_MAX`].
 
 use crate::render::{fmt_duration, truncate_chars};
 use crate::tally::{Counters, RootFailure, Tally};
@@ -16,12 +16,11 @@ use crate::tally::{Counters, RootFailure, Tally};
 /// Schema identifier. Field names never change within a version.
 pub(crate) const SCHEMA: &str = "heph.gha/1";
 
-/// Hard cap on the JSON embedded in a comment body.
+/// Hard cap on the JSON embedded in the job summary.
 ///
-/// The embed is **not** the same document as the file. It is inside a body that
-/// GitHub caps at 65,536 characters. The header, the failure boxes and every
-/// other step's section in the same job share that budget. At 20k targets the
-/// full document is tens of KiB and would fill the comment.
+/// The embed is **not** the same document as the file. It shares the summary's
+/// budget with the failures and the tables, and the full document also has the
+/// logs.
 ///
 /// So the embed carries counters, status, elapsed and **root addrs only**: no
 /// log tails, no slowest list, no package rollups. It takes its budget *first*,
@@ -120,7 +119,7 @@ fn root_json(r: &RootFailure) -> serde_json::Value {
     })
 }
 
-/// The compact document embedded in a comment body, guaranteed to fit
+/// The compact document embedded in the job summary, guaranteed to fit
 /// [`EMBED_MAX`] **and to parse**.
 ///
 /// Root addrs are dropped oldest-first until it fits, and the JSON itself

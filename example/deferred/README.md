@@ -15,77 +15,77 @@ heph inspect hashin //deferred:image     # 793e79ba462c87de — moved
 
 ## What to read for
 
-**The value lives in one place.** `//deferred:version` is the only thing that
-knows what the version is. `//deferred:image` names it with
-`${read://deferred:version}` and holds no copy — so there is no second file for
-someone to keep in sync, and no way for the two to drift.
+**The value is in one place.** Only `//deferred:version` knows what the version is.
+`//deferred:image` names it with `${read://deferred:version}` and holds no copy. There
+is no second file to keep in sync, so the two cannot become different.
 
-**The key derives from what the value was derived from, not from the string.**
-That is the two `inspect hashin` runs above, and it is the thing no other build
-system can express. Bazel, Gradle, Buck2, Pants and Nix all pass a computed value
-across the boundary as a bare string, so the producer never becomes a node — and
-then the cache key can only be all-or-nothing about it: hash the string and
-over-invalidate, or hide it and sanction staleness. Every one of them also has to
-re-run the producer eagerly on *every* build, which is why every one of them
-documents some version of *"only use fast commands here."*
+**The key comes from what the value was derived from, not from the string.** The two
+`inspect hashin` runs above show this, and no other build system can express it.
+Bazel, Gradle, Buck2, Pants and Nix all pass a computed value across the boundary as a
+bare string, so the producer never becomes a node. The cache key then has only two
+choices. It can hash the string and invalidate too much, or leave the string out and
+accept stale results. Each of these systems also has to re-run the producer eagerly on
+*every* build. That is why each of them documents some version of *"only use fast
+commands here."*
 
-Here the producer declares `version` and `notes` as deps. Editing `notes` re-runs
-it, produces the same bytes, and invalidates nothing. Editing `version` moves the
-value, and the consumer misses.
+Here the producer declares `version` and `notes` as deps. An edit of `notes` re-runs
+the producer, gives the same bytes and invalidates nothing. An edit of `version`
+changes the value, and the consumer misses the cache.
 
-**The def stays pure.** `heph inspect def //deferred:image` shows the *reference*,
-not the ARN — so `query` and `inspect` never trigger a build, cycle detection still
-works at parse, and evaluation never blocks on one. That last is the whole of Nix's
-import-from-derivation problem, which nixpkgs forbids outright. What is here is IFD
-with the recursion cut off at one level.
+**The def stays pure.** `heph inspect def //deferred:image` shows the *reference*, not
+the value. So `query` and `inspect` never trigger a build, cycle detection still works
+at parse, and evaluation never waits for a build. Nix has exactly that last problem
+with import-from-derivation (IFD), which nixpkgs forbids. This feature is like IFD,
+but with the recursion limited to one level.
 
-**Both modes take a reference, and the discriminator is the argument.** heph
-claims a `${…}` only when what follows the kind is an absolute address — so
-`${src:0:3}` and `${FOO:-d}` stay bash, `${read://a:b}` is an arithmetic error or
-`""` in bash and therefore nobody's, and `$$` is not `${`, so `echo tmp.$$` still
-prints a PID.
+**Both `bash` and `exec` targets take a reference, and the argument decides what is
+one.** heph treats a `${…}` as a reference only when an absolute address follows the
+kind:
 
-What *does* change with the shell: heph substitutes, it does not quote.
-`//deferred:image` is `bash` and splices the value into a shell program;
-`//deferred:version-copy` is `exec` and hands a path to `cp` as one argv element,
-where nothing parses it. The two targets are there to show that difference.
+- `${src:0:3}` and `${FOO:-d}` stay bash.
+- `${read://a:b}` is an arithmetic error or `""` in bash, so no bash script uses it.
+- `$$` is not `${`, so `echo tmp.$$` still prints a PID.
+
+One thing *does* depend on the shell: heph substitutes, and does not quote.
+`//deferred:image` is `bash`, and heph puts the value into a shell program.
+`//deferred:version-copy` is `exec`, and heph gives a path to `cp` as one argv
+element, which nothing parses. The two targets show that difference.
 
 ## Two kinds
 
-`${read://x:y}` is the producer's **contents**; `${src://x:y}` is the sandbox
-**path** of its artifact. `//deferred:version-copy` uses the second — `cp` wants
-a file to copy, not a value to paste:
+`${read://x:y}` is the producer's **contents**. `${src://x:y}` is the sandbox **path**
+of its artifact. `//deferred:version-copy` uses the second kind, because `cp` needs a
+file to copy and not a value:
 
 ```bash
 heph run //deferred:version-copy
 ```
 
-That target is the case `$SRC_<GROUP>` could never serve. Expanding `$SRC_<GROUP>`
-needs a shell; an `exec` target has none, so before this there was no way to put a
-dep's path into its argv at all.
+`$SRC_<GROUP>` cannot do this. Its expansion needs a shell, and an `exec` target has
+none. With `${src:}`, heph itself puts the dep's path into the argv.
 
-Both are hashed edges. The difference is that `${src:}` stages the bytes, and
-that it deliberately does *not* import the producer's `transitive` environment
-the way a `deps` entry would: writing a path expression asks for a path. Either
-may name an output group — `${src://tools:cli|bin}` — for a producer that emits
-more than one file.
+Both kinds are hashed edges. `${src:}` also stages the bytes. Unlike a `deps` entry,
+it does *not* import the producer's `transitive` environment. This is on purpose: a
+path expression asks only for a path. Both kinds can name an output group, as in
+`${src://tools:cli|bin}`, for a producer that emits more than one file.
 
 ## What is refused
 
-Two commented-out targets at the bottom of the BUILD file. Uncomment either and
-heph says where the value belongs.
+There are two commented-out targets at the bottom of the BUILD file. Uncomment the
+first, `no`, and heph says where the value belongs. The second, `also-ok`, works. It
+shows a reference in a `bash` target.
 
-A reference never changes which targets *exist* — only what one does. So it is
-rejected in `deps`, `tools`, `runner`, `out`, `name`, a glob and an address filter,
-in every driver at once, because the reservation lives in the shared string decoder
-rather than in a per-field flag.
+A reference never changes which targets *exist*, only what a target does. So heph
+rejects it in `deps`, `tools`, `runner`, `out`, `name`, a glob and an address filter.
+This holds for every driver, because the shared string decoder does the check, and not
+a flag on each field.
 
-An unknown `${…}` kind is left alone, so `${FOO:-default}` and every other shell
-construct still works in a deferrable field. There is deliberately no
-`${env:NAME}`: it is legal bash (`${var:offset}`), and the value it would have
-carried composes from a `pass_env` producer plus `${read:}` — which keeps the
-variable's *name* in the cache key and gives `inspect deps` something to say.
+heph does not touch an unknown `${…}` kind, so `${FOO:-default}` and every other shell
+construct still works in a deferrable field. There is no `${env:NAME}`, on purpose,
+because it is legal bash (`${var:offset}`). To get such a value, combine a `pass_env`
+producer with `${read:}`. That keeps the variable's *name* in the cache key, and
+`inspect deps` can show the producer.
 
-See `docs/DEFERRED_VALUES.md` for the mechanism, the two hashes, and the
-config, label or credential test that decides which of `${read:}`,
-`${runtime_read:}` or a credential a value belongs to.
+`docs/DEFERRED_VALUES.md` explains the mechanism and the two hashes. It also has the
+config, label or credential test. That test decides whether a value belongs in
+`${read:}`, in `${runtime_read:}` or in a credential.

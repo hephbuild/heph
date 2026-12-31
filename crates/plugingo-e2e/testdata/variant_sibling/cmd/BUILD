@@ -1,7 +1,7 @@
-# The `release` variant is declared ONLY here at //cmd. Building
-# //cmd:build@v=release threads vp=cmd onto the //lib dependency, whose own
-# ancestry does not contain `release` (cmd is a sibling) — so it must resolve
-# from this package's own declaration (states_at).
+# ONLY `//cmd` declares the `release` variant. A build of `//cmd:build@v=release` puts
+# `vp=cmd` on the `//lib` dependency. `cmd` is a sibling of `lib`, so no ancestor of
+# `lib` declares `release`. The variant must therefore resolve from the declaration in
+# this package (`states_at`).
 provider_state(
     provider = "go",
     variants = {"release": {"goos": "linux", "goarch": "amd64"}},

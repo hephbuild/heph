@@ -1,11 +1,12 @@
 # A tool from nixpkgs, and a target that uses it. See docs/plugins/nix.md.
 #
-# Requires `nix` on PATH (any version with `nix build` / flakes).
+# It needs `nix` on PATH, in any version that has `nix build` and flakes.
 #
-# `nixpkgs` pins a full commit, so every machine gets the same ripgrep, and one
-# that finds `check` in the remote cache does not run nix at all. A branch such
-# as `nixos-unstable` works too, but then nix runs on every machine. To move the
-# pin, take the `Revision` that this prints:
+# `nixpkgs` names a full commit, so every machine gets the same ripgrep. A machine
+# that finds `check` in the remote cache does not run nix at all. A branch such as
+# `nixos-unstable` works too, but then nix runs on every machine. To move to a newer
+# commit, use the `Revision` that this command prints:
+#
 #   nix flake metadata github:NixOS/nixpkgs/nixos-unstable
 
 nix_tools = target(
@@ -19,9 +20,8 @@ nix_tools = target(
 target(
     name = "check",
     driver = "bash",
-    # Multi-output tool targets (one Output per program) are referenced
-    # directly — pluginexec symlinks each program file into the bin dir on
-    # PATH. Pick a single program with `|<name>` if needed.
+    # `nix_tools` has one output per program, and heph puts every one of them on
+    # PATH. To take only one program, name it: `//nix:nix_tools|rg`.
     tools = nix_tools,
     run = ["rg --version > $OUT"],
     out = "check.txt",

@@ -15,14 +15,19 @@ sent privately are not accepted.
 
 ## Using AI
 
-AI-assisted contributions are welcome. AI slop isn't. heph is itself built with a
-lot of AI help, so the question is never which tool you used, but whether you
-stand behind the result.
+AI-assisted contributions are welcome. AI slop isn't. heph itself is built with a lot
+of AI help, so which tool you used never matters. What matters is that you take
+responsibility for the result.
 
-Slop is output that nobody checked before asking someone else to: code its author
-can't explain, a fix for a bug nobody reproduced, or a wall of text around one
-sentence of substance. It takes a minute to generate and an hour to review. A
-contribution should be worth more to heph than the time it takes to review.
+Slop is output that nobody checked before they asked someone else to check it. For
+example:
+
+- code that its author can't explain;
+- a fix for a bug that nobody reproduced;
+- a very long text that holds one useful sentence.
+
+Slop takes a minute to generate and an hour to review. A contribution should be worth
+more to heph than the time it takes to review.
 
 If you use AI:
 
@@ -34,19 +39,19 @@ If you use AI:
 - **Verify what it finds.** Reproduce a bug or security issue yourself before
   reporting it, and include the steps.
 - **Speak for yourself.** Write descriptions and replies in your own words, and
-  keep them short. Don't paste a reviewer's question into a chatbot and its answer
-  back. Translating your own words is fine.
-- **Stay in the loop.** Don't let an agent open issues, pull requests or comments
-  without you reviewing each one first.
+  keep them short. Don't paste a reviewer's question into a chatbot and then paste
+  its answer back. Translating your own words is fine.
+- **Stay in control.** Don't let an agent open issues, pull requests or comments
+  unless you review each one first.
 
-Pull requests and issues that ignore this may be closed without a detailed review,
-and repeat offenders may be blocked. If you're learning, you're welcome here: start
-small and ask questions.
+We may close pull requests and issues that ignore these rules without a detailed
+review. We may block people who ignore them repeatedly. If you're learning, you're
+welcome here: start small and ask questions.
 
-These rules are for outside contributors. heph's maintainers are exempt and use AI
-at their own discretion.
+These rules are for outside contributors. They do not apply to heph's maintainers,
+who decide for themselves how they use AI.
 
-They draw on the policies of [LLVM](https://llvm.org/docs/AIToolPolicy.html),
+The rules are based on the policies of [LLVM](https://llvm.org/docs/AIToolPolicy.html),
 [Ghostty](https://github.com/ghostty-org/ghostty/blob/main/AI_POLICY.md),
 [the Linux kernel](https://docs.kernel.org/process/generated-content.html),
 [curl](https://curl.se/dev/contribute.html) and
@@ -77,8 +82,8 @@ Run `devenv build`, then point RustRover at:
 
 heph is published under the [PolyForm Shield License 1.0.0](LICENSE.md), and
 commercial licenses are available separately. The [CLA](CLA.md) lets the maintainer
-include your work in both, and change heph's license later, without asking each
-contributor. You keep the copyright in what you contribute.
+include your work under both licenses, and change heph's license later, without asking
+each contributor. You keep the copyright in what you contribute.
 
 By opening a pull request you accept the CLA for everything in it. The "CLA" check
 records that, and a pull request isn't merged until it passes. Everyone with a commit
