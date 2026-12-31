@@ -216,11 +216,7 @@ fn progress_bar(done: usize, total: usize, cells: usize) -> String {
     s
 }
 
-/// `updated 14:02:11Z`, quantized to 5-second granularity.
-///
-/// An unchanged body is not sent again. An exact clock would change on every
-/// render, so every timer tick would PATCH even when nothing about the build
-/// changed.
+/// The time of an update, rounded down to 5 seconds: `14:02:10Z`.
 pub(crate) fn fmt_clock(unix_ms: u64) -> String {
     let secs = (unix_ms / 1000) / 5 * 5;
     let h = (secs / 3600) % 24;
@@ -1697,8 +1693,8 @@ mod tests {
         }
     }
 
-    /// Prints the rendered views, to compare by eye with the mockups in
-    /// `docs/GHA_REPORTING.md`. Ignored because it asserts nothing.
+    /// Prints the rendered views, to check them by eye. Ignored because it
+    /// asserts nothing.
     ///
     /// `cargo test -p plugin-gh preview -- --ignored --nocapture`
     #[test]
