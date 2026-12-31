@@ -31,7 +31,7 @@ nothing runs twice for no reason.
 It works for any command, so you can start with your slowest check.
 
 > [!WARNING]
-> heph is alpha: expect breaking changes. heph does not sign results yet.
+> heph is alpha: expect breaking changes.
 
 ## Install
 
