@@ -23,7 +23,7 @@ A new integration test file in `crates/e2e/tests/` goes in `tests/e2e/` and gets
 
 ### Where it runs in CI
 
-Every test runs on all three platforms, except `plugingo-e2e`: it runs on linux/amd64 only, sharded, apart from two smoke tests on the other two.
+Every test runs on all three platforms, except `plugingo-e2e`: it runs on linux/amd64 only, sharded, apart from a few Go smoke tests on the other two (`CLAUDE.md`, "What CI runs where", lists them).
 
 Tests run under cargo-nextest, one process per test, with a 10-minute kill in CI (`.config/nextest.toml`); a `static` lock that serialised tests within one binary serialises nothing there.
 
