@@ -14,24 +14,23 @@ pub use view::{PathMapping, ViewContent};
 use std::io;
 use std::path::PathBuf;
 
-/// A reader that fails once `stop` reads true, so a long copy of a single
-/// entry ([`unpack::unpack_with_stop`], [`tar::TarPacker::pack_with_stop`])
-/// stops within one chunk instead of running to the end of the entry.
+/// A reader that fails once `stop` returns true. With it, the copy of a long entry
+/// ([`unpack::unpack_with_stop`], [`tar::TarPacker::pack_with_stop`]) stops within
+/// one chunk and does not run to the end of the entry.
 ///
-/// `stop` is polled on every `read` call, i.e. once per buffer-sized chunk:
-/// for a cancellation token that is an atomic load per chunk, and nothing is
-/// allocated unless it fires.
+/// Every `read` calls `stop` once. For a cancellation token that is one atomic
+/// load per chunk, and nothing is allocated until it stops.
 ///
-/// Public for a driver that unpacks in-process (a release-asset plugin's `extract`),
-/// whose decompressor would otherwise run to the end of a stream past a
-/// cancellation.
+/// It is public for a driver that unpacks in-process (e.g. the `extract` of a
+/// release-asset plugin). Without it, the decompressor would run to the end of the
+/// stream after a cancellation.
 pub struct StopRead<'a, R: ?Sized> {
     pub(crate) inner: &'a mut R,
     pub(crate) stop: &'a dyn Fn() -> bool,
 }
 
 impl<'a, R: ?Sized> StopRead<'a, R> {
-    /// `inner`, failing every `read` once `stop` reads true.
+    /// Reads from `inner`. Every `read` fails once `stop` returns true.
     pub fn new(inner: &'a mut R, stop: &'a dyn Fn() -> bool) -> Self {
         Self { inner, stop }
     }
@@ -61,18 +60,13 @@ pub enum WalkEntryKind {
     File {
         data: Box<dyn io::Read>,
         x: bool,
-        /// Byte length of `data`.
+        /// The number of bytes in `data`. It must be exact, because code that
+        /// packs a walk again writes exactly this many bytes.
         ///
-        /// Carried because a tar header must state an entry's size *before* its
-        /// bytes, so anything re-packing a walk (see
-        /// [`ViewContent`](view::ViewContent)) would otherwise have to buffer
-        /// each entry whole just to measure it. Every producer already knows
-        /// this — a tar walker reads it from the header it just parsed, a file
-        /// walker from `stat`, an in-memory one from `len` — so surfacing it
-        /// makes streaming re-packs possible at no cost.
-        ///
-        /// Must equal the number of bytes `data` yields; a re-pack writes
-        /// exactly this many.
+        /// A tar header has the size of an entry *before* its bytes. Without
+        /// this field, [`ViewContent`](view::ViewContent) would have to hold
+        /// each entry whole in memory to measure it. Every producer already
+        /// knows the size: from the tar header, from `stat` or from `len`.
         size: u64,
     },
     Symlink {
@@ -80,31 +74,30 @@ pub enum WalkEntryKind {
     },
 }
 
-/// Where a [`Content`]'s bytes are kept, named so that a reader holding only
-/// this value can read them again — in another process included. See
-/// [`Content::origin`].
+/// Where the bytes of a [`Content`] are kept. A reader that has only this value can
+/// read them again, also in another process. See [`Content::origin`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Origin {
-    /// The entry whose hashout is `hashout` in revision `revision` (a hashin,
-    /// or the `{hashin}_{nanos}` key of an uncached revision) of target
-    /// `addr`, in heph's local cache.
+    /// The entry with hashout `hashout` in revision `revision` of target `addr`,
+    /// in heph's local cache. `revision` is a hashin, or the `{hashin}_{nanos}`
+    /// key of an uncached revision.
     Cache {
         addr: String,
         revision: String,
         hashout: String,
     },
-    /// A file read in place, never copied into a cache: `path` is the file,
-    /// absolute; the content presents it as the single entry `out_path`, with
-    /// exec bit `x` and the hashout recorded when it was hashed.
+    /// A file that is read in place and never copied into a cache. `path` is its
+    /// absolute path. The content has the single entry `out_path`, with the exec
+    /// bit `x`, and the hashout recorded when the file was hashed.
     File {
         path: PathBuf,
         out_path: String,
         x: bool,
         hashout: String,
     },
-    /// A path-rewriting view of `source`: each `(source path, path)` pair is an
-    /// entry of the source the view keeps and the path it presents it at, in
-    /// source order. Entries of the source not listed are dropped.
+    /// The files of `source` at other paths. Each `(source path, path)` pair is an
+    /// entry of the source and its path in the view, in source order. An entry
+    /// that is not listed is not in the view.
     View {
         source: Box<Origin>,
         paths: Vec<(PathBuf, PathBuf)>,
@@ -117,9 +110,9 @@ pub enum Type {
     Cpio,
 }
 
-/// Auto-trait for any type that is both `Read` and `Seek`, used to box
-/// seekable readers behind `dyn`. Required by FUSE-backed sandbox layers
-/// that index a tar once and pread by offset thereafter.
+/// Implemented by every type that is both `Read` and `Seek`, so that a seekable
+/// reader can be a `dyn` box. The sandbox layers on FUSE need it: they index a tar
+/// once and then read by offset.
 pub trait ReadSeek: io::Read + io::Seek {}
 impl<T: io::Read + io::Seek> ReadSeek for T {}
 
@@ -131,88 +124,82 @@ impl std::fmt::Debug for dyn Content {
 
 pub trait Content: Send + Sync {
     fn reader(&self) -> anyhow::Result<Box<dyn io::Read>>;
-    /// [`reader`](Self::reader) for a thread that must not wait, as a plugin's worker: of bytes that
-    /// are read already, with no wait for anything but the disk. `None`, also for a failure:
-    /// `reader` has it, or says why not, on a thread that may block.
+    /// [`reader`](Self::reader) for a thread that must not wait, such as a worker of a plugin. It
+    /// gives bytes that heph already has, and waits for nothing but the disk. `None` if there are
+    /// none or on a failure. The caller then calls `reader` on a thread that may block.
     fn ready_reader(&self) -> Option<Box<dyn io::Read>> {
         None
     }
     fn walk(&self) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<WalkEntry>> + '_>>;
     fn hashout(&self) -> anyhow::Result<String>;
-    /// Relative paths of the file and symlink entries in this content —
-    /// directory entries excluded. Intended for callers that only need the set
-    /// of materialized paths (e.g. output-collision detection), not the bytes.
+    /// Relative paths of the file and symlink entries, without the directory
+    /// entries. For a caller that needs only the paths and not the bytes (e.g.
+    /// the detection of output collisions).
     ///
-    /// The default enumerates via [`Content::walk`], which for stream-only
-    /// backings reads (and discards) file data to advance. Seekable, indexable
-    /// backings (tar-backed cache artifacts) override this with a header-only
-    /// scan that seeks past data — keeping the format detail behind the trait.
+    /// The default uses [`Content::walk`], which reads all file data when the
+    /// content is only a stream. A content with a seekable tar (a cache artifact)
+    /// overrides this, reads only the headers and seeks past the data.
     fn entry_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
         self.walk()?.map(|r| r.map(|e| e.path)).collect()
     }
-    /// Returns a seekable handle to the underlying bytes when the backing
-    /// store supports random access (sqlite blobs, on-disk files). Backends
-    /// without efficient seek (pipes, streams) return `Ok(None)` and the
-    /// caller falls back to the copy path.
+    /// A seekable reader of the bytes, if the store has random access (sqlite
+    /// blobs, files on disk). A store that cannot seek cheaply (pipes, streams)
+    /// returns `Ok(None)`, and the caller then copies the bytes.
     fn seekable_reader(&self) -> anyhow::Result<Option<Box<dyn ReadSeek + Send>>> {
         Ok(None)
     }
-    /// Cheap byte-size hint used by the engine's auto-mode router to weigh
-    /// FUSE vs unpack-copy without reading the underlying bytes. `None`
-    /// means the backend cannot answer cheaply; callers treat that as 0
-    /// for threshold checks.
+    /// The size in bytes, without reading the bytes. In auto mode, the engine uses
+    /// it to choose between FUSE and an unpacked copy. `None` means that there is
+    /// no cheap answer, and callers count that as 0 against a threshold.
     fn byte_size(&self) -> Option<u64> {
         None
     }
-    /// The on-disk path backing this content, when it is a real file on the
-    /// local filesystem (e.g. an on-disk cache artifact). `None` for synthetic
-    /// or non-file backends (in-memory, sqlite blobs). Lets an in-process
-    /// consumer open the file directly instead of streaming its bytes — notably
-    /// the stable-ABI seam, where a guest can read the file rather than pulling
-    /// it chunk-by-chunk across the vtable.
+    /// The path of this content, when it is a real file on the local disk (e.g. a
+    /// cache artifact). `None` for other stores (memory, sqlite blobs). A
+    /// consumer can then open the file itself. In particular, a plugin does not
+    /// have to get the bytes from heph chunk by chunk.
     ///
-    /// Two rules, both load-bearing:
+    /// Two rules:
     ///
-    /// 1. **Open it before dropping the `Content` it came from; never store
-    ///    it.** Unlike [`reader`](Self::reader) and
-    ///    [`seekable_reader`](Self::seekable_reader), which hand back an open
-    ///    handle that pins its inode, a `PathBuf` is detached — whatever keeps
-    ///    the bytes from being reclaimed is tied to the `Content`, not to the
-    ///    path, so the file may be gone once the handle drops. The path is also
-    ///    host- and revision-specific (an absolute path under a particular
-    ///    user's cache), so it must never be embedded in a target's output: that
-    ///    would make a content-addressed artifact machine-specific.
-    /// 2. **Answer `None` rather than a path that does not exist.** Callers treat
-    ///    `Some` as "open this", with no fallback to the byte stream, so a stale
-    ///    path turns a working read into a hard error rather than a slow one.
+    /// 1. **Open the path before you drop the `Content`, and never store it.**
+    ///    Only the `Content` protects the file from deletion, so the file may be
+    ///    gone after the drop. [`reader`](Self::reader) and
+    ///    [`seekable_reader`](Self::seekable_reader) do not have this problem,
+    ///    because they return an open file. Also never write the path into the
+    ///    output of a target: it depends on the host, the user and the revision.
+    /// 2. **Return `None` for a path that does not exist.** A caller opens the
+    ///    path of a `Some` and does not fall back to the byte stream. So a wrong
+    ///    path is an error, where `None` would only be slower.
     ///
-    /// What backs rule 1 is per-implementation; the engine's cache artifacts
-    /// document their own guarantee, and it is not the same for every `Content`.
+    /// How a `Content` protects its file differs per implementation. The cache
+    /// artifacts of the engine document their own guarantee.
     fn file_path(&self) -> Option<std::path::PathBuf> {
         None
     }
-    /// Where this content's bytes are kept, for a reader that will hold
-    /// nothing but the answer — the approval notice a session records
-    /// ([`crate::approval_notice`]). `None` (the default): nowhere such a
-    /// reader can name — in memory, or a stream.
+    /// Where the bytes of this content are kept, for a reader that has only this
+    /// value, such as the reader of a recorded approval notice
+    /// ([`crate::approval_notice`]). `None` (the default) when there is no such
+    /// place: the bytes are in memory, or a stream.
     ///
-    /// Naming the place does not keep the bytes there: an uncached revision
-    /// may still be only in this process's memory (the engine moves it into
-    /// the local cache before handing an origin out), and a cache entry can
-    /// be gc'd. A reader degrades to "unavailable", never to other bytes: a
-    /// cache entry is matched by hashout, a file by its recorded hash.
+    /// The value does not keep the bytes there. An uncached revision may be only
+    /// in this process's memory, and the engine moves it into the local cache
+    /// before it gives out an origin. The gc can delete a cache entry. The
+    /// reader then reports that the bytes are unavailable. It never gets other
+    /// bytes, because a cache entry is found by its hashout and a file by its
+    /// recorded hash.
     fn origin(&self) -> Option<Origin> {
         None
     }
-    /// Work this content's bytes wait on before they can be read: a plugin
-    /// asset not yet fetched into the plugin store, which nothing downloads
-    /// until a consumer is staged. The engine awaits it under the request's
-    /// cancellation before it stages a consumer, so a failure comes before
-    /// the consumer's run. Dropping the future stops waiting; the work may go
-    /// on for another waiter.
+    /// The work that must finish before the bytes can be read. An example is a
+    /// plugin asset that is not in the plugin store yet: heph downloads it only
+    /// when it stages a consumer. `None` (the default) means readable now.
     ///
-    /// `None` (the default): readable now. A content that presents another
-    /// (a view) forwards its source's.
+    /// The engine awaits it before it stages a consumer, so a failure comes
+    /// before the consumer's run. A cancellation of the request ends the wait.
+    /// Dropping the future only ends the wait: the work may continue for another
+    /// waiter.
+    ///
+    /// A content that wraps another one (a view) returns the work of its source.
     fn pending(&self) -> Option<futures::future::BoxFuture<'static, anyhow::Result<()>>> {
         None
     }

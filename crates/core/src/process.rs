@@ -1,21 +1,21 @@
-//! How a child process ended, and the signal vocabulary heph speaks to one.
+//! How a child process ended, and the signals heph sends to one.
 //!
-//! These live in the leaf crate because two layers that do not depend on each
-//! other both need them: the driver contract (`hplugin`: `ProcessFailed.exit`,
-//! `RunStdio::Inherit`) and the subprocess layer (`execrunner`'s foreground
-//! spawn), which turns them into `kill`/`sigaction` calls.
+//! These types are in the leaf crate because two layers need them that do not
+//! depend on each other. One is the driver contract (`hplugin`:
+//! `ProcessFailed.exit`, `RunStdio::Inherit`). The other is the subprocess layer
+//! (`execrunner`'s foreground spawn), which makes `kill` and `sigaction` calls
+//! from them.
 //!
-//! Every number here is an **OS-local** signal number, meaningful only on the
-//! host that produced it (SIGUSR1 is 10 on Linux and 30 on macOS). It crosses
-//! the plugin seam between a host and a cdylib loaded into the same process,
-//! never a machine boundary, and is never persisted: no cache entry, event or
-//! hash holds one.
+//! Every signal number here is **local to the OS** and has a meaning only on the
+//! host that produced it: SIGUSR1 is 10 on Linux and 30 on macOS. It passes
+//! between heph and a plugin library in the same process, but never to another
+//! machine. It is never stored: no cache entry, event or hash holds one.
 
 /// How a process ended, when it did not succeed or when the caller needs the
 /// status itself (an entrypoint's code is heph's exit code).
 ///
-/// Not std's `ExitStatus`: that has no portable constructor, so it cannot be
-/// rebuilt from the plugin wire, and its `Display` is not a contract.
+/// Not std's `ExitStatus`: that has no portable constructor, so it cannot be built
+/// from a plugin's message, and its `Display` text can change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Exit {
     /// Exited with this status.
@@ -25,8 +25,8 @@ pub enum Exit {
 }
 
 impl Exit {
-    /// The status of a finished `std` child, or `None` for one that is neither
-    /// (a stopped process, which `wait` does not report without `WUNTRACED`).
+    /// The status of a finished `std` child. `None` for a stopped process, which
+    /// `wait` does not report without `WUNTRACED`.
     pub fn from_std(status: std::process::ExitStatus) -> Option<Self> {
         use std::os::unix::process::ExitStatusExt as _;
         match (status.code(), status.signal()) {
@@ -36,11 +36,13 @@ impl Exit {
         }
     }
 
-    /// Whether this is a status a process can end a failed run with: a code
-    /// in 1–255 (what a wait status carries), or a signal whose default
-    /// action terminates. A driver — a plugin's above all — that reports
-    /// anything else (code 0 or 300, a SIGSTOP, a SIGCHLD, which ends no
-    /// process) is reporting heph's own failure.
+    /// Whether a process can end a failed run with this status. That is a code from
+    /// 1 to 255, which is all a wait status can hold, or a signal whose default
+    /// action terminates.
+    ///
+    /// A driver, for example a plugin's, can report another status: code 0 or 300,
+    /// or a SIGSTOP or SIGCHLD, which end no process. Then it reports a failure of
+    /// heph and not of the process.
     pub fn is_failure_status(self) -> bool {
         match self {
             Exit::Code(code) => (1..=255).contains(&code),
@@ -48,11 +50,12 @@ impl Exit {
         }
     }
 
-    /// How an entrypoint's tool ended, as `heph run` says it on stderr after
-    /// `✗ //t · `: `exit status: N`, or `killed by signal N (NAME)` (just
-    /// `killed by signal N` for a signal with no common name). A documented,
-    /// stable format (`docs/ENTRYPOINTS.md`): heph exits 1 or 130 whatever
-    /// the tool's status, so this line is the only carrier of it.
+    /// How an entrypoint's tool ended, as `heph run` prints it on stderr after
+    /// `✗ //t · `. It is `exit status: N` or `killed by signal N (NAME)`, without
+    /// the name for a signal that has no common one.
+    ///
+    /// This format is documented (`docs/ENTRYPOINTS.md`) and must not change. heph
+    /// exits 1 or 130 whatever the tool's status is, so only this line tells it.
     pub fn tool_end(self) -> String {
         match self {
             Exit::Code(code) => format!("exit status: {code}"),
@@ -64,11 +67,10 @@ impl Exit {
     }
 }
 
-/// The one spelling of a status, in std's words for the plain cases
-/// (`exit status: 3`, `signal: 9`): what `ProcessFailed.status` and the
-/// `exit_status` event field say, whichever side of the plugin seam the
-/// process ran on. No signal name and no `(core dumped)`, which a status
-/// rebuilt from the plugin wire does not carry.
+/// The text of a status, in std's words: `exit status: 3` or `signal: 9`.
+/// `ProcessFailed.status` and the `exit_status` event field use it, whether heph
+/// or a plugin ran the process. It has no signal name and no `(core dumped)`,
+/// because a status that comes from a plugin does not hold them.
 impl std::fmt::Display for Exit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -78,8 +80,8 @@ impl std::fmt::Display for Exit {
     }
 }
 
-/// Signals whose default action stops, continues or ignores rather than
-/// terminates: no process dies of one.
+/// Signals whose default action is to stop, to continue or to do nothing. They
+/// terminate no process.
 const NON_TERMINATING: &[libc::c_int] = &[
     libc::SIGSTOP,
     libc::SIGTSTP,
@@ -93,14 +95,14 @@ const NON_TERMINATING: &[libc::c_int] = &[
     libc::SIGINFO,
 ];
 
-/// An OS signal number, as a type, so a signal is never confused with an exit
-/// code or a pid. OS-local (see the module docs).
+/// An OS signal number. It is a type of its own, so that code cannot confuse it
+/// with an exit code or a pid. It is local to the OS (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Signal(i32);
 
 impl Signal {
-    /// Wrap a raw signal number (`libc::SIGTERM`, …). No validation: an
-    /// out-of-range number is refused by `kill`/`sigaction` where it is used.
+    /// Wrap a raw signal number (`libc::SIGTERM`, …). It checks nothing: `kill`
+    /// and `sigaction` refuse a number that is out of range.
     pub const fn from_raw(signo: i32) -> Self {
         Self(signo)
     }
@@ -113,8 +115,8 @@ impl Signal {
 
 /// What a signal's disposition is set to in a child before it execs.
 ///
-/// Only the two dispositions that survive `execve` exist here: a handler is
-/// reset to the default by the kernel anyway, so the set is closed.
+/// These are the only two that survive `execve`: the kernel resets a handler to
+/// the default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Disposition {
     /// `SIG_DFL`.
@@ -123,38 +125,39 @@ pub enum Disposition {
     Ignore,
 }
 
-/// The caller's state a program run in its terminal gets back: what the host
-/// recorded at startup and sends with the run (the driver contract's
-/// `Foreground` implements it), and what the foreground spawn restores in the
-/// child (`ForegroundCommand::with_foreground`). A trait here, in the leaf
-/// crate, because neither of those two crates depends on the other.
+/// The state of heph's caller that a program gets back when it runs in the caller's
+/// terminal.
+///
+/// The host records it at startup and sends it with the run, in the driver
+/// contract's `Foreground`, which implements this trait. The foreground spawn
+/// restores it in the child (`ForegroundCommand::with_foreground`). The trait is in
+/// the leaf crate because neither of those two crates depends on the other.
 pub trait CallerState {
     /// Dispositions to set in the child before it execs.
     fn dispositions(&self) -> &[(Signal, Disposition)];
-    /// The `RLIMIT_NOFILE` soft limit to set; `None` leaves the process's.
+    /// The `RLIMIT_NOFILE` soft limit to set. `None` leaves the limit as it is.
     fn nofile(&self) -> Option<u64>;
     /// The signals to block in the child.
     fn blocked(&self) -> &[Signal];
-    /// What to run once the child has been reaped ([`ToolExited`]). `None`:
-    /// nothing is told.
+    /// What to run once the child has been reaped ([`ToolExited`]), if anything.
     fn on_exit(&self) -> Option<&ToolExited> {
         None
     }
 }
 
-/// A one-shot hook the host runs once the program it handed the terminal to
-/// has exited. Whoever reaps the program fires it: the foreground wait
-/// (`ForegroundChild::wait`, so every driver that runs its tool through it,
-/// a cdylib's included), or a driver that settles its outcome after the wait
-/// and fires it itself. From then on a signal heph receives is a late one
-/// (R27) and changes nothing about how heph exits, even while the run is
-/// still tearing down. Firing it only when the run returns would leave a
-/// window in which a TERM, after the tool had already exited, still read as
-/// the user cancelling the tool.
+/// A hook that runs once, when the program that heph gave the terminal to has
+/// exited. After it, a signal that heph receives does not change how heph exits,
+/// even while the run still cleans up.
 ///
-/// Clones share the one hook: the first [`fire`](Self::fire) runs it, every
-/// later one does nothing. That is what lets the run's `Foreground` and the
-/// spawn that captured it from there both hold it.
+/// The code that reaps the program fires the hook. That is the foreground wait
+/// (`ForegroundChild::wait`), which drivers of plugin libraries use too, or a
+/// driver that decides its outcome after the wait and fires the hook itself. It
+/// must not wait until the run returns: a TERM that arrives after the tool's exit
+/// would then look as if the user had cancelled the tool.
+///
+/// Clones share one hook: the first [`fire`](Self::fire) runs it, and every later
+/// one does nothing. So the run's `Foreground` and the spawn that took it from
+/// there can both hold it.
 #[derive(Clone)]
 pub struct ToolExited(std::sync::Arc<std::sync::Mutex<Option<ToolExitedFn>>>);
 
@@ -183,9 +186,10 @@ impl std::fmt::Debug for ToolExited {
     }
 }
 
-/// The signals whose inherited disposition heph records: every signal heph
-/// itself changes (TTOU/TTIN ignored at startup, INT/QUIT/USR1/USR2 handled,
-/// the relay's TERM/HUP/WINCH), plus PIPE (see [`record_inherited`]).
+/// The signals whose inherited disposition heph records. They are the signals that
+/// heph itself changes, and PIPE (see [`record_inherited`]). heph ignores TTOU and
+/// TTIN at startup, handles INT, QUIT, USR1 and USR2, and its relay handles TERM,
+/// HUP and WINCH.
 const RECORDED_SIGNALS: [libc::c_int; 10] = [
     libc::SIGINT,
     libc::SIGQUIT,
@@ -205,44 +209,44 @@ struct Inherited {
     dispositions: Vec<(Signal, Disposition)>,
     /// The soft `RLIMIT_NOFILE`, or `None` when it could not be read.
     nofile: Option<libc::rlim_t>,
-    /// The signals blocked in the calling thread's mask (the caller's: `execve`
-    /// keeps the mask, and nothing in heph changes it before `main`).
+    /// The signals that heph's caller blocked, read from the thread's mask.
+    /// `execve` keeps the mask, and nothing in heph changes it before `main`.
     blocked: Vec<Signal>,
 }
 
 static INHERITED: std::sync::OnceLock<Inherited> = std::sync::OnceLock::new();
 
-/// SIGPIPE's disposition as the caller gave it, noted before Rust's runtime
-/// ignores it: 0 not noted, 1 default, 2 ignored. See [`note_inherited_sigpipe`].
+/// SIGPIPE's disposition as the caller gave it: 0 for not noted, 1 for default, 2
+/// for ignored. See [`note_inherited_sigpipe`].
 static INHERITED_SIGPIPE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Note SIGPIPE's disposition before std's runtime setup sets it to `SIG_IGN`.
 ///
-/// For a binary's pre-`main` constructor (an `.init_array` /
-/// `__mod_init_func` entry), which the loader runs before std's `lang_start`
-/// ignores SIGPIPE. Only queries the disposition and stores an atomic, so it
-/// is sound that early. Without it (a library, a test binary) SIGPIPE is
+/// Call it from a constructor that runs before `main`: an `.init_array` or
+/// `__mod_init_func` entry. The loader runs those before std's `lang_start`
+/// ignores SIGPIPE. It only reads the disposition and stores an atomic, so it is
+/// sound that early. Where nothing calls it (a library, a test binary), SIGPIPE is
 /// recorded as [`Disposition::Default`].
 pub fn note_inherited_sigpipe() {
     let noted = if is_ignored(libc::SIGPIPE) { 2 } else { 1 };
     INHERITED_SIGPIPE.store(noted, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Every signal number the mask could hold, for reading it back as a list.
+/// The highest signal number that a mask can hold.
 #[cfg(target_os = "linux")]
 const MAX_SIGNAL: libc::c_int = 64;
 #[cfg(target_os = "macos")]
 const MAX_SIGNAL: libc::c_int = 31;
 
-/// Record the signal dispositions, the signal mask and the open-file soft
-/// limit this process inherited, so a program heph runs in the caller's
-/// terminal gets them back (N4, R8) rather than heph's own.
+/// Record the signal dispositions, the signal mask and the open-file soft limit
+/// that this process inherited. A program that heph runs in the caller's terminal
+/// gets them back, and not the ones that heph set for itself.
 ///
-/// Call once at the very top of `main`, on the main thread, before anything
-/// ignores, handles or raises them; a later call keeps the first record.
-/// SIGPIPE is whatever [`note_inherited_sigpipe`] saw before `main` — Rust
-/// ignores it before `main` runs — and [`Disposition::Default`] if nothing
-/// noted it.
+/// Call it once at the start of `main`, on the main thread, before anything
+/// changes a signal or the limit. A later call keeps the first record. Rust
+/// ignores SIGPIPE before `main`, so its record is what
+/// [`note_inherited_sigpipe`] saw, or [`Disposition::Default`] if nothing called
+/// that.
 pub fn record_inherited() {
     INHERITED.get_or_init(|| {
         let dispositions = RECORDED_SIGNALS
@@ -291,7 +295,7 @@ fn current_mask() -> Vec<Signal> {
         .collect()
 }
 
-/// A signal mask holding exactly `blocked`, built in the parent so a
+/// A signal mask that holds exactly `blocked`. The parent builds it, so a
 /// `pre_exec` only has to install it ([`set_mask_for_exec`]).
 pub fn mask_of(blocked: &[Signal]) -> libc::sigset_t {
     // SAFETY: an all-zero `sigset_t` is valid storage for `sigemptyset`.
@@ -306,9 +310,9 @@ pub fn mask_of(blocked: &[Signal]) -> libc::sigset_t {
     set
 }
 
-/// Install `mask` as the calling thread's signal mask. Async-signal-safe and
-/// allocation-free: fit for a `pre_exec` (std clears the mask in every child
-/// before its `pre_exec` closures run, so this is what puts the caller's back).
+/// Install `mask` as the calling thread's signal mask. It is async-signal-safe and
+/// does not allocate, so a `pre_exec` can call it. std clears the mask in every
+/// child before its `pre_exec` closures run, so one must put the caller's back.
 pub fn set_mask_for_exec(mask: &libc::sigset_t) {
     // SAFETY: `mask` is a live, initialized set; a failure leaves the mask as
     // it was, which is all a caller could do anyway.
@@ -325,8 +329,8 @@ fn is_ignored(sig: libc::c_int) -> bool {
     rc == 0 && old.sa_sigaction == libc::SIG_IGN
 }
 
-/// The dispositions [`record_inherited`] recorded, for every signal heph
-/// touches; empty when nothing was recorded (a library, a test, a cdylib).
+/// The dispositions [`record_inherited`] recorded. Empty when nothing was recorded
+/// (a library, a test, a cdylib).
 pub fn inherited_dispositions() -> &'static [(Signal, Disposition)] {
     INHERITED.get().map_or(&[], |i| i.dispositions.as_slice())
 }
@@ -336,18 +340,19 @@ pub fn inherited_nofile() -> Option<libc::rlim_t> {
     INHERITED.get()?.nofile
 }
 
-/// The signals [`record_inherited`] saw blocked; empty when nothing was
+/// The blocked signals [`record_inherited`] recorded. Empty when nothing was
 /// recorded.
 pub fn inherited_blocked() -> &'static [Signal] {
     INHERITED.get().map_or(&[], |i| i.blocked.as_slice())
 }
 
-/// Put back what [`record_inherited`] recorded — every recorded disposition,
-/// the signal mask and the open-file soft limit — in *this* process, right before it replaces
-/// itself with `execve` (the self-upgrade). The new image then records what
-/// the caller gave, not what this one changed (R8). Allocates nothing and
-/// calls only async-signal-safe functions, so it is fit for a `pre_exec`.
-/// A no-op when nothing was recorded.
+/// Put back what [`record_inherited`] recorded in *this* process: the
+/// dispositions, the signal mask and the open-file soft limit. The self-upgrade
+/// calls it right before it replaces the process with `execve`. The new image then
+/// records what the caller gave, and not what this process changed.
+///
+/// It allocates nothing and calls only async-signal-safe functions, so a
+/// `pre_exec` can call it. It does nothing when nothing was recorded.
 pub fn restore_inherited_for_exec() {
     let Some(inherited) = INHERITED.get() else {
         return;
@@ -380,8 +385,7 @@ mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt as _;
 
-    /// A hook and its clones run once between them: the spawn that captured
-    /// it from the run's `Foreground` and the `Foreground` itself may both
+    /// The run's `Foreground` and the spawn that took the hook from it may both
     /// fire it.
     #[test]
     fn tool_exited_runs_once_across_clones() {
@@ -399,8 +403,6 @@ mod tests {
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    /// The stderr wording of an entrypoint's end: the code, or the signal
-    /// with its name when it has a common one.
     #[test]
     fn tool_end_names_the_signal() {
         assert_eq!(Exit::Code(4).tool_end(), "exit status: 4");
@@ -415,8 +417,7 @@ mod tests {
         assert_eq!(Exit::Signal(64).tool_end(), "killed by signal 64");
     }
 
-    /// Which reported statuses heph can exit with, and which mean the driver
-    /// reported something no failed process ends with.
+    /// Which statuses a failed process can end with, and which it cannot.
     #[test]
     fn failure_status_table() {
         let rows = [
@@ -443,16 +444,16 @@ mod tests {
     }
 
     /// Set in the re-executed copy of this test binary, which changes its own
-    /// dispositions: doing that in the shared test process would leak into
-    /// every parallel test.
+    /// dispositions. In the shared test process, that would affect every parallel
+    /// test.
     const RECORD_CHILD: &str = "HEPH_CORE_RECORD_INHERITED_CHILD";
 
-    /// What the caller ignored is recorded as ignored, what it left default as
-    /// default, and SIGPIPE — ignored by Rust before `main`, and noted before
-    /// it only by heph's binary (`bin-e2e`'s `entrypoint_keeps_inherited_dispositions`)
-    /// — as default.
-    /// Changes made after the record do not move it, and restoring puts the
-    /// recorded state back.
+    /// The record holds what the caller gave. Later changes do not affect it, and
+    /// restoring puts the recorded state back.
+    ///
+    /// SIGPIPE is recorded as default here. Rust ignores it before `main`, and only
+    /// heph's binary notes it before that. `entrypoint_keeps_inherited_dispositions`
+    /// in `bin-e2e` tests that case.
     #[test]
     fn record_inherited_reads_what_the_caller_gave() {
         if std::env::var_os(RECORD_CHILD).is_some() {
@@ -460,8 +461,8 @@ mod tests {
         }
         let exe = std::env::current_exe().expect("current_exe");
         use std::os::unix::process::CommandExt as _;
-        // `nohup`-like: the child starts with SIGINT and SIGTTOU ignored, and
-        // with SIGUSR1 blocked (`sh` and `exec` keep the mask).
+        // As under `nohup`, the child starts with ignored signals: SIGINT and
+        // SIGTTOU. SIGUSR1 is blocked, because `sh` and `exec` keep the mask.
         let mut cmd = std::process::Command::new("/bin/sh");
         let mask = mask_of(&[Signal::from_raw(libc::SIGUSR1)]);
         // SAFETY: only installs a mask built before the fork.
@@ -493,7 +494,7 @@ mod tests {
         assert!(stdout.contains("1 passed"), "child ran nothing: {stdout}");
     }
 
-    /// Only does anything in the re-executed binary (see above).
+    /// Does something only in the re-executed binary (see [`RECORD_CHILD`]).
     #[test]
     fn record_inherited_child() {
         if std::env::var_os(RECORD_CHILD).is_none() {
@@ -519,7 +520,7 @@ mod tests {
             "the caller's mask"
         );
 
-        // What heph does after the record: ignore TTIN, handle-or-default INT.
+        // heph changes signals after the record, for example TTIN and INT.
         // SAFETY: this re-executed process runs only this test.
         unsafe { libc::signal(libc::SIGTTIN, libc::SIG_IGN) };
         // SAFETY: as above.

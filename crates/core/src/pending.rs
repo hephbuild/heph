@@ -1,15 +1,14 @@
-//! A count of outstanding background jobs that a waiter can await reaching zero.
+//! A count of unfinished background jobs. A waiter can wait until it is zero.
 //!
 //! The process may not exit while sandbox cleanups, remote-cache uploads or
-//! history trims are still running, so the CLI backends wait for the count to
-//! drain after the app finishes. They used to poll it every 10 ms, which put up
-//! to one poll interval on the exit path of every run that had any background
-//! work. [`Pending::wait_drained`] wakes on the decrement that reaches zero
-//! instead.
+//! history trims still run, so the CLI backends wait for zero after the app
+//! finishes. [`Pending::wait_drained`] wakes on the decrement that reaches zero.
+//! A poll would delay the exit of every run with background work by up to one
+//! poll interval.
 //!
-//! The counting methods mirror [`AtomicUsize`]'s (`fetch_add` / `fetch_sub` /
-//! `load`) so the counter stays a drop-in for the bare atomic it replaced; the
-//! only behavioural addition is the wake-up in [`Pending::fetch_sub`].
+//! The counting methods have the names and the arguments of [`AtomicUsize`]'s
+//! (`fetch_add` / `fetch_sub` / `load`). The only difference is the wake-up in
+//! [`Pending::fetch_sub`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,19 +25,19 @@ pub struct Pending {
 
 impl Pending {
     /// A new counter at zero, behind an `Arc` so its holders can share it.
-    /// Every call returns an independent counter: there is no process-wide
-    /// instance, and two calls never see each other's jobs.
+    /// Every call returns an independent counter, and there is none for the
+    /// whole process.
     pub fn new_counter() -> PendingCounter {
         Arc::new(Self::default())
     }
 
-    /// Register `n` more outstanding jobs. Returns the previous count.
+    /// Add `n` jobs. Returns the previous count.
     pub fn fetch_add(&self, n: usize, order: Ordering) -> usize {
         self.count.fetch_add(n, order)
     }
 
-    /// Retire `n` jobs. Returns the previous count. The decrement that brings
-    /// the count to zero wakes every [`Self::wait_drained`] caller.
+    /// Remove `n` finished jobs. Returns the previous count. The decrement that
+    /// reaches zero wakes every [`Self::wait_drained`] caller.
     pub fn fetch_sub(&self, n: usize, order: Ordering) -> usize {
         let prev = self.count.fetch_sub(n, order);
         if prev == n {
@@ -52,12 +51,11 @@ impl Pending {
         self.count.load(order)
     }
 
-    /// Resolve once the count is zero — immediately if it already is.
+    /// Resolve once the count is zero, or at once if it already is.
     ///
-    /// Lost-wakeup safe: the waiter registers with the [`Notify`] *before* it
-    /// re-reads the count, so a decrement landing between the read and the
-    /// await still wakes it. A count that goes back up after reaching zero
-    /// (a job registering another) is re-checked, not trusted.
+    /// The waiter registers with the [`Notify`] *before* it reads the count. So
+    /// a decrement between the read and the await still wakes it. After a
+    /// wake-up it reads the count again, because a new job can have raised it.
     ///
     /// [`Notify`]: tokio::sync::Notify
     pub async fn wait_drained(&self) {
@@ -78,7 +76,6 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// Already drained: no wait at all.
     #[tokio::test]
     async fn resolves_at_once_when_nothing_is_pending() {
         let p = Pending::new_counter();
@@ -87,10 +84,9 @@ mod tests {
             .expect("an empty counter is drained");
     }
 
-    /// The waiter wakes on the decrement itself, not on a timer. Under paused
-    /// time the clock only moves when a timer is the next thing to fire, so a
-    /// polling wait would show up as elapsed virtual time; a notified one shows
-    /// none.
+    /// The waiter wakes on the decrement itself, not on a timer. A paused clock
+    /// moves only when nothing but a timer is left to run. So a waiter that
+    /// polls would show elapsed virtual time, and this one shows none.
     #[tokio::test(start_paused = true)]
     async fn wakes_on_the_last_decrement_without_any_timer() {
         let p = Pending::new_counter();
@@ -113,8 +109,8 @@ mod tests {
         job.await.expect("job");
     }
 
-    /// A counter that drained and then rose again blocks a new waiter until it
-    /// drains a second time, and that second drain wakes it.
+    /// If the count rises again after zero, a new waiter waits for the second
+    /// zero, and that one wakes it.
     #[tokio::test(start_paused = true)]
     async fn a_count_rising_again_after_zero_is_waited_out_again() {
         let p = Pending::new_counter();
@@ -137,8 +133,8 @@ mod tests {
         job.await.expect("job");
     }
 
-    /// Every concurrent waiter is woken by the one decrement that drains the
-    /// count (`notify_waiters`, not a single permit).
+    /// The decrement that reaches zero wakes every waiter (`notify_waiters`), not
+    /// only one.
     #[tokio::test(start_paused = true)]
     async fn one_drain_wakes_two_concurrent_waiters() {
         let p = Pending::new_counter();
@@ -161,7 +157,6 @@ mod tests {
         }
     }
 
-    /// A decrement that does not reach zero does not release the waiter.
     #[tokio::test(start_paused = true)]
     async fn a_partial_drain_keeps_waiting() {
         let p = Pending::new_counter();

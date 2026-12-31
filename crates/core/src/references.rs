@@ -1,22 +1,23 @@
-//! The one reader of heph's references in a string.
+//! The only reader of heph's references in a string.
 //!
-//! An option string may hold references heph resolves (`${read://pkg:name}`,
-//! `${resource:cpu}`), references of its driver's own (`${image_hashout}`) and
-//! shell text (`${VAR:-x}`). [`read`] decides which of them a string holds,
-//! for every place a string can come from, so that nothing else has to look
-//! for one of heph's kinds in a string: what it finds travels as a
-//! [`Template`], split into parts.
+//! An option string may hold three things: references that heph resolves
+//! (`${read://pkg:name}`, `${resource:cpu}`), references of its driver
+//! (`${image_hashout}`), and shell text (`${VAR:-x}`). [`read`] decides which of
+//! them a string holds, wherever the string comes from. The result travels as a
+//! [`Template`], split into parts, so no other code searches a string for heph's
+//! references.
 //!
-//! A `${…}` of any other word is text, `${word://…}` too: a shell expands its
-//! own forms, and heph cannot tell them from a misspelled reference. A driver
-//! can, for its target, and [`unknown`] finds the ones it means. A string
-//! that cannot be split, and in which a reference of a kind heph resolves
-//! begins, is told apart ([`Read::Unsplittable`]): passed on, the target would
-//! run with `${read://ver:v}` as its version, and the result would be cached
-//! as a success.
+//! A `${…}` with any other word is text, and so is `${word://…}`. A shell expands
+//! its own forms, and heph cannot tell them from a misspelled reference. A driver
+//! can tell for its own target, and [`unknown`] finds those references for it.
 //!
-//! The grammar is the tokenizer's ([`crate::template`]); this module adds only
-//! which outcome each string has.
+//! [`Read::Unsplittable`] is a string that cannot be split, but in which a
+//! reference that heph resolves begins. If heph passed it on, the target would
+//! run with `${read://ver:v}` as its version, and the result would be cached as a
+//! success.
+//!
+//! The tokenizer ([`crate::template`]) defines the grammar. This module only
+//! decides the outcome of each string.
 
 use crate::template::{self, Piece, Ref};
 
@@ -72,9 +73,9 @@ pub struct Reference {
 
 impl Reference {
     /// A reference that its sender already read, for [`Template::received`].
-    /// `kind` says what it is, and a `text` that has the form of another kind
-    /// is refused. One that has the form of no kind of this heph contradicts
-    /// nothing: a newer heph may write a kind another way.
+    /// `kind` says what it is. A `text` with the form of another kind is refused.
+    /// A `text` with a form that this heph does not know is accepted, because a
+    /// newer heph may write a kind another way.
     pub fn received(kind: ReferenceKind, text: String) -> anyhow::Result<Self> {
         let word = text
             .strip_prefix("${")
@@ -100,7 +101,7 @@ impl Reference {
         &self.text
     }
 
-    /// What stands behind the kind's colon: an address, a pool, a name.
+    /// The text after the kind's colon: an address, a pool or an endpoint name.
     pub fn arg(&self) -> &str {
         let from = "${".len() + self.kind.word().len() + ":".len();
         self.text
@@ -121,8 +122,8 @@ impl Reference {
 /// One part of a [`Template`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Part {
-    /// Text heph does not own, byte for byte: escapes stay `$$`, and a `${…}`
-    /// of the driver's own or of a shell is in here too.
+    /// Text that heph does not own, byte for byte. An escape stays `$$`. A `${…}`
+    /// of the driver or of a shell is also text.
     Text(String),
     Reference(Reference),
 }
@@ -137,13 +138,13 @@ impl Part {
     }
 }
 
-/// An option string in which heph found at least one reference, split.
+/// An option string in which heph found at least one reference, split into parts.
 ///
-/// [`read`] makes one, and [`Template::received`] one that heph sent to a
-/// plugin. So its parts always put together to its text and at least one of
-/// them is a reference. The parts follow from the text, so the text alone is
-/// what is compared, printed and encoded. A def hash takes the parts, a hashed
-/// input's without its address: [`hash_text`].
+/// Only [`read`] and [`Template::received`] make one. Both guarantee that the
+/// parts joined together are the text, and that at least one part is a reference.
+/// The parts follow from the text, so only the text is compared, printed and
+/// encoded. A def hash takes the parts, and leaves out the address of a hashed
+/// input: see [`hash_text`].
 #[derive(Clone)]
 pub struct Template {
     text: String,
@@ -156,7 +157,7 @@ impl Template {
         &self.text
     }
 
-    /// The string's parts, in order. No two texts are neighbours.
+    /// The string's parts, in order. Two text parts are never adjacent.
     pub fn parts(&self) -> &[Part] {
         &self.parts
     }
@@ -176,11 +177,13 @@ impl Template {
         }
     }
 
-    /// A template that another process or library split and sent. The parts are
-    /// taken as they are: heph is the only reader of its references, so what
-    /// receives a template never reads its text. Refused when the parts do not
-    /// put together to `text`, or none is a reference. Empty texts are dropped
-    /// and neighbouring ones joined, which changes nothing about either.
+    /// A template that another process or library split and sent. The receiver
+    /// never searches the text for references, because only heph reads them. It
+    /// takes the parts as they are.
+    ///
+    /// Fails when the parts joined together are not `text`, or when no part is a
+    /// reference. Empty text parts are dropped and adjacent ones are joined, which
+    /// does not change the meaning.
     pub fn received(text: String, parts: Vec<Part>) -> anyhow::Result<Self> {
         let mut rest = text.as_str();
         let mut joined: Vec<Part> = Vec::with_capacity(parts.len());
@@ -209,7 +212,7 @@ impl Template {
     }
 
     /// The text with each reference replaced by what `value` gives for it. A
-    /// value is joined in as it is and never read again, whatever it holds.
+    /// value is inserted unchanged, and heph never searches it for references.
     pub fn resolve(
         &self,
         mut value: impl FnMut(&Reference) -> anyhow::Result<String>,
@@ -225,19 +228,23 @@ impl Template {
     }
 }
 
-/// Writes an option string into a def hash, by its parts and not by its text:
-/// their number, then for each a tag, the length of its bytes and its bytes.
-/// Numbers are 8 bytes, little-endian. A string without a reference is one
-/// part. So `v${read://a:b}` is `2 | 0, 1, "v" | 1, 4, "read"`.
+/// Writes an option string into a def hash, by its parts and not by its text.
 ///
-/// Tag 0 is text. Tag 1 is a `${read://…}` or a `${src://…}`, of which only the
-/// word goes in: it is a hashed input, and its record in the cache key says
-/// which content fills which place, so an address here would build a target
-/// again because its producer was renamed. Tag 2 is any other reference, in
-/// full: no record binds it to its place.
+/// It writes the number of parts, then for each part a tag, the length of its
+/// bytes and its bytes. A tag is 1 byte. The other numbers are 8 bytes,
+/// little-endian. A string without a reference is one part. So `v${read://a:b}`
+/// is `2 | 0, 1, "v" | 1, 4, "read"`.
 ///
-/// [`Template::of`] splits it, as it does for the input a reference becomes, so
-/// a reference loses its address here only when it has that record.
+/// - Tag 0 is text.
+/// - Tag 1 is a `${read://…}` or a `${src://…}`, and only its word is written. It
+///   is a hashed input, and its record in the cache key says which content fills
+///   which place. With the address here, renaming a producer would rebuild the
+///   target.
+/// - Tag 2 is any other reference, in full, because no record binds it to its
+///   place.
+///
+/// [`Template::of`] splits the string here, and also where a reference becomes an
+/// input. So a reference loses its address here only when it has that record.
 pub fn hash_text<H: std::hash::Hasher>(s: &str, state: &mut H) {
     fn part<H: std::hash::Hasher>(state: &mut H, tag: u8, bytes: &str) {
         state.write(&[tag]);
@@ -262,7 +269,7 @@ pub fn hash_text<H: std::hash::Hasher>(s: &str, state: &mut H) {
     }
 }
 
-/// By the text, which the parts follow from.
+/// Compares only the text, because the parts follow from it.
 impl PartialEq for Template {
     fn eq(&self, other: &Self) -> bool {
         self.text == other.text
@@ -280,15 +287,15 @@ impl std::fmt::Debug for Template {
 /// What a string is to heph.
 #[derive(Debug)]
 pub enum Read<'a> {
-    /// It holds references of this heph, and every other `${…}` in it is text.
+    /// It holds references that heph resolves. Every other `${…}` in it is text.
     Template(Template),
-    /// A reference of a kind heph resolves begins in it that cannot be split
-    /// off: it, or a `${` before it, is not closed, or it is inside another
-    /// `${…}`. `opening` is where it begins, such as `${read://`. Refused
-    /// everywhere.
+    /// A reference that heph resolves begins in it, but cannot be split off.
+    /// Either the reference or a `${` before it is not closed, or the reference is
+    /// inside another `${…}`. `opening` is its first characters, such as
+    /// `${read://`. The engine refuses such a string.
     Unsplittable { opening: &'a str },
-    /// It has a `${` that is never closed and no reference begins in it, as
-    /// in `sed 's/${/X/'`. The error is the tokenizer's.
+    /// It has a `${` that is never closed, and no reference begins in it, as
+    /// in `sed 's/${/X/'`. The error comes from the tokenizer.
     Unclosed(anyhow::Error),
     /// Text.
     Plain,
@@ -310,7 +317,7 @@ pub fn read(s: &str) -> Read<'_> {
         }
     };
     let mut parts = Vec::new();
-    // `text_from..at` is text not pushed yet; `at` is where the piece begins.
+    // `text_from..at` is text not pushed yet. `at` is where the piece begins.
     let (mut text_from, mut at) = (0usize, 0usize);
     let push_text = |parts: &mut Vec<Part>, from: usize, to: usize| {
         if let Some(t) = s.get(from..to).filter(|t| !t.is_empty()) {
@@ -352,31 +359,36 @@ pub fn read(s: &str) -> Read<'_> {
     })
 }
 
-/// Where the first reference of heph's begins in a string that cannot be
-/// split: the `${` and what makes it a reference, `${read://` or `${resource:`.
+/// The start of the first reference that heph resolves, in a string that cannot
+/// be split: the `${` and what makes it a reference, `${read://` or `${resource:`.
 ///
-/// It is a `${` with the word of a kind that names a target and `://` behind
-/// it; or one with `resource:` or `endpoint:` and an argument, up to the next
-/// `}` or the end, that heph claims. `$$` is skipped as a pair, so an odd
-/// number of `$` before a `${` escapes it. The search goes on directly behind a
-/// `${` that is no opening, so it looks inside other forms. It knows no quotes,
-/// backslashes or comments.
+/// Two forms are such a start:
+///
+/// - `${`, the word of a kind that names a target, and `://`.
+/// - `${`, then `resource:` or `endpoint:`, and an argument that heph claims. The
+///   argument ends at the next `}` or at the end of the string.
+///
+/// `$$` is skipped as a pair, so an odd number of `$` before a `${` escapes it.
+/// After a `${` that is not a start, the search continues directly behind it, so
+/// it also finds a reference inside another form. Quotes, backslashes and comments
+/// have no meaning here.
 fn opening(s: &str) -> Option<&str> {
     s.get(find_opening(s, opening_len)?)
 }
 
-/// The first `${word://…}` in `s` whose word no reference of this heph has,
-/// for a target whose driver says that such a one is a mistake. `None` for
-/// every other string.
+/// The first `${word://…}` in `s` whose word heph does not use with `://`. It is
+/// for a target whose driver says that such a reference is a mistake. `None` when
+/// `s` has none.
 ///
-/// The rule is a word of ASCII letters, digits and `_`, and `://` directly
-/// after it, wherever it begins outside an escape: inside another `${…}` too,
-/// and unclosed. A shell's own forms have something else there: `${v//a/b}`,
-/// `${v:-http://x}`, `${v:1:2}`. `resource` and `endpoint` are such words as
-/// well: heph has no form of them with `://`.
+/// The word is ASCII letters, digits and `_`, with `://` directly after it. It
+/// counts anywhere outside an escape, also inside another `${…}` and when it is not
+/// closed. The forms of a shell have other text there: `${v//a/b}`,
+/// `${v:-http://x}`, `${v:1:2}`. `resource` and `endpoint` count too, because heph
+/// has no form of them with `://`.
 ///
-/// Up to its `}`, to quote; only what opens it if there is none on its line or
-/// near.
+/// The result goes up to the closing `}`, to quote in a message. It is only the
+/// opening, such as `${word://`, when no `}` is on the same line or the whole is
+/// longer than 200 bytes.
 pub fn unknown(s: &str) -> Option<&str> {
     const QUOTED: usize = 200;
     if !template::has_ref(s) {
@@ -390,8 +402,8 @@ pub fn unknown(s: &str) -> Option<&str> {
     whole.or_else(|| s.get(opening))
 }
 
-/// How much of `body`, the text behind a `${`, is a word that no reference of
-/// heph's with `://` has, and that `://`.
+/// The length of the word and its `://` at the start of `body`, the text behind a
+/// `${`. `None` when there is no such word, or when heph uses it with `://`.
 fn unknown_len(body: &str) -> Option<usize> {
     let len = body
         .bytes()
@@ -402,8 +414,9 @@ fn unknown_len(body: &str) -> Option<usize> {
     (!word.is_empty() && rest.starts_with("://") && !known).then_some(len + "://".len())
 }
 
-/// Where the first `${` is that is no escape and for which `len_of` says how
-/// much of the text behind it belongs to it, and that much.
+/// The range of the first `${` that is not escaped and that `len_of` accepts.
+/// `len_of` gets the text behind the `${` and returns how many bytes of it belong
+/// to the range.
 fn find_opening(s: &str, len_of: impl Fn(&str) -> Option<usize>) -> Option<std::ops::Range<usize>> {
     let mut i = 0usize;
     while let Some(pos) = s.get(i..).and_then(|rest| rest.find('$')) {
@@ -423,7 +436,8 @@ fn find_opening(s: &str, len_of: impl Fn(&str) -> Option<usize>) -> Option<std::
     None
 }
 
-/// How much of `body`, the text behind a `${`, makes it an opening.
+/// How many bytes of `body`, the text behind a `${`, belong to the start of a
+/// reference that heph resolves. `None` when none starts there.
 fn opening_len(body: &str) -> Option<usize> {
     let len = body
         .bytes()
@@ -433,12 +447,12 @@ fn opening_len(body: &str) -> Option<usize> {
     ReferenceKind::of_word(word)?;
     let arg = rest.strip_prefix(':')?;
     if arg.starts_with("//") {
-        // `${resource://…}` and `${endpoint://…}` are no forms of heph's.
+        // heph has no `${resource://…}` and no `${endpoint://…}`.
         return template::claims(Some(word), "//", template::DEFERRED_KINDS)
             .then_some(len + "://".len());
     }
-    // No argument heph claims holds a `$`, so the search for the `}` stops at
-    // one: it would run to the end of the string for every `${` otherwise.
+    // An argument that heph claims never holds a `$`, so the search for the `}`
+    // stops at one. Otherwise every `${` could search to the end of the string.
     let end = arg.find(['}', '$']).unwrap_or(arg.len());
     let arg = arg
         .get(..end)
@@ -457,7 +471,7 @@ mod tests {
         assert_eq!(got.text(), sent.text());
         assert_eq!(got.parts(), sent.parts());
 
-        // The same string, cut finer than heph cuts it.
+        // The same string, in more parts than heph splits it into.
         let text = |t: &str| Part::Text(t.to_owned());
         let r = Reference::received(ReferenceKind::Read, "${read://a:b}".to_owned()).expect("one");
         let cut = vec![text("x"), text(""), text("y"), Part::Reference(r)];
@@ -468,7 +482,7 @@ mod tests {
         );
     }
 
-    /// Only a text in the form of another kind of this heph is refused.
+    /// Only a text with the form of another kind that this heph knows is refused.
     #[test]
     fn a_received_reference_is_of_the_kind_its_text_has() {
         let got = |kind, text: &str| Reference::received(kind, text.to_owned());
@@ -536,7 +550,7 @@ mod tests {
         }
     }
 
-    /// A row's outcome, in the words of the table.
+    /// The expected outcome of [`read`] for a string.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Is {
         Split,
@@ -567,8 +581,8 @@ mod tests {
         assert!(ok, "{s:?}: want {want:?}, got {got:?}");
     }
 
-    /// Every row of the table under "References in option strings". What a
-    /// key or `transitive` makes of each outcome is the engine's part.
+    /// Covers only the outcome of [`read`]. The engine decides what each outcome
+    /// means in a key or in `transitive`.
     #[test]
     fn read_table() {
         for s in [
@@ -643,8 +657,9 @@ mod tests {
         }
     }
 
-    /// A word heph does not know is text beside a reference as it is alone;
-    /// a refusal wins over a reference that would split.
+    /// A word heph does not know is text, alone or beside a reference. One
+    /// reference that cannot be split makes [`read`] refuse the whole string, even
+    /// beside one that can.
     #[test]
     fn beside_a_reference() {
         for s in [
@@ -687,9 +702,8 @@ mod tests {
         assert_eq!(args, ["//a:b", "//c:d"]);
     }
 
-    /// 100,000 `${` in a string, in the shapes that make a reader look at the
-    /// same text again for each: the counts below would take minutes if any
-    /// were quadratic.
+    /// Each string holds 100,000 `${`, in a shape that can make a reader search the
+    /// same text again for each one. A quadratic reader would take minutes.
     #[test]
     fn hostile_strings_take_linear_time() {
         const N: usize = 100_000;
@@ -727,7 +741,8 @@ mod tests {
             ("v=${read://a:b", Some("${read://")),
             ("${A:-${read://a:b}}", Some("${read://")),
             ("${${read://a:b}}", Some("${read://")),
-            // Behind a form that is none, quotes and comments included.
+            // Behind a form that is not a reference. Quotes and comments do not
+            // matter.
             ("'${B}' # ${src://a:b}", Some("${src://")),
             ("${secret://${src://a:b}}", Some("${src://")),
             // The escape: an odd number of `$` before the `${`.
@@ -735,7 +750,7 @@ mod tests {
             ("$$${read://a:b}", Some("${read://")),
             ("$$$${read://a:b}", None),
             ("$a${read://a:b}", Some("${read://")),
-            // No word of heph's, or not its form.
+            // Not a word that heph uses, or not in the form that heph uses.
             ("${secret://x}", None),
             ("${reads://x}", None),
             ("${://x}", None),
@@ -749,7 +764,7 @@ mod tests {
             ("${", None),
             ("$", None),
             ("", None),
-            // The two old kinds, by the argument heph claims today.
+            // `resource` and `endpoint` have no `://`, so the argument decides.
             ("${resource:cpu}", Some("${resource:")),
             ("${resource:cpu", Some("${resource:")),
             ("${resource:CPU}", None),
@@ -769,7 +784,7 @@ mod tests {
         }
     }
 
-    /// What a strict target is refused for, and the near misses it is not.
+    /// What [`unknown`] finds, and similar strings that it must not find.
     #[test]
     fn unknown_table() {
         for (s, want) in [
@@ -777,28 +792,28 @@ mod tests {
             ("x ${Read://a:b} y", Some("${Read://a:b}")),
             ("${_v2://}", Some("${_v2://}")),
             ("${1://x}", Some("${1://x}")),
-            // No kind of heph's has these forms.
+            // heph has no kind with these forms.
             ("${resource://cpu}", Some("${resource://cpu}")),
             ("${endpoint://debug}", Some("${endpoint://debug}")),
             ("${param://x}", Some("${param://x}")),
-            // Inside another form, behind one, and beside heph's own.
+            // Inside another form, behind one, and beside a reference of heph.
             ("${v:-${raed://a:b}}", Some("${raed://a:b}")),
             ("${v//a/${raed://b}}", Some("${raed://b}")),
             ("${read://a:b}${raed://a:b}", Some("${raed://a:b}")),
             ("'${raed://a:b}' # c", Some("${raed://a:b}")),
             ("\\${raed://a:b}", Some("${raed://a:b}")),
             ("$$${raed://a:b}", Some("${raed://a:b}")),
-            // Quoted only as far as it reads as one thing.
+            // Without a `}` on the same line, only the opening is returned.
             ("${raed://a:b", Some("${raed://")),
             ("${raed://a\n}", Some("${raed://")),
             ("é${raed://é}", Some("${raed://é}")),
-            // heph's own.
+            // References of heph.
             ("${read://a:b}", None),
             ("${runtime_read://a:b}", None),
             ("${src://a:b}", None),
             ("${resource:cpu}", None),
             ("${read://a:b", None),
-            // A shell's own.
+            // Shell forms.
             ("${v}", None),
             ("${v:-a}", None),
             ("${v/a/b}", None),
@@ -834,7 +849,7 @@ mod tests {
             ("${é://x}", None),
             ("${://x}", None),
             ("${a.b://x}", None),
-            // No `${` at all: the escape, and what a shell joins to one.
+            // No `${` that counts: an escape, or pieces that only a shell joins.
             ("$${raed://a:b}", None),
             ("$$$${raed://a:b}", None),
             ("'$''{raed://a:b}'", None),
@@ -849,13 +864,13 @@ mod tests {
         }
         let long = format!("${{raed://{}}}", "a".repeat(200));
         assert_eq!(unknown(&long), Some("${raed://"));
-        // Every kind: a word heph knows is none in the form it knows.
+        // A kind that heph knows, in its own form, is never unknown.
         for kind in ReferenceKind::ALL {
             assert_eq!(unknown(spelling(kind)), None, "{kind:?}");
         }
     }
 
-    /// A spelling of each kind. A kind added to the enum has to be added here.
+    /// An example reference of each kind.
     fn spelling(kind: ReferenceKind) -> &'static str {
         match kind {
             ReferenceKind::Read => "${read://a:b}",
@@ -866,8 +881,8 @@ mod tests {
         }
     }
 
-    /// No kind that heph splits is missing in the search for one that cannot
-    /// be split.
+    /// [`opening`] must know every kind that [`read`] splits. Otherwise a reference
+    /// of a missing kind that cannot be split would pass as text.
     #[test]
     fn every_kind_is_an_opening() {
         for kind in ReferenceKind::ALL {
@@ -883,8 +898,8 @@ mod tests {
         assert_eq!(words, template::DEFERRED_KINDS, "one list of kinds");
     }
 
-    /// A value is joined in as it is: nothing in it is a reference or an
-    /// escape, also where it makes one with the text beside it.
+    /// A value is inserted unchanged. Nothing in it is a reference or an escape,
+    /// even where it forms one together with the text beside it.
     #[test]
     fn value_is_not_parsed() {
         let t = Template::of("$$a${read://a:b}{read://c:d}${src://e:f}").expect("splits");
@@ -898,8 +913,8 @@ mod tests {
         assert_eq!(err.to_string(), "no value for ${read://a:b}");
     }
 
-    /// Reading the text parts alone gives a driver the same pieces of its own
-    /// as reading the whole string: over every string of up to five tokens.
+    /// A driver that reads only the text parts must find the same references of its
+    /// own as in the whole string. Tries every string of up to five tokens.
     #[test]
     fn parts_read_like_the_whole() {
         const TOKENS: [&str; 9] = [
@@ -959,8 +974,8 @@ mod tests {
         bytes.0
     }
 
-    /// Written out by hand: these bytes are in the def hash of every target
-    /// with such an option, so one that changes rebuilds them all.
+    /// The expected bytes are written by hand. They are in the def hash of every
+    /// target with such an option, so a change to them rebuilds all those targets.
     #[test]
     fn the_hashed_bytes_of_an_option_string() {
         for (s, want) in [
@@ -989,8 +1004,8 @@ mod tests {
         }
     }
 
-    /// The address of a hashed input is left out, and nothing else is: a text
-    /// that looks like what is left of a reference is still another string.
+    /// Only the address of a hashed input is left out. A text that looks like the
+    /// hashed bytes of a reference must still hash differently from it.
     #[test]
     fn only_the_address_of_a_hashed_input_is_left_out() {
         assert_eq!(
@@ -1016,7 +1031,7 @@ mod tests {
             "${resource:cpu}",
             "${resource:memory}",
         ];
-        // The bytes of a reference, and of a whole split string, as text.
+        // The hashed bytes of a reference, and of a whole split string, as text.
         strings.extend([
             "\u{1}\u{4}\0\0\0\0\0\0\0read",
             "\u{1}\0\0\0\0\0\0\0\u{1}\u{4}\0\0\0\0\0\0\0read",
@@ -1029,8 +1044,8 @@ mod tests {
         }
     }
 
-    /// [`read`] refuses every string the tokenizer refuses for a reference
-    /// nested in another form, and agrees with it on which strings split.
+    /// When the tokenizer refuses a string for a reference nested in another form,
+    /// [`read`] must refuse it too, and not call it text.
     #[test]
     fn nothing_the_tokenizer_claims_is_text() {
         for s in [

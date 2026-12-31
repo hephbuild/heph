@@ -1,17 +1,15 @@
-//! Path relationships, for deciding whether two declared paths collide, and
-//! [`lexical`] normalization.
+//! Decides whether two declared paths collide, and normalizes a path as text
+//! ([`lexical`]).
 //!
-//! Pure string arithmetic over already-normalized, same-frame paths — it touches
-//! no filesystem and resolves no symlinks. Callers are responsible for putting
-//! both paths in the same frame first (both workspace-relative, or both
-//! absolute); comparing paths from different frames is a caller bug this cannot
-//! detect.
+//! It compares only the text of the paths: it reads no filesystem and resolves
+//! no symlinks. The caller must pass two paths of the same kind, both relative to
+//! the workspace or both absolute. This module cannot detect a mix of the two.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-/// The first entry of `files` that is under the path of another, after that
-/// other: no directory can hold both, since a file's path is no directory.
+/// The first two entries of `files` where the path of the second is under the
+/// path of the first. No directory can hold both, because the first is a file.
 pub fn first_nested<P: AsRef<Path> + Ord, V>(files: &BTreeMap<P, V>) -> Option<[(&Path, &V); 2]> {
     let files = || files.iter().map(|(path, v)| (path.as_ref(), v));
     // Paths sort by component, so what is under a path comes right after it.
@@ -21,13 +19,14 @@ pub fn first_nested<P: AsRef<Path> + Ord, V>(files: &BTreeMap<P, V>) -> Option<[
         .find(|[(above, _), (path, _)]| path.starts_with(above))
 }
 
-/// `p` with `.` and `..` resolved as text, as git does: no filesystem access, so
-/// a path that does not exist yet works, and a symlink before a `..` is not
-/// followed.
+/// `p` with `.` and `..` resolved as text, as git does. It does not read the
+/// filesystem, so the path does not have to exist, and a symlink before a `..` is
+/// not followed.
 ///
-/// A `..` pops the previous component. At the root it is dropped, so `/..` is
-/// `/`. A relative path keeps a `..` it has nothing to pop, so `../a` stays
-/// `../a` and `a/../../b` is `../b`: dropping it would name another path.
+/// A `..` removes the previous component. At the root it is dropped, so `/..` is
+/// `/`. A relative path keeps a `..` that has no component to remove: `../a`
+/// stays `../a`, and `a/../../b` is `../b`. Without it, the result would be
+/// another path.
 pub fn lexical(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -39,7 +38,7 @@ pub fn lexical(p: &Path) -> PathBuf {
                 }
                 // `/..` is `/`.
                 Some(Component::RootDir | Component::Prefix(_)) => {}
-                // Empty, or already a leading `..`: nothing to pop.
+                // Empty, or already a leading `..`: nothing to remove.
                 Some(Component::ParentDir | Component::CurDir) | None => {
                     out.push(Component::ParentDir);
                 }
@@ -50,13 +49,11 @@ pub fn lexical(p: &Path) -> PathBuf {
     out
 }
 
-/// Components of a path, with the noise removed: empty segments (a leading `/`,
-/// a doubled `//`, a trailing `/`) and `.` segments, which name the same
-/// directory as their parent.
+/// The components of a path, without the ones that change nothing: empty ones (a
+/// leading `/`, a double `//`, a trailing `/`) and `.`.
 ///
-/// `..` is *kept* as a literal component rather than resolved, because resolving
-/// it needs the filesystem — `a/../b` and `b` are only the same path when `a` is
-/// not a symlink, and this module touches no disk.
+/// `..` stays a component. To resolve it, this module would have to read the
+/// disk: `a/../b` and `b` are the same path only when `a` is not a symlink.
 fn comps(p: &str) -> Vec<&str> {
     p.split('/')
         .filter(|c| !c.is_empty() && *c != ".")
@@ -65,29 +62,26 @@ fn comps(p: &str) -> Vec<&str> {
 
 /// True when `ancestor` is a strict parent directory of `descendant`.
 ///
-/// Compared per component, so `.cache/go` is not an ancestor of
-/// `.cache/golang` — a bare `starts_with` says it is, and the resulting
-/// collision error names two paths a reader can see are unrelated.
+/// It compares whole components, so `.cache/go` is not an ancestor of
+/// `.cache/golang`. `str::starts_with` would report a collision there.
 pub fn is_ancestor(ancestor: &str, descendant: &str) -> bool {
     let (a, d) = (comps(ancestor), comps(descendant));
     !a.is_empty() && d.len() > a.len() && d.iter().zip(a.iter()).all(|(x, y)| x == y)
 }
 
-/// True when two paths collide in the tree: the same path however it is spelled,
-/// or one is an ancestor directory of the other.
+/// True when two paths collide in the tree: they are the same path, or one is an
+/// ancestor directory of the other. Different spellings of a path are the same.
 ///
-/// **An empty path collides with nothing, including another empty path.** Empty
-/// means *no path* — an unmounted scratch cache, say — not the root. A naive
-/// component-prefix comparison returns "overlaps" here, because zipping against
-/// an empty list is vacuously true, which turns the absence of a path into a
-/// collision with every path there is.
+/// **An empty path collides with nothing, not even another empty path.** Empty
+/// means that there is no path (e.g. a scratch cache that is not mounted), not
+/// the root. The early return is necessary: a comparison with no components is
+/// always true, so an empty path would collide with every path.
 pub fn paths_overlap(a: &str, b: &str) -> bool {
     let (x, y) = (comps(a), comps(b));
     if x.is_empty() || y.is_empty() {
         return false;
     }
-    // Zip stops at the shorter, which is exactly the prefix comparison wanted —
-    // and both are non-empty by the guard above, so it cannot be vacuous.
+    // `zip` stops at the end of the shorter path, so this compares the prefix.
     x.iter().zip(y.iter()).all(|(a, b)| a == b)
 }
 
@@ -117,16 +111,15 @@ mod tests {
     #[test]
     fn a_path_overlaps_itself_however_it_is_spelled() {
         assert!(paths_overlap("gen", "gen"));
-        // A file and a same-named directory still clash.
+        // A file and a directory with the same name collide.
         assert!(paths_overlap("gen/", "gen"));
-        // And `.` names the same directory as its parent.
+        // `.` is the same directory as its parent.
         assert!(paths_overlap("gen", "./gen"));
         assert!(paths_overlap("a//b", "a/b/"));
     }
 
-    /// `..` stays literal. Resolving it needs the filesystem — `a/../b` and `b`
-    /// are the same path only if `a` is not a symlink — and this module touches
-    /// no disk, so it must not pretend to know.
+    /// `a/../b` and `b` are the same path only if `a` is not a symlink. This
+    /// module does not read the disk, so it must not treat them as the same.
     #[test]
     fn parent_segments_are_not_resolved() {
         assert!(!paths_overlap("a/../b", "b"));
@@ -138,8 +131,8 @@ mod tests {
         assert!(paths_overlap("gen/a.go", "gen"));
     }
 
-    /// The case a bare `starts_with` gets wrong. An error naming these two as
-    /// colliding is nonsense the author cannot act on.
+    /// `str::starts_with` gets this wrong. The author would then see an error
+    /// about two unrelated paths, with nothing to fix.
     #[test]
     fn a_shared_prefix_is_not_containment() {
         assert!(!paths_overlap(".cache/go", ".cache/golang"));
@@ -153,10 +146,8 @@ mod tests {
         assert!(!paths_overlap("a", "b"));
     }
 
-    /// Empty means *no path*, not the root. A component-wise prefix comparison
-    /// returns "overlaps" here — zipping against an empty component list is
-    /// vacuously true — which would make an unmounted cache collide with
-    /// everything.
+    /// An empty path means that there is no path, not the root. Otherwise a
+    /// scratch cache that is not mounted would collide with every path.
     #[test]
     fn an_absent_path_collides_with_nothing() {
         assert!(!paths_overlap("", "anything"));
@@ -174,8 +165,7 @@ mod tests {
         assert_eq!(l("a/b/.."), Path::new("a"));
     }
 
-    /// `..` at the root is the root: `/..` is `/`, and a path cannot climb
-    /// above it however many `..` it has.
+    /// `/..` is `/`: a path cannot go above the root, however many `..` it has.
     #[test]
     fn lexical_cannot_climb_above_the_root() {
         let l = |s: &str| lexical(Path::new(s));
@@ -184,8 +174,8 @@ mod tests {
         assert_eq!(l("."), Path::new(""));
     }
 
-    /// A relative path has no root to stop at: a `..` with nothing to pop is
-    /// kept, or the result would name a different path.
+    /// A relative path keeps a `..` that has no component to remove. Otherwise
+    /// the result would be a different path.
     #[test]
     fn lexical_keeps_a_relative_paths_leading_dotdot() {
         let l = |s: &str| lexical(Path::new(s));

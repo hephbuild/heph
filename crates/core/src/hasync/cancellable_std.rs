@@ -9,11 +9,10 @@ use std::task::{Context, Poll, Waker};
 
 /// A manual, std-only implementation of a cancellation signal.
 ///
-/// The token fans out to *every* outstanding [`cancelled`](Cancellable::cancelled)
-/// awaiter — not just the most recent one. Each `Cancelled` future registers
-/// its own waker under a unique id, so a single `cancel()` wakes all in-flight
-/// waiters at once. This is what makes `cancel_all_requests` propagate to every
-/// concurrently-executing target instead of only the last one to poll.
+/// Each [`cancelled`](Cancellable::cancelled) future registers its own waker
+/// under a unique id, so one `cancel()` wakes *every* waiter. Because of this,
+/// `cancel_all_requests` reaches every target that is executing, and not only
+/// the last one that polled.
 #[derive(Clone)]
 pub struct StdCancellationToken {
     inner: Arc<SharedState>,
@@ -28,16 +27,16 @@ const CANCELLED: u8 = 1;
 const TIMED_OUT: u8 = 2;
 
 struct SharedState {
-    /// [`LIVE`], [`CANCELLED`] or [`TIMED_OUT`]. One atomic, so the reason is
-    /// published with the cancel itself: whoever sees the token cancelled sees
-    /// why. It leaves [`LIVE`] once, so the first cancel's reason sticks.
+    /// [`LIVE`], [`CANCELLED`] or [`TIMED_OUT`]. One atomic publishes the
+    /// cancel and its reason together, so whoever sees the token cancelled also
+    /// sees why. It leaves [`LIVE`] once, so the reason of the first cancel
+    /// stays.
     state: AtomicU8,
-    // One waker per outstanding `Cancelled` future, keyed by a unique id so
-    // concurrent waiters don't clobber each other. A single `Option<Waker>`
-    // slot would only ever wake the last registered waiter — the bug this
-    // map fixes.
+    // One waker per outstanding `Cancelled` future, keyed by a unique id. A
+    // single `Option<Waker>` slot would wake only the waiter that registered
+    // last.
     // Fx, not SipHash: the keys are our own sequential ids, never attacker
-    // input, and the map is hit under a lock shared by the whole request.
+    // input, and the map is used under a lock shared by the whole request.
     wakers: Mutex<FxHashMap<u64, Waker>>,
     next_id: AtomicU64,
 }
@@ -63,26 +62,26 @@ impl StdCancellationToken {
         self.cancel_with(CANCELLED);
     }
 
-    /// Cancel because the run this token was handed to outlasted its
-    /// `timeout`: [`timed_out`](Cancellable::timed_out) then reads `true`,
-    /// unless the token was already cancelled.
+    /// Cancel because the run this token was handed to exceeded its `timeout`.
+    /// [`timed_out`](Cancellable::timed_out) then returns `true`, unless the
+    /// token was already cancelled.
     pub fn cancel_timed_out(&self) {
         self.cancel_with(TIMED_OUT);
     }
 
     fn cancel_with(&self, reason: u8) {
         // Set the state BEFORE taking the waker lock. `Cancelled::poll`
-        // re-checks it while holding the same lock, so any waiter that
-        // registers concurrently with `cancel` either sees it (→ Ready) or is
-        // already in the map and gets woken below. No lost wakeups. Only from
-        // LIVE: an earlier cancel's reason stands.
+        // re-checks it while holding the same lock. So a waiter that registers
+        // concurrently with `cancel` either sees the state (→ Ready), or is
+        // already in the map and is woken below. No wakeup is lost. The state
+        // changes only from LIVE, so the reason of an earlier cancel stays.
         let _already =
             self.inner
                 .state
                 .compare_exchange(LIVE, reason, Ordering::SeqCst, Ordering::SeqCst);
 
-        // Wake every outstanding waiter. The mutex is never poisoned: the only
-        // critical sections move `Waker`s around, no panics possible.
+        // Wake every outstanding waiter. The mutex is never poisoned: its
+        // critical sections only move `Waker`s, which cannot panic.
         let wakers: Vec<Waker> = {
             let Ok(mut guard) = self.inner.wakers.lock() else {
                 return;
@@ -102,26 +101,25 @@ impl StdCancellationToken {
         self.inner.state.load(Ordering::SeqCst) == TIMED_OUT
     }
 
-    /// Token identity: `true` iff `other` is a clone of `self` (they share the
-    /// same underlying state). Lets a registry keyed by a reusable id confirm an
-    /// entry is *this* token before acting on it.
+    /// `true` if and only if `other` is a clone of `self`: both share the same
+    /// state. A registry whose ids are reused can check that an entry is *this*
+    /// token before it acts on the entry.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 }
 
 /// Future returned by [`StdCancellationToken::cancelled`]. Resolves once the
-/// token is cancelled. Registers its waker under a unique id on first poll and
-/// removes it on drop so the shared map can't grow without bound across many
-/// short-lived waiters.
+/// token is cancelled. It registers its waker under a unique id on the first
+/// poll and removes it on drop. Otherwise many short-lived waiters would make
+/// the shared map grow without bound.
 struct Cancelled {
     state: Arc<SharedState>,
     id: Option<u64>,
-    /// The waker last put in the map under `id`. Lets a poll with a waker that
-    /// would wake the same task return without the request-wide lock: inside a
-    /// `select!` this future is re-polled on every wake of its siblings (each
-    /// chunk of a copy, each driver wake), and the lock is shared by every
-    /// target of the request.
+    /// The waker last put in the map under `id`. A poll whose waker would wake
+    /// the same task returns without taking the lock, which every target of the
+    /// request shares. This matters inside a `select!`: each wake of a sibling
+    /// (each chunk of a copy, each driver wake) polls this future again.
     registered: Option<Waker>,
 }
 
@@ -133,13 +131,13 @@ impl Future for Cancelled {
         if this.state.state.load(Ordering::SeqCst) != LIVE {
             return Poll::Ready(());
         }
-        // Our entry is still in the map, holding a waker for this task, unless
-        // `cancel` drained it. Either way this task is woken on cancel without
-        // touching the map. What makes the drained case sound is `Waker::wake`'s
-        // contract: each `wake()` is followed by a poll of the task, and that
-        // wake happens-before the poll it causes. `cancel` stores the state
-        // before it drains and wakes, so the store happens-before that next
-        // poll, whose load above sees it and returns `Ready`.
+        // Our entry is still in the map, with a waker for this task, unless
+        // `cancel` drained it. In both cases a cancel wakes this task, and this
+        // poll need not touch the map. The drained case is sound because of the
+        // contract of `Waker::wake`: a poll of the task follows each `wake()`,
+        // and the wake happens-before that poll. `cancel` stores the state
+        // before it drains and wakes, so the store happens-before that poll.
+        // The load above then sees it and returns `Ready`.
         if this
             .registered
             .as_ref()
@@ -154,9 +152,10 @@ impl Future for Cancelled {
             reason = "mutex cannot be poisoned; lock only moves Wakers"
         )]
         let mut guard = this.state.wakers.lock().unwrap();
-        // Re-check under the lock: if `cancel` ran after our load above, it has
-        // already set the flag (it stores before locking), so we observe it
-        // here and avoid registering a waker that would never be drained.
+        // Re-check under the lock. If `cancel` drained the map after our load
+        // above, it had already set the state (it stores before it locks). So
+        // we see the state here, and do not register a waker that nothing would
+        // drain.
         if this.state.state.load(Ordering::SeqCst) != LIVE {
             return Poll::Ready(());
         }
@@ -180,7 +179,6 @@ impl Drop for Cancelled {
     }
 }
 
-// Integration with our Trait from before
 impl Cancellable for StdCancellationToken {
     fn is_cancelled(&self) -> bool {
         self.is_cancelled()
@@ -208,9 +206,9 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// A single `cancel()` must wake *every* concurrent waiter, not just the
-    /// last one to register. This is the regression that left in-flight
-    /// targets parked on ctrl-c until they exited on their own.
+    /// One `cancel()` must wake *every* concurrent waiter, not only the last
+    /// one that registered. Otherwise ctrl-c leaves in-flight targets running
+    /// until they exit on their own.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cancel_wakes_all_concurrent_waiters() {
         let token = StdCancellationToken::new();
@@ -227,8 +225,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         token.cancel();
 
-        // Every waiter must resolve promptly — if only the last registered
-        // waker were stored, all but one would hang here.
+        // If only the last registered waker were stored, all waiters but one
+        // would hang here.
         let all = tokio::time::timeout(Duration::from_secs(2), async {
             for h in handles {
                 h.await.expect("waiter task panicked");
@@ -248,8 +246,9 @@ mod tests {
             .expect("already-cancelled token must resolve immediately");
     }
 
-    /// The first cancel's reason sticks, on every clone; a timed-out token is
-    /// cancelled, wakes its waiters, and stays timed out when cancelled again.
+    /// The reason of the first cancel stays, on every clone. A timed-out token
+    /// is cancelled, wakes its waiters, and stays timed out when it is
+    /// cancelled again.
     #[tokio::test]
     async fn the_first_cancel_decides_whether_it_timed_out() {
         let timed = StdCancellationToken::new();
@@ -297,10 +296,10 @@ mod tests {
                 .is_pending()
         );
 
-        // Hold the lock while another thread re-polls: a poll that took it
-        // would block until the timeout. The guard is dropped before any
-        // assertion, so a failure unblocks the poller instead of hanging the
-        // scope's join.
+        // Hold the lock while another thread re-polls: a poll that takes it
+        // blocks until the timeout. The guard is dropped before any assertion.
+        // So a failure unblocks the poller, and the join of the scope does not
+        // hang.
         std::thread::scope(|s| {
             let guard = token.inner.wakers.lock().unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
@@ -327,8 +326,8 @@ mod tests {
         assert_eq!(counter.0.load(Ordering::SeqCst), 1);
     }
 
-    /// A poll with a waker for a different task replaces the registered one:
-    /// `cancel` wakes the new waker, not the stale one, and the map still
+    /// A poll with a waker for a different task replaces the registered one.
+    /// `cancel` wakes the new waker and not the old one, and the map still
     /// holds one entry for the future.
     #[test]
     fn a_repoll_with_a_new_waker_replaces_the_registered_one() {
@@ -358,8 +357,8 @@ mod tests {
         assert!(fut.as_mut().poll(&mut Context::from_waker(&new)).is_ready());
     }
 
-    /// Cancelled while a waiter keeps re-polling with the same waker: the
-    /// fast path must never park it past the cancel.
+    /// The token is cancelled while a waiter re-polls with the same waker. The
+    /// path without the lock must not leave the waiter parked after the cancel.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_waiter_repolled_by_its_siblings_still_sees_cancel() {
         for _ in 0..200 {

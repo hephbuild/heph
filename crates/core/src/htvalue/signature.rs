@@ -1,18 +1,18 @@
 //! Declarative signatures for plugin-exposed functions.
 //!
-//! A [`FnSignature`] describes a function's typed inputs (positional + named,
-//! each required or optional-with-default) and its typed return value, using the
-//! same value kinds as [`Value`]. The engine enforces signatures at BUILD-eval
-//! time ([`FnSignature::validate_args`] / [`FnSignature::validate_return`]),
-//! turning a typo, missing argument, wrong type, or bad arity into a hard error
-//! that names the offending function and parameter.
+//! A [`FnSignature`] describes a function's typed inputs and its typed return
+//! value, with the same value kinds as [`Value`]. An input is positional or named,
+//! and is required or has a default. The engine checks each call while it evaluates
+//! a BUILD file ([`FnSignature::validate_args`] / [`FnSignature::validate_return`]).
+//! A typo, a missing argument, a wrong type or a wrong number of arguments is an
+//! error that names the function and the parameter.
 
 use super::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-/// A parameter / return type, mirroring the kinds of [`Value`]. Container kinds
-/// carry their (homogeneous) element type.
+/// The type of a parameter or a return value, with the same kinds as [`Value`]. A
+/// container kind has one element type for all its elements.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum ParamType {
@@ -22,45 +22,47 @@ pub enum ParamType {
     Uint,
     Float,
     Null,
-    /// Homogeneous list; element type boxed.
+    /// A list whose elements all have this type.
     List(Box<ParamType>),
-    /// String-keyed map; value type boxed.
+    /// A map with string keys, whose values all have this type.
     Map(Box<ParamType>),
     /// Accepts any one of several types, e.g. `cache` being `bool | map[bool]`.
-    /// Rendered as the members joined by ` | `; matches if any member matches,
-    /// except a dict carrying a tag: when struct members are told apart by a
-    /// field typed as one [`ParamType::Literal`] and the dict has that field
-    /// with that literal, only those members judge it (a discriminated
-    /// union), so a looser member cannot accept a mistake inside the member
-    /// the dict names.
+    /// Rendered as the members joined by ` | `. It matches if any member matches,
+    /// except for a dict that has a tag.
+    ///
+    /// A tag is a struct field typed as one [`ParamType::Literal`]. When a dict has
+    /// the tags of a struct member, with their literals, only the members with those
+    /// tags are checked. Otherwise a less strict member could accept a mistake inside
+    /// the member that the dict names.
     Union(Vec<ParamType>),
-    /// A record with named, heterogeneously-typed fields. Unlike [`ParamType::Map`]
-    /// (homogeneous value type, arbitrary keys), a struct fixes a known set of
-    /// field names, each with its own type. All fields are optional: a value
-    /// matches if every present key names a known field of matching type.
+    /// A record with a fixed set of named fields, each with its own type. A
+    /// [`ParamType::Map`] has any keys and one value type instead. All fields are
+    /// optional: a value matches if every key it has is a known field, with a value
+    /// of the type of that field.
     Struct(Vec<StructField>),
-    /// Exactly this string. Rendered quoted (`"caller"`); matches only a string
-    /// equal to it. A closed set, e.g. exec's `workdir`, is a
-    /// [`ParamType::Union`] of literals ([`ParamType::one_of`]), rendered
-    /// `"caller" | "tree_root" | …`.
+    /// Exactly this string. Rendered with quotes (`"caller"`). A closed set of
+    /// strings, such as `workdir` of the exec driver, is a [`ParamType::Union`] of
+    /// literals ([`ParamType::one_of`]), rendered `"caller" | "tree_root" | …`.
     Literal(String),
-    /// The type a registry defines under `name`, known only once every plugin
-    /// has registered (e.g. a type built from what the registered components
-    /// declare). Until it is resolved ([`ParamType::resolve_named`]) it stands
-    /// for `fallback`: it renders, matches and describes a mismatch as
-    /// `fallback` does, so a signature read outside a registry (a unit test,
-    /// a plugin checking its own call) is checked as loosely as `fallback`
-    /// says, never more strictly than the resolved type.
+    /// The type that a registry defines under `name`. It is known only after every
+    /// plugin has registered, for example a type built from what the registered
+    /// components declare.
+    ///
+    /// Until it is resolved ([`ParamType::resolve_named`]), it renders, matches and
+    /// describes a mismatch as `fallback` does. So a signature read outside a registry
+    /// (a unit test, a plugin that checks its own call) is checked as `fallback`. That
+    /// check must never be stricter than the resolved type.
     #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     Named {
         name: String,
         fallback: Box<ParamType>,
     },
-    /// Any value: what a Starlark plugin's parameter is when its annotation
-    /// has no counterpart here (`heph.types.*`, a callable, an alias) or it
-    /// has none. Host-internal: it never crosses the plugin ABI, whose
-    /// encoder refuses it, so a cdylib built before it never meets a kind it
-    /// cannot read.
+    /// Any value. A parameter of a Starlark plugin has this type when it has no
+    /// annotation, or one with no counterpart here (`heph.types.*`, a callable, an
+    /// alias).
+    ///
+    /// The plugin protocol sends it as a type with no kind set. A receiver also reads a
+    /// kind that it does not know as `Any`, so a newer sender does not break it.
     Any,
 }
 
@@ -82,21 +84,22 @@ impl StructField {
 }
 
 impl ParamType {
-    /// Convenience: `list[T]`.
+    /// `list[T]`.
     pub fn list(inner: ParamType) -> ParamType {
         ParamType::List(Box::new(inner))
     }
 
-    /// Convenience: `map[T]` (string-keyed).
+    /// `map[T]`, with string keys.
     pub fn map(value: ParamType) -> ParamType {
         ParamType::Map(Box::new(value))
     }
 
-    /// Convenience: a union accepting any of `types`. A member that is itself
-    /// a union is spliced in and a repeated member dropped, so
-    /// `null | ("a" | "b")` is the flat `null | "a" | "b"` and `a | (a | b)` is
-    /// `a | b` (a mismatch message then sees every container member at one
-    /// level); a single member is returned bare.
+    /// A union that accepts any of `types`. A single member is returned as itself.
+    ///
+    /// A member that is itself a union is replaced by its members, and a repeated
+    /// member is dropped. So `null | ("a" | "b")` is `null | "a" | "b"`, and
+    /// `a | (a | b)` is `a | b`. A mismatch message then finds every container member
+    /// at one level.
     pub fn union(types: Vec<ParamType>) -> ParamType {
         let mut flat: Vec<ParamType> = Vec::with_capacity(types.len());
         let mut add = |t: ParamType| {
@@ -118,20 +121,19 @@ impl ParamType {
         ParamType::Union(flat)
     }
 
-    /// Convenience: exactly the string `s`.
+    /// Exactly the string `s`.
     pub fn literal(s: impl Into<String>) -> ParamType {
         ParamType::Literal(s.into())
     }
 
-    /// Convenience: a closed set of strings — the union of a
-    /// [`ParamType::Literal`] per member, or the one literal when there is
-    /// only one.
+    /// A closed set of strings: a union with one [`ParamType::Literal`] for each
+    /// string, or the literal alone when there is only one.
     pub fn one_of<S: Into<String>>(literals: impl IntoIterator<Item = S>) -> ParamType {
         ParamType::union(literals.into_iter().map(ParamType::literal).collect())
     }
 
-    /// Convenience: the type a registry defines as `name`, `fallback` until
-    /// then ([`ParamType::Named`]).
+    /// The type that a registry defines as `name`, and `fallback` until it is
+    /// resolved ([`ParamType::Named`]).
     pub fn named(name: impl Into<String>, fallback: ParamType) -> ParamType {
         ParamType::Named {
             name: name.into(),
@@ -140,9 +142,9 @@ impl ParamType {
     }
 
     /// Replace every [`ParamType::Named`] in this type by its definition:
-    /// `define(name)`, or its own fallback when `define` has none. What is
-    /// left holds no `Named`, so a reader of a resolved type never meets one.
-    /// A definition is taken as it is, not resolved again.
+    /// `define(name)`, or its own fallback when `define` has none. A definition is
+    /// not resolved again, so `define` must return a type without a `Named`. The
+    /// readers of a resolved type expect none.
     pub fn resolve_named(&mut self, define: &impl Fn(&str) -> Option<ParamType>) {
         match self {
             ParamType::Named { name, fallback } => {
@@ -159,7 +161,7 @@ impl ParamType {
             ParamType::List(inner) | ParamType::Map(inner) => inner.resolve_named(define),
             ParamType::Union(types) => {
                 types.iter_mut().for_each(|t| t.resolve_named(define));
-                // A member resolved to a union is spliced in, as `union` does.
+                // `union` replaces a member that resolved to a union by its members.
                 if types.iter().any(|t| matches!(t, ParamType::Union(_))) {
                     *self = ParamType::union(std::mem::take(types));
                 }
@@ -194,7 +196,7 @@ impl ParamType {
         }
     }
 
-    /// Convenience: a struct with the given `(name, type)` fields.
+    /// A struct with the given `(name, type)` fields.
     pub fn strukt(fields: Vec<(&str, ParamType)>) -> ParamType {
         ParamType::Struct(
             fields
@@ -237,10 +239,9 @@ impl ParamType {
         }
     }
 
-    /// The string literals this type accepts as a value, through unions: every
-    /// [`ParamType::Literal`] reachable without entering a container, once
-    /// each, in order. Empty when the type is not (or does not include) a
-    /// literal — a list or map of literals offers nothing for the value itself.
+    /// The string literals that this type accepts as the value itself, once each, in
+    /// order. It looks inside unions, but not inside containers: a list or a map of
+    /// literals gives none.
     pub fn literals(&self) -> Vec<&str> {
         match self {
             ParamType::Literal(l) => vec![l.as_str()],
@@ -258,8 +259,8 @@ impl ParamType {
         }
     }
 
-    /// Whether `v` structurally matches this type. Recurses into `List`/`Map`
-    /// element types; an empty list/map trivially matches.
+    /// Whether `v` matches this type, with all its elements. An empty list or map
+    /// matches any element type.
     pub fn matches(&self, v: &Value) -> bool {
         match self {
             ParamType::Union(types) => return Self::judges(types, v).any(|t| t.matches(v)),
@@ -271,8 +272,8 @@ impl ParamType {
             (ParamType::String, Value::String(_) | Value::Template(_)) => true,
             (ParamType::Literal(l), Value::String(s)) => l == s,
             (ParamType::Bool, Value::Bool(_)) => true,
-            // Which variant holds a whole number is its size's doing: a BUILD
-            // file's is a `Uint` only above `i64::MAX`.
+            // The size of a whole number decides its variant: one from a BUILD file is
+            // a `Uint` only above `i64::MAX`.
             (ParamType::Int, Value::Int(_) | Value::Uint(_)) => true,
             (ParamType::Uint, Value::Int(i)) => *i >= 0,
             (ParamType::Uint, Value::Uint(_)) => true,
@@ -280,8 +281,7 @@ impl ParamType {
             (ParamType::Null, Value::Null()) => true,
             (ParamType::List(inner), Value::List(items)) => items.iter().all(|e| inner.matches(e)),
             (ParamType::Map(value), Value::Map(m)) => m.values().all(|e| value.matches(e)),
-            // Every present key must name a known field whose type matches.
-            // Fields are optional, so missing keys are fine; unknown keys fail.
+            // Fields are optional, so a missing key is fine. An unknown key fails.
             (ParamType::Struct(fields), Value::Map(m)) => m.iter().all(|(k, v)| {
                 fields
                     .iter()
@@ -292,14 +292,16 @@ impl ParamType {
         }
     }
 
-    /// The "got …" half of a mismatch of `v` against this type.
+    /// The text after "got" in the message for a `v` that does not match this type.
     ///
-    /// A scalar is named by its kind — or, for a string offered where literals
-    /// are accepted, by the string itself, since "expected \"a\" | \"b\", got
-    /// string" names no mistake. A list or map also names the first entry that
-    /// does not match and what it holds, `map (`helper`: "cluster")`, so a typo
-    /// deep in a dict is found without reading the whole type. Quoted strings
-    /// are cut at 64 characters.
+    /// - A scalar is named by its kind. A string is quoted instead where literals are
+    ///   accepted, because "expected \"a\" | \"b\", got string" does not show the
+    ///   mistake.
+    /// - A list or a map also names the first entry that does not match and what it
+    ///   holds, `map (`helper`: "cluster")`. So the user finds a typo deep in a dict
+    ///   without reading the whole type.
+    ///
+    /// A quoted string is cut at 64 characters.
     pub fn describe_mismatch(&self, v: &Value) -> String {
         match v {
             Value::Map(_) | Value::List(_) => match self.first_mismatch(v) {
@@ -319,13 +321,14 @@ impl ParamType {
         }
     }
 
-    /// The path to the first entry of container `v` that does not match, and
-    /// what is there. `None` when the container's own shape is the mismatch,
-    /// or a union has more than one member that could judge `v` — the
-    /// members its tag picks ([`Self::tag_agrees`]), or without one, the
-    /// members of its shape — since descending into the wrong one would name
-    /// the wrong entry. Map keys are visited in sorted order, so the answer
-    /// does not depend on hash order.
+    /// The path to the first entry of container `v` that does not match, and what is
+    /// there. Map keys are visited in sorted order, so the answer does not depend on
+    /// hash order.
+    ///
+    /// `None` when the container itself has the wrong shape. Also `None` when more
+    /// than one member of a union could check `v`, because the wrong member would name
+    /// the wrong entry. Those members are the ones that its tag picks
+    /// ([`Self::tag_agrees`]), or without a tag, the ones with its shape.
     fn first_mismatch(&self, v: &Value) -> Option<(String, String)> {
         let ty = match self {
             ParamType::Named { fallback, .. } => return fallback.first_mismatch(v),
@@ -378,20 +381,21 @@ impl ParamType {
         }
     }
 
-    /// The members of a union with `types` that judge `v`: the ones its tag
-    /// picks ([`Self::tag_agrees`]) when it picks any, every member
-    /// otherwise. So another member accepting any dict does not accept a
-    /// mistake inside the member a dict names.
+    /// The members of a union with `types` that check `v`: the ones that its tag
+    /// picks ([`Self::tag_agrees`]), or every member when it picks none. So a mistake
+    /// inside the member that a dict names is not accepted by another member that takes
+    /// any dict.
     pub fn judges<'a>(types: &'a [ParamType], v: &Value) -> impl Iterator<Item = &'a ParamType> {
         let tagged = types.iter().any(|t| t.tag_agrees(v));
         types.iter().filter(move |t| !tagged || t.tag_agrees(v))
     }
 
-    /// Whether this is a struct with a tag — at least one field typed as a
-    /// single [`ParamType::Literal`] — and dict `v` carries every tag field
-    /// with its literal: the member of a union of structs that `v` says it is
-    /// (`{"kind": "a", …}` against `struct(kind: "a", …) | struct(kind: "b", …)`),
-    /// which alone judges it, and inside which a mismatch can be named.
+    /// Whether this is a struct with a tag, and dict `v` has every tag field with its
+    /// literal. A tag is a field typed as a single [`ParamType::Literal`].
+    ///
+    /// In a union of structs, `v` then names this member: `{"kind": "a", …}` against
+    /// `struct(kind: "a", …) | struct(kind: "b", …)`. Only the members that `v` names
+    /// check it, so a message can name a mismatch inside one.
     fn tag_agrees(&self, v: &Value) -> bool {
         let (ParamType::Struct(fields), Value::Map(m)) = (self, v) else {
             return false;
@@ -456,8 +460,9 @@ fn join_path(outer: String, inner: &str) -> String {
 #[derive(Clone, Debug)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct Param {
-    /// A literal costs nothing. A name known only at run time (a script's, one
-    /// that came from another process) is owned, and freed with the signature.
+    /// A name from a string literal is borrowed, so it allocates nothing. A name known
+    /// only at run time, from a script or from another process, is owned and freed with
+    /// the signature.
     pub name: Cow<'static, str>,
     pub ty: ParamType,
     pub default: Option<Value>,
@@ -473,7 +478,7 @@ impl Param {
         }
     }
 
-    /// An optional parameter substituting `default` when omitted.
+    /// An optional parameter. Its value is `default` when the call omits it.
     pub fn optional(name: impl Into<Cow<'static, str>>, ty: ParamType, default: Value) -> Param {
         Param {
             name: name.into(),
@@ -485,10 +490,10 @@ impl Param {
 
 /// The declarative signature of a plugin-exposed function.
 ///
-/// `variadic`, when set, collects any positional arguments beyond the declared
-/// `positional` ones — each is type-checked against the variadic param's type
-/// and passed through as an individual positional (Go `path.Join`-style
-/// `f(a, b, c)`). With no variadic, surplus positionals are an arity error.
+/// `variadic`, when set, takes the positional arguments after the declared
+/// `positional` ones, as in `f(a, b, c)` of Go's `path.Join`. Each is checked against
+/// the type of the variadic parameter and passed on as its own positional argument.
+/// Without `variadic`, an extra positional argument is an error.
 #[derive(Clone, Debug)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct FnSignature {
@@ -525,9 +530,8 @@ impl FnSignature {
     }
 
     /// Render as `name(p1: type, opt?: type, *rest: type, k1: type) -> ret` for
-    /// `inspect functions`. Optional params (those with a default) are marked
-    /// with a trailing `?` on the name — the TypeScript / LSP convention — so
-    /// required vs optional is visible without spelling out each default.
+    /// `inspect functions`. The name of a parameter with a default ends with `?`, as in
+    /// TypeScript and LSP. So the reader sees that it is optional without its default.
     pub fn render(&self, name: &str) -> String {
         let render_param = |p: &Param| {
             let opt = if p.default.is_some() { "?" } else { "" };
@@ -537,8 +541,7 @@ impl FnSignature {
             .positional
             .iter()
             .map(render_param)
-            // A variadic param is inherently zero-or-more; `*name` already
-            // conveys that, so it is never additionally `?`-marked.
+            // `*name` already says zero or more, so a variadic never gets a `?`.
             .chain(
                 self.variadic
                     .iter()
@@ -550,10 +553,10 @@ impl FnSignature {
         format!("{name}({params}) -> {}", self.returns.render())
     }
 
-    /// Validate a call's arguments against this signature, hard-failing on any
-    /// violation (arity, missing required, unknown named, wrong type). Returns
-    /// the normalized arguments with optional defaults substituted. Every error
-    /// names `fn_display` and the offending parameter.
+    /// Validate a call's arguments against this signature, and return them with the
+    /// defaults filled in. Fails on too many arguments, a missing required one, an
+    /// unknown named one or a wrong type. Every error names `fn_display` and the
+    /// parameter.
     pub fn validate_args(
         &self,
         fn_display: &str,
@@ -593,8 +596,8 @@ impl FnSignature {
             }
         }
 
-        // Surplus positionals flow into the variadic param (type-checked
-        // individually) and pass through as individual positionals.
+        // The variadic parameter takes the remaining positional arguments. Each is
+        // checked alone and stays its own positional argument.
         if let Some(var) = &self.variadic {
             for v in pos {
                 if !var.ty.matches(&v) {
@@ -708,8 +711,8 @@ mod tests {
         assert!(!ty.matches(&Value::Int(3)));
     }
 
-    /// Which of the two holds a whole number is its size's doing, not its
-    /// author's: `int` takes both, `uint` whatever is not negative.
+    /// The size of a whole number decides whether it is an `Int` or a `Uint`, not its
+    /// author. So `int` takes both, and `uint` takes every number that is not negative.
     #[test]
     fn a_whole_number_matches_whichever_variant_holds_it() {
         for (ty, v, want) in [
@@ -733,14 +736,14 @@ mod tests {
         let ty = ParamType::one_of(["caller", "tree_root"]);
         assert_eq!(ty.render(), r#""caller" | "tree_root""#);
         assert!(ty.matches(&Value::String("tree_root".to_string())));
-        // The near miss, a prefix, and the empty string are all refused.
+        // A similar string, a prefix and the empty string are all refused.
         for bad in ["root", "tree_roo", "tree_root_", "", "Caller"] {
             assert!(!ty.matches(&Value::String(bad.to_string())), "{bad}");
         }
         assert!(!ty.matches(&Value::Bool(true)));
 
-        // Nested in another union, the literals splice in flat: they and the
-        // other members both render and match.
+        // Inside another union, the literals become direct members of it. They and
+        // the other members all render and match.
         let u = ParamType::union(vec![ParamType::Bool, ty.clone()]);
         assert_eq!(
             u,
@@ -754,7 +757,7 @@ mod tests {
         assert!(u.matches(&Value::Bool(false)));
         assert!(u.matches(&Value::String("caller".to_string())));
         assert_eq!(u.literals(), ["caller", "tree_root"]);
-        // A list of literals offers nothing for the value itself.
+        // A list of literals accepts no literal as the value itself.
         assert!(ParamType::list(ty).literals().is_empty());
         assert!(ParamType::String.literals().is_empty());
     }
@@ -769,7 +772,7 @@ mod tests {
         assert!(ty.matches(&Value::String(String::new())));
         assert!(!ty.matches(&Value::String(" ".to_string())));
         assert_eq!(ty.literals(), [""]);
-        // A literal repeated across members is offered once.
+        // A literal that several members have is listed once.
         let dup = ParamType::Union(vec![ParamType::literal("a"), ParamType::one_of(["a", "b"])]);
         assert_eq!(dup.literals(), ["a", "b"]);
     }
@@ -808,8 +811,8 @@ mod tests {
         )
     }
 
-    /// A container names the first entry that does not match, through a
-    /// union, a struct, a map and a list, in sorted key order.
+    /// The message for a container names the first entry that does not match, in
+    /// sorted key order, also inside a union, a struct, a map or a list.
     #[test]
     fn a_container_mismatch_names_the_offending_path_and_value() {
         let presenter = ParamType::one_of(["cloud", "registry.config"]);
@@ -834,7 +837,7 @@ mod tests {
             present.describe_mismatch(&v),
             r#"map (`helper.presenter`: "secrets")"#
         );
-        // An unknown key, and the first offender in sorted order.
+        // Two mismatches: the first in sorted order is named. Then an unknown key.
         let v = map(&[("zzz", s("x")), ("env", map(&[("B", Value::Int(1))]))]);
         assert_eq!(present.describe_mismatch(&v), "map (`env.B`: int)");
         let v = map(&[("bogus", s("x"))]);
@@ -846,21 +849,21 @@ mod tests {
         let ty = ParamType::map(ParamType::list(ParamType::String));
         let v = map(&[("a", Value::List(vec![s("ok"), Value::Bool(true)]))]);
         assert_eq!(ty.describe_mismatch(&v), "map (`a[1]`: bool)");
-        // The container's own shape is the mismatch: just its kind.
+        // The container itself has the wrong shape, so only its kind is named.
         assert_eq!(ParamType::String.describe_mismatch(&map(&[])), "map");
-        // Two union members of the container's shape: no guess.
+        // Two union members have the container's shape, so no entry is named.
         let ambiguous = ParamType::union(vec![
             ParamType::map(ParamType::Bool),
             ParamType::map(ParamType::Int),
         ]);
         assert_eq!(ambiguous.describe_mismatch(&map(&[("a", s("x"))])), "map");
-        // Scalars keep their kind.
+        // A scalar is named by its kind.
         assert_eq!(ParamType::String.describe_mismatch(&Value::Int(1)), "int");
     }
 
-    /// A union of structs told apart by a literal field: a dict naming one
-    /// member by its tag has the mismatch inside that member named; without
-    /// a tag, or with one no member has, nothing is guessed.
+    /// In a union of structs, a literal field is the tag of each member. When a dict
+    /// has the tag of one member, the message names the mismatch inside that member.
+    /// Without a tag, or with one that no member has, it names no entry.
     #[test]
     fn a_tagged_union_names_the_mismatch_inside_the_member_the_tag_picks() {
         let ty = ParamType::union(vec![
@@ -892,9 +895,9 @@ mod tests {
             assert_eq!(ty.describe_mismatch(&untagged), "map", "{untagged:?}");
         }
 
-        // Beside a member taking any dict, the tag still decides: a dict
-        // naming a member is judged by it alone; any other goes to the
-        // catch-all.
+        // The tag also decides beside a member that takes any dict of strings. Only the
+        // member that a dict names checks it. A dict that names none can match the
+        // other member.
         let open = ParamType::union(vec![ty, ParamType::map(ParamType::String)]);
         assert!(open.matches(&ok));
         assert!(!open.matches(&unknown));
@@ -906,9 +909,9 @@ mod tests {
         assert!(open.matches(&map(&[("any", s("x"))])));
     }
 
-    /// `any` takes every value that the other members of its union refuse, but
-    /// for a dict that names one of them by its tag: that member alone judges
-    /// it, so a typo in it is still an error.
+    /// `any` takes every value that the other members of its union refuse, with one
+    /// exception. A dict that names a member by its tag is checked only by that member,
+    /// so a typo in it is still an error.
     #[test]
     fn any_in_a_union_takes_all_but_a_mistake_in_a_tagged_member() {
         let ty = ParamType::union(vec![
@@ -931,10 +934,9 @@ mod tests {
         assert!(!ty.matches(&map(&[("kind", s("one")), ("hots", s("h"))])));
     }
 
-    /// A named type stands for its fallback until it is resolved, and is
-    /// replaced by its definition — or its fallback — when it is, wherever
-    /// it sits; a definition that is a union is spliced into an enclosing
-    /// one.
+    /// A named type acts as its fallback until it is resolved. Resolving replaces it, at
+    /// any depth, by its definition, or by its fallback when it has none. When the
+    /// definition is a union inside another union, its members join the outer one.
     #[test]
     fn a_named_type_is_its_fallback_until_resolved() {
         let loose = ParamType::union(vec![ParamType::String, ParamType::map(ParamType::String)]);
@@ -985,7 +987,7 @@ mod tests {
         assert!(!strict.matches(&dict));
     }
 
-    /// A quoted user string is cut at 64 characters, by character, not byte.
+    /// A quoted user string is cut at 64 characters, not at 64 bytes.
     #[test]
     fn a_quoted_mismatch_is_capped() {
         let ty = ParamType::literal("a");
@@ -1021,18 +1023,18 @@ mod tests {
             ("env", ParamType::map(ParamType::String)),
             ("pass_env", ParamType::list(ParamType::String)),
         ]);
-        // Empty map and a subset both match (fields optional).
+        // Fields are optional, so an empty map and a subset both match.
         assert!(ty.matches(&Value::Map(HashMap::new())));
         assert!(ty.matches(&Value::Map(HashMap::from([(
             "pass_env".to_string(),
             Value::List(vec![Value::String("HOME".to_string())])
         )]))));
-        // Wrong value type for a known field fails.
+        // A known field with a value of the wrong type fails.
         assert!(!ty.matches(&Value::Map(HashMap::from([(
             "env".to_string(),
             Value::Bool(true)
         )]))));
-        // Unknown key fails.
+        // An unknown key fails.
         assert!(!ty.matches(&Value::Map(HashMap::from([(
             "nope".to_string(),
             Value::String("x".to_string())
@@ -1125,8 +1127,8 @@ mod tests {
         assert_eq!(named.get("abs"), Some(&Value::Bool(false)));
     }
 
-    /// Each `HashMap` iterates in an order of its own, so one that decided what
-    /// the error says would show within a few rounds.
+    /// Each `HashMap` iterates in its own order. If that order decided the text of the
+    /// error, a few rounds would show it.
     #[test]
     fn every_unknown_named_argument_is_named_in_a_fixed_order() {
         let sig = sig_one_string();
@@ -1157,7 +1159,7 @@ mod tests {
             variadic: None,
             returns: ParamType::String,
         };
-        // Mixed-type list rejected.
+        // A list with mixed types is refused.
         let bad = sig
             .validate_args(
                 "fs.join",
@@ -1169,7 +1171,7 @@ mod tests {
             format!("{bad:#}").contains("expected list[string]"),
             "{bad:#}"
         );
-        // Homogeneous list accepted.
+        // A list with one type is accepted.
         assert!(
             sig.validate_args(
                 "fs.join",
@@ -1188,7 +1190,7 @@ mod tests {
             variadic: Some(Param::required("elems", ParamType::String)),
             returns: ParamType::String,
         };
-        // Any number of positionals accepted, passed through individually.
+        // Any number of positional arguments is accepted, and each is passed on alone.
         let (pos, _) = sig
             .validate_args(
                 "fs.join",
@@ -1201,7 +1203,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pos.len(), 3);
-        // Zero positionals is fine.
+        // No positional argument is fine.
         assert!(sig.validate_args("fs.join", vec![], HashMap::new()).is_ok());
         // Each variadic element is type-checked.
         let err = sig
@@ -1247,8 +1249,8 @@ mod tests {
 
     #[test]
     fn optional_params_render_with_question_mark() {
-        // Optional (defaulted) params get a trailing `?`; required ones don't,
-        // and a variadic stays `*name` without an extra `?`.
+        // Only a parameter with a default gets a trailing `?`. A required one does not,
+        // and a variadic stays `*name`.
         let sig = FnSignature {
             positional: vec![
                 Param::required("src", ParamType::String),

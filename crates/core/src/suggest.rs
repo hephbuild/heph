@@ -1,25 +1,25 @@
-//! "Did you mean": the one near-miss helper every error that names an
-//! unknown thing uses (a target, an option, a driver, a config key, a
-//! subcommand).
+//! "Did you mean" suggestions. Every error that names an unknown thing (a
+//! target, an option, a driver, a config key, a subcommand) uses this helper.
 //!
-//! It fails closed: no suggestion is better than a wrong one.
-//! - A candidate is suggested when it differs from the input by case or
-//!   Unicode normalization only (`Foo` / `foo`, NFD / NFC `café`), or by a
-//!   Damerau-Levenshtein distance of at most `max(1, len / 4)` over the
-//!   case-folded, NFC-normalized names. An input of 1–2 chars gets only the
-//!   first kind, never an edit-distance one.
-//! - Only the best rank is kept: one clear winner gives one name, candidates
-//!   that tie are all listed (at most [`SUGGESTIONS_MAX`]), in name order.
-//! - An exact match is not a suggestion: the helper returns nothing.
+//! When in doubt it suggests nothing, because that is better than a wrong
+//! suggestion.
+//! - A candidate is suggested when it differs from the input only by case or
+//!   Unicode normalization (`Foo` / `foo`, NFD / NFC `café`). It is also
+//!   suggested when the Damerau-Levenshtein distance between the lowercase,
+//!   NFC-normalized names is at most `max(1, len / 4)`. An input of 1 or 2 chars
+//!   gets only the first kind.
+//! - Only the nearest candidates are kept. Candidates that tie are all listed
+//!   in name order, at most [`SUGGESTIONS_MAX`] of them.
+//! - For an exact match, the helper returns nothing.
 //! - Duplicate candidates count once.
-//! - **Caps:** at most [`CANDIDATES_CAP`] candidates, and a name over
-//!   [`NAME_CAP`] chars is skipped (an input over it gets nothing). Over the
-//!   candidate cap there is no suggestion, only the count. A length
-//!   prefilter runs before any distance is computed, so the cost is bounded
-//!   by the candidates whose length could match.
+//! - Over [`CANDIDATES_CAP`] candidates, there is no suggestion, only the
+//!   count. A candidate over [`NAME_CAP`] chars is skipped, and an input over it
+//!   gets nothing.
+//! - Lengths are compared before any distance is computed, so only the
+//!   candidates whose length could match cost a distance.
 //!
-//! The names it returns are the candidates' own text; a renderer escapes
-//! control bytes ([`did_you_mean`], [`listed`] do).
+//! The names it returns are the candidates' own text, so a renderer must escape
+//! control bytes. [`did_you_mean`] and [`listed`] do.
 
 use crate::diagnostic::{Hint, HintKind, escape_control};
 use std::borrow::Cow;
@@ -28,18 +28,20 @@ use unicode_normalization::UnicodeNormalization as _;
 
 /// The most names one suggestion offers.
 pub const SUGGESTIONS_MAX: usize = 3;
-/// The most candidates a suggestion is computed over; over it, the count only.
+/// The most candidates that are compared. When there are more, only their count
+/// is returned.
 pub const CANDIDATES_CAP: usize = 5_000;
-/// The longest name, in chars, compared at all.
+/// The longest name, in chars, that is compared.
 pub const NAME_CAP: usize = 128;
 
 /// What [`suggestions`] found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Suggestions<'a> {
-    /// The nearest candidates, best first; empty for none.
+    /// The nearest candidates, all at the same distance, in name order. Empty
+    /// for none.
     pub names: Vec<&'a str>,
-    /// The candidate count when it was over [`CANDIDATES_CAP`]: nothing was
-    /// compared.
+    /// The number of candidates when it was over [`CANDIDATES_CAP`], in which
+    /// case nothing was compared.
     pub over_cap: Option<usize>,
 }
 
@@ -57,7 +59,7 @@ impl Suggestions<'_> {
     }
 }
 
-/// The nearest of `candidates` to `input`, best first, at most
+/// The nearest of `candidates` to `input`, in name order, at most
 /// [`SUGGESTIONS_MAX`]. See the module docs.
 pub fn suggest<'a>(input: &str, candidates: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
     suggestions(input, candidates).names
@@ -107,9 +109,9 @@ fn rank<'a>(
         if over_name_cap(c) {
             continue;
         }
-        // The prefilter: a candidate whose length differs by more than the
-        // allowed distance can match neither way. For two ASCII names the
-        // raw lengths decide it before anything is allocated.
+        // A candidate whose length differs by more than the allowed distance
+        // cannot match. For two ASCII names, the byte lengths show this before
+        // anything is allocated.
         if input.is_ascii() && c.is_ascii() && c.len().abs_diff(input.len()) > max {
             continue;
         }
@@ -144,11 +146,11 @@ fn rank<'a>(
 }
 
 fn over_name_cap(s: &str) -> bool {
-    // Bytes bound chars from above: only a long name is counted.
+    // A name never has more chars than bytes, so only a long one needs a count.
     s.len() > NAME_CAP && s.chars().count() > NAME_CAP
 }
 
-/// `s` NFC-normalized and lowercased: the form names are compared in.
+/// `s` NFC-normalized and in lowercase, which is how names are compared.
 fn fold(s: &str) -> Cow<'_, str> {
     if s.is_ascii() {
         if s.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -167,7 +169,7 @@ pub fn did_you_mean(names: &[&str]) -> Vec<Hint> {
         .collect()
 }
 
-/// The names as inline prose for a message with no hint rows:
+/// The names as text for a message with no hint rows:
 /// "did you mean `a`?", "did you mean `a` or `b`?". `None` for no names.
 pub fn did_you_mean_text(names: &[&str]) -> Option<String> {
     let (last, rest) = names.split_last()?;
@@ -185,8 +187,8 @@ pub fn did_you_mean_text(names: &[&str]) -> Option<String> {
     Some(out)
 }
 
-/// `names` as a list, at most `cap` of them, the rest counted:
-/// `a, b, c, … (+4 more)`. Control bytes escaped.
+/// `names` as a list, at most `cap` of them, and a count of the rest:
+/// `a, b, c, … (+4 more)`. Control bytes are escaped.
 pub fn listed<'a>(names: impl IntoIterator<Item = &'a str>, cap: usize) -> String {
     let mut out = String::new();
     let mut more = 0usize;
@@ -214,8 +216,6 @@ mod tests {
         suggest(input, cands.iter().copied())
     }
 
-    // The D4 adversarial table, one test per row.
-
     #[test]
     fn suggest_one_char_gets_no_edit_distance_match() {
         assert!(s("a", &["ab"]).is_empty());
@@ -234,7 +234,7 @@ mod tests {
     #[test]
     fn suggest_case_only_is_always_suggested() {
         assert_eq!(s("Build", &["build"]), ["build"]);
-        // However long the name: the edit-distance bound does not apply.
+        // The limit on the edit distance does not apply, however long the name.
         let long = "Some_Very_Long_Option_Name_That_Differs_Only_In_Case";
         let lower = long.to_ascii_lowercase();
         assert_eq!(s(long, &[lower.as_str()]), [lower.as_str()]);
@@ -252,14 +252,14 @@ mod tests {
 
     #[test]
     fn suggest_one_clear_winner_alone() {
-        // `deps` is one edit away, `dev` more: only the winner.
+        // `deps` is one edit away, and `dev` is more.
         assert_eq!(s("dpes", &["dev", "deps", "out"]), ["deps"]);
     }
 
     #[test]
     fn suggest_exact_match_is_no_suggestion() {
         assert!(s("abcd", &["abcd"]).is_empty());
-        // Not even with near misses beside it.
+        // Similar candidates are not suggested either.
         assert!(s("abcd", &["abce", "abcd"]).is_empty());
     }
 
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn suggest_control_byte_input_shown_escaped() {
         assert_eq!(s("a\x1bbc", &["abc"]), ["abc"]);
-        // The input is shown escaped wherever it is named.
+        // Every message that names the input escapes it.
         assert_eq!(escape_control("a\x1bbc"), "a\\x1bbc");
         // A candidate's control bytes are escaped in the hint.
         let hints = did_you_mean(&["ab\x1bc"]);
@@ -326,28 +326,28 @@ mod tests {
 
     #[test]
     fn suggest_counts_distances_within_cap() {
-        // 5,000 candidates of 128 chars: a short input computes no distance
-        // at all, the prefilter rejects every one.
+        // For 5,000 candidates of 128 chars, a short input computes no
+        // distance, because every length differs too much.
         let names: Vec<String> = (0..CANDIDATES_CAP).map(|i| format!("{i:0>128}")).collect();
         let mut n = 0;
         let got = rank("deps", names.iter().map(String::as_str), &mut n);
         assert!(got.names.is_empty() && got.over_cap.is_none());
         assert_eq!(n, 0);
-        // A 128-char input computes one distance per candidate within its
-        // length window, never more than the cap.
+        // A 128-char input computes at most one distance per candidate, so
+        // never more than the cap.
         let input = format!("{:0>127}x", 1);
         let mut n = 0;
         let got = rank(&input, names.iter().map(String::as_str), &mut n);
         assert!(!got.names.is_empty());
         assert!(n <= CANDIDATES_CAP, "{n}");
-        // Mixed lengths: only the candidates whose length could match.
+        // With mixed lengths, only candidates whose length could match count.
         let mixed: Vec<String> = (0..CANDIDATES_CAP)
             .map(|i| "a".repeat(1 + i % 100))
             .collect();
         let mut n = 0;
         let input = format!("b{}", "a".repeat(19));
         rank(&input, mixed.iter().map(String::as_str), &mut n);
-        // Lengths 15..=25 and within them only distinct names: 11 names.
+        // Those have lengths 15..=25, with one distinct name per length.
         assert!(n <= 11, "{n}");
     }
 

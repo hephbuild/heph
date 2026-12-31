@@ -1,6 +1,7 @@
-//! Whether every reader of a tar archive that somebody else has made finds the
-//! same files in it. The rules are at the top of `proto/protocol/artifact.proto`;
-//! [`TarPacker`](super::tar::TarPacker) keeps them by itself.
+//! Checks a tar archive that heph did not make, such as one from a plugin. Every
+//! reader of an accepted archive finds the same files in it. The rules are at the
+//! top of `proto/protocol/artifact.proto`. An archive that
+//! [`TarPacker`](super::tar::TarPacker) makes needs no check.
 
 use super::tar::{MemberKind, check_links};
 use anyhow::{Context as _, bail, ensure};
@@ -10,8 +11,9 @@ use tar::{Archive, Entries, EntryType};
 
 const BLOCK: u64 = 512;
 
-/// Checks `archive`, and reads all of it, which lets the caller hash it on the
-/// way. `stop` is polled before each entry.
+/// Checks `archive`. It reads all of it, so the caller can hash the bytes in the
+/// same pass. It calls `stop` before each entry, and fails once `stop` returns
+/// true.
 pub fn check<R: Read>(archive: R, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
     let mut archive = Archive::new(Counted::new(archive));
     let entries = archive.entries().context("reading the archive")?;
@@ -19,7 +21,7 @@ pub fn check<R: Read>(archive: R, stop: &dyn Fn() -> bool) -> anyhow::Result<()>
     check_end(archive.into_inner(), end)
 }
 
-/// [`check`], without reading what the files hold.
+/// [`check`], but it does not read the data of the files.
 pub fn check_headers<R: Read + Seek>(archive: R, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
     let mut archive = Archive::new(Counted::new(archive));
     let entries = archive.entries_with_seek().context("reading the archive")?;
@@ -27,7 +29,7 @@ pub fn check_headers<R: Read + Seek>(archive: R, stop: &dyn Fn() -> bool) -> any
     check_end(archive.into_inner(), end)
 }
 
-/// Where the last entry ends.
+/// Checks every entry, and returns the offset at which the last one ends.
 fn check_entries<R: Read>(entries: Entries<'_, R>, stop: &dyn Fn() -> bool) -> anyhow::Result<u64> {
     let mut members = Vec::new();
     let mut end = 0u64;
@@ -44,7 +46,8 @@ fn check_entries<R: Read>(entries: Entries<'_, R>, stop: &dyn Fn() -> bool) -> a
         let size = entry.size().checked_next_multiple_of(BLOCK);
         let next = size.and_then(|size| entry.raw_file_position().checked_add(size));
         end = next.with_context(|| format!("the entry {shown:?} is too long"))?;
-        // UTF-8 by now, and `path` without what a directory may have behind it.
+        // `member` has checked that the path is UTF-8, so `shown` is exact. The
+        // path of a directory may end in `/`, which is removed here.
         let path = match (&kind, shown.strip_suffix('/')) {
             (MemberKind::Dir, Some(path)) => path.to_owned(),
             _ => shown,
@@ -56,7 +59,7 @@ fn check_entries<R: Read>(entries: Entries<'_, R>, stop: &dyn Fn() -> bool) -> a
     Ok(end)
 }
 
-/// What an entry is, if it can be one at all.
+/// The kind of an entry. An entry that breaks a rule on its own is an error.
 fn member<R: Read>(entry: &mut tar::Entry<'_, R>) -> anyhow::Result<MemberKind> {
     let header = entry.header();
     let of = header.entry_type();
@@ -71,7 +74,7 @@ fn member<R: Read>(entry: &mut tar::Entry<'_, R>) -> anyhow::Result<MemberKind> 
     );
     let in_header = header.entry_size().context("its size")?;
     check_pax(entry)?;
-    // heph's own readers take the header's.
+    // heph's own readers use the size in the header.
     ensure!(
         entry.size() == in_header,
         "a PAX record says that it has {} bytes, and its header {in_header}: heph cannot read that yet",
@@ -103,7 +106,8 @@ fn member<R: Read>(entry: &mut tar::Entry<'_, R>) -> anyhow::Result<MemberKind> 
     Ok(MemberKind::Link(target.into()))
 }
 
-/// Readers differ in which of two they take, and few know a sparse file.
+/// Refuses two PAX records with the same key, because readers differ in which one
+/// they use. Refuses a sparse file, because few readers support it.
 fn check_pax<R: Read>(entry: &mut tar::Entry<'_, R>) -> anyhow::Result<()> {
     let mut seen = Vec::new();
     for record in entry.pax_extensions()?.into_iter().flatten() {
@@ -118,7 +122,7 @@ fn check_pax<R: Read>(entry: &mut tar::Entry<'_, R>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Each path is there once, and only directories have something below them.
+/// Each path must occur once, and only a directory may have entries below it.
 fn check_paths(members: &[(String, MemberKind)]) -> anyhow::Result<()> {
     let mut all = HashMap::with_capacity(members.len());
     for (path, kind) in members {
@@ -145,8 +149,9 @@ fn check_paths(members: &[(String, MemberKind)]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A reader stops at the first block of zeroes, and `tar` also where there is
-/// none, so an archive that was cut off between two entries looks whole.
+/// The archive must end in two blocks of zeroes, with only zeroes after them. The
+/// `tar` crate does not check this: it stops at the first block of zeroes or at the
+/// end of the bytes. So an archive cut off between two entries would look whole.
 fn check_end<R: Read>(mut rest: Counted<R>, end: u64) -> anyhow::Result<()> {
     let mut block = [0u8; 4096];
     loop {
@@ -169,7 +174,7 @@ fn check_end<R: Read>(mut rest: Counted<R>, end: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Knows how far it is in what it reads.
+/// A reader that keeps its offset in `at`.
 struct Counted<R> {
     from: R,
     at: u64,
@@ -202,7 +207,8 @@ mod tests {
     use std::io::Cursor;
     use tar::{Builder, Header};
 
-    /// A type, a path and a link's target, each as it is, whatever it says.
+    /// The type, the path and the link target of an entry. They are written to the
+    /// archive unchecked.
     type Raw<'a> = (EntryType, &'a [u8], &'a [u8]);
 
     fn header(of: EntryType, path: &[u8], target: &[u8], size: usize) -> Header {
@@ -216,7 +222,8 @@ mod tests {
         let link = old.linkname.get_mut(..target.len()).expect("a short one");
         link.copy_from_slice(target);
         if of == EntryType::GNUSparse {
-            // As GNU tar has a file that is one hole: no data, and where it would end.
+            // GNU tar writes a file that is one hole like this: no data, and the
+            // offset at which the file ends.
             let gnu = header.as_gnu_mut().expect("GNU's");
             gnu.realsize = *b"00000002000\0";
             gnu.sparse[0].offset = *b"00000002000\0";
@@ -239,7 +246,8 @@ mod tests {
         builder.into_inner().expect("an archive")
     }
 
-    /// What both ways of reading say, which has to be the same.
+    /// The result of [`check`]. [`check_headers`] must accept or refuse the same
+    /// archives.
     #[expect(
         clippy::panic_in_result_fn,
         reason = "the result is what the test looks at"
@@ -265,11 +273,11 @@ mod tests {
                 (FILE, b"b/c", b""),
                 (FILE, b"b/..d", b""),
             ],
-            // A directory before what is in it, after it, and with nothing.
+            // A directory before its file, an empty one, and one after its file.
             &[(DIR, b"a/", b""), (FILE, b"a/b", b""), (DIR, b"c", b"")],
             &[(FILE, b"a/b", b""), (DIR, b"a/", b"")],
             &[(LINK, b"a/l", b"../b/c"), (FILE, b"b/c", b"")],
-            // To a directory that only has something in it, and to the root.
+            // A link to a directory without an entry of its own, and one to the root.
             &[
                 (LINK, b"l", b"b/"),
                 (FILE, b"b/c", b""),
@@ -382,7 +390,8 @@ mod tests {
         }
     }
 
-    /// `0` leads to `1`, and so on, and the last of `links` links to the file `end`.
+    /// An archive with a chain of `links` links: `0` points to `1`, and so on, and
+    /// the last one points to the file `end`.
     fn chain(links: usize) -> Vec<u8> {
         let all: Vec<_> = (0..links)
             .map(|at| match at + 1 == links {
@@ -398,10 +407,11 @@ mod tests {
         archive(&entries)
     }
 
-    /// The number is in the protocol's rules, so it stays, whatever heph's own packer does.
+    /// The rules of the plugin protocol contain this number, so it must not change,
+    /// even if the limit of heph's own packer does.
     const MOST_LINKS: usize = 32;
 
-    /// "At most 32 links in all": the one that is resolved counts too.
+    /// The link that is resolved counts as one of the 32.
     #[test]
     fn a_link_is_resolved_through_at_most_32_links_in_all() {
         assert_eq!(said(&chain(MOST_LINKS)), Ok(()));
@@ -409,11 +419,12 @@ mod tests {
         assert!(why.contains("symlink 0 -> 1 loops"), "{why}");
     }
 
-    /// What heph takes, the machine that it runs on can open.
+    /// The operating system must be able to open every link that heph accepts.
     #[test]
     fn a_file_behind_the_longest_chain_can_be_opened() {
         let dir = tempfile::tempdir().expect("a directory");
-        // The links above the archive count too, as macOS's `/var` is one.
+        // Links in the path of the directory count too, and `/var` is a link on
+        // macOS.
         let root = dir.path().canonicalize().expect("its own path");
         let longest = chain(MOST_LINKS);
         Archive::new(&longest[..]).unpack(&root).expect("unpacked");
@@ -422,14 +433,14 @@ mod tests {
         assert_eq!(read.expect("opened"), "it");
     }
 
-    /// A PAX record's key and value.
+    /// The key and the value of a PAX record.
     type Record<'a> = (&'a str, &'a [u8]);
 
-    /// An archive with one file `a`, and PAX records in front of it.
+    /// An archive with PAX records of type `of`, followed by one file `a`.
     fn with_pax(of: u8, records: &[Record<'_>]) -> Vec<u8> {
         let mut text = Vec::new();
         for (key, value) in records {
-            // The length counts its own digits.
+            // The length of a record includes the digits of the length itself.
             let rest = key.len() + value.len() + 3;
             let mut length = rest + 1;
             while length != rest + length.to_string().len() {
@@ -461,7 +472,7 @@ mod tests {
             (b'x', &[("path", b"b\0c")], "zero byte"),
             (b'x', &[("path", b"b"), ("path", b"c")], "two PAX records"),
             (b'x', &[("GNU.sparse.major", b"1")], "sparse"),
-            // heph's readers would find nothing in the file.
+            // heph's readers use the size in the header, not this one.
             (b'x', &[("size", b"0")], "0 bytes, and its header 1"),
             (b'g', &[("mtime", b"1")], "XGlobalHeader"),
         ];
@@ -474,7 +485,7 @@ mod tests {
     #[test]
     fn an_archive_that_does_not_end_as_one_is_refused() {
         let whole = archive(&[(FILE, b"a", b""), (FILE, b"b", b"")]);
-        // Two entries of a header and a block, and the end.
+        // Two entries, each a header block and a data block, and two end blocks.
         assert_eq!(whole.len(), 6 * 512);
         let padded = [&whole[..], &[0; 10 * 512]].concat();
         assert_eq!(said(&padded), Ok(()), "as `tar` pads one");

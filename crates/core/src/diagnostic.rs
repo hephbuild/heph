@@ -1,42 +1,41 @@
-//! A user-facing diagnostic: the one error type renderers *recognise*.
+//! A user-facing diagnostic: the one error type that renderers *recognise*.
 //!
-//! An `anyhow` context chain answers "which code path raised this"; a
-//! [`Diagnostic`] answers what the user needs: what is wrong, at which stage,
-//! where in their source, and what to do. A producer (a provider evaluating
-//! its source files, a spec parser, a cdylib's error decoded at the seam) raises one;
-//! a renderer finds it through the error walker
-//! ([`crate::hmemoizer::walk`]) and prints it alone, so none of the engine's
-//! boundary frames reach the user.
+//! An `anyhow` context chain says which code path raised an error. A
+//! [`Diagnostic`] says what the user needs: what is wrong, at which stage,
+//! where in their source, and what to do. A provider that evaluates its source
+//! files, a spec parser, or a loaded plugin raises one. A renderer finds it
+//! with the error walker ([`crate::hmemoizer::walk`]) and prints only that, so
+//! the user sees none of the engine's boundary frames.
 //!
-//! The field set is defined here, once, with addresses as `String`s, because
-//! `hcore` has no workspace dependencies: `hplugin` re-exports these types and
-//! adds the typed engine-boundary frame (`StageFrame`) next to them.
+//! Addresses are `String`s here, because `hcore` has no workspace dependencies.
+//! `hplugin` re-exports these types and adds the typed frame of an engine
+//! boundary (`StageFrame`).
 //!
 //! **Never hashed.** None of these types implements `Hash`, so a driver that
-//! hashes its spec or its error cannot pick one up by accident: nothing about a
+//! hashes its spec or its error cannot include one by accident. Nothing about a
 //! diagnostic reaches a def hash, `hashin` or a cache key. The `compile_fail`
-//! doctests that hold this are in `hplugin::diagnostic`: this package is named
-//! `core`, so a doctest here cannot name it as `hcore` and would fail to
+//! doctests that check this are in `hplugin::diagnostic`. This package is named
+//! `core`, so a doctest here cannot name it as `hcore`, and would fail to
 //! compile whatever these types derive.
 //!
-//! **Serialized** (`serde`) for the failure record ([`crate::failure`]) that
-//! rides the event wire and the failure slot's `diagnostic.json`. Every field
-//! but `stage` and `message` may be absent, so a sparse record decodes. The
-//! decode is forward-compatible, since a slot outlives the heph that wrote
-//! it: an unknown stage reads as [`Stage::Run`], an unknown hint kind as
-//! [`HintKind::Other`]. A diagnostic's location goes through
-//! [`SourceLoc::checked`], and one that names an absolute or climbing path is
-//! dropped, never the diagnostic around it.
+//! **Serialized** (`serde`) in the failure record ([`crate::failure`]), which
+//! is in events and in the failure slot's `diagnostic.json`. Every field but
+//! `stage` and `message` may be absent. A slot outlives the heph that wrote it,
+//! so values from a newer heph must decode. An unknown stage reads as
+//! [`Stage::Run`], and an unknown hint kind as [`HintKind::Other`]. A location
+//! that [`SourceLoc::checked`] refuses, such as one with an absolute path, is
+//! dropped, and the diagnostic around it is kept.
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Write as _;
 
-/// The most bytes a message keeps; a longer one is cut at a char boundary and
+/// The most bytes a message keeps. A longer one is cut at a char boundary and
 /// marked with `…`.
 pub const MESSAGE_CAP: usize = 2048;
-/// The most hints a diagnostic keeps; the rest are counted in a `+N more` hint.
+/// The most hints a diagnostic keeps. When there are more, the last one kept is
+/// a `+N more` hint that counts the rest.
 pub const HINTS_CAP: usize = 8;
 /// The most bytes one hint's text keeps.
 pub const HINT_CAP: usize = 256;
@@ -109,13 +108,12 @@ impl fmt::Display for Stage {
 }
 
 /// Where in the user's source a diagnostic points: a workspace-relative file
-/// and, when the producer knows it, a position in it ([`LineCol`]). A
-/// location with no position names the file alone (a file that failed as a
-/// whole, with nothing in it to point at).
+/// and, when the producer knows it, a position in it ([`LineCol`]). A location
+/// with no position is for a file that failed as a whole.
 ///
-/// `file` is never absolute and never climbs out of the workspace (`..`);
-/// [`SourceLoc::checked`] and [`SourceLoc::file_only`] refuse one that would,
-/// and the plugin seam decodes through them.
+/// `file` is never absolute and never leaves the workspace (`..`).
+/// [`SourceLoc::checked`] and [`SourceLoc::file_only`] refuse such a path, and
+/// a location from a loaded plugin is decoded through them.
 ///
 /// Serialized flat, `{file, line, col, stale}`, with `line` and `col` null
 /// for a location with no position.
@@ -124,24 +122,24 @@ impl fmt::Display for Stage {
 pub struct SourceLoc {
     pub file: String,
     pub at: Option<LineCol>,
-    /// The file changed since it was evaluated, so the text at `line:col`
-    /// may no longer be what the diagnostic is about: the host sets it when
-    /// it locates a declaration (`DeclAt::changed`). Host-side only: the
-    /// plugin wire's location has no such field, and decodes as false.
+    /// The file changed after it was evaluated, so the text at `line:col` may
+    /// not be what the diagnostic is about. The host sets this when it locates
+    /// a declaration (`DeclAt::changed`). The plugin protocol does not carry
+    /// it, so a location from a loaded plugin has false.
     pub stale: bool,
 }
 
-/// A position in a file: a 1-based line and a 1-based column, the column
-/// counted in chars, not bytes.
+/// A position in a file: a 1-based line and a 1-based column. The column counts
+/// chars, not bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineCol {
     pub line: u32,
     pub col: u32,
 }
 
-/// A [`SourceLoc`] as written, and as decoded before [`SourceLoc::checked`]:
-/// a line and a column both, or neither (the file alone). `stale` is absent
-/// from a record written before it existed, and reads as false.
+/// A [`SourceLoc`] as written, and as decoded before [`SourceLoc::checked`]. It
+/// has both a line and a column, or neither (the file alone). A record from an
+/// older heph can lack `stale`, which then reads as false.
 #[derive(Serialize, Deserialize)]
 struct RawSourceLoc {
     file: String,
@@ -178,8 +176,8 @@ impl From<SourceLoc> for RawSourceLoc {
     }
 }
 
-/// [`Diagnostic::stage`] decoded leniently: an unknown name is
-/// [`Stage::Run`]. Only a value that is not a string fails the decode.
+/// Decodes [`Diagnostic::stage`]. An unknown name is [`Stage::Run`]. Only a
+/// value that is not a string fails to decode.
 fn lenient_stage<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Stage, D::Error> {
     let name = <std::borrow::Cow<'de, str>>::deserialize(d)?;
     Ok(Stage::from_name(&name).unwrap_or_else(|| {
@@ -188,8 +186,8 @@ fn lenient_stage<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Stage, D::Err
     }))
 }
 
-/// [`Diagnostic::location`] decoded leniently: a location of the wrong shape,
-/// or one [`SourceLoc::checked`] refuses, is `None`.
+/// Decodes [`Diagnostic::location`]. A location of the wrong shape, or one that
+/// [`SourceLoc::checked`] refuses, is `None`.
 fn lenient_location<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SourceLoc>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -204,8 +202,9 @@ fn lenient_location<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Sou
 }
 
 impl SourceLoc {
-    /// `file`, `line`, `col` as a location, not stale, or why not: an empty,
-    /// absolute or `..`-climbing file, or one over [`FILE_CAP`].
+    /// `file`, `line` and `col` as a location that is not stale. The error says
+    /// why `file` is refused, for example because it is empty, is absolute, has
+    /// a `..` or is over [`FILE_CAP`].
     pub fn checked(file: String, line: u32, col: u32) -> Result<Self, String> {
         Ok(Self {
             at: Some(LineCol { line, col }),
@@ -213,8 +212,8 @@ impl SourceLoc {
         })
     }
 
-    /// `file` alone as a location, with no position in it, or why not (as
-    /// [`SourceLoc::checked`]).
+    /// `file` as a location with no position in it. Refuses the same files as
+    /// [`SourceLoc::checked`].
     pub fn file_only(file: String) -> Result<Self, String> {
         Self::check_file(&file)?;
         Ok(Self {
@@ -224,7 +223,7 @@ impl SourceLoc {
         })
     }
 
-    /// Whether `file` may be a location's file, or why not: see
+    /// Whether `file` may be the file of a location. The error says why not: see
     /// [`SourceLoc::checked`].
     pub fn check_file(file: &str) -> Result<(), String> {
         if file.is_empty() {
@@ -266,13 +265,13 @@ impl fmt::Display for SourceLoc {
     }
 }
 
-/// A stretch of one source file: its start and end, each a 1-based line and
-/// a 1-based column counted in chars. The end is exclusive, as the provider
-/// that reported it measured it.
+/// A part of one source file: its start and end, each a 1-based line and a
+/// 1-based column counted in chars. The end is exclusive, as the provider that
+/// reported it measured it.
 ///
-/// heph's own type, not a parser's (whose span types implement `Hash`): like
-/// every diagnostic type it has no `Hash`, so it cannot reach a def hash, a
-/// `hashin` or a cache key (I1).
+/// Do not use the span type of a parser instead, because those implement
+/// `Hash`. Like every diagnostic type, this one does not, so it cannot reach a
+/// def hash, a `hashin` or a cache key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub start_line: u32,
@@ -292,7 +291,7 @@ impl Span {
             && (self.start_line, self.start_col) <= (self.end_line, self.end_col)
     }
 
-    /// Where the span starts, in `file`, not stale.
+    /// Where the span starts in `file`, as a location that is not stale.
     pub fn start_in(&self, file: &str) -> SourceLoc {
         SourceLoc {
             file: file.to_owned(),
@@ -306,12 +305,11 @@ impl Span {
 }
 
 /// What a [`Hint`] offers. Serialized as its [`as_str`](HintKind::as_str)
-/// name; an unknown name (a newer peer's kind) decodes as
-/// [`HintKind::Other`].
+/// name. An unknown name, from a newer heph, decodes as [`HintKind::Other`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HintKind {
-    /// A near-miss name: "did you mean `deps`?".
+    /// A similar name: "did you mean `deps`?".
     DidYouMean,
     /// The values that would have been accepted.
     ValidValues,
@@ -319,17 +317,16 @@ pub enum HintKind {
     DeclareTool,
     /// Where the full log is.
     SeeLog,
-    /// How one source of a credential would apply here: one per source of
-    /// a credential none of whose sources applies, in chain order, each its
-    /// step's hint in the record's
+    /// How to make one source of a credential apply here. When none of the
+    /// sources applies, there is one such hint per source, in chain order. Its
+    /// text is also in the record's
     /// [`credential_walk`](crate::failure::FailureRecord::credential_walk).
     CredentialSource,
-    /// The invocation ID is held by another live process: pick a fresh one
-    /// (or stop the holder).
+    /// Another live process uses the invocation ID: choose a new one, or stop
+    /// that process.
     FreshInvocationId,
-    /// A configured remote cache's scheme is one no configured plugin
-    /// provides: add the plugin that provides it to `plugins:`, or remove
-    /// the cache.
+    /// No configured plugin provides the scheme of a configured remote cache:
+    /// add the plugin that provides it to `plugins:`, or remove the cache.
     AddCachePlugin,
     /// Anything else.
     #[serde(other)]
@@ -351,8 +348,8 @@ impl HintKind {
         }
     }
 
-    /// The kind named `s` by [`HintKind::as_str`]; an unknown name (a newer
-    /// peer's kind) is [`HintKind::Other`].
+    /// The kind named `s` by [`HintKind::as_str`]. An unknown name is
+    /// [`HintKind::Other`].
     pub fn from_name(s: &str) -> Self {
         match s {
             "did_you_mean" => Self::DidYouMean,
@@ -387,8 +384,8 @@ impl Hint {
 /// what to do. See the module docs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
-    /// A stage this heph does not know (a newer peer's, or a slot's
-    /// `diagnostic.json` from a newer heph) decodes as [`Stage::Run`].
+    /// A stage that this heph does not know, for example in the
+    /// `diagnostic.json` of a newer heph, decodes as [`Stage::Run`].
     #[serde(deserialize_with = "lenient_stage")]
     pub stage: Stage,
     /// The target it is about (`//pkg:name`); `None` for a file culprit.
@@ -396,30 +393,30 @@ pub struct Diagnostic {
     pub addr: Option<String>,
     /// One sentence, in the user's words.
     pub message: String,
-    /// A location [`SourceLoc::checked`] refuses, or one that is not a
-    /// location at all, decodes as `None`: the rest of the diagnostic is kept.
+    /// A location that [`SourceLoc::checked`] refuses, or one of the wrong
+    /// shape, decodes as `None`, and the rest of the diagnostic is kept.
     #[serde(
         default,
         deserialize_with = "lenient_location",
         skip_serializing_if = "Option::is_none"
     )]
     pub location: Option<SourceLoc>,
-    /// Source lines around `location`, as the producer framed them.
+    /// Source lines around `location`, as the producer laid them out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<Hint>,
     /// Which plugin or driver raised it. For a plugin's diagnostic, the host
-    /// sets it (the plugin's own claim is not kept).
+    /// sets this and ignores what the plugin says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
     /// A cap cut something ([`Diagnostic::bounded`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
-    /// It says, in its own words, all of the error under it on the chain (a
-    /// typed refusal heph restates: an unknown option, a driver not found).
-    /// The frames under it are then not its causes: a reader showing them
-    /// would say the refusal twice.
+    /// This diagnostic says everything that the error under it on the chain
+    /// says. This is so when heph rewords a typed error, such as an unknown
+    /// option or a driver not found. A reader must not show the frames under it
+    /// as causes, because that would say the same thing twice.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restates_source: bool,
 }
@@ -464,9 +461,9 @@ impl Diagnostic {
         self
     }
 
-    /// `self` within the caps, with control characters escaped: what the host
-    /// keeps of a diagnostic it did not raise itself (a plugin's, decoded at
-    /// the seam). Each cut sets [`Diagnostic::truncated`].
+    /// `self` within the caps, with control characters escaped. The host keeps
+    /// this form of a diagnostic that a loaded plugin raised. Any cut sets
+    /// [`Diagnostic::truncated`].
     pub fn bounded(mut self) -> Self {
         let mut cut = false;
         self.message = bound_text(&self.message, MESSAGE_CAP, &mut cut);
@@ -495,8 +492,8 @@ impl Diagnostic {
 }
 
 impl fmt::Display for Diagnostic {
-    /// `file:line:col: message`, or the message alone without a location: the
-    /// text a `{:#}` log line and an older host read.
+    /// `file:line:col: message`, or the message alone without a location. A
+    /// `{:#}` log line shows this text.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(loc) = &self.location {
             write!(f, "{loc}: ")?;
@@ -507,8 +504,8 @@ impl fmt::Display for Diagnostic {
 
 impl std::error::Error for Diagnostic {}
 
-/// `s` with control escaped and cut to `cap` bytes at a char boundary, `…`
-/// marking the cut (within `cap`); `cut` set when it was.
+/// `s` with control characters escaped, cut to `cap` bytes at a char boundary.
+/// A cut text ends with `…`, which counts toward `cap`. Sets `cut` when it cuts.
 pub fn bound_text(s: &str, cap: usize, cut: &mut bool) -> String {
     let escaped = escape_control(s);
     if escaped.len() <= cap {
@@ -526,8 +523,8 @@ pub fn bound_text(s: &str, cap: usize, cut: &mut bool) -> String {
 }
 
 /// `s` on one line: each of its lines trimmed, the blank ones dropped, the
-/// rest joined with one space. A record's causes are kept this way, and
-/// `run --json` and `inspect failure` say a message this way.
+/// rest joined with one space. The causes in a record have this form, and so do
+/// the messages of `run --json` and `inspect failure`.
 pub fn one_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for line in s.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -539,10 +536,9 @@ pub fn one_line(s: &str) -> String {
     out
 }
 
-/// At most [`SNIPPET_LINES_CAP`] lines of `s`, each of at most
-/// [`SNIPPET_LINE_CAP`] chars, with control characters escaped; a cut line
-/// ends with `…` and cut lines are followed by a `…` line. `cut` set when
-/// anything was cut.
+/// At most [`SNIPPET_LINES_CAP`] lines of `s`, each cut by [`bound_line`]. When
+/// lines are left out, a `…` line follows the last one kept. Sets `cut` when it
+/// cuts anything.
 pub fn bound_snippet(s: &str, cut: &mut bool) -> String {
     let mut out = String::new();
     for (i, line) in s.lines().enumerate() {
@@ -559,9 +555,8 @@ pub fn bound_snippet(s: &str, cut: &mut bool) -> String {
     out
 }
 
-/// One snippet line, as [`bound_snippet`] keeps each: at most
-/// [`SNIPPET_LINE_CAP`] chars with control characters escaped, a cut line
-/// ending with `…`. `cut` set when it was cut.
+/// One snippet line: at most [`SNIPPET_LINE_CAP`] chars, with control
+/// characters escaped. A cut line ends with `…`. Sets `cut` when it cuts.
 pub fn bound_line(line: &str, cut: &mut bool) -> String {
     let mut out = String::new();
     push_bounded_line(&mut out, line, cut);
@@ -584,16 +579,18 @@ fn push_bounded_line(out: &mut String, line: &str, cut: &mut bool) {
     }
 }
 
-/// Whether `c` is a character a terminal could act on, or one that changes
-/// how the text around it is drawn without being seen itself: C0 (but tab
-/// and newline), DEL, or C1; a bidi embedding, override or isolate
-/// (U+202A–U+202E, U+2066–U+2069), which would make the terminal draw the
-/// text after it reordered (U+202E shows `exe.txt` for `txt.exe`); a
-/// direction mark (U+200E, U+200F, U+061C); the line and paragraph
-/// separators (U+2028, U+2029); and the zero-width no-break space (U+FEFF).
+/// Whether a terminal could act on `c`, or `c` is invisible and changes how the
+/// text around it is drawn:
+/// - the control characters `C0` (except tab and newline), DEL and `C1`;
+/// - a bidi embedding, override or isolate (U+202A–U+202E, U+2066–U+2069). The
+///   terminal would draw the text after it in another order: U+202E shows
+///   `exe.txt` for `txt.exe`;
+/// - a direction mark (U+200E, U+200F, U+061C);
+/// - the line and paragraph separators (U+2028, U+2029);
+/// - the zero-width no-break space (U+FEFF).
 ///
-/// The one set every escaper of untrusted text uses: [`escape_control`]
-/// (messages, source excerpts), the log-tail escaper, and session replay.
+/// All code that escapes untrusted text must use this set: [`escape_control`]
+/// (messages, source excerpts), the escaper of log tails, and session replay.
 pub fn is_terminal_control(c: char) -> bool {
     matches!(
         c,
@@ -612,8 +609,8 @@ pub fn is_terminal_control(c: char) -> bool {
 }
 
 /// `s` with every [`is_terminal_control`] character written as an escape
-/// (`\x1b`, `\u{85}`, `\u{202e}`), so text shown on a terminal never moves its
-/// cursor, changes its colors or draws reordered. `\n` and `\t` are kept.
+/// (`\x1b`, `\u{85}`, `\u{202e}`). Text on a terminal then never moves the
+/// cursor, changes the colors or appears in another order. Keeps `\n` and `\t`.
 /// Borrowed when there is nothing to escape.
 pub fn escape_control(s: &str) -> Cow<'_, str> {
     if !s.chars().any(is_terminal_control) {
@@ -655,9 +652,9 @@ mod tests {
         assert_eq!(one_line(" \n\t\n"), "");
     }
 
-    /// U36: the format characters that reorder or hide text are escaped in
-    /// messages and source excerpts as they are in log tails, and their
-    /// neighbours (the zero-width joiners, U+202F, U+2065) are not.
+    /// The format characters that reorder or hide text are escaped in messages
+    /// and source excerpts, as in log tails. The characters next to them (the
+    /// zero-width joiners, U+202F, U+2065) are not.
     #[test]
     fn escape_control_escapes_every_format_character() {
         let escaped = [
@@ -695,8 +692,8 @@ mod tests {
             Some(SNIPPET_LINES_CAP + 1)
         );
 
-        // One hint's text is cut at HINT_CAP bytes; one snippet line at
-        // SNIPPET_LINE_CAP chars, the lines around it kept whole.
+        // The text of a hint is cut at HINT_CAP bytes. A snippet line is cut at
+        // SNIPPET_LINE_CAP chars, and the lines around it are kept whole.
         let long = format!("{}\nshort", "é".repeat(3 * SNIPPET_LINE_CAP));
         let d = Diagnostic {
             hints: vec![Hint::new(HintKind::Other, "h".repeat(3 * HINT_CAP))],
@@ -718,7 +715,7 @@ mod tests {
     }
 
     /// A snippet line within [`SNIPPET_LINE_CAP`] chars is kept whole, however
-    /// many bytes its chars take; one char over is cut.
+    /// many bytes its chars use. A line with one char more is cut.
     #[test]
     fn bound_snippet_cuts_a_line_by_chars() {
         let mut cut = false;
@@ -756,10 +753,9 @@ mod tests {
         }
     }
 
-    /// `stale` round-trips, and a location without the field decodes as not
-    /// stale (a slot an older heph wrote is never read: its manifest's
-    /// version refuses it first). A stale location still goes through
-    /// `checked`.
+    /// `stale` survives a round trip, and a location without the field decodes
+    /// as not stale. A stale location is still refused when its file is not
+    /// allowed.
     #[test]
     fn source_loc_stale_round_trips_and_defaults_to_false() {
         let mut loc = SourceLoc::checked("p/BUILD".into(), 4, 5).expect("loc");
@@ -785,10 +781,10 @@ mod tests {
         );
     }
 
-    /// Every stage's spelling, as the plugin wire and `--json` carry it:
-    /// `as_str`, `Display` and `from_name` agree on one name each, and
-    /// `from_name` reads back exactly the names `as_str` writes. The `match`
-    /// makes a new stage fail to compile here until it has a row.
+    /// The name of every stage, as `--json` writes it. `as_str`, `Display` and
+    /// `from_name` agree on it, and `from_name` reads only the names that
+    /// `as_str` writes. Because of the `match`, a new stage does not compile
+    /// here until it has a row.
     #[test]
     fn every_stage_spelling() {
         const ROWS: [(Stage, &str); 8] = [
@@ -821,8 +817,8 @@ mod tests {
         }
     }
 
-    /// Every hint kind's spelling, as [`every_stage_spelling`] does for
-    /// stages; a name no kind writes (a newer peer's) reads as `Other`.
+    /// The name of every hint kind, tested as [`every_stage_spelling`] tests the
+    /// stages. A name that no kind writes reads as `Other`.
     #[test]
     fn every_hint_kind_spelling() {
         const ROWS: [(HintKind, &str); 8] = [

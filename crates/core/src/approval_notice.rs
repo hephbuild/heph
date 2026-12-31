@@ -1,39 +1,42 @@
 //! Approval notices, read from the artifact store.
 //!
-//! No notice is ever written to disk, and none is held whole in memory. At
-//! gate time the engine records, per notice, where its text is kept — a
-//! [`NoticeSource`] per artifact of the input groups it names — after moving
-//! any of them that lived only in the run's memory (an uncached input) into
-//! heph's local cache. Every reader, the live approval view included, renders
-//! the text from those sources, read-only, through a [`ReadNotice`] the host
-//! supplies (the engine's, which this crate cannot reach), and stops at
-//! [`NOTICE_READ_CAP`] bytes. A source it cannot read reads as
+//! heph never writes a notice to disk and never holds a whole one in memory. When
+//! a target waits for approval, the engine records where the text of its notice
+//! is: one [`NoticeSource`] per artifact of the input groups that the notice
+//! names. If an artifact is only in the memory of the run (an uncached input),
+//! the engine first moves it into heph's local cache.
+//!
+//! Every reader, also the live approval view, renders the text from those
+//! sources through a [`ReadNotice`]. The engine supplies that function, because
+//! this crate cannot call the engine. It writes nothing and stops at
+//! [`NOTICE_READ_CAP`] bytes. For a source that it cannot read, the reader shows
 //! [`NOTICE_UNAVAILABLE`].
 //!
-//! **Diagnostics only.** A notice is shown to a person deciding an approval;
-//! nothing here reaches a cache key, a def hash, a sandbox, or a target's env,
+//! **Diagnostics only.** A notice is for the person who decides an approval.
+//! Nothing here reaches a cache key, a def hash, a sandbox, or a target's env,
 //! argv or files.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// What a reader shows in place of a notice it cannot render: an artifact is
-/// not in the local store (a gc'd or a remote-only revision), a source file
-/// changed or went away, or the record names no source at all.
+/// What a reader shows for a notice that it cannot render. Either an artifact is
+/// not in the local store (its revision was removed by gc, or is only in a
+/// remote cache), or a source file changed or was deleted, or the record names
+/// no source.
 pub const NOTICE_UNAVAILABLE: &str = "notice unavailable";
 
-/// The most of a notice's text a reader renders, in bytes. Past it the text
-/// ends with a line saying how much there was and where to read all of it, so
-/// a notice whose input is a large artifact is never loaded whole.
+/// A reader renders at most this many bytes of a notice, so it never loads a
+/// large artifact whole. A longer text ends with a line that says how long it is
+/// and where to read all of it.
 pub const NOTICE_READ_CAP: usize = 4 << 20;
 
-/// One artifact a notice is rendered from: the input target it was resolved
-/// for, as the gated target declared it, and where its bytes are kept. A
-/// notice's text is its sources' files, concatenated in order.
+/// One artifact of a notice: the input target it comes from, as the target that
+/// needs approval declares it, and where its bytes are kept. The text of a
+/// notice is the files of its sources, joined in order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoticeSource {
-    /// The input target. Named in the truncation line, as what to inspect
-    /// for the full text.
+    /// The input target. The last line of a cut text names it, as the target to
+    /// inspect for the full text.
     pub addr: String,
     pub origin: NoticeOrigin,
 }
@@ -42,26 +45,27 @@ pub struct NoticeSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NoticeOrigin {
-    /// The entry whose hashout is `hashout` in revision `revision` of target
-    /// `addr` in the local cache. `revision` is the hashin, or for an uncached
-    /// input its `{hashin}_{nanos}` key — which no later run looks up, so it
-    /// is never a cache hit.
+    /// The entry with hashout `hashout` in revision `revision` of target `addr`
+    /// in the local cache. `revision` is the hashin. For an uncached input it is
+    /// a `{hashin}_{nanos}` key. No later run looks that key up, so it is never
+    /// a cache hit.
     Cache {
         addr: String,
         revision: String,
         hashout: String,
     },
-    /// A source file read in place — the user's file, never copied into a
-    /// cache. `path` is relative to the workspace root; the file reads as the
-    /// single entry `out_path`, and only while it still hashes to `hashout`.
+    /// A source file of the user, read in place and never copied into a cache.
+    /// `path` is relative to the workspace root. The file is the single entry
+    /// `out_path`, and it is only read while its hash is still `hashout`.
     File {
         path: String,
         out_path: String,
         x: bool,
         hashout: String,
     },
-    /// A path-rewriting view of `source` (a `relocate` target's artifact):
-    /// the `(source path, path)` pairs it keeps, in source order.
+    /// The files of `source` at other paths (the artifact of a `relocate`
+    /// target). `paths` has the `(source path, path)` pairs that it keeps, in
+    /// source order.
     View {
         source: Box<NoticeOrigin>,
         paths: Vec<(String, String)>,
@@ -76,8 +80,10 @@ pub struct NoticeRoots {
     pub root: PathBuf,
 }
 
-/// Render a notice from its sources, read-only — no build, no fetch, no
-/// write — capped at [`NOTICE_READ_CAP`] bytes. `None` — show
-/// [`NOTICE_UNAVAILABLE`] — when `sources` is empty or any of them cannot be
-/// read. Blocking: call it off the render task.
+/// Render a notice from its sources, at most [`NOTICE_READ_CAP`] bytes. It only
+/// reads: it does not build, fetch or write.
+///
+/// `None` when `sources` is empty or one of them cannot be read. The caller then
+/// shows [`NOTICE_UNAVAILABLE`]. The function blocks, so do not call it on the
+/// render task.
 pub type ReadNotice = fn(roots: &NoticeRoots, sources: &[NoticeSource]) -> Option<String>;

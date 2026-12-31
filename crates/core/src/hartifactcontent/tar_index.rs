@@ -12,24 +12,24 @@ pub enum IndexEntryKind {
 
 #[derive(Debug, Clone)]
 pub struct IndexEntry {
-    /// Byte offset of file content within the archive. Symlink/dir entries
-    /// keep the offset for completeness but it should not be read.
+    /// Byte offset of the file's data in the archive. A symlink or a directory
+    /// has an offset too, but there is no data to read at it.
     pub data_offset: u64,
     pub size: u64,
     pub mode: u32,
     pub kind: IndexEntryKind,
 }
 
-/// In-memory map from archive-relative path → `IndexEntry`. Built once per
-/// layer over a seekable tar so FUSE reads can pread into the source bytes
-/// without re-walking headers.
+/// The entries of a seekable tar by their path in the archive. The sandbox layers
+/// on FUSE build it once per layer, and then read file data by offset without
+/// reading the headers again.
 #[derive(Debug, Default, Clone)]
 pub struct TarIndex {
     pub entries: BTreeMap<PathBuf, IndexEntry>,
 }
 
-/// The mode of an entry. A link has none of its own, so what its header says is
-/// not read. Any other entry whose mode field is empty has the default.
+/// The mode of an entry. A symlink has no mode of its own, so its header's mode is
+/// not read. Any other entry with an empty mode field gets the default.
 pub(super) fn entry_mode(header: &tar::Header) -> std::io::Result<u32> {
     let kind = header.entry_type();
     if kind.is_symlink() {
@@ -71,7 +71,7 @@ impl TarIndex {
             } else if entry_type.is_file() {
                 IndexEntryKind::File
             } else {
-                // Hardlinks, fifos, devices etc. — out of scope for sandboxes.
+                // Hardlinks, fifos, devices and so on. Sandboxes do not support them.
                 continue;
             };
 
@@ -88,10 +88,9 @@ impl TarIndex {
         Ok(Self { entries })
     }
 
-    /// Relative paths of the file and symlink entries, directory entries
-    /// excluded — the header-only enumeration backing
-    /// [`Content::entry_paths`](crate::hartifactcontent::Content::entry_paths)
-    /// for tar-backed content.
+    /// Relative paths of the file and symlink entries, without the directory
+    /// entries. A content with a seekable tar uses it for
+    /// [`Content::entry_paths`](crate::hartifactcontent::Content::entry_paths).
     pub fn entry_paths(&self) -> Vec<PathBuf> {
         self.entries
             .iter()
@@ -117,8 +116,8 @@ mod tests {
         buf
     }
 
-    /// `tar::Header::new_gnu` leaves the mode empty, so a writer that forgets it
-    /// makes such an archive. The index and the walk both read it, alike.
+    /// `tar::Header::new_gnu` leaves the mode empty, so a writer that does not set
+    /// it makes such an archive. The index and the walk must both accept it.
     #[test]
     fn an_entry_without_a_mode_has_the_default() {
         use crate::hartifactcontent::WalkEntryKind;
@@ -170,7 +169,7 @@ mod tests {
         );
     }
 
-    /// A mode that is there and is no number is a broken archive, still.
+    /// A mode field that is not empty and not a number means a broken archive.
     #[test]
     fn a_broken_mode_of_a_file_is_refused() {
         let mut b = tar::Builder::new(Vec::new());
@@ -224,8 +223,7 @@ mod tests {
 
     #[test]
     fn entry_paths_excludes_directories() {
-        // Pack an explicit directory entry plus a file under it. entry_paths
-        // must return the file (and any symlink) but not the directory.
+        // `TarPacker` writes no directory entries, so build this tar by hand.
         let mut buf = Vec::new();
         {
             let mut b = tar::Builder::new(&mut buf);
@@ -257,21 +255,15 @@ mod tests {
         );
     }
 
-    /// The header scan and the walk must enumerate the same set.
+    /// `Content::entry_paths` has two implementations, and both must give the same
+    /// set of paths. The default uses
+    /// [`TarWalker`](crate::hartifactcontent::tar::TarWalker) and reads all file
+    /// data. The override of a cache artifact uses the index and seeks past it.
     ///
-    /// `Content::entry_paths` has two implementations — the trait default, which
-    /// drives [`TarWalker`](crate::hartifactcontent::tar::TarWalker) and reads
-    /// every byte to advance, and the tar-backed override, which seeks past file
-    /// data. Cache artifacts use the override; anything reaching the default gets
-    /// the walk. They are only interchangeable if they agree, and nothing checked
-    /// that — which is how the engine's `GuardedArtifact` silently served the
-    /// walk for every cached artifact while its callers documented a header scan.
-    ///
-    /// They agree as *sets*, not as sequences: the index is a `BTreeMap`, so it
-    /// is sorted and collapses a repeated path, where the walk preserves tar
-    /// order and repeats. Both consumers key by path (`detect_output_collisions`
-    /// compares producers, `build_source_map` builds a map), so set equality is
-    /// the property that matters — asserted here rather than assumed.
+    /// Only the *sets* are equal. The index is sorted and holds a repeated path
+    /// once, but the walk keeps the order and the repeats of the tar. That is
+    /// enough for the callers (`detect_output_collisions`, `build_source_map`),
+    /// because they look entries up by path.
     #[cfg(unix)]
     #[test]
     fn header_scan_and_walk_enumerate_the_same_paths() {
@@ -285,7 +277,7 @@ mod tests {
         let link = dir.path().join("link.txt");
         symlink("target.txt", &link).unwrap();
 
-        // A nested file, an explicit dir entry, a symlink, and a duplicate path.
+        // A nested file, a directory entry, a symlink and a repeated path.
         let mut buf = Vec::new();
         {
             let mut b = tar::Builder::new(&mut buf);
@@ -326,13 +318,13 @@ mod tests {
 
         assert_eq!(
             from_index, from_walk,
-            "the header scan and the walk must enumerate the same paths"
+            "the index and the walk must give the same paths"
         );
         assert!(from_index.contains(std::path::Path::new("d/f.txt")));
         assert!(from_index.contains(std::path::Path::new("link.txt")));
         assert!(
             !from_index.contains(std::path::Path::new("d/")),
-            "neither enumeration includes directory entries"
+            "a directory entry must not be listed"
         );
     }
 

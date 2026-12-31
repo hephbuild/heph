@@ -1,16 +1,17 @@
-//! Two paths that are one file on a case-insensitive disk, which a Mac's is.
+//! Finds two paths that are one file on a case-insensitive disk, such as a Mac's.
 //!
-//! Such a pair is two files on Linux, and on a Mac the second replaces the
-//! first. So a target's files may hold one on Linux and not on a Mac:
-//! [`refused_here`] decides, and where it says no, no check runs. Files that a
-//! plugin ships are refused on every system instead, as one release serves all.
+//! Such a pair is two files on Linux, but on a Mac the second replaces the
+//! first. So the files of a target may contain a pair on Linux and not on a Mac.
+//! [`refused_here`] decides, and no check runs where it returns `false`. Files
+//! that a plugin ships are refused on every system, because one release serves
+//! all of them.
 //!
-//! Two paths are one if they are equal after canonical decomposition
-//! (NFD) and full case folding, whether they meet in the leaf (`A.h`, `a.h`) or
-//! in a parent (`A/x`, `a/y`). That is what a Mac's disk (APFS) holds as one
-//! file, no more and no less: `ß` is `ss` and `İ` is `i` with a dot above, but
-//! the Turkish `ı` and `İ` are not `i`. The test `this_macs_disk_agrees` asks
-//! the disk. What is not UTF-8 in a name is compared as it is.
+//! Two paths are one file if they are equal after canonical decomposition (NFD)
+//! and full case folding. They can clash in the last component (`A.h`, `a.h`) or
+//! in a parent (`A/x`, `a/y`). This is exactly the rule of a Mac's disk (APFS):
+//! `ß` is `ss` and `İ` is `i` with a dot above, but the Turkish `ı` and `İ` are
+//! not `i`. The test `this_macs_disk_agrees` checks it against the disk. Bytes
+//! that are not UTF-8 are compared unchanged.
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::borrow::Cow;
@@ -18,9 +19,9 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::BuildHasher as _;
 
-/// Whether a target's files may not hold two names that clash on this system.
-/// The system decides and the disk is not asked: a Mac with a case-sensitive
-/// volume is a Mac, or what builds would depend on where the workspace is.
+/// Whether two names that clash are refused in a target's files on this system.
+/// Only the operating system decides, also on a Mac with a case-sensitive volume.
+/// Otherwise the location of the workspace would decide what builds.
 pub fn refused_here() -> bool {
     refused_on(std::env::consts::OS)
 }
@@ -30,11 +31,12 @@ fn refused_on(os: &str) -> bool {
     os == "macos"
 }
 
-/// Two spellings of what is one path on a case-insensitive disk: the first
-/// met, then the second. Either may be a directory above what was listed.
+/// Two spellings of one path on a case-insensitive disk, in the order they were
+/// found. Either may be a parent directory of a listed path.
 ///
-/// Its `Display` continues a sentence whose subject is what holds the two: files
-/// that a plugin ships. For a target's see [`held_in`](Self::held_in).
+/// `Display` is for files that a plugin ships. It continues a sentence whose
+/// subject is what contains the two paths. For the files of a target, use
+/// [`held_in`](Self::held_in).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaseClash {
     pub first: String,
@@ -60,10 +62,10 @@ impl CaseClash {
         }
     }
 
-    /// The clash in a target's files, said to whoever builds it on a Mac. It
-    /// continues a sentence as `Display` does, with `places` put behind the
-    /// first and the second, and `not_yours`, what to do about files that the
-    /// reader cannot rename.
+    /// The message about a clash in a target's files, for a person who builds it
+    /// on a Mac. Like `Display`, it continues a sentence. `places` is added after
+    /// the first and the second path. `not_yours` says what to do about files
+    /// that the reader cannot rename.
     pub fn held_in(&self, places: [&str; 2], not_yours: &str) -> String {
         format!(
             "{}, so heph refuses them there. On Linux they are two files, and this works. To \
@@ -89,8 +91,9 @@ impl std::error::Error for CaseClash {}
 
 /// The first two of `paths` that clash.
 ///
-/// Every `fs` glob asks this on every build, so [`may_clash`] answers nearly
-/// always. It allocates nothing for a path that folding does not change.
+/// Every `fs` glob calls this on every build, so the cheap [`may_clash`] runs
+/// first and nearly always gives the answer. It allocates nothing for a path that
+/// folding does not change.
 pub fn find<'a>(paths: impl Iterator<Item = &'a [u8]> + Clone) -> Option<CaseClash> {
     // Most artifacts are one file, and a path does not clash with itself.
     paths.clone().nth(1)?;
@@ -101,15 +104,16 @@ pub fn find<'a>(paths: impl Iterator<Item = &'a [u8]> + Clone) -> Option<CaseCla
     paths.map(|path| names.add(path)).find_map(Result::err)
 }
 
-/// The first of `new` that clashes with one of `held`, as the clash's second.
-/// No two of `held` clash; two of `new` that do are not looked at.
+/// The first path of `new` that clashes with one of `held`. It is the `second` of
+/// the returned clash. The caller makes sure that no two of `held` clash. Two of
+/// `new` that clash with each other are not reported.
 ///
-/// Where folding changes none of the names, this only reads them.
+/// If folding changes none of the names, this only reads them.
 pub fn find_against<'a>(
     held: impl Iterator<Item = &'a [u8]>,
     new: impl Iterator<Item = &'a [u8]> + Clone,
 ) -> Option<CaseClash> {
-    // Of two names that clash folding changes one at least.
+    // If two names clash, folding changes at least one of them.
     let any = new.clone().any(|path| !folds_to_itself(path));
     let mut names = CaseNames::default();
     for path in held.filter(|path| any || !folds_to_itself(path)) {
@@ -124,7 +128,7 @@ pub fn find_against<'a>(
     for path in new {
         for name in names_not_in(last, path) {
             match names.seen.get(&fold(Cow::Borrowed(name))) {
-                // What is above it is held with it.
+                // The parents of a held path are held too.
                 Some(held) if **held == *name => break,
                 Some(held) => return Some(CaseClash::of(held, name)),
                 None => {}
@@ -135,11 +139,11 @@ pub fn find_against<'a>(
     None
 }
 
-/// `false` if no two of `paths` clash. By the hashes of the folded names, so
-/// `true` is only nearly always right.
+/// `false` means that no two of `paths` clash. `true` can be wrong, but rarely:
+/// this compares only the hashes of the folded names.
 ///
-/// Of two names that clash folding changes one at least, so only such names are
-/// kept, and the others are looked up among them.
+/// If two names clash, folding changes at least one of them. So this stores only
+/// the names that folding changes, and looks the others up among them.
 fn may_clash<'a>(paths: impl Iterator<Item = &'a [u8]> + Clone) -> bool {
     let hash = |name: &[u8]| FxBuildHasher.hash_one(name);
     let changed = paths.clone().filter(|path| !folds_to_itself(path));
@@ -152,7 +156,7 @@ fn may_clash<'a>(paths: impl Iterator<Item = &'a [u8]> + Clone) -> bool {
     let mut folded = Vec::new();
     let mut last: &[u8] = b"";
     for path in changed {
-        // What is above one that folds to itself does too.
+        // If a path folds to itself, all its parents do too.
         for name in names_not_in(last, path).take_while(|name| !folds_to_itself(name)) {
             fold_into(name, &mut folded);
             if *kept.entry(hash(&folded)).or_insert(name) != name {
@@ -173,8 +177,8 @@ fn may_clash<'a>(paths: impl Iterator<Item = &'a [u8]> + Clone) -> bool {
     false
 }
 
-/// `path` and the directories above it, up to the first that `last` is in too:
-/// a tree is listed directory by directory, so mostly `path` alone.
+/// `path` and its parent directories, without those that also contain `last`. A
+/// tree is listed one directory at a time, so mostly this is `path` alone.
 fn names_not_in<'a>(last: &'a [u8], path: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
     std::iter::successors(Some(path), move |name| {
         let end = memchr::memrchr(b'/', name)?;
@@ -183,22 +187,22 @@ fn names_not_in<'a>(last: &'a [u8], path: &'a [u8]) -> impl Iterator<Item = &'a 
     })
 }
 
-/// The rule, fed one path at a time.
+/// Applies the rule of this module to one path at a time.
 #[derive(Debug, Default)]
 pub struct CaseNames<'a> {
-    /// Each path seen and each directory above it, from its folded form to its
-    /// spelling.
+    /// Maps the folded form of each added path, and of each of its parents, to
+    /// its spelling.
     seen: HashMap<Cow<'a, [u8]>, Cow<'a, [u8]>>,
 }
 
 impl<'a> CaseNames<'a> {
-    /// Check `path`, relative and `/`-separated, against those added before.
-    /// One spelled the same is no clash.
+    /// Check `path`, relative and `/`-separated, against the paths added before,
+    /// and add it. The same spelling twice is not a clash.
     pub fn add(&mut self, path: impl Into<Cow<'a, [u8]>>) -> Result<(), CaseClash> {
         let mut path = path.into();
         loop {
             match self.seen.entry(fold(path.clone())) {
-                // What is above it was added with it.
+                // Its parents were added with it.
                 Entry::Occupied(seen) if *seen.get() == path => return Ok(()),
                 Entry::Occupied(seen) => return Err(CaseClash::of(seen.get(), &path)),
                 Entry::Vacant(new) => new.insert(path.clone()),
@@ -222,8 +226,8 @@ fn parent(path: Cow<'_, [u8]>) -> Option<Cow<'_, [u8]>> {
     }
 }
 
-/// ASCII without a capital letter. Looks at every byte, since the compiler
-/// then compares many at once.
+/// Whether `path` is ASCII without a capital letter. It reads every byte and does
+/// not stop early, because the compiler then compares many bytes at once.
 fn folds_to_itself(path: &[u8]) -> bool {
     !path.iter().fold(false, |changes, b| {
         changes | !b.is_ascii() | b.is_ascii_uppercase()
@@ -253,9 +257,9 @@ fn fold_into(path: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Append `text` folded to `out`: NFD, full case folding, and NFD again, since
-/// folding can put marks out of order. What it makes of a text never changes:
-/// the test `the_fold_never_changes` says why.
+/// Append the folded `text` to `out`: NFD, full case folding, and NFD again,
+/// because folding can put marks out of order. The result for a text must never
+/// change: the test `the_fold_never_changes` says why.
 fn fold_text(text: &str, out: &mut Vec<u8>) {
     use unicode_normalization::UnicodeNormalization as _;
     let cased = caseless::default_case_fold_str(&text.nfd().collect::<String>());
@@ -265,8 +269,8 @@ fn fold_text(text: &str, out: &mut Vec<u8>) {
     }
 }
 
-/// The capitals that Unicode 17 added: a Mac's disk folds them, and `caseless`
-/// does not know them yet.
+/// Fold the capitals that Unicode 17 added. A Mac's disk folds them, but
+/// `caseless` does not know them.
 fn fold_unicode_17(c: char) -> char {
     let to_small = match c {
         '\u{a7ce}' | '\u{a7d2}' | '\u{a7d4}' => 1,
@@ -295,15 +299,15 @@ mod tests {
         ("\u{3c2}", "\u{3c3}", true),
         ("\u{fb01}", "fi", true),
         ("\u{17f}", "s", true),
-        // New in Unicode 17: all of its pairs but one alphabet, and that one's
-        // first and last.
+        // The pairs that Unicode 17 added. Of its one whole alphabet, only the
+        // first and the last pair are here.
         ("\u{a7ce}", "\u{a7cf}", true),
         ("\u{a7d2}", "\u{a7d3}", true),
         ("\u{a7d4}", "\u{a7d5}", true),
         ("\u{16ea0}", "\u{16ebb}", true),
         ("\u{16eb8}", "\u{16ed3}", true),
         ("\u{16eb9}", "\u{16ed4}", false),
-        // Each `i` of Turkish is a letter of its own, `İ` with its dot.
+        // The Turkish `ı` and `İ` are separate letters. `İ` is `i` with a dot.
         ("\u{130}", "i\u{307}", true),
         ("\u{130}", "i", false),
         ("\u{130}", "I", false),
@@ -311,7 +315,7 @@ mod tests {
         ("\u{131}", "i", false),
         ("\u{131}", "I", false),
         ("\u{131}", "\u{130}", false),
-        // Compatible, not the same.
+        // Unicode calls the first two pairs compatible, but they are not equal.
         ("\u{ff41}", "a", false),
         ("\u{b2}", "2", false),
         ("e", "\u{e9}", false),
@@ -333,9 +337,9 @@ mod tests {
         }
     }
 
-    /// The disk itself is asked, about [`ON_A_MAC`] and about every character
-    /// that folding changes. It takes no name with a character that is newer
-    /// than itself, so an older macOS has nothing to say about some.
+    /// Checks [`ON_A_MAC`], and every character that folding changes, against the
+    /// disk itself. The disk refuses a name with a character that is newer than
+    /// its macOS, so an older macOS cannot check some of them.
     #[cfg(target_os = "macos")]
     #[test]
     fn this_macs_disk_agrees() {
@@ -391,7 +395,7 @@ mod tests {
                 assert!(found.is_some(), "{a:?} and {b:?}");
             }
         }
-        // What is above the two is named where only that clashes.
+        // If only the parents clash, the result holds the parents.
         let both = |a: &str, b: &str| Some((a.to_owned(), b.to_owned()));
         assert_eq!(clash(&[b"p/A/x", b"p/a/y"]), both("p/A", "p/a"));
         assert_eq!(clash(&[b"p/A/x", b"p/a/x"]), both("p/A/x", "p/a/x"));
@@ -400,23 +404,22 @@ mod tests {
         assert!(clash(&[b"\xc3\x89/\xff", b"\xc3\xa9/\xff"]).is_some());
     }
 
-    /// A promise, to plugins since number 1 of their interface and to every
-    /// BUILD file: **two names that heph takes for two, every later heph takes
-    /// for two.** So this number never changes.
+    /// heph promises plugins (since protocol number 1) and BUILD files: **if one
+    /// version of heph accepts two names as different, every later version does
+    /// too.** So this number never changes.
     ///
-    /// Red after an upgrade of `unicode-normalization` or `caseless`: their new
-    /// tables make one name of two that were accepted. Unicode never changes the
-    /// folding or the normalization of a character that is assigned, so only
-    /// characters that it added since can have moved the number. They have to
-    /// keep comparing as they did: let [`fold_text`] leave each of them as it
-    /// is, and fold the text before and after it by itself. Then the number is
-    /// this one again. To find them, print what is hashed here with the old and
-    /// the new tables and compare.
+    /// If this fails after an upgrade of `unicode-normalization` or `caseless`,
+    /// their new tables make two accepted names equal. Unicode never changes the
+    /// folding or the normalization of an assigned character, so only characters
+    /// added since then can change the number. Those must compare as before: make
+    /// [`fold_text`] keep each of them unchanged, and fold the text before and
+    /// after it separately. The number is then correct again. To find them, print
+    /// what is hashed here with the old and the new tables, and compare.
     ///
-    /// The tables it was made with are two versions, 17.0 for the folding (16.0
-    /// in `caseless`, the rest in [`fold_unicode_17`]) and 18.0 for the
-    /// normalization. All that the second knows of the characters `caseless`
-    /// lacks is the order of 68 combining marks.
+    /// The number was made with two versions of the tables: 17.0 for the folding
+    /// (16.0 in `caseless`, the rest in [`fold_unicode_17`]) and 18.0 for the
+    /// normalization. For the characters that `caseless` lacks, the normalization
+    /// tables only add the order of 68 combining marks.
     #[test]
     fn the_fold_never_changes() {
         let folded = |text: &str| {
@@ -427,7 +430,7 @@ mod tests {
         let mut hash = xxhash_rust::xxh3::Xxh3::new();
         for c in '\0'..=char::MAX {
             hash.update(&folded(c.encode_utf8(&mut [0; 4])));
-            // Between two marks a third changes places with one of them.
+            // If `c` is a mark, normalization reorders it with the two others.
             hash.update(&folded(&format!("\u{35d}{c}\u{334}")));
             hash.update(b"\xff");
         }
@@ -456,8 +459,8 @@ mod tests {
         }
     }
 
-    /// [`find_against`] says what the rule says of a held path and each new
-    /// one, whatever stands around them.
+    /// For a held path and each new one, [`find_against`] gives the same answer
+    /// as the rule, whatever other paths are in the lists.
     #[test]
     fn a_new_name_is_held_against_the_old_ones() {
         let parts = ["a", "A", "b", "\u{e9}", "E\u{301}"];
@@ -485,9 +488,9 @@ mod tests {
         );
     }
 
-    /// [`may_clash`] never says that there is none where there is one, and
-    /// hardly ever the reverse: over every list of three short paths, in every
-    /// order, with parents that come back and that do not.
+    /// [`may_clash`] never misses a clash, and rarely reports one that does not
+    /// exist. This checks every list of three short paths, in every order, with
+    /// parents that repeat and parents that do not.
     #[test]
     fn the_quick_answer_is_the_one_of_the_rule() {
         let parts = ["a", "A", "b", "\u{e9}", "E\u{301}"];
@@ -522,7 +525,8 @@ mod tests {
         assert_eq!((&*found.first, &*found.second), ("Src/d1", "src/d1"));
     }
 
-    /// The two forms of one name would read the same.
+    /// The message escapes the names. Otherwise two Unicode forms of one name
+    /// would look the same.
     #[test]
     fn it_says_which_two_and_what_to_do() {
         let clash = find(["\u{e9}", "e\u{301}"].iter().map(|p| p.as_bytes()));

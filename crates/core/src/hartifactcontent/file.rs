@@ -5,13 +5,9 @@ use anyhow::Context;
 
 use super::{Content, ReadSeek, WalkEntry, WalkEntryKind};
 
-/// [`Content`] backed by a single on-disk file, opened lazily on each read.
-///
-/// Used to carry a handle to a target's process log inside a failure error
-/// without slurping the whole file into memory: the diagnostic reads only the
-/// trailing lines it renders, and only when it renders them. The file must
-/// outlive the read (process logs persist in the sandbox until the target's
-/// next run, so this holds through end-of-run rendering).
+/// The [`Content`] of a single file on disk, such as the log of a process. Each
+/// read opens the file, so this holds none of its bytes in memory. The file must
+/// still exist when it is read.
 #[derive(Debug, Clone)]
 pub struct FileContent {
     path: PathBuf,
@@ -53,7 +49,8 @@ impl Content for FileContent {
     }
 
     fn hashout(&self) -> anyhow::Result<String> {
-        // Logs are never content-addressed; nothing reads this.
+        // Empty means that the content has no hash. Nothing looks up a log by
+        // its hash.
         Ok(String::new())
     }
 
@@ -61,11 +58,10 @@ impl Content for FileContent {
         Ok(Some(Box::new(self.open()?)))
     }
 
-    /// Gated on the file being there, per [`Content::file_path`]'s contract: a
-    /// caller opens what it is handed with no fallback to the stream, and this
-    /// content's file is a sandbox process log, which the sandbox cleaner deletes
-    /// on the target's next run — so `Some` to a vanished path is constructible,
-    /// not hypothetical.
+    /// `None` when the file does not exist, because a caller opens the path and
+    /// does not fall back to the byte stream (see [`Content::file_path`]). The
+    /// file can be missing: the log in a sandbox is deleted on the target's next
+    /// run.
     fn file_path(&self) -> Option<PathBuf> {
         self.path.is_file().then(|| self.path.clone())
     }

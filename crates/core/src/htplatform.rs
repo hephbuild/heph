@@ -1,10 +1,8 @@
-//! Host platform identification with a unified naming convention.
+//! The operating system and the architecture of the host.
 //!
-//! Every ecosystem names operating systems and architectures differently
-//! (Rust: `macos`/`x86_64`/`aarch64`; Go and container images: `darwin`/`amd64`/`arm64`).
-//! This module exposes the host's os/arch in both the canonical Go
-//! convention (the common-denominator naming) and the raw Rust convention,
-//! so callers do not each reinvent the mapping.
+//! Rust names them `macos`, `x86_64` and `aarch64`. Go and container images name
+//! them `darwin`, `amd64` and `arm64`. This module gives both. The Go names are
+//! the canonical ones in heph.
 
 /// Host operating system in canonical (Go) naming, e.g. `linux`, `darwin`.
 pub fn os() -> &'static str {

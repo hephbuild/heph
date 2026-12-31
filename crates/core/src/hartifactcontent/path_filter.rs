@@ -7,52 +7,45 @@ fn matches_any(globs: &[wax::Glob<'static>], path: &str) -> bool {
     globs.iter().any(|g| g.is_match(path))
 }
 
-/// The compiled form of a dep reference's inline filter list — the
-/// `[a.go,pkg/**]` suffix on `//foo:bar[…]`.
+/// The compiled filter list of a dep reference: the `[a.go,pkg/**]` in
+/// `//foo:bar[a.go,pkg/**]`.
 ///
-/// One type so every place that honours filters agrees on what they mean:
-/// sandbox unpack, read-only staging, the FUSE slot index, output-collision
-/// detection, and the source map. They used to each open-code `Path::new(f) ==
-/// rel`, which meant exact paths only and five chances to drift.
+/// Every place that applies filters must use this type, so that a filter means the
+/// same everywhere. Examples are the sandbox unpack, read-only staging, the FUSE
+/// slot index, the detection of output collisions and the source map.
 ///
-/// A pattern with no glob metacharacter is kept as a literal and compared with
-/// string equality — never compiled. This is not a micro-optimization: the
-/// overwhelmingly common filter is a single exact path (`plugin-go` emits one
-/// per Go source file, so a build compiles them by the thousand), and
-/// `wax::Glob::new` builds a regex NFA. Measured on that shape, compiling
-/// every pattern made filtering **8x** slower than the exact-compare it
-/// replaced, with ~19µs of that per input in compilation alone. Literals keep
-/// it at parity.
+/// A pattern without a glob metacharacter is never compiled. It is compared as a
+/// string. Most filters are one exact path (`plugin-go` makes one per Go source
+/// file, so a build has thousands), and `wax::Glob::new` builds a regex. To compile
+/// every pattern would make filtering 8 times slower, and costs about 19µs per
+/// input for the compilation alone.
 ///
-/// A pattern that *is* a glob but fails to compile also falls back to an exact
-/// match. Together with the above, that makes this a strict superset of the old
-/// behaviour: every literal path keeps matching itself, and a filename
-/// containing glob metacharacters that a user meant literally still works
-/// rather than becoming a hard error.
+/// A pattern that has a metacharacter but does not compile is also compared as a
+/// string. So a file whose name contains such a character can still be selected,
+/// and the pattern is not an error.
 #[derive(Debug, Default)]
 pub struct PathFilter {
-    /// Compiled globs. Only patterns that actually contain a metacharacter and
-    /// compile cleanly land here; everything else is a literal.
+    /// The patterns that contain a metacharacter and compile. All others are in
+    /// `literals`.
     globs: Vec<wax::Glob<'static>>,
     literals: Vec<String>,
     empty: bool,
 }
 
-/// Characters that make a pattern a glob rather than a literal path. Mirrors
-/// `pluginfs::literal_prefix`'s set: wax's metacharacters, plus `\` (its escape)
-/// and `,` (only meaningful inside `{…}`, but a reliable signal the component is
-/// not literal).
+/// A pattern that contains one of these characters is a glob and not a literal
+/// path. They are the metacharacters of wax, its escape `\`, and `,`, which has a
+/// meaning only inside `{…}`. `pluginfs::literal_prefix` treats the same characters
+/// as special.
 const GLOB_META: &[char] = &['*', '?', '[', ']', '{', '}', '<', '>', '\\', ','];
 
 impl PathFilter {
-    /// Compile a filter list. Never fails: an uncompilable pattern degrades to
-    /// an exact match rather than rejecting the build.
+    /// Compiles a filter list. It never fails: a pattern that does not compile is
+    /// compared as a string.
     pub fn new(patterns: &[String]) -> Self {
         let mut globs = Vec::new();
         let mut literals = Vec::new();
         for p in patterns {
-            // Literal first — see the type docs for why this branch carries the
-            // load.
+            // Most patterns end here. See the docs of the type.
             if !p.contains(GLOB_META) {
                 literals.push(p.clone());
                 continue;
@@ -69,18 +62,18 @@ impl PathFilter {
         }
     }
 
-    /// True when no filtering was requested — callers use this to keep their
-    /// whole-tree fast paths (a single directory symlink instead of a per-file
-    /// walk), so it must stay distinct from "a filter that matches everything".
+    /// True when the filter list is empty. A filter that matches every path is not
+    /// empty. Callers with an empty filter can use the whole tree at once, for
+    /// example with one directory symlink, and do not have to walk its files.
     pub fn is_empty(&self) -> bool {
         self.empty
     }
 
-    /// Whether `rel` (a path relative to the artifact root) is exposed.
-    /// An empty filter set exposes everything.
+    /// True when the filter selects `rel`, a path relative to the artifact root. An
+    /// empty filter selects every path.
     ///
-    /// `to_string_lossy` borrows for valid UTF-8, so the common literal-only
-    /// case allocates nothing per path.
+    /// `to_string_lossy` borrows a path that is valid UTF-8, so a filter with only
+    /// literals allocates nothing per path.
     pub fn matches(&self, rel: &Path) -> bool {
         if self.empty {
             return true;
@@ -109,8 +102,8 @@ mod tests {
         )
     }
 
-    /// An empty filter list must stay distinguishable from "matches
-    /// everything": callers key their whole-tree symlink fast path on it.
+    /// Callers use `is_empty` to decide whether one symlink to the whole tree is
+    /// enough.
     #[test]
     fn empty_filter_is_empty_and_matches_everything() {
         let f = filter(&[]);
@@ -118,8 +111,7 @@ mod tests {
         assert!(f.matches(&p("anything/at/all.go")));
     }
 
-    /// The compatibility guarantee: every filter that worked before this became
-    /// glob-aware must still select exactly the same files.
+    /// A filter without metacharacters selects only the file with that exact path.
     #[test]
     fn exact_paths_still_match_exactly() {
         let f = filter(&["pkg/a.go", "b.go"]);
@@ -156,8 +148,8 @@ mod tests {
         assert!(!f.matches(&p("src/a/b.go")));
     }
 
-    /// A pattern that is not a valid glob degrades to an exact match rather
-    /// than failing the build — the old behaviour for anything wax rejects.
+    /// A pattern that is not a valid glob is compared as a string and does not fail
+    /// the build.
     #[test]
     fn uncompilable_pattern_falls_back_to_an_exact_match() {
         let f = filter(&["a/{unclosed"]);

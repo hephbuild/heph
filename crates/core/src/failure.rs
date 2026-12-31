@@ -1,22 +1,21 @@
-//! The compact record of one failure: what every renderer, `--json` and the
-//! failure slot read, in place of the error chain it was made from.
+//! The compact record of one failure. Every renderer, `--json` and the failure
+//! slot read it instead of the error chain that it was made from.
 //!
-//! The engine builds it once, when it records a culprit, through one choke
-//! point (`engine::failure_record::compact`) that scrubs secrets out of every
-//! text and only then cuts it to the caps here. What the record keeps is
-//! small and fixed (I8): no log text (a [`LogRef`] says where the log is), no
-//! error chain, each text within its cap and the whole within
-//! [`RECORD_CAP`].
+//! The engine builds it once, when it records a culprit, always through
+//! `engine::failure_record::compact`. That function removes secrets from every
+//! text, and only then cuts the text to the caps here. The record is small: it
+//! has no log text (a [`LogRef`] says where the log is) and no error chain. Each
+//! text is within its cap, and the whole record is within [`RECORD_CAP`].
 //!
-//! Lives in `hcore` because it rides the event wire (`ResultEnd`, as
-//! [`LeftBehindData`] does) and `crates/tui` renders it with no engine
-//! dependency.
+//! It is in `hcore` because events carry it (`ResultEnd`, which also carries
+//! [`LeftBehindData`]), and because `crates/tui` renders it without a
+//! dependency on the engine.
 //!
-//! **Never hashed** (I1): no type here implements `Hash`, so nothing about a
+//! **Never hashed**: no type here implements `Hash`, so nothing about a
 //! failure reaches a def hash, `hashin` or a cache key. The `compile_fail`
-//! doctest holding this is `failure_record_has_no_hash` in
-//! `hplugin::diagnostic` (this package is named `core`, which a doctest here
-//! cannot name).
+//! doctest `failure_record_has_no_hash` in `hplugin::diagnostic` checks this.
+//! It is not here because this package is named `core`, and a doctest cannot
+//! name it.
 
 use crate::diagnostic::Diagnostic;
 use crate::events::{CredentialRefreshData, LeftBehindData, TimedOutData};
@@ -24,12 +23,13 @@ use serde::{Deserialize, Serialize};
 
 /// The most bytes one cause ([`FailureRecord::causes`]) keeps.
 pub const CAUSE_CAP: usize = 512;
-/// The most causes a record keeps, in input order; the rest are counted in
+/// The most causes a record keeps, in input order. The rest are counted in
 /// [`FailureRecord::more_causes`].
 pub const CAUSES_CAP: usize = 16;
-/// The most bytes of text a whole record holds ([`FailureRecord::text_len`]):
-/// past the per-field caps, causes are dropped from the end, then the
-/// snippet, until it fits. Also the cap on [`LogRef::memory_tail`].
+/// The most bytes of text a whole record holds ([`FailureRecord::text_len`]).
+/// When a record is larger with each field within its own cap, causes are
+/// dropped from the end, then the snippet, until it fits. Also the cap on
+/// [`LogRef::memory_tail`].
 pub const RECORD_CAP: usize = 8 * 1024;
 
 /// One failure, compacted. See the module docs.
@@ -42,26 +42,28 @@ pub struct FailureRecord {
     /// file a provider reported as not evaluating (e.g. `d/BUILD`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    /// The address the failure was reached through: the culprit itself, or
-    /// for a file culprit, the address whose lookup evaluated the file.
+    /// The address the failure was reached through. It is the culprit itself,
+    /// or for a file culprit, the address whose lookup evaluated the file.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub entry: String,
-    /// What is wrong, at which stage, where and what to do: the failure's own
-    /// diagnostic when it raised one, else one made from its cause.
+    /// What is wrong, at which stage, where and what to do. It is the
+    /// failure's own diagnostic when it raised one, else one made from its
+    /// cause.
     pub diagnostic: Diagnostic,
     /// The diagnostic's location names the culprit file itself
-    /// ([`file`](Self::file)). Set where the record is made, from the two
-    /// paths as the engine resolved them, before either is scrubbed or
-    /// capped; never worked out by a reader from their text. A renderer
-    /// whose header names the file leaves out an `at <file>` row for a
-    /// location with no line. False for a target culprit.
+    /// ([`file`](Self::file)). False for a target culprit.
+    ///
+    /// The code that makes the record sets this from the two paths as the
+    /// engine resolved them, before either is scrubbed or capped. A reader
+    /// must not compare their texts. A renderer whose header names the file
+    /// leaves out the `at <file>` row for a location with no line.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub location_is_culprit_file: bool,
-    /// What the message rests on, each its own cause: an aggregate
-    /// failure's members, one line each, or the frames under the failure's
-    /// own diagnostic (a plugin's host-callback failure: the host's words),
-    /// outermost first, each its frame's own text. The first [`CAUSES_CAP`]
-    /// in order, each within [`CAUSE_CAP`].
+    /// The causes under the message. For an aggregate failure, they are its
+    /// members, one line each. Otherwise they are the error frames under the
+    /// failure's own diagnostic, outermost first, each with its own text (for
+    /// a plugin's failed call to the host, the host's text). Holds the first
+    /// [`CAUSES_CAP`] in order, each within [`CAUSE_CAP`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub causes: Vec<String>,
     /// How many causes were left out (`+N more`).
@@ -70,9 +72,9 @@ pub struct FailureRecord {
     /// The shortest path from a requested target to the culprit, inclusive.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<String>,
-    /// Where in the target's life it failed. Decoded leniently
-    /// ([`FailedIn::lenient`]): a newer host's value never ends a reader's
-    /// stream.
+    /// Where in the target's life it failed. A name from a newer heph still
+    /// decodes ([`FailedIn::lenient`]). Otherwise a session reader would skip
+    /// the whole event as a line that it cannot decode.
     #[serde(
         default,
         skip_serializing_if = "FailedIn::is_before_run",
@@ -85,20 +87,22 @@ pub struct FailureRecord {
     /// The run outlasted its `timeout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timed_out: Option<TimedOutData>,
-    /// The message is how the process ended and nothing else: the engine
-    /// said a process failure whose driver raised no diagnostic as
-    /// [`process_end_message`](Self::process_end_message), with no other
-    /// frame's words beside it. Set where the message is made, never read
-    /// back from its text: a renderer whose header says the end leaves the
+    /// The message says how the process ended and nothing else. This is so
+    /// when the driver raised no diagnostic and no other error frame has text:
+    /// the message is then [`process_end_message`](Self::process_end_message).
+    ///
+    /// The code that makes the message sets this. A reader must not work it
+    /// out from the text. A renderer whose header says the end leaves the
     /// message out ([`message_is_status`](Self::message_is_status)).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub message_is_end: bool,
-    /// The message without the process end, when the engine said the end
-    /// beside other frames' words (what a wrapper said about the failure: a
-    /// driver's remedy, a refused write-back): those words, each frame
-    /// whole, joined as the message joins them. What a renderer whose header
-    /// says the end shows in place of the message. `None` when the message
-    /// does not say the end, or says only it
+    /// The message without the process end, when the message holds the end
+    /// and the text of other error frames, such as a driver's remedy or a
+    /// refused write-back. It holds the whole text of each such frame, joined
+    /// as in the message. A renderer whose header says the end shows this
+    /// instead of the message.
+    ///
+    /// `None` when the message does not say the end, or says only the end
     /// ([`message_is_end`](Self::message_is_end)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_without_end: Option<String>,
@@ -106,81 +110,82 @@ pub struct FailureRecord {
     /// typed lines, capped like a snippet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_diff: Option<FrozenDiff>,
-    /// A stop rather than a failure: a cancellation is on the chain.
+    /// The run was stopped and did not fail: the error chain holds a
+    /// cancellation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
-    /// The failure reached this request as another request's recorded
-    /// failure, surfaced at its top (`surface_top`): its facts are that
-    /// record's, carried over.
+    /// Another request recorded this failure and returned it as its own result
+    /// (`surface_top`). The facts here are copied from that record.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub surface_top: bool,
-    /// What the failed run left behind: the slot's log path, the sandbox's
-    /// fate, `out/`, the `in_place` write-back.
+    /// What the failed run left behind: the log path in the failure slot, what
+    /// happened to the sandbox, `out/`, the `in_place` write-back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_behind: Option<LeftBehindData>,
-    /// Where the run's log is; never its text, but for [`LogRef::memory_tail`].
+    /// Where the run's log is. It holds no log text except
+    /// [`LogRef::memory_tail`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<LogRef>,
     /// The run's output reached a terminal while it ran.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub streamed: bool,
-    /// The targets that failed only because this one did: known once the
-    /// request ends, so filled when it hands its failures out, never on the
-    /// wire as the failure happens.
+    /// The targets that failed only because this one did. They are known only
+    /// when the request ends, so the event that reports the failure does not
+    /// have them. The request fills them in when it returns its failures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub took_down: Option<TookDownData>,
-    /// The engine boundary the failure crossed innermost (`get_spec`,
-    /// `get_def`, `link`, `meta`, `execute`, `run`, or one of a run's own:
-    /// `resolve_scratch`, `acquire_scratch`, `resolve_deferred`,
-    /// `resolve_credentials`, `credentials`, `admit`), when it crossed one:
-    /// what set the stage of a failure that raised no diagnostic. A name, not
-    /// an enum, so a newer host's boundary never fails a reader's decode.
+    /// The innermost engine boundary that the failure crossed, if any:
+    /// `get_spec`, `get_def`, `link`, `meta`, `execute`, `run`, or one inside a
+    /// run: `resolve_scratch`, `acquire_scratch`, `resolve_deferred`,
+    /// `resolve_credentials`, `credentials`, `admit`. It sets the stage of a
+    /// failure that raised no diagnostic. It is text and not an enum, so that
+    /// a boundary from a newer heph still decodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary: Option<String>,
-    /// The failure is a target depending on one that does not exist: who
-    /// declared the dependency, on what, and the declaration's origin.
+    /// Set when a target depends on one that does not exist: who declared the
+    /// dependency, and on what.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_dep: Option<MissingDepData>,
-    /// The failure is a family requested without a value for each of its
+    /// Set when a family was requested without a value for each of its
     /// required params: which ones, and where its values come from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family_unbound: Option<FamilyUnboundData>,
-    /// No source of a credential the failure needed applies here: the
-    /// credential and its chain's walk, one step per source, as `heph auth
-    /// explain` reports it. Each step's hint is also one of the
-    /// diagnostic's hints, of kind
+    /// Set when no source of a needed credential applies here. It holds the
+    /// credential and one step per source of its chain, as `heph auth explain`
+    /// reports them. Each step's hint is also one of the diagnostic's hints,
+    /// of kind
     /// [`CredentialSource`](crate::diagnostic::HintKind::CredentialSource).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_walk: Option<CredentialWalkData>,
-    /// The run was refused before its command started: a credential is
-    /// presented through an endpoint on this host the run's process has to
-    /// reach, and its runner said it has no route there. The message names
-    /// them too, and ends with the presenter's remedy.
+    /// Set when the run was refused before its command started, because the
+    /// run's process cannot reach an endpoint on this host that presents a
+    /// credential. The runner said that it has no route there. The message
+    /// names them too, and ends with the presenter's remedy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_unreachable: Option<ClientUnreachableData>,
-    /// The target needs a feature that its plugin and this heph do not have
-    /// between them: which plugin, and which feature. The message says who
-    /// lacks it and what to do.
+    /// Set when the target needs a feature that its plugin or this heph lacks:
+    /// which plugin, and which feature. The message says who lacks it and what
+    /// to do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_feature_absent: Option<PluginFeatureAbsentData>,
-    /// What the run's refresh-ahead timer did before the run failed (R-D12):
-    /// its `credential_refresh` events, oldest first, the last
-    /// [`REFRESH_EVENTS_CAP`]. Empty for a run that armed no timer. Never
-    /// material.
+    /// What the timer that refreshes credentials early did before the run
+    /// failed: the last [`REFRESH_EVENTS_CAP`] of its `credential_refresh`
+    /// events, oldest first. Empty for a run that started no timer. It never
+    /// holds credential material.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credential_refresh: Vec<CredentialRefreshData>,
 }
 
 /// The most `credential_refresh` events a record keeps
-/// ([`FailureRecord::credential_refresh`]): the latest, past the cap. Their
-/// text counts toward [`RECORD_CAP`] too, and a record over it sheds them,
-/// oldest first, before anything else.
+/// ([`FailureRecord::credential_refresh`]). Past the cap, it keeps the latest.
+/// Their text counts toward [`RECORD_CAP`] too. A record over that cap drops
+/// them before anything else, oldest first.
 pub const REFRESH_EVENTS_CAP: usize = 32;
 
-/// The bytes of text one `credential_refresh` event holds, as
-/// [`FailureRecord::text_len`] counts them: its names, its files, and a
-/// failure's sign-in command and remedy. Enum names and numbers are not
-/// text.
+/// The bytes of text that one `credential_refresh` event holds, as
+/// [`FailureRecord::text_len`] counts them: its names, its files, and the
+/// sign-in command and remedy of a failure. Enum names and numbers do not
+/// count.
 fn refresh_text_len(e: &CredentialRefreshData) -> usize {
     use crate::events::{RefreshFailReason, RefreshOutcome};
     let outcome = match &e.outcome {
@@ -196,7 +201,7 @@ fn refresh_text_len(e: &CredentialRefreshData) -> usize {
     e.credential.len() + e.consumer.len() + e.files.iter().map(String::len).sum::<usize>() + outcome
 }
 
-/// The most sources a [`CredentialWalkData`] keeps, in chain order; the rest
+/// The most sources a [`CredentialWalkData`] keeps, in chain order. The rest
 /// are counted in [`CredentialWalkData::more`].
 pub const WALK_SOURCES_CAP: usize = 16;
 
@@ -209,8 +214,8 @@ pub struct ClientUnreachableData {
     /// The presenter component serving it (`<plugin>.<local>`).
     pub component: String,
     /// What kind of endpoint: [`ClientUnreachableData::LOOPBACK`] or
-    /// [`ClientUnreachableData::HELPER_SOCKET`]. Text, so a kind a newer heph
-    /// adds still decodes.
+    /// [`ClientUnreachableData::HELPER_SOCKET`]. It is text, so that a kind
+    /// from a newer heph still decodes.
     pub kind: String,
     /// The endpoint, as the message names it.
     pub endpoint: String,
@@ -223,7 +228,7 @@ pub struct ClientUnreachableData {
 impl ClientUnreachableData {
     /// A listener on this host's loopback.
     pub const LOOPBACK: &'static str = "loopback";
-    /// heph's helper socket, called back through `heph`.
+    /// heph's helper socket, which the run's process calls through `heph`.
     pub const HELPER_SOCKET: &'static str = "helper_socket";
 
     fn text_len(&self) -> usize {
@@ -258,9 +263,10 @@ pub struct PluginFeatureAbsentData {
     pub host: Option<String>,
     /// The feature's name.
     pub feature: String,
-    /// The reason's code, `plugin_lacks_feature`: an open set.
+    /// The reason's code, such as `plugin_lacks_feature`. A newer heph can add
+    /// others.
     pub reason: String,
-    /// The side whose upgrade helps, `heph` or `plugin`, if one does.
+    /// The side to upgrade, `heph` or `plugin`, if an upgrade helps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<String>,
 }
@@ -296,8 +302,9 @@ pub struct CredentialWalkData {
 }
 
 /// One source of a [`CredentialWalkData`]: what it is, whether it applies
-/// here, why not and what to do about it. Facts the probe states (an
-/// environment variable's name, a path, a program), never a value.
+/// here, why not and what to do about it. It holds only facts that the probe
+/// states, such as the name of an environment variable, a path or a program. It
+/// never holds the value of a credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialSourceData {
     /// Its position in the chain, from 0.
@@ -342,12 +349,12 @@ pub struct MissingDepData {
     pub dep: String,
     /// The target that declared the dependency.
     pub declarer: String,
-    // No origin id: an input's origin id is internal correlation and never
-    // reaches a reader (O1). The record's message names the option.
+    // There is no origin ID here. The origin ID of an input is internal to the
+    // engine, and no reader may see it. The record's message names the option.
 }
 
-/// The targets one culprit took down: the first few by name, in the order
-/// they failed, and how many in all.
+/// The targets that failed because of one culprit: the first few by name, in
+/// the order they failed, and how many in all.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TookDownData {
     pub named: Vec<String>,
@@ -388,28 +395,27 @@ impl FailureRecord {
         }
     }
 
-    /// The failure was already told on the terminal: its process failed
-    /// while its output streamed there, and the wrapper that lent it the
-    /// terminal printed its one line (`✗ //t · exit status 1 · heph log
-    /// //t`, D6.1c) right after that output. Every renderer leaves its box
-    /// out; `--json` still carries it. A failure after a streamed run (its
-    /// outputs, the cache store) is not: it gets its box, without the log.
+    /// The terminal already showed this failure. The process failed while its
+    /// output streamed there, and the code that gave it the terminal printed
+    /// one line right after that output:
+    /// `✗ //t · exit status 1 · heph log //t`. So every renderer leaves the box
+    /// out, but `--json` still has the failure. A failure after a streamed run
+    /// (its outputs, the cache store) gets its box, without the log.
     ///
-    /// What came after the exit of a process told so is not in that line,
-    /// which was told before it: an `in_place` write-back on failure, a
-    /// `failure_out` keep that failed, the `failure_out` matches it kept, a
-    /// sandbox kept. It is told in lines of its own, never by the box (U43,
-    /// superseding U37): see [`Self::told_after_exit`].
+    /// That line is printed before heph does the work that follows the exit:
+    /// an `in_place` write-back on failure, keeping the `failure_out` matches,
+    /// keeping the sandbox. Renderers print the results of that work in
+    /// separate lines, never in a box: see [`Self::told_after_exit`].
     pub fn told_streamed(&self) -> bool {
         self.streamed && self.failed_in == FailedIn::Exec && !self.cancelled
     }
 
-    /// A failure [`told_streamed`](Self::told_streamed) that still has
-    /// something to say, in lines of its own after its streamed line (U43):
-    /// its `failure_out` was not kept, or its `in_place` write-back wrote
-    /// fixes or says why it wrote none; or it kept `failure_out` matches, or
-    /// its sandbox was out of the ordinary (kept, RUN-20/RUN-25), each read
-    /// from its typed field. False for any other failure.
+    /// A [`told_streamed`](Self::told_streamed) failure that needs more lines
+    /// after its streamed line. It does when heph kept `failure_out` matches or
+    /// could not keep them, when the `in_place` write-back wrote fixes or says
+    /// why it wrote none, or when there is something to say about the sandbox,
+    /// for example that it was kept. Each fact comes from its typed field.
+    /// False for any other failure.
     pub fn told_after_exit(&self) -> bool {
         self.told_streamed()
             && self.left_behind.as_ref().is_some_and(|l| {
@@ -423,19 +429,22 @@ impl FailureRecord {
             })
     }
 
-    /// The streamed line said all there is to say: every renderer prints
-    /// nothing for it ([`told_streamed`](Self::told_streamed) and not
-    /// [`told_after_exit`](Self::told_after_exit)).
+    /// The streamed line said everything, so renderers print nothing more:
+    /// [`told_streamed`](Self::told_streamed) and not
+    /// [`told_after_exit`](Self::told_after_exit).
     pub fn told_in_full(&self) -> bool {
         self.told_streamed() && !self.told_after_exit()
     }
 
-    /// The bytes of text the record holds, as [`RECORD_CAP`] counts them:
-    /// every text it would print about the failure, the error text of what
-    /// failed after the exit among it (U43). Not the path (its depth is the
-    /// graph's, bounded where the request keeps it), not the paths left
-    /// behind (on disk), and not the log, whose in-memory tail has a cap of
-    /// its own.
+    /// The bytes of text the record holds, as [`RECORD_CAP`] counts them. This
+    /// is every text that it would print about the failure, with the error
+    /// text of what failed after the exit.
+    ///
+    /// These do not count:
+    /// - the path, which is as deep as the graph and is limited where the
+    ///   request keeps it;
+    /// - the paths of files left on disk;
+    /// - the log, whose tail in memory has its own cap.
     pub fn text_len(&self) -> usize {
         let d = &self.diagnostic;
         let opt = |s: &Option<String>| s.as_ref().map_or(0, String::len);
@@ -487,12 +496,13 @@ impl FailureRecord {
             + after_exit
     }
 
-    /// How the failed process ended, in the words every renderer uses: its
-    /// timeout (`timed out after 1s (its timeout)`), its exit (`exit status
-    /// 3`) or its signal (`killed by signal 9 (SIGKILL)`). `None` when the
-    /// failure is not a process that ended. A box's header, the streamed
-    /// line, and the message of a process failure whose driver raised no
-    /// diagnostic all say this, so no two of them can word it differently.
+    /// How the failed process ended: its timeout (`timed out after 1s (its
+    /// timeout)`), its exit (`exit status 3`) or its signal (`killed by signal
+    /// 9 (SIGKILL)`). `None` when the failure is not a process that ended.
+    ///
+    /// The header of a box, the streamed line, and the message of a process
+    /// failure whose driver raised no diagnostic all use this text, so that
+    /// they always agree.
     pub fn process_end(&self) -> Option<String> {
         if let Some(t) = &self.timed_out {
             return Some(format!(
@@ -511,10 +521,10 @@ impl FailureRecord {
         })
     }
 
-    /// The message a process failure whose driver raised no diagnostic is
-    /// recorded with: [`process_end`](Self::process_end), and for an
-    /// abandoned timeout [`ABANDONED`] after it. `None` when the failure is
-    /// not a process that ended.
+    /// The message for a process failure whose driver raised no diagnostic. It
+    /// is [`process_end`](Self::process_end), followed by [`ABANDONED`] when
+    /// the run timed out and was abandoned. `None` when the failure is not a
+    /// process that ended.
     pub fn process_end_message(&self) -> Option<String> {
         let end = self.process_end()?;
         Some(match &self.timed_out {
@@ -524,19 +534,18 @@ impl FailureRecord {
     }
 
     /// The message says only how the process ended
-    /// ([`message_is_end`](Self::message_is_end)), or nothing: a renderer
-    /// whose header says the status leaves it out. A driver's own diagnostic
-    /// beside an exit (`go vet found 2 issues`, a cdylib's `--- FAIL`
-    /// lines) is not, and is shown. Read from the typed flag, never by
-    /// comparing the message with the status's words.
+    /// ([`message_is_end`](Self::message_is_end)), or is empty. A renderer
+    /// whose header says the status leaves such a message out. False for a
+    /// driver's own diagnostic about a process that exited (`go vet found 2
+    /// issues`, `--- FAIL` lines), which is shown. This reads the typed flag
+    /// and never compares the message with the text of the status.
     pub fn message_is_status(&self) -> bool {
         self.message_is_end || self.diagnostic.message.is_empty()
     }
 
-    /// The message a renderer whose header says how the process ended
-    /// shows under it: [`message_without_end`](Self::message_without_end)
-    /// when the engine said the end beside other words, else the whole
-    /// message. Nothing is cut from the message's text.
+    /// The message to show under a header that says how the process ended. It
+    /// is [`message_without_end`](Self::message_without_end) when that is set,
+    /// else the whole message. This cuts nothing from the message's text.
     pub fn message_beside_status(&self) -> &str {
         self.message_without_end
             .as_deref()
@@ -549,7 +558,7 @@ impl FailureRecord {
 pub const ABANDONED: &str = "abandoned: the run did not stop once cancelled and heph stopped \
                              waiting for it, so its process may still be running";
 
-/// The name of a signal a process commonly dies of.
+/// The name of a signal that commonly kills a process.
 pub fn signal_name(sig: i32) -> Option<&'static str> {
     Some(match sig {
         libc::SIGHUP => "SIGHUP",
@@ -608,12 +617,12 @@ impl FailedIn {
         })
     }
 
-    /// Decoded as [`lenient_stage`](crate::diagnostic) decodes a stage: an
-    /// unknown name (a newer host's) is [`AfterRun`](Self::AfterRun), which
-    /// keeps the failure's box and its log row. Never [`Exec`](Self::Exec):
-    /// under a streamed run that hides the box
-    /// ([`FailureRecord::told_streamed`]), and nothing would say the failure.
-    /// Only a value that is not a string fails the decode.
+    /// Decodes an unknown name, from a newer heph, as
+    /// [`AfterRun`](Self::AfterRun), which keeps the failure's box and its log
+    /// row. It must not be [`Exec`](Self::Exec): in a streamed run that hides
+    /// the box ([`FailureRecord::told_streamed`]), and nothing would show the
+    /// failure. Only a value that is not a string fails to decode.
+    /// `lenient_stage` in [`crate::diagnostic`] does the same for a stage.
     fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let name = <std::borrow::Cow<'de, str>>::deserialize(d)?;
         Ok(Self::from_name(&name).unwrap_or(Self::AfterRun))
@@ -635,26 +644,27 @@ pub struct ExitData {
     pub status: String,
 }
 
-/// Where a failed run's log is: a reference, never the text (D7b).
+/// Where a failed run's log is. It is a reference and does not hold the text.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogRef {
     /// The failure slot's `log.txt`; `None` when no copy is kept on disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// The slot fill this record's log belongs to, so a reader can tell the
-    /// log was since replaced by a newer failed run. Never hashed.
+    /// The ID of the run that wrote this log to the slot. With it, a reader can
+    /// tell that a newer failed run has replaced the log. Never hashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_id: Option<String>,
     /// How many lines the log has; 0 when not counted.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub lines: u64,
-    /// The scrubbed tail, for a target whose log may not be kept on disk (its
-    /// outputs are credential material): within [`RECORD_CAP`], the end kept.
+    /// The end of the log, scrubbed and within [`RECORD_CAP`], for a target
+    /// whose log may not be kept on disk because its outputs are credential
+    /// material.
     ///
-    /// In-process only, never serialized (E2): a record rides `ResultEnd`
-    /// and `FileFailed` into `events.ndjson`, the session store and hook
-    /// plugins, and a material run's tail must reach none of them. Nothing
-    /// on disk needs it: a material run's claim writes no `diagnostic.json`.
+    /// It stays in this process and is never serialized. `ResultEnd` and
+    /// `FileFailed` carry a record into `events.ndjson`, the session store and
+    /// hook plugins, and none of them may get the log of such a run. Nothing
+    /// on disk needs it, because such a run writes no `diagnostic.json`.
     #[serde(skip)]
     pub memory_tail: Option<String>,
 }
@@ -663,16 +673,16 @@ fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
-/// A `--frozen` check's diff: generated output (new) against the tree (old),
-/// one [`DiffLine`] per line, each carrying what it is. Its text, line by
-/// line, is a unified diff, one per differing file; a renderer styles a line
-/// by its [`DiffOp`], never by its text.
+/// The diff of a `--frozen` check: generated output (new) against the tree
+/// (old), one [`DiffLine`] per line. The text of the lines is a unified diff,
+/// one per file that differs. A renderer styles a line by its [`DiffOp`], never
+/// by its text.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrozenDiff {
     /// The lines, in order.
     pub lines: Vec<DiffLine>,
-    /// Lines after the last were cut to keep the record within its cap
-    /// ([`bounded`](Self::bounded)).
+    /// Lines after the last one here were cut, to keep the record within its
+    /// cap ([`bounded`](Self::bounded)).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 }
@@ -730,8 +740,8 @@ impl FrozenDiff {
     /// The diff within a snippet's caps, as
     /// [`bound_snippet`](crate::diagnostic::bound_snippet) keeps one: at most
     /// [`SNIPPET_LINES_CAP`](crate::diagnostic::SNIPPET_LINES_CAP) lines,
-    /// each cut by [`bound_line`](crate::diagnostic::bound_line). `cut` set
-    /// when anything was cut.
+    /// each cut by [`bound_line`](crate::diagnostic::bound_line). Sets `cut`
+    /// when it cuts anything.
     #[must_use]
     pub fn bounded(self, cut: &mut bool) -> Self {
         let mut truncated = self.truncated;
@@ -782,8 +792,9 @@ mod tests {
         Hint, HintKind, SNIPPET_LINE_CAP, SNIPPET_LINES_CAP, SourceLoc, Stage,
     };
 
-    /// A frozen diff within a snippet's caps keeps each line's op: the
-    /// first lines kept, a long one cut by chars, the rest counted as cut.
+    /// Cutting a frozen diff to the caps of a snippet keeps the first lines,
+    /// each with its op. A long line is cut by chars, and the diff is marked
+    /// as truncated.
     #[test]
     fn frozen_diff_bounded_keeps_ops() {
         let long = format!("+{}", "x".repeat(SNIPPET_LINE_CAP + 5));
@@ -805,9 +816,9 @@ mod tests {
         assert!(kept.to_string().ends_with("-8\n…\n"), "{kept}");
     }
 
-    /// A sparse record (stage and message only) decodes, every absent fact
-    /// at its default, and a full one survives a round trip unchanged. Absent
-    /// facts are left off the wire.
+    /// A record with only a stage and a message decodes, with every absent
+    /// fact at its default. A full one survives a round trip unchanged. An
+    /// absent fact is not serialized.
     #[test]
     fn failure_record_serde_roundtrip_sparse() {
         let sparse: FailureRecord =
@@ -887,9 +898,9 @@ mod tests {
         assert_eq!(back, full);
     }
 
-    /// R6-7/R6-9: whether the message is the status, and what is shown
-    /// beside the status, are read from the typed fields the engine set,
-    /// never by comparing the message with the status's words.
+    /// Whether the message is the status, and what is shown beside the
+    /// status, come from the typed fields that the engine set. The message is
+    /// never compared with the text of the status.
     #[test]
     fn message_beside_status_reads_typed_fields() {
         let mut rec = FailureRecord::new(Diagnostic::new(Stage::Run, "exit status 1"));
@@ -898,7 +909,8 @@ mod tests {
             signal: None,
             status: "exit status: 1".into(),
         });
-        // Words that read as the status, with no flag: a driver's own.
+        // The text equals the status, but the flag is not set, so it is a
+        // driver's own message.
         assert!(!rec.message_is_status());
         assert_eq!(rec.message_beside_status(), "exit status 1");
         rec.message_is_end = true;
@@ -914,11 +926,10 @@ mod tests {
         assert!(FailureRecord::new(Diagnostic::new(Stage::Run, "")).message_is_status());
     }
 
-    /// U43: a streamed exec failure is told in its line, box left out,
-    /// whatever came after the exit. What its line could not say (the
-    /// fixes, a failure_out kept or not, a kept sandbox) is told in lines
-    /// of its own; with
-    /// nothing such, the line is all.
+    /// A streamed process failure gets its one line and no box, whatever came
+    /// after the exit. What that line could not say (the fixes, a
+    /// `failure_out` kept or not, a kept sandbox) gets separate lines. When
+    /// there is nothing of that kind, nothing more is printed.
     #[test]
     fn told_streamed_with_lines_for_what_came_after_the_exit() {
         use crate::events::{FixesData, LeftBehindData};
@@ -959,7 +970,7 @@ mod tests {
                 fixes: Some(written(vec!["a.go".into()])),
                 ..Default::default()
             },
-            // RUN-20, RUN-25: what it kept is said after the line too.
+            // What the run kept is also printed after the line.
             LeftBehindData {
                 outputs: Some("/h/failures/t/out".into()),
                 ..Default::default()
@@ -974,13 +985,14 @@ mod tests {
             assert!(rec.told_after_exit(), "{:?}", rec.left_behind);
             assert!(!rec.told_in_full(), "{:?}", rec.left_behind);
         }
-        // Not streamed: the box says it all, and no line is told.
+        // Not streamed: the box says everything, and there is no line.
         rec.streamed = false;
         assert!(!rec.told_streamed() && !rec.told_after_exit() && !rec.told_in_full());
     }
 
     /// The error text of what failed after the exit is text the record
-    /// prints, so [`RECORD_CAP`] counts it; written paths are not.
+    /// prints, so [`RECORD_CAP`] counts it. The paths of written files do not
+    /// count.
     #[test]
     fn text_len_counts_what_failed_after_the_exit() {
         use crate::events::{FixesData, LeftBehindData};
@@ -1008,13 +1020,11 @@ mod tests {
         assert_eq!(rec.text_len(), bare);
     }
 
-    /// U44: lines after the exit come from typed facts only, never from
-    /// the message's words. A streamed record whose message names what
-    /// failed after the exit, with no typed fact beside it (a driver that
-    /// wrote it into its error's text alone), is told in full by its line;
-    /// the text is only in the record's message, which `--json` and `heph
-    /// inspect failure` carry. A cdylib driver's facts cross typed since
-    /// ABI 0.22.0 (`RunFailure` fields 8 and 9).
+    /// The lines after the exit come only from typed facts, never from the text
+    /// of the message. A driver can put what failed after the exit only in the
+    /// text of its error, with no typed fact. For such a streamed record,
+    /// nothing is printed after its line, and the text is only in the message
+    /// that `--json` and `heph inspect failure` show.
     #[test]
     fn a_streamed_record_without_typed_facts_is_told_in_full() {
         let mut rec = FailureRecord::new(Diagnostic::new(
@@ -1028,10 +1038,10 @@ mod tests {
         assert!(!rec.told_after_exit());
     }
 
-    /// A newer host's `failed_in` decodes: an older CI-report plugin's event stream
-    /// must not end on it (compat F1). It reads as after the run, which
-    /// keeps the box and its log row: never `exec`, which under a streamed
-    /// run would hide the box (`told_streamed`). Absent is before the run.
+    /// A `failed_in` from a newer heph decodes. Without this, a session reader
+    /// would skip the whole event. It reads as after the run, which keeps the
+    /// box and its log row. As `exec`, it would hide the box of a streamed run
+    /// (`told_streamed`). When absent, it reads as before the run.
     #[test]
     fn failed_in_unknown_decodes_as_after_run() {
         let rec: FailureRecord = serde_json::from_str(
@@ -1060,9 +1070,8 @@ mod tests {
         assert!(bad.is_err(), "only a value that is not a string fails");
     }
 
-    /// The typed facts are additive: absent, a record decodes without them
-    /// and encodes without the keys; a newer host's boundary name decodes as
-    /// it is.
+    /// A record without the typed facts decodes, and encodes without their
+    /// keys. The name of a boundary from a newer heph is kept as it is.
     #[test]
     fn boundary_and_missing_dep_are_optional() {
         let rec = FailureRecord::new(Diagnostic::new(crate::diagnostic::Stage::Link, "m"));
@@ -1082,10 +1091,11 @@ mod tests {
         );
     }
 
-    /// A credential-material run's in-memory tail never rides the wire: the
-    /// record on `ResultEnd`/`FileFailed` reaches `events.ndjson`, the
-    /// session store and hook plugins (E2, D7b). A wire copy that names one
-    /// decodes without it. In-process renderers read it off the record.
+    /// The log tail of a run whose outputs are credential material is never
+    /// serialized, because the record in `ResultEnd` and `FileFailed` reaches
+    /// `events.ndjson`, the session store and hook plugins. A serialized
+    /// record that has a tail decodes without it. Only renderers in this
+    /// process read it.
     #[test]
     fn memory_tail_never_serialized() {
         let rec = FailureRecord {
@@ -1104,10 +1114,9 @@ mod tests {
         assert_eq!(back.lines, 1);
     }
 
-    /// A newer peer's hint kind is `Other`. A location that climbs out of the
-    /// workspace is refused at decode, as at the plugin seam, but only the
-    /// location goes: the diagnostic around it is kept. So does one of the
-    /// wrong shape.
+    /// A hint kind from a newer heph decodes as `Other`. A location outside the
+    /// workspace, or one of the wrong shape, is dropped, and the diagnostic
+    /// around it is kept.
     #[test]
     fn decode_is_lenient_on_hint_kind_and_strict_on_location() {
         let d: Diagnostic = serde_json::from_str(
@@ -1143,9 +1152,9 @@ mod tests {
         );
     }
 
-    /// A stage this heph does not know (a newer heph's slot, a newer
-    /// plugin's record) decodes as `run`, the rest of the record intact; a
-    /// stage that is not a string still fails.
+    /// A stage that this heph does not know, for example in the slot of a newer
+    /// heph, decodes as `run`. The rest of the record stays the same. A stage
+    /// that is not a string still fails.
     #[test]
     fn unknown_stage_decodes() {
         let rec: FailureRecord = serde_json::from_str(
@@ -1161,10 +1170,9 @@ mod tests {
         );
     }
 
-    /// How a process ended, in the one wording every renderer shares: a
-    /// timeout wins over the exit it caused, a signal is named when it is a
-    /// common one, a status known only as text is said as the driver spelled
-    /// it, and a failure with no process says nothing.
+    /// A timeout wins over the exit that it caused. A common signal is named. A
+    /// status known only as text is shown as the driver wrote it. A failure
+    /// with no process has no end.
     #[test]
     fn process_end_words_each_way_a_process_ends() {
         let exit = |code, signal, status: &str| {

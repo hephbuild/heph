@@ -1,18 +1,16 @@
-//! What the host lets this process use: the memory capacity the engine's
-//! `memory` pool defaults to.
+//! The CPUs and the memory that this process may use: the defaults of the
+//! engine's `cpu` and `memory` pools.
 //!
-//! One meaning on every platform — the memory this process may use — reached by
-//! two reads:
+//! The memory means the same on every platform, but it is read in two ways:
 //!
-//! - **Linux**: the tightest cgroup memory limit on this process's cgroup path
-//!   (v2 `memory.max`, v1 `memory.limit_in_bytes`), capped by physical memory;
-//!   physical memory when no limit is set. A container's limit is what an OOM
-//!   kill enforces, so it, not the host's RAM, is what fits.
-//! - **macOS**: physical memory (`sysctl hw.memsize`); there are no cgroups.
+//! - **Linux**: the lowest cgroup memory limit on this process's cgroup path
+//!   (v2 `memory.max`, v1 `memory.limit_in_bytes`), and at most the physical
+//!   memory. Without a limit, the physical memory. The host's RAM alone would be
+//!   too much in a container: the kernel kills a process above the limit.
+//! - **macOS**: the physical memory (`sysctl hw.memsize`). There are no cgroups.
 //!
-//! The cgroup half is a pure function over the text of `/proc/self/cgroup` and a
-//! filesystem root ([`cgroup_memory_limit`]), so it is tested from fixtures on
-//! every platform rather than only on a Linux box that happens to be limited.
+//! [`cgroup_memory_limit`] is a pure function of the text of `/proc/self/cgroup`
+//! and a filesystem root, so its tests run from fixtures on every platform.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -20,17 +18,17 @@ use std::sync::OnceLock;
 /// Where cgroup filesystems are mounted on Linux.
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
-/// The CPUs this process may use: the engine's default `parallelism`, and so
-/// the `cpu` pool's default capacity, and what `heph.core.resource("cpu")`
-/// reports. `available_parallelism` (cgroup- and affinity-aware on Linux),
-/// falling back to 1 when it cannot be read.
+/// The CPUs this process may use: `available_parallelism`, which on Linux
+/// respects cgroups and the CPU affinity, or 1 when it cannot be read. This is
+/// the engine's default `parallelism`, the default capacity of the `cpu` pool,
+/// and what `heph.core.resource("cpu")` reports.
 ///
-/// The host's number, never a run's: `-j` and `--resource cpu=` set the pool's
-/// capacity over it and leave this alone.
+/// It is always the host's number: `-j` and `--resource cpu=` change the capacity
+/// of the pool, not this value.
 ///
-/// Read once per process and cached, as [`crate::blocking`]'s limit is: on
-/// Linux the read is a `sched_getaffinity` plus cgroup files, and every
-/// discovery walk asks. A cgroup resized mid-process is not seen.
+/// It is read once per process, because every discovery walk calls this. On
+/// Linux, a read costs a `sched_getaffinity` and reads of cgroup files. A cgroup
+/// that is resized while the process runs has no effect.
 pub fn host_cpus() -> usize {
     static CACHED: OnceLock<usize> = OnceLock::new();
     *CACHED.get_or_init(|| {
@@ -43,10 +41,9 @@ pub fn host_cpus() -> usize {
 /// The memory this process may use, in bytes: the `memory` pool's default
 /// capacity. Read once per process and cached.
 ///
-/// 0 only when neither a cgroup limit nor physical memory could be read, which
-/// the pool treats as **unbounded** (every memory request is granted at once)
-/// unless the run gives `memory` an explicit capacity — rather than inventing
-/// a number.
+/// It is 0 only when neither a cgroup limit nor the physical memory could be
+/// read. The pool is then **unbounded** (every memory request is granted at
+/// once), unless the run gives `memory` an explicit capacity.
 pub fn host_memory_bytes() -> u64 {
     static CACHED: OnceLock<u64> = OnceLock::new();
     *CACHED.get_or_init(read_host_memory_bytes)
@@ -75,8 +72,8 @@ fn linux_cgroup_limit() -> Option<u64> {
     None
 }
 
-/// Combine the two reads: the cgroup limit caps physical memory; either alone
-/// is the answer when the other is unknown; 0 when both are.
+/// The lower of the physical memory and the cgroup limit. If one is unknown, the
+/// other. 0 if both are unknown.
 pub fn memory_capacity(physical: Option<u64>, cgroup_limit: Option<u64>) -> u64 {
     match (physical, cgroup_limit) {
         (Some(p), Some(c)) => p.min(c),
@@ -85,24 +82,24 @@ pub fn memory_capacity(physical: Option<u64>, cgroup_limit: Option<u64>) -> u64 
     }
 }
 
-/// The tightest memory limit set on the cgroup path described by
-/// `proc_self_cgroup` (the text of `/proc/self/cgroup`), with cgroup
-/// filesystems mounted under `root` (`/sys/fs/cgroup` on a real host).
+/// The lowest memory limit on the cgroup path in `proc_self_cgroup` (the text of
+/// `/proc/self/cgroup`). `root` is where the cgroup filesystems are mounted
+/// (`/sys/fs/cgroup` on a real host).
 ///
-/// Every directory from the process's cgroup up to the hierarchy's root is
-/// read, because a limit on an ancestor binds its descendants, and because
-/// inside a container without a cgroup namespace the path names the host's
-/// hierarchy while `root` is the container's own cgroup — the walk then
-/// reaches the container's limit at the top.
+/// It reads every directory from the process's cgroup up to the top of the
+/// hierarchy, because a limit on an ancestor applies to its descendants. In a
+/// container without a cgroup namespace, the path is a path on the host, but
+/// `root` is the container's own cgroup. The container's limit is then at the
+/// top.
 ///
-/// - v2 (`0::<path>`): `<root>/<path>/memory.max`; `max` means unset.
+/// - v2 (`0::<path>`): `<root>/<path>/memory.max`. `max` means no limit.
 /// - v1 (`<n>:<controllers incl. memory>:<path>`):
-///   `<root>/<controllers>/<path>/memory.limit_in_bytes`. v1 has no "unset"
-///   spelling: an unlimited cgroup reports a huge sentinel, which the caller's
-///   `min` with physical memory discards.
+///   `<root>/<controllers>/<path>/memory.limit_in_bytes`. v1 has no word for "no
+///   limit": it reports a very large number, and the caller then uses the
+///   physical memory because that is lower.
 ///
-/// Unreadable files, unparsable values, a `0` limit and malformed lines are
-/// skipped: a garbage read means "no limit known", never a capacity of 0.
+/// It skips unreadable files, values it cannot parse, a `0` limit and malformed
+/// lines. They mean that no limit is known, never a capacity of 0.
 pub fn cgroup_memory_limit(proc_self_cgroup: &str, root: &Path) -> Option<u64> {
     let mut tightest: Option<u64> = None;
     for line in proc_self_cgroup.lines() {
@@ -132,7 +129,7 @@ pub fn cgroup_memory_limit(proc_self_cgroup: &str, root: &Path) -> Option<u64> {
 }
 
 /// `base/<path>` and each of its ancestors up to `base`, deepest first. `None`
-/// for a path that is not absolute or that tries to climb (`..`).
+/// for a path that is not absolute or that contains `..`.
 fn cgroup_dirs(base: &Path, path: &str) -> Option<Vec<PathBuf>> {
     let rel = path.strip_prefix('/')?;
     let mut dir = base.to_path_buf();
@@ -157,7 +154,7 @@ fn read_limit(file: &Path) -> Option<u64> {
     value.parse::<u64>().ok().filter(|n| *n > 0)
 }
 
-/// Physical memory in bytes, `None` when the host will not say.
+/// Physical memory in bytes, `None` when the host does not report it.
 #[cfg(target_os = "linux")]
 pub fn physical_memory_bytes() -> Option<u64> {
     // SAFETY: `sysconf` reads a system constant; no pointers are involved.
@@ -169,7 +166,7 @@ pub fn physical_memory_bytes() -> Option<u64> {
     pages.checked_mul(page_size).filter(|n| *n > 0)
 }
 
-/// Physical memory in bytes, `None` when the host will not say.
+/// Physical memory in bytes, `None` when the host does not report it.
 #[cfg(target_os = "macos")]
 pub fn physical_memory_bytes() -> Option<u64> {
     let mut value: u64 = 0;
@@ -243,7 +240,7 @@ mod tests {
         let limit = cgroup_memory_limit(text, dir.path());
         assert_eq!(memory_capacity(Some(16 * GIB), limit), 16 * GIB);
 
-        // And a real v1 limit is honoured.
+        // A real v1 limit is used.
         write(
             dir.path(),
             "memory/ctr/abc/memory.limit_in_bytes",
@@ -278,16 +275,16 @@ mod tests {
     #[test]
     fn nested_cgroup_path_is_resolved() {
         let dir = tempfile::tempdir().unwrap();
-        // The leaf's own limit is read from the nested path...
+        // The limit of the process's own cgroup is read from the nested path.
         write(dir.path(), "a/b/c/memory.max", &format!("{}\n", 4 * GIB));
         write(dir.path(), "a/b/memory.max", "max\n");
         let text = "0::/a/b/c\n";
         assert_eq!(cgroup_memory_limit(text, dir.path()), Some(4 * GIB));
-        // ...and a tighter ancestor binds it.
+        // A lower limit on an ancestor replaces it.
         write(dir.path(), "a/memory.max", &format!("{}\n", GIB));
         assert_eq!(cgroup_memory_limit(text, dir.path()), Some(GIB));
-        // A path the mount does not have (a container without a cgroup
-        // namespace) still reaches the limit at the mount's top.
+        // In a container without a cgroup namespace, the mount does not have
+        // the path. The limit at the top of the mount is still found.
         write(dir.path(), "memory.max", &format!("{}\n", 512 << 20));
         assert_eq!(
             cgroup_memory_limit("0::/host/scope/deep\n", dir.path()),

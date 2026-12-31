@@ -1,15 +1,16 @@
-//! Resource pools as a person writes them: the one definition of a pool's
-//! [`Unit`] (how an amount is parsed, stored and shown) and of a pool's
-//! [`Capacity`], behind `.hephconfig`'s `resources:`, `--resource name=n`,
-//! `-j`, `HEPH_RESOURCE_<NAME>` and a target's `resources = {…}`, so `50%`,
-//! `0.5` or `24G` cannot mean two things depending on which surface it was
-//! typed into. Also the one check of a pool name's syntax
-//! (`hplugin::provider::PoolName` delegates here).
+//! Resource pools as a person writes them: the [`Unit`] of a pool (how an amount
+//! is parsed, stored and shown) and its [`Capacity`].
 //!
-//! Pools are generic: `cpu`, `memory` and `sandbox` are pools like any other,
-//! except that they exist without being declared, have a fixed unit (`cpu`,
-//! `bytes`, `count`) and a default (the parallelism, the host's memory, four
-//! sandboxes per CPU) that a percentage is taken of.
+//! Every place that takes an amount uses this module: `.hephconfig`'s
+//! `resources:`, `--resource name=n`, `-j`, `HEPH_RESOURCE_<NAME>` and a target's
+//! `resources = {…}`. So `50%`, `0.5` or `24G` means the same in all of them. The
+//! check of a pool name's syntax is here too (`hplugin::provider::PoolName` calls
+//! it).
+//!
+//! `cpu`, `memory` and `sandbox` are pools like any other, with three
+//! differences. They exist without a declaration. They have a fixed unit (`cpu`,
+//! `bytes`, `count`). They have a default (the parallelism, the host's memory,
+//! four sandboxes per CPU), and a percentage is a part of that default.
 
 /// Micro-CPUs in one CPU: how the `cpu` unit stores an amount.
 pub const MICROS_PER_CPU: u64 = 1_000_000;
@@ -18,13 +19,13 @@ pub const MICROS_PER_CPU: u64 = 1_000_000;
 pub const CPU: &str = "cpu";
 /// The memory pool's name.
 pub const MEMORY: &str = "memory";
-/// The sandbox pool's name: build sandboxes on disk, live or awaiting
-/// removal. The engine's own: every managed run takes one, and no target
-/// declares or reads it.
+/// The sandbox pool's name. It counts the build sandboxes on disk, both those in
+/// use and those that wait for removal. Only the engine uses this pool: every
+/// managed run takes one sandbox, and no target declares or reads it.
 pub const SANDBOX: &str = "sandbox";
 
-/// Every builtin pool: the names [`Unit::of_builtin`] gives a unit, in the
-/// order a person reads them. A test holds the two together.
+/// Every builtin pool, in the order that heph shows them. These are the names
+/// that [`Unit::of_builtin`] gives a unit, and a test checks that.
 pub const BUILTIN_POOLS: [&str; 3] = [CPU, MEMORY, SANDBOX];
 
 /// The longest a pool name may be.
@@ -42,8 +43,8 @@ pub fn is_pool_name(s: &str) -> bool {
 /// as a `u64` in the unit's base: a count, micro-CPUs, bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Unit {
-    /// A whole number (`2`). What a pool written without a unit has, unless
-    /// it is a builtin.
+    /// A whole number (`2`). The unit of a pool that is written without one,
+    /// unless it is a builtin.
     Count,
     /// CPUs as a decimal in steps of 0.000001 (`0.5`, `2`), stored in
     /// micro-CPUs. The builtin `cpu` pool's unit.
@@ -66,7 +67,7 @@ impl Unit {
         }
     }
 
-    /// The unit named `s`, `None` when there is none.
+    /// The unit named `s`, or `None` if no unit has that name.
     pub fn from_name(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|u| u.name() == s)
     }
@@ -82,8 +83,8 @@ impl Unit {
         }
     }
 
-    /// The unit of a pool written without one: a builtin's own, else
-    /// [`Count`](Self::Count).
+    /// The unit of a pool that is written without one: the fixed unit of a
+    /// builtin, otherwise [`Count`](Self::Count).
     pub fn default_for(pool: &str) -> Self {
         Self::of_builtin(pool).unwrap_or(Self::Count)
     }
@@ -95,8 +96,8 @@ impl Unit {
     ///   nearest 0.000001. A non-zero amount below that step is refused.
     /// - `bytes`: a memory size ([`parse_memory_size`](crate::units::parse_memory_size)).
     ///
-    /// No sign, no whitespace, no exponent. Errors describe the value, not
-    /// where it came from; the caller names the pool and the surface.
+    /// A sign, whitespace or an exponent is refused. Errors describe only the
+    /// value. The caller adds the pool and the place where it was written.
     pub fn parse(self, s: &str) -> anyhow::Result<u64> {
         match self {
             Self::Count => whole(s).ok_or_else(|| {
@@ -117,9 +118,9 @@ impl Unit {
         }
     }
 
-    /// An amount written back in this unit exactly, so that
-    /// [`parse`](Self::parse) returns it: `cpu` as a decimal (`0.00001`),
-    /// the others as the integer. For a value that crosses a boundary as text.
+    /// The exact text of an amount, which [`parse`](Self::parse) reads back to
+    /// the same amount: `cpu` as a decimal (`0.00001`), the others as the
+    /// integer. Use it to send a value to another component as text.
     pub fn canonical(self, amount: u64) -> String {
         match self {
             Self::Cpu => {
@@ -176,19 +177,19 @@ fn parse_cpu(s: &str) -> anyhow::Result<u64> {
     Ok(micros)
 }
 
-/// A pool's capacity as written, before the engine's default is known.
+/// The capacity of a pool as written, before the engine's default is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capacity {
-    /// An amount in the pool's unit's base (a count, micro-CPUs, bytes). `0`
-    /// means "the pool exists; the run sets its capacity" (config only).
+    /// An amount in the base of the pool's unit (a count, micro-CPUs, bytes). `0`
+    /// is for a config file only: the pool exists, and the run sets its capacity.
     Amount(u64),
-    /// A percentage (> 0) of the engine's default capacity; `cpu`, `memory`
-    /// and `sandbox` only, the pools that have one.
+    /// A percentage (> 0) of the engine's default capacity. Only `cpu`, `memory`
+    /// and `sandbox` have a default.
     Percent(u64),
 }
 
-/// Whether 0 is an accepted capacity: a config file may declare a pool the
-/// run sets (`gpu: 0`), a per-run override must give it a number.
+/// Whether 0 is an accepted capacity. A config file may write `gpu: 0` for a pool
+/// that the run sets. An override for one run must give a real number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Zero {
     Allowed,
@@ -199,8 +200,8 @@ impl Capacity {
     /// Parse `s` as the capacity of `pool`, whose unit is `unit`.
     ///
     /// - `N%`: ASCII digits then one `%`, N ≥ 1, only for a pool with a
-    ///   default (`cpu`, `memory`, `sandbox`). Over 100 is an overcommit by
-    ///   choice.
+    ///   default (`cpu`, `memory`, `sandbox`). More than 100 is allowed, for a
+    ///   user who wants to overcommit.
     /// - anything else: an amount in `unit` ([`Unit::parse`]).
     pub fn parse(pool: &str, unit: Unit, s: &str, zero: Zero) -> anyhow::Result<Self> {
         if let Some(digits) = s.strip_suffix('%') {
@@ -223,11 +224,12 @@ impl Capacity {
         Ok(Self::Amount(amount))
     }
 
-    /// The capacity in the unit's base, given the engine's default for the
-    /// pool (only read for a percentage). `cpu` rounds to the nearest
-    /// micro-CPU and is at least 1; `count` (only `sandbox` has a default)
-    /// floors but is at least 1, so a small percentage never empties the
-    /// pool; `bytes` floors. Saturates at `u64::MAX`.
+    /// The capacity in the unit's base. `default` is the engine's default for the
+    /// pool, and only a percentage reads it.
+    ///
+    /// `cpu` rounds to the nearest micro-CPU and `count` rounds down. Both are at
+    /// least 1, so a small percentage never makes an empty pool. `bytes` rounds
+    /// down. The result is at most `u64::MAX`.
     pub fn resolve(self, unit: Unit, default: impl FnOnce() -> u64) -> u64 {
         match self {
             Self::Amount(n) => n,
@@ -244,20 +246,20 @@ impl Capacity {
     }
 }
 
-/// One pool as the config (with the run's overrides) declares it.
+/// One pool as the config declares it, with the overrides of the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolSpec {
     pub unit: Unit,
-    /// `None`: no value was written. A custom pool is then **unbounded**
-    /// (every request is granted at once); a builtin keeps its host default.
+    /// `None`: no value was written. A custom pool is then **unbounded** (every
+    /// request is granted at once), and a builtin keeps its default.
     pub capacity: Option<Capacity>,
 }
 
 impl PoolSpec {
     /// The pool `pool` as written: an optional unit and an optional value.
-    /// A missing unit is the pool's [default](Unit::default_for); a builtin's
-    /// unit cannot be changed. Errors describe the value; the caller names
-    /// where it was written.
+    /// Without a unit, the pool has its [default](Unit::default_for) unit. The
+    /// unit of a builtin cannot be changed. Errors describe only the value, and
+    /// the caller adds the place where it was written.
     pub fn from_written(
         pool: &str,
         unit: Option<Unit>,
@@ -283,7 +285,7 @@ impl PoolSpec {
     }
 }
 
-/// `s` as a whole number when it is only ASCII digits.
+/// `s` as a whole number, if it has only ASCII digits.
 fn whole(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -295,9 +297,9 @@ fn whole(s: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
-    /// `BUILTIN_POOLS` and `Unit::of_builtin` name the same pools, so a list
-    /// built from one (the `.hephconfig` schema's) cannot miss a pool the
-    /// other knows.
+    /// `BUILTIN_POOLS` and `Unit::of_builtin` name the same pools. Otherwise a
+    /// list made from the first (as in the `.hephconfig` schema) could miss a
+    /// builtin pool.
     #[test]
     fn builtin_pools_are_the_pools_with_a_builtin_unit() {
         for name in BUILTIN_POOLS {
@@ -405,7 +407,7 @@ mod tests {
         ] {
             assert!(Unit::Cpu.parse(bad).is_err(), "{bad:?}");
         }
-        // Rendered in whole CPUs rounded up, at least 1 above 0.
+        // Shown in whole CPUs, rounded up: an amount above 0 is at least 1.
         for (amount, shown) in [
             (0, "0"),
             (1, "1"),
@@ -466,7 +468,7 @@ mod tests {
             Capacity::parse("slots", Unit::Cpu, "0.5", Zero::Refused).unwrap(),
             Amount(500_000)
         );
-        // cpu rounds to nearest, at least one micro; bytes floors.
+        // cpu rounds to the nearest micro-CPU, at least 1. bytes rounds down.
         assert_eq!(Percent(50).resolve(Unit::Cpu, || 3), 2);
         assert_eq!(Percent(1).resolve(Unit::Cpu, || 1), 1);
         assert_eq!(Percent(75).resolve(Unit::Bytes, || 3), 2);
@@ -474,7 +476,7 @@ mod tests {
             Percent(u64::MAX).resolve(Unit::Bytes, || u64::MAX),
             u64::MAX
         );
-        // count floors, but a percentage never empties the pool.
+        // count rounds down, but a percentage never makes an empty pool.
         assert_eq!(Percent(10).resolve(Unit::Count, || 4), 1);
         assert_eq!(Percent(75).resolve(Unit::Count, || 3), 2);
         assert_eq!(
@@ -484,9 +486,8 @@ mod tests {
         );
     }
 
-    /// `sandbox` follows the same 0 rule as every pool: the config may say
-    /// "the run sets it", a run (`Zero::Refused`) may not set 0, and the
-    /// refusal is the generic one, word for word.
+    /// `sandbox` has the same rule for 0 as every pool. A config may write 0, but
+    /// a run (`Zero::Refused`) may not, and the error text is the same.
     #[test]
     fn sandbox_takes_zero_like_any_pool() {
         for pool in ["sandbox", "gpu"] {
@@ -534,7 +535,8 @@ mod tests {
         );
         assert!(PoolSpec::from_written("cpu", Some(Unit::Count), Some("2")).is_err());
         assert!(PoolSpec::from_written("memory", Some(Unit::Cpu), None).is_err());
-        // A user pool that predates the engine's `sandbox` is told to rename.
+        // An older config can have its own pool named `sandbox`. The error tells
+        // the user to rename it.
         let err = PoolSpec::from_written("sandbox", Some(Unit::Bytes), Some("1G"))
             .unwrap_err()
             .to_string();

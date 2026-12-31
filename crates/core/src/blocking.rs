@@ -2,69 +2,40 @@
 //! run on a tokio runtime worker (tar/copy into the cache, gzip, borsh, sqlite
 //! spool reads, Starlark evaluation, package walks).
 //!
-//! Running that work inline on a worker parks the worker with the runtime
-//! unaware — it neither hands the worker's queue off nor spawns a replacement,
-//! so enough concurrent jobs stop the reactor and the timer wheel and the
-//! build looks hung while nothing is deadlocked (the failure #180 fixed).
+//! A job that runs inline on a worker blocks that worker, and the runtime does
+//! not know: it neither moves the worker's queue nor starts another worker.
+//! Enough such jobs stop the reactor and the timers. The build then looks hung,
+//! although nothing is deadlocked: https://github.com/hephbuild/heph/pull/180
+//!
 //! [`run`] moves the job to tokio's blocking pool and awaits its
-//! `JoinHandle`, bounded by a semaphore.
-//!
-//! ## History
-//!
-//! This module used to be a hand-rolled fixed pool of OS threads with a
-//! `crossbeam_channel` queue, plus a process-wide waker registry re-woken by a
-//! 250ms ticker thread ("the backstop"). Both existed because tokio's own
-//! path was unusable or distrusted:
-//!
-//! - **No runtime context.** A cdylib plugin's futures used to be polled by
-//!   host workers, where the plugin's statically-linked tokio saw no runtime
-//!   at all — `spawn_blocking` there panics, and the panic aborts crossing
-//!   the `extern "C"` seam. Since the spawn-at-the-seam change, every ABI
-//!   entry point's body runs as a task on the cdylib's own runtime and every
-//!   host callback body runs as a task on the host runtime, so every caller
-//!   of [`run`] is polled with a runtime context, on both sides of the seam.
-//! - **Distrusted wake-ups.** Tokio's cross-thread wake was believed to drop
-//!   wake-ups on macOS under load (`docs/RCA_MACOS_WAKER.md`), so the result
-//!   wait was insured by the ticker. A 2026-07-31 re-measurement could not
-//!   reproduce the loss across ~40M wakes on the pinned tokio, and the
-//!   `block_in_place` concurrency regression cited alongside it re-measured
-//!   at parity within noise (`docs/CONCURRENCY_MEASUREMENTS.md`). The
-//!   task-backed memoizer already trusts tokio's waker path for every build;
-//!   so does this module.
-//!
-//! The registry's release coupling — GC flushing registered wakers because a
-//! parked waker's `Arc` chain could pin a cache read guard — dissolved with
-//! it: a `JoinHandle` await parks its waker in the task's join slot for
-//! exactly the wait's lifetime, and an abandoned waiter is torn down by the
-//! task-backed memoizer's abort cascade, which drops the chain and everything
-//! it pins. See `Engine::run_trim_batch_with_delay` (`engine/gc.rs`) for the
-//! consumer-side argument.
+//! `JoinHandle`. A semaphore bounds how many jobs run at once.
 //!
 //! ## Contract
 //!
-//! - **[`run`] requires a tokio runtime context** (it calls `spawn_blocking`).
-//!   Every production caller has one post-seam; a sync caller that drives the
-//!   future itself must enter a handle first (the buildfile LSP does).
-//! - **Bounded.** Concurrency is capped at [`concurrency_limit`] (the old
-//!   pool's size, `2 * cores`), not tokio's own `8 * cores + 64` blocking
-//!   cap: an unbounded fan-out of gzip/Starlark jobs would thrash the CPU.
-//!   The permit is acquired in async land — so a waiter dropped while
-//!   queueing leaves cleanly, having spawned nothing — and then rides *into*
-//!   the job, so a job whose caller was dropped still counts against the
-//!   bound until it finishes. Right-sizing the bound against tokio's pool is
-//!   a later, measured change.
-//! - **Panics are transparent.** A panicking job resurfaces on the caller's
-//!   task, exactly as the old pool's `catch_unwind` + `resume_unwind` did
-//!   (tokio's task harness is the `catch_unwind` now).
-//! - **Dropping the future detaches the job.** A `spawn_blocking` job cannot
-//!   be aborted mid-run; dropping the `JoinHandle` lets it run to completion
-//!   with the answer discarded — the same run-to-completion semantics the old
-//!   pool had, and callers rely on it (a permit moved into a job is released
-//!   even when nobody is left to await the answer).
+//! - **[`run`] requires a tokio runtime context**, because it calls
+//!   `spawn_blocking`, which panics without one. Calls between heph and a
+//!   plugin library run as tasks on a runtime, on both sides. A synchronous
+//!   caller that drives the future itself must first enter a runtime handle, as
+//!   the buildfile LSP does.
+//! - **Bounded.** At most [`concurrency_limit`] jobs run at once. Tokio's own
+//!   limit on blocking threads (`8 * cores + 64`) is too high for this work:
+//!   that many gzip or Starlark jobs would overload the CPU. [`run`] acquires
+//!   the permit before it spawns, so a waiter dropped in the queue has spawned
+//!   nothing. The permit then moves into the job, so a job whose caller was
+//!   dropped still counts against the bound until it finishes.
+//! - **Panics reach the caller.** A panic in a job resumes on the caller's
+//!   task.
+//! - **Dropping the future detaches the job.** A running `spawn_blocking` job
+//!   cannot be aborted. It runs to its end and its answer is discarded.
+//!   Callers rely on this: a permit moved into a job is released even when
+//!   nobody awaits the answer.
+//! - **A dropped wait keeps nothing alive.** The waker is stored only in the
+//!   `JoinHandle`'s task, and only while the caller waits. When the memoizer
+//!   aborts an abandoned caller, everything that caller held is released.
 //!
-//! Jobs must be `'static`: a caller's future can be dropped (cancellation)
-//! while its job is still running, so the job cannot borrow from the caller's
-//! frame. Clone or `Arc` what it needs.
+//! Jobs must be `'static`. A cancelled caller's future can be dropped while its
+//! job still runs, so the job cannot borrow from the caller's frame. Clone or
+//! `Arc` what it needs.
 
 use std::cell::Cell;
 use std::sync::LazyLock;
@@ -73,25 +44,23 @@ use tokio::sync::Semaphore;
 /// Concurrency limit for [`run`] jobs.
 ///
 /// The work is a mix of filesystem I/O (tar/copy into the cache, `stat`,
-/// rmdir) and CPU (gzip, borsh, starlark evaluation), so it wants more slots
-/// than cores — an I/O-bound job should not hold a slot a CPU-bound one could
-/// use — but not so many that thousands of concurrent targets thrash the
-/// disk. Callers that need a *tighter* bound impose their own (e.g. the
-/// remote cache's `CODEC_SLOTS` caps concurrent gzip at the core count); this
-/// is the ceiling underneath them. The value is the old dedicated pool's
-/// thread count, preserved verbatim across the switch to `spawn_blocking`.
+/// rmdir) and CPU (gzip, borsh, Starlark evaluation). It needs more slots than
+/// cores, so that jobs waiting for I/O do not keep CPU-bound jobs out. Too many
+/// slots would let thousands of concurrent targets overload the disk. A caller
+/// that needs a tighter bound adds its own: the remote cache's `CODEC_SLOTS`
+/// limits concurrent gzip to the core count.
 ///
-/// Public so callers that park inside a job to wait on *another* job can
-/// assert their bound stays strictly below it (e.g. `pluginbuildfile`'s
-/// `PKG_EVAL_SLOTS`, whose `LoadRegistry` condvar wait is deadlock-free only
-/// while every claim holder can hold a slot of its own).
+/// Public for callers that block inside a job until *another* job finishes.
+/// They assert that their own bound is strictly below this one. For example,
+/// `pluginbuildfile`'s `LoadRegistry` waits on a condvar, and cannot deadlock
+/// only while every claim holder can get a slot of its own. `PKG_EVAL_SLOTS`
+/// guarantees that.
 pub fn concurrency_limit() -> usize {
-    /// Snapshotted once, not recomputed per call: [`SLOTS`] is sized from it
-    /// at first touch, and `pluginbuildfile`'s `PKG_EVAL_SLOTS` asserts
-    /// against it at its own first touch. Were `available_parallelism` ever to
-    /// change under us (a cgroup resize), a recomputing function would let the
-    /// reported limit, the asserted invariant, and the actual semaphore size
-    /// disagree.
+    /// Computed once. [`SLOTS`] takes its size from it, and
+    /// `pluginbuildfile`'s `PKG_EVAL_SLOTS` asserts against it, each at its own
+    /// first use. `available_parallelism` can change while heph runs (a cgroup
+    /// resize), and a value computed per call would then disagree with the size
+    /// of the semaphore.
     static LIMIT: LazyLock<usize> = LazyLock::new(|| {
         let cores = std::thread::available_parallelism()
             .map(|p| p.get())
@@ -101,10 +70,8 @@ pub fn concurrency_limit() -> usize {
     *LIMIT
 }
 
-/// The bound. A static per linkage unit, not per runtime: the host binary and
-/// each plugin cdylib statically link their own copy of this crate, each with
-/// its own runtime and its own limit — exactly as each used to have its own
-/// pool.
+/// The bound. The host binary and each plugin cdylib statically link their own
+/// copy of this crate, so each has its own runtime and its own limit.
 static SLOTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(concurrency_limit()));
 
 thread_local! {
@@ -114,17 +81,15 @@ thread_local! {
 
 /// True while the calling thread is running a [`run`] job.
 ///
-/// The witness for "this leaf was routed through [`run`]": tokio's blocking
-/// threads carry no distinguishing name (a runtime names all its threads
-/// alike), so tests that used to assert on the old pool's `heph-blocking-*`
-/// thread names record this instead. Deliberately scoped to [`run`] jobs — a
-/// bare `spawn_blocking` or `tokio::fs` op on the same pool reads `false`.
+/// Tests use it to prove that work went through [`run`]. The thread name cannot
+/// show that, because a runtime gives all its threads the same name. A bare
+/// `spawn_blocking` or a `tokio::fs` operation on the same pool reads `false`.
 pub fn in_blocking_job() -> bool {
     IN_JOB.with(Cell::get)
 }
 
-/// Marks the job's thread for [`in_blocking_job`], reset on drop so a
-/// panicking job cannot leave the flag set on a pool thread tokio will reuse.
+/// Marks the job's thread for [`in_blocking_job`]. Its drop resets the flag, so
+/// a panicking job cannot leave it set on a pool thread that tokio reuses.
 struct JobMarker;
 
 impl JobMarker {
@@ -150,17 +115,17 @@ thread_local! {
 /// [`with_default`] or [`set_default`]: a [`run`] job then logs to it.
 ///
 /// tracing tells a scoped default from the global one only in its `Debug`
-/// text, which nothing may depend on (U44), so the scoped defaults are
-/// counted where they are set. One set with tracing's own functions is not
-/// counted, and a job whose caller has only that one logs to the global
-/// dispatcher; `tests/root/scoped_dispatch_gate.rs` refuses them.
+/// text, and no code may depend on that text. So this module counts the scoped
+/// defaults where they are set. It does not count one set with tracing's own
+/// functions, and a job whose caller has only that one logs to the global
+/// dispatcher. `tests/root/scoped_dispatch_gate.rs` refuses such calls.
 pub fn has_scoped_default() -> bool {
     SCOPED.with(Cell::get) > 0
 }
 
-/// [`tracing::dispatcher::set_default`], counted for [`has_scoped_default`]:
-/// the scoped default stays set, and counted, until the guard drops. The
-/// guard is `!Send`, like the default it holds, which is the thread's.
+/// [`tracing::dispatcher::set_default`], counted for [`has_scoped_default`].
+/// The scoped default stays set, and counted, until the guard drops. The guard
+/// is `!Send`, because the default belongs to this thread.
 #[must_use = "the scoped default is unset when the guard drops"]
 pub fn set_default(dispatch: &tracing::Dispatch) -> ScopedDefault {
     let guard = tracing::dispatcher::set_default(dispatch);
@@ -171,15 +136,15 @@ pub fn set_default(dispatch: &tracing::Dispatch) -> ScopedDefault {
     }
 }
 
-/// [`tracing::dispatcher::with_default`], counted for
-/// [`has_scoped_default`] while `f` runs, a panic in it included.
+/// [`tracing::dispatcher::with_default`], counted for [`has_scoped_default`]
+/// while `f` runs. A panic in `f` also ends the count.
 pub fn with_default<T>(dispatch: &tracing::Dispatch, f: impl FnOnce() -> T) -> T {
     let _scoped = set_default(dispatch);
     f()
 }
 
-/// A scoped tracing default set by [`set_default`]: unset, and uncounted,
-/// on drop.
+/// A scoped tracing default set by [`set_default`]. Its drop unsets the default
+/// and removes it from the count.
 #[derive(Debug)]
 pub struct ScopedDefault {
     _guard: tracing::dispatcher::DefaultGuard,
@@ -196,39 +161,37 @@ impl Drop for ScopedDefault {
 /// Run `f` on tokio's blocking pool, bounded by [`concurrency_limit`], and
 /// await its result.
 ///
-/// Requires a tokio runtime context — see the module docs for the full
-/// contract, including panic transparency and drop-detaches semantics.
+/// Requires a tokio runtime context. The module docs have the full contract,
+/// with what a panic in `f` and a drop of this future do.
 pub async fn run<F, R>(f: F) -> R
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    // Queue in async land: a waiter dropped here (cancellation) leaves the
-    // semaphore's queue cleanly, having spawned nothing — and the closure,
-    // with whatever it owns (a caller's permit riding into the job), is
-    // dropped on the cancelling thread.
+    // Queue before the spawn: a waiter dropped here (cancellation) leaves the
+    // semaphore's queue and has spawned nothing. The closure, with everything
+    // it owns (such as a caller's permit), is dropped on the cancelling thread.
     let permit = SLOTS
         .acquire()
         .await
         .expect("heph blocking slots semaphore is never closed");
-    // A caller's scoped tracing default (a test's capture) rides along, so
-    // the job logs where its caller does: a pool thread has no scoped
-    // default of its own, and would otherwise never send it the job's
-    // events. A caller with none (production) logs to the global dispatcher,
-    // which the pool thread sees already, so its job runs unwrapped: a
-    // scoped default costs a process-wide counter bump per job and takes
-    // every other thread's tracing call off its fast path while it is set.
+    // The job takes its caller's scoped tracing default (a test's capture)
+    // with it, so that it logs where its caller does: a pool thread has no
+    // scoped default of its own. In production a caller has none. Its job
+    // runs unwrapped, because the pool thread already sees the global
+    // dispatcher. A scoped default is not free: it increments a process-wide
+    // counter for each job, and while it is set, every other thread's tracing
+    // calls are slower.
     let dispatch = has_scoped_default().then(|| tracing::dispatcher::get_default(Clone::clone));
     let handle = tokio::task::spawn_blocking(move || {
-        // The permit rides into the job: once spawned, the job occupies a
-        // slot until it *finishes*, even when the caller's future is dropped
-        // mid-run — the same occupancy the old pool's threads enforced. Kept
-        // in the caller's future instead, every detached job would run
-        // outside the bound.
+        // The job owns the permit, so it holds a slot until it *finishes*,
+        // even when the caller's future is dropped first. If the caller's
+        // future held the permit, every detached job would run outside the
+        // bound.
         let _permit = permit;
         let _marker = JobMarker::set();
-        // Counted on the pool thread too, so a `run` inside the job carries
-        // it again.
+        // Counted on the pool thread too, so a `run` inside the job passes it
+        // on again.
         match &dispatch {
             Some(dispatch) => with_default(dispatch, f),
             None => f(),
@@ -236,21 +199,18 @@ where
     });
     match handle.await {
         Ok(value) => value,
-        // Transparent panic propagation: resurface the job's panic on the
-        // caller's task rather than wrapping it in a `JoinError`.
+        // Resume the job's panic on the caller's task, not as a `JoinError`.
         Err(e) => match e.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
-            // Not a panic, and `run` never aborts the handle — so this is the
-            // runtime refusing the job outright, i.e. submitting to a runtime
-            // that is already gone (the LSP shape: an external thread holding
-            // an entered handle whose server runtime shut down). A job merely
-            // *queued* when a shutdown starts is not this case: tokio drains
-            // its blocking queue on the way down and runs it (measured, see
-            // `a_job_the_runtime_will_never_run_surfaces_as_a_panic`).
+            // Not a panic, and `run` never aborts the handle. So the runtime
+            // refused the job because it is already shut down. The LSP can
+            // cause this: one of its threads can hold an entered handle after
+            // the server runtime has shut down. A job that is only *queued*
+            // when a shutdown starts is not this case, because tokio runs its
+            // blocking queue to the end first.
             //
-            // Raised as a panic (via `resume_unwind`, the same shape a
-            // panicking job produces) rather than folded into the return type
-            // so `run` stays a drop-in for the synchronous call it replaced.
+            // It is raised as a panic, as for a job that panics, so that `run`
+            // returns `R` like a direct call of `f`.
             Err(e) => std::panic::resume_unwind(Box::new(format!("heph blocking job lost: {e}"))),
         },
     }
@@ -258,9 +218,9 @@ where
 
 /// Wakes the thread a [`block_on`] parked.
 ///
-/// The flag is this call's own. A thread's unpark token is not: an inner
-/// [`block_on`] on the same thread may take the one meant for an outer call,
-/// which then still sees its flag.
+/// Each call has its own flag, but a thread has only one unpark token. An inner
+/// [`block_on`] on the same thread may take the token meant for an outer call.
+/// The outer call then still sees its flag.
 struct Unpark {
     thread: std::thread::Thread,
     woken: std::sync::atomic::AtomicBool,
@@ -294,13 +254,12 @@ impl std::task::Wake for Unpark {
 
 /// Drive `fut` to its end on this thread, parking it between polls.
 ///
-/// For synchronous code that must wait on a future where it stands: under a
-/// lock it cannot give up, or behind a synchronous plugin entry point. The
-/// thread is held for as long as the future takes, so call it from a blocking
-/// thread. Unlike a runtime's own `block_on` it starts nothing and panics
-/// nowhere: it works with no runtime, inside one, and nested. The future
-/// sees whatever runtime this thread has entered, whose workers drive its
-/// timers and IO.
+/// For synchronous code that must wait on a future: under a lock it cannot
+/// release, or behind a synchronous plugin entry point. It holds the thread for
+/// as long as the future takes, so call it from a blocking thread. Unlike a
+/// runtime's own `block_on`, it does not panic inside a runtime. It also works
+/// nested and without a runtime. The future sees the runtime that this thread
+/// has entered, if any, and that runtime's workers drive its timers and I/O.
 pub fn block_on<F: Future>(fut: F) -> F::Output {
     let mut fut = std::pin::pin!(fut);
     let unpark = Unpark::here();
@@ -316,12 +275,12 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
-/// [`block_on`], but only until `deadline`: `None` when `fut` is still
-/// pending then, and it is dropped before this returns.
+/// [`block_on`], but only until `deadline`. When `fut` is still pending then,
+/// this drops it and returns `None`.
 ///
-/// The clock is this thread's own, so it needs no runtime. `fut` is polled
-/// at least once, and no poll is cut short: an answer counts however late
-/// the poll that gives it ends.
+/// It needs no runtime for the deadline. It polls `fut` at least once and
+/// interrupts no poll, so it returns an answer even when the poll that gives it
+/// ends after the deadline.
 pub fn block_on_until<F: Future>(fut: F, deadline: std::time::Instant) -> Option<F::Output> {
     let mut fut = std::pin::pin!(fut);
     let unpark = Unpark::here();
@@ -331,8 +290,8 @@ pub fn block_on_until<F: Future>(fut: F, deadline: std::time::Instant) -> Option
         if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
             return Some(out);
         }
-        // The deadline first: a future that wakes itself at every poll
-        // would never let it pass.
+        // Check the deadline before the wake: a future that wakes itself at
+        // every poll would otherwise run past it for ever.
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
@@ -354,18 +313,17 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    /// [`SLOTS`] is process-wide and cargo runs these tests concurrently in
-    /// one process, so a test that reasons about permit counts (holding them
-    /// all, or parking jobs on a gate for its whole body) must not overlap
-    /// another doing the same. Async-aware so holding it across `await` is
-    /// sound.
+    /// [`SLOTS`] is process-wide, and `cargo test` runs these tests at the same
+    /// time in one process. Two tests that depend on the number of free permits
+    /// must not overlap, so each holds this lock. It is an async mutex, so a
+    /// test can hold it across an `await`.
     static EXCLUSIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// Take every run slot, without ever parking in the semaphore's queue.
+    /// Take every run slot, without ever waiting in the semaphore's queue.
     ///
-    /// A fair semaphore serves waiters in order, so a parked bulk acquire
-    /// blocks every later acquire behind it — deadlocking against any job that
-    /// holds a permit and needs another. Callers hold `EXCLUSIVE`.
+    /// The semaphore serves waiters in order, so a queued acquire of all slots
+    /// blocks every later acquire. It would deadlock with any job that holds a
+    /// permit and needs another. Callers hold `EXCLUSIVE`.
     async fn drain_all_slots() -> tokio::sync::SemaphorePermit<'static> {
         let want = u32::try_from(concurrency_limit()).expect("limit fits u32");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -381,7 +339,7 @@ mod tests {
         }
     }
 
-    /// A gate jobs park on, so a test controls exactly when its jobs finish.
+    /// Jobs wait on this gate, so a test controls when its jobs finish.
     struct Gate {
         open: Mutex<bool>,
         cond: Condvar,
@@ -408,7 +366,7 @@ mod tests {
         }
     }
 
-    /// Woken from another thread, with no runtime anywhere.
+    /// There is no runtime here.
     #[test]
     fn block_on_parks_until_another_thread_wakes_it() {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -420,10 +378,9 @@ mod tests {
         sender.join().expect("sender");
     }
 
-    /// An answer that comes in time is returned, with no runtime anywhere;
-    /// so is one the first poll gives, past the deadline or not. A future
-    /// that never answers is dropped, also one that wakes itself at every
-    /// poll.
+    /// It returns an answer that comes in time, without a runtime. It also
+    /// returns an answer of the first poll, even after the deadline. It drops a
+    /// future that never answers, even one that wakes itself at every poll.
     #[test]
     fn block_on_until_gives_up_at_its_deadline() {
         let soon = || std::time::Instant::now() + Duration::from_millis(20);
@@ -452,7 +409,8 @@ mod tests {
     }
 
     /// The outer future is woken while the inner call is parked on the same
-    /// thread: the inner one may take the unpark, and the outer still wakes.
+    /// thread. The inner call may take the unpark token, and the outer call
+    /// must still wake.
     #[test]
     fn a_nested_block_on_does_not_take_the_outer_ones_wake() {
         let (outer_tx, mut outer_rx) = tokio::sync::oneshot::channel::<u32>();
@@ -476,8 +434,8 @@ mod tests {
         sender.join().expect("sender");
     }
 
-    /// Inside a runtime's own `block_on`, where tokio's would panic, with the
-    /// future's timer driven by the runtime's workers.
+    /// Tokio's own `block_on` would panic here. The runtime's workers drive the
+    /// future's timer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn block_on_works_inside_a_runtime() {
         let waited = block_on(async {
@@ -497,16 +455,14 @@ mod tests {
         assert!(marked, "a job must observe in_blocking_job()");
     }
 
-    /// The whole point: a job that blocks its thread outright must not stop
-    /// the runtime from making progress. The job is awaited from a task, so
-    /// it would run on the runtime's only worker if `run` ran it inline; it
-    /// then blocks until the ticker has ticked. Inline, the ticker could
-    /// never be polled and the job would give up at its deadline.
+    /// A job that blocks its thread must not stop the runtime. A task awaits the
+    /// job, and the job blocks until the ticker has ticked. If `run` ran the job
+    /// inline, it would hold the runtime's only worker. The ticker could then
+    /// never be polled, and the job would give up at its deadline.
     ///
-    /// The job waits for the tick rather than sleeping a fixed time and
-    /// checking afterwards: on a loaded CI runner a worker can go unscheduled
-    /// for longer than any short sleep, which failed this test with nothing
-    /// wrong (linux/amd64, run 39156333907).
+    /// The job waits for the tick instead of sleeping for a fixed time. On a
+    /// loaded CI runner, a worker can wait for a CPU longer than any short
+    /// sleep, and the test would then fail although nothing is wrong.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn blocking_work_does_not_stall_the_runtime() {
         let ticks = Arc::new(AtomicUsize::new(0));
@@ -535,9 +491,6 @@ mod tests {
         ticker.await.expect("ticker");
     }
 
-    /// A panicking job resurfaces on the caller's task, and later jobs are
-    /// unaffected — under the old pool a leaked panic would have killed a
-    /// pool thread and stranded every job scheduled onto it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn panic_surfaces_on_the_caller_and_later_jobs_still_run() {
         let panicked = tokio::spawn(run(|| panic!("boom"))).await;
@@ -545,9 +498,9 @@ mod tests {
         assert_eq!(run(|| 7).await, 7, "later jobs must still be served");
     }
 
-    /// The witness is scoped to [`run`] jobs: a bare `spawn_blocking` on the
-    /// same tokio pool must read `false`, or every test using the witness
-    /// would pass for work that dodged this module (and its bound) entirely.
+    /// A bare `spawn_blocking` on the same tokio pool must read `false`.
+    /// Otherwise every test that uses the marker would also pass for work that
+    /// does not go through [`run`] and its bound.
     #[tokio::test]
     async fn the_marker_identifies_run_jobs_not_the_shared_pool() {
         assert!(!in_blocking_job(), "an async caller is not a job");
@@ -558,10 +511,9 @@ mod tests {
         assert!(!bare, "a bare spawn_blocking job is not a run job");
     }
 
-    /// The bound: with every job parked on a gate, at most
-    /// [`concurrency_limit`] of them may be running at once no matter how
-    /// many are submitted. Mutation-verified: lifting the semaphore lets
-    /// every submitted job start and `peak` overshoots.
+    /// While every job waits on a gate, at most [`concurrency_limit`] of them
+    /// run at once. Without the semaphore, every submitted job starts and
+    /// `peak` exceeds the limit.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrency_is_bounded_at_the_limit() {
         let _exclusive = EXCLUSIVE.lock().await;
@@ -585,8 +537,8 @@ mod tests {
             })
             .collect();
 
-        // Eventual, bounded: the limit's worth of slots fill while the excess
-        // queues on the semaphore.
+        // Wait, up to a deadline, until every slot is taken. The other jobs
+        // queue on the semaphore.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while running.load(Ordering::SeqCst) < limit {
             assert!(
@@ -607,10 +559,9 @@ mod tests {
         );
     }
 
-    /// Dropping the awaiting future mid-job detaches the job: it still runs
-    /// to completion (its side effect lands) and hands its slot back when it
-    /// finishes. Callers rely on run-to-completion — a permit moved into a
-    /// job must be released even when nobody is left to await the answer.
+    /// A job whose caller is dropped still runs to its end and then returns its
+    /// slot. Callers rely on this: a permit moved into a job must be released
+    /// even when nobody awaits the answer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_caller_detaches_the_job_which_still_completes() {
         let _exclusive = EXCLUSIVE.lock().await;
@@ -641,10 +592,10 @@ mod tests {
             );
             tokio::task::yield_now().await;
         }
-        // And its slot comes back once the job finishes (eventual: the permit
-        // is dropped inside the job as it returns). Under EXCLUSIVE, the only
-        // other holders are the transient quick-job tests, so the full limit
-        // becoming acquirable is exactly the detached slot's return.
+        // The job drops its permit as it returns, so the slot comes back a
+        // little later. Under EXCLUSIVE, only tests with quick jobs hold other
+        // slots. So when all slots can be acquired, the detached job has
+        // returned its own.
         let want = u32::try_from(concurrency_limit()).expect("limit fits u32");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -660,16 +611,11 @@ mod tests {
         }
     }
 
-    /// The production wedge's leaf, driven through the real machinery: a
-    /// memoized chain whose innermost computation holds a semaphore permit
-    /// and parks inside [`run`] — then the chain's only awaiter is dropped,
-    /// as fail-fast does. Everything the parked leaf holds must come back via
-    /// the task-backed memoizer's abort cascade: the permit returns to the
-    /// semaphore even though the blocking job is still running, detached.
-    ///
-    /// (This is the release edge that replaced the old backstop registry's
-    /// `flush_backstop`: nothing retains the abandoned chain, so nothing
-    /// needs a flush to let go of it.)
+    /// The innermost computation of a memoized chain holds a semaphore permit
+    /// and waits in [`run`]. Then the chain's only awaiter is dropped, as
+    /// fail-fast does. The memoizer must abort the chain and so return the
+    /// permit, although the detached job still runs. Otherwise abandoned
+    /// requests would use up the permits and the build would hang.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_abandoned_memoized_wait_releases_its_permit() {
         use crate::hmemoizer::Memoizer;
@@ -686,8 +632,8 @@ mod tests {
         ));
         let permits = Arc::new(tokio::sync::Semaphore::new(1));
 
-        // The job parks until released, so the wait is genuinely pending when
-        // the abandonment happens.
+        // The job waits on the gate, so `run` is still pending when the awaiter
+        // is dropped.
         let gate = Gate::closed();
 
         let mut outer = Box::pin(mem_result.process("//pkg:tgt".to_string(), {
@@ -714,8 +660,8 @@ mod tests {
             futures::poll!(&mut outer).is_pending(),
             "the chain must park inside blocking::run"
         );
-        // The chain's bodies run in spawned tasks: wait (bounded) for the
-        // leaf to actually take the permit and park in the blocking wait.
+        // The chain runs in spawned tasks: wait, up to a deadline, until the
+        // innermost one has taken the permit.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while permits.available_permits() != 0 {
             assert!(
@@ -725,12 +671,11 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        // Fail-fast: the only awaiter goes away while the job is still
-        // running.
+        // Drop the only awaiter while the job still runs, as fail-fast does.
         drop(outer);
 
-        // Task-cell teardown is asynchronous: the abort cascade lands when
-        // the runtime processes it. Eventual, bounded.
+        // The runtime processes the aborts later: wait for them, up to a
+        // deadline.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while permits.available_permits() != 1 {
             assert!(
@@ -740,22 +685,19 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        // Let the detached job finish; its answer goes nowhere, and that is
-        // fine.
+        // Let the detached job finish. Nobody awaits its answer.
         gate.open();
     }
 
-    /// A job the runtime will never run surfaces on the caller as a panic —
-    /// not as a hang, and not as a bogus value.
+    /// When the runtime refuses a job, the caller must get a panic, not a hang.
+    /// This is the only `JoinError` without a panic that [`run`] can see.
     ///
-    /// The one non-panic `JoinError` [`run`] can see. Provoked by submitting
-    /// to an already-shut-down runtime, which is deterministic; racing a
-    /// shutdown against a *queued* job is not, because tokio drains its
-    /// blocking queue on the way down (a queued job runs rather than being
-    /// dropped — measured, not assumed).
+    /// The test submits to a runtime that is already shut down. A job that is
+    /// only queued when the shutdown starts would not do, because tokio still
+    /// runs it.
     ///
-    /// The reachable production shape is the LSP's: an external thread
-    /// awaiting through an entered handle whose server runtime has gone away.
+    /// The LSP can cause this in production: one of its threads can await
+    /// through an entered handle after the server runtime has shut down.
     #[test]
     fn a_job_the_runtime_will_never_run_surfaces_as_a_panic() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -793,28 +735,26 @@ mod tests {
 
     /// A job may itself call [`run`] and drive it to completion.
     ///
-    /// Load-bearing, not hypothetical: a Starlark handler `block_on`s a
-    /// plugin function from inside a package-evaluation job, and anything
-    /// below that may reach [`run`] again. The old pool needed no runtime
-    /// context for this; `spawn_blocking` does, and it works only because
-    /// tokio propagates the runtime context into a blocking closure. It is
-    /// also the premise of `PKG_EVAL_SLOTS < concurrency_limit`: a claim
-    /// holder inside a job must be able to take a slot of its own.
+    /// Production needs this: a Starlark handler calls `block_on` on a plugin
+    /// function from inside a package-evaluation job, and that function may
+    /// reach [`run`] again. It works only because tokio passes the runtime
+    /// context into a blocking closure. `PKG_EVAL_SLOTS < concurrency_limit`
+    /// also depends on it: a claim holder inside a job must be able to take a
+    /// slot of its own.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_job_can_run_a_nested_job() {
-        // Serialized: this is the one test that holds a slot while acquiring a
-        // second, so letting it interleave with the tests that park jobs on a
-        // gate to fill every slot would deadlock both until their deadline.
+        // Only this test holds a slot while it acquires a second. Beside a test
+        // that fills every slot with waiting jobs, both would deadlock until
+        // their deadline.
         let _exclusive = EXCLUSIVE.lock().await;
-        // Two permits, deadlock-free against the min-4 limit.
+        // Two permits cannot deadlock, because the limit is at least 4.
         let out = run(|| futures::executor::block_on(run(|| 7))).await;
         assert_eq!(out, 7);
     }
 
-    /// A panicking job releases its slot — the permit rides into the closure,
-    /// so the release is on the unwind path. Leaking one per panic would wedge
-    /// the process after `limit` of them, which the panic-propagation test
-    /// cannot see.
+    /// The closure owns the permit, so a panic releases it while it unwinds. If
+    /// each panic leaked one permit, the process would hang after `limit`
+    /// panics.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_panicking_job_releases_its_slot() {
         let _exclusive = EXCLUSIVE.lock().await;
@@ -836,11 +776,10 @@ mod tests {
         }
     }
 
-    /// A panicking job must not leave [`IN_JOB`] set on the thread tokio will
-    /// reuse — every `in_blocking_job` witness in the tree would then pass for
-    /// work that never went through [`run`]. Pinned deterministically with a
-    /// one-thread blocking pool, so the bare probe *must* land on the thread
-    /// the panicking job used.
+    /// A panicking job must not leave [`IN_JOB`] set on a thread that tokio
+    /// reuses. Otherwise every test that checks `in_blocking_job` could pass for
+    /// work that never went through [`run`]. The blocking pool has one thread
+    /// here, so the bare probe always runs on the thread of the panicking job.
     #[test]
     fn a_panicking_job_clears_the_marker_for_the_next_user_of_its_thread() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -862,18 +801,11 @@ mod tests {
         });
     }
 
-    /// A waiter dropped *while still queued* spawns nothing and drops the
-    /// closure — which is what releases anything the caller moved into it (a
-    /// `PKG_EVAL_SLOTS` permit, in production).
+    /// Dropping the closure releases everything the caller moved into it, such
+    /// as a `PKG_EVAL_SLOTS` permit in production.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_caller_dropped_while_queued_spawns_nothing_and_drops_the_closure() {
         let _exclusive = EXCLUSIVE.lock().await;
-        // Drained with try + yield rather than `acquire_many().await`: the
-        // semaphore is fair, so a parked bulk acquire sits at the queue head
-        // and blocks every later single acquire behind it — including one a
-        // permit-holder is waiting on. `EXCLUSIVE` already excludes the tests
-        // that could form that cycle; not parking means this cannot form one
-        // with anything else either.
         let all = drain_all_slots().await;
 
         let ran = Arc::new(AtomicUsize::new(0));
@@ -894,13 +826,13 @@ mod tests {
                 ran.fetch_add(1, Ordering::SeqCst);
             }
         }));
-        // Every slot is held, so this parks on the semaphore having spawned
+        // Every slot is held, so this waits on the semaphore and spawns
         // nothing.
         assert!(futures::poll!(&mut fut).is_pending(), "must queue");
         drop(fut);
         drop(all);
 
-        // Nothing to wait for: the drop is synchronous with the future's.
+        // No wait is necessary: the closure is dropped together with the future.
         assert_eq!(ran.load(Ordering::SeqCst), 0, "a queued job must not run");
         assert_eq!(
             dropped.load(Ordering::SeqCst),
@@ -909,7 +841,6 @@ mod tests {
         );
     }
 
-    /// Many jobs at once all complete, exercising queueing past the limit.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queues_beyond_the_concurrency_limit() {
         let _exclusive = EXCLUSIVE.lock().await;
@@ -940,8 +871,8 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
-    /// A job's events reach the dispatcher its caller had (D-6): a
-    /// thread-local one, which the pool thread would otherwise not see.
+    /// The caller's dispatcher is thread-local, so the pool thread would
+    /// otherwise not see it and the job's events would be lost.
     #[tokio::test]
     async fn a_job_logs_to_its_callers_dispatcher() {
         let seen = Arc::new(AtomicUsize::new(0));
@@ -951,11 +882,10 @@ mod tests {
         assert_eq!(seen.load(Ordering::Relaxed), 1);
     }
 
-    /// U44: a scoped default is counted, not recognised by its `Debug` text.
-    /// Counted while a guard or a `with_default` holds it (nested ones and a
-    /// panic out of one included), on its own thread only; a job's thread
-    /// is counted exactly when its caller's was, so the job is wrapped only
-    /// then and a production caller's job runs unwrapped.
+    /// A scoped default counts only on its own thread, and only while a guard or
+    /// a `with_default` holds it. This also holds for nested ones and after a
+    /// panic. A job's thread has a counted default exactly when its caller's
+    /// thread has one, so the job of a production caller runs unwrapped.
     #[tokio::test]
     async fn a_job_carries_only_a_counted_scoped_default() {
         let dispatch = || tracing::Dispatch::new(Counting(Arc::new(AtomicUsize::new(0))));
@@ -976,8 +906,8 @@ mod tests {
         let panicked = std::panic::catch_unwind(|| with_default(&dispatch(), || panic!("boom")));
         assert!(panicked.is_err());
         assert!(!has_scoped_default(), "a panic leaves no count behind");
-        // tracing's own function sets a default this does not count: the
-        // gate refuses it outside this module.
+        // This does not count a default that tracing's own function sets.
+        // `tests/root/scoped_dispatch_gate.rs` refuses it outside this file.
         let _uncounted = tracing::dispatcher::set_default(&dispatch());
         assert!(!run(has_scoped_default).await);
     }

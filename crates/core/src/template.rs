@@ -1,16 +1,14 @@
 //! The one `${…}` tokenizer.
 //!
-//! heph grows several places where a string carries a reference to something the
-//! author did not write inline — a credential's presentation templates today,
-//! driver-option references next. Left alone those become separate parsers with
-//! different escapes and overlapping kind names, so that `${env:NAME}` means one
-//! thing in one file and another thing two files away.
+//! heph reads references in several places: in the presentation templates of a
+//! credential and in driver options. With a parser for each place, the escapes
+//! and the kind names would differ, and `${env:NAME}` could mean one thing in
+//! one file and another thing in the next.
 //!
-//! This module is deliberately only the *tokenizer*. It says what the pieces of a
-//! string are; it has no opinion about which kinds exist, because that genuinely
-//! differs per site — `file`, `field` and `helper` are meaningful only inside a
-//! credential presentation, and rejecting them elsewhere is the caller's job. One
-//! grammar, one escape, many vocabularies.
+//! [`parse`] only splits a string into its pieces. It accepts every kind, because
+//! the valid kinds differ per caller: `file`, `field` and `helper` have a meaning
+//! only inside a credential presentation. Each caller rejects the kinds it does
+//! not take.
 //!
 //! ```text
 //! $$          a literal `$`
@@ -20,25 +18,23 @@
 //! $           anything else after a `$` is a literal `$`
 //! ```
 //!
-//! Substitution is **single-pass** by construction: [`parse`] returns pieces of
-//! the *input*, so a replacement value containing `${` is never re-scanned. That
-//! matters most where the values are credential material, which an attacker-shaped
-//! token could otherwise use to reach a second field.
+//! Substitution is **single-pass**: [`parse`] returns pieces of the *input*, so a
+//! replacement value that contains `${` is never scanned again. Otherwise a
+//! credential token that an attacker chose could read a second field.
 
 /// One piece of a parsed template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Piece<'a> {
     /// Verbatim text, borrowed from the input.
     Text(&'a str),
-    /// A `$$` escape, kept as its own piece rather than folded into text.
+    /// A `$$` escape. It is not part of a [`Piece::Text`], because the two
+    /// consumers treat it differently.
     ///
-    /// Separate because the two consumers disagree about it, and both are right.
-    /// A **credential presentation** is a document heph writes, so `$$` is heph's
-    /// escape and unescapes to `$`. A **driver option** is somebody else's shell
-    /// text — `echo tmp.$$` is the PID idiom — so heph must reproduce it byte for
-    /// byte. Folding `$$` into `Text("$")` made the second impossible, and the
-    /// symptom was a field whose meaning changed depending on whether a
-    /// `${read://…}` happened to appear elsewhere in the same string.
+    /// heph writes a **credential presentation** itself, so `$$` is heph's escape
+    /// there and becomes `$`. A **driver option** can be shell text, where
+    /// `echo tmp.$$` prints the PID, so heph must reproduce it byte for byte. As
+    /// `Text("$")`, the `$$` would be lost, but only in a string that also holds a
+    /// `${read://…}`.
     Escape,
     /// A `${…}` reference.
     Ref(Ref<'a>),
@@ -51,31 +47,29 @@ pub struct Ref<'a> {
     pub kind: Option<&'a str>,
     /// Everything after the first `:`, or the whole body when there is no colon.
     pub arg: &'a str,
-    /// The original text including the `${` and `}`, so a caller that does not
-    /// recognize `kind` can emit the reference back unchanged rather than having
-    /// to reconstruct (and risk normalizing) it.
+    /// The original text, with the `${` and `}`. A caller that does not know
+    /// `kind` can write the reference back unchanged.
     pub raw: &'a str,
 }
 
 /// What a `$$` escape unescapes to, for the consumers that own their document.
 const DOLLAR: &str = "$";
 
-/// The `${…}` kinds heph **resolves** today.
+/// The `${…}` kinds heph **resolves**.
 ///
-/// One list, in the leaf crate, because two places consult it — the shared spec
-/// decoder that *refuses* one in a field that would never substitute it, and the
-/// engine walk that *resolves* them — and a kind added to one and not the other
-/// fails exactly the way this mechanism exists to prevent: silently, as a
-/// literal.
+/// Two places use this one list: the shared spec decoder *refuses* such a kind in
+/// a field that is never substituted, and the engine walk *resolves* them. With
+/// two lists, a kind missing from one would silently stay literal text.
 ///
-/// `read` is a producer's *contents*; `runtime_read` is the same contents kept
-/// out of the consumer's cache key; `src` is the sandbox *path* of its
-/// artifact; `resource` is a share of the run's allotment; `endpoint` is the
-/// address an invocation's client bound for a declared endpoint. There is
-/// deliberately no `env`: `${env:NAME}` is legal bash (`${var:offset}`) and a
-/// template form several tools use, and the value it would have carried
-/// composes from a `pass_env` producer plus `${read:}` with better provenance.
-/// See `docs/DEFERRED_VALUES.md`.
+/// - `read`: a producer's *contents*.
+/// - `runtime_read`: the same contents, kept out of the consumer's cache key.
+/// - `src`: the sandbox *path* of a producer's artifact.
+/// - `resource`: a share of the run's allotment.
+/// - `endpoint`: the address an invocation's client bound for a declared endpoint.
+///
+/// There is no `env`, because `${env:NAME}` is legal bash (`${var:offset}`) and a
+/// template form that several tools use. To pass an environment value, read a
+/// producer that has `pass_env`. More: `docs/DEFERRED_VALUES.md`.
 pub const DEFERRED_KINDS: &[&str] = &[
     READ_KIND,
     RUNTIME_READ_KIND,
@@ -84,30 +78,28 @@ pub const DEFERRED_KINDS: &[&str] = &[
     ENDPOINT_KIND,
 ];
 
-/// The kinds whose value is known only to the run itself — what it was
-/// granted, what its client bound — and names no target: no edge, nothing
-/// hashed, substituted by the one runtime resolver on either side of the
-/// plugin seam.
+/// The kinds whose value only the run itself knows: what it was granted, and what
+/// its client bound. They name no target, so they add no edge and nothing of them
+/// is hashed. One runtime resolver substitutes them, in heph and in a plugin.
 pub const RUNTIME_KINDS: &[&str] = &[RESOURCE_KIND, ENDPOINT_KIND];
 
-/// The kinds whose value is a producer's **contents**: what the host reads
-/// before the run and substitutes as text.
+/// The kinds whose value is a producer's **contents**. The host reads them before
+/// the run and substitutes them as text.
 ///
-/// One list, because every site that asks "is this a value the host read?" has
-/// to agree. A site that spelled out `read` alone, once `runtime_read` existed,
-/// would leave the reference as literal text in the command and cache the run
-/// as a success.
+/// Every place that asks whether the host read a value must use this list. One
+/// that checks for `read` alone would leave a `${runtime_read://…}` as literal
+/// text in the command, and the run would be cached as a success.
 pub const VALUE_KINDS: &[&str] = &[READ_KIND, RUNTIME_READ_KIND];
 
 /// The contents of a producer's single output.
 pub const READ_KIND: &str = "read";
 
 /// The contents of a producer's single output, **kept out of the consumer's
-/// cache key**: the producer is built and read only when the consumer runs,
-/// and a consumer hit keeps the value it was built with.
+/// cache key**. The producer is built and read only when the consumer runs. A
+/// cache hit of the consumer keeps the value it was built with.
 ///
-/// A label, never a selector: a stamp such as a version string, never
-/// something that decides what the run fetches or where it writes.
+/// Use it only for a label, such as a version string. The value must never decide
+/// what the run fetches or where it writes.
 pub const RUNTIME_READ_KIND: &str = "runtime_read";
 
 /// Whether `kind` is one of the [`VALUE_KINDS`].
@@ -120,26 +112,29 @@ pub const SRC_KIND: &str = "src";
 
 /// A share of the run's allotment: `${resource:<pool>}`, any pool.
 ///
-/// The one kind whose argument is not an address, so [`claims`] takes a
-/// `${resource:…}` only when the argument is a well-formed pool name
-/// ([`is_pool_name`](crate::capacity::is_pool_name)). Any other spelling —
-/// `${resource:-x}`, `${resource:CPU}`, `${resource:2}` — is somebody else's
-/// text and passes through untouched, like every construct heph does not own.
-/// A claimed name that is no pool the engine knows is refused when the def is
-/// linked (bash's `${resource:offset}` substring form is claimed, so it is
-/// refused too). `${resources:…}` and a bare `${resource}` are left alone.
+/// The argument is not an address, so [`claims`] takes a `${resource:…}` only when
+/// the argument is a well-formed pool name
+/// ([`is_pool_name`](crate::capacity::is_pool_name)). Every other spelling is not
+/// heph's and stays unchanged: `${resource:-x}`, `${resource:CPU}`,
+/// `${resource:2}`, `${resources:…}` and a bare `${resource}`.
+///
+/// When the def is linked, heph refuses a claimed name that is no pool the engine
+/// knows. That includes bash's substring form `${resource:offset}`, because
+/// `offset` is a well-formed pool name.
 pub const RESOURCE_KIND: &str = "resource";
 
 /// The address an invocation's client bound for a declared endpoint:
 /// `${endpoint:<name>}`, rendered `127.0.0.1:<port>` (`docs/ATTACH.md`).
 ///
 /// Like [`RESOURCE_KIND`] it names no target, so [`claims`] decides by the
-/// argument: a well-formed [`EndpointName`] is claimed, and so is a spelling
-/// only a mistyped name takes — empty (`${endpoint:}`, a bash error anyway),
-/// over the length cap, or name-shaped with a non-ASCII character — so that it
-/// is refused ([`endpoint_name`]) rather than run as text. Every other spelling
-/// — `${endpoint:-x}`, `${endpoint:2}`, `${endpoint:0:3}`, `${endpoint:Debug}`,
-/// `${endpoint:debug.port}` — is the shell's and passes through untouched.
+/// argument. It claims a well-formed [`EndpointName`]. It also claims a spelling
+/// that can only be a mistyped name, so that [`endpoint_name`] refuses it and it
+/// never runs as text. Such an argument is empty (`${endpoint:}`, an error in bash
+/// too), longer than the limit, or a name with a non-ASCII character.
+///
+/// Every other spelling is the shell's and stays unchanged: `${endpoint:-x}`,
+/// `${endpoint:2}`, `${endpoint:0:3}`, `${endpoint:Debug}`,
+/// `${endpoint:debug.port}`.
 pub const ENDPOINT_KIND: &str = "endpoint";
 
 pub use hmodel::endpoint::EndpointName;
@@ -149,9 +144,9 @@ fn claims_endpoint(arg: &str) -> bool {
     if EndpointName::is_valid(arg) || arg.is_empty() {
         return true;
     }
-    // Name-shaped apart from a character no name holds: a typo heph refuses,
-    // never shell text (bash reads `${v:<word>}` as an arithmetic offset and
-    // fails on every one of these).
+    // A name, except for a character that no name holds. That is a typo, never
+    // shell text: bash reads `${v:<word>}` as an arithmetic offset and fails on
+    // every one of these.
     let mut chars = arg.chars();
     chars
         .next()
@@ -159,49 +154,46 @@ fn claims_endpoint(arg: &str) -> bool {
         && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_') || !c.is_ascii())
 }
 
-/// The endpoint a claimed `${endpoint:…}` names, or why it names none.
+/// The endpoint a claimed `${endpoint:…}` names. An error for a claimed spelling
+/// that is no name, such as `${endpoint:}` or `${endpoint:dëbug}`.
 ///
-/// The one check, shared by the engine's walk (which refuses the def) and the
-/// runtime resolver: a claimed spelling that is no name (`${endpoint:}`,
-/// `${endpoint:dëbug}`) is refused here rather than run as text.
+/// Both the engine's walk, which refuses the def, and the runtime resolver use
+/// this check.
 pub fn endpoint_name(r: &Ref<'_>) -> anyhow::Result<EndpointName> {
     EndpointName::new(r.arg).map_err(|e| anyhow::anyhow!("`{}`: {e}", r.raw))
 }
 
-/// Whether `kind`'s argument is a target address. Every kind heph resolves
-/// but the [`RUNTIME_KINDS`] names one.
+/// Whether `kind`'s argument is a target address. That is so for every kind heph
+/// resolves, except the [`RUNTIME_KINDS`].
 fn names_target(kind: &str) -> bool {
     !RUNTIME_KINDS.contains(&kind)
 }
 
-/// Whether a `${kind:arg}` whose kind heph owns is *this* `${…}`.
+/// Whether `${kind:arg}` is one of heph's references, of a kind in `kinds`.
 ///
-/// The kind name alone is not enough, because the shells and tools whose syntax
-/// shares this shape are not going away. `${read:…}` and `${src:…}` name a
-/// target, and a target address always begins `//` — so the discriminator is the
-/// argument, and it is exact rather than heuristic:
+/// The kind name alone does not decide, because shells and other tools use the
+/// same form. `${read:…}`, `${runtime_read:…}` and `${src:…}` name a target, and a
+/// target address always begins with `//`. So the argument decides:
 ///
 /// ```text
-/// ${src://infra:v}   heph — a bash arithmetic error, or "" for an unset `src`
+/// ${src://infra:v}      heph; in bash an arithmetic error, or "" for an unset `src`
 /// ${runtime_read://a:b} heph; every other `runtime_read` spelling is bash's
-/// ${src::3}          bash — the first three characters of $src
-/// ${src:0:3}         bash — the same, spelled with an explicit offset
-/// ${src:-default}    bash — $src, or "default" when unset
+/// ${src::3}             bash: the first three characters of $src
+/// ${src:0:3}            bash: the same, with an explicit offset
+/// ${src:-default}       bash: $src, or "default" when unset
 /// ```
 ///
-/// The `:name` and `./` relative forms `parse_addr_with_base` accepts are
-/// deliberately **not** claimed: `${src::3}` is the exact text of a real bash
-/// idiom, and no diagnostic is worth taking it over. A reference names an
-/// absolute address.
+/// `parse_addr_with_base` also accepts the relative forms `:name` and `./`. They
+/// are **not** claimed here, because `${src::3}` is common in bash. A reference
+/// must name an absolute address.
 ///
-/// One predicate, every consumer — the spec decoder that refuses one in an
-/// ordinary field, the engine walk that collects the edges, and the substitution
-/// that fills them in. Two answers to "is this heph's?" is the silent
-/// misclassification this module exists to prevent.
+/// The [`RUNTIME_KINDS`] name no target, so the syntax of the name decides: the
+/// pool name for [`RESOURCE_KIND`], and the endpoint name for [`ENDPOINT_KIND`],
+/// with the misspellings that are claimed to be refused.
 ///
-/// The [`RUNTIME_KINDS`] are the exception: they name no target, so the
-/// discriminator is the name syntax — the pool name for [`RESOURCE_KIND`],
-/// the endpoint name (plus its refused near-misses) for [`ENDPOINT_KIND`].
+/// Every consumer must use this one function: the spec decoder that refuses a
+/// reference in an ordinary field, the engine walk that collects the edges, and
+/// the substitution. Where two of them disagree, a reference silently stays text.
 pub fn claims(kind: Option<&str>, arg: &str, kinds: &[&str]) -> bool {
     let Some(k) = kind.filter(|k| kinds.contains(k)) else {
         return false;
@@ -224,13 +216,11 @@ pub fn first_ref_of<'a>(s: &'a str, kinds: &[&str]) -> Option<Ref<'a>> {
     })
 }
 
-/// Whether `s` carries a reference heph owns.
+/// Whether `s` holds a reference heph owns.
 ///
-/// False for a string with no `${…}` at all, for one whose kinds are all
-/// somebody else's, and — deliberately — for one that does not tokenize. An
-/// unterminated `${` is a shell program's business until it appears in a field
-/// that actually takes a reference; refusing it everywhere would fail a `run`
-/// containing `sed 's/${/X/'`, which has nothing to do with this.
+/// Also false for a string that does not tokenize. An unterminated `${` is valid
+/// in shell text, as in a `run` with `sed 's/${/X/'`. Only a field that takes a
+/// reference refuses it.
 pub fn has_deferred_ref(s: &str) -> bool {
     if !has_ref(s) {
         return false;
@@ -251,9 +241,9 @@ pub fn first_deferred_ref(s: &str) -> Option<Ref<'_>> {
 
 /// Split `s` into literal and reference pieces.
 ///
-/// Fails only on an unterminated `${`, which is always a typo: silently treating
-/// it as literal text would put the reference into whatever the string configures,
-/// and the author would find out from the tool rather than from heph.
+/// Fails on an unterminated `${`, and on a reference heph resolves that is nested
+/// inside another `${…}`. As literal text, such a reference would reach the tool
+/// that the string configures, and only that tool would report the mistake.
 pub fn parse(s: &str) -> anyhow::Result<Vec<Piece<'_>>> {
     let mut out: Vec<Piece<'_>> = Vec::new();
     let bytes = s.as_bytes();
@@ -284,8 +274,8 @@ pub fn parse(s: &str) -> anyhow::Result<Vec<Piece<'_>>> {
                 i = end;
                 lit_start = i;
             }
-            // A bare `$` is ordinary text — `$HOME` in a netrc line, a price in a
-            // label. Only `$$` and `${` mean anything.
+            // Any other `$` is ordinary text, such as `$HOME` in a netrc line or
+            // a price in a label.
             _ => i += 1,
         }
     }
@@ -295,30 +285,27 @@ pub fn parse(s: &str) -> anyhow::Result<Vec<Piece<'_>>> {
 
 /// The index just past the `}` that closes the `${` at `open`, counting depth.
 ///
-/// Shell brace forms nest — `${A:-${B}}` is bash's "A, or else B" — so the
-/// outer form closes on the *last* `}`, not the first. Closing on the first
-/// split it into kind `A`, arg `-${B` and a stray `}`, which is why nesting was
-/// once refused outright; matched by depth, the whole form is one reference
-/// heph does not own, reproduced byte for byte like any other.
+/// Shell brace forms nest: `${A:-${B}}` is "A, or else B" in bash. So the outer
+/// form closes on the *last* `}`, not the first. The whole form is one reference
+/// that heph does not own, and heph reproduces it byte for byte.
 ///
-/// The one nesting still refused is a reference heph **resolves** inside one it
-/// does not: `${FOO:-${read://a:b}}` is reproduced verbatim as `FOO`'s, so the
-/// inner reference would never resolve and never complain. Loud, because the
-/// silent version is indistinguishable from working.
+/// It refuses a reference heph **resolves** inside a form it does not own, such as
+/// `${FOO:-${read://a:b}}`. That form is reproduced as it is, so the inner
+/// reference would silently never resolve.
 ///
-/// A stack rather than recursion, so a string of a million `${` cannot
-/// overflow the stack; each entry is an open `${` and whether a `${` opened
-/// inside it before it closed.
+/// It uses a list of open forms and not recursion, so a string with a million `${`
+/// cannot overflow the stack. Each entry is an open `${`, and whether another `${`
+/// opened inside it before it closed.
 fn matching_close(s: &str, open: usize) -> anyhow::Result<usize> {
     let bytes = s.as_bytes();
     let mut stack: Vec<(usize, bool)> = vec![(open, false)];
-    // The first nested reference heph owns, reported once the outer form's
-    // extent is known — an unterminated outer is reported as that instead.
+    // The first nested reference heph owns. It is reported only when the outer
+    // form closes: an unterminated outer form is an error of its own.
     let mut claimed: Option<(usize, usize)> = None;
-    // A reference naming an address (`${src://p:t@test="a}b"}`) may carry a
-    // quoted arg value, whose `}` and `{` are the value's: skipped by the
-    // address parser's own span (`"` after `=`, `\"` and `\\` escaped).
-    // Every kind heph resolves names an address but the runtime ones.
+    // An address in a reference may hold a quoted arg value, as in
+    // `${src://p:t@test="a}b"}`. Its `}` and `{` belong to the value. The address
+    // parser says where the value ends: it begins with `"` after `=`, and `\"`
+    // and `\\` are escapes.
     let names_addr = DEFERRED_KINDS.iter().filter(|k| names_target(k)).any(|k| {
         s.get(open + 2..)
             .and_then(|b| b.strip_prefix(k))
@@ -327,7 +314,7 @@ fn matching_close(s: &str, open: usize) -> anyhow::Result<usize> {
     let mut j = open + 2;
     while let Some(&b) = bytes.get(j) {
         if names_addr && stack.len() == 1 && b == b'"' && bytes.get(j - 1) == Some(&b'=') {
-            // Never closed: nothing closes the reference either.
+            // When nothing closes the quote, nothing closes the reference either.
             j = hmodel::htaddr::quoted_span_end(s, j).unwrap_or(bytes.len());
             continue;
         }
@@ -357,10 +344,10 @@ fn matching_close(s: &str, open: usize) -> anyhow::Result<usize> {
                     }
                     return Ok(j + 1);
                 }
-                // An innermost reference: the only shape heph's own kinds take,
-                // since an address or a pool name holds no `${`. No other body is
-                // looked at: one that holds a thousand forms would be scanned
-                // again for each of them.
+                // Look only at a form with no `${` inside. heph's own kinds are
+                // always such a form, because an address or a pool name holds no
+                // `${`. To look at the others too would scan the same text again
+                // for each level of nesting.
                 if claimed.is_none() && !has_child {
                     let body = s.get(start + 2..j).unwrap_or_default();
                     let (kind, arg) = match body.split_once(':') {
@@ -392,9 +379,8 @@ fn push_text<'a>(out: &mut Vec<Piece<'a>>, t: Option<&'a str>) {
 
 /// True when `s` contains at least one `${…}` reference.
 ///
-/// Cheap enough to call per string on a parse path: it is a single `memchr`-shaped
-/// scan and returns on the first hit, so the overwhelmingly common "no references
-/// anywhere" case never allocates.
+/// Cheap enough to call for every string on a parse path: it scans the string once
+/// and never allocates.
 pub fn has_ref(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut i = 0usize;
@@ -412,10 +398,10 @@ pub fn has_ref(s: &str) -> bool {
 
 /// Substitute every reference through `resolve`, concatenating the result.
 ///
-/// `resolve` returns the replacement text for a reference, or an error naming
-/// what it did not recognize. Returning an error rather than the original text is
-/// the right default for a *closed* vocabulary like a credential presentation; a
-/// caller with an open one passes back [`Ref::raw`].
+/// `resolve` returns the replacement text for a reference, or an error that names
+/// what it does not know. A caller that accepts only a fixed set of kinds, such as
+/// a credential presentation, returns the error. A caller that lets other kinds
+/// through returns [`Ref::raw`].
 pub fn render(
     s: &str,
     mut resolve: impl FnMut(&Ref<'_>) -> anyhow::Result<String>,
@@ -439,22 +425,20 @@ pub fn render(
     Ok(out)
 }
 
-/// Replace only the references `want` names, reproducing **everything else byte
-/// for byte** — `$$` included.
+/// Replace only the references `want` names, and reproduce **everything else byte
+/// for byte**, `$$` included.
 ///
-/// This is the driver-option half of the split. A driver option is somebody
-/// else's text: `echo tmp.$$` is the shell's PID idiom, `${src:0:3}` is bash
-/// substring expansion, `${FOO:-x}` is a default. heph replaces the one
-/// construct it owns and touches nothing else, so a field's meaning does not
-/// change depending on whether a reference happens to appear elsewhere in it.
+/// This is for driver options, which can hold shell text: `$$` is the PID in
+/// `echo tmp.$$`, `${src:0:3}` is a substring and `${FOO:-x}` is a default. That
+/// text must mean the same with and without a reference beside it.
 pub fn substitute(
     s: &str,
     want: &[&str],
     mut resolve: impl FnMut(&Ref<'_>) -> anyhow::Result<String>,
 ) -> anyhow::Result<Substituted> {
     let pieces = parse(s)?;
-    // `claims`, not the kind alone: `${resource:cpus}` or `${read:-x}` beside a
-    // real reference is somebody else's text and is reproduced, not resolved.
+    // `claims`, not the kind alone: a `${resource:CPU}` or `${read:-x}` beside a
+    // real reference is not heph's and is reproduced.
     if !pieces
         .iter()
         .any(|p| matches!(p, Piece::Ref(r) if claims(r.kind, r.arg, want)))
@@ -466,7 +450,7 @@ pub fn substitute(
     for p in &pieces {
         match p {
             Piece::Text(t) => text.push_str(t),
-            // Verbatim: not heph's escape here.
+            // Not heph's escape here.
             Piece::Escape => text.push_str("$$"),
             Piece::Ref(r) if claims(r.kind, r.arg, want) => {
                 let value = resolve(r)?;
@@ -485,9 +469,9 @@ pub fn substitute(
 
 /// A text with its references replaced, which still knows where each value is.
 ///
-/// The values are ranges of the one text, so a large one is there once. `Debug`
-/// shows the references as written and how long the text is, never a value:
-/// a producer's contents may be a secret.
+/// The values are ranges of the one text, so a large value is stored only once.
+/// `Debug` shows the references as written and the length of the text. It never
+/// shows a value, because a producer's contents may be a secret.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Substituted {
     text: String,
@@ -523,7 +507,8 @@ impl Substituted {
 
     /// What the text is made of, in order.
     pub fn parts(&self) -> impl Iterator<Item = SubstitutedPart<'_>> {
-        // Every range was made at the ends of whole strings, so `get` finds it.
+        // Every range begins and ends where a whole string does, so `get` never
+        // fails.
         let text = |range| self.text.get(range).unwrap_or_default();
         let starts = std::iter::once(0).chain(self.references.iter().map(|r| r.value.end));
         let ends = self.references.iter().map(|r| r.value.start);
@@ -545,7 +530,7 @@ impl Substituted {
     }
 }
 
-/// A text of which nobody says what it was made of: all of it is plain.
+/// Nothing says which parts of `text` are values, so all of it is plain text.
 impl From<String> for Substituted {
     fn from(text: String) -> Self {
         Self {
@@ -592,7 +577,7 @@ mod tests {
             .collect()
     }
 
-    /// The parts as `(as written, value)`, a text with itself for a value.
+    /// The parts as `(as written, value)`. For a text, both are the text.
     fn parts(s: &Substituted) -> Vec<(&str, &str)> {
         s.parts()
             .map(|p| match p {
@@ -674,8 +659,8 @@ mod tests {
 
     #[test]
     fn the_first_colon_splits_kind_from_arg() {
-        // A URL as the arg is the case that makes "first colon" load-bearing:
-        // `${file:https://x}` must not split at the scheme's colon.
+        // A URL has a colon of its own, and `${file:https://x}` must not split
+        // there.
         assert_eq!(
             refs("${file:https://x}"),
             vec![(Some("file".to_string()), "https://x".to_string())]
@@ -706,8 +691,7 @@ mod tests {
 
     #[test]
     fn substitution_is_single_pass() {
-        // The property that matters when the values are secrets: material that
-        // happens to contain `${…}` is never re-interpreted.
+        // A secret that contains `${…}` must never be read as a reference.
         let out = render("${a}", |_r| Ok("${b}".to_string())).expect("render");
         assert_eq!(out, "${b}");
     }
@@ -725,9 +709,8 @@ mod tests {
         assert_eq!(out, "machine h login u\n");
     }
 
-    /// The two consumers disagree about `$$`, and both are right: a credential
-    /// presentation is heph's own document, a driver option is somebody else's
-    /// shell text.
+    /// heph writes a credential presentation itself, so `$$` is its escape there.
+    /// A driver option can be shell text, where `$$` is the PID.
     #[test]
     fn an_escape_is_unescaped_by_render_and_reproduced_by_substitute() {
         assert_eq!(
@@ -740,8 +723,8 @@ mod tests {
         );
     }
 
-    /// The bug this split exists to remove: a field whose meaning changed
-    /// depending on whether a reference happened to be elsewhere in the string.
+    /// Otherwise `echo tmp.$$` would print something else as soon as a reference
+    /// is added to the same field.
     #[test]
     fn a_reference_elsewhere_does_not_change_what_the_rest_of_the_field_means() {
         let sub = |s: &str| {
@@ -753,7 +736,7 @@ mod tests {
         };
         assert_eq!(sub("echo tmp.$$"), "echo tmp.$$");
         assert_eq!(sub("echo tmp.$$ ${read://a:b}"), "echo tmp.$$ V");
-        // …and a kind heph does not own is left exactly as written.
+        // A form heph does not own stays exactly as written.
         assert_eq!(sub("${src:0:3} ${read://a:b}"), "${src:0:3} V");
         assert_eq!(sub("${FOO:-d} ${read://a:b}"), "${FOO:-d} V");
     }
@@ -766,9 +749,9 @@ mod tests {
             !has_deferred_ref("$${read://a:b}"),
             "an escaped one is text"
         );
-        // `src` is live too, and only in the shape that names a target.
+        // heph claims `src` only in the form that names a target.
         assert!(has_deferred_ref("${src://a:b}"));
-        // Bash, every one of them, and heph claims none.
+        // These are all bash, and heph claims none.
         for bash in [
             "${src:0:3}",
             "${src::3}",
@@ -778,19 +761,16 @@ mod tests {
         ] {
             assert!(!has_deferred_ref(bash), "{bash}");
         }
-        // `${env:NAME}` is not heph's syntax at all: it is legal bash
-        // (`${env:offset}`) and a template form several tools use, and the value
-        // it would have carried composes from a `pass_env` producer plus
-        // `${read:}` — see docs/DEFERRED_VALUES.md.
+        // `${env:NAME}` is legal bash (`${env:offset}`) and a template form that
+        // several tools use. See [`DEFERRED_KINDS`].
         assert!(!has_deferred_ref("${env:NAME}"));
-        // Somebody else's, always.
+        // A shell's own.
         assert!(!has_deferred_ref("${FOO:-default}"));
         assert!(!has_deferred_ref("${OUT}"));
     }
 
-    /// `${VAR:-default}` is the commonest bash brace form there is, and the
-    /// outer form is reproduced verbatim — so a reference heph resolves inside
-    /// one would silently never resolve.
+    /// heph reproduces the outer form, such as `${VAR:-default}`, as it is. So a
+    /// reference inside it would silently never resolve.
     #[test]
     fn a_reference_nested_inside_another_brace_form_is_refused() {
         for s in [
@@ -809,14 +789,14 @@ mod tests {
             msg.contains("`${read://a:b}` is nested inside `${FOO:-${read://a:b}}`"),
             "{msg}"
         );
-        // An inner `$$` is not a reference and does not trip it.
+        // An inner `$$` is not a reference, so it is accepted.
         parse("${FOO:-$$}").expect("an escape is not a nested reference");
-        // Neither does a `${` that is merely *after* a complete reference.
+        // So is a `${` *after* a complete reference.
         parse("${read://a:b} ${FOO:-d}").expect("two siblings are fine");
     }
 
-    /// Shell nesting heph does not own is one reference, closed by depth, and
-    /// reproduced byte for byte — beside a real reference too.
+    /// A nested shell form is one reference that heph does not own. heph
+    /// reproduces it byte for byte, also beside a reference of its own.
     #[test]
     fn shell_brace_forms_nest() {
         assert_eq!(
@@ -859,9 +839,8 @@ mod tests {
         assert_eq!(parse(&deep).expect("deep").len(), 1);
     }
 
-    /// An unterminated `${` is a shell program's business. Refusing it in every
-    /// string field would fail a `run` containing `sed 's/${/X/'`, which has
-    /// nothing to do with deferred values.
+    /// An unterminated `${` is valid in shell text. If every string field refused
+    /// it, a `run` with `sed 's/${/X/'` would fail.
     #[test]
     fn a_string_that_does_not_tokenize_is_not_ours() {
         assert!(parse("sed 's/${/X/'").is_err());
@@ -869,19 +848,19 @@ mod tests {
         assert!(first_deferred_ref("sed 's/${/X/'").is_none());
     }
 
-    /// `${resource:…}` is claimed only for an exact name; every other spelling —
-    /// a typo, a bash form, another kind — is somebody else's text.
+    /// heph claims `${resource:…}` only for a well-formed pool name. Every other
+    /// spelling is plain text: a typo, a bash form or another kind.
     #[test]
     fn resource_references_adversarial() {
         let first = |s: &str| first_deferred_ref(s).map(|r| r.raw.to_string());
         // Claimed: an exact name.
         assert_eq!(first("${resource:cpu}").as_deref(), Some("${resource:cpu}"));
         assert!(has_deferred_ref("${resource:memory}"));
-        // Any pool name is claimed, a custom one or one no engine knows.
+        // Any pool name is claimed, even one that the engine does not know.
         assert!(has_deferred_ref("${resource:gpu}"));
         assert!(has_deferred_ref("${resource:cpus}"));
-        // Not claimed — not a pool name, a bash form, another kind — and
-        // reproduced verbatim by `substitute`, even beside a claimed one.
+        // Not claimed: no pool name, a bash form or another kind. `substitute`
+        // reproduces them as they are, even beside a claimed one.
         for other in [
             "${resource:}",
             "${resource:1gpu}",
@@ -935,9 +914,9 @@ mod tests {
         );
     }
 
-    /// `${endpoint:…}` is claimed for a well-formed name, refused for a
-    /// spelling only a mistyped name takes, and every bash form is the
-    /// shell's, reproduced byte for byte.
+    /// heph claims `${endpoint:…}` for a well-formed name, and refuses a spelling
+    /// that can only be a mistyped name. It reproduces every bash form byte for
+    /// byte.
     #[test]
     fn endpoint_template_forms() {
         let claimed_raws = |s: &str| -> Vec<String> {
@@ -991,8 +970,8 @@ mod tests {
         let max = format!("${{endpoint:a{}}}", "b".repeat(31));
         assert!(has_deferred_ref(&max), "{max}");
 
-        // Not claimed: the shell's, reproduced verbatim even beside a claimed
-        // one.
+        // Not claimed: the shell's. They are reproduced as they are, even beside
+        // a claimed one.
         for shell in [
             "${endpoint:-x}",
             "${endpoint:2}",
@@ -1025,7 +1004,8 @@ mod tests {
             "echo $${endpoint:debug}"
         );
 
-        // Refused: claimed, so never run as text, and no name.
+        // Claimed, so they never run as text, but refused because they are no
+        // names.
         let over = format!("${{endpoint:a{}}}", "b".repeat(32));
         for typo in [
             "${endpoint:}",
@@ -1057,9 +1037,9 @@ mod tests {
         assert_eq!(sub("ü${endpoint:debug}ß"), "ü127.0.0.1:5ß");
     }
 
-    /// `${runtime_read:…}` is claimed exactly where `${read:…}` is — an absolute
-    /// address, with or without `|group` — and every other spelling is
-    /// somebody else's text.
+    /// heph claims `${runtime_read:…}` exactly where it claims `${read:…}`: with an
+    /// absolute address, with or without `|group`. Every other spelling is plain
+    /// text.
     #[test]
     fn runtime_read_references_adversarial() {
         let first = |s: &str| first_deferred_ref(s).map(|r| r.raw.to_string());
@@ -1070,7 +1050,7 @@ mod tests {
             assert_eq!(r.kind, Some(RUNTIME_READ_KIND), "{claimed}");
             assert!(is_value_kind(RUNTIME_READ_KIND));
         }
-        // Not claimed: bash forms, an escape, other spellings, a near-miss kind.
+        // Not claimed: bash forms, an escape, other spellings, a similar kind.
         for other in [
             "${runtime_read}",
             "${runtime_read:}",
@@ -1084,7 +1064,7 @@ mod tests {
             "${runtime_rea://x:y}",
         ] {
             assert!(!has_deferred_ref(other), "{other}");
-            // Reproduced verbatim beside a claimed one.
+            // Reproduced as it is beside a claimed one.
             let mixed = format!("{other} ${{runtime_read://a:b}}");
             let out = substitute(&mixed, DEFERRED_KINDS, |r| {
                 assert_eq!(r.raw, "${runtime_read://a:b}");
@@ -1093,23 +1073,23 @@ mod tests {
             .expect(other);
             assert_eq!(out.as_str(), format!("{other} V"), "{mixed}");
         }
-        // `runtime_reads` does not collide with `read` either way.
+        // `runtime_reads`, `runtime_read` and `read` are three different kinds.
         assert!(!claims(Some("runtime_reads"), "//x:y", DEFERRED_KINDS));
         assert!(!claims(Some(RUNTIME_READ_KIND), "//x:y", &[READ_KIND]));
         assert!(!claims(Some(READ_KIND), "//x:y", &[RUNTIME_READ_KIND]));
-        // Nested inside another: refused, naming the inner reference.
+        // Nested inside another: refused, and the message names the inner one.
         let msg = format!(
             "{:#}",
             parse("${runtime_read://${read://a:b}:c}").expect_err("nested")
         );
         assert!(msg.contains("`${read://a:b}` is nested"), "{msg}");
-        // A producer's bytes that look like a reference are never re-scanned.
+        // A producer's bytes that look like a reference are not scanned again.
         let out = substitute("${runtime_read://a:b}", DEFERRED_KINDS, |_| {
             Ok("${read://x:y}".to_string())
         })
         .expect("sub");
         assert_eq!(out, "${read://x:y}");
-        // The same reference twice in one field: both substituted.
+        // Both copies of one reference in a field are substituted.
         let mut seen = 0;
         let out = substitute(
             "${runtime_read://a:b}-${runtime_read://a:b}",
