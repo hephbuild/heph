@@ -4,12 +4,12 @@
 
 ## Core Concepts
 
-- **`Addr`** (`src/htaddr/`) — target address in `//package:name` format. The fundamental identifier for any target.
-- **`Matcher`** (`src/htmatcher/`) — a composable query predicate (by addr, label, package, prefix, or boolean combinations) used to select targets.
-- **`Provider`** (`src/engine/provider.rs`) — a source of target definitions. Implements `list`, `list_packages`, `get`, and `probe`. The `pluginbuildfile` provider discovers packages by walking the filesystem for `BUILD` files and evaluates them as Starlark.
-- **`Driver`** (`src/engine/driver.rs`) — executes targets. Given a `TargetSpec` from a provider, a driver `parse`s it into a `TargetDef` (with inputs/outputs/sandbox config), then `run`s it to produce `OutputArtifact`s.
-- **`Engine`** (`src/engine/engine.rs`) — holds the provider and driver registries plus a local cache. Entry point for all queries and execution.
-- **`RequestState`** (`src/engine/request_state.rs`) — per-request context: cancellation token, and `Memoizer` instances for deduplicating in-flight `result` and `execute` calls. Dropped automatically cleans up the request registry.
+- **`Addr`** (`crates/model/src/htaddr/`) — target address in `//package:name` format. The fundamental identifier for any target.
+- **`Matcher`** (`crates/model/src/htmatcher/`) — a composable query predicate (by addr, label, package, prefix, or boolean combinations) used to select targets.
+- **`Provider`** (`crates/plugin/src/provider.rs`) — a source of target definitions. Implements `list`, `list_packages`, `get`, and `probe`. The `pluginbuildfile` provider discovers packages by walking the filesystem for `BUILD` files and evaluates them as Starlark.
+- **`Driver`** (`crates/plugin/src/driver.rs`) — executes targets. Given a `TargetSpec` from a provider, a driver `parse`s it into a `TargetDef` (with inputs/outputs/sandbox config), then `run`s it to produce `OutputArtifact`s.
+- **`Engine`** (`crates/engine/src/engine/engine.rs`) — holds the provider and driver registries plus a local cache. Entry point for all queries and execution.
+- **`RequestState`** (`crates/engine/src/engine/request_state.rs`) — per-request context: cancellation token, and `Memoizer` instances for deduplicating in-flight `result` and `execute` calls. Dropped automatically cleans up the request registry.
 - **Plugins** — every provider, driver, function, hook and runner belongs to a named plugin (`PluginParts`, registered with `Engine::register_plugin` / `register_plugin_factory`, or a cdylib named by its manifest). A component with no local name is reachable as `<plugin>`, one with a local name as `<plugin>.<local>`. Plugin names match `[a-z_][a-z0-9_]*`, `core` is reserved, and names are unique across builtins and cdylibs.
 - **Plugin hosts** (`docs/PLUGINS.md`, "Writing a host") — a plugin's manifest names the host that runs it: the engine's own `core.native` for a library, or one that another plugin provides, `<plugin>.<local>`. The author of a host implements `Adapter` (`crates/host-api`), which turns a guest's files into components; the builtin Starlark host implements the same trait. The engine loads each plugin once its hosts are there, whatever the order in `.hephconfig` (`crates/engine/src/engine/plugin_host.rs`), and ends the guests before the host. heph puts nothing of a host or of a guest's code into a key: a driver whose output depends on them has that in its def hash, on a host or not.
 - **Plugin functions** (`PluginFn`, `crates/plugin/src/function.rs`, `docs/PLUGIN_FUNCTIONS.md`) — a plugin may expose functions surfaced in BUILD files as `heph.<plugin>.<fn>(…)`; they are the plugin's, not a provider's, so a plugin can ship functions with no provider. The engine builds one `FunctionRegistry` keyed `(plugin, fn)` while plugins register and seals it before the first BUILD evaluation; every plugin reaches it through a per-engine `FunctionSlot` (`PluginInit.functions`; a loaded plugin calls it through `CreateCx.functions`), which errors before the seal and holds the registry weakly. A function is pure (see `PluginFn`'s docs). A function returns an `FnOutcome`: the value substituted at the call site plus any `target()`/`provider_state()` it **declared**. Declaring functions are the "build-file plugin" primitive — a wrapper (e.g. a codegen rule around the `exec` driver) that stands up targets for its caller. The buildfile provider checks declarations exactly as it checks `target()` (including parsing `transitive` through the same code), sorts them by name so a function's iteration order never reaches a def hash, and merges them into the calling package. Declarations cross the plugin protocol (`proto/protocol/function.proto`), so a loaded plugin's function declares targets exactly as an in-process one does. One hop no guard can police: a function that calls **another** plugin's function (by `(plugin, fn)`, through its `FunctionCaller`) must `FnOutcome::absorb` the inner outcome, or declarations stop at that hop.
@@ -47,13 +47,14 @@ When implementing a new `Driver`:
 
 ## Workspace Layout
 
-- `src/engine/` — core engine, provider/driver traits, query, result, caching
-- `src/pluginbuildfile/` — filesystem `Provider` that reads Starlark `BUILD` files
-- `src/pluginexec/` — `Driver` that executes targets as subprocesses
-- `src/htaddr/`, `src/htmatcher/` — address and matcher parsing
-- `src/hasync/` — cancellation token abstraction over `tokio`
-- `src/hmemoizer/` — async memoizer for deduplicating concurrent requests
-- `src/commands/` — CLI subcommands (`run`, `inspect`, `bootstrap`)
+- `crates/engine/src/engine/` — core engine, query, result, caching
+- `crates/plugin/src/` — provider/driver traits
+- `crates/plugin-buildfile/src/pluginbuildfile/` — filesystem `Provider` that reads Starlark `BUILD` files
+- `crates/plugin-exec/src/pluginexec/` — `Driver` that executes targets as subprocesses
+- `crates/model/src/htaddr/`, `crates/model/src/htmatcher/` — address and matcher parsing
+- `crates/core/src/hasync/` — cancellation token abstraction over `tokio`
+- `crates/core/src/hmemoizer/` — async memoizer for deduplicating concurrent requests
+- `src/commands/` — CLI subcommands (`run`, `query`, `inspect`, `tool`)
 - `proto/protocol/` — the plugin protocol's `.proto` files
 - `crates/plugin-abi`, `crates/plugin-link-*` — the protocol, its C layer and the links that carry it
 - `crates/plugin-runtime`, `crates/plugin-sdk` — heph's end of it and the plugin's
