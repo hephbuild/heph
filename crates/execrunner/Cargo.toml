@@ -30,7 +30,9 @@ sha2 = "0.11"
 tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
 security-framework = "3.7"
+security-framework-sys = "2.17"
 
 [dev-dependencies]
 hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }

@@ -33,63 +33,12 @@ pub struct SystemStore;
 impl OsStore for SystemStore {
     #[cfg(target_os = "macos")]
     fn read(&self) -> anyhow::Result<OsCas> {
-        keychain::read()
+        super::trust_settings::read()
     }
 
     #[cfg(not(target_os = "macos"))]
     fn read(&self) -> anyhow::Result<OsCas> {
         Ok(read_distribution(Path::new("/")))
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod keychain {
-    use super::OsCas;
-    use anyhow::Context as _;
-    use rustls_pki_types::CertificateDer;
-    use security_framework::trust_settings::{
-        Domain, TrustSettings, TrustSettingsForCertificate as Trust,
-    };
-    use std::collections::HashSet;
-
-    /// The certificates that the trust settings name. A certificate that is only
-    /// in a keychain does not count, because an interceptor's intermediates are
-    /// there too.
-    pub(super) fn read() -> anyhow::Result<OsCas> {
-        let mut seen = HashSet::new();
-        let (mut added, mut public, mut denied) = (Vec::new(), Vec::new(), Vec::new());
-        // macOS asks the domains in this order, and the first answer counts.
-        for domain in [Domain::User, Domain::Admin, Domain::System] {
-            let settings = TrustSettings::new(domain);
-            let certs = settings
-                .iter()
-                .with_context(|| format!("read the {domain:?} trust settings"))?;
-            for cert in certs {
-                let der = CertificateDer::from(cert.to_der());
-                let trust = settings
-                    .tls_trust_settings_for_certificate(&cert)
-                    .with_context(|| format!("read a {domain:?} trust setting"))?
-                    // Settings without a result mean a trusted root.
-                    .unwrap_or(Trust::TrustRoot);
-                let into = match trust {
-                    Trust::TrustRoot | Trust::TrustAsRoot => match domain {
-                        Domain::System => &mut public,
-                        Domain::User | Domain::Admin => &mut added,
-                    },
-                    Trust::Deny => &mut denied,
-                    // This domain does not decide, so the next one can.
-                    Trust::Unspecified | Trust::Invalid => continue,
-                };
-                if seen.insert(der.clone()) {
-                    into.push(der);
-                }
-            }
-        }
-        Ok(OsCas {
-            added: added.into_iter().collect(),
-            public: public.into_iter().collect(),
-            denied: denied.into_iter().collect(),
-        })
     }
 }
 
