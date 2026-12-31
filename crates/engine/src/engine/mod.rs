@@ -139,9 +139,9 @@ mod revdeps;
 pub mod spec;
 pub use result::ArtifactMeta;
 pub use result::BatchResult;
-pub use result::CopyOutputs;
 pub use result::EResult;
 pub use result::OutputMatcher;
+pub use result::OutputPaths;
 pub use result::ResultOptions;
 pub use result::{InteractiveInner, InteractiveWrapper, RunEnd, TerminalUse};
 pub use result::{culprit_on_chain, failure_record_of, walk_failure_record};
@@ -173,6 +173,7 @@ pub use log_api::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use plugin_files::PluginFileCounters;
+mod in_place_built;
 mod output_case;
 #[cfg(feature = "test-support")]
 pub use output_case::fail_on_clash as fail_on_clash_for_tests;

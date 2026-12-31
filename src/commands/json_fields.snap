@@ -244,6 +244,7 @@ inspect failure	failed_at	number?	free	default
 inspect failure	file	string?	free	default
 inspect failure	fixes	string?	free	default
 inspect failure	fixes_not_written	object?	free	default
+inspect failure	fixes_not_written.cause	"built_file"	free	default
 inspect failure	fixes_not_written.cause	"frozen"	free	default
 inspect failure	fixes_not_written.cause	"high_exit"	free	default
 inspect failure	fixes_not_written.cause	"moved_source"	free	default
@@ -575,6 +576,7 @@ run	exit_code	number?	free	default
 run	failure	object?	free	default
 run	failure.fixes	string?	free	default
 run	failure.fixes_not_written	object?	free	default
+run	failure.fixes_not_written.cause	"built_file"	free	default
 run	failure.fixes_not_written.cause	"frozen"	free	default
 run	failure.fixes_not_written.cause	"high_exit"	free	default
 run	failure.fixes_not_written.cause	"moved_source"	free	default

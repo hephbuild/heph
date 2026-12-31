@@ -1737,3 +1737,45 @@ async fn lint_accepts_an_assertion_past_a_type_defined_on_the_interface() -> any
     ws.run("//app:lint-check").await?;
     Ok(())
 }
+
+/// `lint` updates the package's own sources in place, and declares every file
+/// it lints as an output, a generated one included. It reads that one from the
+/// target that builds it, not from the tree, so heph's refusal to turn a built
+/// file into a source (`in_place_refuses_a_file_another_target_built`) is not
+/// about it: the fixes still land, and a second run passes.
+///
+/// It does not show that the generated file stays out of the tree. `lint`
+/// writes `lib/gen.go` there, as it did before that refusal existed, and the
+/// copy goes stale once the generator changes.
+#[tokio::test]
+async fn lint_fix_with_generated_sources() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(".golangci.yml", &only_linters("misspell", true));
+    ws.write_file(
+        "lib/two.go",
+        "package lib\n\n// Two is what you recieve after Gen.\nfunc Two() int { return Gen + 1 }\n",
+    );
+    ws.write_build_file(
+        "lib",
+        r#"
+target(
+    name = "gen",
+    driver = "bash",
+    run = "printf 'package lib\\n\\nconst Gen = 1\\n' > $OUT",
+    out = "gen.go",
+)
+
+provider_state(provider = "go", go_codegen_deps = ["//lib:gen"])
+"#,
+    );
+    let result = ws.run("//lib:lint").await?;
+    assert!(
+        paths_of(&result).contains(&"lib/gen.go".to_string()),
+        "the generated file is one of its outputs"
+    );
+    let two = read(&ws, "lib/two.go")?;
+    assert!(two.contains("you receive after"), "not fixed: {two}");
+    ws.run("//lib:lint").await?;
+    Ok(())
+}

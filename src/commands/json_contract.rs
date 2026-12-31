@@ -679,6 +679,7 @@ mod tests {
                 ("", "\"signal\""),
                 ("", "\"high_exit\""),
                 ("", "\"moved_source\""),
+                ("", "\"built_file\""),
                 ("", "\"frozen\""),
                 ("", "\"write_failed\""),
                 ("", "\"unknown\""),
@@ -1106,6 +1107,7 @@ mod tests {
             C::Signal,
             C::HighExit,
             C::MovedSource,
+            C::BuiltFile,
             C::Frozen,
             C::WriteFailed,
             C::Unknown,
@@ -1115,6 +1117,7 @@ mod tests {
                 C::Signal
                 | C::HighExit
                 | C::MovedSource
+                | C::BuiltFile
                 | C::Frozen
                 | C::WriteFailed
                 | C::Unknown => {}

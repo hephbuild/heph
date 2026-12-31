@@ -5,7 +5,7 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-use crate::codegen_index_write::{copy_target, must_row, run_on, status};
+use crate::codegen_index_write::{copy_target, must_row, run_on, run_with, status, write_section};
 use crate::common;
 use anyhow::Context as _;
 
@@ -1161,5 +1161,195 @@ target(
         !slot_dir(&ws.engine, ADDR).join("fixes.txt").exists(),
         "no fixes.txt for a run that wrote nothing"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// A file another target built never becomes a source: an `in_place` output that
+// the target also reads from the tree is refused when it collected one (D13).
+// ---------------------------------------------------------------------------
+
+/// `//p:gen` builds `p/data/built.txt` with the codegen attribute `mode`, and
+/// `//p:upper` uppercases every `p/data/*.txt` it is given, in place, then runs
+/// `tail`. `inputs` is the attributes that say what it is given.
+fn built_file_package(mode: &str, inputs: &str, tail: &str) -> String {
+    format!(
+        r#"
+target(
+    name = "gen",
+    driver = "bash",
+    run = "printf built > $OUT",
+    out = "data/built.txt",
+    {mode}
+)
+
+target(name = "sources", driver = "group", deps = [glob("data/s*.txt")])
+
+target(
+    name = "upper",
+    driver = "bash",
+    {inputs}
+    out = "data/*.txt",
+    codegen = "in_place",
+    run = "for f in data/*.txt; do up=$(tr a-z A-Z < \"$f\"); printf '%s' \"$up\" > \"$f\"; done; {tail}",
+)
+"#
+    )
+}
+
+/// `inputs` of [`built_file_package`]: `//p:gen`, and the target's own outputs.
+const GEN_AND_OWN: &str = r#"deps = [":gen", "//@heph/introspect:outputs"],"#;
+
+fn built_file_workspace(mode: &str, inputs: &str, tail: &str) -> Workspace {
+    let ws = Workspace::new();
+    ws.write_build_file("p", &built_file_package(mode, inputs, tail));
+    ws.write_file("p/data/src.txt", "hello");
+    ws
+}
+
+/// Written back, `built.txt` would be a source file from then on, and the next
+/// run would find it twice: once in the tree, once from `//p:gen`. The error
+/// names the file and the target that built it, and nothing is written, the
+/// target's own source included, nor cached: a second run fails too. However
+/// the target spells its read of the tree. A source file that arrives through
+/// a `group` or a glob is no such file.
+#[tokio::test]
+async fn in_place_refuses_a_file_another_target_built() -> anyhow::Result<()> {
+    for inputs in [
+        GEN_AND_OWN,
+        r#"deps = [":gen", glob("data/*.txt", exclude = ["data/none.txt"])],"#,
+        r#"deps = [":gen", file("data/src.txt")],"#,
+        r#"deps = [":gen"], runtime_deps = [glob("data/*.txt")],"#,
+    ] {
+        let ws = built_file_workspace("", inputs, "true");
+        for run in ["first", "second"] {
+            let Err(err) = ws.run("//p:upper").await else {
+                panic!("{inputs}: the {run} run wrote a built file back");
+            };
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("p/data/built.txt is built by //p:gen, and //p:upper would write it"),
+                "{inputs}: {run} run: {msg}"
+            );
+        }
+        assert!(!ws.dir.path().join("p/data/built.txt").exists(), "{inputs}");
+        assert_eq!(read(&ws, "p/data/src.txt"), "hello", "{inputs}");
+    }
+
+    let ws = built_file_workspace(
+        "",
+        r#"deps = [":sources", glob("data/src.*"), "//@heph/introspect:outputs"],"#,
+        "true",
+    );
+    ws.run("//p:upper").await?;
+    assert_eq!(read(&ws, "p/data/src.txt"), "HELLO");
+    Ok(())
+}
+
+/// The check holds for what a failed run leaves too: the target fails as its
+/// tool did, nothing is written, and the record says which file and whose.
+#[tokio::test]
+async fn in_place_refuses_a_built_file_after_a_failure() -> anyhow::Result<()> {
+    let ws = built_file_workspace("", GEN_AND_OWN, "exit 1");
+    let failed = resolve_failing(&ws.engine, "//p:upper", &ResultOptions::default()).await?;
+    assert!(!ws.dir.path().join("p/data/built.txt").exists());
+    assert_eq!(read(&ws, "p/data/src.txt"), "hello");
+
+    let failure = failed.of("//p:upper");
+    assert_eq!(
+        failure.fixes,
+        Some(FailureFixes::NotWritten(FixesNotWritten::BuiltFile)),
+        "{}",
+        failed.error
+    );
+    let detail = not_written_detail(failure);
+    assert!(says(detail, "p/data/built.txt"), "{detail:?}");
+    assert!(says(detail, "//p:gen"), "{detail:?}");
+    Ok(())
+}
+
+/// An `in_place` output the target does not read from the tree is not a source
+/// it updates: copying a built file in is what such a target is for.
+#[tokio::test]
+async fn in_place_vendoring_is_allowed() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"
+target(name = "gen", driver = "bash", run = "printf built > $OUT", out = "built.txt")
+
+target(
+    name = "vendor",
+    driver = "bash",
+    deps = [":gen"],
+    out = "built.txt",
+    codegen = "in_place",
+    run = "true",
+)
+"#,
+    );
+    ws.run("//p:vendor").await?;
+    assert_eq!(read(&ws, "p/built.txt"), "built");
+    Ok(())
+}
+
+/// A file its own target writes to the tree (`codegen = "copy"`) stays that
+/// target's: it is left alone, as before, and the sources beside it are still
+/// updated.
+#[tokio::test]
+async fn in_place_leaves_a_copy_targets_file_to_it() -> anyhow::Result<()> {
+    let ws = built_file_workspace(r#"codegen = "copy","#, GEN_AND_OWN, "true");
+    ws.run("//p:upper").await?;
+    assert_eq!(read(&ws, "p/data/built.txt"), "built");
+    assert_eq!(read(&ws, "p/data/src.txt"), "HELLO");
+    Ok(())
+}
+
+/// The same on a checkout with no codegen index, as in CI: a `--frozen` run
+/// records nothing in it, so only the declaration says whose the file is.
+#[tokio::test]
+async fn frozen_leaves_a_copy_targets_file_to_it_without_an_index() -> anyhow::Result<()> {
+    let ws = built_file_workspace(
+        r#"codegen = "copy","#,
+        GEN_AND_OWN,
+        "printf built > data/built.txt",
+    );
+    ws.write_file("p/data/src.txt", "HELLO");
+    ws.write_file("p/data/built.txt", "built");
+    write_section(&ws, &["/p/data/built.txt"]);
+    let opts = ResultOptions {
+        frozen: true,
+        ..ResultOptions::default()
+    };
+    run_with(&ws.engine, "//p:upper", &opts).await
+}
+
+/// What an input's filter leaves out is not in the sandbox, so it is not what
+/// the run collected at that path.
+#[tokio::test]
+async fn in_place_ignores_a_built_file_its_input_filters_out() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"
+target(
+    name = "gen",
+    driver = "bash",
+    run = "mkdir -p data; printf built > data/new.txt; printf other > other.md",
+    out = ["data/new.txt", "other.md"],
+)
+
+target(
+    name = "upper",
+    driver = "bash",
+    deps = {"data": [":gen[p/other.md]"], "own": ["//@heph/introspect:outputs"]},
+    out = "data/*.txt",
+    codegen = "in_place",
+    run = "mkdir -p data; test ! -e data/new.txt; tr a-z A-Z < other.md > data/new.txt",
+)
+"#,
+    );
+    ws.run("//p:upper").await?;
+    assert_eq!(read(&ws, "p/data/new.txt"), "OTHER");
     Ok(())
 }

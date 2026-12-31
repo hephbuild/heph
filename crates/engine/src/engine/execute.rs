@@ -5,7 +5,7 @@ use crate::engine::error::SandboxFate;
 use crate::engine::link::{self, LinkedTargetDef, LinkedTargetDefInput};
 use crate::engine::provider::TargetSpec;
 use crate::engine::request_state::RequestState;
-use crate::engine::result::{OutputMatcher, ResultOptions};
+use crate::engine::result::{OutputMatcher, ResultArtifact, ResultOptions};
 use crate::engine::{Engine, InteractiveInner, InteractiveWrapper, TerminalUse};
 use anyhow::Context;
 use async_recursion::async_recursion;
@@ -158,6 +158,10 @@ impl Engine {
             .clone()
             .inputs_result_exec(rs.clone(), addr, &def.inputs)
             .await?;
+        let built = self
+            .built_inputs(&rs, def, &deps_result)
+            .await
+            .with_context(|| format!("listing what {addr} updates in the tree"))?;
 
         // Which scratch slots the run declares. They are taken in
         // `admit_with_credentials`, after the credentials and before the
@@ -412,6 +416,14 @@ impl Engine {
                 // Checked here, so that a clash fails the target as a failed
                 // run does.
                 let run = crate::engine::output_case::fail_on_clash(addr, run).await;
+                let run = match (run, &built) {
+                    (Ok(res), Some(built)) => built
+                        .refuse(res.artifacts.iter().cloned().map(ResultArtifact::from_run))
+                        .await
+                        .stage(Boundary::Run, addr)
+                        .map(|()| res),
+                    (run, _) => run,
+                };
 
                 let res = match run {
                     Ok(res) => res,
@@ -503,7 +515,13 @@ impl Engine {
                             // sandbox still holds their tars: nothing removes
                             // it before the fill is done.
                             let write_back = self
-                                .materialize_codegen_on_failure(&rs, def, shell, &err)
+                                .materialize_codegen_on_failure(
+                                    &rs,
+                                    def,
+                                    shell,
+                                    &err,
+                                    built.as_ref(),
+                                )
                                 .await;
                             let fill = crate::engine::failure_slot::Fill {
                                 addr,

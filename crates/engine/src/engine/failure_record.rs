@@ -497,9 +497,9 @@ pub(crate) fn compact_as(
     if let Some(why) = hplugin::error::failure_out_not_kept(e) {
         rec.left_behind.get_or_insert_default().outputs_not_kept = why.to_vec();
     }
-    // Only under a reason the line explains: a refusal under the moved
-    // source, an error under the failed write. Under `--frozen` (or a
-    // signal) nothing was attempted, so the record leaves out a collect's
+    // Only under a reason the line explains: a refusal under the moved source
+    // or the built file, an error under the failed write. Under `--frozen` (or
+    // a signal) nothing was attempted, so the record leaves out a collect's
     // error.
     if let Some(why) = downcast_chain_ref::<hplugin::error::FixesNotWrittenWhy>(e)
         && downcast_chain_ref::<FailureSlot>(e).is_some_and(|s| {
@@ -508,6 +508,7 @@ pub(crate) fn compact_as(
                 Some(hplugin::error::FailureFixes::NotWritten(
                     hplugin::error::FixesNotWritten::WriteFailed
                         | hplugin::error::FixesNotWritten::MovedSource
+                        | hplugin::error::FixesNotWritten::BuiltFile
                 ))
             )
         })

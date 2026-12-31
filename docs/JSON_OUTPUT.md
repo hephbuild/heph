@@ -676,7 +676,7 @@ has the example).
 | `out` | the `failure_out` matches; null when none matched |
 | `not_kept` | why the `failure_out` matches were not kept: the error chain as a string array, one frame per error, outermost first, each on one line. Null when they were kept or there were none to keep. Its wording is not contract |
 | `fixes` | the list of files an `in_place` write-back changed; null when none |
-| `fixes_not_written` | `{cause, detail}`: why the `in_place` write-back wrote nothing; null when it wrote, or had nothing to write. `cause` is `signal`, `high_exit`, `moved_source`, `frozen`, `write_failed`, or `unknown` (a cause this heph does not know, or a record that kept none). `detail` is what the refusal or the failed write said: its error chain as a string array, one frame per error, outermost first, each on one line. `detail` is null when it said nothing. Its wording is not contract |
+| `fixes_not_written` | `{cause, detail}`: why the `in_place` write-back wrote nothing; null when it wrote, or had nothing to write. `cause` is `signal`, `high_exit`, `moved_source`, `built_file` (it would write a file that another target built), `frozen`, `write_failed`, or `unknown` (a cause this heph does not know, or a record that kept none). `detail` is what the refusal or the failed write said: its error chain as a string array, one frame per error, outermost first, each on one line. `detail` is null when it said nothing. Its wording is not contract |
 
 For a target whose source file did not evaluate, `heph inspect failure //d:t`
 prints the file's record: `addr` null, `file` `d/BUILD`. It answers for
