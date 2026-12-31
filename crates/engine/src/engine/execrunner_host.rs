@@ -47,7 +47,8 @@ pub struct EngineRunnerHost {
     /// memoizer instead of failing with a typed `CycleError`. See
     /// `ProviderExecutor::result`.
     parsed: Mutex<HashMap<String, RunnerConfig>>,
-    /// Each runner target's answer, asked once for the config beside it.
+    /// The answer of each runner target, with the config it was asked for. heph
+    /// asks a runner again only if its config changes.
     networks: Mutex<HashMap<Addr, (RunnerConfig, NetworkAnswer)>>,
 }
 
@@ -70,8 +71,8 @@ pub(crate) struct LiveRun {
     presented: BTreeSet<String>,
 }
 
-/// What a runner answered of its network ([`RunnerRegistry::network`]): `None`
-/// when it does not say.
+/// The CAs of a runner that is on this machine's network
+/// ([`RunnerRegistry::network`]). `None` if the runner does not say.
 type NetworkAnswer = Arc<Attempts<Option<Arc<RunnerCas>>>>;
 
 /// Holds a run in [`LiveRuns`], until the driver's `run` returned or was
@@ -138,11 +139,11 @@ impl EngineRunnerHost {
         }
     }
 
-    /// What the runner at `addr`, which the run `run_id` declares, has of CAs.
-    /// `None`: its targets get nothing of this machine's network.
+    /// The CAs of the runner at `addr`, which the run `run_id` declares. With
+    /// `None`, its targets do not get the CAs added to this machine.
     ///
-    /// Fails only where the spawn would: the runner cannot be read, or does not
-    /// start.
+    /// Fails only where the spawn would fail too: heph cannot read the runner, or
+    /// the runner does not start.
     async fn runner_cas(
         &self,
         engine: &Engine,
@@ -151,7 +152,8 @@ impl EngineRunnerHost {
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<Option<Arc<RunnerCas>>> {
         let (cfg, _) = self.resolve(run_id, addr).await?;
-        // Not in the attempt below, which targets share, and which only warns.
+        // Outside the attempt below, whose failure is only a warning. A runner
+        // that does not start fails the target.
         let runner = addr.r#ref.format();
         self.registry.start(&runner, &cfg, ctoken).await?;
         let answer = {
@@ -184,7 +186,7 @@ impl EngineRunnerHost {
                 );
             })
         });
-        // Why it failed is in the warning.
+        // The warning above gives the reason for a failure.
         Ok(answer.await.unwrap_or_default())
     }
 
@@ -730,7 +732,8 @@ impl RunnerHost for EngineRunnerHost {
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<SpecRewrite> {
         let (engine, run) = self.live_run(run_id)?;
-        // First, so that a machine with nothing to add asks no runner.
+        // This comes first, so that heph asks no runner on a machine with nothing
+        // to add.
         if engine.machine.check().await.is_err() {
             return Ok(command);
         }
@@ -748,7 +751,7 @@ impl RunnerHost for EngineRunnerHost {
         let applied = engine
             .machine
             .apply_under(&mut command.env, &cas, &run.presented);
-        // Without: the command is as it was, and `machine` has warned if it failed.
+        // On an error the command is unchanged, and `machine` has already warned.
         if let Ok(applied) = applied.await {
             tracing::debug!(target_addr = %run.target.addr, ?applied, "added this machine's CAs");
         }

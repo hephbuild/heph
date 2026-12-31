@@ -1,10 +1,10 @@
 //! The CAs added to this machine, for the commands of targets
 //! (`docs/EXEC_RUNNERS.md`, "The CAs added to this machine").
 //!
-//! What a command gets is unit-tested in `execrunner`'s `machine`. Here: that it
-//! arrives, with no runner and under `wrap`, and that no key moves. That it is
-//! what a client needs, and entrypoints, are in `added_cas_client`; what a
-//! target takes from the host's variables is in `tests/credential.rs`.
+//! These tests show that the bundle reaches a command, with no runner and under
+//! `wrap`, and that no key changes. `execrunner`'s `machine` tests what is in the
+//! bundle. `added_cas_client` tests a real client, and entrypoints.
+//! `tests/credential.rs` tests variables that a target copies from the host.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -45,7 +45,7 @@ IlZ5BQjv3w==
 -----END CERTIFICATE-----
 ";
 
-/// The store of a machine to which nothing is added, and how often heph looked.
+/// The store of a machine without added CAs. It counts how often heph reads it.
 #[derive(Default)]
 struct Empty(AtomicU32);
 
@@ -56,7 +56,7 @@ impl OsStore for Empty {
     }
 }
 
-/// heph with `SSL_CERT_FILE` naming `ca`.
+/// The config of a heph whose `SSL_CERT_FILE` names `ca`.
 fn machine(store: &Arc<Empty>, ca: &Path) -> MachineConfig {
     MachineConfig {
         mode: Mode::Auto,
@@ -88,7 +88,7 @@ fn cas() -> anyhow::Result<(tempfile::TempDir, PathBuf, PathBuf)> {
     Ok((dir, one, two))
 }
 
-/// The second line of the PEM: what the bundle has if it has the CA.
+/// The second line of the PEM. A bundle with this line has the CA.
 pub(super) fn mark(ca: &str) -> &str {
     ca.lines().nth(1).expect("a line")
 }
@@ -124,11 +124,7 @@ async fn a_target_gets_the_bundle_and_heph_looks_once() -> anyhow::Result<()> {
     ws.write_build_file("p", &(target("a", "") + &target("b", "")));
 
     ws.get_spec("//p:a").await?;
-    assert_eq!(
-        store.0.load(Ordering::SeqCst),
-        0,
-        "a query looks for no CAs"
-    );
+    assert_eq!(store.0.load(Ordering::SeqCst), 0, "a query looked for CAs");
     for addr in ["//p:a", "//p:b"] {
         let got = show(&ws, addr).await?;
         assert!(
@@ -140,8 +136,9 @@ async fn a_target_gets_the_bundle_and_heph_looks_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// R2: with the settings off, on and changed, the keys are equal. A cache hit
-/// shows it: each engine gives back what the first one's run wrote.
+/// The CAs reach no cache key: without CAs, with one and with another one, the
+/// keys are equal. A cache hit shows this, because each engine returns what the
+/// first one wrote.
 #[tokio::test]
 async fn no_setting_reaches_a_key() -> anyhow::Result<()> {
     let (_dir, one, two) = cas()?;
@@ -154,7 +151,7 @@ async fn no_setting_reaches_a_key() -> anyhow::Result<()> {
             target("plain", ""),
             target("wrapped", r#"runner = "//p:runner""#),
             target("inputs", r#"cache = {"remote": False, "key_on": "inputs"}"#),
-            // Another key than `inputs` has would run it again.
+            // This runs again if the key of `inputs` changes.
             target("dependent", r#"deps = ["//p:inputs"]"#),
         ]
         .concat(),
@@ -173,7 +170,7 @@ async fn no_setting_reaches_a_key() -> anyhow::Result<()> {
     assert_eq!(
         store.0.load(Ordering::SeqCst),
         0,
-        "all cached: heph never looks"
+        "heph looked for CAs though everything is cached"
     );
     Ok(())
 }
@@ -199,7 +196,7 @@ impl Beside {
     }
 }
 
-/// The runner's own CA is still trusted, and under another runner it is not.
+/// The bundle has the runner's own CA. Under another runner it does not.
 #[tokio::test]
 async fn a_wrap_runners_ca_joins_for_its_targets_only() -> anyhow::Result<()> {
     let (_dir, one, two) = cas()?;
@@ -224,7 +221,7 @@ async fn a_wrap_runners_ca_joins_for_its_targets_only() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The store has 5 seconds to answer. A cancelled run does not wait for it.
+/// heph waits 5 seconds for the store. A cancelled run must not wait that long.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_cancelled_while_heph_looks_stops_at_once() -> anyhow::Result<()> {
     #[derive(Default)]
@@ -263,8 +260,8 @@ async fn a_run_cancelled_while_heph_looks_stops_at_once() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// A runner target that writes its environment into `runner.json` would put the
-/// path into every key.
+/// Without this, a runner target that writes its environment into `runner.json`
+/// puts the bundle's path into the key of every target of the runner.
 #[tokio::test]
 async fn a_runner_that_records_the_bundle_is_refused() -> anyhow::Result<()> {
     let (_dir, one, _) = cas()?;

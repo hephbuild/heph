@@ -1,6 +1,6 @@
-//! A `runner.json` is in the key of every target of its runner, so it may hold
-//! nothing of one machine's network. A runner target that writes down its whole
-//! environment would do that: it has the CA variables too.
+//! A `runner.json` is in the key of every target of its runner, so it must not
+//! depend on the network of one machine. A runner target that writes down its
+//! whole environment breaks this, because it has the CA variables too.
 
 use super::table::PROXY_VARS;
 use crate::config::{RUNNER_JSON, RunnerConfig};
@@ -9,15 +9,15 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-/// Looks at each `runner.json` that an engine reads.
+/// Checks each `runner.json` that an engine reads.
 #[derive(Debug)]
 pub(super) struct RunnerJsonCheck {
-    /// heph's, which the folder of the bundles is in.
+    /// heph's home, which holds the folder of the bundles.
     home: PathBuf,
     /// How a path in the folder of the bundles starts: as heph writes it, and
     /// with links followed.
     prefixes: OnceLock<Vec<String>>,
-    /// The runners that heph warned of.
+    /// The runners that heph has warned about.
     warned: Mutex<HashSet<String>>,
 }
 
@@ -30,8 +30,8 @@ impl RunnerJsonCheck {
         }
     }
 
-    /// Refuse a runner whose config names one of heph's bundles, and warn once of
-    /// one whose config holds a proxy.
+    /// Refuse a runner whose config names one of heph's bundles. Warn once about
+    /// a runner whose config holds a proxy.
     pub(super) fn check(&self, addr: &str, cfg: &RunnerConfig) -> anyhow::Result<()> {
         let prefixes = self.prefixes.get_or_init(|| {
             let prefix =
@@ -75,8 +75,8 @@ impl RunnerJsonCheck {
     }
 }
 
-/// Every string in `value`: where it is, the name of the field it is directly
-/// in, and the string. A field's name counts as a string too.
+/// Calls `visit` for every string in `value`, with where it is, the name of the
+/// field that holds it, and the string. The name of a field is a string too.
 fn strings(value: &Value, at: &str, visit: &mut impl FnMut(&str, &str, &str)) {
     match value {
         Value::String(text) => {
@@ -137,7 +137,7 @@ mod tests {
             ),
             (json!({"x": {bundle: 1}}), &format!("config.x.{bundle}")),
         ] {
-            // As the engine names its home, and through a link.
+            // The engine can name its home through a link.
             for home in [&home, &link] {
                 let (result, _) = check(home, config.clone());
                 let err = result.expect_err("refused");
@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn a_path_beside_the_bundles_is_not() {
+    fn a_path_beside_the_bundles_is_accepted() {
         let home = Path::new("/h/.heph");
         for path in [
             "/h/.heph/machine",

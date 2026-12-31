@@ -1,8 +1,8 @@
 //! The file that the CA variables name: `<heph home>/machine/<sha256>.pem`.
 //!
-//! PEM certificates under a header of comments. The header is for a heph started
-//! with the variables set (see [`super::inherit`]): heph's own values for them,
-//! and which of the certificates are a runner's.
+//! The file holds PEM certificates under a header of comments. A heph that starts
+//! with the variables set reads the header (see [`super::inherit`]). It says what
+//! values heph itself had for them, and which certificates are a runner's.
 //!
 //! ```text
 //! # heph CA bundle 1
@@ -38,7 +38,8 @@ const UNUSED_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const ABANDONED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 const TEMP_PREFIX: &str = ".tmp-";
 
-/// More than any bundle that heph writes: a few sources of the largest size.
+/// Larger than any bundle that heph writes, even from a few of the largest
+/// sources.
 const MAX_BUNDLE_BYTES: u64 = 8 * certs::MAX_SOURCE_BYTES;
 
 /// Whether the header can hold a variable called `name`.
@@ -46,9 +47,9 @@ pub(crate) fn is_plain_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// The text of a bundle of `all`, some of which are a runner's (`runner`).
-/// `own` is heph's environment. Besides the [`CA_VARS`], the bundle takes the
-/// place of its values of `copied`, which are [plain](is_plain_name).
+/// The text of a bundle with the certificates `all`. Those also in `runner` are
+/// a runner's. The header has the values in `own`, heph's environment, of the
+/// [`CA_VARS`] and of `copied`, whose names are [plain](is_plain_name).
 pub(crate) fn render<'a>(
     own: &OwnEnv,
     copied: impl IntoIterator<Item = &'a str>,
@@ -90,15 +91,16 @@ pub(crate) fn render<'a>(
     out
 }
 
-/// What a bundle says besides its certificates.
+/// What the header of a bundle says.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Opened {
-    /// Of each variable that the header names, heph's own value.
+    /// The value that heph itself had for each variable, or `None` if it had none.
     pub(crate) env: Vec<(String, Option<OsString>)>,
+    /// The certificates that are a runner's.
     pub(crate) runner: CertSet,
 }
 
-/// Whether `path` is where a heph, whichever its home is, puts a bundle.
+/// Whether `path` has the form of a bundle's path, in the home of any heph.
 pub(crate) fn is_bundle_path(path: &Path) -> bool {
     path.is_absolute()
         && path.extension().is_some_and(|e| e == EXTENSION)
@@ -115,7 +117,7 @@ pub(crate) fn is_bundle_path(path: &Path) -> bool {
 
 /// The bytes of the bundle at `path`, if they match its name.
 fn read_intact(path: &Path) -> Option<Vec<u8>> {
-    // Before the open, which a pipe would block.
+    // This check comes before the open, because opening a pipe can block.
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
@@ -129,10 +131,11 @@ fn read_intact(path: &Path) -> Option<Vec<u8>> {
     (hex(&sha256(&bytes)) == name).then_some(bytes)
 }
 
-/// Open the bundle at `path`. `None` if it is not one, or was changed.
+/// Read the header of the bundle at `path`. `None` if the file is not a bundle,
+/// or does not match its hash.
 ///
-/// Anybody can write a file that matches its hash, with any name in its header.
-/// So a value in it is only for a variable that names this very bundle.
+/// Anybody can write a file that matches its hash, with any variable in its
+/// header. So use a value only for a variable that names this bundle.
 pub(crate) fn open(path: &Path) -> Option<Opened> {
     if !is_bundle_path(path) {
         return None;
@@ -151,7 +154,8 @@ pub(crate) fn open(path: &Path) -> Option<Opened> {
                 Some((name, value)) => (name, Some(STANDARD.decode(value).ok()?)),
                 None => (rest, None),
             };
-            // What the process's environment cannot hold, no heph wrote.
+            // An environment cannot hold a value with a NUL, so heph did not write
+            // this one.
             if is_plain_name(name) && value.as_ref().is_none_or(|v| !v.contains(&0)) {
                 env.push((name.to_string(), value.map(OsString::from_vec)));
             }
@@ -174,11 +178,11 @@ pub(crate) fn open(path: &Path) -> Option<Opened> {
     Some(Opened { env, runner })
 }
 
-/// Make sure that `dir` holds the bundle `text`, and say where.
+/// Make sure that `dir` holds the bundle `text`, and return its path.
 ///
-/// One that is there and intact only gets a new date, which is what keeps it
-/// from being deleted. Else it is written beside, and renamed: nobody reads half
-/// a bundle, and one that a target has open is never written to.
+/// An intact bundle only gets a new date, so that [`sweep`] keeps it. Otherwise
+/// heph writes a temporary file and renames it. So nobody reads half a bundle,
+/// and heph never writes to a bundle that a target has open.
 pub(crate) fn ensure(dir: &Path, text: &str) -> anyhow::Result<PathBuf> {
     let path = dir.join(format!("{}.{EXTENSION}", hex(&sha256(text.as_bytes()))));
     if read_intact(&path).is_some()
@@ -189,8 +193,8 @@ pub(crate) fn ensure(dir: &Path, text: &str) -> anyhow::Result<PathBuf> {
         return Ok(path);
     }
     std::fs::create_dir_all(dir).with_context(|| format!("create {dir:?}"))?;
-    // A container may run as another user. Whoever cannot enter heph's home
-    // still cannot get here.
+    // A container may run as another user. A user who cannot enter heph's home
+    // still cannot read the bundles.
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
         .with_context(|| format!("open {dir:?} to other users"))?;
     let mut file = tempfile::Builder::new()
@@ -207,8 +211,8 @@ pub(crate) fn ensure(dir: &Path, text: &str) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-/// Delete the bundles in `dir` that nobody used for 30 days, and what a killed
-/// heph left there. Best effort.
+/// Delete the bundles in `dir` that no heph used for [`UNUSED_FOR`], and the
+/// temporary files of a killed heph. A failure is only logged.
 pub(crate) fn sweep(dir: &Path, now: SystemTime) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -337,6 +341,6 @@ mod tests {
         sweep(&dir, SystemTime::now());
         assert!(!unused.exists());
         assert!(used.exists());
-        assert!(mine.exists(), "not a file of heph's");
+        assert!(mine.exists(), "heph did not write this file");
     }
 }

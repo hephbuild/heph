@@ -1,5 +1,5 @@
-//! What an engine knows of its machine's CAs, and what a command gets of them.
-//! Found at most once, when the first command is about to start.
+//! What an engine knows about its machine's CAs, and which of them a command gets.
+//! heph looks for them once, when the first command is about to start.
 
 use super::attempts::Attempts;
 use super::certs::{CertSet, NamedFile, Sha, read_named, read_source_or_skip};
@@ -17,18 +17,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-/// `off` and `on`; without it heph decides.
+/// Its value is `off` or `on`. Without it heph decides ([`Mode::Auto`]).
 pub const MODE_ENV: &str = "HEPH_ADDED_CAS";
 
-/// How long the machine's store and files may take, and a bundle's write.
+/// How long heph waits for the machine's store, for files that variables name, or
+/// for the write of a bundle.
 const LIMIT: Duration = Duration::from_secs(5);
 
-/// When the settings apply.
+/// When commands get the bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// On a machine that has something to add.
+    /// Only on a machine that has something to add.
     Auto,
-    /// Even when heph finds nothing to add.
+    /// Also when heph finds nothing to add.
     On,
     Off,
 }
@@ -48,8 +49,8 @@ impl Mode {
     }
 }
 
-/// Where an engine takes the settings from. The default is none: a test that
-/// does not ask for them runs the same on every machine.
+/// Where an engine looks for CAs. The default is off, so that a test that does not
+/// ask for them runs the same on every machine.
 #[derive(Clone)]
 pub struct MachineConfig {
     pub mode: Mode,
@@ -60,7 +61,7 @@ pub struct MachineConfig {
 }
 
 impl MachineConfig {
-    /// Those of this process, on this machine.
+    /// The config for this process: its environment and this machine's store.
     pub fn of_process(inherited: Inherited) -> anyhow::Result<Self> {
         Ok(Self {
             mode: Mode::parse(std::env::var_os(MODE_ENV).as_deref())?,
@@ -82,7 +83,7 @@ impl Default for MachineConfig {
     }
 }
 
-/// Without `env`, which holds the user's secrets.
+/// Leaves out `env`, which can hold secrets.
 impl std::fmt::Debug for MachineConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MachineConfig")
@@ -101,13 +102,13 @@ impl PartialEq for MachineConfig {
     }
 }
 
-/// Why a command gets nothing.
+/// Why a command does not get the bundle.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Nothing {
     /// The machine has only the public CAs.
     ToAdd,
     Off,
-    /// heph could not find out, or could not write the bundle, and why.
+    /// heph could not find the CAs or could not write the bundle, for this reason.
     Failed(Arc<str>),
 }
 
@@ -119,39 +120,41 @@ pub struct Applied {
     pub overridden: Vec<&'static str>,
 }
 
-/// The CAs of this machine, when it has some to add.
+/// The CAs of a machine that has some to add.
 #[derive(Debug, Clone)]
 struct MachineCas {
+    /// The public and the added CAs, without the denied ones.
     all: CertSet,
     denied: CertSet,
 }
 
-/// Variables of a command that have heph's own values, with the CAs in the files
-/// they name.
+/// The variables of a command that have the same value as in heph's environment
+/// and name CAs, with the CAs in their files.
 type Copied = BTreeMap<String, CertSet>;
 
-/// What a bundle is made for: a runner's CAs, and the names in [`Copied`]. Their
-/// files are heph's own, the same for the whole process.
+/// Which bundle a command gets: by its runner's CAs and the names in [`Copied`].
+/// The names are enough, because heph's own values are the same for the whole
+/// process.
 type BundleKey = (Sha, Vec<String>);
 
-/// The settings of one engine.
+/// Finds the CAs for one engine, and gives them to its commands.
 pub struct Machine {
     cfg: MachineConfig,
     dir: PathBuf,
     /// `None` when there is nothing to add.
     cas: Attempts<Option<Machine>>,
     bundles: Mutex<HashMap<BundleKey, Arc<Attempts<PathBuf>>>>,
-    /// The files that variables with heph's own values name, each looked at once.
+    /// The files that heph's own variables name. heph reads each one once.
     files: Mutex<HashMap<OsString, NamedFile>>,
     runner_json: RunnerJsonCheck,
 }
 
-/// What a runner has of CAs: see [`Machine::of_runner`].
+/// The CAs that a runner's environment names ([`Machine::of_runner`]).
 #[derive(Clone, Default)]
 pub struct RunnerCas {
-    /// In the files that its [`CA_VARS`] name.
+    /// The CAs in the files that its [`CA_VARS`] name.
     cas: CertSet,
-    /// Its other variables that have heph's own values.
+    /// Its other variables that have the same value as in heph's environment.
     copied: Vec<(OsString, OsString)>,
 }
 
@@ -165,7 +168,7 @@ impl std::fmt::Debug for Machine {
 }
 
 impl Machine {
-    /// `home` is heph's.
+    /// `home` is heph's home, where the bundles go.
     pub fn new(cfg: MachineConfig, home: &Path) -> Self {
         Self {
             cfg,
@@ -178,14 +181,14 @@ impl Machine {
     }
 
     /// Refuse the config of the runner at `addr` if it names a file in
-    /// [`dir`](Self::dir), and warn once if it holds a proxy: it is in the keys
-    /// of the runner's targets.
+    /// [`dir`](Self::dir), and warn once if it holds a proxy. The config is in
+    /// the keys of the runner's targets, and both differ between machines.
     pub fn check_runner_json(&self, addr: &str, cfg: &RunnerConfig) -> anyhow::Result<()> {
         self.runner_json.check(addr, cfg)
     }
 
-    /// What of `env`, that a runner adds to its targets' environment, is about
-    /// CAs. Reads the files, so ask once for a runner.
+    /// The CAs that `env` names, which a runner adds to the environment of its
+    /// targets. This reads the files, so call it once for each runner.
     pub async fn of_runner(&self, env: Vec<(OsString, OsString)>) -> anyhow::Result<RunnerCas> {
         let (known, mut copied): (Vec<_>, Vec<_>) = env
             .into_iter()
@@ -208,11 +211,11 @@ impl Machine {
         Ok(RunnerCas { cas, copied })
     }
 
-    /// [`apply`](Self::apply) to a command that a runner with `runner` runs.
+    /// [`apply`](Self::apply) for a command under a runner with the CAs `runner`.
     ///
-    /// A variable that the runner copied from heph, and the target does not set,
-    /// counts as the target's: it would come below the others otherwise, and
-    /// some tools prefer it.
+    /// Some tools prefer a variable that only the runner sets over those that
+    /// heph sets. If the runner copied it from heph's environment and the target
+    /// does not set it, the target gets it too, with the bundle as its value.
     pub async fn apply_under(
         &self,
         env: &mut Vec<(OsString, OsString)>,
@@ -226,7 +229,8 @@ impl Machine {
             }
         }
         let applied = self.apply(env, &runner.cas, presented).await;
-        // Only what names the bundle now is not the runner's to say any more.
+        // Take out the copied variables that do not name the bundle now. The
+        // runner sets those itself.
         let bundle = applied.as_ref().ok().map(|a| a.bundle.as_os_str());
         let mut at = 0;
         env.retain(|(_, value)| {
@@ -236,12 +240,12 @@ impl Machine {
         applied
     }
 
-    /// What the command that opens a session gets over the environment
-    /// `declared`: the bundle, with the CAs in the files that `declared` names,
-    /// in place of those files too.
+    /// The bundle for the command that opens a session, whose own environment is
+    /// `declared`. The bundle also has the CAs in the files that `declared` names.
     ///
-    /// Unlike a target's, a declared value does not win here. The command would
-    /// lose this machine's CAs, and the session's targets get the value back.
+    /// The bundle replaces a declared value here, unlike for a target. Otherwise
+    /// the command would not have this machine's CAs. The session's targets get
+    /// the declared value back.
     pub(crate) async fn launch(
         &self,
         declared: &BTreeMap<String, String>,
@@ -272,29 +276,29 @@ impl Machine {
         &self.dir
     }
 
-    /// Whether this machine has something for its commands. Whoever has to ask a
-    /// runner for its CAs asks this first: without, there is no question.
+    /// Whether this machine has CAs for its commands. Call this before you ask a
+    /// runner for its CAs, because without any the runner need not start.
     ///
-    /// Free after the first time. This and [`apply`](Self::apply) are cancelled
-    /// by dropping them, and leave no partial file.
+    /// Only the first call takes time. To cancel this or [`apply`](Self::apply),
+    /// drop it. No partial file stays.
     pub async fn check(&self) -> Result<(), Nothing> {
         self.cas().await.map(drop)
     }
 
-    /// Point the CA variables of a command at the bundle. Without something to
-    /// add, or when that fails, `env` stays as it is.
+    /// Point the CA variables of a command at the bundle. On an error `env` stays
+    /// as it is.
     ///
-    /// `env` is what the target gets before its runner adds anything, so the
-    /// runner's own values stay below these. `runner` are the CAs that only this
-    /// runner trusts, and `presented` names what credentials set.
+    /// `env` is the target's environment before its runner adds anything, so the
+    /// bundle replaces the runner's own values. `runner` has the CAs that only
+    /// this runner trusts. `presented` names the variables that credentials set.
     ///
-    /// - What a credential presents stays.
-    /// - A variable of any name with heph's own value was copied from there,
-    ///   whoever copied it. If it names a list of CAs, it gets the bundle, and
-    ///   the bundle those CAs.
-    /// - Any other value is the target's, and stays. A target that declares the
-    ///   [`CaVarKind::Main`] variable chose its list, so none of those that
-    ///   replace a tool's list is added.
+    /// - A value that a credential presents stays.
+    /// - A variable of any name with the same value as in heph's environment is a
+    ///   copy of it. If it names a list of CAs, it gets the bundle, and the bundle
+    ///   gets those CAs.
+    /// - Any other value is the target's own and stays. A target that declares
+    ///   the [`CaVarKind::Main`] variable has chosen its list. It gets no variable
+    ///   that replaces a tool's list.
     pub async fn apply(
         &self,
         env: &mut Vec<(OsString, OsString)>,
@@ -346,7 +350,8 @@ impl Machine {
         }
     }
 
-    /// The variables of `env` that name a list of CAs by heph's own value.
+    /// The variables of `env` that name a list of CAs and have the same value as
+    /// in heph's environment.
     async fn copied(&self, env: &[(OsString, OsString)], presented: &BTreeSet<String>) -> Copied {
         let same: Vec<(&str, &OsString)> = env
             .iter()
@@ -368,8 +373,8 @@ impl Machine {
             });
             let read: Vec<NamedFile> = read.await.unwrap_or_else(|e| {
                 warn_no_settings(&e);
-                // Taken for no lists of CAs from here on, so that no other target
-                // waits for them.
+                // From now on these files count as no lists of CAs, so that no
+                // other target waits for them.
                 vec![NamedFile::default(); new.len()]
             });
             let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
@@ -379,7 +384,7 @@ impl Machine {
         same.into_iter()
             .filter_map(|(name, value)| {
                 let file = files.get(value)?;
-                // The name says what the file is for.
+                // The name of a known variable says that its file lists CAs.
                 let known = CA_VARS.iter().any(|v| v.name == name);
                 (file.is_ca_list || (known && !file.certs.is_empty()))
                     .then(|| (name.to_string(), file.certs.clone()))
@@ -387,8 +392,8 @@ impl Machine {
             .collect()
     }
 
-    /// The bundle for the commands of a runner with the CAs `runner`, that have
-    /// `copied`.
+    /// The path of the bundle for a command that has the variables `copied`, under
+    /// a runner with the CAs `runner`.
     async fn bundle(
         &self,
         machine: &Machine,
@@ -398,14 +403,14 @@ impl Machine {
         let key = (*runner.id(), copied.keys().cloned().collect());
         let (bundle, first) = {
             let mut bundles = self.bundles.lock().unwrap_or_else(PoisonError::into_inner);
-            // The first bundle sweeps the folder, for all of them.
+            // heph sweeps the folder once, with the first bundle.
             let first = bundles.is_empty();
             (Arc::clone(bundles.entry(key).or_default()), first)
         };
         let written = bundle.get(|| async {
             let machine = machine.clone();
-            // What the machine has already is not the runner's to add, and what
-            // it denies nobody adds.
+            // The header lists only the CAs that the machine itself does not have.
+            // Nobody can add a CA that the machine denies.
             let runner = runner
                 .union(&self.cfg.inherited.runner)
                 .without(&machine.all)
@@ -439,8 +444,8 @@ fn warn_no_settings(e: &anyhow::Error) {
 
 /// Run `f`, which may hang, for at most [`LIMIT`].
 ///
-/// A thread of its own rather than the runtime's: the runtime waits for its
-/// blocking threads when it ends, and would hang with it.
+/// `f` does not run on a blocking thread of the runtime. The runtime waits for
+/// those when it ends, so it would hang too.
 async fn on_a_thread<T: Send + 'static>(
     what: &'static str,
     f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
@@ -449,7 +454,7 @@ async fn on_a_thread<T: Send + 'static>(
     std::thread::Builder::new()
         .name("heph-machine".to_string())
         .spawn(move || {
-            // Nobody waits any more after a cancel or the limit.
+            // This fails after a cancel or the limit, when nobody waits any more.
             _ = tx.send(f());
         })
         .with_context(|| format!("{what}: start a thread"))?;
@@ -480,8 +485,9 @@ fn find(cfg: &MachineConfig, root: &Path) -> anyhow::Result<Option<Machine>> {
 
     let mut something =
         cfg.mode == Mode::On || !added.is_empty() || !cfg.inherited.runner.is_empty();
-    // Most of the variables replace a tool's list, so the bundle needs the
-    // public CAs: the system's, or a file that stands for a whole list already.
+    // Most of the variables replace a tool's list, so the bundle needs the public
+    // CAs. They come from the system, or from a file that already replaces a
+    // whole list.
     let mut complete = !public.is_empty();
     let mut files: HashMap<&OsStr, CertSet> = HashMap::new();
     for var in CA_VARS {
@@ -504,7 +510,8 @@ fn find(cfg: &MachineConfig, root: &Path) -> anyhow::Result<Option<Machine>> {
     }
     anyhow::ensure!(
         complete,
-        "found CAs added to this machine, but not the public ones, which a tool would lose"
+        "found CAs added to this machine, but not the public ones. Without those, a tool would \
+         trust no public server"
     );
     let all = files
         .values()
@@ -521,7 +528,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const SSL: &str = "SSL_CERT_FILE";
-    /// One that heph knows nothing of.
+    /// A variable that heph does not know.
     const UNKNOWN: &str = "SOME_TOOL_CERT_FILE";
 
     #[derive(Default)]
@@ -646,8 +653,8 @@ mod tests {
         assert_eq!(got.env.len(), 2, "{:?}", got.env);
     }
 
-    /// The runner's CAs join the bundle, and a list that it copied from heph
-    /// becomes the bundle. All else that it sets is left to it.
+    /// The bundle has the runner's CAs. A variable that the runner copied from
+    /// heph names the bundle, and the target gets no other variable of the runner.
     #[tokio::test]
     async fn a_runners_cas_join_and_the_rest_stays_its_own() {
         let dir = files(&[
@@ -681,7 +688,7 @@ mod tests {
         let certs: CertSet = read_source(&bundle).expect("read").into_iter().collect();
         assert_eq!(certs, set(&[1, 5, 7, 100]));
 
-        // What the target sets stays, and another runner has none of it.
+        // The target's own value stays. Another runner does not get these CAs.
         let mut env = vec![os(UNKNOWN, Path::new("/mine"))];
         let another = RunnerCas::default();
         let got = world.machine.apply_under(&mut env, &another, &none).await;
@@ -740,7 +747,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn another_variable_stands_for_itself_only() {
+    async fn a_target_that_declares_one_tools_list_gets_the_others() {
         let got = world(store(&[1], &[]), &[])
             .run(&[("CURL_CA_BUNDLE", "/mine")], &[], &[])
             .await;
@@ -779,11 +786,11 @@ mod tests {
         assert_eq!((&got.env["CLIENT"], &got.env["NOTES"]), (&client, &notes));
         assert_eq!(got.certs, set(&[1, 7, 100]));
 
-        // The same file under a name that heph has not is somebody's own word.
+        // heph has no variable `MINE`, so this is the target's own value.
         let got = world.run(&[("MINE", &public)], &[], &[]).await;
         assert_eq!(got.env["MINE"], public);
 
-        // And so is what a credential presents.
+        // A value that a credential presents stays too.
         let env = [("AWS_CA_BUNDLE", public.as_str())];
         let got = world.run(&env, &[], &["AWS_CA_BUNDLE"]).await;
         assert_eq!(got.env["AWS_CA_BUNDLE"], public);
@@ -793,7 +800,6 @@ mod tests {
         assert!(got.overridden.is_empty());
     }
 
-    /// A file is looked at once, not once per target.
     #[tokio::test]
     async fn a_copied_file_is_read_once() {
         let dir = files(&[("ca.pem", pem(&der(7)))]);
@@ -806,7 +812,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_the_machine_denies_comes_from_nowhere() {
+    async fn a_ca_that_the_machine_denies_is_never_in_the_bundle() {
         let dir = files(&[("corp.pem", pem(&der(2)) + &pem(&der(3)))]);
         let corp = dir.path().join("corp.pem");
         let own = [("REQUESTS_CA_BUNDLE", corp.as_path()), (UNKNOWN, &corp)];
@@ -865,7 +871,7 @@ mod tests {
         std::os::unix::fs::symlink(&system, &linked).expect("link");
         for path in [&system, &suse, &linked] {
             assert_eq!(look(&[], path), None, "{path:?}");
-            // It is in the bundle all the same, once something else is to add.
+            // If there is something else to add, the bundle has this file's CAs too.
             assert_eq!(look(&[1], path), Some(set(&[1, 9, 100])));
         }
         for near in [
@@ -962,7 +968,7 @@ mod tests {
         world.no_folder();
     }
 
-    /// One runner's CAs are in no other bundle, and many targets share one.
+    /// The CAs of a runner are in no other bundle. Its targets share one bundle.
     #[tokio::test]
     async fn each_runner_has_its_own_bundle() {
         let world = world(store(&[1], &[]), &[]);
@@ -970,7 +976,8 @@ mod tests {
         assert_eq!(one.certs, set(&[1, 5, 100]));
         assert_eq!(world.run(&[], &[6], &[]).await.certs, set(&[1, 6, 100]));
 
-        // Checked once: a file that goes later is not looked for per target.
+        // heph checks the file once, not once per target, so it does not see that
+        // the file is gone.
         std::fs::remove_file(&one.bundle).expect("remove");
         let mut env = Vec::new();
         let again = world
@@ -981,10 +988,9 @@ mod tests {
         assert!(!Path::new(&one.bundle).exists());
     }
 
-    /// heph in a target under a runner with a CA of its own, and that target's
-    /// heph's target again.
+    /// Without this, heph inside a target would lose the CAs of the outer runner.
     #[tokio::test]
-    async fn an_inherited_runner_ca_is_kept_all_the_way_down() {
+    async fn an_inherited_runner_ca_is_in_the_bundle() {
         let mut cfg = MachineConfig {
             mode: Mode::Auto,
             store: Arc::new(store(&[], &[])),

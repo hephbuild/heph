@@ -1,11 +1,11 @@
-//! `HEPH_ADDED_CAS` reaches a run, which only heph's own start can show: the
-//! variable is read there. What each mode does is tested in `execrunner`'s `machine`
-//! and `crates/e2e`'s `added_cas*`.
+//! `HEPH_ADDED_CAS` reaches a run. heph reads the variable when it starts, so
+//! only a test that starts the binary can show this. The tests of what each mode
+//! does are in `execrunner`'s `machine` and in `crates/e2e`'s `added_cas*`.
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-/// A certificate's shape, which is all that heph looks at.
+/// Bytes with the shape of a certificate. heph checks nothing else.
 const CA: &str =
     "-----BEGIN CERTIFICATE-----\nMBQwEgIBAQYDVR0TAQH/BAUwAwEB/w==\n-----END CERTIFICATE-----\n";
 
@@ -56,7 +56,10 @@ fn the_variable_turns_the_cas_on_and_off_and_a_typo_is_refused() {
     }
     let out = run(ws.path(), "of");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "a typo ran");
+    assert!(
+        !out.status.success(),
+        "heph ran with a mode it does not know"
+    );
     assert!(
         stderr.contains("HEPH_ADDED_CAS is \"of\": it can be `on` or `off`"),
         "{stderr}"

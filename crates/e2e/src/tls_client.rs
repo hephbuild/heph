@@ -1,5 +1,5 @@
-//! See `tls_testkit::client`. A program of this package, since cargo builds it
-//! with the tests here and says where it is.
+//! Runs `tls_testkit::client`. The program is in this package because cargo then
+//! builds it with the tests and gives them its path.
 
 fn main() -> anyhow::Result<()> {
     tls_testkit::client::main()

@@ -1,6 +1,6 @@
-//! For tests: a proxy that intercepts TLS, as a company network has, and a
-//! client that meets it. No test needs a network, a host's `curl` or a CA that
-//! is in the repo.
+//! For tests: a server that intercepts TLS, as a company network does, and a
+//! client that connects to it. The tests need no network and no `curl`, and the
+//! repository holds no CA key.
 
 pub mod client;
 
@@ -53,8 +53,8 @@ impl Interceptor {
         let mut ca = CertificateParams::default();
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        // A client finds an issuer by its name: two of one name would make
-        // another CA's certificate a bad signature, not an unknown issuer.
+        // A client finds an issuer by its name. If two CAs had the same name, the
+        // client would report a bad signature and not an unknown issuer.
         let name = format!("heph test interceptor {}", addr.port());
         ca.distinguished_name = DistinguishedName::new();
         ca.distinguished_name.push(DnType::CommonName, name);
@@ -83,7 +83,8 @@ impl Interceptor {
                     let Ok(socket) = socket else { continue };
                     let (config, shared) = (Arc::clone(&config), Arc::clone(&shared));
                     std::thread::spawn(move || {
-                        // Counted before the client can have the greeting.
+                        // `greet` counts a client before it sends the greeting, so
+                        // a client that has the greeting is in the count.
                         if greet(config, socket, &shared.trusted).is_err() {
                             shared.refused.fetch_add(1, Ordering::SeqCst);
                         }
@@ -113,8 +114,8 @@ impl Interceptor {
         self.shared.trusted.load(Ordering::SeqCst)
     }
 
-    /// How many clients connected and ended the handshake instead. A client may
-    /// be done before this counts it.
+    /// How many clients connected but did not complete the exchange. The count can
+    /// rise after the client has ended.
     pub fn refused(&self) -> u32 {
         self.shared.refused.load(Ordering::SeqCst)
     }
@@ -201,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn a_client_is_answered_only_when_it_trusts_this_ca() {
+    fn a_client_gets_the_greeting_only_if_it_trusts_this_ca() {
         let one = Interceptor::start().expect("start");
         let two = Interceptor::start().expect("start");
         for server in ["example.com", "127.0.0.1"] {
@@ -214,8 +215,8 @@ mod tests {
     }
 
     #[test]
-    fn nobody_there_is_no_verdict() {
+    fn a_failed_connection_is_an_error_and_no_verdict() {
         let gone = Interceptor::start().expect("start").addr();
-        connect(gone, "example.com", RootCertStore::empty()).expect_err("nobody there");
+        connect(gone, "example.com", RootCertStore::empty()).expect_err("no server listens");
     }
 }

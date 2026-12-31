@@ -392,12 +392,12 @@ pub trait RunnerHost: Send + Sync {
         Ok(finish(path, declared, outcome))
     }
 
-    /// `command` of the run `run_id`, before its runner is asked to rewrite it,
-    /// with what this machine's network needs in its environment
-    /// ([`machine`]). A host that knows nothing of it changes nothing.
+    /// Adds the CAs of this machine ([`machine`]) to the environment of `command`,
+    /// which belongs to the run `run_id`. heph calls this before the runner
+    /// rewrites the command. The default changes nothing.
     ///
-    /// Fails only where the spawn would: a runner that cannot be read, or does
-    /// not start. To find no CAs fails no target.
+    /// Fails only where the spawn would fail too: heph cannot read the runner, or
+    /// the runner does not start. A failure to find the CAs fails no target.
     async fn prepare_local(
         &self,
         _run_id: &str,
@@ -508,11 +508,11 @@ pub async fn prepare_command(
         .await
 }
 
-/// The command of a target, before it is spawned under its runner, with what this
-/// machine's network needs in its environment ([`RunnerHost::prepare_local`]).
+/// Adds the CAs of this machine to the environment of a target's command, before
+/// its runner rewrites the command ([`RunnerHost::prepare_local`]).
 ///
-/// Call it once for a run, however the run is then spawned. A command that no
-/// host here knows the run of stays as it is.
+/// Call it once for each run, whatever way the run is then spawned. If no host
+/// in this process knows the run, the command stays unchanged.
 pub async fn prepare_local(
     run_id: &str,
     command: SpecRewrite,

@@ -363,8 +363,7 @@ pub const MEMBERS: &[Missing] = &[
     (
         "ExecRunner",
         "network",
-        "the protocol has no op for it: of a loaded runner heph has the default of execrunner \
-         `registry.rs`, no answer",
+        "the protocol has no op for it: heph takes a loaded runner as one that does not say",
     ),
 ];
 

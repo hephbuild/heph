@@ -1,7 +1,7 @@
-//! heph inside heph: a shell, an entrypoint or a target that heph started has
-//! variables that name a bundle. A heph started there puts back what they
-//! replaced, so that it finds the same CAs, and computes the same keys, as
-//! outside.
+//! heph inside heph. A shell, an entrypoint or a target that heph started has
+//! variables that name a bundle. A heph that starts there puts back the values
+//! that the bundle replaced. It then finds the same CAs and computes the same keys
+//! as outside.
 
 use super::bundle;
 use super::certs::CertSet;
@@ -9,28 +9,27 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// Names the bundles a self-upgrade came from: the heph that starts it has put
-/// the CA variables back already. [`restore`] reads it and takes it away.
+/// Names the bundles for the heph that a self-upgrade starts, because the CA
+/// variables no longer name them. [`restore`] reads this variable and removes it.
 pub const HANDOVER_ENV: &str = "HEPH_CA_BUNDLE";
 
-/// What a heph that started this one leaves it.
+/// What this heph gets from the heph that started it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Inherited {
-    /// The CAs of the runner this heph runs in, which nothing else here names.
+    /// The CAs of the runner that this heph runs in. Only the bundle has them.
     pub runner: CertSet,
-    /// The bundles they are from.
+    /// The bundles that `runner` is from.
     bundles: Vec<PathBuf>,
 }
 
 impl Inherited {
-    /// The variable to start another heph with in place of this one, if there is
-    /// something to hand over.
+    /// The variable for a heph that replaces this one, if there is something to
+    /// hand over.
     pub fn handover(&self) -> Option<(&'static str, OsString)> {
         if self.bundles.is_empty() {
             return None;
         }
-        // Fails for a path with a `:`. The runner's CAs are lost then, and
-        // nothing else is.
+        // This fails for a path with a `:`. Then only the runner's CAs are lost.
         let paths = std::env::join_paths(&self.bundles).ok()?;
         Some((HANDOVER_ENV, paths))
     }
@@ -43,16 +42,16 @@ impl Inherited {
     }
 }
 
-/// A variable to set, or without a value to remove.
+/// A variable to set to `value`, or to remove if that is `None`.
 #[derive(Debug, PartialEq)]
 struct Change {
     name: OsString,
     value: Option<OsString>,
 }
 
-/// What to change in `env`. Opens a file only if a variable names one by a
-/// bundle's path, and changes only such a variable, back to what that bundle
-/// says of it.
+/// What to change in `env`. This opens a file only if a variable names it and its
+/// path has the form of a bundle's. It changes only such a variable, back to the
+/// value in the bundle's header.
 fn changes(env: impl IntoIterator<Item = (OsString, OsString)>) -> (Vec<Change>, Inherited) {
     let mut changes = Vec::new();
     let mut inherited = Inherited::default();
@@ -97,7 +96,7 @@ pub unsafe fn restore() -> Inherited {
     let (changes, inherited) = changes(std::env::vars_os());
     for Change { name, value } in changes {
         match value {
-            // SAFETY: the caller's promise, that this is the only thread.
+            // SAFETY: the caller guarantees that no other thread exists.
             Some(value) => unsafe { std::env::set_var(name, value) },
             // SAFETY: as above.
             None => unsafe { std::env::remove_var(name) },
@@ -144,7 +143,7 @@ mod tests {
             ("SOME_TOOL_CERT_FILE", path.as_os_str()),
             ("REQUESTS_CA_BUNDLE", path.as_os_str()),
             ("CURL_CA_BUNDLE", OsStr::new("/my-own.pem")),
-            // Copied by somebody inside: the bundle says nothing of it.
+            // A target set this one itself, so the header does not name it.
             ("MY_CA", path.as_os_str()),
         ]);
         assert_eq!(
@@ -157,7 +156,7 @@ mod tests {
         );
         assert_eq!(inherited.runner, [der(5)].into_iter().collect());
 
-        // A self-upgrade from there: nothing left to put back, the same CAs.
+        // A self-upgrade has nothing to put back, and has the same CAs.
         let (name, value) = inherited.handover().expect("something to hand over");
         let (changes, upgraded) = changes_of(&[(name, &value)]);
         assert_eq!(changes, [change(HANDOVER_ENV, None)]);
@@ -175,8 +174,7 @@ mod tests {
         assert_eq!(nothing.1.handover(), None);
     }
 
-    /// A crafted bundle that names `PATH` cannot set it: `PATH` is not that
-    /// bundle's path.
+    /// Without this, somebody could write a bundle that sets `PATH`.
     #[test]
     fn a_variable_that_does_not_name_the_bundle_is_left_alone() {
         let home = tempfile::tempdir().expect("tempdir");

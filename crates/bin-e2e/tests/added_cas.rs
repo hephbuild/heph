@@ -1,10 +1,10 @@
-//! The CAs added to a machine, where it takes the shipped binary to see them: a
-//! session's agent, heph inside heph, and a builtin utility are all `heph`
-//! itself, dispatched by its `main` (`docs/EXEC_RUNNERS.md`, "The CAs added to
-//! this machine"). The rest is in `crates/e2e` and `execrunner`'s unit tests.
+//! The CAs added to a machine, in the cases that need the shipped binary. A
+//! session's agent, heph inside heph and a builtin utility are all `heph` itself,
+//! and its `main` starts each of them. The other tests are in `crates/e2e` and in
+//! `execrunner`. See `docs/EXEC_RUNNERS.md`, "The CAs added to this machine".
 //!
-//! The CAs come from files that variables name, never from the machine's store,
-//! which may have some of its own: the tests look only for theirs.
+//! The tests name their CAs in variables. The machine's own store can add more
+//! CAs, so the tests look only for theirs.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -18,7 +18,8 @@ use common::{Dist, RUN_DEADLINE, Workspace, describe, wait_output, with_cas};
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
 
-/// The base64 of something shaped like a CA's certificate: all heph looks at.
+/// The base64 of bytes with the shape of a CA's certificate. heph checks nothing
+/// else.
 const CA_1: &str = "MBQwEgIBAQYDVR0TAQH/BAUwAwEB/w==";
 const CA_2: &str = "MBQwEgIBAgYDVR0TAQH/BAUwAwEB/w==";
 
@@ -43,7 +44,7 @@ impl World {
         self.ws.root().join(name)
     }
 
-    /// Run `addr`, by a heph whose `SSL_CERT_FILE` names `1.pem`.
+    /// Run `addr` with a heph whose `SSL_CERT_FILE` names `1.pem`.
     fn run(&self, addr: &str) -> Result<Output> {
         let mut cmd = self.ws.cmd(&self.dist, &["run", addr]);
         with_cas(&mut cmd, &[("SSL_CERT_FILE", &self.path("1.pem"))]);
@@ -52,7 +53,7 @@ impl World {
         wait_output(child, RUN_DEADLINE)
     }
 
-    /// [`run`](Self::run), which succeeds and writes the file `name`.
+    /// Run `addr`, which must succeed, and return the file `name` that it writes.
     fn written(&self, addr: &str, name: &str) -> Result<String> {
         let out = self.run(addr)?;
         assert!(out.status.success(), "{}", describe(&out));
@@ -84,8 +85,8 @@ impl World {
         ))
     }
 
-    /// A command that runs `//p:inner` of another workspace with this heph, and
-    /// what that target wrote.
+    /// A command that runs `//p:inner` of the workspace `inner` with this heph,
+    /// and then prints what that target wrote.
     fn inner_heph(&self, inner: &Workspace) -> String {
         format!(
             "export HOME={} HEPH_CWD={root} HEPH_NO_SELF_UPDATE=1 HEPH_DISABLE_TELEMETRY=1; \
@@ -100,8 +101,8 @@ impl World {
 const SHOW: &str = r#"echo "at ${SSL_CERT_FILE:-none}"; /bin/cat "$SSL_CERT_FILE""#;
 const IN_SESSION: &str = r#"runner = "//p:runner""#;
 
-/// The launch gets the bundle, in place of a file that `launch_env` names too.
-/// The targets get theirs, and nothing of the launch's.
+/// The launch gets the bundle, also in place of a file that `launch_env` names.
+/// The targets get their own variables, and none that heph gave the launch.
 #[test]
 fn a_session_has_the_bundle_and_its_targets_do_not_inherit_it() -> Result<()> {
     let w = World::new()?;
@@ -116,7 +117,7 @@ fn a_session_has_the_bundle_and_its_targets_do_not_inherit_it() -> Result<()> {
     let build = [
         w.session(&setup, &format!(r#", "REQUESTS_CA_BUNDLE": "{two}""#))?,
         w.target("plain", SHOW, IN_SESSION),
-        // heph gives it no other list, so the rest is the session's own.
+        // This target chose its list, so its other CA variables are the session's.
         w.target(
             "declares",
             names,
@@ -134,7 +135,7 @@ fn a_session_has_the_bundle_and_its_targets_do_not_inherit_it() -> Result<()> {
     let declares = w.written("//p:declares", "declares.txt")?;
     assert_eq!(declares.trim(), format!("/mine|{two}|none|/shell.pem"));
 
-    // Nothing of it is in a key: with the settings off, the target is cached.
+    // The CAs are in no key, so the target is cached for a heph that adds none.
     std::fs::remove_file(w.path("plain.txt"))?;
     let off = w.ws.run(&w.dist, &["run", "//p:plain"])?;
     assert!(off.status.success(), "{}", describe(&off));
@@ -142,8 +143,8 @@ fn a_session_has_the_bundle_and_its_targets_do_not_inherit_it() -> Result<()> {
     Ok(())
 }
 
-/// heph starts a session to learn its CAs. One that does not start is not
-/// started again for the command.
+/// heph starts a session to learn its CAs. If the session does not start, heph
+/// must not start it again for the command.
 #[test]
 fn a_session_that_fails_to_start_is_launched_once() -> Result<()> {
     let w = World::new()?;
@@ -162,13 +163,13 @@ fn a_session_that_fails_to_start_is_launched_once() -> Result<()> {
     Ok(())
 }
 
-/// `env` is heph itself, whose `main` puts the variables back for another heph.
-/// It must not for this.
+/// `env` is heph itself. If `main` put the CA variables back before it starts a
+/// utility, the program that `env` runs would lose the bundle.
 #[test]
 fn a_builtin_utility_keeps_the_bundle() -> Result<()> {
     let w = World::new()?;
     let show = w.path("show.sh");
-    // The one of heph is last on the `PATH`, behind the system's in a session.
+    // heph's `env` is last on the `PATH`. In a session the system's comes first.
     let script = r#"IFS=:
 for dir in $PATH; do
   case $dir in /usr/bin|/bin) continue;; esac
@@ -191,10 +192,10 @@ exit 9
     Ok(())
 }
 
-/// The inner heph has the CA that a variable names outside, and the one that
-/// only the session has.
+/// The targets of the inner heph get the CA that a variable names outside, and the
+/// CA that only the session has.
 #[test]
-fn heph_in_a_session_trusts_what_the_session_does() -> Result<()> {
+fn heph_in_a_session_has_the_cas_of_the_session() -> Result<()> {
     let w = World::new()?;
     let inner = Workspace::new()?;
     let show = format!("({SHOW}) > {}", inner.root().join("inner.txt").display());
@@ -206,7 +207,7 @@ fn heph_in_a_session_trusts_what_the_session_does() -> Result<()> {
     let build = w.session(&setup, "")? + &w.target("outer", &w.inner_heph(&inner), IN_SESSION);
     w.ws.write("p/BUILD", &build)?;
     let got = w.written("//p:outer", "outer.txt")?;
-    // Its own bundle, not the outer one.
+    // The inner heph makes its own bundle.
     let home = inner.root().canonicalize()?.display().to_string();
     assert!(
         got.contains(&home) || got.contains(&inner.root().display().to_string()),
@@ -216,7 +217,8 @@ fn heph_in_a_session_trusts_what_the_session_does() -> Result<()> {
     Ok(())
 }
 
-/// The outer bundle still has the CA. The inner heph reads the file again.
+/// The outer bundle still has the removed CA, so the inner heph must read the file
+/// again.
 #[test]
 fn a_ca_that_was_removed_is_gone_for_heph_inside_heph() -> Result<()> {
     let w = World::new()?;

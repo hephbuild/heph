@@ -7,13 +7,14 @@
 //! them with the public ones into one file ([`bundle`]), and points the
 //! variables that tools read at it ([`settings`]).
 //!
-//! Three rules hold everywhere in here:
+//! Three rules hold for all of this module:
 //!
-//! - **Nothing reaches a cache key**: not a CA, a path, or whether there is one.
-//! - **heph never sets the variables on itself**, except for [`inherit`], which
-//!   puts back what another heph replaced. `pass_env` would hash them.
-//! - **A machine with nothing to add sees no change**, and a failure to find the
-//!   CAs is a warning, never the failure of a target.
+//! - **Nothing reaches a cache key**: no CA, no path, and not whether the machine
+//!   has CAs to add.
+//! - **heph never sets these variables on itself**, because `pass_env` would hash
+//!   them. Only [`inherit`] changes them, to put back what another heph replaced.
+//! - **A machine with nothing to add sees no change.** A failure to find the CAs
+//!   is a warning and fails no target.
 
 pub mod attempts;
 pub mod bundle;
@@ -25,5 +26,5 @@ pub mod settings;
 pub mod store;
 pub mod table;
 
-/// heph's own environment, or the part of it that matters.
+/// The environment of heph itself, or the part of it that matters here.
 pub type OwnEnv = std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>;

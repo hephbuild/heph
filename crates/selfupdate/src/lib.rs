@@ -111,7 +111,7 @@ enum Decision {
 /// caller tolerates for commands that need no workspace. Any other error is
 /// fatal: `main` logs it and exits with a failure.
 ///
-/// `handover` is a variable to start the pinned version with.
+/// The pinned version starts with the variable `handover` in its environment.
 #[cfg(unix)]
 pub fn maybe_self_upgrade(
     handover: Option<(&'static str, std::ffi::OsString)>,

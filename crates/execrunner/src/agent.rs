@@ -642,12 +642,13 @@ fn finish(outcome: ExecOutcome) -> ! {
 /// ([`on_sigterm`]). Like the client it is dispatched before clap, so `main`
 /// parses its `--socket` flag by hand.
 pub fn agent_main(socket: PathBuf) -> ! {
-    // Before the threads below, and before `serve` opens the socket: heph reads
-    // the answer once it can connect.
-    // SAFETY: `main` starts no thread before it gets here.
+    // This comes before `serve` opens the socket, because heph reads the answer
+    // as soon as it can connect.
+    // SAFETY: no other thread exists. `main` starts none before it calls this,
+    // and the threads below start later.
     if let Err(e) = unsafe { crate::machine::handoff::take_over(&socket) } {
-        // Never a reason not to serve. heph reports what the launch prints only
-        // if it fails, and warns that there is no answer.
+        // The agent serves all the same, and heph warns that there is no answer.
+        // heph shows this line only if the launch fails.
         eprintln!("heph {AGENT_SUBCOMMAND}: take over the CA variables: {e:#}");
     }
     // Only here, never in `serve`: `serve_for_test` runs that loop in the test's

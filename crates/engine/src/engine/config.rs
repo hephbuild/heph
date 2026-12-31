@@ -163,9 +163,9 @@ pub struct Config {
     /// reads `HOME` when a state is first needed; a test points it at its own
     /// directory.
     pub user_home: Option<PathBuf>,
-    /// The CAs that this machine adds to the public ones, for the commands of
-    /// targets. Nothing of it reaches a cache key. Off by default; the front end
-    /// turns it on.
+    /// Where the engine finds the CAs added to this machine, which the commands
+    /// of targets get. They reach no cache key. Off by default: the front end
+    /// turns this on.
     pub machine: hexecrunner::machine::settings::MachineConfig,
 }
 

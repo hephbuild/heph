@@ -512,9 +512,8 @@ pub fn clear_actions_env(cmd: &mut Command) {
 /// `off` keeps the CAs added to this machine away from targets.
 const ADDED_CAS_ENV: &str = "HEPH_ADDED_CAS";
 
-/// Run `cmd` as on a machine whose network needs nothing: without the variables that name a CA file
-/// or a proxy, whatever tool they are for, and with [`ADDED_CAS_ENV`] off. [`with_cas`] turns it
-/// on.
+/// Makes `cmd` behave the same on every network. Removes each variable that names a CA file or a
+/// proxy, for any tool, and sets [`ADDED_CAS_ENV`] to `off`. [`with_cas`] turns it on again.
 pub fn clear_network_env(cmd: &mut Command) {
     for (key, _) in std::env::vars_os() {
         let network = key.to_str().map(str::to_ascii_uppercase).is_some_and(|k| {
@@ -528,7 +527,7 @@ pub fn clear_network_env(cmd: &mut Command) {
     cmd.env(ADDED_CAS_ENV, "off");
 }
 
-/// Give targets the CAs of this machine, and those in the files that `vars` name for heph.
+/// Lets targets get the CAs of this machine, and those in the files that `vars` name for heph.
 pub fn with_cas<'a>(cmd: &'a mut Command, vars: &[(&str, &Path)]) -> &'a mut Command {
     cmd.env_remove(ADDED_CAS_ENV).envs(vars.iter().copied())
 }

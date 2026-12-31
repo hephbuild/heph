@@ -1,5 +1,5 @@
-//! The CAs that the operating system trusts, those added to this machine apart
-//! from the public ones.
+//! The CAs that the operating system trusts. Those added to this machine are
+//! apart from the public ones.
 
 use super::certs::CertSet;
 #[cfg(any(test, not(target_os = "macos")))]
@@ -12,17 +12,17 @@ use std::path::{Path, PathBuf};
 /// What an [`OsStore`] holds.
 #[derive(Debug, Clone, Default)]
 pub struct OsCas {
-    /// Added on this machine, by its user or its admin.
+    /// The CAs that the user or an admin added to this machine.
     pub added: CertSet,
-    /// Shipped with the system. On Linux those added are in here too.
+    /// The CAs that the system ships. On Linux the added ones are in here too.
     pub public: CertSet,
-    /// Marked "deny" on this machine. In neither of the others.
+    /// The CAs that this machine marks "deny". They are in neither of the others.
     pub denied: CertSet,
 }
 
 /// Where the CAs of the operating system come from. A test gives its own.
 pub trait OsStore: Send + Sync {
-    /// May block, and be slow: called on a thread of its own.
+    /// This may block, so heph calls it on a thread of its own.
     fn read(&self) -> anyhow::Result<OsCas>;
 }
 
@@ -52,13 +52,13 @@ mod keychain {
     };
     use std::collections::HashSet;
 
-    /// The certificates that the trust settings name, never what is merely in a
-    /// keychain: that is where the intermediates of an interceptor are too.
+    /// The certificates that the trust settings name. A certificate that is only
+    /// in a keychain does not count, because an interceptor's intermediates are
+    /// there too.
     pub(super) fn read() -> anyhow::Result<OsCas> {
         let mut seen = HashSet::new();
         let (mut added, mut public, mut denied) = (Vec::new(), Vec::new(), Vec::new());
-        // In the order in which macOS decides: the user's word, the admin's, its
-        // own.
+        // macOS asks the domains in this order, and the first answer counts.
         for domain in [Domain::User, Domain::Admin, Domain::System] {
             let settings = TrustSettings::new(domain);
             let certs = settings
@@ -69,7 +69,7 @@ mod keychain {
                 let trust = settings
                     .tls_trust_settings_for_certificate(&cert)
                     .with_context(|| format!("read a {domain:?} trust setting"))?
-                    // Settings with no result are those of a trusted root.
+                    // Settings without a result mean a trusted root.
                     .unwrap_or(Trust::TrustRoot);
                 let into = match trust {
                     Trust::TrustRoot | Trust::TrustAsRoot => match domain {
@@ -77,7 +77,7 @@ mod keychain {
                         Domain::User | Domain::Admin => &mut added,
                     },
                     Trust::Deny => &mut denied,
-                    // Says nothing, so the next domain may.
+                    // This domain does not decide, so the next one can.
                     Trust::Unspecified | Trust::Invalid => continue,
                 };
                 if seen.insert(der.clone()) {
@@ -93,7 +93,8 @@ mod keychain {
     }
 }
 
-/// Folders below an [`AddedDir`]. A bound only for a link that leads back up.
+/// How many levels of folders heph reads below an [`AddedDir`]. Without a limit, a
+/// link that leads back up would never end.
 #[cfg(any(test, not(target_os = "macos")))]
 const MAX_DEPTH: usize = 8;
 
@@ -126,7 +127,7 @@ fn read_distribution(root: &Path) -> OsCas {
 
 #[cfg(any(test, not(target_os = "macos")))]
 fn list_files(dir: &Path, only: Option<&str>, depth: usize, out: &mut Vec<PathBuf>) {
-    // Most of the folders belong to other distributions.
+    // Usually the folder belongs to another distribution and is not there.
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -194,7 +195,7 @@ mod tests {
         assert_eq!(read.public, [der(7)].into_iter().collect());
     }
 
-    /// The machine that runs the test: it has roots, and asks nobody.
+    /// Reads the store of the machine that runs the test. A prompt would hang it.
     #[test]
     fn the_real_store_has_public_roots() {
         let read = SystemStore.read().expect("read the store");

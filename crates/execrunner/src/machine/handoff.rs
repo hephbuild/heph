@@ -1,15 +1,15 @@
-//! What heph and a session's agent tell each other of CAs, in two files beside
-//! the agent's socket.
+//! Two files beside the socket of a session's agent, in which heph and the agent
+//! tell each other about CAs.
 //!
 //! The command that opens a session gets the bundle, so that its own downloads
-//! work. The session's targets must not inherit that: they would get it even
-//! where they declare something else. So heph writes down what the bundle
-//! replaced, the agent puts it back, and answers with the variables of its
-//! environment that can name a CA file.
+//! work. The session's targets must not inherit the bundle, because they would
+//! get it even where they declare something else. So heph writes down the values
+//! that the bundle replaced, and the agent puts them back. The agent then answers
+//! with the variables of its environment that can name a CA file.
 //!
-//! Both files are only the user's to read, and gone once read. Each is a list
-//! of `NAME=VALUE`, or `NAME` for a variable that was not set, with a NUL after
-//! each: neither can hold one.
+//! Only the user can read the files, and each is deleted once it is read. A file
+//! is a list of `NAME=VALUE`, or `NAME` for a variable that was not set. A NUL
+//! ends each entry, because no name or value can hold one.
 
 use anyhow::Context as _;
 use std::ffi::{OsStr, OsString};
@@ -24,17 +24,17 @@ type Entry = (OsString, Option<OsString>);
 /// What the command that opens a session gets.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Handoff {
-    /// The value that heph gives each variable of `was`.
+    /// The value that heph gives each variable in `was`.
     pub(crate) bundle: PathBuf,
-    /// Those variables, as they are without heph.
+    /// The variables that name the bundle, with the values that it replaced.
     pub(crate) was: Vec<Entry>,
 }
 
-/// The files beside a socket. Deleted when dropped, if nobody did yet.
+/// The two files beside a socket. A drop deletes those that are still there.
 pub(crate) struct Files {
-    /// From heph: [`BUNDLE`], then [`Handoff::was`].
+    /// heph writes [`BUNDLE`] here, then [`Handoff::was`].
     handoff: PathBuf,
-    /// From the agent: its variables.
+    /// The agent writes its variables here.
     answer: PathBuf,
 }
 
@@ -49,7 +49,8 @@ impl Files {
         }
     }
 
-    /// For the agent to [`take_over`]. Replaces what a killed heph left.
+    /// Write `handoff` for the agent, which reads it in [`take_over`]. This
+    /// replaces the files that a killed heph left.
     pub(crate) fn hand_over(&self, handoff: &Handoff) -> anyhow::Result<()> {
         self.delete();
         let bundle = (BUNDLE.into(), Some(handoff.bundle.clone().into()));
@@ -63,7 +64,7 @@ impl Files {
     }
 
     fn delete(&self) {
-        // Not there is the usual case.
+        // Usually the files are not there, so an error is normal.
         _ = std::fs::remove_file(&self.handoff);
         _ = std::fs::remove_file(&self.answer);
     }
@@ -75,14 +76,15 @@ impl Drop for Files {
     }
 }
 
-/// The agent's part, before it opens `socket`. Without a file from heph there is
-/// nothing to do.
+/// Put back the variables that heph replaced, and write the answer. The agent
+/// calls this before it opens `socket`. Without a file from heph this does
+/// nothing.
 ///
 /// # Safety
 ///
 /// No other thread may exist: this changes the process's environment.
 pub(crate) unsafe fn take_over(socket: &Path) -> anyhow::Result<()> {
-    // Not dropped: heph deletes the answer, once it has read it.
+    // A drop would delete the answer. heph deletes it, once it has read it.
     let files = std::mem::ManuallyDrop::new(Files::beside(socket));
     if !files.handoff.exists() {
         return Ok(());
@@ -96,18 +98,18 @@ pub(crate) unsafe fn take_over(socket: &Path) -> anyhow::Result<()> {
             continue;
         }
         match was {
-            // SAFETY: the caller's promise, that this is the only thread.
+            // SAFETY: the caller guarantees that no other thread exists.
             Some(was) => unsafe { std::env::set_var(&name, was) },
             // SAFETY: as above.
             None => unsafe { std::env::remove_var(&name) },
         }
     }
-    // Where this machine's files are not at the same place, the bundle is of no
-    // use to a target. No answer says so.
+    // If the agent cannot see the bundle at its path, neither can a target. A
+    // missing answer tells heph this.
     if !Path::new(&bundle).is_file() {
         return Ok(());
     }
-    // heph says which of them name CAs.
+    // heph finds out which of these name CAs.
     let mine: Vec<Entry> = std::env::vars_os()
         .filter(|(_, v)| Path::new(v).is_absolute())
         .map(|(k, v)| (k, Some(v)))
@@ -115,8 +117,8 @@ pub(crate) unsafe fn take_over(socket: &Path) -> anyhow::Result<()> {
     write(&files.answer, &mine)
 }
 
-/// Whether a variable is as heph gave it. Any other value, or none, is the
-/// shell's own word, and stays.
+/// Whether a variable still has the value that heph gave it. If not, the launch
+/// changed or removed it, and the agent leaves it as it is.
 fn still_given(now: Option<&OsStr>, bundle: &OsStr) -> bool {
     now == Some(bundle)
 }
@@ -173,7 +175,7 @@ mod tests {
             bundle: "/a=b/machine/x.pem".into(),
             was: was.clone(),
         };
-        // What a killed heph left is replaced.
+        // A killed heph left this file.
         std::fs::write(&files.handoff, "old").expect("write");
         files.hand_over(&handoff).expect("hand over");
         let mode = std::fs::metadata(&files.handoff)

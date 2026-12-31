@@ -1,6 +1,6 @@
-//! The CAs added to this machine, where they matter: a program that verifies a
-//! server through a proxy that intercepts TLS (`tls-testkit`), and the
-//! environment of an entrypoint, which is the caller's own. See `added_cas`.
+//! The CAs added to this machine, tested with a client that verifies a server
+//! behind an interceptor (`tls-testkit`). The tests of entrypoints are here too: an
+//! entrypoint has the caller's environment. See also `added_cas`.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -25,11 +25,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use tls_testkit::Interceptor;
 
-/// What `tls_testkit::client` says of an interceptor.
+/// What `tls_testkit::client` prints when it connects to an interceptor.
 const TRUSTED: &str = "trusted: intercepted\n";
 const UNTRUSTED: &str = "untrusted: UnknownIssuer\n";
 
-/// One that heph knows nothing of.
+/// A variable that heph does not know.
 const UNKNOWN: &str = "SOME_TOOL_CERT_FILE";
 
 /// The store of a machine where an admin added some CAs.
@@ -41,8 +41,8 @@ impl OsStore for Admin {
     }
 }
 
-/// heph on a machine to which `added` are added, and whose one public CA is
-/// [`CA_2`]. Its own environment is empty.
+/// The config of a heph on a machine with the added CAs `added` and one public CA,
+/// [`CA_2`]. The environment of this heph is empty.
 fn machine(added: &[&str]) -> anyhow::Result<MachineConfig> {
     let certs = |pem: &str| parse(pem.as_bytes());
     let added: Vec<_> = added.iter().map(|ca| certs(ca)).collect::<Result<_, _>>()?;
@@ -88,8 +88,8 @@ async fn invoke(
     Ok(std::fs::read_to_string(to)?)
 }
 
-/// What a client says of `interceptor` with no runner, under `wrap` and as an
-/// entrypoint.
+/// What a client prints when it connects to `interceptor` with no runner, under
+/// `wrap` and as an entrypoint.
 async fn verdicts(
     machine: MachineConfig,
     interceptor: &Interceptor,
@@ -117,10 +117,10 @@ async fn verdicts(
     ])
 }
 
-/// The proof of the feature. The client refuses the certificate without it, so
-/// neither a skip nor a connection that failed looks like a pass.
+/// Without the bundle the client must refuse the certificate. So a connection that
+/// failed for another reason does not pass this test.
 #[tokio::test]
-async fn a_client_trusts_an_interceptor_only_with_the_settings() -> anyhow::Result<()> {
+async fn a_client_trusts_an_interceptor_only_with_the_bundle() -> anyhow::Result<()> {
     let interceptor = Interceptor::start()?;
     let on = machine(&[interceptor.ca_pem()])?;
     let off = MachineConfig {
@@ -134,11 +134,12 @@ async fn a_client_trusts_an_interceptor_only_with_the_settings() -> anyhow::Resu
     Ok(())
 }
 
-/// A variable of any name that has heph's own value and names a CA file, here
-/// one with only public CAs, gets the bundle: a client that reads no other is
-/// answered. One that names something else, or has another value, stays.
+/// A variable of any name gets the bundle if it has the same value as in heph's
+/// environment and names a CA file. The file here has only public CAs, so without
+/// this the client would refuse the server. A variable that names another kind of
+/// file, or has another value, stays.
 #[tokio::test]
-async fn a_client_that_reads_a_variable_heph_does_not_know_is_answered() -> anyhow::Result<()> {
+async fn a_client_that_reads_a_variable_heph_does_not_know_connects() -> anyhow::Result<()> {
     let interceptor = Interceptor::start()?;
     let dir = tempfile::tempdir()?;
     let file = |name: &str, text: &str| -> anyhow::Result<String> {
@@ -169,7 +170,6 @@ async fn a_client_that_reads_a_variable_heph_does_not_know_is_answered() -> anyh
     Ok(())
 }
 
-/// An entrypoint has the caller's environment. Only the CA variables differ.
 #[tokio::test]
 async fn an_entrypoints_environment_changes_only_in_ca_variables() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -227,12 +227,12 @@ async fn an_entrypoints_environment_changes_only_in_ca_variables() -> anyhow::Re
     Ok(())
 }
 
-/// Two hephs at once in one workspace, with other CAs: each target sees its
-/// own. A later one, for which a CA was removed, does not have it.
+/// Two hephs with different CAs run at once in one workspace, and each target gets
+/// the CAs of its heph. After a CA is removed, a later heph does not give it.
 #[tokio::test]
 async fn each_heph_gives_its_own_cas_and_a_removed_one_is_gone() -> anyhow::Result<()> {
     let ws = builder(MachineConfig::default())?.build()?;
-    // Two targets, since hephs that run one take turns.
+    // Two targets, because two hephs take turns to run the same one.
     ws.write_build_file(
         "p",
         &(target("a", "cache = False") + &target("b", "cache = False")),
@@ -259,7 +259,8 @@ async fn each_heph_gives_its_own_cas_and_a_removed_one_is_gone() -> anyhow::Resu
     Ok(())
 }
 
-/// `on` is for a system that heph cannot tell its added CAs of.
+/// `on` is for a system that writes added CAs into its own bundle, where heph
+/// cannot tell them from the public ones.
 #[tokio::test]
 async fn on_gives_the_bundle_with_nothing_to_add() -> anyhow::Result<()> {
     let ws = builder(MachineConfig {
@@ -276,8 +277,8 @@ async fn on_gives_the_bundle_with_nothing_to_add() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Plugins that are built already write the proxy there, so it is no error. The
-/// warning is given once, and without the value, which can hold a password.
+/// Released plugins write the proxy into `runner.json`, so this cannot be an error.
+/// heph warns once, and leaves out the value, which can hold a password.
 #[tokio::test]
 async fn a_runner_that_records_a_proxy_runs_with_a_warning() -> anyhow::Result<()> {
     const PROXY: &str = "http://me:s3cret@proxy.test:3128";
@@ -307,7 +308,8 @@ async fn a_runner_that_records_a_proxy_runs_with_a_warning() -> anyhow::Result<(
     Ok(())
 }
 
-/// Says that its targets are on this machine, or fails to, and counts.
+/// A runner that counts how often heph asks for its network. It answers that its
+/// targets are on this machine, or fails if `fails` is set.
 struct Asked {
     times: Arc<AtomicU32>,
     fails: bool,
@@ -335,8 +337,8 @@ impl ExecRunner for Asked {
     }
 }
 
-/// However many targets it has, a runner is asked once for its network. One
-/// that fails to answer is asked at most once more, and its targets run.
+/// heph asks a runner once for its network, however many targets the runner has.
+/// If the runner fails to answer, heph asks at most once more, and the targets run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_runner_is_asked_once_for_all_its_targets() -> anyhow::Result<()> {
     for fails in [false, true] {

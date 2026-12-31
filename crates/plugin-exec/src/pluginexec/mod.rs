@@ -2831,8 +2831,8 @@ impl Driver {
             None => req.sandbox_pkg_dir.clone(),
         };
 
-        // Before the ways to spawn part, so that a build, a `--shell` and an
-        // entrypoint all get what this machine's network needs.
+        // One call for every way to spawn, so that a build, a `--shell` and an
+        // entrypoint all get the CAs added to this machine.
         let command =
             hexecrunner::SpecRewrite::new(PathBuf::from(&program), args_os, env_pairs, cwd);
         let hexecrunner::SpecRewrite {

@@ -814,7 +814,7 @@ fn engine_config_of(
     // Parsed against the config's units, which is why they wait until now.
     apply_run_overrides(&mut config.resources, vars, global, bad_env)?;
 
-    // The CAs added to this machine. Outside every cache key.
+    // The CAs added to this machine reach no cache key.
     let machine = MachineConfig::of_process(global.inherited.as_ref().clone());
     config.machine = match bad_env {
         BadEnv::Refuse => machine?,

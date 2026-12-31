@@ -330,46 +330,110 @@ scratch variable after the collision check of rows 10 and 11.
 
 ### The CAs added to this machine
 
-A corporate network can sign every connection with a CA of its own, which an
-admin adds to each machine. A target starts from an empty environment, so its
-tools would not learn of that CA. heph finds the CAs added to the machine, and
-the CA files that its own environment names, and merges them with the public
-ones into `<heph home>/machine/<hash>.pem`. It points `SSL_CERT_FILE`,
-`REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`,
-`NODE_EXTRA_CA_CERTS`, `AWS_CA_BUNDLE` and
-`CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE` of an `exec` or `bash` target at it, and
-of an entrypoint.
+Some networks intercept TLS. A product such as Netskope signs every connection
+with a CA of its own, which an admin adds to each machine. A target starts from
+an empty environment, so its tools do not learn of that CA and refuse the
+connection.
 
-- A machine with nothing to add sees no change. `HEPH_ADDED_CAS=off` turns
-  it off, and `on` applies it even when heph finds nothing to add.
-- **No key holds any of it**, whatever is found or set.
-- What the target declares, or a credential presents, wins. A target that
-  declares `SSL_CERT_FILE` gets none of the others that replace a tool's list.
-- A variable of any name that has heph's own value, and names a list of CAs, was
-  copied from the host: it names the bundle instead, which has those CAs too.
-- heph looks when the first command starts, and once. If it cannot find out, it
-  warns, and targets run without.
+heph solves this without any setup. It merges three sources into one file, the
+bundle, at `<heph home>/machine/<hash>.pem`:
 
-**Which runners.** Without a runner, and under `wrap` and `session`. The CA files
-that the runner's own environment names join the bundle, for the targets of that
-runner only. A runner answers for itself with `ExecRunner::network`; under one
-that does not, which is every other today, targets get nothing.
+- the CAs added to this machine: on macOS from the trust settings, on Linux from
+  the folders where Debian, Fedora, Arch and SUSE keep them;
+- the CA files that the variables below name in heph's own environment;
+- the public CAs that the system trusts.
 
-**A session's launch gets the bundle too**, so that the downloads of an
-environment tool work. There it takes the place of a CA file that `launch_env`
-names, and has the CAs of that file. The targets do not inherit it: heph writes
-what it replaced into a file beside the agent's socket that only the user can
-read, and the agent puts each value back, or removes the variable, unless the
-launch has set it to something else. Then, before it opens the socket, the agent
-tells heph which variables of its environment can name a CA file. Where the
-bundle's path does not exist for the agent, it says nothing, and targets get
-nothing. On a machine with nothing to add, the launch gets `launch_env` alone.
+Each `exec` or `bash` target, and each entrypoint, then gets these variables,
+which name the bundle:
 
-**`runner.json` must hold none of it.** It is in the key of every target of the
-runner. heph refuses one that names a file under `<heph home>/machine/`, and warns
-once of one that holds a proxy. A runner target that records its environment has
-to leave these variables out. heph cannot see a *hash* of a whole environment:
-such a runner has another key on each machine.
+| Variable | What the file does |
+|---|---|
+| `SSL_CERT_FILE` | replaces the CA list of most tools |
+| `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `AWS_CA_BUNDLE`, `CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE` | replaces the CA list of one tool |
+| `NODE_EXTRA_CA_CERTS` | adds to the CA list of Node |
+
+A machine with nothing to add sees no change. heph looks once, when the first
+command starts. If it cannot find the CAs, it warns, and targets run without the
+bundle.
+
+**No cache key depends on this**: not on the CAs, the path, or whether there is a
+bundle. A laptop behind an interceptor and a CI machine share cache entries.
+
+#### `HEPH_ADDED_CAS`
+
+Set this variable in the environment of heph, not on a target.
+
+| Value | Effect |
+|---|---|
+| not set, or empty | targets get the bundle on a machine that has CAs to add |
+| `on` | targets get the bundle also when heph finds nothing to add |
+| `off` | targets get no bundle, and heph does not look for CAs |
+
+Any other value is an error.
+
+You need `on` if your system writes added CAs straight into its own bundle, such
+as `/etc/ssl/certs/ca-certificates.crt`. heph cannot tell those CAs from the
+public ones, so it finds nothing to add.
+
+#### Which value wins
+
+- A value that the target declares in `env`, or that a credential presents, stays.
+- A target that declares `SSL_CERT_FILE` has chosen its CA list. heph then sets
+  none of the other variables that replace a list, only `NODE_EXTRA_CA_CERTS`.
+- A variable that a target copies from the host is not a declaration. This is a
+  variable of any name with the same value as in heph's own environment. If it
+  names a file with CAs, heph points it at the bundle and adds those CAs to it.
+- The bundle replaces what the runner's environment sets.
+
+`runtime_pass_env` replaces `env` in the `exec` and `bash` drivers (rows 4 and 7
+above). So if a target names `SSL_CERT_FILE` in both, or uses
+`runtime_pass_env = ["*"]`, the host's value replaces the declared one, and heph
+then points the variable at the bundle. To keep your own file, leave the variable
+out of `runtime_pass_env`.
+
+#### What is not covered
+
+- Java, which reads a trust store in its own format.
+- Programs with a built-in CA list or a pinned certificate.
+- Tools that read only a variable that is not in the table, unless the target
+  copies that variable from the host.
+- Proxies. heph gives targets no proxy variable: pass `HTTPS_PROXY` yourself.
+- Targets of other drivers than `exec` and `bash`.
+- Targets in a container, and under any other runner that does not say whose
+  network it is on.
+- heph's own downloads, which do not read the bundle.
+
+For a tool in this list, declare what it needs on the target.
+
+#### Runners
+
+Targets get the bundle without a runner and under `wrap` and `session`. If the
+runner's own environment names CA files, the bundle for its targets has those CAs
+too. The targets of other runners do not get them.
+
+A runner says whose network it is on with `ExecRunner::network`. Under a runner
+that does not say, targets do not get the bundle.
+
+**The launch command of a session gets the bundle too**, so that an environment
+tool can download. The bundle replaces a CA file that `launch_env` names, and has
+the CAs of that file. The session's targets do not inherit this:
+
+1. heph writes the replaced values into a file beside the agent's socket. Only
+   the user can read the file.
+2. The agent puts each value back, or removes the variable if it had none. It
+   leaves a variable alone if the launch has changed it.
+3. Before it opens the socket, the agent tells heph which variables of its
+   environment can name a CA file.
+
+If the agent cannot see the bundle at its path, it gives no answer, and the
+targets do not get the bundle. On a machine with nothing to add, the launch gets
+only `launch_env`.
+
+**`runner.json` must not depend on the network.** It is in the key of every target
+of the runner. heph refuses a `runner.json` that names a file under
+`<heph home>/machine/`, and warns once about one that holds a proxy. A runner target
+that records its environment must leave these variables out. heph cannot detect a
+hash of a whole environment: such a runner has another key on each machine.
 
 ### `PATH`
 

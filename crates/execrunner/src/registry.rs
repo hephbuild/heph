@@ -138,24 +138,24 @@ pub trait ExecRunner: Send + Sync {
         None
     }
 
-    /// Bring up what [`network`](Self::network) answers from, as
-    /// [`prepare`](Self::prepare) would. Asked before it, for each target.
+    /// Start what [`network`](Self::network) needs for its answer, as
+    /// [`prepare`](Self::prepare) would. heph calls this before `network`, for
+    /// each target.
     ///
-    /// Apart from `network` because of what a failure means: here it is the
-    /// target's, whose command could not have started either. Not to know a
-    /// runner's network fails no target.
+    /// A failure here fails the target, because its command could not start
+    /// either. A failure of `network` fails no target.
     async fn start(&self, _ctx: &RunnerCtx<'_>) -> anyhow::Result<()> {
         Ok(())
     }
 
-    /// Whose network the targets of this runner are on, as `ctx` configures it,
-    /// and what of the environment it gives them may name a CA file.
+    /// Say whose network the targets of this runner are on, and which variables
+    /// that the runner gives them can name a CA file.
     ///
-    /// Asked at run time, once for each runner target, and only on a machine
-    /// that has CAs of its own to add ([`crate::machine`]). The answer reaches no
-    /// `runner.json`, fingerprint or key. heph trusts it, and does not check it.
+    /// heph asks at run time, once for each runner target, and only on a machine
+    /// that has CAs to add ([`crate::machine`]). The answer reaches no
+    /// `runner.json`, fingerprint or key. heph trusts it and does not check it.
     ///
-    /// Under a runner that does not say, a target runs without the CAs added to
+    /// Under a runner that does not say, targets run without the CAs added to
     /// this machine.
     async fn network(&self, _ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
         Ok(Network::Unanswered)
@@ -192,17 +192,17 @@ pub trait ExecRunner: Send + Sync {
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum Network {
-    /// This machine's.
+    /// The targets are on the network of this machine.
     ThisMachine {
-        /// The variables that the runner adds to a target's own, or those of
-        /// them that may name a CA file. The files are on this machine.
+        /// The variables that the runner adds to a target's own. It may leave out
+        /// those that cannot name a CA file. The files are on this machine.
         env: Vec<(OsString, OsString)>,
     },
     /// The runner does not say.
     Unanswered,
 }
 
-/// The variables' names alone: a value can be a secret.
+/// Shows only the names of the variables, because a value can be a secret.
 impl std::fmt::Debug for Network {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -388,7 +388,7 @@ impl RunnerRegistry {
         runner.route_to_client(&ctx, endpoint).await
     }
 
-    /// Bring up the runner that `cfg` names ([`ExecRunner::start`]).
+    /// Start the runner that `cfg` names ([`ExecRunner::start`]).
     pub async fn start(
         &self,
         addr: &str,
@@ -581,9 +581,9 @@ fn wrap_config(ctx: &RunnerCtx<'_>) -> anyhow::Result<WrapConfig> {
         .map_err(|e| anyhow::anyhow!("runner {}: parse wrap config: {e}", ctx.addr))
 }
 
-/// What a wrap runner adds to a target's environment: what its config sets, then
-/// the unhashed variables of the host. Such a variable is passed through only
-/// when the host has it and the config does not set it.
+/// What a wrap runner adds to a target's environment: the variables that its
+/// config sets, then those that it passes from the host, which are in no key. It
+/// passes a variable only if the host has it and the config does not set it.
 fn wrap_env(cfg: &WrapConfig) -> impl Iterator<Item = (OsString, OsString)> {
     let set = cfg.env.iter().map(|(k, v)| (k.into(), v.into()));
     let names = cfg.runtime_pass_env.iter();

@@ -115,11 +115,11 @@ fn main() -> ExitCode {
         });
     }
 
-    // Put back the CA variables that a heph around this one pointed at its own
-    // bundle, so that everything below sees the environment as it is outside.
-    // Not earlier: the coreutils and the runner subcommands above run inside a
-    // target, and need the bundle.
-    // SAFETY: nothing above starts a thread and gets here.
+    // If another heph started this one, put back the CA variables that it pointed
+    // at its bundle. The code below then sees the environment from outside that
+    // heph. This comes after the coreutils and the runner subcommands, because
+    // those run inside a target and need the bundle.
+    // SAFETY: no other thread exists. Code above that starts one never gets here.
     let inherited = unsafe { hexecrunner::machine::inherit::restore() };
 
     // Dynamic shell completion. It does nothing unless the `COMPLETE` env var is

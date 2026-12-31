@@ -270,9 +270,10 @@ async fn a_literal_value_in_a_presentation_is_accepted_and_is_a_convention_not_a
     Ok(())
 }
 
-/// Who decides a CA variable: a credential or the target, then this machine's
-/// CAs, then the host's value that a `pass_env` copied. Here because `pass_env`
-/// reads heph's own environment. The rest is in `e2e/added_cas*.rs`.
+/// The value of a CA variable comes from a credential or the target, then from this
+/// machine's bundle, then from the host through `pass_env`. The test is in this
+/// binary because `pass_env` reads the environment of the process. The other tests
+/// are in `e2e/added_cas*.rs`.
 #[tokio::test]
 async fn a_credential_and_a_declared_value_come_before_the_machines_cas() -> anyhow::Result<()> {
     use heph::{pluginbuildfile, pluginexec};
@@ -325,7 +326,8 @@ async fn a_credential_and_a_declared_value_come_before_the_machines_cas() -> any
         })
         .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
         .build()?;
-    // The credential presents what the host has, so only who set it differs.
+    // The credential presents the host's value, so heph cannot tell them apart by
+    // the value.
     ws.write_build_file(
         "auth",
         &format!(
@@ -351,7 +353,7 @@ async fn a_credential_and_a_declared_value_come_before_the_machines_cas() -> any
             show("cred", r#"runtime_pass_env = ["*"], credentials = ["//auth:t"]"#),
             show(
                 "declared",
-                // Not `*`: what `runtime_pass_env` passes replaces `env`.
+                // `*` would not work here, because `runtime_pass_env` replaces `env`.
                 r#"runtime_pass_env = ["AWS_CA_BUNDLE", "HEPH_E2E_NOTES"], env = {"SSL_CERT_FILE": "/mine.pem", "HEPH_E2E_TOOL_CERT_FILE": "/mine.pem"}"#,
             ),
             format!(

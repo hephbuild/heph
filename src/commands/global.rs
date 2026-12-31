@@ -235,7 +235,7 @@ pub struct GlobalOptions {
     /// Use it only when the in-flight report was not enough, on a run you can lose; see docs/CLI.md.
     #[arg(long = "diag-backtrace", global = true, help_heading = DEBUG_HEADING)]
     pub diag_backtrace: bool,
-    /// Not a flag: what a heph around this one left it, which `main` reads.
+    /// Not a flag: `main` sets it to what the heph that started this one left.
     #[arg(skip)]
     pub inherited: std::sync::Arc<hexecrunner::machine::inherit::Inherited>,
 }

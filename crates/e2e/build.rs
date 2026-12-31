@@ -6,8 +6,8 @@
 //! dylib an optional weak load. heph calls libfuse only after its runtime
 //! `support_check` passes.
 //!
-//! The flag is only for the tests. `tls-client` does not link `fuser`, whose
-//! build script says where libfuse is.
+//! The flag is for the tests only: `tls-client` does not link `fuser`, which
+//! gives the linker libfuse's folder.
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {

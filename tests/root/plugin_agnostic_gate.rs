@@ -337,8 +337,8 @@ pub(super) fn non_test_sources(crates: &[&str]) -> Vec<(std::path::PathBuf, Scan
     found
 }
 
-/// What a target gets of its machine's CAs is found without knowing a plugin's
-/// tools: a variable that only they read is recognized by its value.
+/// The code that gives targets this machine's CAs knows no plugin's tools. It
+/// recognizes a variable that only such a tool reads by its value.
 #[test]
 fn machine_settings_name_no_plugins_tool() {
     let found = non_test_sources(&["crates/execrunner"]);
@@ -346,7 +346,11 @@ fn machine_settings_name_no_plugins_tool() {
         .iter()
         .filter(|(rel, _)| rel.starts_with("crates/execrunner/src/machine"))
         .collect();
-    assert!(machine.len() > 5, "the module moved: {}", machine.len());
+    assert!(
+        machine.len() > 5,
+        "found only {} files: did it move?",
+        machine.len()
+    );
     for (rel, found) in machine {
         for (n, text) in found.code.iter().chain(&found.strings) {
             let mut words = text.split(|c: char| !c.is_ascii_alphanumeric());

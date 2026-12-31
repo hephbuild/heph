@@ -111,7 +111,8 @@ impl WorkspaceBuilder {
         self
     }
 
-    /// The CAs added to the machine, which are none without this.
+    /// Sets where heph finds the CAs added to the machine. Without this, targets
+    /// get none.
     pub fn with_machine(mut self, machine: hexecrunner::machine::settings::MachineConfig) -> Self {
         self.machine = machine;
         self

@@ -113,8 +113,8 @@ struct Session {
     _keepalive: Option<std::process::ChildStdin>,
     pgid: i32,
     /// The variables of the agent's environment that can name a CA file.
-    /// `None` if it did not say: heph had nothing to add when it started, or its
-    /// bundle is not there inside.
+    /// `None` if the agent did not say. Then heph had nothing to add when the
+    /// session started, or the agent cannot see heph's bundle.
     env: Option<Vec<(OsString, OsString)>>,
 }
 
@@ -168,7 +168,7 @@ pub struct SessionRunner {
     slots: Mutex<HashMap<SessionKey, SessionSlot>>,
     /// Every agent this runner has started, for [`ExecRunner::shutdown`].
     live: Mutex<Vec<Live>>,
-    /// Where the launch gets this machine's CAs from.
+    /// Gives the launch this machine's CAs.
     machine: Option<Arc<Machine>>,
 }
 
@@ -191,8 +191,9 @@ impl SessionRunner {
         }
     }
 
-    /// Give the launch commands the CAs of `machine`, so that the downloads of an
-    /// environment tool work, and say which CAs the sessions have.
+    /// Give the launch commands the CAs of `machine`, so that an environment tool can
+    /// download behind an interceptor. The runner can then also say which CAs its
+    /// sessions have.
     pub fn with_machine(mut self, machine: Arc<Machine>) -> Self {
         self.machine = Some(machine);
         self
@@ -365,7 +366,8 @@ impl SessionRunner {
         starting.child = None;
         drop(starting);
 
-        // Written before the socket was there. The session is good without.
+        // The agent writes its answer before it opens the socket. The session
+        // works without an answer.
         let env = handoff.and_then(|_| {
             let answer = files.answer().inspect_err(|e| {
                 tracing::warn!(
@@ -385,8 +387,8 @@ impl SessionRunner {
         })
     }
 
-    /// What the launch gets of this machine's CAs, if there is something. `machine`
-    /// has warned if that failed.
+    /// The CAs of this machine for the launch, or `None` if there is nothing to
+    /// add. After a failure this is `None` too, and `machine` has already warned.
     async fn handoff(&self, cfg: &SessionConfig) -> Option<Handoff> {
         self.machine.as_ref()?.launch(&cfg.launch_env).await.ok()
     }
@@ -414,8 +416,8 @@ impl SessionRunner {
     }
 }
 
-/// A launch whose agent does not answer yet. Dropped so, because it failed or
-/// because nobody waits for it any more, it ends.
+/// A launch whose agent has not answered yet. A drop ends the launch: it failed,
+/// or nobody waits for it any more.
 struct Starting<'a> {
     runner: &'a SessionRunner,
     socket: &'a Path,
@@ -524,11 +526,11 @@ fn launch_dir(workspace_root: &Path, cwd: Option<&str>) -> anyhow::Result<PathBu
 
 /// The launch `Command`'s argv, cwd and environment.
 ///
-/// `env_clear`, then the config's `launch_env`, then the CA variables of
+/// The environment is the config's `launch_env`, then the CA variables of
 /// `handoff`, which the agent puts back. [`SOCK_ENV`] comes last, so a config
-/// cannot point the agent at another socket. `cwd` is [`launch_dir`]'s.
-/// Nothing else of heph's own environment or working directory gets through: see
-/// the module docs for why that would be a cache leak.
+/// cannot point the agent at another socket. `cwd` is [`launch_dir`]'s. Nothing
+/// else of heph's own environment or working directory gets through: the module
+/// docs say why that would be a cache leak.
 fn launch_command(
     cfg: &SessionConfig,
     handoff: Option<&Handoff>,
@@ -780,8 +782,8 @@ impl ExecRunner for SessionRunner {
         self.session(ctx, &session_config(ctx)?).await.map(drop)
     }
 
-    /// The agent is a process on this machine, and its environment is what a
-    /// target gets under its own.
+    /// The agent is a process on this machine. A target gets the agent's
+    /// environment, and its own variables replace those of the same name.
     async fn network(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
         let session = self.session(ctx, &session_config(ctx)?).await?;
         Ok(match &session.env {
@@ -831,7 +833,8 @@ fn session_config(ctx: &RunnerCtx<'_>) -> anyhow::Result<SessionConfig> {
 mod tests {
     use super::*;
 
-    /// A run that is cancelled drops the launch it waits for, wherever that is.
+    /// A cancelled run drops the launch that it waits for. Without this, the
+    /// launched process stays.
     #[tokio::test]
     async fn a_launch_that_nobody_waits_for_ends() {
         let root = tempfile::tempdir_in("/tmp").expect("tempdir");
@@ -857,7 +860,8 @@ mod tests {
         }
         let pid = std::fs::read_to_string(&up).expect("its pid");
         let pid = pid.trim().parse().expect("a pid");
-        assert_eq!(has_exited(pid), Err(rustix::io::Errno::CHILD), "not reaped");
+        let gone = Err(rustix::io::Errno::CHILD);
+        assert_eq!(has_exited(pid), gone, "heph did not reap the launch");
         assert!(runner.live.lock().expect("lock").is_empty());
     }
 

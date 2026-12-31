@@ -1,4 +1,4 @@
-//! Certificates, and reading them from a file that somebody else wrote.
+//! Sets of certificates, and how heph reads them from files that it did not write.
 
 use anyhow::Context as _;
 use rustls_pki_types::CertificateDer;
@@ -27,9 +27,9 @@ pub(crate) fn hex(sha: &Sha) -> String {
     })
 }
 
-/// Certificates, each once, in an order that depends on nothing but them.
+/// A set of certificates, whose order depends only on the certificates.
 ///
-/// Cheap to clone and to compare: `id` is a hash of what is in it.
+/// It is cheap to clone and to compare, because `id` is a hash of its content.
 #[derive(Clone)]
 pub struct CertSet {
     certs: Arc<BTreeMap<Sha, CertificateDer<'static>>>,
@@ -57,7 +57,7 @@ impl CertSet {
         self.certs.iter()
     }
 
-    /// What is in either.
+    /// The certificates that are in one of the two sets, or in both.
     pub fn union(&self, other: &Self) -> Self {
         if other.is_empty() || self.id == other.id {
             return self.clone();
@@ -68,7 +68,7 @@ impl CertSet {
             .collect()
     }
 
-    /// What is not in `other`.
+    /// The certificates that are not in `other`.
     pub fn without(&self, other: &Self) -> Self {
         self.iter()
             .filter(|(sha, _)| !other.contains(sha))
@@ -112,9 +112,9 @@ impl FromIterator<CertificateDer<'static>> for CertSet {
 /// Whether `der` is one DER value of the shape of a certificate: a sequence that
 /// starts with a sequence, with nothing after it.
 ///
-/// Only the shape. Which certificates are acceptable is for the tool that reads
-/// the bundle to say, and tools differ: a strict parser here would drop a CA
-/// that the tool takes.
+/// This checks only the shape. The tool that reads the bundle decides which
+/// certificates it accepts, and tools differ. A strict parser here would drop a
+/// CA that a tool accepts.
 fn is_certificate_shaped(der: &[u8]) -> bool {
     let Some((0x30, rest)) = der.split_first().map(|(t, r)| (*t, r)) else {
         return false;
@@ -140,9 +140,9 @@ fn is_certificate_shaped(der: &[u8]) -> bool {
     len == body.len() && body.first() == Some(&0x30)
 }
 
-/// The certificates in `bytes`: PEM, with whatever else is around them, or one
-/// DER certificate. Only certificates are taken, so a private key in the same
-/// file goes nowhere.
+/// The certificates in `bytes`, which are PEM with any other text around it, or
+/// one DER certificate. This takes only certificates, so a private key in the
+/// same file is not copied.
 pub fn parse(bytes: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     if is_certificate_shaped(bytes) {
         return Ok(vec![CertificateDer::from(bytes.to_vec())]);
@@ -160,15 +160,15 @@ pub fn parse(bytes: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     Ok(certs)
 }
 
-/// Whether `der` says that it may sign others: the basic constraints extension,
-/// with CA true.
+/// Whether `der` says that it may sign other certificates: it has the basic
+/// constraints extension, with `CA` set to true.
 fn says_it_is_a_ca(der: &[u8]) -> bool {
     const BASIC_CONSTRAINTS: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x13];
     const TRUE: [u8; 3] = [0x01, 0x01, 0xff];
     der.windows(BASIC_CONSTRAINTS.len())
         .position(|w| w == BASIC_CONSTRAINTS)
         .and_then(|at| der.get(at + BASIC_CONSTRAINTS.len()..))
-        // Marked critical, or not.
+        // The extension can be marked critical.
         .map(|rest| rest.strip_prefix(&TRUE).unwrap_or(rest))
         .is_some_and(|value| match value {
             [0x04, _, 0x30, _, value @ ..] => value.starts_with(&TRUE),
@@ -176,17 +176,19 @@ fn says_it_is_a_ca(der: &[u8]) -> bool {
         })
 }
 
-/// The file that a variable names, of which nothing else is known.
+/// What is in the file that a variable names. The variable's name does not say
+/// what the file is for.
 #[derive(Debug, Clone, Default)]
 pub struct NamedFile {
     pub certs: CertSet,
-    /// It is there to say whom to trust. A client's own certificate is in a file
-    /// of certificates too, and must stay what it is: that one is no CA, or has
-    /// its key beside it.
+    /// Whether the file says which CAs to trust. A file can also hold a client's
+    /// own certificate, which heph must not replace. That file has no CA in it, or
+    /// it has a private key too.
     pub is_ca_list: bool,
 }
 
-/// What is in the file at `path`: nothing, if it holds no certificate.
+/// What is in the file at `path`. The result is empty if heph cannot read the
+/// file or finds no certificate in it.
 pub fn read_named(path: &Path) -> NamedFile {
     let Ok(bytes) = read_bytes(path) else {
         return NamedFile::default();
@@ -202,20 +204,21 @@ pub fn read_named(path: &Path) -> NamedFile {
     }
 }
 
-/// The certificates in the file at `path`, which has to be absolute, a regular
-/// file, and at most [`MAX_SOURCE_BYTES`].
+/// The certificates in the file at `path`. The path must be absolute. The file
+/// must be a regular file of at most [`MAX_SOURCE_BYTES`].
 pub fn read_source(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     parse(&read_bytes(path)?)
 }
 
 fn read_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(path.is_absolute(), "its path is relative");
-    // Before the open, which a pipe would block.
+    // This check comes before the open, because opening a pipe can block.
     let meta = std::fs::metadata(path).context("inspect it")?;
     anyhow::ensure!(meta.is_file(), "it is not a regular file");
     let file = std::fs::File::open(path).context("open it")?;
     let mut bytes = Vec::new();
-    // One more than allowed, whatever the size said: the file can grow.
+    // One byte more than the limit shows that a file is too large. The size in
+    // `meta` is not enough, because the file can grow.
     file.take(MAX_SOURCE_BYTES + 1)
         .read_to_end(&mut bytes)
         .context("read it")?;
@@ -227,8 +230,8 @@ fn read_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// [`read_source`], and with a warning, nothing from a file that heph skips.
-/// `named_by` says who names it.
+/// Like [`read_source`], but a failure is a warning and gives no certificates.
+/// `named_by` says in the warning who names the file.
 pub fn read_source_or_skip(named_by: &str, path: &Path) -> Vec<CertificateDer<'static>> {
     read_source(path).unwrap_or_else(|e| {
         tracing::warn!(
@@ -246,7 +249,7 @@ pub(crate) mod tests {
     use super::*;
     use base64::Engine as _;
 
-    /// Bytes of the shape of a CA's certificate, that differ by `n`.
+    /// Bytes with the shape of a CA's certificate, another one for each `n`.
     pub(crate) fn der(n: u8) -> CertificateDer<'static> {
         let mut der = vec![0x30, 0x14, 0x30, 0x12, 0x02, 0x01, n];
         der.extend([0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff]);
@@ -254,7 +257,7 @@ pub(crate) mod tests {
         CertificateDer::from(der)
     }
 
-    /// Like [`der`], of a certificate that is no CA.
+    /// Like [`der`], but for a certificate that is no CA.
     pub(crate) fn leaf(n: u8) -> CertificateDer<'static> {
         CertificateDer::from(vec![0x30, 0x05, 0x30, 0x03, 0x02, 0x01, n])
     }

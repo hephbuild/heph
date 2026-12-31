@@ -1,22 +1,22 @@
-//! Something slow that many targets need, found out once for all of them.
+//! Finds a value that is slow to find once, for all the targets that need it.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// How often heph tries at all, in one run.
+/// After this many failures heph does not try again.
 const MAX_ATTEMPTS: u32 = 2;
 
-/// A value that whoever asks first finds out.
+/// A value that the first caller finds.
 ///
-/// Who asks meanwhile shares that attempt, its failure included. After a failure
-/// a later caller tries once more, and then nobody does. An attempt that is
-/// dropped, because its run was cancelled, does not count.
+/// Callers that ask during an attempt share its result, also when it fails. After
+/// a failure one later caller tries again, and after that nobody does. An attempt
+/// that is dropped, because its run was cancelled, does not count.
 #[derive(Debug)]
 pub struct Attempts<T> {
     found: OnceLock<T>,
     failed: AtomicU32,
-    /// Held during an attempt. Why the last one failed.
+    /// Why the last attempt failed. Locked during an attempt.
     last: tokio::sync::Mutex<Arc<str>>,
 }
 
