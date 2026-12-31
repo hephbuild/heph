@@ -360,9 +360,15 @@ pub fn arm(j: &Json) -> anyhow::Result<(&str, &Json)> {
 }
 
 /// An enum. The macro takes its unit arms, then its arms with one value, then its
-/// arms with fields.
+/// arms with fields. `but` names the arms with one value that never cross the
+/// protocol.
 macro_rules! choice {
     ($t:ty { $($u:ident),*; $($n:ident),*; $($s:ident { $($f:ident),* }),* }) => {
+        $crate::plain::choice!($t { $($u),*; $($n),*; $($s { $($f),* }),* } but);
+    };
+    ($t:ty {
+        $($u:ident),*; $($n:ident),*; $($s:ident { $($f:ident),* }),*
+    } but $($x:ident),*) => {
         impl $crate::shape::Shaped for $t {
             fn shape() -> $crate::shape::Shape {
                 $crate::shape::Shape::Named(stringify!($t), || {
@@ -393,6 +399,7 @@ macro_rules! choice {
                     $(Self::$s { $($f),* } => ::serde_json::json!({
                         stringify!($s): { $(stringify!($f): $crate::plain::Plain::to_plain($f)),* }
                     }),)*
+                    $(Self::$x(_) => ::serde_json::json!(concat!(stringify!($x), " crossed")),)*
                 }
             }
             fn from_plain(j: &::serde_json::Value) -> ::anyhow::Result<Self> {
@@ -493,10 +500,11 @@ impl Plain for Box<Matcher> {
         Matcher::from_plain(j).map(Box::new)
     }
 }
+// The protocol has no arm for `Codegen`: the SDK refuses to send it.
 choice!(Matcher {
     ;
     Addr, Label, Driver, Package, PackagePrefix, TreeOutputTo, Or, And, Not;
-});
+} but Codegen);
 
 record!(TargetAddr {
     r#ref,

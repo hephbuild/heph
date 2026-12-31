@@ -3802,7 +3802,8 @@ fn named_addrs<'m>(m: &'m Matcher, out: &mut Vec<&'m Addr>) {
         | Matcher::Driver(_)
         | Matcher::Package(_)
         | Matcher::PackagePrefix(_)
-        | Matcher::TreeOutputTo(_) => {}
+        | Matcher::TreeOutputTo(_)
+        | Matcher::Codegen(_) => {}
     }
 }
 

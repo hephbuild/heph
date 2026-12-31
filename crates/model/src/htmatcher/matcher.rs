@@ -58,6 +58,41 @@ impl MatchResult {
     }
 }
 
+/// How a target's generated files reach the source tree, as `codegen(…)` in a
+/// query names it.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
+pub enum CodegenKind {
+    /// Copied beside the sources.
+    Copy,
+    /// Written back over the tracked files, whether or not a failed run
+    /// writes back too (`in_place` and `in_place_on_success`).
+    InPlace,
+}
+
+impl CodegenKind {
+    pub const ALL: [Self; 2] = [Self::Copy, Self::InPlace];
+
+    /// The word a query uses.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::InPlace => "in_place",
+        }
+    }
+
+    /// The kind [`as_str`](Self::as_str) spells `word`.
+    pub fn parse(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == word)
+    }
+}
+
+impl std::fmt::Display for CodegenKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Matcher predicates over a target. `TreeOutputTo(pkg)` selects targets whose
 /// codegen-tree outputs land inside (or contain) the package `pkg`. The
 /// argument is a package path (e.g. `cmd/foo/gen`), **not** an output group
@@ -73,6 +108,10 @@ pub enum Matcher {
     Package(PkgBuf),
     PackagePrefix(PkgBuf),
     TreeOutputTo(PkgBuf),
+    /// Targets with at least one output of this codegen kind. Needs the def, as
+    /// `TreeOutputTo` does. The plugin protocol has no such matcher: a loaded
+    /// plugin asks for it in the expression of a query target.
+    Codegen(CodegenKind),
     Or(Vec<Matcher>),
     And(Vec<Matcher>),
     Not(Box<Matcher>),
@@ -100,8 +139,8 @@ impl Matcher {
                     MatchResult::MatchNo
                 }
             }
-            // Labels and drivers live on the target, not the package.
-            Matcher::Label(_) | Matcher::Driver(_) => MatchResult::MatchShrug,
+            // Labels, drivers and codegen kinds live on the target, not the package.
+            Matcher::Label(_) | Matcher::Driver(_) | Matcher::Codegen(_) => MatchResult::MatchShrug,
             // Same reasoning as `matches_addr`: a codegen tree rooted at the
             // target's package can only reach packages on the same root path.
             Matcher::TreeOutputTo(matcher_pkg) => {
@@ -148,13 +187,16 @@ impl Matcher {
     /// [`matches_addr`](Self::matches_addr) never shrugs, and selecting a
     /// target resolves nothing about it.
     ///
-    /// [`Matcher::Label`], [`Matcher::Driver`] and [`Matcher::TreeOutputTo`]
-    /// cannot: a label set, a driver and a target's output paths only exist on
-    /// its spec or def. Decided by node kind on the whole tree, so a composite
-    /// of allowed kinds (`//a/... && !//b/...`) still counts.
+    /// [`Matcher::Label`], [`Matcher::Driver`], [`Matcher::TreeOutputTo`] and
+    /// [`Matcher::Codegen`] cannot: a label set, a driver and a target's outputs
+    /// only exist on its spec or def. Decided by node kind on the whole tree, so
+    /// a composite of allowed kinds (`//a/... && !//b/...`) still counts.
     pub fn is_addr_only(&self) -> bool {
         match self {
-            Matcher::Label(_) | Matcher::Driver(_) | Matcher::TreeOutputTo(_) => false,
+            Matcher::Label(_)
+            | Matcher::Driver(_)
+            | Matcher::TreeOutputTo(_)
+            | Matcher::Codegen(_) => false,
             Matcher::Or(terms) | Matcher::And(terms) => terms.iter().all(Matcher::is_addr_only),
             Matcher::Not(inner) => inner.is_addr_only(),
             Matcher::Addr(_) | Matcher::Package(_) | Matcher::PackagePrefix(_) => true,
@@ -178,7 +220,8 @@ impl Matcher {
             | Matcher::Driver(_)
             | Matcher::Package(_)
             | Matcher::PackagePrefix(_)
-            | Matcher::TreeOutputTo(_) => false,
+            | Matcher::TreeOutputTo(_)
+            | Matcher::Codegen(_) => false,
         }
     }
 
@@ -189,7 +232,9 @@ impl Matcher {
     /// An address, a label, a driver and a codegen tree each name a deliberate
     /// set of targets, and an intersection with one of them is bounded by it
     /// (`//a/... && label(test)`). A package, a package prefix and a negation
-    /// are not: `!label(slow)` is every target but a few. A union is bounded
+    /// are not: `!label(slow)` is every target but a few. A codegen kind is not
+    /// either: it selects every target that writes to the tree in that way, also
+    /// one that a plugin adds to each package. A union is bounded
     /// only if each branch is. Decided from the syntax alone, so nothing
     /// resolves: `!!label(x)` and `//a:b || //a/...` count as unbounded.
     pub fn selects_whole_packages(&self) -> bool {
@@ -198,7 +243,10 @@ impl Matcher {
             | Matcher::Label(_)
             | Matcher::Driver(_)
             | Matcher::TreeOutputTo(_) => false,
-            Matcher::Package(_) | Matcher::PackagePrefix(_) | Matcher::Not(_) => true,
+            Matcher::Package(_)
+            | Matcher::PackagePrefix(_)
+            | Matcher::Codegen(_)
+            | Matcher::Not(_) => true,
             Matcher::Or(terms) => terms.iter().any(Matcher::selects_whole_packages),
             Matcher::And(terms) => terms.iter().all(Matcher::selects_whole_packages),
         }
@@ -209,7 +257,10 @@ impl Matcher {
     /// map entry per candidate.
     pub fn reads_listed_facts(&self) -> bool {
         match self {
-            Matcher::Label(_) | Matcher::Driver(_) | Matcher::TreeOutputTo(_) => true,
+            Matcher::Label(_)
+            | Matcher::Driver(_)
+            | Matcher::TreeOutputTo(_)
+            | Matcher::Codegen(_) => true,
             Matcher::Or(ms) | Matcher::And(ms) => ms.iter().any(Matcher::reads_listed_facts),
             Matcher::Not(m) => m.reads_listed_facts(),
             Matcher::Addr(_) | Matcher::Package(_) | Matcher::PackagePrefix(_) => false,
@@ -220,7 +271,8 @@ impl Matcher {
     /// `list` reported for the target, merged across every lister of its name.
     ///
     /// A known field decides its arm instead of shrugging: `Label` and `Driver`
-    /// decide Yes or No, `TreeOutputTo` decides No from `has_codegen == false`.
+    /// decide Yes or No, `TreeOutputTo` and `Codegen` decide No from
+    /// `has_codegen == false`.
     /// With every field unknown it is exactly `matches_addr`. The facts are
     /// conditional on the target existing, so a Yes is a candidate and a No is
     /// final. `Not` needs no special case, since both are exact for this one
@@ -262,6 +314,11 @@ impl Matcher {
                     MatchResult::MatchNo
                 }
             }
+            // The listing says that there is codegen, not of which kind.
+            Matcher::Codegen(_) => match facts.has_codegen() {
+                Some(false) => MatchResult::MatchNo,
+                Some(true) | None => MatchResult::MatchShrug,
+            },
             Matcher::Package(pkg) => {
                 if &addr.package == pkg {
                     MatchResult::MatchYes
@@ -378,6 +435,12 @@ mod tests {
             ("//a/... && label(test)", false),
             ("//... && !//vendor/... && label(test)", false),
             ("//a/... && driver(exec)", false),
+            // A codegen kind is as broad as the packages it is looked for in.
+            ("codegen(in_place)", true),
+            ("codegen(copy)", true),
+            ("codegen(in_place) && //a/...", true),
+            ("codegen(in_place) && label(gen)", false),
+            ("//a/... && !codegen(in_place)", true),
             ("tree_output(gen)", false),
             ("(//a/... || //b/...) && tree_output(gen)", false),
             ("label(test) && !label(slow)", false),

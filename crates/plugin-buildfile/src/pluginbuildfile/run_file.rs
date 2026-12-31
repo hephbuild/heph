@@ -1939,7 +1939,8 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
 
     /// Reference every target matching a query `expr` as a dependency address.
     /// Uses the heph query language (the same one `heph run -e` accepts):
-    /// `&&`, `||`, `!`, parentheses, the `label()`/`tree_output()` functions,
+    /// `&&`, `||`, `!`, parentheses, the `label()`/`tree_output()`/`codegen()`
+    /// functions,
     /// and `//pkg` / `//pkg/...` / `//pkg:name` patterns. Relative patterns
     /// (`./x`, `..`, `.`) resolve against the current package. Returns a
     /// `@heph/query` provider address that expands to the matched group.

@@ -6,12 +6,14 @@
 //! - bare patterns: `//pkg` ([`Matcher::Package`]), `//pkg/...`
 //!   ([`Matcher::PackagePrefix`]), `//pkg:name` ([`Matcher::Addr`]); relative
 //!   forms (`./x`, `../x`, `.`, `..`) resolve against the base package.
-//! - functions: `label(x)`, `driver(name)`, `tree_output(pkg)`, plus the
-//!   explicit `addr(x)`, `package(x)`, `package_prefix(x)` forms. `label`'s
+//! - functions: `label(x)`, `driver(name)`, `tree_output(pkg)`,
+//!   `codegen(kind)`, plus the explicit `addr(x)`, `package(x)`,
+//!   `package_prefix(x)` forms. `label`'s
 //!   argument must be a well-formed label (`[A-Za-z0-9_-]+`, see
 //!   [`crate::htlabel`]); anything else is a parse error, because no target
 //!   can carry it. `driver` ([`Matcher::Driver`]) compares the spec's driver
-//!   whole and case-sensitively, and needs a non-empty name.
+//!   whole and case-sensitively, and needs a non-empty name. `codegen`
+//!   ([`Matcher::Codegen`]) takes `copy` or `in_place`.
 //! - function arguments: every argument is either a bare word or a `"…"`
 //!   string literal with escapes (`\\`, `\"`, `\n`, `\r`, `\t`, `\u{HEX}`),
 //!   with identical meaning: `label(ci)` is `label("ci")`. Validation applies
@@ -29,7 +31,7 @@
 
 use crate::htaddr::parse_addr_with_base;
 use crate::htlabel;
-use crate::htmatcher::Matcher;
+use crate::htmatcher::{CodegenKind, Matcher};
 use crate::htpkg::{self, PkgBuf, join_rel_checked_pkg};
 use anyhow::{Context, Result, bail};
 
@@ -76,6 +78,7 @@ fn fmt_prec(m: &Matcher, parent_prec: u8, out: &mut String) {
         Matcher::Label(l) => fmt_call("label", l, out),
         Matcher::Driver(d) => fmt_call(DRIVER_FN, d, out),
         Matcher::TreeOutputTo(p) => fmt_call("tree_output", p.as_str(), out),
+        Matcher::Codegen(kind) => fmt_call("codegen", kind.as_str(), out),
         Matcher::And(children) => fmt_join(children, " && ", 2, out),
         Matcher::Or(children) => fmt_join(children, " || ", 1, out),
         Matcher::Not(inner) => {
@@ -480,13 +483,21 @@ impl<'a> Parser<'a> {
             "tree_output" | "tree_output_to" => {
                 Ok(Matcher::TreeOutputTo(to_pkg(arg).with_context(ctx)?))
             }
+            "codegen" => match CodegenKind::parse(arg) {
+                Some(kind) => Ok(Matcher::Codegen(kind)),
+                None => bail!(
+                    "`{}`: unknown codegen kind; use `codegen(in_place)`, which selects \
+                     `in_place_on_success` targets too, or `codegen(copy)`",
+                    call_display(name, arg)
+                ),
+            },
             "addr" => Ok(Matcher::Addr(
                 parse_addr_with_base(arg, self.base).with_context(ctx)?,
             )),
             "package" | "pkg" => Ok(Matcher::Package(to_pkg(arg).with_context(ctx)?)),
             "package_prefix" => Ok(Matcher::PackagePrefix(to_pkg(arg).with_context(ctx)?)),
             other => bail!(
-                "unknown query function `{other}` (expected one of: label, tree_output, addr, package, package_prefix, driver; each takes a bare or quoted argument)"
+                "unknown query function `{other}` (expected one of: label, tree_output, codegen, addr, package, package_prefix, driver; each takes a bare or quoted argument)"
             ),
         }
     }
@@ -585,6 +596,26 @@ mod tests {
                 .unwrap_or_else(|| panic!("{src} should not parse"));
             let chain = format!("{err:#}");
             assert!(chain.contains("label"), "{chain}");
+        }
+    }
+
+    #[test]
+    fn codegen_func_takes_a_kind() {
+        for (expr, kind) in [
+            ("codegen(in_place)", CodegenKind::InPlace),
+            ("codegen(\"in_place\")", CodegenKind::InPlace),
+            ("codegen(copy)", CodegenKind::Copy),
+        ] {
+            assert_eq!(p(expr), Matcher::Codegen(kind), "{expr}");
+        }
+        for expr in [
+            "codegen()",
+            "codegen(in_place_on_success)",
+            "codegen(IN_PLACE)",
+            "codegen(none)",
+        ] {
+            let err = parse(expr, &base()).expect_err(expr).to_string();
+            assert!(err.contains("codegen(copy)"), "{expr}: {err}");
         }
     }
 
@@ -928,6 +959,8 @@ mod tests {
             Matcher::TreeOutputTo(PkgBuf::from("")),
             Matcher::Package(PkgBuf::from("")),
             Matcher::PackagePrefix(PkgBuf::from("")),
+            Matcher::Codegen(CodegenKind::Copy),
+            Matcher::Codegen(CodegenKind::InPlace),
         ];
         for t in texts {
             cases.push(Matcher::Driver(t.to_string()));

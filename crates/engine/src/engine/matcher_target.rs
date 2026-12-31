@@ -1,14 +1,15 @@
 //! Evaluate a [`Matcher`] against a fully-parsed [`TargetDef`].
 //!
 //! This is in the engine, not in `htmatcher`, so that `htmatcher` does not
-//! depend on the driver and target-def types. `TreeOutputTo` needs the target's
-//! output paths and their `codegen_tree` modes, which only exist after
-//! `Driver::parse`.
+//! depend on the driver and target-def types. `TreeOutputTo` and `Codegen` need
+//! the target's output paths and their `codegen_tree` modes, which only exist
+//! after `Driver::parse`.
 
 use crate::engine::driver::targetdef::TargetDef;
 use crate::engine::driver::targetdef::path::{glob_literal_escape_at, unescape_glob_literal};
 use crate::engine::provider::TargetSpec;
-use hmodel::htmatcher::{MatchResult, Matcher};
+use crate::engine::result::codegen_modes;
+use hmodel::htmatcher::{CodegenKind, MatchResult, Matcher};
 use hmodel::htpkg::PkgBuf;
 use std::borrow::Cow;
 
@@ -87,6 +88,18 @@ pub fn match_target(m: &Matcher, spec: &TargetSpec, def: &TargetDef) -> MatchRes
         }
         Matcher::Label(label) => {
             if def.labels.contains(label) {
+                MatchResult::MatchYes
+            } else {
+                MatchResult::MatchNo
+            }
+        }
+        Matcher::Codegen(kind) => {
+            let (copy, in_place) = codegen_modes(def);
+            let has = match kind {
+                CodegenKind::Copy => copy,
+                CodegenKind::InPlace => in_place,
+            };
+            if has {
                 MatchResult::MatchYes
             } else {
                 MatchResult::MatchNo
@@ -409,6 +422,46 @@ mod tests {
                 CodegenMode::None
             },
             collect: false,
+        }
+    }
+
+    /// One output path of a kind is enough to select the target. The failure
+    /// policy of an `in_place` output makes no difference. A plain output has
+    /// neither kind.
+    #[test]
+    fn codegen_reads_the_modes_of_the_outputs() {
+        use crate::engine::driver::targetdef::path::CodegenMode;
+        let with = |modes: &[CodegenMode]| {
+            let paths = modes.iter().map(|mode| Path {
+                codegen_tree: mode.clone(),
+                ..p_file("foo/f", false)
+            });
+            def_with_paths("foo", "bar", paths.collect())
+        };
+        let (copy, fix) = (CodegenMode::Copy, CodegenMode::in_place(true));
+        for (modes, is_copy, is_in_place) in [
+            (vec![], false, false),
+            (vec![CodegenMode::None], false, false),
+            (vec![CodegenMode::None, copy.clone()], true, false),
+            (vec![fix.clone()], false, true),
+            (vec![CodegenMode::in_place(false)], false, true),
+            (vec![copy, fix], true, true),
+        ] {
+            let d = with(&modes);
+            for (kind, selected) in [
+                (CodegenKind::Copy, is_copy),
+                (CodegenKind::InPlace, is_in_place),
+            ] {
+                let want = [MatchResult::MatchNo, MatchResult::MatchYes][usize::from(selected)];
+                let m = Matcher::Codegen(kind);
+                assert_eq!(match_target(&m, &d), want, "{kind} of {modes:?}");
+                let not = Matcher::Not(Box::new(m));
+                assert_eq!(
+                    match_target(&not, &d),
+                    want.negate(),
+                    "!{kind} of {modes:?}"
+                );
+            }
         }
     }
 
