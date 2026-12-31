@@ -746,7 +746,8 @@ async fn an_interactive_login_rekeys_every_account() -> anyhow::Result<()> {
     let scratch = hcore::fsutil::tempdir()?;
     let cli = cli_with_login(
         scratch.path(),
-        "touch \"$HOME/started\"; while [ ! -f \"$HOME/go\" ]; do sleep 0.02; done",
+        "touch \"$HOME/started\"; i=0; while [ ! -f \"$HOME/go\" ]; do \
+         [ $i -lt 6000 ] || exit 7; i=$((i+1)); sleep 0.02; done",
     );
     let (ws, b) = shared_session(
         &control,

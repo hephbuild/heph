@@ -3808,20 +3808,20 @@ target(name = "j", driver = "auth.credential",
        ],
        ttl = "10m", present = {{"env": {{"J": "${{token}}"}}}})
 target(name = "dep", driver = "bash", cache = False, out = "d.txt",
-       run = ["touch '{dep_started}'; while [ ! -e '{dep_go}' ]; do sleep 0.02; done; printf d > d.txt"])
+       run = ["touch '{dep_started}'; {wait_dep_go}; printf d > d.txt"])
 target(name = "mint", driver = "bash", cache = False, credentials = ["//auth:j"],
        deps = {{"d": ["//auth:dep"]}}, out = {{"credential": "cred.json"}},
-       run = ["echo x >> '{mint_runs}'; touch '{mint_started}'; while [ ! -e '{mint_go}' ]; do sleep 0.02; done; printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$J\" > cred.json"])
+       run = ["echo x >> '{mint_runs}'; touch '{mint_started}'; {wait_mint_go}; printf '{{\"token\":\"kc-%s\",\"expires_in\":3600}}' \"$J\" > cred.json"])
 target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
        present = {{"env": {{"KC": "${{token}}"}}}})
 "#,
             g = token("g", "G"),
             g2 = token("g2", "G2"),
             dep_started = dep_started.display(),
-            dep_go = dep_go.display(),
+            wait_dep_go = htestkit::wait_for_gate(&dep_go),
             mint_runs = mint_runs.display(),
             mint_started = mint_started.display(),
-            mint_go = mint_go.display(),
+            wait_mint_go = htestkit::wait_for_gate(&mint_go),
         ),
     );
     let j = heph::htaddr::parse_addr("//auth:j")?;
@@ -3919,7 +3919,7 @@ target(name = "j", driver = "auth.credential",
        ],
        ttl = "10m", present = {{"env": {{"J": "${{token}}"}}}})
 target(name = "pre", driver = "bash", cache = False, out = "p.txt",
-       run = ["touch '{pre_started}'; while [ ! -e '{pre_go}' ]; do sleep 0.02; done; printf p > p.txt"])
+       run = ["touch '{pre_started}'; {wait_pre_go}; printf p > p.txt"])
 target(name = "dep", driver = "bash", cache = False, credentials = ["//auth:j"],
        deps = {{"p": ["//auth:pre"]}}, out = "tok.txt",
        run = ["printf '%s' \"$J\" > tok.txt"])
@@ -3932,7 +3932,7 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
             g = token("g", "G"),
             g2 = token("g2", "G2"),
             pre_started = pre_started.display(),
-            pre_go = pre_go.display(),
+            wait_pre_go = htestkit::wait_for_gate(&pre_go),
         ),
     );
     let j = heph::htaddr::parse_addr("//auth:j")?;
@@ -4294,12 +4294,12 @@ async fn a_plain_run_of_the_producer_beside_its_consumer_runs_with_one_sandbox_s
             r#"
 target(name = "g", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c",
-           "touch '{parked}'; while [ ! -e '{gate}' ]; do sleep 0.02; done; printf '{{\"token\":\"g\"}}'"],
+           "touch '{parked}'; {wait_gate}; printf '{{\"token\":\"g\"}}'"],
            fields = {{"token": "token"}})],
        present = {{"env": {{"G": "${{token}}"}}}})
 "#,
             parked = parked.display(),
-            gate = gate.display(),
+            wait_gate = htestkit::wait_for_gate(&gate),
         ),
     );
     ws.write_build_file(
@@ -4393,12 +4393,12 @@ async fn material_that_lapses_while_queued_is_acquired_again() -> anyhow::Result
         &format!(
             r#"
 target(name = "hold", driver = "bash", out = "o.txt", cache = False,
-       run = ["touch '{started}'; while [ ! -e '{gate}' ]; do sleep 0.02; done; printf held > o.txt"])
+       run = ["touch '{started}'; {wait_gate}; printf held > o.txt"])
 target(name = "c", driver = "bash", out = "o.txt", cache = False,
        credentials = ["//auth:t"], run = ["printf '%s' \"$T\" > o.txt"])
 "#,
             started = started.display(),
-            gate = gate.display(),
+            wait_gate = htestkit::wait_for_gate(&gate),
         ),
     );
 
@@ -4482,12 +4482,12 @@ target(name = "kube", driver = "auth.credential", sources = ["//auth:fetch"],
         &format!(
             r#"
 target(name = "hold", driver = "bash", out = "o.txt", cache = False,
-       run = ["touch '{started}'; while [ ! -e '{gate}' ]; do sleep 0.02; done; printf held > o.txt"])
+       run = ["touch '{started}'; {wait_gate}; printf held > o.txt"])
 target(name = "c", driver = "bash", out = "o.txt", cache = False,
        credentials = ["//auth:kube"], run = ["printf '%s' \"$K\" > o.txt"])
 "#,
             started = started.display(),
-            gate = gate.display(),
+            wait_gate = htestkit::wait_for_gate(&gate),
         ),
     );
 
@@ -4837,10 +4837,10 @@ target(name = "c", driver = "auth.credential",
             r#"
 target(name = "hold", driver = "bash", out = "o.txt", cache = False,
        credentials = ["//auth:c"],
-       run = ["touch '{parked}'; while [ ! -e '{gate}' ]; do sleep 0.02; done; printf '%s' \"$T\" > o.txt"])
+       run = ["touch '{parked}'; {wait_gate}; printf '%s' \"$T\" > o.txt"])
 "#,
             parked = parked.display(),
-            gate = gate.display(),
+            wait_gate = htestkit::wait_for_gate(&gate),
         ),
     );
     let cred = heph::htaddr::parse_addr("//auth:c")?;
@@ -5290,9 +5290,9 @@ impl Gates {
     /// A shell line that counts its run, waits for the gate, then runs `then`.
     fn script(&self, then: &str) -> String {
         format!(
-            "echo x >> '{c}'; while [ ! -e '{g}' ]; do sleep 0.02; done; {then}",
+            "echo x >> '{c}'; {wait_gate}; {then}",
             c = self.path("counter").display(),
-            g = self.path("gate").display(),
+            wait_gate = htestkit::wait_for_gate(&self.path("gate")),
         )
     }
 }
@@ -5596,13 +5596,14 @@ async fn cancel_the_sole_waiter_kills_the_command() -> anyhow::Result<()> {
     let g = Gates::new()?;
     let _open = g.open_on_drop();
     let pid = g.path("pid");
-    // The first run records its pid and never ends. The second answers.
+    // The first run records its pid and waits. The second answers. The wait has
+    // a limit, so a killed test process does not leave the shell running.
     ws.write_build_file(
         "auth",
         &exec_cred(
             "c",
             &format!(
-                "echo x >> '{c}'; if [ $(wc -l < '{c}') = 1 ]; then echo $$ > '{p}'; while :; do sleep 0.02; done; fi; {PRINT_TOKEN}",
+                "echo x >> '{c}'; if [ $(wc -l < '{c}') = 1 ]; then echo $$ > '{p}'; i=0; while [ $i -lt 6000 ]; do i=$((i+1)); sleep 0.02; done; exit 7; fi; {PRINT_TOKEN}",
                 c = g.path("counter").display(),
                 p = pid.display(),
             ),
