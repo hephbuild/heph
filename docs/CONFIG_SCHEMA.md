@@ -9,11 +9,11 @@ completion, hover and validation.
 heph tool config-schema > tools/hephconfig.schema.json
 ```
 
-The schema comes from the binary, not from a website. Run in a workspace that
-pins a version, the self-upgrade re-executes into that version first, so the
-schema is the pinned version's and matches the parser that will read the file.
-The command reads no config and starts no engine, so it also runs outside a
-workspace and next to a config with keys this binary doesn't know.
+The schema comes from the binary, not from a website. In a workspace that pins a
+version, the self-upgrade first re-executes into that version. The schema is then
+the pinned version's, and it matches the parser that will read the file.
+The command reads no config and starts no engine. It therefore also runs outside
+a workspace, and next to a config with keys that this binary does not know.
 
 The command is the only supported source of the schema: heph publishes no
 copy of it.
@@ -23,49 +23,52 @@ copy of it.
 What a consumer may rely on:
 
 - **Stable.** The command exists, exits 0, and prints exactly one JSON
-  document on stdout. Its `$schema` is draft 2020-12 today; a change of draft
-  would be documented here.
+  document on stdout. Its `$schema` is draft 2020-12. If the draft changes, this
+  page says so.
 - **Stable in meaning.** The document validates the config of the binary that
-  printed it. The parser stays the authority on what loads.
-- **Not stable.** Key order, the names under `$defs`, which definitions are
-  inlined, titles and descriptions, and how alternatives are structured
-  (`anyOf`, `oneOf`, `if`/`then`). Treat the document as opaque: hand it to a
-  validator whole, and do not `$ref` into it from another schema.
-- **Whitespace.** Pretty-printed on a terminal, one line when piped, like
-  every JSON heph prints (`docs/JSON_OUTPUT.md`). `--json` prints the same
-  document and `--jq` filters it; neither is needed to get the schema, and
-  `--fields` does not apply.
+  printed it. The parser decides what loads.
+- **Not stable.** These may change: key order, the names under `$defs`, which
+  definitions are inlined, titles and descriptions, and the structure of
+  alternatives (`anyOf`, `oneOf`, `if`/`then`). Give the whole document to a
+  validator, and do not `$ref` into it from another schema.
+- **Whitespace.** The document is pretty-printed on a terminal and is one line
+  when piped, like every JSON heph prints (`docs/JSON_OUTPUT.md`).
+- **Flags.** `--json` prints the same document and `--jq` filters it. You need
+  neither to get the schema. `--fields` does not apply.
 
 ## Getting the schema from a tool
 
 An editor plugin or script that runs the command should:
 
 - Use the output only if the command exits 0 **and** stdout parses as JSON
-  with a `$schema` key. Otherwise fall back, to no schema or to a copy it
-  generated itself earlier, and do not retry.
-- Run it with a timeout. In a workspace that pins a version the binary may
+  with a `$schema` key. Otherwise use no schema, or a copy that the tool
+  generated earlier, and do not retry.
+- Run it with a timeout. In a workspace that pins a version, the binary may
   download that version before the command runs.
 
-It fails in these cases, all of which the fallback covers:
+The command fails in these cases, and the fallback covers all of them:
 
-- A workspace pinned to a heph older than this command: clap rejects the
-  unrecognized subcommand, exit 2.
-- A pinned workspace while offline, when the pinned binary is not installed
-  yet: the download fails.
-- A `.hephconfig` that is not valid YAML at all: the self-upgrade fails to read
-  the pin before the command runs (the same holds for `heph version`).
+- The workspace pins a heph older than this command. clap rejects the
+  unrecognized subcommand, with exit code 2.
+- The workspace pins a version, the pinned binary is not installed yet, and the
+  machine is offline. The download fails.
+- The `.hephconfig` is not valid YAML at all. The self-upgrade fails to read the
+  pin before the command runs. The same holds for `heph version`.
 
 ## Editors
 
-Write the schema to a file the editor can read, and regenerate it when the
-pin moves. Either a tracked path in the repository (for example
-`tools/hephconfig.schema.json`, so the whole team gets it), or a per-user path
-outside the repository. Not `.heph/`: that is the heph home, gitignored, and
-holds the cache, locks and sandboxes.
+Write the schema to a file the editor can read, and generate it again when the
+pin changes. Use one of these paths:
 
-There is no URL to point an editor at: the schema comes only from the
-command. Without a working binary, an editor gets no schema, or a copy
-generated earlier.
+- A tracked path in the repository, for example `tools/hephconfig.schema.json`.
+  The whole team then gets the schema.
+- A path for one user, outside the repository.
+
+Do not write it to `.heph/`. That directory is the heph home. It is gitignored,
+and it holds the cache, locks and sandboxes.
+
+No URL serves the schema: it comes only from the command. Without a working
+binary, an editor gets no schema, or a copy generated earlier.
 
 **Neovim (0.11+, yamlls).** Treat the config files as YAML, then map the
 schema to them:
@@ -118,36 +121,40 @@ It may be looser than the parser.
 
 **The exemption: numbers in string fields.** serde_yaml reads a plain number
 or boolean into a field that holds text: `version: 1`, `homeDir: 5`,
-`skip: [2024]`, `scope: true` all load. The schema keeps `type: string` on
-those fields anyway, because a number where heph expects text is almost always
-a mistake: `version: 1.10` loads as `1.1`. Quote the value (`version: "1.10"`)
-and both agree.
+`skip: [2024]` and `scope: true` all load. The schema keeps `type: string` on
+those fields anyway. A number where heph expects text is almost always a mistake:
+`version: 1.10` loads as `1.1`. If you quote the value (`version: "1.10"`), the
+schema and the parser agree.
 
-`crates/config/src/schema.rs` tests the contract: every config in `example/`
-and a table of edge cases, and, at every position the schema describes, each
-kind of YAML value (a number, a string, a boolean, `~`, an empty value, a
-sequence, a mapping) against the parser. The exemption is the only
-disagreement those tests allow, and a table of its cases keeps it in view.
+The tests in `crates/config/src/schema.rs` compare the schema with the parser:
 
-Those tests model the editor through serde_yaml's reading of scalars, not
-YAML 1.2 core's, which yaml-language-server uses. For ordinary values the two
-agree. An exotic scalar (`0b101`, `0o17`, an `!fs`-style tag) may read as a
-different type in the editor than in the tests.
+- on every config in `example/`;
+- on a table of edge cases;
+- at every position the schema describes, on each kind of YAML value: a number,
+  a string, a boolean, `~`, an empty value, a sequence and a mapping.
+
+The exemption is the only disagreement that those tests allow, and a table lists
+its cases.
+
+The tests read scalars as serde_yaml does. yaml-language-server reads them by the
+YAML 1.2 core schema. For ordinary values the two agree. An unusual scalar
+(`0b101`, `0o17`, a tag like `!fs`) may have a different type in the editor than
+in the tests.
 
 ## What the schema does not check
 
 Where the schema is looser than the parser:
 
-- **Value limits a pattern cannot express.** A resource amount past
-  `u64::MAX`, or a `cpu` fraction below 0.000001. The patterns otherwise match
-  the parser's grammar for counts, CPUs, sizes and percentages exactly.
+- **Value limits a pattern cannot express.** The schema accepts a resource amount
+  above `u64::MAX`, and a `cpu` fraction below 0.000001. Otherwise the patterns
+  match the parser's grammar for counts, CPUs, sizes and percentages exactly.
 - **`~` where an empty value loads.** `resources:` with nothing after it loads
-  as no pools, and so do `plugins:`, `caches:` and the like; JSON has one
-  `null` for both that and `~`, so the schema accepts `resources: ~`, which
-  the parser refuses.
-- **Plugin `options`.** Each plugin checks its own keys; the schema only says
-  `options` is a map.
+  as no pools. `plugins:`, `caches:` and similar keys also load when empty. JSON
+  has one `null` for both an empty value and `~`. The schema therefore accepts
+  `resources: ~`, which the parser refuses.
+- **Plugin `options`.** Each plugin checks its own keys. The schema only says
+  that `options` is a map.
 - **Profile merges.** The schema sees one file. A profile that sets a cache's
   `read` without a `uri`, or a custom pool's value without its unit, is valid
-  on its own; whether the merged result is complete is checked when the files
-  are loaded together.
+  on its own. heph checks that the merged result is complete when it loads the
+  files together.
