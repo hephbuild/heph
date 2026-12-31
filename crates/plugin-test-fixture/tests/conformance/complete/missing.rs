@@ -362,6 +362,11 @@ pub const MEMBERS: &[Missing] = &[
     ),
     (
         "ExecRunner",
+        "start",
+        "the protocol has no op for it: a loaded runner starts when heph prepares a command",
+    ),
+    (
+        "ExecRunner",
         "network",
         "the protocol has no op for it: heph takes a loaded runner as one that does not say",
     ),
