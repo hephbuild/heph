@@ -1,20 +1,19 @@
-# Repro of a whole-graph false-cycle `heph r build ./...` (codegen labelled
-# `go_src`): building the *whole graph* concurrently — not a single target —
-# trips `build_lib -> _golist` self-package cycles.
+# A workspace where a build of the *whole graph* (`heph r build ./...`) could report a
+# false `build_lib -> _golist` cycle. The codegen target is labelled `go_src`.
 #
-# Mechanism: with `go_codegen_root`, every package's `_golist` issues a broad
-# `query("label(go_src) && //<root>/...")`. That query `get_spec`s every
-# sibling target to read its labels. When a shared library's `build_lib` is
-# already in-flight via a real consumer (here both `cmd/a` and `cmd/b` import
-# `shared`), the query re-enters that in-flight `build_lib`, closing a FALSE
-# `build_lib -> _golist` cycle on the request DAG. Building a single target
-# directly never overlaps that way, so it succeeds — confirming a product bug.
+# With `go_codegen_root`, the `_golist` of every package runs the broad query
+# `label(go_src) && //<root>/...`. That query calls `get_spec` on every sibling target
+# to read its labels. `cmd/a` and `cmd/b` both import `shared`, so the `build_lib` of
+# `shared` can be running for one of them when the query reaches it. If the query
+# recorded that as an edge of the request DAG, it would close a FALSE cycle.
+#
+# A build of a single target never overlaps in that way, so it cannot show the problem.
 provider_state(
     provider = "go",
     go_codegen_root = True,
 )
 
-# Codegen target labelled `go_src`, emitting a generated Go package one dir down.
+# A codegen target labelled `go_src`. It generates a Go package one directory down.
 target(
     name = "gen",
     driver = "bash",
@@ -28,11 +27,10 @@ target(
     codegen = "copy",
 )
 
-# Dist targets labelled `build` (like `*-lambda`/`*-compose` release wrappers).
-# `heph r build .` matches `And[Label(build), Package(...)]`, so the
-# whole-graph query selects BOTH of these and builds them concurrently —
-# `shared:build_lib` is in-flight via one while a sibling package's `go_src`
-# query (run for its `_golist`) re-enters it, closing the false cycle.
+# Two release targets labelled `build`. The test's matcher (this label, in this
+# package) selects BOTH and builds them at the same time. `shared:build_lib` can then
+# be running for one of them while the `go_src` query of a sibling package reaches it.
+# The false cycle needs that.
 target(
     name = "a-dist",
     driver = "bash",

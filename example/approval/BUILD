@@ -1,31 +1,34 @@
-# Approval gate examples.
+# Approval: a target that asks a person before it runs.
 #
-# A target may declare `approval` to require an explicit decision before it runs:
-#   - `approval = True`                                  bare gate, no notice
-#   - `approval = {"required": True, "notice": [name]}`  gate + show those inputs
+# A target declares `approval` in one of two forms:
+#   - `approval = True`                                  only asks
+#   - `approval = {"required": True, "notice": [name]}`  asks, and shows those deps
 #
-# A notice names a dep as the target does: `plan` for `deps = {"plan": ...}`, or
-# `deps` for the unnamed ones of `deps = [...]`. A notice on a group shows all of
-# its members; one that names no dep is refused, with the names that would work.
-# Deps have names on the drivers built into heph, such as `exec` and `bash`. A dep
-# of a plugin's driver has none: a notice can't show the `image` of an `oci.push`.
+# A notice uses the name that the target gives the dep: `plan` for
+# `deps = {"plan": ...}`, or `deps` for the unnamed deps of `deps = [...]`. A
+# notice on a group shows all of its members. heph refuses a notice that names no
+# dep, and the error lists the names that would work.
+#
+# Deps have names on the drivers built into heph, such as `exec` and `bash`. Most
+# deps of a plugin's driver have none: a notice cannot show the `image` of an
+# `oci.push`.
 #
 # An entrypoint (`entrypoint = True`) with `approval` asks before each run, once
-# its deps are built: see `psql_prod` below.
+# its deps are built. See `psql_prod` below.
 #
-# In the interactive TUI the prompt renders on the live view ([y] approve /
-# [n] reject / enter to read the notice). In non-TUI mode the notice is logged
-# and the target runs only with `--auto-approve`:
+# The interactive TUI shows the prompt in its live view. Press `y` to approve, `n`
+# to reject, or Enter to read the notice. Without the TUI, heph logs the notice and
+# never prompts. The target then runs only with `--auto-approve`:
 #
 #   heph run //approval:deploy_db --auto-approve
 #   heph run //approval:wipe_staging --auto-approve
 #
-# Both gated targets set `cache = False` so the approval is asked every run — a
-# deploy must never be skipped just because its inputs are unchanged.
+# Both of these targets set `cache = False`, so heph asks on every run. A deploy
+# must run even when its inputs are unchanged.
 
-# Produces the human-readable migration plan shown as the deploy's notice. In a
-# real setup this would be `terraform plan`, `atlas migrate diff`, a rendered
-# k8s diff, etc. — any reviewable artifact a human should read before approving.
+# Writes the migration plan that the deploy shows as its notice. In a real setup,
+# this is the output of `terraform plan` or `atlas migrate diff`, a rendered
+# Kubernetes diff, or anything else that a person must read before they approve.
 plan = target(
     name = "migration_plan",
     driver = "bash",
@@ -49,8 +52,8 @@ PLAN
 """,
 )
 
-# Gated deploy with a long notice: approving prints the migration plan first.
-# The dep group `plan` is exposed to `run` as $SRC_PLAN (path to plan.txt).
+# A deploy with a long notice: the prompt shows the migration plan. `run` gets the
+# path of the dep `plan` (the file plan.txt) in `$SRC_PLAN`.
 target(
     name = "deploy_db",
     driver = "bash",
@@ -61,7 +64,7 @@ target(
     run = "echo 'applying migration to prod...'; cat $SRC_PLAN; echo 'done.'",
 )
 
-# Gated entrypoint: asks before each run, then hands over your terminal.
+# An entrypoint that asks before each run, then gives your terminal to the command.
 target(
     name = "psql_prod",
     driver = "bash",
@@ -70,7 +73,7 @@ target(
     run = "echo 'connected to prod.'",
 )
 
-# Gated destructive action with no notice — just a bare confirmation prompt.
+# A destructive action without a notice. heph only asks for a confirmation.
 target(
     name = "wipe_staging",
     driver = "bash",

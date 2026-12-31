@@ -1,7 +1,9 @@
-# A `pre_run` makes the test runners bash scripts. With $HEPH_TEST_WRAP set,
-# the line moves the script into that directory, where the caller put a
-# `./test_binary` that records its argv and runs the real one; with
-# $HEPH_TEST_OUT set, the binary's stderr goes to a file there.
+# A `pre_run` turns the test runners into bash scripts. The two lines each read a
+# variable that the test sets:
+#
+# - `$HEPH_TEST_OUT`: the stderr of the binary goes to a file in that directory.
+# - `$HEPH_TEST_WRAP`: the script changes to that directory. The test put a
+#   `./test_binary` there, which records its argv and runs the real binary.
 provider_state(
     provider = "go",
     test = {"pre_run": [

@@ -11,26 +11,27 @@ target(
     out = "app.conf",
 )
 
-# `dist` re-exports the files of `lib` at other paths. It copies nothing: no
-# sandbox, no subprocess, and no cache entry of its own.
+# `dist` gives the files of `lib` other paths. It copies nothing: it has no sandbox,
+# no subprocess and no cache entry of its own.
 #
 #   relocate/build/out/lib.txt   ->  release/lib.txt
 #   relocate/build/out/notes.md  ->  release/README.md
 #
-# Paths are written from the workspace root, the package included.
-# `heph inspect outputs //relocate:lib` prints the ones to match, and
-# `heph inspect outputs //relocate:dist` the resulting ones.
+# Write every path from the workspace root, with the package in it.
+# `heph inspect outputs //relocate:lib` prints the paths to match, and
+# `heph inspect outputs //relocate:dist` prints the new ones.
 target(
     name = "dist",
     driver = "relocate",
     dep = ":lib",
     strip_prefix = "relocate/build/out",
     prefix = "release",
-    # Exact paths, moved on their own. The others follow the two above.
+    # Each exact path here gets its own new path. The other files follow
+    # `strip_prefix` and `prefix`.
     rename = {"relocate/build/out/notes.md": "release/README.md"},
 )
 
-# With one file left, `rename` is just its new path.
+# `include` leaves one file here, so `rename` can be only its new path.
 target(
     name = "text",
     driver = "relocate",
@@ -39,8 +40,8 @@ target(
     rename = "share/lib.txt",
 )
 
-# Several targets moved the same way: `{package}` is each dep's own package, and
-# `:etc` is a `group` of one `relocate` per package.
+# Moves the files of several targets in the same way. `{package}` is the package of
+# each dep, and `:etc` is a `group` of one `relocate` per package.
 #
 #   relocate/app.conf      ->  release/etc/relocate/app.conf
 #   relocate/web/web.conf  ->  release/etc/relocate/web/web.conf
@@ -51,7 +52,8 @@ etc = heph.relocate.files(
     prefix = "release/etc/{package}",
 )
 
-# One tree out of targets that each move in their own way: a `group` of them.
+# Makes one tree from targets that each move their files in their own way: a `group`
+# of those targets.
 target(
     name = "tree",
     driver = "group",

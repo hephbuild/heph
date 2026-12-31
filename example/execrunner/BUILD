@@ -1,50 +1,51 @@
-# Exec runners: two environments this package's builds can run in.
+# Exec runners: two environments that targets can run in, a devenv and a container.
 #
-# A runner is a target whose output is a `runner.json`. Other targets point at
-# one with `runner = "//execrunner:devenv"` and their command runs there
-# instead of on the bare host. See docs/EXEC_RUNNERS.md.
+# A runner is a target whose output is a `runner.json`. Another target names one, as
+# in `runner = "//execrunner:devenv_wrap"`. Its command then runs in that environment
+# and not directly on the host. See docs/EXEC_RUNNERS.md.
 #
-# Both runners are hashed dependencies of whatever uses them, so changing the
-# environment re-keys every target that runs in it — a devenv.lock bump or a
-# rebuilt image invalidates the builds that happened inside them, which is the
-# whole reason to name the environment as a target rather than assume it.
+# A runner is a hashed dependency of each target that uses it. When the environment
+# changes, for example with a new devenv.lock or a rebuilt image, the targets that run
+# in it build again. That is why the environment is a target.
 
 # ── the build environment ────────────────────────────────────────────────────
 #
-# `jq` and `yq-go`, from nixpkgs, for anyone who runs a build here. Needs
-# `devenv` on PATH; the first evaluation is slow (nix), every later one is not.
+# It has `jq` and `yq-go`, from nixpkgs. It needs `devenv` on PATH. The first
+# evaluation is slow, because nix fetches the packages. Later ones are fast.
 #
-# `mode = "wrap"` captures the environment once and runs targets locally in it:
-# no devenv process per target, no shell evaluation on the hot path. Switch to
-# `mode = "session"` when the environment is more than variables — services it
-# starts, state under .devenv/ — and one shell is held open for the build.
+# `mode = "wrap"` captures the environment once and runs targets locally with it.
+# There is no devenv process per target, and no target waits for a shell evaluation.
+#
+# `mode = "session"` holds one devenv shell open for the build and runs targets inside
+# it. Use it when the environment is more than variables: services that devenv starts,
+# or state under `.devenv/`.
 target(
     name = "devenv_wrap",
     driver = "devenv.runner",
     mode = "wrap",
-    # What the environment is made of. The fingerprint is NOT derived from
-    # these — devenv.nix can import files nobody declared — but they are what
-    # makes the runner rebuild when you edit them.
+    # The files that define the environment. An edit of one makes the runner build
+    # again. The fingerprint does NOT come from them, because devenv.nix can import
+    # files that nobody declared. It comes from the environment itself.
     deps = [glob("devenv.*")],
 )
 target(
     name = "devenv_session",
     driver = "devenv.runner",
     mode = "session",
-    # What the environment is made of. The fingerprint is NOT derived from
-    # these — devenv.nix can import files nobody declared — but they are what
-    # makes the runner rebuild when you edit them.
+    # The files that define the environment. An edit of one makes the runner build
+    # again. The fingerprint does NOT come from them, because devenv.nix can import
+    # files that nobody declared. It comes from the environment itself.
     deps = [glob("devenv.*")],
 )
 
 # ── the runtime environment ──────────────────────────────────────────────────
 #
-# The image the service actually ships in, so a check can run against the real
-# runtime rather than against the developer's machine. Needs a docker daemon.
+# The image that the service ships in. A check can run in it, and not on the
+# developer's machine. It needs a docker daemon.
 #
-# `image` names the `oci.load` target that puts the image in the daemon: the
-# runner depends on it and inspects the ref it loaded, so a rebuilt image moves
-# this runner's digest and re-keys everything that ran in it.
+# `image` names the `oci.load` target that puts the image in the daemon. The runner
+# depends on that target and asks the daemon for the digest of the loaded image. A
+# rebuilt image has another digest, so everything that ran in it builds again.
 target(
     name = "container",
     driver = "oci.runner",

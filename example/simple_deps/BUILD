@@ -17,7 +17,7 @@ target(
     run = [
         "ls -lah",
         "env | grep SRC || true",
-        "echo $SRC_D1", # will make it fail is its not defined
+        "echo $SRC_D1", # fails if the variable is not set
         "echo $(cat $SRC_D1) > $OUT",
     ],
     driver = "bash",
@@ -31,7 +31,7 @@ target(
     name = "result_nocache",
     run = [
         "env | grep SRC || true",
-        "echo $SRC_D1", # will make it fail is its not defined
+        "echo $SRC_D1", # fails if the variable is not set
         "echo $(cat $SRC_D1) > $OUT",
     ],
     driver = "bash",

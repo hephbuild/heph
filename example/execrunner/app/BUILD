@@ -1,19 +1,20 @@
 # A small service, built in one environment and checked in another.
 #
-# The shape is the point: the *build* toolchain and the *runtime* image are
-# different environments, both named as targets, both in the cache key of what
-# they produce.
+# The *build* toolchain and the *runtime* image are two different environments. Each
+# one is a target, and each one is in the cache key of the targets that run in it.
 
 # ── built under devenv ───────────────────────────────────────────────────────
 #
-# `jq` and `yq-go` are not installed on anyone's laptop, and `$APP_CHANNEL` is
-# not in anyone's shell — all three come from //execrunner:devenv. Delete the
-# `runner =` line and this target fails on the first line with
-# `APP_CHANNEL: unbound variable`, which is the demonstration: without the
-# runner, none of the environment is there.
+# `jq`, `yq` and `$APP_CHANNEL` all come from the runner, so your machine needs none
+# of them. The two targets do the same thing. `config_wrap` runs under
+# `//execrunner:devenv_wrap`, and `config_session` under `//execrunner:devenv_session`.
 #
-# The env var is hashed along with the rest of the captured environment, so
-# editing `env` in devenv.nix rebuilds this target.
+# Delete the `runner =` line, and the target fails on its first command with
+# `APP_CHANNEL: unbound variable`. Without the runner, nothing of the environment is
+# there.
+#
+# heph hashes the variable with the rest of the captured environment, so an edit of
+# `env` in devenv.nix rebuilds these targets.
 target(
     name = "config_wrap",
     driver = "bash",
@@ -42,12 +43,12 @@ target(
 target(
     name = "dockerfile",
     driver = "textfile",
-    # `debian:stable-slim` rather than `scratch`: the runtime check below runs a
-    # real process in this image, so it needs a loader.
+    # The base is `debian:stable-slim` and not `scratch`, because the check below runs
+    # bash and grep in this image.
     #
-    # `SRC_CFG` is injected by `docker_build` for the `cfg` context group below
-    # — it is the context-relative path that group produced, so the Dockerfile
-    # never has to know where heph staged it.
+    # `docker_build` sets the build arg `SRC_CFG` for the context group `cfg` below. It
+    # holds the path of that group's file in the context, so the Dockerfile does not
+    # need to know where heph staged the file.
     text = """FROM debian:stable-slim
 ARG SRC_CFG
 COPY ${SRC_CFG} /etc/billing/config.yaml
@@ -63,8 +64,8 @@ target(
     format = "docker",
 )
 
-# Puts the image in the local daemon under a fixed tag, which is what
-# //execrunner:container resolves to a digest.
+# Puts the image in the local daemon under a fixed tag. `//execrunner:container` asks
+# the daemon for the digest behind that tag.
 target(
     name = "load",
     driver = "oci.load",
@@ -74,13 +75,11 @@ target(
 
 # ── checked inside the image it ships in ─────────────────────────────────────
 #
-# Runs in the container, not on the host: it reads the config from the path the
-# service will read it from, in the filesystem the service will see.
+# Runs in the container, not on the host. It reads the config from the path that the
+# service reads, in the filesystem that the service sees.
 #
-# NOTE: this one needs a Linux host. The agent that runs a target inside a
-# container is the heph binary itself, mounted in from the host — so a Darwin
-# binary cannot execute in a Linux image. On macOS it fails in about a second
-# with a message saying exactly that; everything above works anywhere.
+# It works on any host that has a docker daemon, macOS included. heph enters the
+# container with `docker exec`, so nothing of heph has to run inside the image.
 target(
     name = "smoke",
     driver = "bash",

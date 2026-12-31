@@ -1,13 +1,13 @@
-# The go provider's codegen *root* lives here, and a codegen target emits
-# generated Go into a *sub*-package (`genpb/`), like `buf generate` writing into
-# a `gen/...` tree.
+# This package is the codegen *root* of the go provider. A codegen target writes
+# generated Go into a *sub*-package (`genpb/`), as `buf generate` does into a
+# `gen/...` tree.
 provider_state(
     provider = "go",
     go_codegen_root = True,
 )
 
-# Codegen target labelled `go_src`. Its output is a Go *package* one directory
-# down (`genpb/gen.go`), so other first-party packages import it as
+# A codegen target labelled `go_src`. Its output is a Go *package* one directory
+# down (`genpb/gen.go`). Other first-party packages import it as
 # `codegenroot/genpb`.
 target(
     name = "gen",
