@@ -827,8 +827,8 @@ const TARGET_DECL_KEYS: &[&str] = &["name", "driver", "labels", "transitive", "a
 
 /// Whether `key` is a `target()` argument and not a driver option: one of
 /// [`TARGET_DECL_KEYS`], or one of [`META_KEYS`] (`doc`, `params`, `attach`,
-/// `debug`). The metadata is carried beside the spec, so no driver receives it.
-/// The engine refuses a driver that declares one of these keys.
+/// `endpoints`). The metadata is carried beside the spec, so no driver receives
+/// it. The engine refuses a driver that declares one of these keys.
 ///
 /// [`META_KEYS`]: hplugin::provider::META_KEYS
 fn is_target_reserved_key(key: &str) -> bool {
@@ -866,7 +866,7 @@ pub(crate) struct OnTargetPayload {
     pub transitive: Sandbox,
     pub approval: Approval,
     pub config: HashMap<String, htvalue::Value>,
-    /// `doc`/`params`/`attach`/`debug`, checked. Returned beside the spec
+    /// `doc`/`params`/`attach`/`endpoints`, checked. Returned beside the spec
     /// (`GetResponse.meta`) and never merged into it, so none of it reaches a
     /// hash. `None` when the target declares none of them.
     pub meta: Option<Arc<TargetMeta>>,
@@ -1011,7 +1011,7 @@ pub(crate) fn render_span(root: &Path, span: Option<&starlark::codemap::FileSpan
 
 /// The fields two declarations of one name differ in, as the user wrote them
 /// (`driver`, `config.url`, `labels`, `transitive.deps`, `approval`, `doc`,
-/// `params`, `attach`, `debug`). Empty when they are identical.
+/// `params`, `attach`, `endpoints`). Empty when they are identical.
 ///
 /// It compares the normalized fields that become the `TargetSpec`, never their
 /// `Debug` or serde output: the map order of that output changes between runs, so
@@ -1821,7 +1821,7 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
     /// `name` is required. `driver` selects which driver builds the target. When
     /// it is omitted, the provider's `defaultDriver` applies. `labels` and
     /// `transitive` (sandbox `deps`/`tools`/`env`) are recognized. So are `doc`,
-    /// `params`, `attach` and `debug`, the target's metadata, which no driver
+    /// `params`, `attach` and `endpoints`, the target's metadata, which no driver
     /// receives. Every other keyword argument becomes driver-specific config.
     /// Returns the target's `//pkg:name` address.
     ///
