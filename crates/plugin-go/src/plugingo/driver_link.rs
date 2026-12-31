@@ -1,11 +1,10 @@
-//! `go.link` — links a Go binary or test binary in-process.
+//! `go.link`: links a Go binary or test binary from an in-process driver.
 //!
-//! Replaces the `bash`-scripted link, whose environment carried a `SRC_*`
-//! variable (and a list variable) per archive: a large enough graph made
-//! `execve` fail with `E2BIG` before the linker ever ran. Here the importcfg is
-//! written from each archive's own dep group, and the linker runs under a
-//! small fixed environment, so nothing handed to `execve` grows with the graph
-//! but the argv's flags, which the target declares.
+//! The driver writes the importcfg from each archive's own dep group, and runs
+//! the linker under a small fixed environment. So nothing given to `execve`
+//! grows with the graph, except the flags that the target declares. A link
+//! through the `bash` driver would get a `SRC_*` variable and a list variable
+//! per archive, and on a large graph `execve` would fail with `E2BIG`.
 //!
 //! The linker is run directly, with `GOROOT` empty, as `go build -trimpath`
 //! runs it (see [`link_tool`]), so a binary does not carry the sandbox's GOROOT
@@ -49,8 +48,9 @@ use std::sync::Arc;
 /// ([`import_path_to_dep_group`]); `lib_*` groups never collide with this one.
 pub(crate) const TESTMAIN_DEP_GROUP: &str = "testmain";
 
-/// What a link failure that looks like a joined flag gets appended: `go tool
-/// link` saw `-X main.v=1` as one flag named `X main.v`.
+/// Appended to the error of a failed link that looks like it got a joined flag:
+/// `go tool link` reads the single argument `-X main.v=1` as a flag named
+/// `X main.v`.
 const JOINED_FLAG_HINT: &str = "each link flag entry is one argument to `go tool link`, so a flag \
      and its value written as one entry reach it as a single flag; write it as two entries: \
      [\"-X\", \"main.v=1\"]";
@@ -109,7 +109,7 @@ struct GoLinkSpec {
     /// toolchain target staged as the tool `go`, whose linker runs.
     #[spec(required)]
     go_version: String,
-    /// A launcher toolchain's probe record, `${runtime_read://<probe>}` (D27).
+    /// A launcher toolchain's probe record, `${runtime_read://<probe>}`.
     /// Absent for the pinned SDK, which is a tree.
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
     toolchain_probe: Option<Deferred<String>>,
@@ -133,16 +133,17 @@ struct GoLinkSpec {
     import_paths: Vec<String>,
     /// Linker flags: the variant's `ldflags`, then the package's link flags.
     /// One entry is one argument, passed as written: nothing splits it and no
-    /// shell expands it. Deferrable, each one: `"main.v=${read://pkg:name}"`
-    /// is that target's single output, trimmed.
+    /// shell expands it. Each entry can hold a deferred value: in
+    /// `"main.v=${read://pkg:name}"`, the reference becomes that target's single
+    /// output, trimmed.
     flags: Vec<Deferred<String>>,
     /// Dependencies, grouped by name → list of target addresses.
     deps: HashMap<String, Vec<String>>,
     /// The binary: one output group naming one package-relative path.
     out: HashMap<String, Vec<String>>,
     /// Exec runner the linker runs under: a target address producing a
-    /// `runner.json`. Absent, or `"local"`, spawns here. A hashed dependency,
-    /// so changing the environment re-keys this target.
+    /// `runner.json`. Absent, or `"local"`, spawns on the host. A hashed
+    /// dependency, so changing the environment re-keys this target.
     runner: String,
     /// What the target reserves from the resource pools while it runs, e.g.
     /// `{"cpu": 2}`. Defaults to 1 cpu. Never hashed.
@@ -154,7 +155,7 @@ struct GoLinkSpec {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct LinkLib {
     import_path: String,
-    /// The dep's address, for errors. Off the hash.
+    /// The dep's address, for errors. Not hashed.
     addr: String,
 }
 
@@ -164,7 +165,7 @@ struct GoLinkDef {
     goarch: String,
     go_version: String,
     /// See [`GoLinkSpec::toolchain_probe`]. Only whether it is set reaches the
-    /// hash (D35).
+    /// hash.
     toolchain_probe: Option<Deferred<String>>,
     /// Sorted at parse: `GOEXPERIMENT` is a set.
     goexperiment: Vec<String>,
@@ -173,7 +174,7 @@ struct GoLinkDef {
     test_binary: bool,
     /// Empty for a test link (main archive in [`TESTMAIN_DEP_GROUP`]).
     main_import_path: String,
-    /// The main archive's dep address, for errors. Off the hash.
+    /// The main archive's dep address, for errors. Not hashed.
     main_addr: String,
     /// Sorted by import path, which is the order the importcfg is written in.
     libs: Vec<LinkLib>,
@@ -203,7 +204,8 @@ fn main_group(main_import_path: &str) -> String {
 }
 
 /// Bump to invalidate every cached `go.link` binary whenever the link command
-/// shape changes. 3: no address of a dep or of the toolchain in the hash.
+/// shape changes. Before version 3, the def hash holds the addresses of the deps
+/// and of the toolchain.
 const GO_LINK_FORMAT_VERSION: u32 = 3;
 
 impl Hash for GoLinkDef {
@@ -232,23 +234,23 @@ impl Hash for GoLinkDef {
         crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
         // The toolchain's content reaches the key through its tool input's
         // hashout. Never the probe reference's text: it names the runner,
-        // whose address is in no def hash (D35). The engine adds the
+        // whose address is in no def hash. The engine adds the
         // runtime-read marker.
         toolchain_probe.is_some().hash(state);
         goos.hash(state);
         goarch.hash(state);
         // Sorted at parse.
         goexperiment.hash(state);
-        // Derived from goos and race today, hashed in its own right so a change
-        // to that rule re-keys every link it touches.
+        // Derived from goos and race, but hashed too, so that a change to that
+        // rule re-keys every link it affects.
         crate::plugingo::factors::cgo_enabled_value(goos, *race).hash(state);
         buildmode.hash(state);
         race.hash(state);
         test_binary.hash(state);
         out_group.hash(state);
         out_path.hash(state);
-        // Tagged, so a test link cannot alias a binary whose main import path
-        // happens to be empty-equivalent.
+        // Tagged, so a test link, which has no main import path, cannot hash the
+        // same as a binary link.
         if main_import_path.is_empty() {
             0u8.hash(state);
         } else {
@@ -267,10 +269,11 @@ impl Hash for GoLinkDef {
         {
             import_path.hash(state);
         }
-        // In order. Of a `${read://…}`, that it is one: its producer's content
-        // and the place it fills reach the key through its input.
+        // In order. For a `${read://…}`, only the fact that it is one is hashed:
+        // its producer's content and the place it fills reach the key through its
+        // input.
         flags.hash(state);
-        // Nor is anything the def does not hold:
+        // Not hashed, because the def does not hold them:
         // - the GOCACHE directory: sandbox-local, and `go tool link` reads no
         //   build cache, so it cannot change the binary;
         // - the per-group dep counts: each group is checked at parse to hold
@@ -322,7 +325,7 @@ impl ManagedDriver for GoLinkDriver {
         // Archives and `link.deps` files are staged as they are.
         let (mut inputs, _) = dep_inputs(&spec.deps, &pkg, &[], |_, _| DepShape::staged(&[]))?;
 
-        // The toolchain, as the tool `go`: read-only and staged per file (I3).
+        // The toolchain, as the tool `go`: read-only and staged per file.
         inputs.push(crate::plugingo::toolchain::action_toolchain_input(
             &spec.go_version,
             self.host,
@@ -450,7 +453,8 @@ impl ManagedDriver for GoLinkDriver {
 }
 
 /// Each origin's list: that of the first input of an origin that has one. One
-/// pass over the inputs, so each lookup after it is constant time (D2).
+/// pass over the inputs, so each later lookup takes constant time. A scan per
+/// lib would make the link quadratic in the number of libs.
 fn lists_by_origin(inputs: &[ManagedRunInput]) -> HashMap<&str, &InputList> {
     let mut out: HashMap<&str, &InputList> = HashMap::with_capacity(inputs.len());
     for m in inputs {
@@ -508,17 +512,16 @@ fn importcfg(
 }
 
 /// The toolchain's linker, `$GOROOT/pkg/tool/<goos>_<goarch>/link` for the
-/// platform heph runs on: where cmd/go finds it (`build.ToolDir`, set in
+/// platform heph runs on. cmd/go finds it there too (`build.ToolDir`, set in
 /// cmd/go/internal/cfg `SetGOROOT`).
 ///
-/// Run directly rather than as `go tool link` because the linker embeds a
-/// non-empty `GOROOT` from its environment as `runtime.defaultGOROOT`
-/// (cmd/link/internal/ld/main.go), and expands `$GOROOT/` file names in the
-/// line table with it (`expandGoroot`, pcln.go). `go build -trimpath` avoids
-/// both by running the linker with `GOROOT=` (`gcToolchain.ld`,
-/// cmd/go/internal/work/gc.go), but `go tool` always hands its tools the
-/// GOROOT it resolved (`cfg.CmdEnv`, cmd/go/main.go), so the only way to clear
-/// it is not to go through `go`.
+/// It runs directly rather than as `go tool link`, because `GOROOT` must be
+/// empty. The linker embeds a non-empty `GOROOT` from its environment as
+/// `runtime.defaultGOROOT` (cmd/link/internal/ld/main.go), and expands
+/// `$GOROOT/` file names in the line table with it (`expandGoroot`, pcln.go).
+/// `go build -trimpath` avoids both by running the linker with `GOROOT=`
+/// (`gcToolchain.ld`, cmd/go/internal/work/gc.go). But `go tool` always gives
+/// its tools the GOROOT it resolved (`cfg.CmdEnv`, cmd/go/main.go).
 fn link_tool(goroot: &Path) -> anyhow::Result<std::path::PathBuf> {
     use crate::plugingo::factors::{current_goarch, current_goos};
     let tool = goroot
@@ -551,8 +554,8 @@ fn link_args(
         args.push("-race".into());
     }
     args.extend(flags.into_iter().map(OsString::from));
-    // After the flags, as `go test` does, so the last `-X` for the symbol —
-    // this one — wins.
+    // After the flags, as `go test` does: the last `-X` for a symbol wins, and
+    // that must be this one.
     if def.test_binary {
         args.push("-X".into());
         args.push("testing.testBinary=1".into());
@@ -563,8 +566,8 @@ fn link_args(
     args
 }
 
-/// Whether a failed link's output says it saw a flag it does not know — what a
-/// flag and its value written as one entry produce.
+/// Whether a failed link's output says it saw a flag it does not know. A flag
+/// and its value written as one entry cause that error.
 fn looks_like_a_joined_flag(output: &std::process::Output) -> bool {
     const NEEDLE: &[u8] = b"flag provided but not defined";
     [&output.stderr, &output.stdout]
@@ -598,7 +601,8 @@ impl GoLinkDriver {
         std::fs::create_dir_all(&gocache)
             .with_context(|| format!("create the link's GOCACHE {gocache:?}"))?;
 
-        // L1: a fixed set, whatever the number of archives.
+        // A fixed set, whatever the number of archives. An environment that grows
+        // with them makes `execve` fail with `E2BIG` on a large graph.
         let mut env = crate::plugingo::toolchain::go_tool_env(
             &def.goos,
             &def.goarch,
@@ -612,7 +616,8 @@ impl GoLinkDriver {
         // GOROOT must not reach the linker either. See [`link_tool`].
         env.insert("GOROOT".to_string(), String::new());
         // Non-hermetic toolchains (host, or a hostbin/nix target wrapper) may need
-        // PATH; hermetic mode omits it to stay PATH-independent.
+        // PATH. A hermetic one runs without it, so that the host's PATH cannot
+        // change the link.
         if !matches!(
             crate::plugingo::toolchain::classify(&def.go_version),
             Toolchain::Hermetic(_)
@@ -670,13 +675,13 @@ impl GoLinkDriver {
     }
 }
 
-/// Dep group a package's unnamed `link.deps` land in. A user-named group is
-/// used verbatim, so [`check_link_group`] keeps it off this and the plugin's
-/// other groups.
+/// Dep group that holds a package's unnamed `link.deps`. A user-named group is
+/// used verbatim, so [`check_link_group`] refuses a name that is this one or
+/// another of the plugin's groups.
 pub(crate) const LINK_DEPS_GROUP: &str = "link_deps";
 
-/// A user `link.deps` group name, refused when it lands on one of the
-/// plugin's own groups on a link: a `lib_*` archive group, `testmain`, or
+/// Refuses a user `link.deps` group name that is one of the plugin's own
+/// groups on a link: a `lib_*` archive group, `testmain`, or
 /// [`LINK_DEPS_GROUP`]. Names are compared as the exec driver
 /// names a group's variables (upper case, anything outside `[A-Z0-9_]` as
 /// `_`), so `Lib-x` is refused as `lib_x` would be.
@@ -745,7 +750,7 @@ pub struct LinkParams<'a> {
 pub fn build_link_spec(p: LinkParams) -> TargetSpec {
     let str_list = |v: &[String]| Value::List(v.iter().cloned().map(Value::String).collect());
 
-    // Object code: every lib's link archive, never its export data (I4).
+    // Object code: every lib's link archive, never its export data.
     let mut deps: BTreeMap<String, Value> = p
         .libs
         .iter()
@@ -1125,8 +1130,8 @@ mod tests {
         }
     }
 
-    /// L1, the E2BIG regression: the environment is the same fixed set for one
-    /// lib and for 5000.
+    /// The environment is the same fixed set for one lib and for 5000. If it
+    /// grew with the libs, `execve` would fail with `E2BIG` on a large graph.
     #[tokio::test]
     async fn link_env_does_not_grow_with_the_libs() {
         let mut keys = Vec::new();
@@ -1148,14 +1153,14 @@ mod tests {
         .into_iter()
         .map(str::to_string)
         .collect();
-        assert_eq!(keys[0], want, "a hermetic link's env is the L1 set");
+        assert_eq!(keys[0], want, "a hermetic link's env is the fixed set");
         assert_eq!(keys[0], keys[1], "5000 libs add nothing to the env");
     }
 
-    /// Reproducibility across sandbox roots: every link, binary or test, runs
-    /// the toolchain's linker itself (not `go tool link`, which would hand it
-    /// its GOROOT back) with GOROOT set and empty, as `go build -trimpath`
-    /// does, so the sandbox's GOROOT is never written into the binary.
+    /// A binary must be the same from any sandbox root, so the sandbox's GOROOT
+    /// must not be written into it. Every link, binary or test, therefore runs
+    /// the toolchain's linker with GOROOT set and empty, as `go build -trimpath`
+    /// does. `go tool link` would give the linker a GOROOT again.
     #[tokio::test]
     async fn every_link_runs_the_linker_with_an_empty_goroot() {
         let mut test_link = spec(1, &[]);
@@ -1189,8 +1194,9 @@ mod tests {
         );
     }
 
-    /// L2: one entry is one argument, nothing split or expanded, in order,
-    /// after the buildmode and before `-o`; a `${read:}` entry is its value.
+    /// One entry is one argument, and nothing is split or expanded. The flags are
+    /// in order, after the buildmode and before `-o`. A `${read://…}` reference
+    /// becomes its value.
     #[tokio::test]
     async fn link_flags_are_one_arg_per_entry() {
         let flags = [
@@ -1325,8 +1331,8 @@ mod tests {
         }
     }
 
-    /// D2: the importcfg comes from each lib's own group, sorted by import
-    /// path; and pairing libs with their lists is linear.
+    /// The importcfg comes from each lib's own group, sorted by import path, and
+    /// pairing libs with their lists takes linear time.
     #[tokio::test]
     async fn importcfg_from_per_lib_groups_in_linear_time() {
         let n = 5000;
@@ -1374,7 +1380,8 @@ mod tests {
         );
     }
 
-    /// L3: a link that failed on a flag it does not know gets the rewrite.
+    /// The error of a link that failed on a flag it does not know says how to
+    /// write the flag.
     #[tokio::test]
     async fn link_failure_on_a_joined_flag_gets_the_hint() {
         let sb = Sandbox::new(Some(
@@ -1426,9 +1433,9 @@ mod tests {
         assert!(format!("{e:#}").contains("the main package"), "{e:#}");
     }
 
-    /// D12: every hashed field moves the def hash; resources and the runner
-    /// (a hashed input, not part of the def) do not, and neither does the
-    /// order of `goexperiment` or `import_paths`. Which target makes an
+    /// Every hashed field moves the def hash. These do not: resources, the runner
+    /// (a hashed input, not part of the def hash), and the order of
+    /// `goexperiment` or `import_paths`. Which target makes an
     /// archive does not either (`parse_pins`): the archive's group and content
     /// are in the key, as plugingo-e2e's
     /// `link_key_holds_the_archive_of_each_import_path_not_its_address` shows.

@@ -1,24 +1,24 @@
 //! Where the output of the tools a Go run spawns goes.
 //!
 //! Every Go tool runs through `hexecrunner::output`, so its output is only
-//! available once it exits and is written once, then. Two hosts:
+//! available, and written, once it exits. There are two kinds of host:
 //!
 //! - **`log_capture`** (a host that keeps the log itself): the request's
 //!   writers are the run's log. Each process's *log* streams are written there,
-//!   whether it succeeded or failed, and a failure carries no `Log` artifact —
-//!   no path crosses the plugin boundary.
-//! - **An older host**: as before, nothing is written on success, and a failure
-//!   appends both streams to the target's own `log.txt` and returns it
+//!   whether it succeeded or failed. A failure carries no `Log` artifact, so no
+//!   path crosses the plugin boundary.
+//! - **An older host**: nothing is written on success. A failure appends both
+//!   streams to the target's own `log.txt` and returns it
 //!   ([`ProcessFailed::from_output`]).
 //!
-//! A *data* stream (`go list -json`'s package graph, `heph-govet -json`'s
-//! report, `go mod download -json`'s record, `-format -check`'s file list) is
-//! never written to the log on either host while it is the process's answer.
-//! Once the process has failed it has no answer, and what it printed is the only
-//! account of why, so [`ToolLog::failed`] writes both streams.
+//! A *data* stream is the process's answer: `go list -json`'s package graph,
+//! `heph-govet -json`'s report, `go mod download -json`'s record,
+//! `-format -check`'s file list. It is never written to the log of a success, on
+//! either host. A process that failed has no answer, and what it printed is the
+//! only account of why, so [`ToolLog::failed`] writes both streams.
 //!
 //! A process that runs under the module fetch environment (`go list`, `go mod
-//! download`) logs nothing on success, under either host: that environment's
+//! download`) logs nothing on success, on either host. That environment's
 //! values (a `GOPROXY` with userinfo, `GOAUTH`) are not scrubbed, and a
 //! success's log is cached and uploaded. A failure is not cached, so it keeps
 //! both streams.
@@ -79,10 +79,10 @@ pub(crate) async fn run_captured(
 }
 
 /// A failed run's output goes to the target's log, whose tail the failure box
-/// renders, rather than into the message — and, on a host without
-/// `log_capture`, to the live stderr of an interactive run, since it was
-/// captured rather than streamed (under `log_capture` the writers already have
-/// it, and an error with no `Log` artifact echoes nothing).
+/// renders, rather than into the message. On a host without `log_capture` it
+/// also goes to the live stderr of an interactive run, because it was captured
+/// rather than streamed. Under `log_capture` the writers already have it, and
+/// an error with no `Log` artifact echoes nothing.
 pub(crate) async fn echo_failure(
     req: &mut ManagedRunRequest<'_, '_>,
     res: anyhow::Result<()>,
@@ -111,8 +111,8 @@ impl<'io> ToolLog<'io> {
         }
     }
 
-    /// A process that produced its answer: its `streams` reach the log under
-    /// `log_capture`; an older host keeps no log of a success, as before.
+    /// A process that produced its answer. Its `streams` reach the log under
+    /// `log_capture`. An older host keeps no log of a success.
     pub(crate) async fn write(&mut self, output: &Output, streams: Streams) {
         let Self::Captured(log) = self else { return };
         for (id, on, bytes) in [
@@ -125,9 +125,9 @@ impl<'io> ToolLog<'io> {
         }
     }
 
-    /// A process that failed: both its streams reach the log, and the error is
-    /// its exit — with the own `log.txt` attached on an older host, nothing
-    /// under `log_capture`.
+    /// A process that failed. Both its streams reach the log, and the error is
+    /// its exit. On an older host the error carries the target's own `log.txt`;
+    /// under `log_capture` it carries no log.
     pub(crate) async fn failed(&mut self, output: &Output) -> anyhow::Error {
         match self {
             Self::Captured(_) => {

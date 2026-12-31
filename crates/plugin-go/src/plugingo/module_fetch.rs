@@ -105,9 +105,9 @@ pub(crate) fn add_fetch_env(
 ///
 /// The provider turns an errored package with no Go files into "no such package"
 /// and drops the import, and the listing is cached. A fetch failure must not take
-/// that path: an unreachable module would read as an empty one, the build would
-/// fail later on an unrelated "could not import", and fixing the credential would
-/// not help because the answer is cached.
+/// that path: an unreachable module would read as an empty one. The build would
+/// fail later on an unrelated "could not import", and a fixed credential would not
+/// help because the answer is cached.
 ///
 /// Matches known answers, so an error `go` words differently fails the target
 /// instead of being cached as empty.

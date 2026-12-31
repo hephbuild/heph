@@ -1,12 +1,10 @@
 use std::fmt;
 
 /// Returned by `read_golist_package` when `go list -e` reports the package has
-/// no buildable Go files (`go_files`/`test_go_files`/`xtest_go_files` all empty
-/// and an `error` field set by go list — typically "no Go files in <dir>" or
-/// "build constraints exclude all Go files in <dir>").
+/// no buildable Go files: `go_files`, `test_go_files` and `xtest_go_files` are
+/// all empty, and go list set the `error` field. The error is typically "no Go
+/// files in <dir>" or "build constraints exclude all Go files in <dir>".
 ///
-/// Mirrors `errNoGoFiles` in
-/// `/Users/rvigee/Documents/Code/heph/plugin/plugingo/pkg_analysis.go:34`.
 /// Callers detect it via `hmemoizer::downcast_chain_ref::<NoGoFilesError>` to
 /// short-circuit to `GetError::NotFound`.
 #[derive(Debug, Clone)]
@@ -22,10 +20,9 @@ impl fmt::Display for NoGoFilesError {
 
 impl std::error::Error for NoGoFilesError {}
 
-/// Returned when a `go list` subprocess exits non-zero. Distinct from
-/// [`NoGoFilesError`]: that one is a "not found" signal on its own code path,
-/// whereas this carries the stderr tail for a genuine `go list` failure. The
-/// stderr tail is included in `Display` so it shows up in the rendered cause.
+/// Returned when a `go list` subprocess exits non-zero. [`NoGoFilesError`] is
+/// a "not found" signal; this one is a real failure and carries the stderr
+/// tail. `Display` includes the tail, so it shows up in the rendered cause.
 #[derive(Debug, Clone)]
 pub struct GoListError {
     pub import_path: String,

@@ -1,16 +1,15 @@
-//! `go_compile` — the single driver that compiles a Go package archive.
+//! `go_compile`: the single driver that compiles a Go package archive.
 //!
-//! Replaces the former `sh`-scripted compile *and* the separate `go_embed`
-//! target: importcfg generation, `//go:embed` resolution, the asm/symabis/pack
-//! pipeline, and `go tool compile` all happen in one target. Folding embed into
-//! the compile means embed assets are staged once (here), not also into a
-//! separate `go_embed` sandbox — and the `go_embed_src` lane (assets kept out of
-//! `_golist`) is resolved in-process against the staged files with the
-//! Go-faithful selector in [`crate::plugingo::embed`].
+//! One target generates the importcfg, resolves `//go:embed`, runs
+//! `go tool compile`, and runs the asm/symabis/pack steps. Because the compile
+//! resolves the embeds itself, embed assets are staged once, not also into the
+//! sandbox of a separate embed target. The `go_embed_src` assets, which are kept
+//! out of `_golist`, are resolved in-process against the staged files. The
+//! selector in [`crate::plugingo::embed`] does this with Go's own rules.
 //!
-//! Mirrors the exact flag set the old scripts used (`-p`, `-trimpath`, `-pack`,
-//! `-shared`, `-symabis`, `-asmhdr`, `-embedcfg`) so archives stay
-//! byte-compatible.
+//! The flags (`-p`, `-trimpath`, `-pack`, `-shared`, `-symabis`, `-asmhdr`,
+//! `-embedcfg` and others) decide the bytes of the archive. A change to them
+//! needs a bump of `GO_COMPILE_FORMAT_VERSION`.
 
 use crate::plugingo::addr_util::{LIB_ARCHIVE_GROUP, LIB_EXPORT_GROUP, LibUse, lib_dep_ref};
 use crate::plugingo::deps::{
@@ -80,13 +79,13 @@ impl Default for GoCompileDriver {
     }
 }
 
-/// Which embed set to resolve, matching the variants the old `go_embed` target
-/// exposed. `None`-equivalent (no embedcfg) is encoded by leaving
-/// `embed_variant` empty in the spec.
+/// Which embed set to resolve. A spec with an empty `embed_variant` has no
+/// embedcfg.
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum EmbedVariant {
     Embed,
-    /// embed ∪ test — `build_test_lib` compiles GoFiles+TestGoFiles together.
+    /// The union of the embed and test sets, because `build_test_lib` compiles
+    /// GoFiles and TestGoFiles together.
     TestEmbed,
     XtestEmbed,
 }
@@ -128,7 +127,7 @@ struct GoCompileSpec {
     /// toolchain target staged as the tool `go`.
     #[spec(required)]
     go_version: String,
-    /// A launcher toolchain's probe record, `${runtime_read://<probe>}` (D27).
+    /// A launcher toolchain's probe record, `${runtime_read://<probe>}`.
     /// Absent for the pinned SDK, which is a tree.
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
     toolchain_probe: Option<Deferred<String>>,
@@ -136,12 +135,12 @@ struct GoCompileSpec {
     /// which module's shared `GOCACHE` the compile runs against. Empty for the
     /// root module and for stdlib.
     go_module: String,
-    /// The variant this compile belongs to, from `Factors::variant_id` — the
-    /// other half of the cache's `(module, variant)` identity. Absent from
-    /// `Hash` for the same reason as `go_module`: it selects a cache, it does
-    /// not change the archive.
+    /// The variant this compile belongs to, from `Factors::variant_id`. With
+    /// `go_module` it identifies the cache. Absent from `Hash` for the same
+    /// reason as `go_module`: it selects a cache and does not change the
+    /// archive.
     go_variant: String,
-    /// `GOEXPERIMENT` values from the variant (sorted). Empty → unset.
+    /// `GOEXPERIMENT` values from the variant (sorted). Empty leaves it unset.
     goexperiment: Vec<String>,
     /// Extra flags passed verbatim to `go tool compile` (the variant's gcflags).
     gcflags: Vec<String>,
@@ -150,31 +149,32 @@ struct GoCompileSpec {
     /// `parse` reduces it to the `-lang` language form ([`lang_flag`]).
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
     module_go_version: Option<String>,
-    /// Variant buildmode (`exe`/`pie`); empty → `exe`. Decides whether the
+    /// Variant buildmode (`exe`/`pie`). Empty means `exe`. Decides whether the
     /// compile/asm steps get `-shared`, which must agree with the link's
     /// `-buildmode=` (see `BuildMode::needs_shared`).
     buildmode: BuildMode,
-    /// Race-detector build: pass `-race` to `go tool compile`, instrumenting every
-    /// memory access in this package. Whole-program — every archive in the link
-    /// must agree — so it rides the address and keys this archive's cache.
+    /// Race-detector build: pass `-race` to `go tool compile`, which instruments
+    /// every memory access in this package. Every archive in the link must agree
+    /// on it, so it is part of the address and of this archive's cache key.
     race: bool,
-    /// Import paths of the transitive libs, in deterministic order — each maps to
+    /// Import paths of the transitive libs, in deterministic order. Each maps to
     /// a `lib_<sanitized>` dep group carrying that archive, used to build
     /// importcfg.
     import_paths: Vec<String>,
-    /// `.s` assembly source names (package-relative). Empty → no asm pipeline.
+    /// `.s` assembly source names (package-relative). When empty, no asm step
+    /// runs.
     s_files: Vec<String>,
     /// Which embed set to resolve (`embed`/`test_embed`/`xtest_embed`), or empty
     /// for no embedcfg.
     embed_variant: Vec<String>,
-    /// Dependencies, grouped by name → list of target addresses.
+    /// Dependencies: the target addresses of each named group.
     deps: HashMap<String, Vec<String>>,
-    /// Declared outputs, grouped by name → list of output paths.
+    /// Declared outputs: the output paths of each named group.
     out: HashMap<String, Vec<String>>,
     /// Exec runner this tool runs under: a target address producing a
     /// `runner.json`, so the tool runs inside a described environment (a devenv
     /// shell, a container) instead of on the bare host. Absent, or the literal
-    /// `"local"`, spawns here as before. A hashed dependency, so changing the
+    /// `"local"`, spawns on the host. It is a hashed dependency, so changing the
     /// environment re-keys this target.
     runner: String,
     /// What the target reserves from the resource pools while it runs, e.g.
@@ -187,27 +187,27 @@ struct GoCompileDef {
     p_flag: String,
     out_file: String,
     /// The export data file (`-o`), when the target's `out` declares a
-    /// [`LIB_EXPORT_GROUP`]: the compile is then split, its object code going
-    /// to `out_file` through `-linkobj`. `None` is one archive holding both,
-    /// as a hand-written target without that group gets.
+    /// [`LIB_EXPORT_GROUP`]. The compile is then split: its object code goes to
+    /// `out_file` through `-linkobj`. `None` is one archive that holds both,
+    /// which a hand-written target without that group gets.
     #[serde(default)]
     export_file: Option<String>,
     goos: String,
     goarch: String,
     go_version: String,
     /// See [`GoCompileSpec::toolchain_probe`]. Only whether it is set reaches
-    /// the hash (D35).
+    /// the hash.
     toolchain_probe: Option<Deferred<String>>,
     /// Which module's shared `GOCACHE` to use. Deliberately absent from `Hash`,
     /// for the same reason the scratch input is `hashed: false`: a compile
-    /// produces the same archive whether its cache is warm, cold or absent, so
-    /// folding this in would make moving a package between modules rebuild the
-    /// world for no change in output.
+    /// produces the same archive whether its cache is warm, cold or absent. If
+    /// it were hashed, moving a package to another module would rebuild it and
+    /// everything that depends on it, for no change in output.
     go_module: String,
-    /// The variant this compile belongs to, from `Factors::variant_id` — the
-    /// other half of the cache's `(module, variant)` identity. Absent from
-    /// `Hash` for the same reason as `go_module`: it selects a cache, it does
-    /// not change the archive.
+    /// The variant this compile belongs to, from `Factors::variant_id`. With
+    /// `go_module` it identifies the cache. Absent from `Hash` for the same
+    /// reason as `go_module`: it selects a cache and does not change the
+    /// archive.
     go_variant: String,
     goexperiment: Vec<String>,
     gcflags: Vec<String>,
@@ -226,9 +226,9 @@ struct GoCompileDef {
     /// origin_id of the `go_embed_src` inputs (assets `go list` never saw),
     /// which they share; `None` when there are none.
     embed_src_origin_id: Option<String>,
-    /// Exec runner for this target's tool. Deliberately absent from `Hash` —
-    /// see `plugingo::runner`: it reaches the cache key through the hashout of
-    /// the input `parse` emits, exactly as a `hash_dep` does.
+    /// Exec runner for this target's tool. Deliberately absent from `Hash`: it
+    /// reaches the cache key through the hashout of the input `parse` emits, as
+    /// a `hash_dep` does. See `plugingo::runner`.
     runner: Option<TargetAddr>,
     /// Deliberately absent from `Hash`: see [`DepGroups`].
     #[serde(default)]
@@ -283,32 +283,31 @@ impl Hash for GoCompileDef {
         goarch.hash(state);
         crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
         // The toolchain's content reaches the key through its tool input's
-        // hashout. Never the probe reference's text: it names the runner,
-        // whose address is in no def hash (D35). The engine adds the
+        // hashout. Never hash the text of the probe reference: it names the
+        // runner, whose address is in no def hash. The engine adds the
         // runtime-read marker.
         toolchain_probe.is_some().hash(state);
-        // Variant toolchain knobs — each changes compiler output, so each must
-        // key the cache. `goexperiment` is already sorted at variant-parse time;
-        // `gcflags` order is semantically meaningful, so hash as-is.
+        // Each of these variant settings changes compiler output, so each must
+        // key the cache. `goexperiment` is already sorted at variant-parse time.
+        // The order of `gcflags` has a meaning, so it is hashed as it is.
         goexperiment.hash(state);
         gcflags.hash(state);
-        // The language form only, so a patch bump of the `go` line (1.21.3 →
+        // The language form only, so a patch bump of the `go` line (1.21.3 to
         // 1.21.5) rebuilds nothing.
         lang.hash(state);
-        // `-shared` presence hangs off this, and a `-shared` archive is not
+        // The buildmode decides `-shared`, and a `-shared` archive is not
         // interchangeable with a plain one.
         buildmode.hash(state);
-        // Hashed only when set, so introducing race mode left every ordinary
-        // archive's def hash — and the caches holding them — untouched. The
-        // marker is a distinct string, so it cannot alias a neighbouring field.
+        // Hashed only when set. Otherwise the def hash of every ordinary archive
+        // would differ from the one in caches written before race mode existed.
+        // The marker is a distinct string, so it cannot alias a nearby field.
         if *race {
             "race".hash(state);
         }
-        // `import_paths` order is not semantically meaningful: `run()` re-sorts
-        // before writing importcfg, so the archive is identical regardless of
-        // order. The provider's order is deterministic, but hash a sorted view
-        // so the cache key is order-invariant at the boundary, independent of
-        // how the spec was built.
+        // The order of `import_paths` has no meaning: `run()` sorts them before
+        // it writes importcfg, so the archive is the same in any order. The
+        // provider's order is deterministic, but hash a sorted view so that the
+        // cache key does not depend on how the spec was built.
         let mut import_paths: Vec<&str> = import_paths.iter().map(String::as_str).collect();
         import_paths.sort_unstable();
         import_paths.len().hash(state);
@@ -319,8 +318,8 @@ impl Hash for GoCompileDef {
         embed_variant.map(|v| v.hash_tag()).hash(state);
         golist_origin_id.hash(state);
         embed_src_origin_id.hash(state);
-        // Archives, sources, toolchain arrive via inputs; the engine hashes their
-        // content, so no per-file hashing here.
+        // Archives, sources and the toolchain are inputs. The engine hashes their
+        // content, so no file is hashed here.
     }
 }
 
@@ -345,9 +344,9 @@ impl ManagedDriver for GoCompileDriver {
         let spec =
             GoCompileSpec::from(&req.target_spec.config).context("parse go_compile config")?;
 
-        // Embed assets are read-only: staged once into the shared stage and
-        // hardlinked in. embed_src also goes per-file so the run step can
-        // enumerate it from the list. The sources (`""`) are ordered: the
+        // Embed assets are read-only: they are staged once into the shared stage
+        // and hardlinked in. `embed_src` is also staged per file, so the run step
+        // can enumerate it from the list. The sources (`""`) are ordered: the
         // compiler gets them in the order they are declared in.
         let (mut inputs, deps) = dep_inputs(&spec.deps, &pkg, &[""], |group, _| match group {
             "embed_src" => DepShape::staged(&[
@@ -357,7 +356,7 @@ impl ManagedDriver for GoCompileDriver {
             _ => DepShape::staged(&[]),
         })?;
 
-        // The toolchain, as the tool `go`: read-only and staged per file (I3).
+        // The toolchain, as the tool `go`: read-only and staged per file.
         let toolchain =
             crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
         inputs.push(toolchain);
@@ -419,22 +418,17 @@ impl ManagedDriver for GoCompileDriver {
         let outputs = pkg_outputs(pkg.as_str(), &spec.out, &CodegenMode::None);
         let hash = def_hash("go_compile", &req.target_spec.addr, &def);
 
-        // The shared `GOCACHE`, as a scratch reference — one cache per Go module
-        // per variant, the same slot the golist targets of that module and
-        // variant use (see `plugingo::gocache`). Until recently every compile
-        // target created and tore down an *empty* cache inside its own sandbox:
-        // the exact pattern the golist sharing was written to remove, left in
-        // place here because that fix was driver-local.
+        // The shared `GOCACHE`, as a scratch reference: one cache per Go module
+        // per variant, which the golist targets of that module and variant also
+        // use (see `plugingo::gocache`). Without it, every compile would start
+        // from an empty cache in its own sandbox.
         //
-        // This used to drop `build_tags` from the key, reasoning that a compile's
-        // entries cannot depend on a file set that `go list` already fixed. True
-        // in itself, and still the wrong call: `go_golist` *did* key on them, so
-        // a tagged variant got two caches and neither warmed the other. The
-        // variant now travels whole, from `Factors::variant_id`, so the two
-        // drivers cannot key on different subsets. The cost is a cold start on a
-        // variant that differs only in a factor its entries ignore; the thing it
-        // buys is that "one cache per module per variant" is true rather than
-        // approximately true.
+        // The key holds the whole variant, from `Factors::variant_id`, although
+        // a compile's entries do not depend on `build_tags`: `go list` already
+        // fixed the file set. `go_golist` keys on the tags, so leaving them out
+        // here would give a tagged variant two caches, and neither would warm
+        // the other. The cost is a cold start on a variant that differs only in
+        // a factor its entries ignore.
         let gocache_key = crate::plugingo::gocache::GocacheKey {
             module: def.go_module.clone(),
             go_version: def.go_version.clone(),
@@ -487,8 +481,8 @@ impl ManagedDriver for GoCompileDriver {
     }
 }
 
-/// The `go tool asm` argv both asm steps start with: `-gensymabis` and the
-/// per-`.s` assemble. cmd/go requires the two to agree, so they share it.
+/// The `go tool asm` argv that both asm steps start with: `-gensymabis`, and
+/// the assembly of each `.s`. cmd/go requires the two to agree, so they share it.
 fn asm_base_args(
     def: &GoCompileDef,
     trimpath: &str,
@@ -519,13 +513,14 @@ fn asm_base_args(
 pub(crate) const DEFAULT_GO_MOD_VERSION: &str = "1.16";
 
 /// `-lang`'s value for a package whose module's `go` line is
-/// `module_go_version` (D1): `None` (no module: std, GOPATH) gives no flag, an
-/// empty line gives [`DEFAULT_GO_MOD_VERSION`], and anything else its language
+/// `module_go_version`. `None` (no module: std, GOPATH) gives no flag, and an
+/// empty line gives [`DEFAULT_GO_MOD_VERSION`]. Anything else gives its language
 /// form, so `1.21.3` and `1.21rc1` both give `go1.21`.
 ///
-/// Not clamped to the toolchain (I2): a `go` line above the toolchain reaches
-/// the compiler, which refuses it, and a failure is never cached. A line that
-/// is not a Go version fails the parse rather than compiling without `-lang`.
+/// The value is not clamped to the toolchain. A `go` line above the toolchain
+/// reaches the compiler, which refuses it, and a failure is never cached. A line
+/// that is not a Go version fails the parse, so nothing compiles without `-lang`
+/// by mistake.
 pub(crate) fn lang_flag(module_go_version: Option<&str>) -> anyhow::Result<Option<String>> {
     let Some(line) = module_go_version else {
         return Ok(None);
@@ -571,8 +566,8 @@ fn language_form(v: &str) -> Option<String> {
 }
 
 /// The export data file a compile writes, when its `out` declares a
-/// [`LIB_EXPORT_GROUP`] (D5): exactly one file, which splits the compile. No
-/// such group keeps the single archive.
+/// [`LIB_EXPORT_GROUP`]. The group has exactly one file, and it splits the
+/// compile. Without the group, the compile writes a single archive.
 fn export_file(
     out: &HashMap<String, Vec<String>>,
     out_file: &str,
@@ -623,14 +618,13 @@ fn compile_args(
     // Before the variant gcflags, so a variant's own `-lang=` wins (the
     // compiler's flags take the last value), as with cmd/go's `-gcflags`.
     cargs.extend(def.lang.as_ref().map(|l| format!("-lang={l}")));
-    // Race instrumentation. Before the variant gcflags so a variant can still
-    // override it if it ever needs to, and so the flag order matches what
-    // `go build -race` itself emits.
+    // Race instrumentation goes before the variant gcflags, so a variant can
+    // override it, and the flag order is the one `go build -race` emits.
     if def.race {
         cargs.push("-race".to_string());
     }
-    // Variant gcflags — raw `go tool compile` flags (what `-gcflags` forwards),
-    // in declared order, before the source responses.
+    // Variant gcflags: raw `go tool compile` flags (what `-gcflags` forwards),
+    // in declared order, before the sources response file.
     cargs.extend(def.gcflags.iter().cloned());
     if steps.asm {
         cargs.push("-symabis".to_string());
@@ -643,8 +637,8 @@ fn compile_args(
         cargs.push("embedcfg".to_string());
     }
     cargs.extend(steps.shared.map(str::to_string));
-    // Split (I3): one compiler process writes the export data to `-o` and
-    // the object code to `-linkobj`, so the two always agree. Each is an
+    // In a split compile, one compiler process writes the export data to `-o`
+    // and the object code to `-linkobj`, so the two always agree. Each is an
     // archive (`-pack`): `__.PKGDEF` alone, then `_go_.o` alone.
     match &def.export_file {
         Some(export) => cargs.extend([
@@ -684,9 +678,9 @@ impl GoCompileDriver {
 
         let gocache = crate::plugingo::toolchain::scratch_dir(req, "GOCACHE")?;
 
-        // The archives this driver produces are pure Go whatever
-        // `CGO_ENABLED` is; it is pinned so `go tool compile`'s view of the
-        // build config matches everyone else's.
+        // The archives this driver produces are pure Go whatever `CGO_ENABLED`
+        // is. It is pinned so that `go tool compile` sees the same build config
+        // as the other Go tool steps.
         let mut env = crate::plugingo::toolchain::go_tool_env(
             &def.goos,
             &def.goarch,
@@ -695,8 +689,8 @@ impl GoCompileDriver {
             &goroot,
             &gocache,
         );
-        // Non-hermetic toolchains (host, or a hostbin/nix target wrapper) may need
-        // PATH; hermetic mode omits it to stay PATH-independent.
+        // A non-hermetic toolchain (host, or a hostbin/nix target wrapper) may
+        // need PATH. A hermetic one does not get it, so it cannot depend on it.
         if !matches!(
             crate::plugingo::toolchain::classify(&def.go_version),
             Toolchain::Hermetic(_)
@@ -706,7 +700,7 @@ impl GoCompileDriver {
         }
 
         // 1. importcfg: one `packagefile <import>=<archive>` per transitive lib,
-        //    sorted by import path (matches the old write_importcfg_script).
+        //    sorted by import path.
         let mut import_paths = def.import_paths.clone();
         import_paths.sort();
         let mut importcfg = String::new();
@@ -726,7 +720,8 @@ impl GoCompileDriver {
         let rsp_path = pkg_dir.join("gofiles.rsp");
         std::fs::write(&rsp_path, src_paths.join("\n")).context("write sources response file")?;
 
-        // 3. embedcfg (optional): patterns from go list ∪ go_embed_src resolution.
+        // 3. embedcfg (optional): the files `go list` resolved, and the
+        //    `go_embed_src` files resolved here.
         let has_embed = if let Some(variant) = def.embed_variant {
             let embedcfg = self
                 .compute_embedcfg(req, def, variant)
@@ -738,11 +733,10 @@ impl GoCompileDriver {
         };
 
         let has_asm = !def.s_files.is_empty();
-        // `-shared` iff the link is PIE — cmd/go couples them the same way, and a
-        // mismatch is a link failure, not a slower binary. A race build on linux
-        // already had its buildmode forced to `exe` at variant resolution
-        // (`BuildMode::for_race`), so it lands here as a plain archive — matching
-        // the stdlib `go install -race` produced for that mode.
+        // `-shared` iff the link is PIE, as in cmd/go. A mismatch fails the link.
+        // For a race build on linux, variant resolution already forced the
+        // buildmode to `exe` (`BuildMode::for_race`). So its archive is a plain
+        // one, like the stdlib that `go install -race` produces for that mode.
         let shared: Option<&str> = def.buildmode.needs_shared().then_some("-shared");
         let trimpath = format!("-trimpath={ws_root}");
         let goinc = format!("{}/pkg/include", goroot.to_string_lossy());
@@ -750,11 +744,10 @@ impl GoCompileDriver {
         let run_go =
             |args: Vec<String>| -> Vec<OsString> { args.into_iter().map(OsString::from).collect() };
 
-        // Every `go tool` step below runs under the target's exec runner, so a
-        // compile configured to happen inside an environment happens there for
-        // asm and pack too, not only for the compile itself.
+        // Every `go tool` step below runs under the target's exec runner: asm and
+        // pack too, not only the compile itself.
 
-        // 4. asm step 0+1: seed go_asm.h, then -gensymabis → symabis.
+        // 4. asm step 0+1: seed go_asm.h, then write symabis with -gensymabis.
         if has_asm {
             std::fs::write(pkg_dir.join("go_asm.h"), b"").context("seed go_asm.h")?;
             let mut args = asm_base_args(def, &trimpath, &goinc, shared);
@@ -846,9 +839,9 @@ impl GoCompileDriver {
         Ok(())
     }
 
-    /// Resolve the embedcfg JSON for `variant`: union Go's authoritative
-    /// EmbedFiles (from the `golist` package.bin) with the selector's resolution
-    /// of the staged `go_embed_src` assets, then group under each pattern.
+    /// Resolve the embedcfg JSON for `variant`. It joins the EmbedFiles that Go
+    /// resolved (from the `golist` package.bin) with the staged `go_embed_src`
+    /// assets that the selector resolves, and groups them under each pattern.
     fn compute_embedcfg(
         &self,
         req: &ManagedRunRequest<'_, '_>,
@@ -897,10 +890,10 @@ impl GoCompileDriver {
         origin_id: &str,
     ) -> anyhow::Result<Vec<String>> {
         // A `go_embed_src` dep can be a query that matched no targets (e.g. a
-        // package with only checked-in `go_src` embeds). The engine elides
-        // such inputs, so a missing origin here means "no files", not an
-        // error — an actually-unresolved embed pattern surfaces downstream
-        // in `compute_embed_cfg_json`'s zero-match check.
+        // package with only checked-in `go_src` embeds). The engine leaves such
+        // an input out, so a missing origin here means "no files", not an
+        // error. The zero-match check of `compute_embed_cfg_json` reports an
+        // embed pattern that is really unresolved.
         let Some(list) = staged_list(&req.inputs, origin_id) else {
             return Ok(Vec::new());
         };
@@ -932,8 +925,8 @@ impl GoCompileDriver {
         ctoken: &(dyn Cancellable + Send + Sync),
         step: &str,
     ) -> anyhow::Result<()> {
-        // Kept for a failure's log (D8): "-lang was set to go1.21" is what
-        // points a refused `go` line back at the go.mod it came from.
+        // Kept for the log of a failure. When the compiler refuses a `go` line,
+        // the `-lang` flag in the command shows which go.mod value it got.
         let command = std::iter::once(std::ffi::OsStr::new("go"))
             .chain(args.iter().map(OsString::as_os_str))
             .map(|a| a.to_string_lossy())
@@ -951,10 +944,10 @@ impl GoCompileDriver {
         .await
         .with_context(|| format!("wait for go {step}"))?;
         if !output.status.success() {
-            // Both streams go to the target's log, which the failure box renders
-            // the tail of — `go tool` writes diagnostics to stderr, but some
-            // failures print on stdout. Not pasted into the message. The
-            // command line goes first.
+            // Both streams go to the target's log, after the command line:
+            // `go tool` writes diagnostics to stderr, but some failures print
+            // on stdout. The failure box shows the tail of the log, so the
+            // message does not repeat it.
             return Err(log
                 .failed_running(&command, &output)
                 .await
@@ -978,9 +971,8 @@ use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
 use hplugin::provider::TargetSpec;
 
-/// Parameters for [`build_compile_spec`]. Groups the (necessarily many) compile
-/// inputs so each builder (`target_lib`, `target_test`, `thirdparty`) just fills
-/// this in.
+/// Parameters for [`build_compile_spec`], which `target_lib`, `target_test` and
+/// `thirdparty` fill in.
 pub struct CompileParams<'a> {
     pub addr: Addr,
     /// `-p` flag: `main` for main packages, else the import path.
@@ -994,9 +986,10 @@ pub struct CompileParams<'a> {
     /// The package's module as `go list` reported it; its `go` line sets
     /// `-lang`. `None` for a package with no module.
     pub module: Option<&'a GoModule>,
-    /// `(import_path, lib archive addr)` — importcfg entries + `lib_*` dep groups.
+    /// `(import_path, lib archive addr)`, for the importcfg entries and the
+    /// `lib_*` dep groups.
     pub transitive_libs: &'a [(String, Addr)],
-    /// Compile sources (`.go`) → the default (`""`) dep group.
+    /// Compile sources (`.go`), for the default (`""`) dep group.
     pub src_addrs: &'a [String],
     /// `.s` assembly source names (package-relative) driving the asm steps.
     pub s_files: &'a [String],
@@ -1004,19 +997,18 @@ pub struct CompileParams<'a> {
     pub s_file_addrs: &'a [String],
     /// `.h` header addrs (next to / `#include`d by the `.s` sources).
     pub hdr_addrs: &'a [String],
-    /// `golist|pkg` addr — read for `EmbedPatterns`/`EmbedFiles`. `Some` iff the
+    /// `golist|pkg` addr, read for `EmbedPatterns`/`EmbedFiles`. `Some` iff the
     /// package embeds.
     pub golist_addr: Option<&'a Addr>,
     /// `""` for no embed, else `embed` / `test_embed` / `xtest_embed`.
     pub embed_variant: &'a str,
     /// `go_src` embed file addrs (Go resolved) staged for the compile.
     pub embed_file_addrs: &'a [String],
-    /// `go_embed_src` lane addrs (assets `go list` never saw), resolved in-driver.
+    /// `go_embed_src` addrs (assets `go list` never saw), resolved by the driver.
     pub embed_src_addrs: &'a [String],
 }
 
-/// Build a `go_compile` target spec. Replaces the former `sh`-script compile and
-/// the separate `go_embed` target.
+/// Build a `go_compile` target spec.
 pub fn build_compile_spec(p: CompileParams) -> TargetSpec {
     let mut deps: BTreeMap<String, Value> = p
         .transitive_libs
@@ -1051,11 +1043,10 @@ pub fn build_compile_spec(p: CompileParams) -> TargetSpec {
     if !p.embed_src_addrs.is_empty() {
         deps.insert("embed_src".to_string(), str_list(p.embed_src_addrs));
     }
-    // Sort so the config (and thus the GoCompileDef cache key) is independent of
-    // the order `transitive_libs` arrives in. The provider's order is
-    // deterministic, but it is not meaningful: run() sorts before writing
-    // importcfg, so the archive is identical, and a change to that order must
-    // not rebuild the whole graph.
+    // Sort so that the config, and so the cache key, does not depend on the order
+    // of `transitive_libs`. The provider's order is deterministic but has no
+    // meaning: `run()` sorts before it writes importcfg, so the archive is the
+    // same. A change to that order must not rebuild the whole graph.
     let mut import_paths: Vec<String> =
         p.transitive_libs.iter().map(|(ip, _)| ip.clone()).collect();
     import_paths.sort();
@@ -1077,8 +1068,8 @@ pub fn build_compile_spec(p: CompileParams) -> TargetSpec {
         "go_module".to_string(),
         Value::String(p.go_module.to_string()),
     );
-    // Computed here rather than passed in: `build_compile_spec` already holds the
-    // variant, so there is no call site that could hand it a different one.
+    // Computed here, not passed in, so no caller can give an id that differs from
+    // the variant in `factors`.
     config.insert(
         "go_variant".to_string(),
         Value::String(p.factors.variant_id()),
@@ -1098,8 +1089,8 @@ pub fn build_compile_spec(p: CompileParams) -> TargetSpec {
         "buildmode".to_string(),
         Value::String(p.factors.buildmode.as_str().to_string()),
     );
-    // Set only for a race build, so an ordinary archive's spec (and def hash) is
-    // exactly what it was before race mode existed.
+    // Set only for a race build, so the spec and def hash of an ordinary archive
+    // match those in caches written before race mode existed.
     if p.factors.race {
         config.insert("race".to_string(), Value::Bool(true));
     }
@@ -1114,8 +1105,8 @@ pub fn build_compile_spec(p: CompileParams) -> TargetSpec {
         },
     );
     config.insert("deps".to_string(), Value::Map(deps.into_iter().collect()));
-    // Split (D5): the link archive stays in `a`, the export data goes to
-    // `export`, next to it under the same name.
+    // The compile is split: the link archive goes to the group `a`, and the
+    // export data to the group `export`, in a file next to it with the same stem.
     let export_file = std::path::Path::new(&p.out_file)
         .with_extension("x")
         .to_string_lossy()
@@ -1133,10 +1124,10 @@ pub fn build_compile_spec(p: CompileParams) -> TargetSpec {
             ),
         ])),
     );
-    // NOTE: unlike the old `sh` compile, GOOS/GOARCH/CGO/GOTOOLCHAIN/GOWORK and
-    // read-only/host-env handling are NOT config keys — the managed driver sets
-    // env directly in run() and marks read-only via input annotations. Cache
-    // correctness rides on GoCompileDef (go_version, goos, goarch, format ver).
+    // No config key sets an environment variable or read-only staging. The driver
+    // sets the environment in `run()`, and marks an input read-only with an
+    // annotation. What must key the cache is in `GoCompileDef` (go_version, goos,
+    // goarch, the format version).
 
     TargetSpec {
         addr: p.addr,
@@ -1212,7 +1203,7 @@ mod log_tests {
         let e = step(&go, dir.path(), &mut captured(&out, &err))
             .await
             .expect_err("the step fails");
-        // The command line first (D8), then what it printed.
+        // The command line first, then what it printed.
         assert_eq!(err.text(), "$ go tool compile\na.go:1: undefined: x\n");
         assert!(
             hplugin::error::failure_log(&e).is_none(),
@@ -1229,8 +1220,8 @@ mod log_tests {
         );
     }
 
-    /// An older host: nothing is logged on success, and a failure appends both
-    /// streams to `log.txt` and returns it, as before.
+    /// On an older host, a success logs nothing. A failure appends both streams
+    /// to `log.txt` and returns it.
     #[tokio::test]
     async fn an_older_host_keeps_its_own_log_on_failure() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1313,8 +1304,8 @@ mod driver_tests {
         })
     }
 
-    /// Two packages staged by the golist dep, a group's: the order
-    /// they are listed in is not in the key, so neither is picked.
+    /// When the golist dep is a group, it can stage two packages. The order they
+    /// are listed in is not in the key, so neither is picked.
     #[test]
     fn two_golist_packages_are_refused() {
         crate::plugingo::deps::tests::assert_two_golists_refused(|root, input| {
@@ -1570,9 +1561,9 @@ mod driver_tests {
         })
     }
 
-    /// D1's derivation: the language form of the module's `go` line, cmd/go's
-    /// default for a `go.mod` without one, nothing without a module, and an
-    /// error (never a silent skip) for a line that is not a Go version.
+    /// `-lang` is the language form of the module's `go` line, or cmd/go's
+    /// default for a `go.mod` without one. Without a module there is no `-lang`.
+    /// A line that is not a Go version is an error, never a silent skip.
     #[test]
     fn lang_flag_from_module_go_version() {
         let ok = |line: Option<&str>| lang_flag(line).expect("valid go line");
@@ -1644,9 +1635,9 @@ mod driver_tests {
         );
     }
 
-    /// I3, D5: a split compile writes the export data to `-o` and the object
-    /// code to `-linkobj`, in the one compiler process; an unsplit one writes
-    /// one archive to `-o`.
+    /// A split compile writes the export data to `-o` and the object code to
+    /// `-linkobj`, in one compiler process. An unsplit one writes one archive
+    /// to `-o`.
     #[test]
     fn split_compile_writes_export_and_linkobj() {
         let steps = CompileSteps {
@@ -1683,8 +1674,8 @@ mod driver_tests {
         assert_eq!(tail, ["-o", "x.a", "@gofiles.rsp"], "{args:?}");
     }
 
-    /// D5: a generated compile declares both groups, the export data under
-    /// the archive's name with `.x`, and parses into a split def.
+    /// A generated compile declares both groups and parses into a split def. The
+    /// export data has the archive's name with `.x`.
     #[tokio::test]
     async fn generated_compile_declares_export_group() {
         let spec = spec_with_buildmode(BuildMode::Exe);
@@ -1709,8 +1700,8 @@ mod driver_tests {
         assert_eq!(groups, ["a", "export"]);
     }
 
-    /// D5: a hand-written `go.compile` whose `out` has no `export` group is
-    /// not split: one archive, as before.
+    /// A hand-written `go.compile` whose `out` has no `export` group is not
+    /// split: it writes one archive.
     #[tokio::test]
     async fn compile_without_export_group_is_not_split() {
         let mut spec = spec_with_buildmode(BuildMode::Exe);
@@ -1768,8 +1759,8 @@ mod driver_tests {
         }
     }
 
-    /// D6: the export file and its group reach the def hash, so a split
-    /// archive and a whole one never share a key.
+    /// The export file and its group reach the def hash, so a split archive and
+    /// a whole one never share a key.
     #[test]
     fn export_file_reaches_def_hash() {
         let split = compile_def(false);
@@ -1781,8 +1772,8 @@ mod driver_tests {
         assert_ne!(def_hash(&split), def_hash(&renamed));
     }
 
-    /// I4: a compile reads a non-std lib's `export` group and a std lib's
-    /// `a`; no lib ref is left unqualified.
+    /// A compile reads the `export` group of a non-std lib and the `a` group of
+    /// a std lib. Every lib ref names its group.
     #[test]
     fn compile_reads_export_of_non_std_and_archive_of_std() {
         let vref = crate::plugingo::factors::VariantRef::new("host", "");
@@ -1801,7 +1792,7 @@ mod driver_tests {
     }
 
     /// The def keeps the language form: a patch bump of the `go` line rebuilds
-    /// nothing, a language bump rebuilds the package (D1, D6).
+    /// nothing, a language bump rebuilds the package.
     #[tokio::test]
     async fn lang_hashes_language_form_only() {
         let hash = |line: Option<&'static str>| async move {
@@ -1828,9 +1819,9 @@ mod driver_tests {
         assert!(format!("{err:#}").contains("\"banana\""), "{err:#}");
     }
 
-    // A `pie` archive is compiled `-shared` and an `exe` one is not; the two are
-    // NOT interchangeable (a `-shared` archive fails a non-PIE link). Serving one
-    // from a cache entry keyed by the other is a build that cannot link.
+    // A `pie` archive is compiled `-shared` and an `exe` one is not. They are not
+    // interchangeable: a `-shared` archive fails a non-PIE link. If the two shared
+    // a key, the cache could serve an archive that cannot link.
     #[tokio::test]
     async fn buildmode_keys_the_compile_cache() {
         let exe = parse_def(spec_with_buildmode(BuildMode::Exe)).await;
@@ -1843,7 +1834,7 @@ mod driver_tests {
         );
     }
 
-    // U5: a declared `resources` lands on the def and keys nothing.
+    // A declared `resources` is on the def and keys nothing.
     #[tokio::test]
     async fn declared_resources_reach_the_def_and_not_the_hash() {
         let plain = parse_def(spec_with_buildmode(BuildMode::Exe)).await;
@@ -1881,8 +1872,8 @@ mod driver_tests {
         }
     }
 
-    // An unparseable buildmode must fail the parse rather than quietly linking a
-    // different kind of binary than the author asked for.
+    // An unknown buildmode must fail the parse. Otherwise the link would silently
+    // produce another kind of binary than the author asked for.
     #[tokio::test]
     async fn unknown_buildmode_is_rejected() {
         let mut spec = spec_with_buildmode(BuildMode::Exe);
@@ -1940,9 +1931,9 @@ mod driver_tests {
         })
     }
 
-    // Regression: the closure walk once gave its imports in a per-process random
-    // order. import_paths must be sorted before it enters the GoCompileDef hash:
-    // whatever order the walk gives, the produced archive is byte-identical.
+    // `import_paths` must be sorted before it enters the `GoCompileDef` hash. The
+    // archive is byte-identical in any order. Without the sort, a closure walk
+    // that gives its imports in a random order changes the key on every run.
     #[tokio::test]
     async fn import_path_order_does_not_affect_compile_def_hash() {
         let lib = |ip: &str, name: &str| {
@@ -1978,14 +1969,8 @@ mod driver_tests {
         );
     }
 
-    // The boundary guarantee: even a spec that somehow arrives with unsorted
-    // import_paths (e.g. a stale on-disk spec, or a builder that forgot to sort)
-    // must hash identically. This exercises `GoCompileDef::hash` directly,
-    // bypassing `build_compile_spec`'s own sort — the regression the HEPH_DEBUG_HASH
-    // dumps revealed: import_paths reached the hash in HashSet order and flipped
-    // the cache key run-to-run.
-    /// The spec only carries `race` when it is on, so an ordinary archive's spec
-    /// is exactly what it was before race mode existed.
+    /// The spec only carries `race` when it is on, so the spec of an ordinary
+    /// archive matches those in caches written before race mode existed.
     #[test]
     fn compile_spec_carries_race_only_when_set() {
         let racy = Factors {
@@ -2024,9 +2009,9 @@ mod driver_tests {
         })
     }
 
-    /// Race must key the archive: the same source compiled with and without
-    /// instrumentation is two different `.a` files, and mixing them in one link
-    /// is a fingerprint mismatch at best.
+    /// Race must key the archive. The same source compiled with and without
+    /// instrumentation gives two different `.a` files, and a link that mixes them
+    /// fails with a fingerprint mismatch, or worse, does not fail.
     #[test]
     fn compile_def_hash_differs_for_race() {
         let plain = compile_def(false);
@@ -2034,15 +2019,13 @@ mod driver_tests {
         assert_ne!(def_hash(&plain), def_hash(&racy));
     }
 
-    /// …and adding the field must not have moved the hash for ordinary archives,
-    /// or every cached Go archive in existence would be invalidated. With
-    /// `race: false` the hasher is fed exactly the byte sequence it was fed
-    /// before race mode existed, because the new contribution sits behind
-    /// `if self.race`.
+    /// `race: false` must add nothing to the hash, or every cached Go archive
+    /// from before race mode existed would be invalidated. The hash of `race` is
+    /// behind an `if` for this reason.
     ///
-    /// Update the constant only alongside a deliberate
-    /// `GO_COMPILE_FORMAT_VERSION` bump — an unexplained change here means the
-    /// whole archive cache is being thrown away.
+    /// Update the constant only together with a deliberate
+    /// `GO_COMPILE_FORMAT_VERSION` bump. Any other change here invalidates every
+    /// cached archive.
     #[test]
     fn compile_def_hash_unchanged_for_non_race() {
         assert_eq!(def_hash(&compile_def(false)), NON_RACE_COMPILE_HASH);
@@ -2078,6 +2061,11 @@ mod driver_tests {
         }
     }
 
+    /// A spec with unsorted `import_paths` (from a builder that forgot to sort,
+    /// for example) hashes the same as a sorted one. This tests
+    /// `GoCompileDef::hash` directly, without the sort of `build_compile_spec`.
+    /// Without the sort in the hash, imports in `HashSet` order change the cache
+    /// key on every run.
     #[test]
     fn compile_def_hash_invariant_under_import_path_permutation() {
         let mk = |ips: &[&str]| GoCompileDef {

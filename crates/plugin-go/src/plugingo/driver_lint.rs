@@ -1,30 +1,31 @@
-//! `go_lint` — per-package go/analysis driver producing serialized facts.
+//! `go_lint`: the driver that runs go/analysis on one package and writes its
+//! serialized facts.
 //!
-//! Mirrors [`crate::plugingo::driver_compile`] but instead of `go tool compile`
-//! it runs the hermetic `heph-govet` binary (an `x/tools` unitchecker, built as
-//! an ordinary Go target and staged read-only). It analyzes exactly ONE package:
+//! It has the shape of [`crate::plugingo::driver_compile`]. Instead of `go tool
+//! compile` it runs the hermetic `heph-govet` binary (an `x/tools` unitchecker,
+//! built as an ordinary Go target and staged read-only). It analyzes exactly one
+//! package:
 //!
-//!   - dep type info  → export data, via the `lib_*` dep groups (identical
-//!     wiring to `go_compile`'s importcfg): a non-std dep's `.x`, std's `.a`;
+//!   - dep type info  → export data, via the `lib_*` dep groups (the same wiring
+//!     as `go_compile`'s importcfg): a non-std dep's `.x`, std's `.a`;
 //!   - dep facts      → each dep's `lint.facts`, via the `facts_*` dep groups;
 //!   - own facts out  → `lint.facts` (the `facts` output group), consumed by
 //!     dependents;
-//!   - diagnostics    → `lint-report.json` (the `report` output group), gated by
-//!     a separate cheap target so facts are produced/cached even when a package
-//!     currently has findings.
+//!   - diagnostics    → `lint-report.json` (the `report` output group). A
+//!     separate cheap target fails on them, so the facts are produced and cached
+//!     even when a package has findings.
 //!
-//! Two user-facing targets sit on that one analyze unit:
+//! Two user-facing targets consume the report:
 //!
-//!   - `lint-check` (`go_lint_gate`) — the read-only checker: consumes the report,
-//!     fails on findings, writes nothing;
-//!   - `lint` (`go_lint_fix`) — the fixer: applies the report's suggested fixes
-//!     back into the sources (`codegen=in_place`).
+//!   - `lint-check` (`go_lint_gate`), the read-only checker: it fails on
+//!     findings and writes nothing;
+//!   - `lint` (`go_lint_fix`), the fixer: it applies the report's suggested fixes
+//!     to the sources (`codegen=in_place`).
 //!
-//! This is the nogo model. Per-package caching falls out of the engine's
-//! content-hashing of inputs: a package re-lints only when its own sources, a
-//! dep's archive, or a dep's facts change. Interprocedural analyzers (printf
-//! wrappers, lostcancel, …) keep full fidelity because facts cross the boundary —
-//! which export-data-only linting cannot do.
+//! This is the model of Bazel's nogo. The engine hashes the content of the
+//! inputs, so a package re-lints only when its own sources, a dep's archive, or
+//! a dep's facts change. Interprocedural analyzers (printf wrappers, lostcancel,
+//! …) need the facts of the deps: export data alone does not carry them.
 
 use crate::plugingo::deps::{DepGroups, DepShape, dep_inputs};
 use crate::plugingo::driver_lint_inspect::{LINT_INSPECT_TARGET, LINT_INSPECT_TEXT_GROUP};
@@ -58,16 +59,15 @@ const LINT_REPORT: &str = "lint-report.json";
 
 /// Per-input `unpack_root` for the `report` dep group.
 ///
-/// The gate and the fixer consume one `_lint-analyze` report **per variant**, and
-/// every one of those targets lives in the *same package* and names its output
-/// `lint-report.json` — so they all resolve to the same sandbox path and
-/// `detect_output_collisions` (correctly) rejects the target. Give each report
-/// its own unpack root so they land side by side instead. Both drivers read the
-/// staged paths out of the per-input list file, so where they land is immaterial
-/// to them.
+/// The gate and the fixer consume one `_lint-analyze` report **per variant**.
+/// Those targets are all in the same package and all name their output
+/// `lint-report.json`. In one unpack root the reports would have the same
+/// sandbox path, and `detect_output_collisions` would reject the target. Both
+/// drivers read the staged paths from the per-input list file, so the location
+/// does not matter to them.
 ///
-/// (The `facts_*` groups don't need this: those reports come from *different*
-/// packages, so their paths already differ.)
+/// The `facts_*` groups do not need this: their files come from different
+/// packages, so their paths differ.
 pub(super) fn report_unpack_root(i: usize) -> String {
     format!("lint_report_{i}")
 }
@@ -153,7 +153,7 @@ pub struct GoLintDriver {
     /// and `"local"` there opts back out. See [`crate::plugingo::runner`].
     default_runner: Option<String>,
     /// The platform a pinned SDK runs on (its address's `os`/`arch`), for
-    /// the D15 toolchain.
+    /// the toolchain of [`LintToolchain`].
     host: crate::plugingo::toolchain::HostPlatform,
 }
 
@@ -232,20 +232,21 @@ struct GoLintSpec {
     /// Which unit of the package this is: `plain` (the default), `test` (the
     /// package with its `_test.go` files) or `xtest` (its external `_test`
     /// package). Passed to heph-govet, which records it in the report so the
-    /// gate can pick the variants golangci-lint would lint (spec A3).
+    /// gate can pick the variants golangci-lint would lint.
     variant: String,
-    /// Import paths of the transitive libs, deterministic order — each maps to a
-    /// `lib_<sanitized>` dep group (archive, for type info) and, when the dep is
-    /// itself linted, a `facts_<sanitized>` group (its serialized facts).
+    /// Import paths of the transitive libs, in a deterministic order. Each maps
+    /// to a `lib_<sanitized>` dep group (archive, for type info) and, when the
+    /// dep is itself linted, a `facts_<sanitized>` group (its serialized facts).
     import_paths: Vec<String>,
     /// The standard imports whose facts come from the std facts target (the
     /// `std_facts` dep group, one directory for all of them).
     std_facts_imports: Vec<String>,
     /// The Go toolchain selector (a version, `host`, or a target address)
-    /// staged for the linters that read GOROOT or go.mod (spec D15). Empty:
-    /// none is staged. Set together with a `go_mod` dep group.
+    /// staged for the linters that read GOROOT or go.mod. Empty: none is
+    /// staged. Set together with a `go_mod` dep group.
     gotool: String,
-    /// A launcher toolchain's probe record (D27), for `gotool`.
+    /// The record of the probe target that finds a launcher toolchain's GOROOT,
+    /// for `gotool`.
     toolchain_probe: Option<Deferred<String>>,
     /// Dependencies, grouped by name → list of target addresses.
     deps: HashMap<String, Vec<String>>,
@@ -254,7 +255,7 @@ struct GoLintSpec {
     /// Exec runner this tool runs under: a target address producing a
     /// `runner.json`, so the tool runs inside a described environment (a devenv
     /// shell, a container) instead of on the bare host. Absent, or the literal
-    /// `"local"`, spawns here as before. A hashed dependency, so changing the
+    /// `"local"`, spawns on the host. A hashed dependency, so changing the
     /// environment re-keys this target.
     runner: String,
     /// What the target reserves from the resource pools while it runs, e.g.
@@ -262,17 +263,18 @@ struct GoLintSpec {
     resources: hplugin::driver::Resources,
 }
 
-/// The toolchain a `go.lint` stages for D15's linters.
+/// The toolchain a `go.lint` stages for the linters that read GOROOT or go.mod.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct LintToolchain {
     gotool: String,
-    /// Only whether it is set reaches the hash (D35).
+    /// Only whether it is set reaches the hash: the reference names the runner,
+    /// whose address is in no def hash.
     toolchain_probe: Option<Deferred<String>>,
 }
 
-/// Dep group of the module's go.mod, staged with the D15 toolchain.
+/// Dep group of the module's go.mod, staged with the [`LintToolchain`].
 pub(crate) const GO_MOD_GROUP: &str = "go_mod";
-/// Dep group of the files the config names (D18).
+/// Dep group of the files the config names.
 pub(crate) const NAMED_FILES_GROUP: &str = "named";
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -298,14 +300,14 @@ struct GoLintDef {
     import_paths: Vec<String>,
     #[serde(default)]
     std_facts_imports: Vec<String>,
-    /// D15: the toolchain staged for the linters that read GOROOT or go.mod.
-    /// `None`, and then left out of the raw def and the hash, so a module
-    /// whose config enables none of them keeps its key.
+    /// The toolchain staged for the linters that read GOROOT or go.mod. `None`
+    /// when the config enables none of them. It is then left out of the raw def
+    /// and the hash, so such a module's key does not depend on a toolchain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     toolchain: Option<LintToolchain>,
-    /// Exec runner for this target's tool. Deliberately absent from `Hash` —
-    /// see `plugingo::runner`: it reaches the cache key through the hashout of
-    /// the input `parse` emits, exactly as a `hash_dep` does.
+    /// Exec runner for this target's tool. Deliberately absent from `Hash`: it
+    /// reaches the cache key through the hashout of the input `parse` emits,
+    /// exactly as a `hash_dep` does. See `plugingo::runner`.
     runner: Option<TargetAddr>,
     /// Deliberately absent from `Hash`: see [`DepGroups`].
     #[serde(default)]
@@ -316,7 +318,7 @@ struct GoLintDef {
 /// the analyzer set baked into `heph-govet` changes in a way the binary's own
 /// input hash does not already capture.
 ///
-/// 2: the cfg `GoVersion` is the module's language, no longer the toolchain
+/// 2: the cfg `GoVersion` is the module's language, not the toolchain
 /// selector's.
 /// 3: the cfg carries `ModulePath`, heph-govet takes the `-heph-*` flags and
 /// writes report v2.
@@ -390,10 +392,10 @@ impl Hash for GoLintDef {
         if !run_go.is_empty() {
             run_go.hash(state);
         }
-        // D15's toolchain, after a tag so it cannot collide with `run_go`; only
-        // when staged, so other modules keep their key. Its content, go.mod's
-        // and the named files' reach the key through their inputs' hashouts;
-        // the probe only by whether one is read (D35).
+        // The toolchain comes after a tag so it cannot collide with `run_go`. It
+        // is hashed only when staged, so it moves no other module's key. Its
+        // content, go.mod's and the named files' reach the key through their
+        // inputs' hashouts. Of the probe, only whether one is read is hashed.
         if let Some(LintToolchain {
             gotool,
             toolchain_probe,
@@ -405,13 +407,13 @@ impl Hash for GoLintDef {
         }
         // Sources, archives, facts and the govet binary arrive via inputs; the
         // engine hashes their content, so no per-file hashing here. A change to
-        // the analyzer set changes the govet binary's bytes → its input hash →
-        // this target's hash.
+        // the analyzer set changes the govet binary's bytes, and so this
+        // target's key.
     }
 }
 
-/// The cfg's `GoVersion`: the module's language, as cmd/go's vet writes it
-/// (D3). Empty with no module: heph-govet then keeps its go/types default.
+/// The cfg's `GoVersion`: the module's language, as cmd/go's vet writes it.
+/// Empty with no module: heph-govet then keeps its go/types default.
 /// Never the toolchain's version: lint stages no toolchain to read it from.
 fn unitchecker_go_version(def: &GoLintDef) -> String {
     def.lang.clone().unwrap_or_default()
@@ -560,11 +562,11 @@ impl ManagedDriver for GoLintDriver {
 ///
 /// - `-heph-root`: the sandbox workspace root, so every path in the report is
 ///   workspace-relative (the gate and fixer run in other sandboxes).
-/// - `-heph-variant`: which unit this is, recorded in the report (A3).
+/// - `-heph-variant`: which unit this is, recorded in the report.
 /// - `-heph-goos`/`-heph-goarch`/`-heph-cgo-enabled`/`-heph-goexperiment`: the
 ///   def's coordinates. heph-govet sets them in its own environment and
 ///   re-reads `go/build`'s defaults, so a runner's environment never reaches the
-///   lint (A9/A13).
+///   lint.
 /// - `-heph-run-go`: golangci-lint's `run.go`, go.mod's `toolchain` name or
 ///   its `go` line with the patch the cfg's `GoVersion` drops. Only when set:
 ///   heph-govet refuses an empty value.
@@ -572,7 +574,7 @@ impl ManagedDriver for GoLintDriver {
 ///   runs there, as golangci-lint runs at the module root, so the config's
 ///   relative paths resolve the same whatever linters it enables. No file is
 ///   staged for it.
-/// - `-heph-goroot`/`-heph-gomod`/`-heph-gotmp`: D15's staged toolchain, the
+/// - `-heph-goroot`/`-heph-gomod`/`-heph-gotmp`: the staged toolchain, the
 ///   staged go.mod and a scratch directory, only when the config enables a
 ///   linter that reads them. heph-govet pins the environment its `go` calls
 ///   see from these (GOROOT, PATH, GOFLAGS, GOPROXY=off, …).
@@ -625,7 +627,7 @@ fn module_dir_in(ws_root: &std::path::Path, module_dir: &str) -> std::path::Path
     }
 }
 
-/// D15's staged paths for one run.
+/// The staged paths of the [`LintToolchain`] and its go.mod, for one run.
 struct LintGo {
     goroot: std::path::PathBuf,
     go_mod: std::path::PathBuf,
@@ -642,8 +644,7 @@ impl GoLintDriver {
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<()> {
         let def = req.request.target.def_de::<GoLintDef>();
-        // D15's toolchain and go.mod. The GOROOT future is built before `req`
-        // is borrowed mutably.
+        // The GOROOT future is built before `req` is borrowed mutably.
         let go = match &def.toolchain {
             None => None,
             Some(tc) => {
@@ -696,13 +697,13 @@ impl GoLintDriver {
             ignored_files: vec![],
             import_map,
             package_file,
-            // We do not currently distinguish stdlib here; analyzers that special
-            // -case the standard library will treat all deps as non-standard.
+            // Empty, so analyzers that treat the standard library specially see
+            // every dep as non-standard.
             standard: BTreeMap::new(),
             package_vetx,
             vetx_only: false,
             vetx_output: vetx_output.to_string_lossy().into_owned(),
-            // A type-check failure is a real error for us — do not mask it.
+            // A type-check failure must fail the target.
             succeed_on_typecheck_failure: false,
         };
 
@@ -722,9 +723,8 @@ impl GoLintDriver {
         }
 
         // heph-govet writes facts to VetxOutput and the report (v2) to stdout,
-        // exiting 0 even when findings exist. We capture that report; the gate
-        // target decides pass/fail. This keeps facts produced and cached
-        // regardless of findings.
+        // and exits 0 even when findings exist. The gate target decides pass or
+        // fail, so facts are produced and cached whatever the findings.
         let report = exec_govet(
             std::path::Path::new(&govet_bin),
             govet_args(def, &req.sandbox_ws_dir, &cfg_path, go.as_ref()),
@@ -770,10 +770,10 @@ pub(super) struct UnitImports {
 /// How an analysis unit (`go.lint`, `go.lint_facts`) stages a dep group.
 ///
 /// - The govet binary is staged read-only (one tool, shared, hardlinked) and
-///   **per-file**: without that, staging symlinks the whole subtree in and
+///   **per file**. Without that, staging symlinks the whole subtree in and
 ///   records only its root *directory* in the list file, so
 ///   `single_staged_path` would hand a directory to exec (EACCES). Per-file
-///   staging hardlinks each file and lists it, so the path we exec is the
+///   staging hardlinks each file and lists it, so the listed path is the
 ///   binary itself.
 /// - The std facts directory is read-only and **not** per file: it holds
 ///   every standard package's facts (megabytes), materialized once in the
@@ -867,10 +867,9 @@ pub(super) fn unit_imports(
         if deps.origins(&facts_group).next().is_some() {
             let facts = single_staged_path(req, deps, &facts_group)
                 .with_context(|| format!("locate the staged analysis facts of import {ip}"))?;
-            // unitchecker gob-decodes whatever this points at, so a wrong file
-            // surfaces as a cryptic "decoding facts: unexpected EOF". The dep
-            // selects `|facts`, so the only staged file is the facts one — assert
-            // it rather than trust it.
+            // The dep selects `|facts`, so the only staged file must be the facts
+            // one. unitchecker gob-decodes whatever this points at, and a wrong
+            // file would only give "decoding facts: unexpected EOF".
             if !facts.ends_with(LINT_FACTS) {
                 return Err(ImportFactsError {
                     import_path: Some(ip.clone()),
@@ -921,9 +920,9 @@ pub(super) fn unit_imports(
 }
 
 /// [`DepGroups::single_staged_path`] for a one-output group (lib archive,
-/// facts, tool), rejecting a directory: read-only staging lists only a subtree *root* unless the
-/// input opts into per-file staging, and handing that directory to `exec` fails
-/// as a bare `Permission denied` far from the cause. Fail with the reason here.
+/// facts, tool), rejecting a directory. Read-only staging lists only a subtree
+/// *root* unless the input opts into per-file staging. An `exec` of that
+/// directory fails with only `Permission denied`, so the reason is given here.
 pub(super) fn single_staged_path(
     req: &ManagedRunRequest<'_, '_>,
     deps: &DepGroups,
@@ -940,7 +939,7 @@ pub(super) fn single_staged_path(
 
 /// Run `heph-govet`, returning captured stdout (the report). A non-zero exit
 /// means the tool itself failed (bad cfg, type-check error, an analyzer
-/// error, a refused config) — findings do NOT fail here: heph-govet exits 0
+/// error, a refused config). Findings do not fail here: heph-govet exits 0
 /// for those.
 pub(super) async fn exec_govet(
     govet_bin: &std::path::Path,
@@ -967,8 +966,8 @@ pub(super) async fn exec_govet(
         // failure box renders, rather than into the message.
         return Err(log.failed(&output).await.context("heph-govet failed"));
     }
-    // stdout is the report — the target's `lint-report.json`, which
-    // `go_lint_gate` keys on — so it is data and never the log.
+    // stdout is the report, the target's `lint-report.json` that
+    // `go_lint_gate` keys on, so it never goes to the log.
     log.write(&output, Streams::STDERR).await;
     Ok(output.stdout)
 }
@@ -976,11 +975,11 @@ pub(super) async fn exec_govet(
 // ---------------------------------------------------------------------------
 // Gate driver: fails the build when a package's lint report has findings.
 //
-// `go_lint` (the analyze target, `_lint-analyze`) always exits 0 so facts are produced
-// and cached even for a package with findings — otherwise dependents could not
-// build their own facts. `go_lint_gate` (the user-facing `lint` target) consumes
-// the analyze target's `report` output and is the thing that actually fails:
-// cheap, cache-keyed on the report bytes, separate from fact production.
+// `go_lint` (the analyze target, `_lint-analyze`) succeeds even for a package
+// with findings, so that its facts are produced and cached. Otherwise dependents
+// could not build their own facts. `go_lint_gate` (the user-facing `lint-check`
+// target) consumes the analyze target's `report` output and fails on findings.
+// It is cheap, and keyed on the report bytes.
 // ---------------------------------------------------------------------------
 
 pub struct GoLintGateDriver;
@@ -1004,7 +1003,7 @@ struct GoLintGateSpec {
     deps: HashMap<String, Vec<String>>,
     /// Per `report` dep, in order: the build (GOOS/GOARCH/tags variant) it was
     /// analyzed under. A plain report is paired with the test reports of its
-    /// own build (spec A3). Empty: every report is of one build.
+    /// own build. Empty: every report is of one build.
     report_builds: Vec<String>,
     /// What the target reserves from the resource pools while it runs, e.g.
     /// `{"cpu": 2}`. Defaults to 1 cpu. Never hashed.
@@ -1021,7 +1020,8 @@ struct GoLintGateDef {
     report_builds: Vec<String>,
 }
 
-/// 2: reads report v2 (attribution from the report, caps, A3 variants).
+/// 2: reads report v2 (attribution from the report, caps, and the variants
+/// [`select_reports`] keeps).
 const GO_LINT_GATE_FORMAT_VERSION: u32 = 2;
 
 // ---------------------------------------------------------------------------
@@ -1036,16 +1036,16 @@ const GO_LINT_GATE_FORMAT_VERSION: u32 = 2;
 //                                   "fix_only": true}]}}
 //
 // `fix_only` (absent = false) marks a finding only golangci-lint's per-file
-// formatter cap drops: the fixer applies it, the gate never shows it (D26).
+// formatter cap drops: the fixer applies it, the gate never shows it.
 //
 // heph-govet is the only code that knows golangci-lint: it attributes each
-// finding to its linter (I6) and hands the gate the config's caps and
-// `run.tests` through `heph:meta`, so nothing here parses YAML (D6).
+// finding to its linter and hands the gate the config's caps and `run.tests`
+// through `heph:meta`, so nothing here parses YAML.
 // ---------------------------------------------------------------------------
 
 /// The report version the gate and fixer read (`heph:meta.report`). An unmarked
 /// report counts as 1. A bump is only for a change to the meaning of findings
-/// or edits (A16).
+/// or edits.
 const REPORT_VERSION: u64 = 2;
 
 /// The report's metadata key. A colon cannot appear in an import path, so it
@@ -1069,7 +1069,7 @@ pub const ANALYZE_TEST_TARGET: &str = "_lint-analyze-test";
 pub const ANALYZE_XTEST_TARGET: &str = "_lint-analyze-xtest";
 
 /// Which unit of a package an analyze target lints: golangci-lint's view of a
-/// package under `run.tests` (spec A3).
+/// package under `run.tests`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LintVariant {
@@ -1121,7 +1121,7 @@ impl LintVariant {
 }
 
 /// `heph:meta`, less the version (checked before this is decoded). Unknown
-/// keys are ignored: later layers add records here without a version bump.
+/// keys are ignored, so heph-govet can add records here without a version bump.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 struct ReportMeta {
     variant: LintVariant,
@@ -1131,7 +1131,7 @@ struct ReportMeta {
     max_issues_per_linter: i64,
     /// `issues.max-same-issues`; 0 or less is no limit.
     max_same_issues: i64,
-    /// What golangci-lint's processors dropped, by reason (A16/A17). Display
+    /// What golangci-lint's processors dropped, by reason. Display
     /// only: never part of pass/fail or of the fixer's edits. Absent in a
     /// report with nothing suppressed; a reason this heph does not know is
     /// kept and printed as is (a new reason is not a version bump).
@@ -1193,7 +1193,7 @@ struct ReportFinding {
     suggested_fixes: Vec<ReportFix>,
     /// A finding golangci-lint's `max_per_file_from_linter` drops (one per file
     /// from each formatter linter): the gate skips it, the fixer applies it, as
-    /// `golangci-lint run --fix` lifts that cap (D26).
+    /// `golangci-lint run --fix` lifts that cap.
     #[serde(default)]
     fix_only: bool,
 }
@@ -1221,9 +1221,9 @@ struct LintReport {
 
 /// Parse a v2 lint report. A report with no `heph:meta` marker, or a version
 /// other than [`REPORT_VERSION`], is refused, naming the heph-govet mismatch;
-/// nothing is guessed (A2). So is an absolute path: heph-govet writes every
-/// path workspace-relative (`-heph-root`), and an absolute one would name a
-/// sandbox that no longer exists when the gate prints it (A16).
+/// nothing is guessed. So is an absolute path: heph-govet writes every path
+/// workspace-relative (`-heph-root`), and an absolute one would name a sandbox
+/// that is gone when the gate prints it.
 fn parse_report(json: &[u8]) -> anyhow::Result<LintReport> {
     let mut root: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(json).context("parse the lint report as a JSON object")?;
@@ -1268,8 +1268,8 @@ fn ensure_relative(path: &str) -> anyhow::Result<()> {
         "the lint report names an absolute path, {path}: heph-govet writes every path \
          relative to the workspace (-heph-root), so {REPORT_MISMATCH}"
     );
-    // heph-govet fails the analysis on a finding outside the workspace (D29),
-    // so a `..` here would only have the fixer write outside it.
+    // heph-govet fails the analysis on a finding outside the workspace, so it
+    // never writes a `..`. One here would make the fixer write outside it.
     anyhow::ensure!(
         !path_ref
             .components()
@@ -1297,7 +1297,7 @@ pub(super) struct SelectedReports {
     max_same_issues: i64,
 }
 
-/// Keep the reports golangci-lint would have produced (spec A3).
+/// Keep the reports golangci-lint would have produced.
 ///
 /// golangci-lint drops a package's plain variant when it loads the package's
 /// test variant (`p [p.test]`, lint/package.go `filterDuplicatePackages`), so
@@ -1356,23 +1356,22 @@ fn select_reports(staged: Vec<StagedReport>) -> anyhow::Result<SelectedReports> 
 /// golangci-lint's issue caps hide from the message.
 #[derive(Debug, PartialEq, Eq)]
 struct GateFindings {
-    /// Every finding, uncapped: pass/fail depends on this alone (D13).
+    /// Every finding, uncapped: pass/fail depends on this alone.
     total: usize,
     /// The findings the message lists, `posn: message (linter)`, sorted.
     shown: Vec<String>,
     /// One line per cap that hid something.
     hidden: Vec<String>,
     /// The findings the selected reports' processors suppressed, every reason
-    /// summed (A18). The discarded plain variant's records are not counted:
-    /// they went with its report (A3).
+    /// summed. The records of a plain report that [`select_reports`] discards
+    /// are not counted.
     suppressed: u64,
 }
 
 impl GateFindings {
     /// The gate's failure message, or `None` when there is nothing to report.
     /// When something was suppressed, it ends with the count and the command
-    /// that prints package `pkg`'s `lint-inspect` text, which lists them
-    /// (A18).
+    /// that prints package `pkg`'s `lint-inspect` text, which lists them.
     fn message(&self, pkg: &str) -> Option<String> {
         if self.total == 0 {
             return None;
@@ -1411,13 +1410,13 @@ fn suppressed_total(selected: &SelectedReports) -> u64 {
 /// concatenated, sorted and deduplicated (one finding seen by two units is one
 /// record), then cut to `cap` with the rest counted as omitted.
 ///
-/// A file every build compiles is suppressed in each build's report, as its
-/// findings are before the gate's dedupe, so a reason's count is not the sum
-/// of its reports': it is the larger of its busiest build's count (that
-/// build's units summed) and its distinct records'. A suppression every build
-/// sees counts once. The count is exact when every report's sample is whole,
-/// and otherwise a lower bound: a record a report omitted cannot be told
-/// apart from another build's.
+/// A file every build compiles is suppressed in each build's report, so a
+/// reason's count is not the sum over its reports. It is the larger of two
+/// numbers: the highest count of one build (that build's units summed), and
+/// the number of distinct records. A suppression every build sees counts once.
+/// The count is exact when every report's sample is whole. Otherwise it is a
+/// lower bound: a record a report omitted cannot be told apart from another
+/// build's.
 pub(super) fn merged_suppressed(
     selected: &SelectedReports,
     cap: usize,
@@ -1462,13 +1461,13 @@ pub(super) fn merged_suppressed(
 }
 
 /// Union the selected reports' findings and apply golangci-lint's issue caps to
-/// what the message shows (D13).
+/// what the message shows.
 ///
 /// A finding in any report fails the gate. A file every build variant compiles
-/// yields the same finding in each, so identical findings collapse. The order is
-/// a deterministic sort (file, line, column, linter, message), so the message
-/// does not depend on staging order, and the caps then apply in golangci-lint's
-/// processor order: `max-same-issues` (same message text), then
+/// yields the same finding in each, so identical findings collapse. The findings
+/// are sorted (file, line, column, linter, message), so the message does not
+/// depend on staging order. The caps then apply in golangci-lint's processor
+/// order: `max-same-issues` (same message text), then
 /// `max-issues-per-linter`. A limit of 0 or less is no limit. Caps only shorten
 /// the message: `total` counts every finding.
 fn gate_findings(selected: &SelectedReports) -> GateFindings {
@@ -1547,7 +1546,7 @@ pub(super) fn report_builds(
 
 /// The def hash of a report consumer (the gate or the fixer): its format
 /// version, and its `report_builds`, whose pairing of reports to builds decides
-/// which reports count (A3).
+/// which reports count.
 fn report_consumer_hash(
     driver: &str,
     addr: &Addr,
@@ -1635,12 +1634,12 @@ impl ManagedDriver for GoLintGateDriver {
 // ---------------------------------------------------------------------------
 // Fix driver: applies go/analysis suggested fixes back into source (codegen).
 //
-// `_lint-analyze`'s `-json` report already carries each diagnostic's `suggested_fixes`
+// `_lint-analyze`'s report carries each diagnostic's `suggested_fixes`
 // (byte-offset text edits). `go_lint_fix` (the user-facing `lint` target)
-// consumes that report plus the package's own `.go` sources, applies the edits,
-// and declares the rewritten sources as `codegen=in_place` outputs — so the
-// engine writes them back over the tracked source files. Purely mechanical: no
-// re-analysis, and it reuses `_lint-analyze`'s cache.
+// consumes that report plus the package's own `.go` sources and applies the
+// edits. It declares the rewritten sources as `codegen=in_place` outputs, so the
+// engine writes them back over the tracked source files. It does no analysis of
+// its own, and reuses `_lint-analyze`'s cache.
 // ---------------------------------------------------------------------------
 
 /// A single suggested-fix text edit: replace bytes `[start, end)` of `file`
@@ -1654,11 +1653,10 @@ struct FixEdit {
     new: String,
 }
 
-/// A report's edits grouped by source-file basename. Only the FIRST suggested
-/// fix of each finding is taken — extra fixes are alternatives, not additional
-/// edits (the go/analysis convention an auto-fixer follows). Findings without a
-/// suggested fix contribute nothing. Uncapped: the caps shorten only the
-/// gate's message (D13).
+/// A report's edits grouped by source-file basename. Only the first suggested
+/// fix of each finding is taken: in go/analysis, extra fixes are alternatives,
+/// not additional edits. Findings without a suggested fix contribute nothing.
+/// Uncapped: the caps shorten only the gate's message.
 ///
 /// Files are keyed by basename because the report's `filename` is
 /// workspace-relative; a package's Go files are flat (one directory), so
@@ -1687,15 +1685,14 @@ fn report_edits(report: &LintReport) -> HashMap<String, Vec<FixEdit>> {
 
 /// Merge the per-variant reports into one edit set per source file.
 ///
-/// Within a single report, overlapping edits are left alone — [`apply_edits`]
-/// resolves those with go/analysis' own earliest-wins rule. *Across* reports the
-/// situation is different: a file every variant compiles produces the same
-/// diagnostic in each, so byte-identical edits are deduped; but two variants
-/// proposing *different* rewrites of the same bytes is a genuine ambiguity with
-/// no basis to prefer either, so it fails rather than silently applying whichever
-/// report happened to be staged first.
+/// Within one report, overlapping edits are kept: [`apply_edits`] resolves those
+/// with go/analysis' own earliest-wins rule. Across reports, a file every variant
+/// compiles produces the same diagnostic in each, so byte-identical edits are
+/// deduped. Two variants that propose different rewrites of the same bytes are
+/// an error. Nothing says which one is right, and the result must not depend on
+/// which report is staged first.
 fn merge_report_edits(reports: &[LintReport]) -> anyhow::Result<HashMap<String, Vec<FixEdit>>> {
-    /// Same span, same replacement — the same diagnostic seen by another variant.
+    /// Same span, same replacement: the same diagnostic seen by another variant.
     fn is_same(a: &FixEdit, b: &FixEdit) -> bool {
         a.start == b.start && a.end == b.end && a.new == b.new
     }
@@ -1711,7 +1708,7 @@ fn merge_report_edits(reports: &[LintReport]) -> anyhow::Result<HashMap<String, 
         for (file, edits) in report_edits(report) {
             let merged = out.entry(file.clone()).or_default();
             // Only edits contributed by *earlier* reports are compared against;
-            // this report's own overlaps stay for `apply_edits` to arbitrate.
+            // this report's own overlaps stay for `apply_edits` to resolve.
             let prior = merged.len();
             for e in edits {
                 // `take(prior)` rather than `merged[..prior]`: same elements,
@@ -1743,10 +1740,10 @@ fn merge_report_edits(reports: &[LintReport]) -> anyhow::Result<HashMap<String, 
 }
 
 /// Apply `edits` to `src`, returning the rewritten bytes, or `None` when nothing
-/// applies. Edits are sorted by start offset; any that fall out of range or
-/// overlap an already-accepted edit are dropped (keeping the earliest — the same
-/// conflict rule go/analysis' own fix applier uses). The accepted, non-
-/// overlapping edits are then spliced in a single left-to-right pass.
+/// applies. Edits are sorted by start offset. One that is out of range or
+/// overlaps an already-accepted edit is dropped, so the earliest wins, as in
+/// go/analysis' own fix applier. The accepted edits are then spliced in a
+/// single left-to-right pass.
 fn apply_edits(src: &[u8], edits: &mut [FixEdit]) -> Option<Vec<u8>> {
     if edits.is_empty() {
         return None;
@@ -1758,7 +1755,7 @@ fn apply_edits(src: &[u8], edits: &mut [FixEdit]) -> Option<Vec<u8>> {
         if e.start > e.end || e.end > src.len() {
             continue;
         }
-        // Overlaps the previously accepted edit → drop (earliest wins).
+        // Overlaps the previously accepted edit: the earliest wins.
         if !accepted.is_empty() && e.start < last_end {
             continue;
         }
@@ -1818,7 +1815,7 @@ struct GoLintFixDef {
     report_builds: Vec<String>,
 }
 
-/// 2: reads report v2, and fixes from the reports the gate keeps (A3).
+/// 2: reads report v2, and fixes from the reports the gate keeps.
 const GO_LINT_FIX_FORMAT_VERSION: u32 = 2;
 
 #[async_trait]
@@ -1844,7 +1841,7 @@ impl ManagedDriver for GoLintFixDriver {
         let (inputs, deps) = report_consumer_inputs(&spec.deps, &pkg)?;
 
         // The rewritten `.go` files are `codegen=in_place` outputs: the engine
-        // writes them back over the tracked source files after a top-level run.
+        // writes them back over the tracked source files.
         let outputs = pkg_outputs(
             pkg.as_str(),
             &spec.out,
@@ -1894,8 +1891,8 @@ impl ManagedDriver for GoLintFixDriver {
         req: ManagedRunRequest<'a, 'io>,
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
-        // One report per analyze unit (the `report` deps); the ones the gate keeps
-        // are merged into a single edit set per file — see `merge_report_edits`.
+        // One report per analyze unit (the `report` deps). The ones the gate keeps
+        // are merged into a single edit set per file.
         let def = req.request.target.def_de::<GoLintFixDef>();
         let selected = read_reports(&def.deps, &def.report_builds, &req, "go_lint_fix")?;
         let mut edits_by_file = merge_report_edits(&selected.reports)?;
@@ -1941,12 +1938,12 @@ pub struct LintParams<'a> {
     pub addr: Addr,
     /// Import path of the package under analysis.
     pub import_path: &'a str,
-    /// Path of the module the package belongs to (cfg `ModulePath`, A9).
+    /// Path of the module the package belongs to (cfg `ModulePath`).
     pub module_path: &'a str,
     /// The module root's workspace-relative directory (`""` at the workspace
     /// root): heph-govet's working directory.
     pub module_dir: &'a str,
-    /// Which unit of the package this target lints (A3).
+    /// Which unit of the package this target lints.
     pub variant: LintVariant,
     pub factors: &'a Factors,
     pub go_version: &'a str,
@@ -1957,7 +1954,7 @@ pub struct LintParams<'a> {
     /// `(import_path, build_lib archive addr)` of every import; the archive is
     /// a dep only of one with no facts target of its own (see `unit_deps`).
     pub transitive_libs: &'a [(String, Addr)],
-    /// `(import_path, facts target addr)` — `facts_*` dep groups; the deps whose
+    /// `(import_path, facts target addr)` → `facts_*` dep groups: the deps whose
     /// types and facts feed the analysis. Subset of `transitive_libs`.
     pub facts_libs: &'a [(String, Addr)],
     /// Compile sources (`.go`) → the default (`""`) dep group.
@@ -1967,10 +1964,10 @@ pub struct LintParams<'a> {
     /// `.golangci.yml` file addr → `config` dep group, passed to heph-govet via
     /// `HEPH_GOVET_GOLANGCI_CONFIG`. `None` → the standard analyzer set.
     pub config_addr: Option<&'a Addr>,
-    /// D15: the toolchain selector and the module's go.mod file addr, when
+    /// The toolchain selector and the module's go.mod file addr, when
     /// the config enables a linter that reads them.
     pub toolchain: Option<(&'a str, Addr)>,
-    /// D18: the files the config names, as fs file addrs.
+    /// The files the config names, as fs file addrs.
     pub named_files: &'a [Addr],
 }
 
@@ -2051,9 +2048,8 @@ pub fn build_lint_spec(p: LintParams) -> TargetSpec {
         addr: p.addr,
         driver: "go.lint".to_string(),
         config,
-        // No labels: `_lint-analyze` is the analyze unit `lint` / `lint-check` consume, not
-        // a target anyone selects. Labels are the selection surface, so it has none
-        // — it is reached only as a dep.
+        // No labels: users do not select `_lint-analyze`. It is built only as a
+        // dep of `lint` and `lint-check`.
         labels: vec![],
         transitive: Default::default(),
         approval: Default::default(),
@@ -2082,7 +2078,7 @@ pub(super) fn unit_deps(
         .filter(|(_, facts)| !is_std_facts_addr(facts))
         .map(|(import_path, _)| import_path.as_str())
         .collect();
-    // Type information only, as a compile reads it (go-early-export I4).
+    // Type information only, as a compile reads it.
     let mut deps: BTreeMap<String, Value> = transitive_libs
         .iter()
         .filter(|(import_path, _)| !own_facts.contains(import_path.as_str()))
@@ -2102,12 +2098,12 @@ pub(super) fn unit_deps(
             std_facts.get_or_insert(lint_addr);
             continue;
         }
-        // `|facts` selects the analyze target's facts output ONLY. Without it the
-        // whole `_lint-analyze` target stages — facts *and* `lint-report.json` — and the
-        // consumer, which takes the single staged path of the group, gets whichever
-        // sorts first: `lint-report.json` (`-` < `.`). unitchecker then gob-decodes
-        // the JSON report as facts ("unexpected EOF"). The gate is explicit the same
-        // way (`|report`).
+        // `|facts` selects only the analyze target's facts output. Without it the
+        // whole `_lint-analyze` target stages, `lint-report.json` included. The
+        // consumer takes the single staged path of the group, and gets the one
+        // that sorts first: `lint-report.json` (`-` < `.`). unitchecker then
+        // gob-decodes the JSON report as facts ("unexpected EOF"). The gate
+        // selects `|report` for the same reason.
         deps.insert(
             import_path_to_facts_group(import_path),
             Value::List(vec![Value::String(format!("{}|facts", lint_addr.format()))]),
@@ -2215,7 +2211,7 @@ pub struct ReportDep {
     pub analyze: Addr,
     /// The build (GOOS/GOARCH/tags variant) it analyzed. A plain unit and the
     /// test unit of the same build share it: under `run.tests` the consumer
-    /// drops a plain report when its build has a test report (A3).
+    /// drops a plain report when its build has a test report.
     pub build: String,
 }
 
@@ -2239,12 +2235,13 @@ fn report_consumer_config(
     ])
 }
 
-/// Build the user-facing `lint` gate spec. Depends on the `report` output of the
-/// analyze target (`_lint-analyze`) and fails the build when it contains findings.
+/// Build the user-facing `lint-check` gate spec. Depends on the `report` output
+/// of the analyze target (`_lint-analyze`) and fails the build when it contains
+/// findings.
 ///
-/// `config_addr` (the module's `.golangci.yml`) is attached as a hash-only dep
-/// so any config change re-keys the gate directly — not just transitively
-/// through `_lint-analyze`'s report.
+/// `config_addr` (the module's `.golangci.yml`) is attached as a hash-only dep,
+/// so any config change re-keys the gate directly, even one that leaves
+/// `_lint-analyze`'s report the same.
 pub fn build_lint_gate_spec(
     addr: Addr,
     reports: &[ReportDep],
@@ -2273,7 +2270,7 @@ pub fn build_lint_gate_spec(
 ///
 /// `src_addrs` are the source file target addresses (the `""` dep group, staged
 /// writable and rewritten); `go_files` are their basenames (the declared
-/// `in_place` outputs). The two are the same files viewed as addr vs. filename.
+/// `in_place` outputs). The two name the same files.
 /// Both are the *union* across variants, so a file only one variant's build
 /// constraints admit is still fixable.
 pub fn build_lint_fix_spec(
@@ -2302,9 +2299,9 @@ pub fn build_lint_fix_spec(
         addr,
         driver: listed::DRIVER_LINT_FIX.to_string(),
         config,
-        // The plain `lint` target is the FIXER, so it owns the plain labels:
-        // `go-lint` (this language's) and `lint` (every language's), plus `fix` for
-        // a fixers-only sweep. Checking without rewriting is `lint-check`.
+        // The plain `lint` target is the fixer, so it owns the plain labels:
+        // `go-lint` (this language's) and `lint` (every language's), plus `fix` to
+        // select only fixers. Checking without rewriting is `lint-check`.
         labels: listed::owned(listed::LINT),
         transitive: Default::default(),
         approval: Default::default(),
@@ -2430,8 +2427,8 @@ mod tests {
         );
     }
 
-    /// heph-govet's stdout is the report it returns — `lint-report.json` — and
-    /// never the log; its stderr reaches the writers under `log_capture`.
+    /// heph-govet's stdout is the report (`lint-report.json`) and never the log.
+    /// Its stderr reaches the writers under `log_capture`.
     #[tokio::test]
     async fn govet_report_is_returned_and_its_stderr_is_the_log() {
         use crate::plugingo::tool_log::test_support::Shared;
@@ -2588,7 +2585,7 @@ mod tests {
         }
     }
 
-    /// D3: the cfg `GoVersion` is the module's language, as cmd/go's vet
+    /// The cfg `GoVersion` is the module's language, as cmd/go's vet
     /// writes it; with no module it is empty, never the toolchain's version.
     #[tokio::test]
     async fn vet_cfg_go_version_follows_module() {
@@ -2682,11 +2679,11 @@ mod tests {
         assert!(m.contains_key(STD_FACTS_GROUP), "std facts group");
     }
 
-    /// A facts dep must select the analyze target's `facts` output group. Staging the
-    /// whole `_lint-analyze` target would also stage `lint-report.json`, which sorts *before*
-    /// `lint.facts` (`-` < `.`), so the consumer — which takes the single staged path
-    /// of the group — would hand the JSON report to unitchecker as gob facts and fail
-    /// with "unexpected EOF".
+    /// A facts dep must select the analyze target's `facts` output group. Without
+    /// that, `lint-report.json` is staged too, and it sorts before `lint.facts`
+    /// (`-` < `.`). The consumer takes the single staged path of the group, so it
+    /// would hand the JSON report to unitchecker as gob facts and fail with
+    /// "unexpected EOF".
     #[test]
     fn facts_deps_select_the_facts_output_group() {
         let factsdep = (
@@ -2727,16 +2724,16 @@ mod tests {
         assert!(out.contains_key("report"));
     }
 
-    /// `_lint-analyze` is the analyze unit `lint`/`lint-check` consume, not something anyone
-    /// selects: no labels at all, so no label sweep can reach it.
+    /// `_lint-analyze` is built only as a dep of `lint` and `lint-check`. It has no
+    /// labels, so no selection by label can reach it.
     #[test]
     fn analyze_unit_has_no_labels() {
         assert!(spec(&[], &[]).labels.is_empty());
     }
 
-    /// `lint` fixes and `lint-check` only reports, and the labels say so: the fixer
-    /// owns the plain `go-lint`/`lint` labels (plus `fix`), the checker owns
-    /// `go-lint-check`/`lint-check`. So `--label lint-check` can never rewrite source.
+    /// The fixer owns the plain `go-lint`/`lint` labels (plus `fix`), and the
+    /// checker owns `go-lint-check`/`lint-check`. So `--label lint-check` can
+    /// never rewrite source.
     #[test]
     fn check_and_fix_labels_separate_checking_from_fixing() {
         let analyze = report_dep("", Default::default());
@@ -2845,10 +2842,10 @@ mod tests {
         serde_json::to_vec(&doc).unwrap()
     }
 
-    /// A18: the failing gate's message ends with the suppressed count of the
-    /// reports it kept and the command that lists them. The plain report its
-    /// test variant replaces (A3) takes its records with it; an unknown reason
-    /// still counts.
+    /// The failing gate's message ends with the suppressed count of the reports
+    /// it kept and the command that lists them. The records of a plain report
+    /// that a test variant replaces are not counted. An unknown reason still
+    /// counts.
     #[test]
     fn gate_message_counts_the_kept_reports_suppressions() {
         let findings = serde_json::json!({"example.com/m": {"errcheck": [
@@ -2897,7 +2894,7 @@ mod tests {
         );
     }
 
-    /// A18: a failing gate with nothing suppressed prints no suppressed line;
+    /// A failing gate with nothing suppressed prints no suppressed line:
     /// its message ends with its last finding.
     #[test]
     fn gate_message_has_no_suppressed_line_for_zero() {
@@ -2977,7 +2974,7 @@ mod tests {
         assert_eq!(merged["nolint"].omitted, 4);
     }
 
-    /// T8 (I6): the gate prints the linter the report names, the name a
+    /// The gate prints the linter the report names, the name a
     /// `//nolint:` takes; nothing infers it from the check's name.
     #[test]
     fn gate_names_the_golangci_linter_from_the_report() {
@@ -3001,7 +2998,7 @@ mod tests {
     }
 
     /// A report v1 (no marker), an unknown version, and a marker with no
-    /// version are refused, naming the heph-govet mismatch (A2/A16).
+    /// version are refused, naming the heph-govet mismatch.
     #[test]
     fn gate_refuses_a_report_it_does_not_read() {
         let v1 = br#"{"example.com/mylib": {"printf": [{"posn": "a.go:1:1", "message": "m"}]}}"#;
@@ -3037,8 +3034,8 @@ mod tests {
         assert!(parse_report(&json).is_err());
     }
 
-    /// Later layers add records under `heph:meta`; a reader ignores keys it does
-    /// not know rather than failing (A16).
+    /// A reader ignores the keys of `heph:meta` it does not know, so heph-govet
+    /// can add records there without a version bump.
     #[test]
     fn gate_ignores_unknown_meta_keys() {
         let mut doc = serde_json::from_slice::<serde_json::Value>(&report_of(
@@ -3052,10 +3049,9 @@ mod tests {
 
     /// `heph:meta.suppressed` is decoded strictly: a block of another shape
     /// (a list, a reason that is not an object, a count that is not a
-    /// number) refuses the report, so the gate errors rather than passing or
-    /// failing on findings it read beside a block it could not. Inside the
-    /// shape, an unknown reason and a record's unknown field still decode
-    /// (A16: a new reason is not a version bump).
+    /// number) refuses the report, so the gate never passes or fails on a report
+    /// it could only read in part. Inside the shape, an unknown reason and a
+    /// record's unknown field still decode: a new reason is not a version bump.
     #[test]
     fn suppressed_block_of_another_shape_refuses_the_report() {
         let findings = serde_json::json!({"m": {"gosec": [finding("gosec", "m/a.go", 1, "x")]}});
@@ -3082,9 +3078,8 @@ mod tests {
         assert_eq!((g.total, g.suppressed), (1, 2));
     }
 
-    /// Every path is workspace-relative, written by heph-govet: the old
-    /// `relativize_report_paths` is gone, and an absolute path is refused in a
-    /// finding's file, its `posn` and a fix's `filename` (A16).
+    /// heph-govet writes every path workspace-relative, so an absolute path is
+    /// refused in a finding's file, its `posn` and a fix's `filename`.
     #[test]
     fn report_with_an_absolute_path_is_refused() {
         let mut abs_file = finding("gosec", "/sandbox/ws/m/a.go", 1, "x");
@@ -3111,8 +3106,8 @@ mod tests {
         assert!(parse_report(&ok).is_ok());
     }
 
-    /// D29: a `..` path leaves the workspace, so it is refused wherever a path
-    /// is, as an absolute one is; a `..` inside a name is not a component.
+    /// A `..` path leaves the workspace, so it is refused in the same places as
+    /// an absolute one. A `..` inside a name is not a path component.
     #[test]
     fn report_with_a_parent_dir_path_is_refused() {
         let at = |file: &str, posn: &str, edit: &str| {
@@ -3137,9 +3132,9 @@ mod tests {
         assert!(parse_report(&at("m/a..b.go", "m/a..b.go:1:1", "m/a..b.go")).is_ok());
     }
 
-    /// T9 (D13): the default caps (50 per linter, 3 of one message) and an
-    /// override, applied over merged reports after the sort, to the message
-    /// only: the count and pass/fail see every finding.
+    /// The caps (by default 50 per linter, 3 of one message) apply to the merged
+    /// reports after the sort, and only to the message: the count and pass/fail
+    /// see every finding.
     #[test]
     fn gate_applies_golangci_issue_caps() {
         // Five of one message (max-same-issues 3 hides 2), spread over two
@@ -3211,7 +3206,7 @@ mod tests {
     }
 
     /// The fixer is uncapped: every finding's fix applies, whatever the caps
-    /// hide from the gate's message (D13).
+    /// hide from the gate's message.
     #[test]
     fn fix_ignores_the_issue_caps() {
         let fixed = |line: u64, start: usize| {
@@ -3231,9 +3226,9 @@ mod tests {
         assert_eq!(merged.get("a.go").map(Vec::len), Some(3));
     }
 
-    /// The A3 cases: `run.tests` true keeps the test unit over the plain one of
-    /// the same build (and the xtest beside it); false keeps only plain; a
-    /// build with no test unit keeps its plain report.
+    /// `run.tests` true keeps the test unit over the plain one of the same build
+    /// (and the xtest beside it). False keeps only plain. A build with no test
+    /// unit keeps its plain report.
     #[test]
     fn gate_keeps_the_variants_golangci_lint_would_lint() {
         let unit = |variant: &str, run_tests: bool, file: &str| {
@@ -3304,7 +3299,7 @@ mod tests {
         assert!(format!("{err:#}").contains("disagree"));
     }
 
-    /// The fixer applies the edits of the reports the gate keeps (A3): the
+    /// The fixer applies the edits of the reports the gate keeps: the
     /// discarded plain unit's fix does not reach the source.
     #[test]
     fn fix_reads_only_the_kept_variants() {
@@ -3343,7 +3338,7 @@ mod tests {
         assert!(report_builds(&deps, vec!["x".into()], "g").is_err());
     }
 
-    // ---- analyze: flags and cfg (A9/A13) ----
+    // ---- analyze: flags and cfg ----
 
     fn lint_def() -> GoLintDef {
         GoLintDef {
@@ -3367,7 +3362,7 @@ mod tests {
         }
     }
 
-    /// D15's staged toolchain, go.mod and scratch dir go as `-heph-*` flags
+    /// The staged toolchain, go.mod and scratch dir go as `-heph-*` flags
     /// before the cfg, and only when staged.
     #[test]
     fn govet_args_pass_the_staged_toolchain() {
@@ -3398,11 +3393,11 @@ mod tests {
         );
     }
 
-    /// D15: the toolchain moves the def hash only when staged, and a parse
+    /// The toolchain moves the def hash only when staged, and a parse
     /// stages it as a hashed tool input, with go.mod and the named files as
-    /// hashed deps (D18).
+    /// hashed deps.
     #[tokio::test]
-    async fn the_d15_toolchain_and_d18_files_are_hashed_inputs_only_when_staged() {
+    async fn the_toolchain_and_named_files_are_hashed_inputs_only_when_staged() {
         let base = hash_of(&lint_def());
         let staging = |gotool: &str| {
             hash_of(&GoLintDef {
@@ -3607,10 +3602,10 @@ mod tests {
         );
     }
 
-    /// Every unit passes the module root as `-heph-module-dir`, a config that
-    /// stages no toolchain included (a goheader-only one): heph-govet's
-    /// working directory never depends on D15's trigger list. A module at the
-    /// workspace root is the sandbox root itself.
+    /// Every unit passes the module root as `-heph-module-dir`, even when the
+    /// config stages no toolchain (a goheader-only one). heph-govet's working
+    /// directory never depends on which linters the config enables. A module at
+    /// the workspace root is the sandbox root itself.
     #[tokio::test]
     async fn govet_args_pass_the_module_dir_without_a_staged_toolchain() {
         let spec = |module_dir: &str| {
@@ -3666,7 +3661,7 @@ mod tests {
     }
 
     /// The cfg carries `ModulePath`, so musttag, gci and gomoddirectives read
-    /// the module from the def instead of asking `go` (A9).
+    /// the module from the def instead of asking `go`.
     #[test]
     fn unitchecker_cfg_carries_the_module_path() {
         let cfg = UnitcheckerConfig {
@@ -3694,8 +3689,7 @@ mod tests {
         def_hash("go_lint", &addr("_lint-analyze"), def)
     }
 
-    /// The module path, CGO_ENABLED and the variant change findings, so each
-    /// moves the def hash; GOOS/GOARCH and GOEXPERIMENT already did (A9).
+    /// Each field that can change findings moves the def hash.
     #[test]
     fn lint_def_hash_moves_with_what_changes_findings() {
         let base = hash_of(&lint_def());
@@ -3779,8 +3773,8 @@ mod tests {
     }
 
     /// The gate's and the fixer's def hashes move with their `report_builds`
-    /// (the same reports paired with other builds count differently, A3) and
-    /// with their format version (a new report format must not reuse a cached
+    /// (the same reports paired with other builds count differently) and with
+    /// their format version (a new report format must not reuse a cached
     /// result).
     #[tokio::test]
     async fn gate_and_fix_def_hashes_move_with_report_builds_and_format_version() {
@@ -3909,7 +3903,7 @@ mod tests {
             deps_map(&gate).contains_key("config"),
             "gate must depend on the golangci config so a config change re-keys it"
         );
-        // Without a config addr, no config dep (keeps the no-config path clean).
+        // Without a config addr, no config dep.
         let gate_none =
             build_lint_gate_spec(addr("lint-check"), std::slice::from_ref(&analyze), None);
         assert!(!deps_map(&gate_none).contains_key("config"));
@@ -3974,7 +3968,7 @@ mod tests {
         assert_eq!(a[0].new, "b");
     }
 
-    /// D26: golangci-lint keeps one finding per file from a formatter linter,
+    /// golangci-lint keeps one finding per file from a formatter linter,
     /// except under `--fix`. heph-govet marks the rest `fix_only`: the gate
     /// neither counts nor shows them, the fixer applies them.
     #[test]
@@ -4033,11 +4027,11 @@ mod tests {
         assert_eq!(a[0].new, "A");
     }
 
-    /// Every variant's `_lint-analyze` sits in the *same package* and names its
-    /// output `lint-report.json`. Staged into one root they would all claim the
-    /// same sandbox path and `detect_output_collisions` would reject the target
-    /// ("lint-report.json is produced by two different targets"), so each report
-    /// input must carry its own `unpack_root`.
+    /// Every variant's `_lint-analyze` is in the same package and names its
+    /// output `lint-report.json`, so each report input must carry its own
+    /// `unpack_root`. In one root they would all have the same sandbox path, and
+    /// `detect_output_collisions` would reject the target ("lint-report.json is
+    /// produced by two different targets").
     #[tokio::test]
     async fn per_variant_reports_get_distinct_unpack_roots() {
         let analyze: Vec<ReportDep> = ["host", "win"]
@@ -4100,8 +4094,8 @@ mod tests {
             );
         }
 
-        // The fixer's sources stay at the workspace root — they are its
-        // `codegen = in_place` outputs and must land where the tree expects them.
+        // The fixer's sources stay at the workspace root: they are its
+        // `codegen = in_place` outputs and must keep their paths in the tree.
         assert!(
             fix.target_def
                 .inputs
@@ -4131,7 +4125,7 @@ mod tests {
         );
     }
 
-    // D15: gomoddirectives and gomodguard report a go.mod finding from every
+    // gomoddirectives and gomodguard report a go.mod finding from every
     // unit they run on (the test and xtest units here, in two build variants);
     // golangci-lint lists it once, and so does the gate.
     #[test]
@@ -4194,9 +4188,9 @@ mod tests {
         assert_eq!(merged.get("a.go").unwrap().len(), 2);
     }
 
-    // Two variants proposing different rewrites of the same bytes is a real
-    // ambiguity — nothing here can pick a winner, so it must fail rather than
-    // apply whichever report was staged first.
+    // When two variants propose different rewrites of the same bytes, nothing says
+    // which one is right. The merge must fail, not apply the report that was
+    // staged first.
     #[test]
     fn merge_fails_when_variants_disagree_on_a_rewrite() {
         let err = merge_report_edits(&[one_fix_report(0, 5, "A"), one_fix_report(3, 8, "B")])
@@ -4208,8 +4202,8 @@ mod tests {
         );
     }
 
-    // Same span, different replacement — the overlap test alone misses this for
-    // zero-length insertions, so it is checked explicitly.
+    // Same span, different replacement. The overlap test alone misses this for
+    // zero-length insertions.
     #[test]
     fn merge_fails_on_conflicting_insertions_at_one_offset() {
         let err = merge_report_edits(&[one_fix_report(3, 3, "A"), one_fix_report(3, 3, "B")])
@@ -4217,9 +4211,9 @@ mod tests {
         assert!(format!("{err:#}").contains("disagree"));
     }
 
-    // Within ONE report, overlapping edits stay go/analysis' problem:
-    // `apply_edits` drops the later one (earliest wins). Merging must not turn
-    // that long-standing behavior into a hard failure.
+    // Within one report, overlapping edits follow the rule of go/analysis:
+    // `apply_edits` drops the later one (earliest wins). Merging must not fail
+    // on them.
     #[test]
     fn merge_leaves_intra_report_overlaps_to_apply_edits() {
         let with_fix = |line: u64, start: usize, end: usize, new: &str| {
@@ -4351,7 +4345,7 @@ mod tests {
         }
     }
 
-    // The crux of the feature: parse() must mark the rewritten sources as
+    // parse() must mark the rewritten sources as
     // `codegen=in_place` (pkg-prefixed) so the engine writes them back over the
     // tracked source files.
     #[tokio::test]

@@ -1,38 +1,37 @@
 //! The C compiler a **race** build needs, and only where it needs one.
 //!
-//! Go's race detector ships as a prebuilt TSan runtime that has to be reachable
-//! from Go code. On darwin that link is pure Go — `runtime/race/race_darwin_*.go`
-//! carries the syso-derived symbol information — so a darwin race build stays as
-//! hermetic as an ordinary one and never comes near this module. Everywhere else
+//! Go's race detector ships as a prebuilt TSan runtime that Go code must be able
+//! to reach. On darwin that link is pure Go: `runtime/race/race_darwin_*.go`
+//! carries the symbol information of the syso. So a darwin race build is as
+//! hermetic as an ordinary one and does not use this module. Everywhere else
 //! `runtime/race` is a **cgo** package, so building the standard library with
-//! `-race` means compiling C, which means a C compiler.
+//! `-race` compiles C and needs a C compiler.
 //!
 //! Only [`crate::plugingo::target_std::install_spec`] uses it: `go install -race
 //! std` is the single step that compiles C. The per-package compiles are pure Go
-//! either way, and the link resolves the TSan runtime internally — both were
-//! verified to succeed with an empty `PATH` and no compiler in sight.
+//! either way, and the link resolves the TSan runtime internally. Both succeed
+//! with an empty `PATH` and no C compiler.
 //!
 //! See [`crate::plugingo::factors::cgo_required`] for the platform rule.
 
 use hcore::htvalue::Value;
 use std::collections::HashMap;
 
-/// Tool group the C compiler is staged under (D12): `$TOOL_CC`.
+/// Tool group the C compiler is staged under: `$TOOL_CC`.
 pub const CC_TOOL_GROUP: &str = "cc";
 
 /// Default for the `cctool` provider option: the host's C compiler, exposed as a
-/// target by the hostbin provider. Mirrors how `gotool = "//@heph/bin:go"`
-/// reaches the host toolchain — an explicit, addressable dependency rather than
-/// an ambient one, so pointing `cctool` at a hermetic compiler instead is a
-/// one-line config change.
+/// target by the hostbin provider. `gotool = "//@heph/bin:go"` reaches the host
+/// toolchain in the same way. The dependency is explicit and has an address, so
+/// a workspace can point `cctool` at a hermetic compiler with one config line.
 pub fn default_addr() -> String {
     "//@heph/bin:cc".to_string()
 }
 
 /// `(group, value)` tool entry staging the `cctool` target for a race build
-/// that needs cgo, as a read-only tool staged per file like the Go toolchain
-/// (D12). `None` when this build does not — an ordinary build, or a race build
-/// on darwin — so no `cctool` target is ever resolved for them.
+/// that needs cgo, as a read-only tool staged per file like the Go toolchain.
+/// `None` when this build does not need cgo (an ordinary build, or a race build
+/// on darwin), so that no `cctool` target is resolved for it.
 pub fn cc_tool(cctool_addr: &str, goos: &str, race: bool) -> Option<(String, Value)> {
     if !crate::plugingo::factors::cgo_required(goos, race) {
         return None;
@@ -46,15 +45,16 @@ pub fn cc_tool(cctool_addr: &str, goos: &str, race: bool) -> Option<(String, Val
 /// Shell lines pointing `go` at the staged compiler, for a script that already
 /// carries the [`cc_tool`] group. Empty when this build needs no compiler.
 ///
-/// `$CC` is the `cc` on `PATH`, like the toolchain's `go`: the exec driver puts
+/// `$CC` is the `cc` on `PATH`, like the toolchain's `go`. The exec driver puts
 /// every file the `cctool` target stages on the target's `PATH` by name, ahead
-/// of anything else, so no pick is needed when it stages more than the
-/// compiler. `command -v` resolves it to an absolute path, which `go` needs
-/// since it re-invokes `CC` from various working directories. A race build
-/// passes the host `PATH` through ([`cc_runtime_pass_env`]), so a `cctool`
-/// staging no file named `cc` would let a host `cc` answer: the prelude fails
-/// unless the resolved `cc` is one of `$TOOL_CC`'s files, as
-/// [`go_run_prelude`] does for `go`.
+/// of anything else, so the target may stage more than the compiler.
+/// `command -v` resolves `cc` to an absolute path, which `go` needs because it
+/// runs `CC` from several working directories.
+///
+/// A race build passes the host `PATH` through ([`cc_runtime_pass_env`]), so
+/// with a `cctool` that stages no file named `cc`, a host `cc` would be found.
+/// The prelude therefore fails unless the resolved `cc` is one of `$TOOL_CC`'s
+/// files, as [`go_run_prelude`] does for `go`.
 ///
 /// [`go_run_prelude`]: crate::plugingo::addr_util::go_run_prelude
 pub fn cc_prelude(goos: &str, race: bool) -> Vec<String> {
@@ -70,11 +70,11 @@ pub fn cc_prelude(goos: &str, race: bool) -> Vec<String> {
 
 /// Env names a cgo-enabled race build must see at run time, unhashed.
 ///
-/// `PATH` is unavoidable: the C compiler finds its own subprograms (`as`, `ld`,
+/// `PATH` is needed: the C compiler finds its own subprograms (`as`, `ld`,
 /// `cc1`) through it, and with an empty `PATH` cgo fails with
-/// `cannot execute 'as'`. Runtime rather than hashed, matching how the plugin
-/// already treats a non-hermetic toolchain's `PATH`. Empty when no compiler is
-/// needed, so a hermetic build stays PATH-independent.
+/// `cannot execute 'as'`. It is a runtime value and not hashed, as the plugin
+/// does for the `PATH` of a non-hermetic toolchain. Empty when no compiler is
+/// needed, so a hermetic build does not depend on `PATH`.
 pub fn cc_runtime_pass_env(goos: &str, race: bool) -> Vec<String> {
     if crate::plugingo::factors::cgo_required(goos, race) {
         vec!["PATH".to_string()]
@@ -124,8 +124,8 @@ mod tests {
 
     #[test]
     fn no_cc_for_a_darwin_race_build() {
-        // darwin's runtime/race is pure Go + a syso, so a race build there must
-        // stay hermetic — no compiler dep, no PATH passthrough.
+        // darwin's runtime/race is pure Go and a syso, so a race build there must
+        // stay hermetic: no compiler dep, no PATH passthrough.
         assert!(cc_tool("//@heph/bin:cc", "darwin", true).is_none());
         assert!(cc_prelude("darwin", true).is_empty());
         assert!(cc_runtime_pass_env("darwin", true).is_empty());
@@ -186,7 +186,7 @@ mod tests {
     }
 
     /// A `cctool` whose compiler file is not named `cc` (here `clang`) stages
-    /// no `cc`, so `PATH` falls through to a host `cc` later on it. The prelude
+    /// no `cc`, so the lookup finds a host `cc` later on `PATH`. The prelude
     /// refuses that `cc` rather than building with the host's compiler, and
     /// says what the target must output.
     #[test]

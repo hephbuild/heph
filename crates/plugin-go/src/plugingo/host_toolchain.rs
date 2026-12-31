@@ -1,15 +1,15 @@
-//! `go.host_toolchain`: `gotool = "host"` as a target (D5).
+//! `go.host_toolchain`: `gotool = "host"` as a target.
 //!
 //! `//@heph/go/toolchain/host:go` probes `go env GOROOT GOVERSION` in the probe
-//! environment, through the plugin's runner (I8), and writes `bin/go`: a
+//! environment, through the plugin's runner, and writes `bin/go`. That is a
 //! launcher that `exec`s `<GOROOT>/bin/go` and records the probed GOVERSION on
-//! one `# heph-goversion:` line (D36). Its bytes name the host Go, so a moved or
-//! upgraded host Go re-keys every consumer (I5, D14).
+//! one `# heph-goversion:` line. Its bytes name the host Go, so a moved or
+//! upgraded host Go re-keys every consumer.
 //!
-//! Cached if and only if `parse` resolved a runner input (D26, D31): under a
-//! runner the runner's fingerprint stands for its Go; with none the target is
-//! never cached and runs once per request. The def hash is a format version and
-//! the host platform, never the runner address.
+//! Cached if and only if `parse` resolved a runner input. Under a runner, the
+//! runner's fingerprint stands for its Go. With no runner, nothing in the key
+//! does, so the target is never cached and runs once per request. The def hash is
+//! a format version and the host platform, never the runner address.
 
 use crate::plugingo::toolchain::{self, HostRegime, ProbedGo, ToolchainEventReason};
 use anyhow::Context;
@@ -40,7 +40,7 @@ const HOST_TOOLCHAIN_FORMAT_VERSION: u32 = 1;
 const LAUNCHER: &str = "bin/go";
 
 /// The spec of `//@heph/go/toolchain/host:go` on this machine. No `runner`:
-/// the provider gives it the plugin's, as every Go target (I8).
+/// the provider gives it the plugin's, as it does every Go target.
 pub fn build_spec(addr: Addr, host_goos: &str, host_goarch: &str) -> TargetSpec {
     TargetSpec {
         addr,
@@ -90,7 +90,7 @@ struct HostToolchainSpec {
 struct HostToolchainDef {
     goos: String,
     goarch: String,
-    /// Off the hash (D31).
+    /// Not in the def hash: a runner's address must not key its consumers.
     runner: Option<TargetAddr>,
 }
 
@@ -117,7 +117,7 @@ impl GoHostToolchainDriver {
         }
     }
 
-    /// The plugin's `runner:` option (D31).
+    /// The plugin's `runner:` option, for a target that names no runner.
     #[must_use]
     pub fn with_default_runner(mut self, runner: Option<String>) -> Self {
         self.default_runner = runner;
@@ -197,7 +197,7 @@ impl ManagedDriver for GoHostToolchainDriver {
             self.default_runner.as_deref(),
             &pkg,
         )?;
-        // D31: decided from the runner input this parse resolved.
+        // Only a runner's fingerprint tells the key which Go this is.
         let cache = if runner_input.is_some() {
             CacheConfig::on(true)
         } else {
@@ -256,8 +256,8 @@ impl ManagedDriver for GoHostToolchainDriver {
             .runner
             .as_ref()
             .map_or_else(|| "local".to_string(), |r| r.r#ref.format());
-        // With no runner, heph's own PATH; under one, a bare `go` the runner's
-        // PATH resolves (I8).
+        // With no runner, `go` comes from heph's own PATH. Under one, a bare `go`
+        // is resolved on the runner's PATH.
         let go = match &def.runner {
             None => self.find_host_go().await?,
             Some(_) => PathBuf::from("go"),
@@ -430,9 +430,9 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ran version\n");
     }
 
-    /// D31: cached iff a runner input was resolved; `local` is no runner; the
-    /// runner's address is in no def hash; the plugin's runner is the default;
-    /// both new drivers are runner-aware.
+    /// The target is cached only if `parse` resolved a runner input, and `local`
+    /// is no runner. The runner's address is in no def hash. The plugin's runner
+    /// is the default of this driver and of the toolchain probe.
     #[tokio::test]
     async fn cache_follows_the_resolved_runner() {
         let plain = GoHostToolchainDriver::new();
@@ -446,7 +446,10 @@ mod tests {
         assert!(local.inputs.is_empty());
 
         let a = parse(&defaulted, spec(None)).await;
-        assert!(a.cache.enabled && a.cache.remote_enabled, "D26");
+        assert!(
+            a.cache.enabled && a.cache.remote_enabled,
+            "a runner: cached, remotely too"
+        );
         let b = parse(&plain, spec(Some("//tools/b:runner"))).await;
         assert!(b.cache.enabled);
         assert_eq!(a.hash, b.hash, "the runner address is in no def hash");
@@ -524,8 +527,8 @@ mod tests {
         }
     }
 
-    /// I8: under a runner the launcher names the runner's Go, and heph's own
-    /// PATH is never consulted.
+    /// Under a runner the launcher names the runner's Go, and heph's own PATH is
+    /// never consulted.
     #[tokio::test]
     async fn probes_through_the_runner() {
         const REQ: &str = "req-host-toolchain-runner";

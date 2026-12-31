@@ -1,24 +1,24 @@
 //! Go build *variants*: named bundles of toolchain factors declared via
 //! `provider_state(provider="go", variants={...})`.
 //!
-//! # Scoping — module, not repo
+//! # Scoping: the module, not the repo
 //!
 //! Variants belong to a Go **module** (the `go.mod` directory). The *universe* of
 //! a module is every variant declared anywhere in that module's package subtree.
 //! Two resolution modes:
 //!
 //! - **Binary / entry targets** (`@v=NAME`, no `vp`): resolve by **ancestry**,
-//!   walking the target package up to (and including) its module root — the
+//!   walking the target package up to (and including) its module root. The
 //!   closest declaration wins. Repo-level declarations *above* the module root do
 //!   not apply. See [`resolve_ancestry`].
 //! - **Library / dependency targets** (`@v=NAME,vp=PKG`): resolve `(name, vp)`
 //!   against the module **universe**. `vp` pins the declaring package, so the same
 //!   name declared at different levels stays unambiguous. See [`resolve_in_universe`].
 //!
-//! A binary threads the `{name, vp}` it resolved (`vp` = the winning declaring
-//! package) onto every dependency address, so libs re-resolve to the *same*
-//! factors no matter which subtree they live in — the universe is module-wide, so
-//! a variant declared at a sibling package is still found.
+//! A binary puts the `{name, vp}` it resolved (`vp` = the winning declaring
+//! package) on every dependency address, so libs re-resolve to the *same*
+//! factors whatever subtree they live in. The universe is module-wide, so a
+//! variant declared at a sibling package is still found.
 //!
 //! # Inheritance
 //!
@@ -169,7 +169,7 @@ fn resolve_in_map(
         None => Factors::default(),
     };
 
-    // Declared fields overlay the (possibly inherited) base — list fields replace.
+    // Declared fields overlay the (possibly inherited) base. List fields replace.
     if let Some(v) = &def.goos {
         f.goos = v.clone();
     }
@@ -213,7 +213,7 @@ fn variant_in_state(state: &State, name: &str) -> anyhow::Result<Option<Factors>
     Ok(Some(resolve_in_map(name, &raw, &mut Vec::new())?))
 }
 
-/// Every variant name declared across `states` (deduped, sorted) — for `list`
+/// Every variant name declared across `states` (deduped, sorted), for `list`
 /// enumeration and "available: [...]" errors.
 pub fn defined_variant_names(states: &[State]) -> Vec<String> {
     let mut names = std::collections::BTreeSet::new();
@@ -293,11 +293,11 @@ fn deepest_declaring<'s, R: std::borrow::Borrow<BTreeMap<String, RawVariant>>>(
     Ok(best)
 }
 
-/// The full module **universe** as `(VariantRef, Factors)` pairs — every variant
+/// The full module **universe** as `(VariantRef, Factors)` pairs: every variant
 /// declared anywhere in the module, keyed by `(name, declaring-pkg)`. `states`
 /// are all provider states in the module subtree ([`ProviderExecutor::states_under`]).
 /// A variant that fails to resolve (bad inheritance, missing goos) is a hard
-/// error — a broken declaration must surface, not be silently dropped.
+/// error, so that a broken declaration is not silently dropped.
 pub fn build_universe(states: &[State]) -> anyhow::Result<Vec<(VariantRef, Factors)>> {
     let mut out = Vec::new();
     for s in states {
@@ -314,7 +314,7 @@ pub fn build_universe(states: &[State]) -> anyhow::Result<Vec<(VariantRef, Facto
     Ok(out)
 }
 
-/// The `VariantRef`s of a module **universe** — every `(name, declaring-pkg)`
+/// The `VariantRef`s of a module **universe**: every `(name, declaring-pkg)`
 /// declared across `states` (a module subtree, from `states_under`). For `list`
 /// of library targets, so a variant declared at a sibling package is enumerated.
 pub fn universe_variants(states: &[State]) -> anyhow::Result<Vec<VariantRef>> {
@@ -370,15 +370,15 @@ pub fn resolve_in_universe(
 ///   what `vp` itself declares (its state in `req_states`, else fetched via
 ///   `executor.states_at(vp)`). Nothing else in the module is read.
 /// - **binary / entry** address (`v` only): closest-ancestor lookup, module-bounded.
-/// - no `v`: hard error — there is no implicit default variant.
+/// - no `v`: hard error, because there is no implicit default variant.
 ///
 /// `module_root` is the target's `go.mod` package (workspace-relative).
 /// `vp_same_module` says whether the addr's `vp` (if any) names a package in the
-/// target's *own* go module — a real nearest-`go.mod` check the caller performs
-/// (a plain path-prefix test is insufficient: a `vp` can prefix-match while
-/// living inside a *nested* submodule). Only an in-module `vp` is honored; a
-/// foreign one (a cross-module dependency's pin) is ignored so its module's
-/// variant declaration can't leak in.
+/// target's *own* go module. The caller finds out from the nearest `go.mod`: a
+/// path-prefix test is not enough, because a `vp` can match the prefix and still
+/// be inside a *nested* submodule. Only an in-module `vp` is honored. A foreign
+/// one (the pin of a cross-module dependency) is ignored, so that the variant
+/// declaration of its module does not apply here.
 pub async fn resolve(
     addr: &Addr,
     req_states: &[State],
@@ -409,25 +409,26 @@ pub async fn resolve(
         f.race = race;
         // Resolve the effective buildmode once, here, rather than at each of the
         // places that consume it: a linux race build cannot be PIE (see
-        // `BuildMode::for_race`). Doing it at resolution keeps the compile's
-        // `-shared` and the link's `-buildmode=` deriving from one value, so they
-        // cannot drift apart — and it means the override is visible in the def
-        // hash, so a race archive is never confused with a `pie` one.
+        // `BuildMode::for_race`). The compile's `-shared` and the link's
+        // `-buildmode=` then come from one value and cannot differ. The override
+        // is also in the def hash, so a race archive is never confused with a
+        // `pie` one.
         f.buildmode = f.buildmode.for_race(&f.goos, race);
         (f, v.with_race(race))
     };
 
     match addr.args.get("vp") {
         // Only honor `vp` when it lies within the target's OWN go module. The
-        // variant universe is bounded to the module: a `vp` threaded from a
-        // consumer in a *different* module (a cross-module dependency) must not
-        // drag that foreign module's variant declaration in. Re-resolve the name
-        // by ancestry within this module instead — the dep provides its own
-        // same-named variant, or it is genuinely undeclared here.
+        // variant universe is bounded to the module: a `vp` set by a consumer in
+        // a *different* module (a cross-module dependency) must not bring in the
+        // variant declaration of that module. Resolve the name by ancestry within
+        // this module instead: the dep declares its own variant of that name, or
+        // the name is undeclared here.
         Some(vp) if vp_same_module => {
             let vref = VariantRef::new(name.clone(), vp.clone());
-            // Fast path: a `vp` already in the target's ancestry (`req_states` —
-            // common for a module-root-declared variant) needs no fetch.
+            // Fast path: a `vp` already in the target's ancestry (`req_states`)
+            // needs no fetch. This is common for a variant declared at the module
+            // root.
             if let Some(f) = req_states
                 .iter()
                 .filter(|s| s.package.as_str() == vp)
@@ -439,8 +440,8 @@ pub async fn resolve(
             // Otherwise fetch `vp`'s own declaration: a sibling of the target, or
             // any user package for std, is outside `req_states`. `states_at`,
             // not `states_under`: every Go target depends on std, so a subtree
-            // walk here evaluated each BUILD file below `vp` on every run, and
-            // failed on a broken one.
+            // walk here would evaluate each BUILD file below `vp` on every run,
+            // and fail on a broken one.
             let vp_states = executor
                 .states_at(&PkgBuf::from(vp.as_str()))
                 .await
@@ -570,8 +571,8 @@ mod tests {
         assert_eq!(f.buildmode, BuildMode::Pie);
     }
 
-    // An unrecognized buildmode silently falling back to the default would change
-    // the linkage of the shipped binary without saying so.
+    // If an unrecognized buildmode fell back to the default, the linkage of the
+    // shipped binary would change without a message.
     #[test]
     fn buildmode_unknown_value_errors() {
         let st = go_state(
@@ -669,9 +670,9 @@ mod tests {
 
     #[test]
     fn resolve_ancestry_picks_closest_within_module() {
-        // Repo root declares release=linux; the module root `app` overrides it
-        // darwin. A binary in `app` must get the module's, and the repo-root one
-        // (above the module) must be ignored.
+        // The repo root declares `release` as linux, and the module root `app`
+        // declares it as darwin. A binary in `app` must get the module's. The
+        // repo-root one (above the module) must be ignored.
         let states = vec![
             go_state("", &[("release", linux_amd64())]),
             go_state(
@@ -815,7 +816,7 @@ mod tests {
 
     #[test]
     fn universe_disambiguates_same_name_by_vp() {
-        // `release` at two packages with different factors — the universe keeps
+        // `release` at two packages with different factors: the universe keeps
         // both, keyed by declaring package.
         let module_states = vec![
             go_state("app", &[("release", linux_amd64())]),
@@ -944,8 +945,8 @@ mod tests {
         }
     }
 
-    // The load-bearing case: `release` is declared ONLY at sibling `//app/cmd`.
-    // A library `//app/lib`'s dep addr is pinned `vp=app/cmd`. Its own ancestry
+    // `release` is declared ONLY at the sibling `//app/cmd`, and the dep addr of
+    // the library `//app/lib` is pinned `vp=app/cmd`. The library's own ancestry
     // (module root `app`) does NOT contain it, so resolution must fetch the
     // sibling's own declaration. `UniverseExec` answers `states_under` only, so
     // this also covers an executor on `states_at`'s default.
@@ -953,7 +954,7 @@ mod tests {
     async fn resolve_library_finds_sibling_variant_via_universe() {
         let lib_ancestry: Vec<State> = vec![]; // //app/lib sees no variant of its own
         let exec = UniverseExec {
-            // `states_under(vp)` — vp is the sibling `app/cmd`.
+            // `states_under(vp)`, where `vp` is the sibling `app/cmd`.
             under: HashMap::from([(
                 "app/cmd".to_string(),
                 vec![go_state("app/cmd", &[("release", linux_amd64())])],
@@ -980,8 +981,8 @@ mod tests {
     #[tokio::test]
     async fn foreign_vp_outside_module_resolves_by_ancestry() {
         let ancestry = vec![go_state("dev/app", &[("release", linux_amd64())])];
-        // Empty universe: if resolution wrongly consulted `states_under(mgmt/go)`
-        // it would find nothing and fail, proving the ancestry path is taken.
+        // Empty universe: a resolution that wrongly consulted
+        // `states_under(mgmt/go)` would find nothing and fail.
         let exec = UniverseExec {
             under: HashMap::new(),
         };
@@ -1016,13 +1017,12 @@ mod tests {
         }
     }
 
-    /// The integration point for the linux race rule: a variant that explicitly
-    /// declares `buildmode = "pie"` still resolves to `exe` under race, because
-    /// `go tool link` would otherwise emit a binary that dies at startup with
-    /// "ThreadSanitizer failed to allocate".
+    /// On linux, a variant that explicitly declares `buildmode = "pie"` still
+    /// resolves to `exe` under race. Otherwise `go tool link` would emit a binary
+    /// that dies at startup with "ThreadSanitizer failed to allocate".
     ///
-    /// Resolving it here (rather than at each consumer) is what keeps the
-    /// compile's `-shared` and the link's `-buildmode=` deriving from one value.
+    /// It is resolved here, not at each consumer, so that the compile's `-shared`
+    /// and the link's `-buildmode=` come from one value.
     #[tokio::test]
     async fn linux_race_resolves_pie_down_to_exe() {
         let pie_linux = variant_val(&[
@@ -1046,8 +1046,8 @@ mod tests {
         assert!(vref.race, "the race flag threads onto dependency addrs");
     }
 
-    /// darwin supports pie+race, so the same declaration is honoured there —
-    /// the override is scoped to where Go actually forbids the combination.
+    /// darwin supports pie+race, so the same declaration is honoured there. The
+    /// override applies only where Go forbids the combination.
     #[tokio::test]
     async fn darwin_race_keeps_a_declared_pie() {
         let pie_darwin = variant_val(&[
@@ -1069,8 +1069,7 @@ mod tests {
         assert!(f.buildmode.needs_shared());
     }
 
-    /// An ordinary (non-race) build is untouched by any of this: the declared
-    /// buildmode survives on linux too.
+    /// An ordinary (non-race) build keeps the declared buildmode on linux too.
     #[tokio::test]
     async fn non_race_linux_keeps_a_declared_pie() {
         let pie_linux = variant_val(&[

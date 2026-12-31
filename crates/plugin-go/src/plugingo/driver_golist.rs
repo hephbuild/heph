@@ -23,10 +23,9 @@ use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-/// The `-json=` field selection every `go list` in this plugin asks for. Named
-/// rather than inlined so the shape stays in one place: the field set is part of
-/// what a shared `GOCACHE` entry is keyed by, so two call sites that drifted
-/// apart would quietly stop sharing cache entries.
+/// The `-json=` field selection every `go list` in this plugin asks for. The
+/// field set is part of the key of a shared `GOCACHE` entry. Two call sites with
+/// different sets would not share entries, so there is one constant.
 const GOLIST_JSON_FIELDS: &str = "-json=Dir,ImportPath,Name,GoFiles,SFiles,HFiles,TestGoFiles,XTestGoFiles,EmbedPatterns,EmbedFiles,TestEmbedPatterns,TestEmbedFiles,XTestEmbedPatterns,XTestEmbedFiles,Imports,TestImports,XTestImports,Standard,Module,Match,Incomplete,Error";
 
 pub struct GoGolistDriver {
@@ -57,7 +56,7 @@ struct GoGolistSpec {
     /// toolchain target is staged as the tool `go`.
     #[spec(required)]
     go_version: String,
-    /// A launcher toolchain's probe record, `${runtime_read://<probe>}` (D27).
+    /// A launcher toolchain's probe record, `${runtime_read://<probe>}`.
     /// Absent for the pinned SDK, which is a tree.
     #[spec(ty = ParamType::String)]
     toolchain_probe: Option<Deferred<String>>,
@@ -65,7 +64,7 @@ struct GoGolistSpec {
     /// which module's shared `GOCACHE` the listing runs against. Empty for the
     /// root module and for stdlib.
     go_module: String,
-    /// The variant this listing belongs to, from `Factors::variant_id` — the
+    /// The variant this listing belongs to, from `Factors::variant_id`. It is the
     /// other half of the cache's `(module, variant)` identity. Carried whole so
     /// this driver cannot key on a different subset of the factors than
     /// `go_compile` does.
@@ -78,7 +77,7 @@ struct GoGolistSpec {
     /// (`//go:build race`) and the import graph, so the listing must be done in
     /// the same mode the archives will be compiled in.
     race: bool,
-    /// Pass `-test` to `go list` — needed only when the package has `_test.go`
+    /// Pass `-test` to `go list`. Needed only when the package has `_test.go`
     /// files whose imports and embed patterns must be resolved. See
     /// [`crate::plugingo::target_golist`] for who sets it.
     with_test: bool,
@@ -97,9 +96,9 @@ struct GoGolistSpec {
     out: HashMap<String, Vec<String>>,
     /// Exec runner this tool runs under: a target address producing a
     /// `runner.json`, so the tool runs inside a described environment (a devenv
-    /// shell, a container) instead of on the bare host. Absent, or the literal
-    /// `"local"`, spawns here as before. A hashed dependency, so changing the
-    /// environment re-keys this target.
+    /// shell, a container) instead of directly on the host. Absent, or the
+    /// literal `"local"`, spawns on the host. A hashed dependency, so changing
+    /// the environment re-keys this target.
     runner: String,
     /// What the target reserves from the resource pools while it runs, e.g.
     /// `{"cpu": 2}`. Defaults to 1 cpu. Never hashed.
@@ -145,7 +144,7 @@ struct GoGolistDef {
     goarch: String,
     go_version: String,
     /// See [`GoGolistSpec::toolchain_probe`]. Only whether it is set reaches
-    /// the hash (D35).
+    /// the hash.
     toolchain_probe: Option<Deferred<String>>,
     build_tags: Vec<String>,
     goexperiment: Vec<String>,
@@ -153,50 +152,48 @@ struct GoGolistDef {
     race: bool,
     with_test: bool,
     /// For thirdparty packages: the `download` target whose filtered outputs
-    /// will be staged into consumers' sandboxes. Threaded through so
-    /// `resolve_package_addrs` emits download-filter refs instead of pluginfs
-    /// file refs for per-file addresses.
+    /// will be staged into consumers' sandboxes. With it, `resolve_package_addrs`
+    /// emits download-filter refs instead of pluginfs file refs for per-file
+    /// addresses.
     thirdparty_download_addr: Option<String>,
     /// See [`GoGolistSpec::firstparty`].
     firstparty: bool,
-    /// Exec runner for this target's tool. Deliberately absent from `Hash` —
-    /// see `plugingo::runner`: it reaches the cache key through the hashout of
-    /// the input `parse` emits, exactly as a `hash_dep` does.
+    /// Exec runner for this target's tool. Deliberately absent from `Hash`: it
+    /// reaches the cache key through the hashout of the input `parse` emits,
+    /// exactly as a `hash_dep` does. See `plugingo::runner`.
     runner: Option<TargetAddr>,
 }
 
-/// Bump to invalidate every cached `_golist` artifact whenever the driver's
-/// output format (package.bin layout, package_addrs.bin schema, …) OR the
-/// embed/compile behavior that consumes it changes. v15: the compile+embed
-/// integration (PR #121) reshaped how `EmbedFiles`/`EmbedPatterns` flow into
-/// `go_compile`; cached `_golist` artifacts from intermediate builds of that
-/// work could carry empty `EmbedFiles` for a now-resolvable embed, surfacing as
-/// `compute embedcfg: //go:embed pattern(s) matched no files` until evicted.
-/// v17: `firstparty` joined the def, changing every golist target's def hash.
-/// v18: a failed module fetch fails the target. It used to be cached as a package
-/// with no Go files, and those entries must not outlive the fix.
-/// v19: `Dir` is portable (`portable_dir`). A thirdparty `Dir` used to be the
-/// absolute host GOMODCACHE path, so `package.bin` differed between machines
-/// under one `hashin`; an old entry rebuilt by this version would fail the run
-/// as non-reproducible, so none may be served to it.
-/// v20: the toolchain is the tool `go`, outside the workspace, so a pinned
-/// SDK's stdlib `Dir` is `$GOROOT/…` instead of a workspace-relative path.
-/// v21: `GoModule` carries the module's `go` line (`GoVersion`), which
-/// changes `package.bin`'s borsh layout.
-/// v22: the def hash holds neither the dep inputs nor the toolchain's address.
+/// Bump to invalidate every cached `_golist` artifact. Do so when the driver's
+/// output format changes (package.bin layout, package_addrs.bin schema, …), or
+/// when the embed or compile behavior that consumes it changes.
+///
+/// Why entries of an older version must not be served:
+/// - Before v15, an entry can hold empty `EmbedFiles` for an embed that resolves.
+///   The compile then fails with `compute embedcfg: //go:embed pattern(s) matched
+///   no files`. See https://github.com/hephbuild/heph/pull/121.
+/// - Before v17, the def hash does not hold `firstparty`.
+/// - Before v18, a failed module fetch can be cached as a package with no Go files.
+/// - Before v19, a thirdparty `Dir` is the absolute host GOMODCACHE path, so
+///   `package.bin` differs between machines under one `hashin`. Such an entry,
+///   rebuilt by a later version, fails the run as non-reproducible.
+/// - Before v20, a pinned SDK's stdlib `Dir` is a workspace-relative path instead
+///   of `$GOROOT/…`.
+/// - Before v21, `GoModule` has no `GoVersion` (the module's `go` line), so the
+///   borsh layout of `package.bin` differs.
+/// - Before v22, the def hash holds the dep inputs and the toolchain's address.
 const GO_GOLIST_FORMAT_VERSION: u32 = 22;
 
 /// The environment `go list` runs under.
 ///
-/// Extracted from `run` so it is testable: what reaches this map is a
-/// hermeticity boundary, and the interesting cases (which host variables get
-/// through, whether `CGO_ENABLED` is pinned, whether a hermetic toolchain sees
-/// `PATH`) are all decided here and nowhere else.
+/// A separate function so that tests can call it. What reaches this map is a
+/// hermeticity boundary, and only this function decides it: which host variables
+/// get through, whether `CGO_ENABLED` is pinned, whether a hermetic toolchain
+/// sees `PATH`.
 ///
-/// `host` looks a variable up in the host environment. Injected rather than
-/// calling `std::env::var` directly so a test can describe an environment
-/// without mutating the process's own — which is global, and would make these
-/// tests race every other test in the binary.
+/// `host` looks a variable up in the host environment. It is a parameter so that
+/// a test can describe an environment without changing the process's own, which
+/// is global: such a test would race every other test in the binary.
 fn golist_env(
     def: &GoGolistDef,
     goroot: &std::path::Path,
@@ -218,13 +215,13 @@ fn golist_env(
         }
     }
     // Non-hermetic toolchains: the `go` subprocess (or a hostbin/nix wrapper)
-    // may need PATH — to locate ancillary tools, or for the wrapper itself.
+    // may need PATH, to locate other tools or for the wrapper itself.
     //
     // A hermetic toolchain needs it only to reach `git`: resolving a module's
     // packages can fetch that module directly. A stdlib listing fetches nothing and
-    // stays PATH-independent. With `CGO_ENABLED` pinned and no `-compiled`, `go
-    // list` runs no compiler, so all `PATH` can change is whether a fetch succeeds,
-    // and `check_package_resolved` fails the target when one doesn't. A runner
+    // does not depend on `PATH`. With `CGO_ENABLED` pinned and no `-compiled`, `go
+    // list` runs no compiler. So `PATH` can only change whether a fetch succeeds,
+    // and `check_package_resolved` fails the target when one does not. A runner
     // brings its own `PATH`.
     let hermetic = matches!(
         crate::plugingo::toolchain::classify(&def.go_version),
@@ -242,20 +239,17 @@ fn golist_env(
 
 /// Host environment `go list` is allowed to see: this and what `add_fetch_env` adds.
 ///
-/// Every entry decides **where module bytes come from**, never *what* is built:
-/// a listing that reads modules still consults the host module cache and proxy,
-/// and those bytes are `go.sum`-verified, so a different proxy cannot produce a
-/// different answer. A stdlib listing stays fully hermetic via the staged SDK.
+/// Every entry decides **where module bytes come from**, never *what* is built.
+/// A listing that reads modules uses the host module cache and proxy. Those bytes
+/// are `go.sum`-verified, so a different proxy cannot produce a different answer.
+/// A stdlib listing reads only the staged SDK.
 ///
-/// That rule is what makes the passthrough safe, because **none of these reach
-/// any hash** — not `GoGolistDef`'s, not the shared `GOCACHE` key. A variable
-/// that changed the *listing* would therefore be served from cache to a build
-/// that set it differently.
+/// **None of these reach any hash**: not `GoGolistDef`'s, not the shared
+/// `GOCACHE` key. If a variable here changed the *listing*, the cache would serve
+/// that listing to a build that sets the variable differently.
 ///
-/// `GOFLAGS` used to be here and was exactly that variable: it carries
-/// `-mod=vendor`, `-tags=…`, `-buildvcs=…` — flags that change which files
-/// `go list` selects and what it reports. It is gone. Nothing goes back on this
-/// list unless it only answers "where do the bytes come from".
+/// So `GOFLAGS` must stay off this list. It carries `-mod=vendor`, `-tags=…` and
+/// `-buildvcs=…`, which change which files `go list` selects and what it reports.
 const GOLIST_ONLY_PASS_ENV: &[&str] = &["GOMODCACHE"];
 
 impl Hash for GoGolistDef {
@@ -283,15 +277,14 @@ impl Hash for GoGolistDef {
         crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
         build_tags.hash(state);
         goexperiment.hash(state);
-        // Hashed only when set, so introducing race mode left every ordinary
-        // `_golist` def hash — and therefore every cached listing — untouched.
-        // The marker is a distinct string, so it cannot alias a neighbouring
-        // field's contribution.
+        // Hashed only when set, so a listing without race mode keeps the def
+        // hash it has in existing caches. The marker is a distinct string, so it
+        // cannot be mistaken for what a neighbouring field hashes.
         if *race {
             "race".hash(state);
         }
-        // Flips the `go list` command line, and with it which fields come back
-        // populated — so it must key the cache.
+        // Changes the `go list` command line, and with it which fields are
+        // populated, so it must key the cache.
         with_test.hash(state);
         // An address on purpose: the run writes it into `package_addrs.bin`,
         // and no input carries it.
@@ -299,7 +292,7 @@ impl Hash for GoGolistDef {
         firstparty.hash(state);
         // The toolchain's content reaches the key through its tool input's
         // hashout. Never the probe reference's text: it names the runner,
-        // whose address is in no def hash (D35). The engine adds the
+        // whose address is in no def hash. The engine adds the
         // runtime-read marker.
         toolchain_probe.is_some().hash(state);
         // Not hashed: the deps. The key record of each one's input holds its
@@ -338,7 +331,7 @@ impl ManagedDriver for GoGolistDriver {
             DepShape::staged(&[hplugin::driver::targetdef::SOURCE_MAP_ANNOTATION])
         })?;
 
-        // The toolchain, as the tool `go`: read-only and staged per file (I3).
+        // The toolchain, as the tool `go`: read-only and staged per file.
         let toolchain =
             crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
 
@@ -356,13 +349,13 @@ impl ManagedDriver for GoGolistDriver {
 
         // The shared `GOCACHE`, as a scratch reference. The engine resolves and
         // locks the slot before this driver runs and hands the directory back on
-        // `RunRequest`, so nothing here creates or tears down a cache per
-        // sandbox — which is the only thing that ever moved cold wall time
-        // (`gocache`'s module docs have the numbers).
+        // `RunRequest`. So nothing here creates or removes a cache per sandbox,
+        // which is what costs time in a cold run (`gocache`'s module docs have
+        // the numbers).
         //
         // `hashed: false, runtime: false`: it materializes no artifacts, and it
-        // must not touch this target's cache key, because a `go list` produces
-        // the same package metadata warm or cold.
+        // must not reach this target's cache key, because a `go list` produces
+        // the same package metadata with a warm or a cold cache.
         let gocache_key = crate::plugingo::gocache::GocacheKey {
             module: spec.go_module.clone(),
             go_version: spec.go_version.clone(),
@@ -440,39 +433,34 @@ impl ManagedDriver for GoGolistDriver {
                 def.toolchain_probe.as_ref(),
             )
             .await?;
-        // The build cache `go list` runs against, resolved and locked by the host
-        // from this target's scratch reference (see `gocache`). Shared across
-        // sandboxes, so the standard library's test metadata is derived once per
-        // repo instead of once per package — and, more to the point, so no cache
-        // is materialized and torn down inside each sandbox. The host GOCACHE is
-        // still never touched.
+        // The build cache `go list` runs against, resolved and locked by heph
+        // from this target's scratch reference (see `gocache`). It is shared across
+        // sandboxes, so no sandbox creates and removes its own, and the standard
+        // library's test metadata is derived once per repo instead of once per
+        // package. The machine's own GOCACHE is never touched.
         //
-        // Always present, so there is no fallback: the host resolves and locks a
-        // mount for every target that references the cache, and `--no-scratch`
-        // supplies an *empty* one rather than none. There is no correct fallback
-        // to write anyway — Go reads `~/.cache/go-build` when `GOCACHE` is unset,
-        // so inventing a sandbox-local directory would be guessing at what the
-        // host already decided.
+        // There is no fallback, because the mount is always present: heph resolves
+        // and locks one for every target that references the cache, and
+        // `--no-scratch` supplies an *empty* one. Do not leave `GOCACHE` unset
+        // either: Go then reads `~/.cache/go-build`.
         let gocache = crate::plugingo::toolchain::scratch_dir(&req, "GOCACHE")?;
 
         let env = golist_env(def, &goroot, &gocache, |n| std::env::var(n).ok());
 
         // A first-party directory with no `.go` file staged into it cannot be a
-        // Go package — a Go package needs at least one `.go` file, and every
-        // source that could make it one (checked-in *and* codegen output, via
-        // the `srcfiles` deps) is already materialized here. So `go list` can
-        // only come back with the "no Go files" error the provider maps to
-        // NotFound, and spawning it to learn that is pure cost.
+        // Go package. Every source that could make it one (checked-in *and*
+        // codegen output, via the `srcfiles` deps) is already materialized here.
+        // So `go list` could only report the "no Go files" error, which the
+        // provider maps to NotFound, and this run skips it.
         //
-        // This is not a small tail: heph emits go targets per *directory*, not
-        // per Go package, so on a 500-package corpus 1171 of the 1945 golist
-        // targets are directories that only hold subdirectories or assets.
+        // This case is common: heph emits go targets per *directory*, not per Go
+        // package. On a 500-package corpus, 1171 of the 1945 golist targets are
+        // directories that only hold subdirectories or assets.
         //
-        // Deliberately decided from the *staged inputs* rather than the
-        // workspace: reading the real tree would be an undeclared input, and
-        // would miss generated sources that only exist in the sandbox. Gated on
-        // `firstparty` because stdlib/thirdparty packages stage no sources at
-        // all — their emptiness means nothing.
+        // The check reads the *staged inputs*, not the workspace. The real tree
+        // would be an undeclared input, and it lacks generated sources that only
+        // exist in the sandbox. It needs `firstparty` because stdlib and
+        // thirdparty packages stage no sources at all.
         if def.firstparty && !has_go_file(&req.sandbox_pkg_dir)? {
             let pkg = GoPackage {
                 import_path: def.import_path.clone(),
@@ -508,13 +496,13 @@ impl ManagedDriver for GoGolistDriver {
         .await
         .with_context(|| format!("wait for go list for {}", def.import_path))?;
 
-        // A successful `go list` logs nothing: its stdout is the package graph
-        // parsed below (data), and its stderr ran under the fetch environment,
-        // whose values (a `GOPROXY` with userinfo, `GOAUTH`) are not scrubbed
-        // and would reach a cached, uploaded log. A failed one is not cached and
-        // has no answer, so both streams are its account and reach the log
-        // (`tool_log.rs`'s rule); its stderr also reaches the message as a
-        // tail, as before. An older host keeps no log of `go list`.
+        // A successful `go list` logs nothing. Its stdout is data: the package
+        // graph parsed below. Its stderr can hold values of the fetch environment
+        // (a `GOPROXY` with userinfo, `GOAUTH`), which are not scrubbed and would
+        // reach a cached, uploaded log. A failed one is not cached, and both
+        // streams say why it failed, so both reach the log (`tool_log.rs`'s
+        // rule). The end of its stderr is also in the error message. An older
+        // host keeps no log of `go list`.
         if !output.status.success() {
             ToolLog::new(&mut req.request)
                 .write(&output, Streams::BOTH)
@@ -531,9 +519,9 @@ impl ManagedDriver for GoGolistDriver {
         // reuse the same value for addr resolution below.
         //
         // `-test` makes go list emit synthetic variants (`pkg.test`, `pkg [pkg.test]`,
-        // `pkg_test [pkg.test]`); we keep only the canonical entry whose ImportPath
-        // matches the request — that one has the resolved TestEmbedFiles /
-        // XTestEmbedFiles we actually need downstream.
+        // `pkg_test [pkg.test]`). Only the entry whose ImportPath matches the
+        // request is kept: it has the resolved TestEmbedFiles / XTestEmbedFiles
+        // that consumers need.
         let pkgs: Vec<GoPackage> = serde_json::Deserializer::from_slice(&output.stdout)
             .into_iter::<GoPackage>()
             .collect::<Result<_, _>>()
@@ -567,11 +555,11 @@ impl ManagedDriver for GoGolistDriver {
         };
         let mut addrs = resolve_package_addrs(&pkg, pkg_str, &source_map, download_addr.as_ref());
 
-        // circl-style asm `#include`s reach into sibling packages of the same
-        // module (`dh/x448` → `../../math/fp448/fp_amd64.h`). Those headers
-        // aren't in this package's HFiles, so scan the asm sources and stage the
-        // siblings via the module-root download target at their module-relative
-        // path — the path the `-I .` asm step resolves them against.
+        // An asm `#include` can reach into a sibling package of the same module.
+        // In circl, `dh/x448` includes `../../math/fp448/fp_amd64.h`. Those
+        // headers are not in this package's HFiles, so scan the asm sources and
+        // stage the siblings via the module-root download target. They go to their
+        // module-relative path, which the `-I .` asm step resolves them against.
         if let (Some(dl), false) = (download_addr.as_ref(), pkg.s_files.is_empty())
             && let Some(pkg_dir) = source_dir.as_deref()
         {
@@ -616,8 +604,9 @@ fn source_map(
     if let Some(from) = plugin_sdk::source_map(run)? {
         let mut map: HashMap<String, String> = HashMap::with_capacity(from.len());
         for (path, addr) in from {
-            // `go list` too replaces what is not UTF-8. Of two paths that are
-            // one then, the address that sorts first holds, as in the file.
+            // `go list` also replaces what is not UTF-8, which can make two paths
+            // equal. Then the address that sorts first wins, as in
+            // `source_map.json`.
             let addr = addr.format();
             map.entry(path.to_string_lossy().into_owned())
                 .and_modify(|held| {
@@ -640,9 +629,9 @@ fn source_map(
 /// Fail the target when `go list -e` could not resolve a package, rather than cache
 /// its error as a package with no Go files. See [`is_settled_package_error`].
 ///
-/// First-party too: a required module whose path is a prefix of a first-party
-/// package gets fetched to rule out an ambiguous import, so a failed fetch comes
-/// back with no Go files even though the sources are staged.
+/// This applies to first-party packages too. Go fetches a required module whose
+/// path is a prefix of a first-party package, to rule out an ambiguous import. If
+/// that fetch fails, go reports no Go files even though the sources are staged.
 fn check_package_resolved(
     def: &GoGolistDef,
     pkg: &GoPackage,
@@ -675,7 +664,7 @@ fn check_package_resolved(
 /// Non-recursive on purpose: a Go package is exactly one directory, and the
 /// `srcfiles` glob that stages sources is `<pkg>/*.go` for the same reason. A
 /// subdirectory's sources belong to a different package with its own `_golist`.
-/// `*_test.go` counts — a directory holding only tests is still a package.
+/// `*_test.go` counts: a directory holding only tests is still a package.
 ///
 /// A missing directory reads as "no Go files": the sandbox only materializes
 /// directories that some input actually lands in.
@@ -706,20 +695,16 @@ fn has_go_file(dir: &std::path::Path) -> anyhow::Result<bool> {
 /// flag also adds synthetic `pkg.test` / `pkg [pkg.test]` / `pkg_test [pkg.test]`
 /// entries, which `run` discards in favour of the plain `pkg` entry.
 ///
-/// It is not free: it makes `go list` load the package a second time in its test
-/// configuration, pulling the test imports' own closure. Measured over 60 std
-/// packages listed one at a time against a *fresh shared* `GOCACHE` — i.e. what
-/// [`crate::plugingo::gocache`] gives a cold run today — dropping `-test`
-/// took CPU from 3.72s to 2.58s (-31%) and wall from 1.89s to 1.69s (-11%).
+/// It has a cost: `go list` loads the package a second time in its test
+/// configuration, with the closure of the test imports. Measured over 60 std
+/// packages, listed one at a time against a *fresh shared* `GOCACHE`, which is
+/// what [`crate::plugingo::gocache`] gives a cold run: without `-test`, CPU is
+/// 2.58s instead of 3.72s (-31%) and wall time 1.69s instead of 1.89s (-11%). A
+/// full cache hit saves nothing.
 ///
-/// The gap used to be far wider: before the shared `GOCACHE`, every sandbox
-/// re-warmed its own, and `-test` was ~3x the call. Sharing the cache absorbed
-/// most of that, so this is now a modest trim on the cold path and nothing at
-/// all on a full cache hit — do not quote it as a headline.
-///
-/// So the provider asks for it only where a test field can actually be read
-/// back — a first-party package with `_test.go` files on disk. std and
-/// thirdparty build no tests under heph and never pay it.
+/// So the provider asks for it only where a consumer reads a test field: a
+/// first-party package with `_test.go` files on disk. heph builds no tests of std
+/// and thirdparty packages, so their listings never use it.
 fn golist_args(def: &GoGolistDef) -> Vec<String> {
     let mut args = vec![
         "list".to_string(),
@@ -733,8 +718,8 @@ fn golist_args(def: &GoGolistDef) -> Vec<String> {
         args.push(format!("-tags={}", def.build_tags.join(",")));
     }
     // `-race` rather than `-tags=race`: besides the build tag it also adds
-    // `runtime/race` to the listed deps, which is how the linker gets told about
-    // the TSan runtime (nothing in the source graph imports it).
+    // `runtime/race` to the listed deps. That is how the linker learns about
+    // the TSan runtime, because nothing in the source graph imports it.
     if def.race {
         args.push("-race".to_string());
     }
@@ -742,17 +727,17 @@ fn golist_args(def: &GoGolistDef) -> Vec<String> {
     args
 }
 
-/// The machine-specific roots a `go list` path can sit under, each spelled both
-/// as heph handed it to go and as the OS resolves it: go reports the resolved
-/// one where it derives a path from its working directory, so a sandbox under a
-/// symlinked home would otherwise match on one machine and not another.
+/// The machine-specific roots a `go list` path can sit under. Each is held both
+/// as heph gave it to go and as the OS resolves it, because go reports the
+/// resolved one where it derives a path from its working directory. Without both,
+/// a sandbox under a symlinked home would match on one machine and not another.
 #[derive(Debug, Default)]
 struct PathRoots {
     ws: Vec<String>,
     goroot: Vec<String>,
-    /// `<GOROOT>/src` as the OS resolves it, when that is not under a GOROOT
-    /// spelling (D18): a per-file staged toolchain's GOROOT is a real
-    /// directory whose `src` can be a link out to the stage, so go can report
+    /// `<GOROOT>/src` as the OS resolves it, when that is not under one of the
+    /// `goroot` paths. The GOROOT of a toolchain staged per file is a real
+    /// directory whose `src` can be a link out to the stage. go can then report
     /// a stdlib path under the stage, which may sit under `$HOME`.
     goroot_src: Vec<String>,
 }
@@ -795,14 +780,13 @@ impl PathRoots {
 ///   are the settled errors `check_package_resolved` lets through, so they are
 ///   cached. Rewritten with the same roots, `Dir`'s own value first.
 /// - `Module.Dir`: an absolute sandbox-ws path (first-party) or host
-///   GOMODCACHE path (thirdparty). Nothing downstream reads it — only
-///   `Module.Path` matters — so it's dropped once the others have been
-///   rewritten against it.
+///   GOMODCACHE path (thirdparty). Consumers read only `Module.Path`, so
+///   `Module.Dir` is dropped once the others have been rewritten against it.
 ///
-/// Left in, a per-machine path makes this output differ across machines under
-/// one `hashin`. That is not only a cache-sharing loss: a revision cached on one
-/// machine (CI, through the remote) and rebuilt on another — because its blobs
-/// were reclaimed — fails the run as a non-reproducible target.
+/// A per-machine path left in makes this output differ across machines under
+/// one `hashin`. Machines then cannot share cache entries. Worse, a run can fail:
+/// a revision cached on one machine (CI, through the remote) and rebuilt on
+/// another, because its blobs were reclaimed, is a non-reproducible target.
 ///
 /// Returns the package's real directory, which only this run may read.
 fn normalize_pkg_paths(p: &mut GoPackage, roots: &PathRoots) -> Option<String> {
@@ -841,16 +825,16 @@ fn normalize_pkg_paths(p: &mut GoPackage, roots: &PathRoots) -> Option<String> {
 /// A go list `Dir` with its machine-specific root replaced:
 /// - under the sandbox workspace (first-party): repo-root-relative;
 /// - under its module's directory (thirdparty, in the host GOMODCACHE):
-///   `<module path>@<version>/<subdir>`, the module cache's own layout minus
+///   `<module path>@<version>/<subdir>`, the module cache's own layout without
 ///   its root;
-/// - under GOROOT (stdlib on a host toolchain): `$GOROOT/<subdir>`;
+/// - under GOROOT (stdlib): `$GOROOT/<subdir>`;
 /// - anywhere else: `$UNKNOWN/<import path>`, with a warning. No toolchain mode
-///   is known to reach it, and keeping the absolute path would bring back the
-///   bug this exists to prevent, on another machine, much later.
+///   is known to reach it. Keeping the absolute path would make the output
+///   differ between machines.
 ///
-/// Nothing downstream reads the value beyond its presence — the asm header scan
-/// reads the real directory — so the rewrite only has to be stable, not
-/// resolvable.
+/// Consumers only check that the value is present, and the asm header scan reads
+/// the real directory. So the rewritten path must be stable, but it does not have
+/// to exist.
 fn portable_dir(
     dir: &str,
     module: Option<&crate::plugingo::pkg_analysis::GoModule>,
@@ -911,7 +895,7 @@ fn module_form(m: &crate::plugingo::pkg_analysis::GoModule, rel: &str) -> String
 
 /// Replace every occurrence of the path `root` in free text with `repl`, on
 /// path-component boundaries only: `/a/b` is not replaced inside `/a/bc` or
-/// `/x/a/b`. An empty `repl` makes what follows root-relative — `root/sub`
+/// `/x/a/b`. An empty `repl` makes what follows root-relative: `root/sub`
 /// becomes `sub`, and `root` alone becomes `.`.
 fn replace_root(text: &str, root: &str, repl: &str) -> String {
     fn path_char(c: char) -> bool {
@@ -945,8 +929,8 @@ fn replace_root(text: &str, root: &str, repl: &str) -> String {
     out
 }
 
-/// `dir` relative to `root` when it is `root` itself (`""`) or below it — on a
-/// path-component boundary, so `/a/bc` is not under `/a/b`. An empty root
+/// `dir` relative to `root` when it is `root` itself (`""`) or below it. Matches
+/// on a path-component boundary, so `/a/bc` is not under `/a/b`. An empty root
 /// matches nothing.
 fn strip_dir_prefix<'a>(dir: &'a str, root: &str) -> Option<&'a str> {
     let root = root.trim_end_matches('/');
@@ -1005,8 +989,8 @@ mod tests {
 
         #[test]
         fn non_go_files_do_not_count() {
-            // The directories this exists to skip: assets, and the parent dirs
-            // that only hold subpackages.
+            // The directories to skip: those that hold only assets, and parents
+            // that hold only subpackages.
             let d = dir_with(&[
                 "README.md",
                 "logo.png",
@@ -1049,8 +1033,8 @@ mod tests {
         }
     }
 
-    /// What the two interfaces hand over is the same map, to the letter: the
-    /// addresses reach `package_addrs.bin`, which is an output.
+    /// Both interfaces must give exactly the same map, because the addresses
+    /// reach `package_addrs.bin`, which is an output.
     #[test]
     fn a_source_map_is_the_same_over_both_interfaces() {
         use hmodel::htaddr::parse_addr;
@@ -1070,7 +1054,7 @@ mod tests {
             (b"lib/gen.go", "//lib:gen"),
             (b"lib/x.go", "//tools:gen@os=linux,arch=\"a b\""),
             (b"lib/y.go", "//@heph/fs:glob@p=\"lib/*.go\""),
-            // One name once what is not UTF-8 is replaced.
+            // These two become one name when what is not UTF-8 is replaced.
             (b"lib/\xfe.go", "//lib:b"),
             (b"lib/\xff.go", "//lib:a"),
         ];
@@ -1100,7 +1084,8 @@ mod tests {
         std::fs::write(dir.path().join("source_map.json"), json).expect("write");
         assert_eq!(source_map(&run, dir.path()).expect("json"), want);
 
-        // Over the plugin protocol, nothing of the sandbox stands in for what heph sends.
+        // Over the plugin protocol, only what heph sends counts: the sandbox's
+        // `source_map.json` is not a fallback.
         run.source_map = SourceMap::Sent(None);
         assert!(
             source_map(&run, dir.path())
@@ -1178,10 +1163,10 @@ mod tests {
 
     /// The plugin's `runner:` config-yaml option reaches a generated target.
     ///
-    /// Nothing populates the `runner` spec field for provider-generated Go
-    /// targets, so the option is the *only* way this driver ever runs its tool
-    /// somewhere other than the host — a driver that failed to consult its own
-    /// default would leave the option silently inert.
+    /// Nothing sets the `runner` spec field of a provider-generated Go target, so
+    /// the option is the *only* way to run this driver's tool somewhere other
+    /// than the host. A driver that ignored its default would make the option do
+    /// nothing, without an error.
     #[tokio::test]
     async fn the_driver_default_runner_reaches_the_parsed_inputs() {
         let ct = noop_ctoken();
@@ -1220,9 +1205,9 @@ mod tests {
         use hplugin::driver::RunRequest;
 
         /// A successful `go list` writes nothing to the log under
-        /// `log_capture`: its stdout is the package graph — data — and its
-        /// stderr ran under the unscrubbed fetch environment, which must not
-        /// reach a cached log. The real driver runs a stand-in `go` from the SDK.
+        /// `log_capture`. Its stdout is data: the package graph. Its stderr can
+        /// hold unscrubbed values of the fetch environment, which must not reach
+        /// a cached log. The real driver runs a stand-in `go` from the SDK.
         #[tokio::test]
         async fn a_successful_go_list_logs_nothing() {
             let (res, out, err) = run_go_list(
@@ -1234,8 +1219,8 @@ mod tests {
             assert_eq!(out, "", "the package graph is data, never the log");
         }
 
-        /// A failed `go list` has no answer: both its streams are its account
-        /// and reach the log, and the message keeps its stderr tail.
+        /// Both streams of a failed `go list` say why it failed, so both reach
+        /// the log, and the message keeps the end of its stderr.
         #[tokio::test]
         async fn a_failed_go_list_logs_both_streams() {
             let (res, out, err) =
@@ -1439,9 +1424,8 @@ mod tests {
         }
     }
 
-    // Regression: dep groups came from a HashMap, so dep_inputs Vec order varied
-    // across runs, making def.hash unstable and breaking the local cache for
-    // go_golist targets. Order must now be sorted by group name.
+    // The dep inputs are sorted by group name. The groups come from a HashMap,
+    // so without the sort their order would vary across runs.
     #[tokio::test]
     async fn test_parse_dep_inputs_order_is_deterministic() {
         let ct = noop_ctoken();
@@ -1480,9 +1464,9 @@ mod tests {
         assert_eq!(resp_a.target_def.hash, resp_b.target_def.hash);
     }
 
-    /// Which deps there are, and their order, is not in the def hash. Each
-    /// one's input tells the host all it keys: the group as its id, and
-    /// `source_map`, since the run writes the producer's address.
+    /// The def hash holds neither the deps nor their order. Each dep's input
+    /// tells the host everything the key needs: the group, as the input's id, and
+    /// `source_map`, because the run writes the producer's address.
     #[tokio::test]
     async fn the_deps_stay_out_of_the_def_hash() {
         let ct = noop_ctoken();
@@ -1559,8 +1543,8 @@ mod tests {
         }
     }
 
-    /// A host environment where every variable heph has ever passed through is
-    /// set to something recognizable, so a test can see exactly what leaks.
+    /// A host environment where every variable is set to a recognizable value, so
+    /// a test can see exactly what gets through.
     fn everything_set(name: &str) -> Option<String> {
         Some(format!("host-{name}"))
     }
@@ -1577,11 +1561,11 @@ mod tests {
         )
     }
 
-    /// `GOFLAGS` carries `-mod=vendor`, `-tags=…`, `-buildvcs=…` — flags that
-    /// change which files `go list` selects and what it reports. It reached no
-    /// hash: not `GoGolistDef`'s, not the shared `GOCACHE` key. So a listing
-    /// produced under one `GOFLAGS` was served from cache to a build that set it
-    /// differently — a wrong answer, not a slow one.
+    /// `GOFLAGS` carries `-mod=vendor`, `-tags=…` and `-buildvcs=…`, which change
+    /// which files `go list` selects and what it reports. No hash holds it: not
+    /// `GoGolistDef`'s, not the shared `GOCACHE` key. If it got through, the cache
+    /// would serve a listing made under one `GOFLAGS` to a build that sets
+    /// another, which is a wrong answer.
     #[test]
     fn goflags_never_reaches_go_list() {
         let env = env_for(&def_with(false, vec![]), everything_set);
@@ -1591,10 +1575,10 @@ mod tests {
         );
     }
 
-    /// The passthrough is a hermeticity boundary, so the rule is what it decides,
-    /// not which names are on it: everything that gets through may choose *where
-    /// module bytes come from* (content-addressed, `go.sum`-verified) and nothing
-    /// else. Asserted as the whole set so adding a name is a deliberate act.
+    /// The passthrough is a hermeticity boundary. A variable that gets through may
+    /// choose *where module bytes come from* (they are `go.sum`-verified) and
+    /// nothing else. The test asserts the whole set, so that nobody adds a name
+    /// by accident.
     #[test]
     fn only_module_fetch_location_is_passed_through() {
         let env = env_for(&def_with(false, vec![]), everything_set);
@@ -1721,8 +1705,8 @@ mod tests {
     }
 
     /// `CGO_ENABLED` is pinned rather than autodetected, because autodetection
-    /// reads `PATH` and drifts across hosts — and the value here must match what
-    /// the compile and link sandboxes use or `importcfg` breaks.
+    /// reads `PATH` and differs between hosts. The value must also match what the
+    /// compile and link sandboxes use, or `importcfg` breaks.
     #[test]
     fn cgo_is_pinned_not_autodetected() {
         let env = env_for(&def_with(false, vec![]), everything_set);
@@ -1734,8 +1718,8 @@ mod tests {
         );
     }
 
-    /// An unset host is not an error and not an empty string — the variable is
-    /// simply absent, so `go` applies its own default.
+    /// A variable the host does not set is absent, not an error and not an empty
+    /// string, so `go` applies its own default.
     #[test]
     fn an_unset_host_variable_is_absent_rather_than_empty() {
         let env = env_for(&def_with(false, vec![]), |_| None);
@@ -1755,8 +1739,8 @@ mod tests {
             !args.iter().any(|a| a == "-test"),
             "a package with no test files must not pay for the test-config load: {args:?}"
         );
-        // The rest of the command is unchanged — same field set, still -e, and
-        // the import path stays last.
+        // The rest of the command is the same: -e is there, and the import path
+        // is last.
         assert!(args.iter().any(|a| a == "-e"));
         assert_eq!(args.last().map(String::as_str), Some("example.com/mylib"));
     }
@@ -1783,19 +1767,16 @@ mod tests {
         assert_ne!(def_hash(&plain), def_hash(&racy));
     }
 
-    /// …but adding the field must not have moved the hash for everyone else, or
-    /// every cached `_golist` artifact in existence would be invalidated. The
-    /// constant is the hash this def produced before `race` was introduced.
+    /// The `race` field must not move the def hash of a listing without race mode,
+    /// or every cached `_golist` artifact would be invalidated.
     #[test]
     fn golist_def_hash_unchanged_for_non_race() {
         assert_eq!(def_hash(&def_with(false, vec![])), NON_RACE_GOLIST_HASH);
     }
 
-    /// Pinned pre-`race` value of `def_hash(def_with(false, vec![]))`. Update it
-    /// only alongside a deliberate `GO_GOLIST_FORMAT_VERSION` bump — a change
-    /// here means every cached listing is being thrown away. Last moved by v20
-    /// (the toolchain is the tool `go`), then by v21 (`GoModule.GoVersion`) and
-    /// v22 (no dep input, no toolchain address).
+    /// The pinned value of `def_hash(def_with(false, vec![]))`. Update it only
+    /// together with a deliberate `GO_GOLIST_FORMAT_VERSION` bump: a change here
+    /// discards every cached listing.
     const NON_RACE_GOLIST_HASH: u64 = 1886797473511623677;
 
     fn def_hash(def: &GoGolistDef) -> u64 {
@@ -1813,7 +1794,7 @@ mod tests {
         assert_eq!(args.last().map(String::as_str), Some("example.com/mylib"));
     }
 
-    /// `with_test` changes which fields come back populated, so two otherwise
+    /// `with_test` changes which fields are populated, so two otherwise
     /// identical defs must not share a cache entry.
     #[test]
     fn test_with_test_keys_the_def_hash() {
@@ -1869,10 +1850,10 @@ mod tests {
         assert_eq!(portable_dir("/link/ws/lib", None, &both, "x"), "lib");
     }
 
-    /// The bug this guards: a thirdparty `Dir` is the host module cache, so the
-    /// same listing on CI and on a laptop produced different `package.bin`s
-    /// under one `hashin`, and a rebuild of a revision cached on the other
-    /// machine failed the run as non-reproducible.
+    /// go reports a thirdparty `Dir` in the host module cache. Without the
+    /// rewrite, the same listing on CI and on a laptop gives different
+    /// `package.bin`s under one `hashin`, and rebuilding a revision cached on the
+    /// other machine fails the run as non-reproducible.
     #[test]
     fn test_portable_dir_thirdparty_is_the_same_on_every_machine() {
         let on = |modcache: &str| {
@@ -1920,8 +1901,8 @@ mod tests {
         );
     }
 
-    /// D18: a staged tree's GOROOT is a real directory whose `src` links out
-    /// to the stage; a stdlib path go reports under the stage is `$GOROOT/src`.
+    /// A staged tree's GOROOT is a real directory whose `src` links out to the
+    /// stage. A stdlib path that go reports under the stage becomes `$GOROOT/src/…`.
     #[test]
     fn portable_dir_maps_the_resolved_goroot_src() {
         let dir = hcore::fsutil::tempdir().expect("tempdir");
@@ -2015,8 +1996,8 @@ mod tests {
         );
     }
 
-    /// The thirdparty `Dir` is rewritten against `Module.Dir`, so that must be
-    /// read before it is dropped; and the caller gets the real directory back
+    /// The thirdparty `Dir` is rewritten against `Module.Dir`, so `Module.Dir`
+    /// must be read before it is dropped. The caller gets the real directory back
     /// for the asm header scan, which reads the module cache.
     #[test]
     fn test_normalize_pkg_paths_thirdparty() {
@@ -2035,10 +2016,10 @@ mod tests {
         );
     }
 
-    /// go ends the settled errors `check_package_resolved` lets through — and
-    /// which are therefore cached — with an absolute directory. Each listing is
-    /// made on two machines with different roots; `package.bin` must not tell
-    /// them apart.
+    /// `check_package_resolved` lets the settled errors through, so they are
+    /// cached, and go ends them with an absolute directory. Each listing is made
+    /// on two machines with different roots, and both must give the same
+    /// `package.bin`.
     #[test]
     fn test_normalized_errors_are_the_same_on_every_machine() {
         struct Machine {

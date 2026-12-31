@@ -1,27 +1,31 @@
-//! `go.lint_std_facts` — the standard library's facts, in one target.
+//! `go.lint_std_facts`: the standard library's facts, in one target.
 //!
 //! An analysis unit that imports a standard package reads that package's
-//! facts. They used to come from one `go.lint_facts` target per standard
-//! package, each with its own `build_lib` dep chain: a `net/http` importer
-//! pulled in 560 extra targets. This driver writes the facts of every package
-//! in `go list std` in one heph-govet run (`-std-facts`), into
-//! `std-facts/<import path>.facts`; a consumer stages the directory once,
-//! read-only, and reads the files it needs (see
-//! `driver_lint::unit_imports`).
+//! facts. This driver writes the facts of every package in `go list std` in
+//! one heph-govet run (`-std-facts`), into `std-facts/<import path>.facts`. A
+//! consumer stages the directory once, read-only, and reads the files it needs
+//! (see `driver_lint::unit_imports`). One target per standard package costs too
+//! much: each has its own `build_lib` dep chain, so an importer of `net/http`
+//! pulls in 560 extra targets.
 //!
 //! The run lists std with the staged toolchain's own `go list`, under the
-//! pinned environment every Go action uses, so the file selection follows the
-//! toolchain's release and tool tags rather than heph-govet's. The listing is
-//! a run-local file, not an input: its paths are the sandbox's. The facts
-//! bytes hold no GOROOT or sandbox path (heph-govet names a file
-//! `$GOROOT/src/...`).
+//! pinned environment every Go action uses. So the file selection follows the
+//! release and tool tags of the toolchain, not those of heph-govet. The
+//! listing is a run-local file and not an input, because its paths are the
+//! sandbox's. The facts bytes hold no GOROOT or sandbox path (heph-govet names
+//! a file `$GOROOT/src/...`).
 //!
-//! The key is the coordinates (`goos`, `goarch`, `goexperiment`), the
-//! toolchain (selector, address, whether a probe is read; its content through
-//! the tool input's hashout) and heph-govet (a hashed input). Nothing of a
-//! consumer reaches it: no config, no import list, no build tags — `go install
-//! std` compiles std without the variant's tags too. There is no target under
-//! race, as a race build has no lint (see `provider::is_lint_unit_name`).
+//! The key holds:
+//!
+//! - the coordinates (`goos`, `goarch`, `goexperiment`);
+//! - the toolchain: its version, or which other kind it is, and whether a
+//!   probe is read. Its content is in the key through the tool input's hashout;
+//! - heph-govet, as a hashed input.
+//!
+//! Nothing of a consumer reaches the key: no config, no import list, no build
+//! tags. `go install std` compiles std without the variant's tags too. There
+//! is no target under race, because a race build has no lint (see
+//! `provider::is_lint_unit_name`).
 
 use crate::plugingo::deps::{DepGroups, DepShape, dep_inputs};
 use crate::plugingo::driver_lint::{
@@ -141,7 +145,7 @@ struct GoLintStdFactsSpec {
     /// The Go toolchain selector (a version, `host`, or a target address).
     #[spec(required)]
     go_version: String,
-    /// A launcher toolchain's probe record (D27).
+    /// A launcher toolchain's probe record. Absent for the pinned SDK.
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
     toolchain_probe: Option<Deferred<String>>,
     /// Dependencies: the `govet_tool` group only.
@@ -158,7 +162,7 @@ struct GoLintStdFactsDef {
     goarch: String,
     goexperiment: Vec<String>,
     go_version: String,
-    /// Only whether it is set reaches the hash (D35).
+    /// Only whether it is set reaches the hash.
     toolchain_probe: Option<Deferred<String>>,
     /// Absent from `Hash`: see `plugingo::runner`.
     runner: Option<TargetAddr>,
@@ -191,11 +195,12 @@ impl Hash for GoLintStdFactsDef {
         goarch.hash(state);
         goexperiment.hash(state);
         // The toolchain's content reaches the key through its tool input's
-        // hashout; never the probe reference's text (D35).
+        // hashout. Never the probe reference's text: it names the runner,
+        // whose address is in no def hash.
         crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
         toolchain_probe.is_some().hash(state);
         // heph-govet arrives as a hashed input. No consumer config, imports
-        // or build tags, anywhere.
+        // or build tags reach the key.
     }
 }
 
@@ -304,12 +309,12 @@ impl ManagedDriver for GoLintStdFactsDriver {
     }
 }
 
-/// The `go list` that feeds heph-govet: every std package, with the fields
-/// `-std-facts` reads.
 /// The go.mod `go list std` runs beside: a module of its own, so `go` never
 /// walks up to the workspace's.
 const STD_LIST_GO_MOD: &str = "module heph_std\n";
 
+/// The `go list` that feeds heph-govet: every std package, with the fields
+/// `-std-facts` reads.
 const GO_LIST_ARGS: [&str; 4] = [
     "list",
     "-e",
@@ -350,10 +355,10 @@ async fn run_inner(
     let crate::plugingo::toolchain::GoToolchain { go, goroot } = toolchain.await?;
     let runner = super::runner::runner_ref(&req.request, def.runner.as_ref());
 
-    // `go list std` compiles nothing and reads no module, so its cache is a
-    // throwaway directory in the sandbox: the shared GOCACHE would buy
-    // nothing. Same pinned environment as every Go action; `CGO_ENABLED=0`
-    // (there is no target under race, the only cgo build).
+    // `go list std` compiles nothing and reads no module, so the shared
+    // GOCACHE would not help: its cache is a temporary directory in the
+    // sandbox. The environment is the pinned one of every Go action, with
+    // `CGO_ENABLED=0`: only a race build uses cgo, and it has no such target.
     let gocache = pkg_dir.join(".gocache");
     let mut env = crate::plugingo::toolchain::go_tool_env(
         &def.goos,

@@ -1,6 +1,7 @@
-//! The `go` provider + driver family: discovers Go packages, builds libs/bins,
-//! generates test mains, embeds, etc. The largest plugin; depends on the
-//! contract, `heph-driver-support`, and the exec/query plugins it composes.
+//! The `go` provider and its drivers: they discover Go packages, build libs and
+//! bins, generate test mains, handle embeds, and more. This crate depends on the
+//! plugin contract, `driver-support`, and the exec and query plugins that it
+//! composes.
 #![cfg_attr(
     test,
     expect(

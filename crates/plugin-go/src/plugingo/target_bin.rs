@@ -4,17 +4,17 @@ use hmodel::htaddr::Addr;
 use hplugin::provider::TargetSpec;
 use std::collections::BTreeMap;
 
-/// Extra link configuration plumbed onto the `build` (binary) target from a
-/// package's `provider_state(provider="go", link={...})`.
+/// Extra link configuration for the `build` (binary) target, from a package's
+/// `provider_state(provider="go", link={...})`.
 ///
 /// - `flags`: passed to `go tool link` after the variant's `ldflags`, one entry
 ///   per argument (e.g. `["-X", "main.version=${read://pkg:version}"]`).
 /// - `deps`: target addresses staged into the link sandbox (hashed inputs).
 ///
-/// `deps` is grouped: a plain list lands in the default group (`""`), while a
-/// map lets the BUILD author name groups explicitly. The default group is
-/// emitted under the plugin's `link_deps` key; user-named groups are emitted
-/// verbatim, and one that lands on a plugin group is refused
+/// `deps` is grouped. A plain list goes in the default group (`""`), and a map
+/// names its groups. The spec holds the default group under the plugin's
+/// `link_deps` key and a user-named group under its own name. A user-named group
+/// with the name of a plugin group is refused
 /// ([`crate::plugingo::driver_link::check_link_group`]).
 #[derive(Debug, Default, Clone)]
 pub struct LinkConfig {
@@ -24,10 +24,10 @@ pub struct LinkConfig {
 
 /// Refuse a race binary (`build@race=1`) for a `goos` other than darwin.
 ///
-/// Race binaries are macOS-only for now (a user decision). Off darwin,
-/// `runtime/race` is a cgo package, so the binary link would need cgo and the C
-/// toolchain, which only the `test_race`/`xtest_race` targets are wired for. An
-/// ordinary build, and a darwin race build, pass.
+/// Race binaries are supported on macOS only. For any other `goos`,
+/// `runtime/race` is a cgo package, so the link needs cgo and the C toolchain.
+/// Only the `test_race`/`xtest_race` targets have those. An ordinary build, and
+/// a darwin race build, pass.
 pub fn check_race_binary(addr: &Addr, factors: &Factors) -> anyhow::Result<()> {
     anyhow::ensure!(
         !factors.race || factors.goos == "darwin",
@@ -204,9 +204,9 @@ mod tests {
         );
     }
 
-    // heph used to hardcode `-buildmode=pie`, which on Linux emits a PT_INTERP
-    // even with cgo off — the binary then fails to exec in a scratch image. The
-    // default must be `exe`, what plain `go build` does.
+    // The default must be `exe`, as in plain `go build`. On Linux,
+    // `-buildmode=pie` emits a PT_INTERP even with cgo off, and the binary then
+    // fails to exec in a scratch image.
     #[test]
     fn test_link_defaults_to_buildmode_exe() {
         assert_eq!(str_of(&spec(), "buildmode"), "exe");
@@ -246,8 +246,8 @@ mod tests {
         );
     }
 
-    /// A race binary links with `-race`, since every archive under it is
-    /// instrumented; an ordinary one does not. Neither is a test binary.
+    /// A race binary links with `-race`, because every archive in it is
+    /// instrumented. An ordinary one does not. Neither is a test binary.
     #[test]
     fn a_race_binary_links_with_race_and_is_not_a_test() {
         for race in [true, false] {
@@ -272,8 +272,8 @@ mod tests {
         }
     }
 
-    /// Race binaries are macOS-only for now: off darwin one is refused, naming
-    /// the target; an ordinary build and a darwin race build pass.
+    /// Race binaries are supported on macOS only. For any other `goos` the error
+    /// names the target. An ordinary build and a darwin race build pass.
     #[test]
     fn a_race_binary_is_refused_off_darwin() {
         let race = |goos: &str| Factors {
@@ -305,8 +305,8 @@ mod tests {
 
     #[test]
     fn test_link_deps_named_groups_are_verbatim() {
-        // A user-named dep group lands under its own key verbatim; the default
-        // (empty) group is the plugin-controlled `link_deps` bucket.
+        // A user-named dep group keeps its name as the key. The default (empty)
+        // group goes under the plugin's `link_deps` key.
         let link = LinkConfig {
             deps: BTreeMap::from([
                 (String::new(), vec!["//d:default".to_string()]),

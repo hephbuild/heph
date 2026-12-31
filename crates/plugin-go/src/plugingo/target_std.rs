@@ -34,30 +34,29 @@ pub fn install_addr(vref: &VariantRef) -> Addr {
     Addr::new(PkgBuf::from(STD_PKG), "install".to_string(), vref.to_args())
 }
 
-/// Sandbox-relative dir the std archives land in after `go install std`, e.g.
-/// `goroot/pkg/linux_amd64`. The install target's package (`@heph/go/std`) is
-/// prepended by the engine, so consumers read from
+/// Sandbox-relative directory that `go install std` writes the std archives to,
+/// e.g. `goroot/pkg/linux_amd64`. The engine prepends the install target's
+/// package (`@heph/go/std`), so consumers read from
 /// `$WORKSPACE_ROOT/@heph/go/std/goroot/pkg/<goos>_<goarch>`.
 ///
-/// A race build installs alongside under `<goos>_<goarch>_race` — the
-/// `-installsuffix race` layout `go install -race` writes and `go tool link`
-/// expects. The two sets are genuinely different archives (every std package is
-/// instrumented, and `//go:build race` files change the sources), so they must
-/// not share a directory.
+/// A race build uses `<goos>_<goarch>_race`: the `-installsuffix race` layout
+/// that `go install -race` writes and `go tool link` expects. The two sets are
+/// different archives (every std package is instrumented, and `//go:build race`
+/// files change the sources), so they must not share a directory.
 fn pkg_subdir(factors: &Factors) -> String {
     let suffix = if factors.race { "_race" } else { "" };
     format!("goroot/pkg/{}_{}{}", factors.goos, factors.goarch, suffix)
 }
 
-/// Build the `@heph/go/std:install` target: compile the *entire* standard
-/// library from source using the hermetic SDK, mirroring the `v1` plugin's
-/// `stdInstall`. A fresh Go SDK ships no precompiled `pkg/*.a`, so we copy
-/// `$GOROOT` to a writable tree and `go install std` into it (with
-/// `installgoroot=all`), then dump `go list -json std` for downstream metadata.
+/// Build the `@heph/go/std:install` target, which compiles the *entire* standard
+/// library from source with the target's toolchain. A Go SDK ships no
+/// precompiled `pkg/*.a`. So the target copies `$GOROOT` to a writable tree,
+/// runs `go install std` into it (with `installgoroot=all`), and writes the
+/// output of `go list -json std` as metadata for consumers.
 ///
-/// The toolchain is a tool (D3), in the group `go`, staged per file and
-/// read-only like every other Go consumer's: `$GOROOT` is what its `go`
-/// reports ([`go_run_prelude`]), in every `gotool` mode.
+/// The toolchain is a tool, in the group `go`. It is staged per file and
+/// read-only, as for every other Go target. In every `gotool` mode, `$GOROOT` is
+/// what its `go` reports ([`go_run_prelude`]).
 pub fn install_spec(
     addr: Addr,
     factors: &Factors,
@@ -68,30 +67,27 @@ pub fn install_spec(
 
     let mut run = go_run_prelude();
     // A race build that needs cgo compiles C here (`runtime/cgo`, and the cgo
-    // half of `runtime/race`), so point `go` at the staged compiler. No-op for
-    // every other build — see `cc_toolchain`.
+    // half of `runtime/race`), so point `go` at the staged compiler. This does
+    // nothing for every other build: see `cc_toolchain`.
     run.extend(cc_toolchain::cc_prelude(&factors.goos, factors.race));
     run.extend([
         // Copy the staged GOROOT into a writable tree so `go install` can
-        // populate pkg/. `-L` dereferences symlinks: staged dep files may be
+        // populate pkg/. `-L` dereferences symlinks. Staged dep files may be
         // symlinks into the read-only artifact cache, and a plain copy would
-        // leave LGOROOT pointing back at it (so `chmod -R u+w` would try to
-        // mutate the cache).
+        // leave LGOROOT pointing at it, so `chmod -R u+w` would try to change
+        // the cache.
         //
-        // No platform branch and no absolute path. This used to pick
-        // `/bin/cp -RLX` on Darwin, because BSD `cp` copies xattrs and trips
-        // EPERM on the FUSE overlay, and `-X` suppresses that.
+        // The `cp` has no platform branch and no absolute path:
+        // - `-X` (do not copy xattrs) is a BSD flag that GNU `cp` rejects.
+        //   `uname` cannot choose between the two: it says Darwin on a Mac
+        //   inside a devenv, where nixpkgs coreutils come first on `PATH`.
+        // - `/bin/cp` is a host binary outside the sandbox. A container image
+        //   or a NixOS machine may not have it.
         //
-        // Both halves of that were wrong once an environment can be named. `-X`
-        // is BSD-only and GNU `cp` rejects it outright, while `uname` says
-        // Darwin for a Mac inside a devenv whose `PATH` leads with nixpkgs
-        // coreutils; and `/bin/cp` reaches outside the sandbox for a host
-        // binary a container image or a NixOS box need not have.
-        //
-        // So the flag goes. Its only exposure is macOS under `fuse.enabled`;
-        // elsewhere the copied xattrs are inert metadata on a scratch GOROOT,
-        // and Linux has none to copy. Deliberate call — see the matching note
-        // in `thirdparty::build_download_spec`.
+        // The limitation: on macOS with `fuse.enabled`, BSD `cp` copies xattrs,
+        // which can fail with EPERM on the FUSE overlay. Elsewhere on macOS the
+        // copied xattrs have no effect on a scratch GOROOT, and Linux has none
+        // to copy. `thirdparty::build_download_spec` makes the same choice.
         "LGOROOT=\"$PWD/goroot\"".to_string(),
         "rm -rf \"$LGOROOT\"".to_string(),
         "cp -RL \"$GOROOT\" \"$LGOROOT\"".to_string(),
@@ -134,10 +130,10 @@ pub fn install_spec(
     if let Some((pe_k, pe_v)) = go_host_pass_env_config(go_version) {
         config.insert(pe_k, pe_v);
     }
-    // A staged C compiler still needs `PATH` to reach its own subprograms (`as`,
-    // `ld`); without it cgo fails with `cannot execute 'as'`. Merged rather than
-    // set so a non-hermetic toolchain's passthrough above survives. No-op unless
-    // this build needs a compiler.
+    // A staged C compiler needs `PATH` to find its own subprograms (`as`, `ld`).
+    // Without it cgo fails with `cannot execute 'as'`. This merges, so it keeps
+    // the passthrough set above for a non-hermetic toolchain. It does nothing
+    // when the build needs no compiler.
     cc_toolchain::merge_runtime_pass_env(&mut config, &factors.goos, factors.race);
     config.insert(
         "out".to_string(),
@@ -152,10 +148,10 @@ pub fn install_spec(
             ),
         ])),
     );
-    // Hashed env pins the target platform + cgo so std archives don't bleed
-    // across factor variants. GODEBUG forces `go install std` to write pkg/.
-    // GOENV=off: a `go env -w` file under the host's `HOME` (a `GOFLAGS`,
-    // say) would change the archives under the same key (D20).
+    // The hashed env pins the target platform and cgo, so two factor variants
+    // never share std archives. GODEBUG makes `go install std` write pkg/.
+    // GOENV=off: a `go env -w` file under the host's `HOME` (with a `GOFLAGS`,
+    // for example) would otherwise change the archives under the same key.
     config.insert(
         "env".to_string(),
         Value::Map(HashMap::from([
@@ -190,16 +186,15 @@ pub fn install_spec(
 /// Dep group (and `read_only_deps` entry) of a std `build_lib`'s `install` dep.
 pub const STD_INSTALL_DEP_GROUP: &str = "install";
 
-/// Build the `@heph/go/std/<import>:build_lib` target: extract a single
-/// precompiled archive from the `install` output. Mirrors `v1`'s `stdLibBuild` —
-/// a single file copy, no Go invocation, so it carries no SDK dep.
+/// Build the `@heph/go/std/<import>:build_lib` target, which copies one
+/// precompiled archive out of the `install` output. It does not run Go, so it
+/// has no SDK dep.
 ///
 /// The `install` dep is the whole `pkg/<os>_<arch>/` tree (~200 MB) and each
-/// `build_lib` reads one archive of it, so it is staged read-only: materialized
-/// once in the shared stage and linked into every sandbox, instead of unpacked
-/// in full per sandbox. The archive is therefore `cp`'d, not `mv`'d — a move
-/// would act on the stage (or a link into it), and the output must be a
-/// regular file the target owns.
+/// `build_lib` reads one archive of it. So it is staged read-only: unpacked once
+/// in the shared stage and linked into every sandbox. The archive is copied with
+/// `cp`, not moved with `mv`. A move would act on the stage (or on a link into
+/// it), and the output must be a regular file that the target owns.
 pub fn build_spec(
     addr: Addr,
     import_path: &str,
@@ -232,8 +227,8 @@ pub fn build_spec(
     );
     config.insert(
         "out".to_string(),
-        // The link archive only: a `go install std` archive is not split, so
-        // a compile reads std from here too (I4).
+        // The link archive only: a `go install std` archive is not split into
+        // export data and object code, so a compile reads std from here too.
         Value::Map(HashMap::from([(
             crate::plugingo::addr_util::LIB_ARCHIVE_GROUP.to_string(),
             Value::List(vec![Value::String(out_file)]),
@@ -318,9 +313,9 @@ mod tests {
     }
 
     /// Every `gotool` mode names its toolchain target in the `go` tool group,
-    /// never as a dep (D3, D8), and the prelude takes the `go` entry by name
-    /// and asks it for GOROOT in the probe environment (D15, D30): no
-    /// `$SRC_GOSDK` guess, no staged-path arithmetic.
+    /// never as a dep. The prelude takes the `go` entry by name and asks it for
+    /// GOROOT in the probe environment. It does not guess from `$SRC_GOSDK` or
+    /// compute GOROOT from a staged path.
     #[test]
     fn std_install_takes_the_toolchain_as_a_tool() {
         use crate::plugingo::toolchain;
@@ -358,10 +353,10 @@ mod tests {
         }
     }
 
-    /// The prelude, run by `bash` with a `PATH` holding the toolchain's `go` and
-    /// `gofmt` (O4), runs that `go` and exports what it reports for GOROOT,
-    /// with `GOROOT` unset and the probe variables set even when the caller
-    /// exported other values (D30).
+    /// `bash` runs the prelude with the toolchain's `go` and `gofmt` on `PATH`.
+    /// The prelude runs that `go` and exports the GOROOT it reports. For that
+    /// run, `GOROOT` is unset and the probe variables are set, even when the
+    /// caller exported other values.
     #[test]
     fn std_install_prelude_probes_the_go_on_path_in_the_fixed_env() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -415,10 +410,10 @@ mod tests {
         assert!(!String::from_utf8_lossy(&out.stdout).contains("gofmt-was-run"));
     }
 
-    /// A launcher whose file is named `go1.27` stages no `go`, so `PATH` falls
-    /// through to a host `go` later on it (host and target modes pass the host
-    /// `PATH` through). The prelude refuses that `go` instead of probing it,
-    /// names what it found, and says what the toolchain target must output.
+    /// A launcher whose file is named `go1.27` stages no `go`. The host and target
+    /// modes pass the host `PATH` through, so the lookup then finds a host `go`.
+    /// The prelude refuses that `go` instead of running it, names what it found,
+    /// and says what the toolchain target must output.
     #[test]
     fn std_install_prelude_refuses_a_host_go_behind_the_staged_tool() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -465,8 +460,8 @@ mod tests {
     }
 
     /// `GOENV=off` is in std:install's hashed env, so a `go env -w` file under
-    /// the host's `HOME` cannot change its archives (D20); and the probe the
-    /// prelude runs pins it too.
+    /// the host's `HOME` cannot change its archives. The prelude also sets it for
+    /// the `go` that it asks for GOROOT.
     #[test]
     fn std_install_runs_with_goenv_off() {
         use crate::plugingo::toolchain;
@@ -492,8 +487,8 @@ mod tests {
         }
     }
 
-    /// A linux race build stages the `cctool` as a tool in the `cc` group
-    /// (D12), and takes the `cc` its files put on `PATH`.
+    /// A linux race build stages the `cctool` as a tool in the `cc` group, and
+    /// uses the `cc` that its files put on `PATH`.
     #[test]
     fn race_install_takes_cctool_as_a_tool() {
         let spec = install(&race_factors("linux"), V);
@@ -508,18 +503,15 @@ mod tests {
         assert!(!run.contains("SRC_CC"), "{run}");
     }
 
-    /// The GOROOT copy must run under whatever `cp` the environment provides.
+    /// The GOROOT copy must work with any `cp` that the environment provides.
     ///
-    /// It used to be `/bin/cp -RLX` on Darwin. `-X` (suppress xattr copy) is a
-    /// BSD flag that GNU `cp` rejects outright, and `uname` cannot tell the two
-    /// apart any more: a Mac inside a devenv reports Darwin while its `PATH`
-    /// leads with nixpkgs coreutils. `/bin/cp` answered the dialect by reaching
-    /// outside the sandbox for a host binary a container or a NixOS box need not
-    /// have.
+    /// `-X` (do not copy xattrs) is a BSD flag that GNU `cp` rejects. `uname`
+    /// cannot choose between the two: a Mac inside a devenv reports Darwin, but
+    /// nixpkgs coreutils come first on its `PATH`. `/bin/cp` is a host binary
+    /// outside the sandbox, and a container or a NixOS machine may not have it.
     ///
-    /// So neither may come back. Dropping `-X` is a deliberate trade: its only
-    /// exposure is macOS under `fuse.enabled`, where the EPERM it avoided may
-    /// return.
+    /// The limitation: without `-X`, the copy can fail with EPERM on macOS with
+    /// `fuse.enabled`.
     #[test]
     fn test_install_copies_goroot_with_a_portable_cp() {
         let spec = install(&test_factors(), V);
@@ -548,7 +540,8 @@ mod tests {
         assert_eq!(spec.driver, "bash");
     }
 
-    /// The pinned SDK reads nothing from the host: no passthrough at all.
+    /// The pinned SDK reads nothing from the host, so no variable is passed
+    /// through.
     #[test]
     fn test_pinned_install_passes_no_host_env() {
         let spec = install(&test_factors(), V);
@@ -602,10 +595,10 @@ mod tests {
         assert_eq!(spec.driver, "bash");
     }
 
-    /// The `install` dep is the whole ~200 MB `pkg/<os>_<arch>/` tree. Unpacked
-    /// per sandbox, a dozen concurrent `build_lib`s held ~5.5 GB; staged
-    /// read-only it is materialized once and linked in. A read-only stage
-    /// cannot be moved out of, so the archive must be copied.
+    /// The `install` dep is the whole ~200 MB `pkg/<os>_<arch>/` tree. If each
+    /// sandbox unpacks it, a dozen concurrent `build_lib`s hold ~5.5 GB. Staged
+    /// read-only, it is unpacked once and linked in. A file cannot be moved out
+    /// of a read-only stage, so the archive must be copied.
     #[test]
     fn test_build_lib_stages_install_read_only_and_copies_out_of_it() {
         let spec = build_spec(build_lib_addr(), "fmt", &test_factors(), &test_vref());
@@ -649,7 +642,7 @@ mod tests {
 
     #[test]
     fn test_build_lib_carries_no_toolchain() {
-        // build_lib is a pure copy; pulling the whole SDK in would be wasteful.
+        // build_lib only copies a file, so it must not stage the whole SDK.
         let spec = build_spec(build_lib_addr(), "fmt", &test_factors(), &test_vref());
         assert!(!spec.config.contains_key("tools"));
         assert_eq!(string_map(&spec, "deps").len(), 1, "only the install dep");
@@ -684,9 +677,9 @@ mod tests {
 
     const CC: &str = "//@heph/bin:cc";
 
-    /// A race build installs std with `-race`, into the `_race` directory
-    /// `go install -race` writes and the linker expects. The two archive sets are
-    /// genuinely different, so they must not share a directory.
+    /// A race build installs std with `-race`, into the `_race` directory that
+    /// `go install -race` writes and the linker expects. The two sets of archives
+    /// are different, so they must not share a directory.
     #[test]
     fn race_install_uses_race_flag_and_its_own_pkg_dir() {
         let spec = install(&race_factors("linux"), V);
@@ -699,8 +692,8 @@ mod tests {
             run.contains("goroot/pkg/linux_arm64_race"),
             "race archives belong in their own pkg dir: {run}"
         );
-        // `go list` has to agree with the install, or it reports the non-race
-        // file set and import graph for archives that were built racy.
+        // `go list` needs `-race` as well. Otherwise it reports the files and
+        // imports of the ordinary build for archives built with `-race`.
         assert!(run.contains("list -race -json std"), "{run}");
     }
 
@@ -716,9 +709,8 @@ mod tests {
         assert!(!run.contains("_race"), "{run}");
     }
 
-    /// `build_lib` extracts from whichever pkg dir its factors name, so a race
-    /// consumer reads the race archive rather than silently getting the ordinary
-    /// one.
+    /// `build_lib` copies from the pkg directory that its factors name. Otherwise
+    /// a race consumer would silently get the ordinary archive.
     #[test]
     fn race_build_lib_reads_the_race_archive() {
         let vref = test_vref().with_race(true);
@@ -733,7 +725,7 @@ mod tests {
             run.contains("goroot/pkg/linux_arm64_race/runtime/race.a"),
             "{run}"
         );
-        // …and it deps on the race flavour of the install, not the ordinary one.
+        // It depends on the race variant of the install, not the ordinary one.
         let deps = match spec.config.get("deps").unwrap() {
             Value::Map(m) => m.clone(),
             other => panic!("expected deps map: {other:?}"),
@@ -762,7 +754,7 @@ mod tests {
             other => panic!("expected env map: {other:?}"),
         };
         assert!(matches!(env.get("CGO_ENABLED"), Some(Value::String(s)) if s == "1"));
-        // The compiler finds `as`/`ld` through PATH; without it cgo dies with
+        // The compiler finds `as`/`ld` through PATH. Without it cgo fails with
         // `cannot execute 'as'`.
         let pass = match spec.config.get("runtime_pass_env") {
             Some(Value::List(v)) => v.clone(),
@@ -771,8 +763,9 @@ mod tests {
         assert!(pass.contains(&Value::String("PATH".to_string())));
     }
 
-    /// darwin race stays hermetic: `runtime/race` is pure Go plus a syso there,
-    /// so no compiler dep, no cgo, no PATH passthrough.
+    /// A darwin race build stays hermetic. `runtime/race` is pure Go plus a syso
+    /// there, so the build needs no compiler dep, no cgo and no `PATH` from the
+    /// host.
     #[test]
     fn darwin_race_install_needs_no_c_compiler() {
         let spec = install(&race_factors("darwin"), V);

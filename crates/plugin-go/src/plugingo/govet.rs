@@ -26,8 +26,8 @@ pub const GOVET_OPTION: &str = "govet";
 /// license, the notices and the source beside it (`tools/heph-govet/package.sh`).
 const GOVET_FILE: &str = "govet/heph-govet";
 
-/// Where a release published a `heph-govet` for download, before the plugin had
-/// it: `//@heph/go/govet/<tag>:heph-govet`.
+/// Where older releases published a `heph-govet` for download:
+/// `//@heph/go/govet/<tag>:heph-govet`.
 const OLD_DOWNLOADS: &str = "//@heph/go/govet/";
 
 /// The addr that the `govet` option defaults to. A plugin made in process has no

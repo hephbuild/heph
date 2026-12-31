@@ -1,16 +1,21 @@
-//! `go_lint_inspect` — what a package's lint does, as one document (A18).
+//! `go_lint_inspect`: what a package's lint does, as one document.
 //!
 //! The per-package `lint-inspect` target reads the cached analyze reports the
-//! gate reads and runs `heph-govet -explain` over the module's golangci config,
-//! and writes two outputs: `text` (`lint-inspect.txt`, the human rendering)
-//! and `json` (`lint-inspect.json`: the config, the enabled linters with what
-//! enabled each (config:line), the caps, the exclusions, the suppressed
-//! findings by reason, and the same rendering as `text`). Nothing in the host
-//! knows of it (U27): it is read with the generic output flags,
+//! gate reads, and runs `heph-govet -explain` over the module's golangci
+//! config. It writes two outputs:
+//!
+//! - `text` (`lint-inspect.txt`): the human rendering.
+//! - `json` (`lint-inspect.json`): the config, the enabled linters with what
+//!   enabled each (config:line), the caps, the exclusions, the suppressed
+//!   findings by reason, and the same rendering as `text`.
+//!
+//! The host has no code for this target, because the engine knows no plugin.
+//! A user reads it with the generic output flags:
 //! `heph run //pkg:lint-inspect --cat-out --output text` (or `json`).
 //!
-//! Cacheable, and no other target reads it: after a passing `lint-check` it
-//! runs only `-explain`, everything upstream being a cache hit.
+//! The target is cacheable, and no other target reads it. After a passing
+//! `lint-check` it runs only `-explain`, because everything upstream is a
+//! cache hit.
 
 use crate::plugingo::deps::{DepGroups, DepShape, dep_inputs};
 use crate::plugingo::driver_lint::{
@@ -105,8 +110,8 @@ struct GoLintInspectSpec {
     /// analyze targets' reports, as the gate reads them), `govet_tool` (the
     /// heph-govet binary) and `config` (the module's `.golangci.yml`).
     deps: HashMap<String, Vec<String>>,
-    /// Per `report` dep, in order: the build it was analyzed under (A3), as
-    /// on the gate.
+    /// Per `report` dep, in order: the build (GOOS/GOARCH/tags variant) it was
+    /// analyzed under, as on the gate.
     report_builds: Vec<String>,
     /// The module path (heph-govet's `-heph-module`).
     #[spec(required)]
@@ -382,7 +387,7 @@ struct ExplainEntry {
 }
 
 /// The caps golangci-lint applies to what it prints. Display only: the gate
-/// fails on every finding (D13).
+/// fails on every finding.
 #[derive(Debug, serde::Serialize)]
 struct Caps {
     max_issues_per_linter: i64,
@@ -402,7 +407,7 @@ struct InspectDoc {
     linters: Vec<ExplainLinter>,
     caps: Caps,
     exclusions: ExplainExclusions,
-    /// By reason, over the reports the gate keeps (A3).
+    /// By reason, over the reports the gate keeps.
     suppressed: BTreeMap<String, Suppressed>,
     /// The human rendering of everything above.
     text: String,
@@ -620,8 +625,8 @@ mod tests {
         .unwrap()
     }
 
-    /// A18: a heph-govet that writes another `-explain` version is named as
-    /// the pinned heph-govet not matching this heph.
+    /// When a heph-govet writes another `-explain` version, the error says that
+    /// the pinned heph-govet does not match this heph.
     #[test]
     fn older_govet_is_named() {
         for v in [serde_json::Value::Null, serde_json::json!(0)] {

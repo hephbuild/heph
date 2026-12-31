@@ -1,22 +1,22 @@
 //! `go.toolchain_probe`: a launcher toolchain's GOROOT as a cached target
-//! output (D23).
+//! output.
 //!
 //! The provider synthesizes one probe per toolchain and consumer runner at
-//! `//@heph/go/probe:goroot@tool=<toolchain>,runner=<runner|local>` (D29). It
+//! `//@heph/go/probe:goroot@tool=<toolchain>,runner=<runner|local>`. The probe
 //! stages the toolchain as a per-file read-only tool, classifies it by the one
 //! rule consumers use ([`toolchain::classify_staged`]), and records
-//! [`ProbeRecord`]: a tree spawns nothing; a launcher is asked `go env GOROOT
-//! GOVERSION` in the probe environment, through the consumer's runner.
+//! [`ProbeRecord`]. For a tree it spawns nothing. A launcher is asked `go env
+//! GOROOT GOVERSION` in the probe environment, through the consumer's runner.
 //!
-//! - **Cached on this machine only** (D28): its output names a host path. With
-//!   no runner it declares that GOROOT in `host_paths`, so a vanished Go turns a
-//!   hit into a miss; under a runner the GOROOT is the runner's and the
-//!   fingerprint is the contract (D34).
-//! - **The host launcher's recorded GOVERSION is checked** (D36): a launcher
+//! - **Cached on this machine only**, because its output names a host path. With
+//!   no runner it declares that GOROOT in `host_paths`, so a Go that is gone
+//!   turns a hit into a miss. Under a runner the GOROOT is in the runner's
+//!   environment, and the runner's fingerprint stands for it.
+//! - **The host launcher's recorded GOVERSION is checked**: a launcher
 //!   carrying a `# heph-goversion:` line must match what the probe finds.
-//! - The def hash is [`PROBE_FORMAT_VERSION`] alone: the toolchain and the
-//!   runner key it through their hashouts, and a runner's address is in no def
-//!   hash (D35).
+//! - The def hash is [`PROBE_FORMAT_VERSION`] alone. The toolchain and the
+//!   runner key the probe through their hashouts, and a runner's address is in
+//!   no def hash.
 
 use crate::plugingo::toolchain::{
     self, HostRegime, ProbedGo, Shape, Staged, TOOLCHAIN_TOOL_ORIGIN, ToolchainEventReason,
@@ -46,7 +46,7 @@ use std::sync::Arc;
 /// Driver name of the probe target.
 pub const PROBE_DRIVER: &str = "go.toolchain_probe";
 /// The probe's package: outside `@heph/go/toolchain/`, so it is never read as
-/// a version (D29).
+/// a version.
 pub const PROBE_PKG: &str = "@heph/go/probe";
 /// The probe's target name.
 pub const PROBE_NAME: &str = "goroot";
@@ -54,10 +54,10 @@ pub const PROBE_NAME: &str = "goroot";
 pub const PROBE_LOCAL_RUNNER: &str = "local";
 /// The record file, relative to the probe's package.
 pub const PROBE_RECORD_FILE: &str = "goroot.json";
-/// Bump when the record or how it is computed changes (D32).
+/// Bump when the record or how it is computed changes.
 pub const PROBE_FORMAT_VERSION: u32 = 1;
 
-/// The host launcher's GOVERSION line, `# heph-goversion: <GOVERSION>` (D36).
+/// The host launcher's GOVERSION line, `# heph-goversion: <GOVERSION>`.
 pub(crate) const GOVERSION_MARKER: &str = "# heph-goversion: ";
 
 /// How much of a staged launcher the GOVERSION check reads. The host launcher
@@ -65,7 +65,7 @@ pub(crate) const GOVERSION_MARKER: &str = "# heph-goversion: ";
 /// carries no marker in its head.
 const MARKER_SCAN_LIMIT: u64 = 4096;
 
-/// What a probe wrote (D32). `{"shape":"tree"}` or
+/// What a probe wrote: `{"shape":"tree"}` or
 /// `{"shape":"launcher","goroot":…,"goversion":…}`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "shape", rename_all = "lowercase")]
@@ -83,7 +83,7 @@ impl ProbeRecord {
     }
 
     /// Parse a record a consumer read. A malformed one fails naming the probe,
-    /// the toolchain and its first 200 bytes (D32).
+    /// the toolchain and its first 200 bytes.
     pub(crate) fn parse(raw: &[u8], probe: &str, toolchain: &str) -> anyhow::Result<Self> {
         let checked = serde_json::from_slice::<Self>(raw)
             .map_err(anyhow::Error::from)
@@ -104,7 +104,7 @@ impl ProbeRecord {
     }
 }
 
-/// The probe for `toolchain` under a consumer's `runner` (D29). Both are
+/// The probe for `toolchain` under a consumer's `runner`. Both are
 /// canonical spellings, so every spelling of one pair names one probe.
 pub fn probe_addr(toolchain: &Addr, runner: Option<&Addr>) -> Addr {
     Addr::new(
@@ -136,10 +136,10 @@ pub(crate) fn own_probe_addr(gotool: &str, runner: Option<&Addr>) -> anyhow::Res
 /// Refuse a `toolchain_probe` other than `${runtime_read://<probe>}` of the
 /// consumer's own pair ([`own_probe_addr`]).
 ///
-/// The run takes its GOROOT from the record, and no key holds the record or
-/// which one it is, only that one is read (D35). The toolchain and the runner
-/// are hashed inputs, so the probe that follows from them is safe to leave
-/// out. Any other gives two targets with different GOROOTs one key.
+/// The run takes its GOROOT from the record. A key holds only that a record is
+/// read, not its content or which one it is. The toolchain and the runner are
+/// hashed inputs, so the probe that follows from them is safe to leave out. With
+/// any other probe, two targets with different GOROOTs would share one key.
 pub(crate) fn check_own_probe(
     probe: Option<&Deferred<String>>,
     gotool: &str,
@@ -290,8 +290,9 @@ impl Default for GoToolchainProbeDriver {
 }
 
 /// The value of the staged launcher's `# heph-goversion:` line, or `None` when
-/// it has none (a target-mode launcher, not checked). Twice, empty, non-UTF-8
-/// or carrying a control byte (a `\r`) is malformed (D36).
+/// it has none (a target-mode launcher, not checked). A line that appears twice,
+/// or whose value is empty, non-UTF-8 or holds a control byte (a `\r`), is
+/// malformed.
 pub(crate) fn parse_goversion_marker(bytes: &[u8]) -> anyhow::Result<Option<String>> {
     let key = GOVERSION_MARKER.trim_end().as_bytes();
     let mut found: Option<String> = None;
@@ -376,7 +377,7 @@ impl ManagedDriver for GoToolchainProbeDriver {
                         collect: true,
                     }],
                 }],
-                // This machine only (D28): the record names a host path.
+                // This machine only: the record names a host path.
                 cache: CacheConfig::on(false),
                 hash,
                 resources: spec.resources,
@@ -472,7 +473,8 @@ impl ManagedDriver for GoToolchainProbeDriver {
             .await
             .with_context(|| format!("write {}", out.display()))?;
 
-        // D34: a host path only where it is this host's.
+        // Declared only without a runner. The engine checks `host_paths` on this
+        // host's filesystem, and a runner's GOROOT can be inside an image.
         let host_paths =
             match &record {
                 ProbeRecord::Launcher { goroot, .. } if def.runner.is_none() => {
@@ -539,8 +541,8 @@ pub(crate) mod tests {
         config
     }
 
-    /// D35 for a driver whose `parse` takes some more config: whether it reads
-    /// a probe is in its def hash, and not which one.
+    /// For a driver whose `parse` takes some more config: its def hash holds
+    /// whether it reads a probe, and not which one.
     pub(crate) async fn assert_hashes_whether_it_reads_a_probe<F>(
         gotool: &str,
         parse: impl Fn(Vec<(String, Value)>) -> F,
@@ -727,7 +729,7 @@ pub(crate) mod tests {
         assert_eq!(def.inputs.len(), 1, "no runner input under `local`");
     }
 
-    /// D35: the runner keys the probe through its hashout, never its address.
+    /// The runner keys the probe through its hashout, never its address.
     #[tokio::test]
     async fn the_runner_address_is_not_in_the_def_hash() {
         let d = GoToolchainProbeDriver::new();
@@ -1016,7 +1018,7 @@ pub(crate) mod tests {
         );
     }
 
-    // ---- D36: the host launcher's GOVERSION marker ----
+    // ---- the host launcher's GOVERSION marker ----
 
     fn marker(bytes: &[u8]) -> anyhow::Result<Option<String>> {
         parse_goversion_marker(bytes)
@@ -1096,11 +1098,11 @@ pub(crate) mod tests {
     #[test]
     fn goversion_check_non_utf8() {
         assert!(marker(b"# heph-goversion: go\xff1\n").is_err());
-        // Non-UTF-8 elsewhere (a binary launcher) is not the marker's business.
+        // Non-UTF-8 elsewhere (a binary launcher) is not an error.
         assert_eq!(marker(b"\x7fELF\xff\xfe\n\x00\x01").expect("ok"), None);
     }
 
-    // ---- D34 ----
+    // ---- host_paths ----
 
     struct PassThrough {
         request_id: String,

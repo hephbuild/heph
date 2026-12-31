@@ -4,8 +4,8 @@ use hmodel::htaddr::Addr;
 use hplugin::provider::TargetSpec;
 use std::collections::HashMap;
 
-/// Generates a `_go_mod` target that groups go.mod / go.sum pluginfs deps so the engine
-/// tracks them as proper inputs. Uses the group driver for transparent dep passthrough.
+/// Generates a `_go_mod` target that groups the go.mod / go.sum pluginfs deps, so the
+/// engine tracks them as inputs. The group driver passes the deps through unchanged.
 pub fn build_spec(addr: Addr, mod_files: &[String]) -> TargetSpec {
     let pkg = addr.package.as_str();
 

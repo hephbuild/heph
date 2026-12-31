@@ -57,15 +57,14 @@ pub use plugin_sdk::WalkIgnore;
 pub use provider::{Config, Provider};
 // `DEFAULT_GO_VERSION` / `HOST` / `checksum_key` are re-exported for the
 // `plugingo-e2e` harness: it must pin the same toolchain this provider does and
-// render `checksums` keys exactly as the driver looks them up. It used to spell
-// its own copies, which is a silent-failure shape — a checksum key that matches
-// nothing is not an error, it downloads the SDK unverified (the driver only
-// warns), so a drifted copy leaves the suite green while it tests an unverified
-// toolchain.
+// render `checksums` keys exactly as the driver looks them up. A copy in the
+// harness could differ without a failure. For a checksum key that matches nothing,
+// the driver only warns and downloads the SDK unverified, so the suite would pass
+// on an unverified toolchain.
 pub use toolchain::{DEFAULT_GO_VERSION, GoToolchainDriver, HOST, checksum_key};
 // The `std:install` prelude, for the `plugingo-e2e` test that runs it on a
-// staged toolchain beside the managed drivers' GOROOT arithmetic (I7). A copy
-// of the prelude there would test the copy.
+// staged toolchain and compares its GOROOT with the one the managed drivers
+// compute. A copy of the prelude there would test the copy.
 pub use addr_util::go_run_prelude;
 // A `package.bin`, for the test in `crates/e2e` that runs `go.testmain` on a
 // machine without Go.
@@ -110,7 +109,7 @@ pub fn managed_drivers(
         Box::new(GoLintGateDriver::new()),
         // Fix: applies the report's suggested fixes back into source (codegen).
         Box::new(GoLintFixDriver::new()),
-        // Inspect: what a package's lint enables and suppresses (A18).
+        // Inspect: what a package's lint enables and suppresses.
         Box::new(GoLintInspectDriver::new().with_default_runner(runner.clone())),
         // Formatters (gofmt/gofumpt/goimports) via heph-govet's -format mode.
         Box::new(GoFormatDriver::fix().with_default_runner(runner.clone())),

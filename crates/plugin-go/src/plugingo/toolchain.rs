@@ -17,7 +17,7 @@
 //! finds. Non-hermetic by construction.
 //!
 //! With `gotool = "//pkg:go"` ([`is_target_ref`]) the toolchain comes from
-//! another *target* — e.g. `//@heph/bin:go` (host `go` exposed by the hostbin
+//! another *target*, e.g. `//@heph/bin:go` (host `go` exposed by the hostbin
 //! provider) or a `//some/pkg:go` built by the nix driver. How hermetic the
 //! result is then depends entirely on what that target produces.
 //!
@@ -27,14 +27,9 @@
 //! effective runner; the go provider writes it on every managed spec it emits.
 //!
 //! The SDK is cached as the full tree (`go` + `pkg/tool` + `lib` + `src` +
-//! version/env metadata; `api/test/doc/misc` excluded — nothing reads them).
-//! Consumers don't copy it: a tool is staged read-only, so its size is
-//! irrelevant per consumer — there is nothing to gain from a trimmed
-//! per-consumer subset.
-//!
-//! This is the in-Rust analogue of how the `v1` Go plugin builds the standard
-//! library from source in-sandbox — except here the toolchain itself is also
-//! hermetic, so the build depends on nothing host-installed.
+//! version/env metadata). `api`, `test`, `doc` and `misc` are excluded, because
+//! nothing reads them. Consumers don't copy the tree: a tool is staged
+//! read-only, so a smaller subset per consumer would gain nothing.
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -59,24 +54,20 @@ use std::sync::Arc;
 
 /// A convenient pinned Go release for tests and as a documented example. The
 /// provider requires the toolchain to be chosen explicitly (`gotool` option),
-/// so this is not an implicit default for real builds — only a constant the
-/// test helpers and examples reference. A hermetic version's tarball SHA-256 may
-/// be supplied via the provider's optional `checksums` config option (see
-/// [`checksum_key`]) to enforce verification; there is no built-in checksum
-/// table, and an absent entry downloads unverified.
+/// so this is not an implicit default for real builds. See [`checksum_key`] for
+/// how a pinned version's tarball is verified.
 ///
-/// Kept equal to the devenv shell's Go and to `tools/heph-govet/go.mod`: Go
+/// Keep it equal to the devenv shell's Go and to `tools/heph-govet/go.mod`. Go
 /// 1.27.2 changed the export data format, so heph-govet must be built with a Go
 /// at least as new as the one that compiled the archives it reads.
 pub const DEFAULT_GO_VERSION: &str = "1.27.4";
 
-/// Frozen Go version the def-hash **golden** tests build their canonical defs
-/// from. Deliberately *not* [`DEFAULT_GO_VERSION`]: those goldens exist to catch
-/// an accidental change to the def-hash *format*, and the toolchain version is a
-/// legitimate hash input, so tracking the default would move every golden on
-/// every Go bump — training the reader to re-stamp the constant and dissolving
-/// the guard. Bumping the pinned toolchain must not touch a golden; this never
-/// changes.
+/// The Go version the def-hash **golden** tests build their canonical defs from.
+/// It never changes. It is deliberately not [`DEFAULT_GO_VERSION`]: the goldens
+/// catch an accidental change to the def-hash *format*, and the toolchain
+/// version is a legitimate hash input. If they followed the default, every Go
+/// bump would move every golden, and a real format change would go unnoticed
+/// among them.
 #[cfg(test)]
 pub(crate) const HASH_GOLDEN_GO_VERSION: &str = "1.26.4";
 
@@ -106,11 +97,11 @@ pub fn is_target_ref(spec: &str) -> bool {
 /// Threaded everywhere as the `go_version` string; classify with [`classify`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Toolchain<'a> {
-    /// `gotool = "host"` — host `go` resolved from `PATH` / `go env GOROOT`.
+    /// `gotool = "host"`: host `go` resolved from `PATH` / `go env GOROOT`.
     Host,
-    /// `gotool = "//pkg:go"` — a target producing the toolchain (hostbin, nix, …).
+    /// `gotool = "//pkg:go"`: a target producing the toolchain (hostbin, nix, …).
     Target(&'a str),
-    /// `gotool = "1.27.0"` — a pinned hermetic SDK downloaded from go.dev.
+    /// `gotool = "1.27.0"`: a pinned hermetic SDK downloaded from go.dev.
     Hermetic(&'a str),
 }
 
@@ -157,19 +148,20 @@ pub const TOOLCHAIN_DRIVER: &str = "go.toolchain";
 /// consumer's GOROOT, is `{pkg}/go` in the tree the tool is staged under.
 pub const SDK_DIR: &str = "go";
 
-/// The SDK's tools (D7): the files a consumer runs, the toolchain target's
-/// outputs, as `(output group, path)`. Exactly one is named `go` (I2); `gofmt`
-/// stays for users who reach the SDK as a tool. Each is its own output group,
-/// because a tool reference holds every group it selects to one file, and one
-/// with no `output` selects them all. Paths are relative to [`SDK_DIR`].
+/// The SDK's tools: the files a consumer runs, the toolchain target's outputs,
+/// as `(output group, path)`. Exactly one is named `go`, because a consumer
+/// finds it by that name. `gofmt` is for users who reach the SDK as a tool.
+/// Each is its own output group: a tool reference holds every group it selects
+/// to one file, and a reference with no `output` selects them all. Paths are
+/// relative to [`SDK_DIR`].
 const TOOLCHAIN_TOOLS: [(&str, &str); 2] = [("go", "bin/go"), ("gofmt", "bin/gofmt")];
 
-/// The rest of the GOROOT tree, declared as `support_files` (D2, D7), which is
-/// what makes the SDK a tree (I1): the compiler and linker (`pkg/tool`), `lib/`,
-/// the std sources (`src/`, needed by `go list` and std-from-source), and the
-/// version/env metadata. A trailing slash marks a directory tree. `api/`,
-/// `test/`, `doc/`, `misc/` are deliberately omitted — no consumer reads them,
-/// so they never reach the stage.
+/// The rest of the GOROOT tree, declared as `support_files`, which is what makes
+/// a consumer read the SDK as a tree. It holds the compiler and linker
+/// (`pkg/tool`), `lib/`, the std sources (`src/`, needed by `go list` and
+/// std-from-source), and the version/env metadata. A trailing slash marks a
+/// directory tree. `api/`, `test/`, `doc/` and `misc/` are deliberately omitted,
+/// because no consumer reads them.
 const TOOLCHAIN_SUPPORT: [&str; 5] = ["pkg/", "lib/", "src/", "go.env", "VERSION"];
 
 /// `entries` under [`SDK_DIR`], relative to the toolchain package.
@@ -194,11 +186,10 @@ fn pkg_output_path(pkg: &str, p: &str) -> Path {
 
 /// Lookup key for a tarball SHA-256 in the provider's `checksums` config map:
 /// `"<version>/<goos>/<goarch>"`, e.g. `"1.27.0/darwin/arm64"`. There is no
-/// built-in checksum table — each version's checksum is supplied via config
-/// (`checksums:` under the go plugin's `options:`), keeping the binary free of
-/// release-specific data and letting users pin new versions without a source
-/// change. Checksums are **optional**: a missing entry downloads the SDK
-/// unverified (the driver logs a warning); supply one to enforce verification.
+/// built-in checksum table. Each version's checksum is supplied via config
+/// (`checksums:` under the go plugin's `options:`), so users can pin a new
+/// version without a source change. Checksums are **optional**: a missing entry
+/// downloads the SDK unverified (the driver logs a warning).
 /// Sourced from <https://go.dev/dl/?mode=json>.
 pub fn checksum_key(version: &str, goos: &str, goarch: &str) -> String {
     format!("{version}/{goos}/{goarch}")
@@ -215,7 +206,7 @@ pub fn toolchain_pkg(version: &str) -> String {
     format!("{TOOLCHAIN_PKG_PREFIX}/{version}")
 }
 
-/// What a package under [`TOOLCHAIN_PKG_PREFIX`] names (D17): the synthesized
+/// What a package under [`TOOLCHAIN_PKG_PREFIX`] names: the synthesized
 /// host toolchain, or a pinned release. Typed so `host` can never reach
 /// [`sdk_url`] or a version parse as if it were a release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,11 +236,11 @@ pub fn version_from_pkg(pkg: &str) -> Option<ToolchainPkg<'_>> {
     Some(ToolchainPkg::Pinned(rest))
 }
 
-/// Driver of the synthesized host toolchain target (D5).
+/// Driver of the synthesized host toolchain target.
 pub const HOST_TOOLCHAIN_DRIVER: &str = "go.host_toolchain";
 
-/// `//@heph/go/toolchain/host:go`: the host toolchain as a target (D5). No
-/// args: its def hash carries the host platform instead.
+/// `//@heph/go/toolchain/host:go`: the host toolchain as a target. No args:
+/// its def hash carries the host platform instead.
 pub fn host_toolchain_addr() -> Addr {
     Addr::new(
         PkgBuf::from(toolchain_pkg(HOST)),
@@ -259,7 +250,7 @@ pub fn host_toolchain_addr() -> Addr {
 }
 
 /// The `//@heph/go/toolchain/<version>:go` address. The toolchain runs on (and
-/// is keyed by) the *host* platform — Go cross-compiles to any GOOS/GOARCH from
+/// is keyed by) the *host* platform. Go cross-compiles to any GOOS/GOARCH from
 /// one SDK, so target factors never enter here.
 pub(crate) fn toolchain_addr_on(version: &str, host: HostPlatform) -> Addr {
     Addr::new(
@@ -299,8 +290,8 @@ impl HostPlatform {
 
 /// The directory of the scratch mount the host resolved and locked for `env`
 /// (`GOCACHE`, `GOMODCACHE`). Always present for a target that references the
-/// scratch: `--no-scratch` supplies an empty mount rather than none, so there is
-/// nothing to fall back to and nothing to guess.
+/// scratch: `--no-scratch` supplies an empty mount rather than none, so no
+/// fallback is needed.
 pub(crate) fn scratch_dir(
     req: &ManagedRunRequest<'_, '_>,
     env: &str,
@@ -327,11 +318,11 @@ pub(crate) fn scratch_dir(
 /// - `GOTOOLCHAIN=local` and `GOWORK=off` pin the toolchain to the staged SDK
 ///   and ignore any workspace `go.work`, whatever the host config.
 /// - `GOENV=off`: a `go env -w` file under the host's `HOME` (a `GOFLAGS`, say)
-///   would change what an action builds under the same key (D20).
-/// - `CGO_ENABLED` is pinned rather than autodetected: autodetection is
-///   `PATH`-dependent and drifts across hosts (an Ubuntu host with gcc on `PATH`
-///   pulls `runtime/cgo` into the listing, but later link steps run without it,
-///   breaking importcfg). It is `0` for every ordinary build and `1` only for a
+///   would change what an action builds under the same key.
+/// - `CGO_ENABLED` is pinned, because Go's own detection depends on `PATH` and
+///   so differs between hosts. On an Ubuntu host with gcc on `PATH` it pulls
+///   `runtime/cgo` into the listing, but later link steps run without it, which
+///   breaks importcfg. It is `0` for every ordinary build and `1` only for a
 ///   race build off darwin ([`crate::plugingo::factors::cgo_required`]), the
 ///   same in the golist, compile and link sandboxes.
 /// - `GOEXPERIMENT` only when the variant sets one.
@@ -365,24 +356,25 @@ pub(crate) fn go_tool_env(
 }
 
 // ---------------------------------------------------------------------
-// The toolchain contract (I1, I2, D6): `go` by name among a tool's outputs,
-// GOROOT by path arithmetic for a tree and from the probe for a launcher.
+// The toolchain contract: a consumer finds `go` by name among a tool's outputs.
+// GOROOT comes from path arithmetic for a tree and from the probe for a
+// launcher.
 // ---------------------------------------------------------------------
 
-/// The `unpack_root` a Go consumer stages its toolchain tool under (D11):
-/// plugin-go's own, so nothing ties it to plugin-exec's.
+/// The `unpack_root` a Go consumer stages its toolchain tool under. It is
+/// plugin-go's own and does not have to match plugin-exec's.
 pub(crate) const GO_TOOLS_UNPACK_ROOT: &str = "gotools";
 
-/// The tool group the toolchain is staged in (D8): `$TOOL_GO` on a `bash`
-/// target such as `std:install`.
+/// The tool group the toolchain is staged in: `$TOOL_GO` on a `bash` target
+/// such as `std:install`.
 pub(crate) const TOOLCHAIN_TOOL_GROUP: &str = "go";
 
-/// The `origin_id` of the toolchain tool input: the tool group `go` (D8).
+/// The `origin_id` of the toolchain tool input: the tool group `go`.
 pub(crate) const TOOLCHAIN_TOOL_ORIGIN: &str = "tool|go";
 
-/// What the engine's error says when a toolchain is not one file (D19, D33):
-/// the migration from a directory output, before and after. The engine
-/// appends it to its own tool-shape error; it is off every hash.
+/// What the engine's error says when a toolchain is not one file: the migration
+/// from a directory output, before and after. The engine appends it to its own
+/// tool-shape error. No hash covers it.
 pub(crate) const TOOLCHAIN_TOOL_HINT: &str = "\
 A Go toolchain is one output file named `go`; a GOROOT tree declares the rest \
 as `support_files` (docs/GO_MODULES.md, \"Migrating a directory output\"):
@@ -403,10 +395,10 @@ pub(crate) fn action_toolchain_input(
     }))
 }
 
-/// The toolchain as a consumer declares it (I3): a hashed, staged `Tool`
-/// input, read-only and staged per file, so the `go` file is placed inside the
-/// tool tree rather than reached through a link out of it. It carries the
-/// migration hint for a toolchain of the wrong shape (D19).
+/// The toolchain as a consumer declares it: a hashed, staged `Tool` input,
+/// read-only and staged per file. Per file, the `go` file is placed inside the
+/// tool tree rather than reached through a link out of it. The input carries
+/// the migration hint for a toolchain of the wrong shape.
 pub(crate) fn toolchain_tool_input(
     r#ref: hplugin::driver::TargetAddr,
 ) -> hplugin::driver::targetdef::Input {
@@ -437,7 +429,8 @@ pub(crate) fn toolchain_tool_input(
     }
 }
 
-/// The two shapes a toolchain is declared as (I1).
+/// The two shapes a toolchain is declared as. The declaration alone decides;
+/// nothing is inferred from the staged layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Shape {
     /// The origin carries `support_files`: a GOROOT tree.
@@ -474,7 +467,7 @@ pub(crate) enum Staged {
         go: std::path::PathBuf,
         goroot: std::path::PathBuf,
     },
-    /// GOROOT is the probe's answer (D23).
+    /// GOROOT is the answer of the probe target.
     Launcher { go: std::path::PathBuf },
 }
 
@@ -516,7 +509,8 @@ pub(crate) fn staged_listing(paths: &[std::path::PathBuf], root: &std::path::Pat
     out
 }
 
-/// Classify a staged toolchain (I1, I2; "Finding `go` and GOROOT" steps 1–2).
+/// Classify a staged toolchain: find its one file named `go`, and for a tree
+/// its GOROOT.
 ///
 /// `lines` are the toolchain origin's list lines; `has_support` is whether the
 /// origin carries `Support` artifacts, which is the declaration that makes it a
@@ -615,8 +609,8 @@ pub(crate) struct ToolchainInput {
 
 impl ToolchainInput {
     /// The toolchain tool input of `origin` in `inputs`. Every member of a
-    /// `group` used as the toolchain shares the origin and its list; any
-    /// member's support files make it a tree (I1).
+    /// `group` used as the toolchain shares the origin and its list, and any
+    /// member's support files make it a tree.
     pub(crate) fn from_inputs(inputs: &[ManagedRunInput], origin: &str) -> anyhow::Result<Self> {
         let mut of_origin = inputs.iter().filter(|m| m.input.origin_id == origin);
         let has_support = of_origin.clone().any(|m| {
@@ -667,13 +661,13 @@ pub(crate) fn toolchain_tool_addr_on(gotool: &str, host: HostPlatform) -> anyhow
     })
 }
 
-/// The `go` and GOROOT a managed Go driver runs ("Finding `go` and GOROOT"),
-/// shared by `go.golist`, `go.compile`, `go.link` and `go.download`.
+/// The `go` and GOROOT a managed Go driver runs, shared by `go.golist`,
+/// `go.compile`, `go.link` and `go.download`.
 ///
 /// Reads the toolchain tool input ([`toolchain_tool_input`]) from `req`'s
-/// inputs and, when the def carries one, the probe record `probe` resolves to
-/// (D27: `${runtime_read://<probe>}`, `None` in pinned mode). The list read
-/// and the tree's `pkg/tool` check run on the blocking pool.
+/// inputs and, when the def carries one, the probe record `probe` resolves to.
+/// `probe` is `${runtime_read://<probe>}`, or `None` in pinned mode. The list
+/// read and the tree's `pkg/tool` check run on the blocking pool.
 ///
 /// Everything that borrows `req` happens before the returned future is
 /// polled, so the future holds no borrow of it and a caller may take `req`
@@ -709,9 +703,10 @@ pub(crate) fn resolve_consumer_toolchain(
     }
 }
 
-/// Combine a consumer's own classification with the probe's record (D32): a
-/// tree's GOROOT is its own arithmetic, a launcher's is the record's. A
-/// disagreement fails naming both; a launcher without a record is a wiring bug.
+/// Combine a consumer's own classification with the probe's record. A tree's
+/// GOROOT is computed from its own path, a launcher's is the record's. When the
+/// two disagree, the error names both. A launcher without a record is a bug in
+/// how the spec was built.
 pub(crate) fn resolve_go_toolchain(
     toolchain: &str,
     probe: Option<&str>,
@@ -757,20 +752,21 @@ pub(crate) fn resolve_go_toolchain(
 }
 
 // ---------------------------------------------------------------------
-// The probe environment (D15, D30) and the probe itself.
+// The probe environment and the probe itself.
 // ---------------------------------------------------------------------
 
-/// The fixed probe environment (D15), the one table both the probe target and
-/// std:install's prelude ([`go_probe_env_shell`]) read. Never the calling
-/// action's: the cached answer must not depend on which driver probed first.
+/// The fixed probe environment, the one table both the probe target and
+/// std:install's prelude ([`go_probe_env_shell`]) read. Never use the calling
+/// action's environment: the cached answer must not depend on which driver
+/// probed first.
 const PROBE_ENV: [(&str, &str); 3] = [
     ("GOENV", "off"),
     ("GOTOOLCHAIN", "local"),
     ("GOWORK", "off"),
 ];
 
-/// Unset in the probe's shell (D30), *inside* the runner, because a runner may
-/// export it and a target's env cannot remove a variable a runner sets.
+/// Unset in the probe's shell, *inside* the runner, because a runner may export
+/// it and a target's env cannot remove a variable a runner sets.
 const PROBE_UNSET: &str = "GOROOT";
 
 /// The script every GOROOT probe runs under `/bin/sh`: [`PROBE_UNSET`] unset,
@@ -808,7 +804,7 @@ pub(crate) struct ProbedGo {
     pub(crate) goversion: String,
 }
 
-/// A GOROOT a probe may record: absolute, one line, no control bytes (D32).
+/// A GOROOT a probe may record: absolute, one line, no control bytes.
 pub(crate) fn check_probed_goroot(goroot: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         !goroot.is_empty(),
@@ -849,8 +845,9 @@ pub(crate) fn parse_probe_output(stdout: Vec<u8>) -> anyhow::Result<ProbedGo> {
 }
 
 /// Ask `go` (a path, or a bare `go` the runner's `PATH` resolves) for its
-/// GOROOT and GOVERSION in the probe environment, in `cwd`, through `runner`
-/// (I8). Fails with `go`'s stderr on a non-zero exit.
+/// GOROOT and GOVERSION in the probe environment, in `cwd`, through `runner`.
+/// `runner` must be the one the consumers run under: probing elsewhere names
+/// the wrong Go. Fails with `go`'s stderr on a non-zero exit.
 pub(crate) async fn probe_go_env(
     go: &std::path::Path,
     cwd: &std::path::Path,
@@ -884,7 +881,7 @@ pub(crate) async fn probe_go_env(
 }
 
 // ---------------------------------------------------------------------
-// Events (D33): typed, with a stable `reason`.
+// Events: typed, with a stable `reason`.
 // ---------------------------------------------------------------------
 
 /// Why a toolchain was pulled or probed. Its `as_str` is a stable contract.
@@ -908,7 +905,7 @@ impl ToolchainEventReason {
     }
 }
 
-/// Host mode's caching regime (D26, D33).
+/// How the host toolchain is cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HostRegime {
     /// No runner: never cached, runs once per request.
@@ -969,7 +966,7 @@ pub(crate) fn toolchain_probe_event(
     );
 }
 
-/// One per resolved toolchain (D33): pulled because its consumer executed.
+/// One per resolved toolchain: pulled because its consumer executed.
 fn toolchain_resolved_event(
     toolchain: &str,
     shape: Shape,
@@ -1002,8 +999,8 @@ pub fn build_spec(
     config.insert("goos".to_string(), Value::String(host_goos.to_string()));
     config.insert("goarch".to_string(), Value::String(host_goarch.to_string()));
     config.insert("sha256".to_string(), Value::String(sha256.to_string()));
-    // The tools are the outputs, the rest of the tree is support files (D7):
-    // consumers stage it per file as a tool (I3), so `go` lands inside the tree.
+    // The tools are the outputs, the rest of the tree is support files.
+    // Consumers stage it per file as a tool, so `go` lands inside the tree.
     let list = |paths: Vec<String>| Value::List(paths.into_iter().map(Value::String).collect());
     config.insert(
         "out".to_string(),
@@ -1047,7 +1044,7 @@ struct GoToolchainSpec {
     /// Declared outputs (the SDK's tools), grouped by name → list of
     /// package-relative paths.
     out: HashMap<String, Vec<String>>,
-    /// The rest of the GOROOT tree, package-relative (D7).
+    /// The rest of the GOROOT tree, package-relative.
     support_files: Vec<String>,
     /// What the target reserves from the resource pools while it runs, e.g.
     /// `{"cpu": 2}`. Defaults to 1 cpu. Never hashed.
@@ -1060,7 +1057,7 @@ struct GoToolchainDef {
     goos: String,
     goarch: String,
     sha256: String,
-    /// The declared partition (D7): output groups and their paths, sorted by
+    /// The declared partition: output groups and their paths, sorted by
     /// group, then the support files. Which file is a tool and which a support
     /// file decides how a consumer reads the SDK, so it is hashed.
     out: Vec<(String, Vec<String>)>,
@@ -1068,9 +1065,7 @@ struct GoToolchainDef {
 }
 
 /// Bump to invalidate cached toolchain artifacts when the extract layout or
-/// output-group partitioning changes. v2: split into `""`/`"tool"` groups.
-/// v4: tools `go/bin/go` and `go/bin/gofmt`, each its own group (`go`,
-/// `gofmt`), and the rest of the tree as support files.
+/// output-group partitioning changes.
 const GO_TOOLCHAIN_FORMAT_VERSION: u32 = 4;
 
 impl Hash for GoToolchainDef {
@@ -1181,10 +1176,9 @@ impl ManagedDriver for GoToolchainDriver {
         let expected = def.sha256.clone();
         let version = def.version.clone();
 
-        // Download + verify + extract is blocking IO/CPU; keep it off the async
-        // runtime. Cancellation is honored by racing the join handle against the
-        // token (the blocking work itself can't be interrupted mid-syscall, but
-        // we stop awaiting it promptly on cancel).
+        // Download + verify + extract is blocking IO/CPU, so it stays off the
+        // async runtime. On cancel the run stops waiting for the blocking job,
+        // but the job itself cannot be interrupted in the middle of a syscall.
         let work = tokio::task::spawn_blocking(move || {
             download_verify_extract(&url, &expected, &version, &tarball, &dest)
         });
@@ -1271,9 +1265,9 @@ fn extract_sdk(
 /// Compare the downloaded tarball's `got` SHA-256 against the `expected` one.
 /// Checksum verification is optional: an empty `expected` (no `checksums` entry
 /// configured for this version/platform) means the SDK is downloaded
-/// **unverified** — allowed, but logged as a warning since it drops the
-/// supply-chain guarantee. A non-empty `expected` that doesn't match fails the
-/// build closed.
+/// **unverified**. That is allowed, but logged as a warning, because nothing
+/// then detects a tampered download. A non-empty `expected` that doesn't match
+/// fails the build.
 fn verify_checksum(expected: &str, got: &str, version: &str, url: &str) -> anyhow::Result<()> {
     if expected.is_empty() {
         tracing::warn!(
@@ -1298,7 +1292,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// A consumer's def declares exactly one toolchain input: the tool `go`,
-    /// `toolchain` (formatted), hashed, read-only and staged per file (I3).
+    /// `toolchain` (formatted), hashed, read-only and staged per file.
     pub(crate) fn assert_declares_toolchain_tool(def: &TargetDef, toolchain: &str) {
         let mut tools = def
             .inputs
@@ -1329,11 +1323,11 @@ pub(crate) mod tests {
                 .get(hplugin::driver::targetdef::TOOL_HINT_ANNOTATION)
                 .map(String::as_str),
             Some(TOOLCHAIN_TOOL_HINT),
-            "the migration hint (D19)"
+            "the migration hint"
         );
         assert!(
             !def.inputs.iter().any(|i| i.origin_id.contains("gosdk")),
-            "no `gosdk` dep (D8)"
+            "no `gosdk` dep"
         );
     }
 
@@ -1346,7 +1340,7 @@ pub(crate) mod tests {
         ]
     }
 
-    /// The toolchain input carries the migration (D19, D33): it names
+    /// The toolchain input carries the migration hint: it names
     /// `support_files`, the doc section and a before and after that match
     /// `docs/GO_MODULES.md`'s, so the engine's tool-shape error says how to
     /// fix a directory output.
@@ -1410,9 +1404,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_version_from_pkg() {
-        // A version that is deliberately *not* `DEFAULT_GO_VERSION`, so the
-        // explicit case cannot pass by accidentally agreeing with the default
-        // the bare-prefix case below asserts.
+        // Deliberately not `DEFAULT_GO_VERSION`: with that version, this case
+        // would also pass if the package's version were ignored.
         assert_eq!(
             version_from_pkg("@heph/go/toolchain/1.25.0"),
             Some(ToolchainPkg::Pinned("1.25.0"))
@@ -1427,8 +1420,8 @@ pub(crate) mod tests {
         assert_eq!(version_from_pkg("@heph/go/toolchain/1.27.0/extra"), None);
     }
 
-    /// D17, O3: `host` is classified, never handed out as a release, and the
-    /// probe package is not a toolchain package at all.
+    /// `host` is classified, never handed out as a release, and the probe
+    /// package is not a toolchain package at all.
     #[test]
     fn host_package_is_not_a_version() {
         assert_eq!(
@@ -1460,8 +1453,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// D6: `go` is the one listed file named `go`; none and two are errors
-    /// naming the toolchain and what it staged; a duplicated line is one file.
+    /// `go` is the one listed file named `go`. None and two are errors that name
+    /// the toolchain and what it staged. A duplicated line is one file.
     #[test]
     fn go_is_found_by_name_among_tool_outputs() {
         let root = std::path::Path::new("/sb/exec_gotools");
@@ -1492,8 +1485,8 @@ pub(crate) mod tests {
         assert!(two.contains("a/go") && two.contains("b/go"), "{two}");
     }
 
-    /// I1, I2 for trees: GOROOT is `go`'s grandparent, `bin/` its parent, and
-    /// `<GOROOT>/pkg/tool` a directory, a link to one included. No subprocess:
+    /// For a tree, GOROOT is `go`'s grandparent, `bin/` its parent, and
+    /// `<GOROOT>/pkg/tool` a directory or a link to one. No subprocess runs:
     /// the `go` files here are not executable.
     #[test]
     fn tree_goroot_is_the_go_files_grandparent() {
@@ -1537,8 +1530,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// Diagnosability: every contract error names the toolchain, the shape it
-    /// was read as, why, and the fix.
+    /// Every contract error names the toolchain, the shape it was read as, why,
+    /// and the fix.
     #[test]
     fn contract_errors_name_shape_reason_and_fix() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1596,9 +1589,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// D33: a probe run carries a stable `reason` and, for host, its regime;
-    /// one event per resolved toolchain names toolchain, shape, goroot and
-    /// source. Both are `debug`: neither may print on an ordinary build.
+    /// A probe run carries a stable `reason` and, for the host toolchain, its
+    /// regime. One event per resolved toolchain names toolchain, shape, goroot
+    /// and source. Both are `debug`: neither may print on an ordinary build.
     #[test]
     fn toolchain_events_name_the_reason() {
         use tracing_subscriber::layer::SubscriberExt as _;
@@ -1672,7 +1665,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A runner that exports a caller-ish environment: `GOROOT` (as devenv's
+    /// A runner that exports a developer's environment: `GOROOT` (as devenv's
     /// `languages.go` does) and the knobs the probe pins.
     struct ExportingRunner {
         request_id: String,
@@ -1709,7 +1702,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// D15, D30: the probe sees `GOROOT` unset, `GOTOOLCHAIN=local`,
+    /// The probe sees `GOROOT` unset, `GOTOOLCHAIN=local`,
     /// `GOWORK=off`, `GOENV=off`, in the given directory, with no runner and
     /// under one that exports all four.
     #[tokio::test]
@@ -1822,9 +1815,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// D2, D7: the pinned SDK's tools are its outputs and the rest of the
-    /// GOROOT is `support_files`; api/test/doc/misc are in neither; and the
-    /// def hash covers which file is in which half.
+    /// The pinned SDK's tools are its outputs and the rest of the GOROOT is
+    /// `support_files`. api/test/doc/misc are in neither. The def hash covers
+    /// which file is in which half.
     #[tokio::test]
     async fn pinned_sdk_is_tools_and_support_files() {
         let pinned = || {
