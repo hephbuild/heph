@@ -222,6 +222,45 @@ async fn a_wrap_runners_ca_joins_for_its_targets_only() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The store has 5 seconds to answer. A cancelled run does not wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_cancelled_while_heph_looks_stops_at_once() -> anyhow::Result<()> {
+    #[derive(Default)]
+    struct Hangs(tokio::sync::Notify);
+    impl OsStore for Hangs {
+        fn read(&self) -> anyhow::Result<OsCas> {
+            self.0.notify_one();
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+    let store = Arc::new(Hangs::default());
+    let ws = builder(MachineConfig {
+        mode: Mode::Auto,
+        store: Arc::clone(&store) as _,
+        ..MachineConfig::default()
+    })?
+    .build()?;
+    ws.write_build_file("p", &target("a", ""));
+
+    let rs = ws.engine.new_state();
+    let addr = hmodel::htaddr::parse_addr("//p:a")?;
+    let all = heph::engine::OutputMatcher::All;
+    let options = Default::default();
+    let run = Arc::clone(&ws.engine).result_addr(Arc::clone(&rs), &addr, all, &options);
+    let cancel = async {
+        store.0.notified().await;
+        rs.ctoken().cancel();
+        std::time::Instant::now()
+    };
+    let (run, cancelled) = tokio::join!(run, cancel);
+    assert!(run.is_err());
+    let took = cancelled.elapsed();
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    Ok(())
+}
+
 /// A runner target that writes its environment into `runner.json` would put the
 /// path into every key.
 #[tokio::test]
